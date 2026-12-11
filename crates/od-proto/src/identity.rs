@@ -130,6 +130,7 @@ impl ManufacturerData {
     }
 
     /// Decode the hex MSD value in a LAN mDNS TXT record.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     pub fn decode_lan_hex(hex: &[u8]) -> Result<Self, IdentityError> {
         if hex.len() != V1_MSD_LEN * 2 {
             return Err(IdentityError::InvalidLength);

@@ -1,3 +1,4 @@
+mod protocol_header;
 mod tlv;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode};
@@ -28,115 +29,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = root.join("upstream/opendisplay-protocol/src/opendisplay_protocol.h");
+    let paths = spec_paths()?;
+    let path = root.join(required_path(&paths, "protocol_header")?);
     if check {
-        check_input_hashes(&root)?;
+        check_input_hashes(&root, &paths)?;
     }
     let bytes = fs::read(&path)?;
     let header = std::str::from_utf8(&bytes)?;
-    let mut values = BTreeMap::<String, u32>::new();
-    let mut strings = BTreeMap::<String, String>::new();
-    for (index, line) in header.lines().enumerate() {
-        let Some(directive) = line.trim_start().strip_prefix('#') else {
-            continue;
-        };
-        let directive = directive.trim_start();
-        let Some(rest) = directive.strip_prefix("define") else {
-            continue;
-        };
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let declaration = rest.split("/*").next().unwrap().trim();
-        let mut parts = declaration.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        if !name
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
-        {
-            return Err(format!(
-                "{}:{}: unsupported macro name {name}",
-                path.display(),
-                index + 1
-            )
-            .into());
-        }
-        let Some(raw) = parts.next() else {
-            if name == "OPENDISPLAY_PROTOCOL_H" {
-                continue;
-            }
-            return Err(
-                format!("{}:{}: missing value for {name}", path.display(), index + 1).into(),
-            );
-        };
-        if parts.next().is_some() {
-            return Err(format!(
-                "{}:{}: unsupported declaration for {name}",
-                path.display(),
-                index + 1
-            )
-            .into());
-        }
-        if raw.starts_with('"') {
-            if raw.len() < 2 || !raw.ends_with('"') {
-                return Err(format!(
-                    "{}:{}: unterminated string for {name}",
-                    path.display(),
-                    index + 1
-                )
-                .into());
-            }
-            let value = &raw[1..raw.len() - 1];
-            if value.contains(['\\', '"'])
-                || values.contains_key(name)
-                || strings.insert(name.to_owned(), value.to_owned()).is_some()
-            {
-                return Err(format!(
-                    "{}:{}: invalid or duplicate string definition {name}",
-                    path.display(),
-                    index + 1
-                )
-                .into());
-            }
-            continue;
-        }
-        let value = parse_integer_literal(raw)
-            .or_else(|| values.get(raw).copied())
-            .ok_or_else(|| {
-                format!(
-                    "{}:{}: unsupported value {raw} for {name}",
-                    path.display(),
-                    index + 1
-                )
-            })?;
-        let max = if name.starts_with("CMD_") {
-            u16::MAX as u32
-        } else if name.starts_with("AUTH_STATUS_")
-            || name.starts_with("OD_ERR_PIPE_")
-            || name.starts_with("RESP_")
-        {
-            u8::MAX as u32
-        } else {
-            u32::MAX
-        };
-        if value > max {
-            return Err(format!(
-                "{}:{}: value for {name} exceeds its wire width (maximum {max})",
-                path.display(),
-                index + 1
-            )
-            .into());
-        }
-        if strings.contains_key(name) || values.insert(name.to_owned(), value).is_some() {
-            return Err(format!(
-                "{}:{}: duplicate definition {name}",
-                path.display(),
-                index + 1
-            )
-            .into());
-        }
-    }
+    let constants = protocol_header::parse(header, &path)?;
+    let values = constants.values;
+    let strings = constants.strings;
     let digest = Sha256::digest(&bytes);
     let hash = digest
         .chunks(16)
@@ -164,54 +66,26 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
         rust.push_str(&format!("pub const {name}: &str = {value:?};\n"));
     }
     quint.push_str("}\n");
-    let rust_path = root.join("crates/od-proto/src/generated/wire_constants.rs");
-    let quint_path = root.join("specs/generated_constants.qnt");
-    let tlv_path = root.join("crates/od-proto/src/generated/tlv_schema.rs");
-    let tlv = tlv::generate(&fs::read_to_string(
-        root.join("upstream/opendisplay.org/httpdocs/firmware/toolbox/config.yaml"),
-    )?)?;
+    let rust_path = root.join(required_path(&paths, "wire_constants_output")?);
+    let quint_path = root.join(required_path(&paths, "quint_constants_output")?);
+    let tlv_path = root.join(required_path(&paths, "tlv_schema_output")?);
+    let schema_input = root.join(required_path(&paths, "tlv_schema_input")?);
+    let tlv = tlv::generate(&fs::read_to_string(schema_input)?)?;
     for (path, generated) in [(rust_path, rust), (quint_path, quint), (tlv_path, tlv)] {
-        if check {
-            match fs::read(&path) {
-                Ok(existing) if existing == generated.as_bytes() => {}
-                Ok(_) => {
-                    return Err(
-                        format!("{} differs; run cargo xtask sync-spec", path.display()).into(),
-                    )
-                }
-                Err(error) => {
-                    return Err(
-                        format!("{}: {error}; run cargo xtask sync-spec", path.display()).into(),
-                    )
-                }
-            }
-        } else {
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, generated)?;
-        }
+        write_or_check_artifact(&path, generated.as_bytes(), check)?;
     }
     Ok(())
 }
 
-fn parse_integer_literal(raw: &str) -> Option<u32> {
-    let literal = raw.trim_end_matches(['u', 'U', 'l', 'L']);
-    if let Some(hex) = literal
-        .strip_prefix("0x")
-        .or_else(|| literal.strip_prefix("0X"))
-    {
-        u32::from_str_radix(hex, 16).ok()
-    } else if literal.bytes().all(|byte| byte.is_ascii_digit()) {
-        literal.parse().ok()
-    } else {
-        None
-    }
-}
-
-fn check_input_hashes(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let manifest = fs::read_to_string(root.join("vendor/SHA256SUMS"))?;
+fn check_input_hashes(
+    root: &std::path::Path,
+    paths: &BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_path = root.join(required_path(paths, "checksums")?);
+    let manifest = fs::read_to_string(&manifest_path)?;
     let expected_paths = [
-        "upstream/opendisplay-protocol/src/opendisplay_protocol.h",
-        "upstream/opendisplay.org/httpdocs/firmware/toolbox/config.yaml",
+        required_path(paths, "protocol_header")?,
+        required_path(paths, "tlv_schema_input")?,
     ];
     let mut entries = BTreeMap::new();
     for (line_number, line) in manifest.lines().enumerate() {
@@ -233,7 +107,7 @@ fn check_input_hashes(root: &std::path::Path) -> Result<(), Box<dyn std::error::
     for path in expected_paths {
         let expected = entries
             .get(path)
-            .ok_or_else(|| format!("vendor/SHA256SUMS: missing {path}"))?;
+            .ok_or_else(|| format!("{}: missing {path}", manifest_path.display()))?;
         let actual = format!("{:x}", Sha256::digest(fs::read(root.join(path))?));
         if !expected.eq_ignore_ascii_case(&actual) {
             return Err(
@@ -244,16 +118,51 @@ fn check_input_hashes(root: &std::path::Path) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_integer_literal;
+fn spec_paths() -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    let mut paths = BTreeMap::new();
+    for (index, line) in include_str!("../spec-files.txt").lines().enumerate() {
+        let (key, path) = line
+            .split_once('=')
+            .ok_or_else(|| format!("spec-files.txt:{}: expected key=path", index + 1))?;
+        if key.is_empty() || path.is_empty() || path.starts_with('/') {
+            return Err(format!("spec-files.txt:{}: invalid path entry", index + 1).into());
+        }
+        if paths.insert(key.to_owned(), path.to_owned()).is_some() {
+            return Err(format!("spec-files.txt:{}: duplicate key {key}", index + 1).into());
+        }
+    }
+    Ok(paths)
+}
 
-    #[test]
-    fn integer_literals_are_bounded_to_u32() {
-        assert_eq!(parse_integer_literal("0xffffffffu"), Some(u32::MAX));
-        assert_eq!(parse_integer_literal("4294967295UL"), Some(u32::MAX));
-        assert_eq!(parse_integer_literal("0x100000000u"), None);
-        assert_eq!(parse_integer_literal("4294967296"), None);
-        assert_eq!(parse_integer_literal("OTHER_CONSTANT"), None);
+fn required_path<'a>(
+    paths: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    paths
+        .get(key)
+        .map(String::as_str)
+        .ok_or_else(|| format!("spec-files.txt: missing {key}").into())
+}
+
+fn write_or_check_artifact(
+    path: &std::path::Path,
+    generated: &[u8],
+    check: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if check {
+        match fs::read(path) {
+            Ok(existing) if existing == generated => Ok(()),
+            Ok(_) => Err(format!("{} differs; run cargo xtask sync-spec", path.display()).into()),
+            Err(error) => {
+                Err(format!("{}: {error}; run cargo xtask sync-spec", path.display()).into())
+            }
+        }
+    } else {
+        let parent = path
+            .parent()
+            .ok_or("generated artifact has no parent directory")?;
+        fs::create_dir_all(parent)?;
+        fs::write(path, generated)?;
+        Ok(())
     }
 }

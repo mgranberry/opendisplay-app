@@ -74,7 +74,7 @@ impl<B: Borrow<[u8; 22]>> SystemConfig<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::COMMUNICATION_MODES_OFFSET] & !Self::COMMUNICATION_MODES_MASK)) != 0 {
+        if (b[Self::COMMUNICATION_MODES_OFFSET] & !Self::COMMUNICATION_MODES_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -91,7 +91,7 @@ impl<B: Borrow<[u8; 22]>> SystemConfig<B> {
 
     pub fn ic_type(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::IC_TYPE_OFFSET + 0], b[Self::IC_TYPE_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::IC_TYPE_OFFSET], b[Self::IC_TYPE_OFFSET + 1]])
     }
 
     pub fn communication_modes(&self) -> u8 {
@@ -245,7 +245,7 @@ impl<B: Borrow<[u8; 22]>> ManufacturerData<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::FIRMWARE_FLAGS_OFFSET] & !Self::FIRMWARE_FLAGS_MASK)) != 0 {
+        if (b[Self::FIRMWARE_FLAGS_OFFSET] & !Self::FIRMWARE_FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -262,7 +262,7 @@ impl<B: Borrow<[u8; 22]>> ManufacturerData<B> {
 
     pub fn manufacturer_id(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::MANUFACTURER_ID_OFFSET + 0], b[Self::MANUFACTURER_ID_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::MANUFACTURER_ID_OFFSET], b[Self::MANUFACTURER_ID_OFFSET + 1]])
     }
 
     pub fn board_type(&self) -> u8 {
@@ -275,17 +275,17 @@ impl<B: Borrow<[u8; 22]>> ManufacturerData<B> {
 
     pub fn simple_config_driver_index(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET + 0], b[Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET], b[Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET + 1]])
     }
 
     pub fn simple_config_display_index(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET + 0], b[Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET], b[Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET + 1]])
     }
 
     pub fn simple_config_power_index(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET + 0], b[Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET], b[Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET + 1]])
     }
 
     pub fn simple_config_configured_at(&self) -> &[u8; 6] {
@@ -476,7 +476,7 @@ impl<B: Borrow<[u8; 30]>> PowerOption<B> {
 
     pub fn sleep_timeout_ms(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::SLEEP_TIMEOUT_MS_OFFSET + 0], b[Self::SLEEP_TIMEOUT_MS_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::SLEEP_TIMEOUT_MS_OFFSET], b[Self::SLEEP_TIMEOUT_MS_OFFSET + 1]])
     }
 
     pub fn tx_power(&self) -> u8 {
@@ -505,17 +505,17 @@ impl<B: Borrow<[u8; 30]>> PowerOption<B> {
 
     pub fn voltage_scaling_factor(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::VOLTAGE_SCALING_FACTOR_OFFSET + 0], b[Self::VOLTAGE_SCALING_FACTOR_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::VOLTAGE_SCALING_FACTOR_OFFSET], b[Self::VOLTAGE_SCALING_FACTOR_OFFSET + 1]])
     }
 
     pub fn deep_sleep_current_ua(&self) -> u32 {
         let b = self.as_bytes();
-        u32::from_le_bytes([b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 0], b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 1], b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 2], b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 3]])
+        u32::from_le_bytes([b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET], b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 1], b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 2], b[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 3]])
     }
 
     pub fn deep_sleep_time_seconds(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::DEEP_SLEEP_TIME_SECONDS_OFFSET + 0], b[Self::DEEP_SLEEP_TIME_SECONDS_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::DEEP_SLEEP_TIME_SECONDS_OFFSET], b[Self::DEEP_SLEEP_TIME_SECONDS_OFFSET + 1]])
     }
 
     pub fn charge_enable_pin(&self) -> u8 {
@@ -532,7 +532,7 @@ impl<B: Borrow<[u8; 30]>> PowerOption<B> {
 
     pub fn min_wake_time_seconds(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::MIN_WAKE_TIME_SECONDS_OFFSET + 0], b[Self::MIN_WAKE_TIME_SECONDS_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::MIN_WAKE_TIME_SECONDS_OFFSET], b[Self::MIN_WAKE_TIME_SECONDS_OFFSET + 1]])
     }
 
     pub fn screen_timeout_seconds(&self) -> u8 {
@@ -774,32 +774,32 @@ impl<B: Borrow<[u8; 46]>> DisplayConfig<B> {
 
     pub fn panel_ic_type(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::PANEL_IC_TYPE_OFFSET + 0], b[Self::PANEL_IC_TYPE_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::PANEL_IC_TYPE_OFFSET], b[Self::PANEL_IC_TYPE_OFFSET + 1]])
     }
 
     pub fn pixel_width(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::PIXEL_WIDTH_OFFSET + 0], b[Self::PIXEL_WIDTH_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::PIXEL_WIDTH_OFFSET], b[Self::PIXEL_WIDTH_OFFSET + 1]])
     }
 
     pub fn pixel_height(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::PIXEL_HEIGHT_OFFSET + 0], b[Self::PIXEL_HEIGHT_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::PIXEL_HEIGHT_OFFSET], b[Self::PIXEL_HEIGHT_OFFSET + 1]])
     }
 
     pub fn active_width_mm(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::ACTIVE_WIDTH_MM_OFFSET + 0], b[Self::ACTIVE_WIDTH_MM_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::ACTIVE_WIDTH_MM_OFFSET], b[Self::ACTIVE_WIDTH_MM_OFFSET + 1]])
     }
 
     pub fn active_height_mm(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::ACTIVE_HEIGHT_MM_OFFSET + 0], b[Self::ACTIVE_HEIGHT_MM_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::ACTIVE_HEIGHT_MM_OFFSET], b[Self::ACTIVE_HEIGHT_MM_OFFSET + 1]])
     }
 
     pub fn legacy_tagtype(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::LEGACY_TAGTYPE_OFFSET + 0], b[Self::LEGACY_TAGTYPE_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::LEGACY_TAGTYPE_OFFSET], b[Self::LEGACY_TAGTYPE_OFFSET + 1]])
     }
 
     pub fn rotation(&self) -> u8 {
@@ -872,7 +872,7 @@ impl<B: Borrow<[u8; 46]>> DisplayConfig<B> {
 
     pub fn full_update_mc(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::FULL_UPDATE_MC_OFFSET + 0], b[Self::FULL_UPDATE_MC_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::FULL_UPDATE_MC_OFFSET], b[Self::FULL_UPDATE_MC_OFFSET + 1]])
     }
 
     pub fn frame_split(&self) -> u8 {
@@ -885,12 +885,12 @@ impl<B: Borrow<[u8; 46]>> DisplayConfig<B> {
 
     pub fn part_width(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::PART_WIDTH_OFFSET + 0], b[Self::PART_WIDTH_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::PART_WIDTH_OFFSET], b[Self::PART_WIDTH_OFFSET + 1]])
     }
 
     pub fn part_stride(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::PART_STRIDE_OFFSET + 0], b[Self::PART_STRIDE_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::PART_STRIDE_OFFSET], b[Self::PART_STRIDE_OFFSET + 1]])
     }
 
     pub fn plane_invert(&self) -> u8 {
@@ -1119,7 +1119,7 @@ impl<B: Borrow<[u8; 22]>> LedConfig<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::LED_FLAGS_OFFSET] & !Self::LED_FLAGS_MASK)) != 0 {
+        if (b[Self::LED_FLAGS_OFFSET] & !Self::LED_FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -1309,7 +1309,7 @@ impl<B: Borrow<[u8; 30]>> SensorData<B> {
 
     pub fn sensor_type(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::SENSOR_TYPE_OFFSET + 0], b[Self::SENSOR_TYPE_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::SENSOR_TYPE_OFFSET], b[Self::SENSOR_TYPE_OFFSET + 1]])
     }
 
     pub fn bus_id(&self) -> u8 {
@@ -1515,7 +1515,7 @@ impl<B: Borrow<[u8; 30]>> DataBus<B> {
 
     pub fn bus_speed_hz(&self) -> u32 {
         let b = self.as_bytes();
-        u32::from_le_bytes([b[Self::BUS_SPEED_HZ_OFFSET + 0], b[Self::BUS_SPEED_HZ_OFFSET + 1], b[Self::BUS_SPEED_HZ_OFFSET + 2], b[Self::BUS_SPEED_HZ_OFFSET + 3]])
+        u32::from_le_bytes([b[Self::BUS_SPEED_HZ_OFFSET], b[Self::BUS_SPEED_HZ_OFFSET + 1], b[Self::BUS_SPEED_HZ_OFFSET + 2], b[Self::BUS_SPEED_HZ_OFFSET + 3]])
     }
 
     pub fn bus_flags(&self) -> u8 {
@@ -2091,7 +2091,7 @@ impl<B: Borrow<[u8; 64]>> SecurityConfig<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK)) != 0 {
+        if (b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2116,7 +2116,7 @@ impl<B: Borrow<[u8; 64]>> SecurityConfig<B> {
 
     pub fn session_timeout_seconds(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::SESSION_TIMEOUT_SECONDS_OFFSET + 0], b[Self::SESSION_TIMEOUT_SECONDS_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::SESSION_TIMEOUT_SECONDS_OFFSET], b[Self::SESSION_TIMEOUT_SECONDS_OFFSET + 1]])
     }
 
     pub fn flags(&self) -> u8 {
@@ -2257,7 +2257,7 @@ impl<B: Borrow<[u8; 32]>> TouchController<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK)) != 0 {
+        if (b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2278,7 +2278,7 @@ impl<B: Borrow<[u8; 32]>> TouchController<B> {
 
     pub fn touch_ic_type(&self) -> u16 {
         let b = self.as_bytes();
-        u16::from_le_bytes([b[Self::TOUCH_IC_TYPE_OFFSET + 0], b[Self::TOUCH_IC_TYPE_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::TOUCH_IC_TYPE_OFFSET], b[Self::TOUCH_IC_TYPE_OFFSET + 1]])
     }
 
     pub fn bus_id(&self) -> u8 {
@@ -2465,7 +2465,7 @@ impl<B: Borrow<[u8; 32]>> PassiveBuzzer<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK)) != 0 {
+        if (b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2635,7 +2635,7 @@ impl<B: Borrow<[u8; 32]>> NfcConfig<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK)) != 0 {
+        if (b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2884,7 +2884,7 @@ impl<B: Borrow<[u8; 32]>> FlashConfig<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK)) != 0 {
+        if (b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -3311,7 +3311,7 @@ impl<B: Borrow<[u8; 128]>> FindMyConfig<B> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.as_bytes();
-        if ((b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK)) != 0 {
+        if (b[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -3352,12 +3352,12 @@ impl<B: Borrow<[u8; 128]>> FindMyConfig<B> {
 
     pub fn time_base_unix(&self) -> u32 {
         let b = self.as_bytes();
-        u32::from_le_bytes([b[Self::TIME_BASE_UNIX_OFFSET + 0], b[Self::TIME_BASE_UNIX_OFFSET + 1], b[Self::TIME_BASE_UNIX_OFFSET + 2], b[Self::TIME_BASE_UNIX_OFFSET + 3]])
+        u32::from_le_bytes([b[Self::TIME_BASE_UNIX_OFFSET], b[Self::TIME_BASE_UNIX_OFFSET + 1], b[Self::TIME_BASE_UNIX_OFFSET + 2], b[Self::TIME_BASE_UNIX_OFFSET + 3]])
     }
 
     pub fn net_a_time_base(&self) -> u32 {
         let b = self.as_bytes();
-        u32::from_le_bytes([b[Self::NET_A_TIME_BASE_OFFSET + 0], b[Self::NET_A_TIME_BASE_OFFSET + 1], b[Self::NET_A_TIME_BASE_OFFSET + 2], b[Self::NET_A_TIME_BASE_OFFSET + 3]])
+        u32::from_le_bytes([b[Self::NET_A_TIME_BASE_OFFSET], b[Self::NET_A_TIME_BASE_OFFSET + 1], b[Self::NET_A_TIME_BASE_OFFSET + 2], b[Self::NET_A_TIME_BASE_OFFSET + 3]])
     }
 
     pub fn advertisement_key(&self) -> &[u8; 20] {
@@ -3531,7 +3531,7 @@ impl<'a> DisplayMode<'a> {
 
     pub fn seq_len(&self) -> u16 {
         let b = self.head;
-        u16::from_le_bytes([b[Self::SEQ_LEN_OFFSET + 0], b[Self::SEQ_LEN_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::SEQ_LEN_OFFSET], b[Self::SEQ_LEN_OFFSET + 1]])
     }
 }
 
@@ -3579,7 +3579,7 @@ impl<'a> DisplayLut<'a> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.head;
-        if ((b[Self::LUT_SLOT_OFFSET] & !Self::LUT_SLOT_MASK)) != 0 {
+        if (b[Self::LUT_SLOT_OFFSET] & !Self::LUT_SLOT_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -3617,7 +3617,7 @@ impl<'a> DisplayLut<'a> {
 
     pub fn crc16(&self) -> u16 {
         let b = self.head;
-        u16::from_le_bytes([b[Self::CRC16_OFFSET + 0], b[Self::CRC16_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::CRC16_OFFSET], b[Self::CRC16_OFFSET + 1]])
     }
 }
 
@@ -3666,7 +3666,7 @@ impl<'a> DisplayCalibration<'a> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.head;
-        if ((b[Self::CAL_FLAGS_OFFSET] & !Self::CAL_FLAGS_MASK)) != 0 {
+        if (b[Self::CAL_FLAGS_OFFSET] & !Self::CAL_FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -3760,7 +3760,7 @@ impl<'a> DisplayPanel<'a> {
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
         let b = self.head;
-        if ((b[Self::PANEL_FLAGS_OFFSET] & !Self::PANEL_FLAGS_MASK)) != 0 {
+        if (b[Self::PANEL_FLAGS_OFFSET] & !Self::PANEL_FLAGS_MASK) != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -3802,12 +3802,12 @@ impl<'a> DisplayPanel<'a> {
 
     pub fn busy_timeout_ms(&self) -> u16 {
         let b = self.head;
-        u16::from_le_bytes([b[Self::BUSY_TIMEOUT_MS_OFFSET + 0], b[Self::BUSY_TIMEOUT_MS_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::BUSY_TIMEOUT_MS_OFFSET], b[Self::BUSY_TIMEOUT_MS_OFFSET + 1]])
     }
 
     pub fn busy_fixed_delay_ms(&self) -> u16 {
         let b = self.head;
-        u16::from_le_bytes([b[Self::BUSY_FIXED_DELAY_MS_OFFSET + 0], b[Self::BUSY_FIXED_DELAY_MS_OFFSET + 1]])
+        u16::from_le_bytes([b[Self::BUSY_FIXED_DELAY_MS_OFFSET], b[Self::BUSY_FIXED_DELAY_MS_OFFSET + 1]])
     }
 
     pub fn code_map(&self) -> &[u8; 4] {

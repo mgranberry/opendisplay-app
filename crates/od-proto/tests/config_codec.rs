@@ -450,7 +450,7 @@ fn ordering_rejected_and_burned_ids_skipped() {
     const BURNED_ID: u8 = 0x2e;
     const BURNED_BODY_LEN: usize = 157;
     let mut packets = std::vec![0, BURNED_ID];
-    packets.extend(std::iter::repeat(0).take(BURNED_BODY_LEN));
+    packets.extend(std::iter::repeat_n(0, BURNED_BODY_LEN));
     packets.extend([1, SystemConfig::<()>::ID]);
     packets.extend([0; 22]);
     let mut out = [0u8; 300];
@@ -494,11 +494,12 @@ fn flex_builder_reserves_crc_capacity_before_accepting_a_record() {
     };
     for capacity in SHORT_CAPACITIES {
         let mut storage = std::vec![0xa5; capacity];
-        let mut builder = FlexBuilder::new(&mut storage).unwrap();
-        let crc_before_failed_push = builder.running_crc();
-        assert_eq!(builder.push(&lut), Err(ConfigError::BufferTooShort));
-        assert_eq!(builder.running_crc(), crc_before_failed_push);
-        drop(builder);
+        {
+            let mut builder = FlexBuilder::new(&mut storage).unwrap();
+            let crc_before_failed_push = builder.running_crc();
+            assert_eq!(builder.push(&lut), Err(ConfigError::BufferTooShort));
+            assert_eq!(builder.running_crc(), crc_before_failed_push);
+        }
         assert_eq!(storage, std::vec![0xa5; capacity]);
     }
 
@@ -532,11 +533,12 @@ fn flex_builder_rejects_overflowing_encoded_length_before_writing() {
     }
 
     let mut storage = [0xa5; 64];
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
-    let crc_before_failed_push = builder.running_crc();
-    assert_eq!(builder.push(&HugeLengthRecord), Err(ConfigError::TooLarge));
-    assert_eq!(builder.running_crc(), crc_before_failed_push);
-    drop(builder);
+    {
+        let mut builder = FlexBuilder::new(&mut storage).unwrap();
+        let crc_before_failed_push = builder.running_crc();
+        assert_eq!(builder.push(&HugeLengthRecord), Err(ConfigError::TooLarge));
+        assert_eq!(builder.running_crc(), crc_before_failed_push);
+    }
     assert_eq!(storage, [0xa5; 64]);
     assert_eq!(MINIMUM_ENVELOPE_LEN + REMAINING_STORAGE_LEN, storage.len());
 }

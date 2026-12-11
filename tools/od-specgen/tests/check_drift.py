@@ -8,15 +8,16 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-OUTPUTS = (
-    "crates/od-proto/src/generated/wire_constants.rs",
-    "crates/od-proto/src/generated/tlv_schema.rs",
-    "specs/generated_constants.qnt",
-)
-INPUTS = (
-    "upstream/opendisplay-protocol/src/opendisplay_protocol.h",
-    "upstream/opendisplay.org/httpdocs/firmware/toolbox/config.yaml",
-)
+FILES = {}
+for line_number, line in enumerate(
+    (ROOT / "tools/od-specgen/spec-files.txt").read_text().splitlines(), start=1
+):
+    key, separator, path = line.partition("=")
+    if not separator or not key or not path or key in FILES or Path(path).is_absolute():
+        raise ValueError(f"spec-files.txt:{line_number}: invalid or duplicate entry")
+    FILES[key] = path
+INPUTS = tuple(path for key, path in FILES.items() if key.endswith("_input") or key == "protocol_header")
+OUTPUTS = tuple(path for key, path in FILES.items() if key.endswith("_output"))
 
 with tempfile.TemporaryDirectory(prefix="od-spec-drift-") as temporary:
     root = Path(temporary)

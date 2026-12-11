@@ -5,18 +5,29 @@ on:
   pull_request:
 
 jobs:
-  generated-spec:
+  quality:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy, rustfmt
           targets: thumbv7em-none-eabihf
-      - name: Verify generated specification
-        run: cargo xtask sync-spec --check
-      - name: Verify drift check failure cases
-        run: python3 tools/od-specgen/tests/check_drift.py
-      - name: Check protocol on embedded target
-        run: cargo check --locked -p od-proto --target thumbv7em-none-eabihf
+      - name: Run repository quality gate
+        run: ./scripts/quality-gate.sh ci
+
+  kani:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify protocol proofs
+        uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: '0.68.0'
+          args: '-p od-proto --output-format terse -j 4'

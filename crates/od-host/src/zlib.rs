@@ -39,6 +39,12 @@ impl ZlibRsEncoder {
     }
 }
 
+impl Default for ZlibRsEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ZlibEncoder for ZlibRsEncoder {
     type Error = ZlibRsError;
 

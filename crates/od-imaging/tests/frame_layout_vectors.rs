@@ -1,4 +1,14 @@
-use od_imaging::{pack_plane, FrameLayout};
+use od_imaging::{pack_plane, FrameLayout, PlanePackOptions};
+
+fn decode_hex(hex: &str) -> Vec<u8> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty());
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
 #[test]
 fn firmware_unified_320_frame_layout_vectors_match() {
     struct Vector {
@@ -47,21 +57,18 @@ fn firmware_unified_320_frame_layout_vectors_match() {
             &codes,
             vector.width,
             vector.height,
-            vector.bits,
-            vector.layout,
-            vector.white,
-            vector.plane,
-            plane_count,
+            PlanePackOptions {
+                bits: vector.bits as u8,
+                layout: vector.layout,
+                white_code: vector.white,
+                plane: vector.plane as u8,
+                plane_count: plane_count as u8,
+            },
             &mut actual,
         )
         .unwrap();
         assert_eq!(written, actual.len());
-        let expected: Vec<u8> = vector
-            .expected
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect();
+        let expected = decode_hex(vector.expected);
         assert_eq!(actual, expected);
     }
 }
@@ -156,19 +163,17 @@ fn additional_supported_schemes_match_upstream_layout_encoders() {
             &codes,
             width,
             height,
-            bits,
-            layout,
-            white,
-            plane,
-            planes,
+            PlanePackOptions {
+                bits: bits as u8,
+                layout,
+                white_code: white,
+                plane: plane as u8,
+                plane_count: planes as u8,
+            },
             &mut actual,
         )
         .unwrap();
-        let expected: Vec<u8> = expected_hex
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect();
+        let expected = decode_hex(expected_hex);
         assert_eq!(actual, expected);
     }
 }

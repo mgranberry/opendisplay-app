@@ -75,13 +75,7 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 "display" => "DisplayConfig".into(),
                 "led" => "LedConfig".into(),
                 "findmy_config" => "FindMyConfig".into(),
-                _ => name
-                    .split('_')
-                    .map(|word| {
-                        let mut chars = word.chars();
-                        chars.next().unwrap().to_ascii_uppercase().to_string() + chars.as_str()
-                    })
-                    .collect::<String>(),
+                _ => upper_camel_case(name)?,
             };
 
             let masked_members: Vec<_> = members.iter().filter(|m| m.3 != 0xff).collect();
@@ -387,6 +381,18 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
     Ok(out)
 }
 
+fn upper_camel_case(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    name.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            let Some(first) = chars.next() else {
+                return Err(format!("schema name {name} contains an empty component").into());
+            };
+            Ok(first.to_ascii_uppercase().to_string() + chars.as_str())
+        })
+        .collect()
+}
+
 fn emit_validate_reserved(
     out: &mut String,
     head_expr: &str,
@@ -407,9 +413,14 @@ fn emit_validate_reserved(
             })
             .collect::<Vec<_>>()
             .join("\n            | ");
+        let condition = if masked_members.len() == 1 {
+            expr
+        } else {
+            format!("({expr})")
+        };
         writeln!(
             out,
-            "        if ({expr}) != 0 {{\n\
+            "        if {condition} != 0 {{\n\
              \x20           return Err(ConfigError::ReservedBits);\n\
              \x20       }}"
         )?;
@@ -447,7 +458,13 @@ fn emit_getter(
         (2 | 4, false, _) => {
             let ty = format!("u{}", width * 8);
             let bytes = (0..width)
-                .map(|byte| format!("b[{index} + {byte}]"))
+                .map(|byte| {
+                    if byte == 0 {
+                        format!("b[{index}]")
+                    } else {
+                        format!("b[{index} + {byte}]")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             (
@@ -534,4 +551,16 @@ fn emit_setter(
         out,
         "\n    pub fn set_{rust_field}(&mut self, value: {ty}){result} {{\n        {write}\n    }}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upper_camel_case;
+
+    #[test]
+    fn type_names_reject_empty_components() {
+        assert_eq!(upper_camel_case("find_my_config").unwrap(), "FindMyConfig");
+        assert!(upper_camel_case("find__config").is_err());
+        assert!(upper_camel_case("_config").is_err());
+    }
 }

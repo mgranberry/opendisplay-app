@@ -2,6 +2,8 @@
 //!
 //! Ordering follows `py-opendisplay/src/opendisplay/encoding/layout.py`: select each part,
 //! mirror X and Y, apply row order, pack cells, apply column-major order, then invert the plane.
+// Keep modulo-based parity/alignment checks portable across target toolchains.
+#![allow(clippy::manual_is_multiple_of)]
 
 /// DisplayConfig bytes 33–41 describing panel wire order. Zero values select the legacy layout.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -46,6 +48,16 @@ pub struct FrameGeometry {
     pub stream_rows: usize,
     pub bytes_per_part: usize,
     pub plane_bytes: usize,
+}
+
+/// Per-plane inputs for layout packing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlanePackOptions {
+    pub bits: u8,
+    pub layout: FrameLayout,
+    pub white_code: u8,
+    pub plane: u8,
+    pub plane_count: u8,
 }
 
 pub(crate) const COLUMN_MAJOR: u8 = 1;
@@ -290,47 +302,38 @@ pub fn pack_plane(
     codes: &[u8],
     width: usize,
     height: usize,
-    bits: usize,
-    layout: FrameLayout,
-    white: u8,
-    plane: usize,
-    planes: usize,
+    options: PlanePackOptions,
     output: &mut [u8],
 ) -> Result<usize, FrameLayoutError> {
-    pack_plane_by(
-        codes.len(),
-        width,
-        height,
-        bits,
-        layout,
-        white,
-        plane,
-        planes,
-        output,
-        |i| codes[i],
-    )
+    pack_plane_by(codes.len(), width, height, options, output, |i| codes[i])
 }
 
 pub(crate) fn pack_plane_by(
     code_count: usize,
     width: usize,
     height: usize,
-    bits: usize,
-    layout: FrameLayout,
-    white: u8,
-    plane: usize,
-    planes: usize,
+    options: PlanePackOptions,
     output: &mut [u8],
     code_at: impl Fn(usize) -> u8,
 ) -> Result<usize, FrameLayoutError> {
-    let geometry = resolve_layout(layout, bits, width, height, planes)?;
+    let PlanePackOptions {
+        bits,
+        layout,
+        white_code,
+        plane,
+        plane_count,
+    } = options;
+    let bits = usize::from(bits);
+    let plane = usize::from(plane);
+    let plane_count = usize::from(plane_count);
+    let geometry = resolve_layout(layout, bits, width, height, plane_count)?;
     let cells = width
         .checked_mul(height)
         .ok_or(FrameLayoutError::SizeOverflow)?;
     if code_count != cells
-        || plane >= planes
+        || plane >= plane_count
         || (0..cells).any(|i| usize::from(code_at(i)) >= (1usize << bits))
-        || usize::from(white) >= (1usize << bits)
+        || usize::from(white_code) >= (1usize << bits)
     {
         return Err(FrameLayoutError::InvalidCode);
     }
@@ -346,15 +349,15 @@ pub(crate) fn pack_plane_by(
         for row in 0..geometry.stream_rows {
             for packed_col in 0..geometry.row_bytes {
                 let mut cell_codes = [0u8; MAX_CELLS_PER_BYTE];
-                for slot in 0..per_byte {
+                for (slot, code) in cell_codes.iter_mut().enumerate().take(per_byte) {
                     let stream_col = packed_col * per_byte + slot;
                     if let Some(cell) =
                         map_layout_cell(layout, geometry, width, height, part, row, stream_col)
                     {
-                        cell_codes[slot] = if cell.inside_panel {
+                        *code = if cell.inside_panel {
                             code_at(cell.source_y * width + cell.source_x)
                         } else {
-                            white
+                            white_code
                         };
                     }
                 }

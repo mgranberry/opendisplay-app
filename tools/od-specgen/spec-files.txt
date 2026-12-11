@@ -1,0 +1,6 @@
+protocol_header=upstream/opendisplay-protocol/src/opendisplay_protocol.h
+tlv_schema_input=upstream/opendisplay.org/httpdocs/firmware/toolbox/config.yaml
+checksums=vendor/SHA256SUMS
+wire_constants_output=crates/od-proto/src/generated/wire_constants.rs
+tlv_schema_output=crates/od-proto/src/generated/tlv_schema.rs
+quint_constants_output=specs/generated_constants.qnt
