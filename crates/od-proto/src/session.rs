@@ -3,12 +3,24 @@
 use crate::generated::wire_constants::CommandOpcode;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 
-/// Milliseconds on a monotonic clock supplied by the caller.
-pub type Ms = u64;
+/// Milliseconds on a monotonic wrapping `u32` clock supplied by the caller.
+pub type Ms = u32;
+
+/// Maximum time interval that can be ordered unambiguously by a wrapping clock.
+const MAX_UNAMBIGUOUS_INTERVAL_MS: Ms = i32::MAX as u32;
+
+fn is_before(left: Ms, right: Ms) -> bool {
+    let forward_distance = right.wrapping_sub(left);
+    forward_distance != 0 && forward_distance <= MAX_UNAMBIGUOUS_INTERVAL_MS
+}
+
+fn is_valid_timing(send_at: Ms, deadline: Ms) -> bool {
+    is_before(send_at, deadline)
+}
 
 /// Identifies a single operation for transport callbacks and timers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OperationId(u64);
+pub struct OperationId(u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplyMode {
@@ -109,7 +121,9 @@ enum Completion {
 }
 
 /// Supply caller-owned transmit and reply buffers and use timestamps from one
-/// monotonic clock. Install the receive handler before sending. Report
+/// monotonic `u32` millisecond clock. Compared timestamps must be less than 2^31
+/// milliseconds apart; this includes the operation duration and time between
+/// clock observations. Install the receive handler before sending. Report
 /// [`TransportEvent::Sent`] when the transport accepts the frame. If receive and
 /// send-completion callbacks can arrive out of order, buffer early notifications
 /// in the adapter and deliver them after `Sent` in receive order.
@@ -126,7 +140,7 @@ pub struct Session<'a> {
     tx: &'a mut [u8],
     reply: &'a mut [u8],
     state: State,
-    generation: u64,
+    generation: u32,
     tx_len: usize,
     expected: CommandOpcode,
     phase: SessionPhase,
@@ -161,7 +175,7 @@ impl<'a> Session<'a> {
         if *high != 0 {
             return Err(StartError::UnsupportedOpcode);
         }
-        if request.send_at >= request.deadline {
+        if !is_valid_timing(request.send_at, request.deadline) {
             return Err(StartError::InvalidTiming);
         }
         let generation = self
@@ -190,7 +204,7 @@ impl<'a> Session<'a> {
         let operation = OperationId(self.generation);
         match self.state {
             State::Idle => PollResult::Idle,
-            State::Scheduled if now < self.send_at => PollResult::Timer {
+            State::Scheduled if is_before(now, self.send_at) => PollResult::Timer {
                 operation,
                 at: self.send_at,
             },
@@ -310,10 +324,37 @@ impl<'a> Session<'a> {
     }
 
     fn expire(&mut self, now: Ms) -> bool {
-        if now >= self.deadline && self.is_active(OperationId(self.generation)) {
+        if !is_before(now, self.deadline) && self.is_active(OperationId(self.generation)) {
             self.state = State::Complete(Completion::TimedOut);
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OperationId, ReplyMode, Request, Session, SessionPhase, StartError};
+
+    #[test]
+    fn operation_generation_stops_at_u32_max() {
+        let mut tx = [0; 2];
+        let mut reply = [];
+        let mut session = Session::new(&mut tx, &mut reply);
+        session.generation = u32::MAX - 1;
+        let request = Request {
+            frame: &[0, 0x40],
+            phase: SessionPhase::Reply,
+            mode: ReplyMode::Single,
+            send_at: 0,
+            deadline: 1,
+        };
+
+        assert_eq!(session.start(request), Ok(OperationId(u32::MAX)));
+        session.state = super::State::Idle;
+        assert_eq!(
+            session.start(request),
+            Err(StartError::OperationIdsExhausted)
+        );
     }
 }

@@ -9,7 +9,7 @@ const READ_CONFIG: [u8; 2] = (wire::CMD_CONFIG_READ as u16).to_be_bytes();
 const FIRMWARE_VERSION: [u8; 2] = (wire::CMD_FIRMWARE_VERSION as u16).to_be_bytes();
 const CONFIG_REPLY: [u8; 4] = [0, READ_CONFIG[1], 0, 0];
 
-fn request(frame: &[u8], send_at: u64, deadline: u64) -> Request<'_> {
+fn request(frame: &[u8], send_at: u32, deadline: u32) -> Request<'_> {
     Request {
         frame,
         phase: SessionPhase::Reply,
@@ -19,7 +19,7 @@ fn request(frame: &[u8], send_at: u64, deadline: u64) -> Request<'_> {
     }
 }
 
-fn transmit(session: &mut Session<'_>, operation: OperationId, now: u64, frame: &[u8]) {
+fn transmit(session: &mut Session<'_>, operation: OperationId, now: u32, frame: &[u8]) {
     assert_eq!(session.poll(now), PollResult::Transmit { operation, frame });
     assert_eq!(
         session.on_event(operation, now, TransportEvent::Sent),
@@ -75,6 +75,100 @@ fn scheduled_request_runs_through_fake_transport() {
         }
     );
     assert_eq!(session.poll(12), PollResult::Idle);
+}
+
+#[test]
+fn wrapping_clock_schedules_and_expires_across_u32_max() {
+    let (mut tx, mut rx) = ([0; 8], [0; 8]);
+    let mut session = Session::new(&mut tx, &mut rx);
+    let operation = session
+        .start(request(&READ_CONFIG, u32::MAX - 2, 3))
+        .unwrap();
+
+    assert_eq!(
+        session.poll(u32::MAX - 3),
+        PollResult::Timer {
+            operation,
+            at: u32::MAX - 2
+        }
+    );
+    assert_eq!(
+        session.poll(u32::MAX - 2),
+        PollResult::Transmit {
+            operation,
+            frame: &READ_CONFIG
+        }
+    );
+    assert_eq!(
+        session.on_event(operation, u32::MAX - 1, TransportEvent::Sent),
+        EventResult::Applied
+    );
+    assert_eq!(
+        session.poll(0),
+        PollResult::WaitNotification {
+            operation,
+            deadline: 3
+        }
+    );
+    assert!(matches!(
+        session.on_event(operation, 2, TransportEvent::Notification(&CONFIG_REPLY)),
+        EventResult::Notification(Response::Ack { .. })
+    ));
+    assert_eq!(
+        session.poll(2),
+        PollResult::Complete {
+            operation,
+            outcome: Outcome::Reply(&CONFIG_REPLY)
+        }
+    );
+}
+
+#[test]
+fn wrapping_clock_times_out_at_deadline_and_rejects_ambiguous_durations() {
+    let (mut tx, mut rx) = ([0; 8], [0; 8]);
+    let mut session = Session::new(&mut tx, &mut rx);
+    assert_eq!(
+        session.start(request(&READ_CONFIG, 0, 0)),
+        Err(StartError::InvalidTiming)
+    );
+    assert_eq!(
+        session.start(request(&READ_CONFIG, 0, 0x8000_0000)),
+        Err(StartError::InvalidTiming)
+    );
+    assert_eq!(
+        session.start(request(&READ_CONFIG, 5, 4)),
+        Err(StartError::InvalidTiming)
+    );
+    let longest_unambiguous = session
+        .start(request(&READ_CONFIG, 0, 0x7fff_ffff))
+        .unwrap();
+    assert!(session.abort(longest_unambiguous));
+    assert_eq!(
+        session.poll(0),
+        PollResult::Complete {
+            operation: longest_unambiguous,
+            outcome: Outcome::Aborted
+        }
+    );
+
+    let operation = session
+        .start(request(&READ_CONFIG, u32::MAX - 2, 3))
+        .unwrap();
+    transmit(&mut session, operation, u32::MAX - 2, &READ_CONFIG);
+    assert_eq!(
+        session.poll(2),
+        PollResult::WaitNotification {
+            operation,
+            deadline: 3
+        }
+    );
+    assert_eq!(
+        session.poll(3),
+        PollResult::Complete {
+            operation,
+            outcome: Outcome::TimedOut
+        }
+    );
 }
 
 #[test]

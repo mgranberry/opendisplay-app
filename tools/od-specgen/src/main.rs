@@ -34,7 +34,7 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     let bytes = fs::read(&path)?;
     let header = std::str::from_utf8(&bytes)?;
-    let mut values = BTreeMap::<String, u64>::new();
+    let mut values = BTreeMap::<String, u32>::new();
     let mut strings = BTreeMap::<String, String>::new();
     for (index, line) in header.lines().enumerate() {
         let Some(directive) = line.trim_start().strip_prefix('#') else {
@@ -101,33 +101,24 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
-        let literal = raw.trim_end_matches(['u', 'U', 'l', 'L']);
-        let value = if let Some(hex) = literal
-            .strip_prefix("0x")
-            .or_else(|| literal.strip_prefix("0X"))
-        {
-            u64::from_str_radix(hex, 16).ok()
-        } else if literal.bytes().all(|b| b.is_ascii_digit()) {
-            literal.parse().ok()
-        } else {
-            values.get(raw).copied()
-        }
-        .ok_or_else(|| {
-            format!(
-                "{}:{}: unsupported value {raw} for {name}",
-                path.display(),
-                index + 1
-            )
-        })?;
+        let value = parse_integer_literal(raw)
+            .or_else(|| values.get(raw).copied())
+            .ok_or_else(|| {
+                format!(
+                    "{}:{}: unsupported value {raw} for {name}",
+                    path.display(),
+                    index + 1
+                )
+            })?;
         let max = if name.starts_with("CMD_") {
-            u16::MAX as u64
+            u16::MAX as u32
         } else if name.starts_with("AUTH_STATUS_")
             || name.starts_with("OD_ERR_PIPE_")
             || name.starts_with("RESP_")
         {
-            u8::MAX as u64
+            u8::MAX as u32
         } else {
-            u32::MAX as u64
+            u32::MAX
         };
         if value > max {
             return Err(format!(
@@ -202,6 +193,20 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn parse_integer_literal(raw: &str) -> Option<u32> {
+    let literal = raw.trim_end_matches(['u', 'U', 'l', 'L']);
+    if let Some(hex) = literal
+        .strip_prefix("0x")
+        .or_else(|| literal.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else if literal.bytes().all(|byte| byte.is_ascii_digit()) {
+        literal.parse().ok()
+    } else {
+        None
+    }
+}
+
 fn check_input_hashes(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let manifest = fs::read_to_string(root.join("vendor/SHA256SUMS"))?;
     let expected_paths = [
@@ -237,4 +242,18 @@ fn check_input_hashes(root: &std::path::Path) -> Result<(), Box<dyn std::error::
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_integer_literal;
+
+    #[test]
+    fn integer_literals_are_bounded_to_u32() {
+        assert_eq!(parse_integer_literal("0xffffffffu"), Some(u32::MAX));
+        assert_eq!(parse_integer_literal("4294967295UL"), Some(u32::MAX));
+        assert_eq!(parse_integer_literal("0x100000000u"), None);
+        assert_eq!(parse_integer_literal("4294967296"), None);
+        assert_eq!(parse_integer_literal("OTHER_CONSTANT"), None);
+    }
 }

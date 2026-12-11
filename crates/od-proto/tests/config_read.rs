@@ -145,7 +145,7 @@ fn short_chunks_and_session_handoff() {
     for (step, index) in [4, 2, 1, 3, 0].into_iter().enumerate() {
         let frame = &chunks[index];
         assert!(matches!(
-            session.on_event(op, step as u64 + 2, TransportEvent::Notification(frame)),
+            session.on_event(op, step as u32 + 2, TransportEvent::Notification(frame)),
             EventResult::Notification(Response::Ack { .. })
         ));
         let expected = if index == 0 {
