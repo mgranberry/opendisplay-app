@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod generated;
+pub mod identity;
 pub mod response;
 pub mod wire;
 
