@@ -24,3 +24,7 @@
 - Keep every individual Kani proof under 30 seconds and the complete proof suite under 3 minutes.
 - Run focused Kani harnesses for local proof changes and use `--output-format terse` (or `--output-into-files`) so CBMC's detailed property and unwind logs do not flood the session. Run the full suite only when needed, also in terse or file-backed mode; report its concise summary.  Prefer `-j`.
 - Prefer Kani inductive proofs to exhaustive tests while keeping covered surface complete.  Estabilish a base case, transition steps, and boundaries.  Being thoughtful about the structure of proofs leads to faster execution and better structure of code to be tested.
+
+## Resource constraints
+
+- The target for this includes resource-constrained devices.  Be careful to pack bits where appropriate and use the smallest integer type available.  Avoid floating points without explicit confirmation.
