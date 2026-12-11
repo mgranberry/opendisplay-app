@@ -360,4 +360,74 @@ mod proofs {
         CHUNK_ZERO_FRAME,
         ReadProgress::Pending
     );
+
+    #[kani::proof]
+    fn proof_config_reader_initial_state_and_bad_total() {
+        let mut staging = [0; CONFIG_LEN];
+        let mut output = [0; CONFIG_LEN];
+        let mut slots = [ChunkSlot { start: 7, len: 1 }; 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert!(reader.received == 0);
+        assert!(reader.total.is_none());
+        assert!(reader.completed().is_none());
+        assert!(reader.slots.iter().all(|slot| *slot == ChunkSlot::default()));
+
+        let invalid_total: u16 = kani::any();
+        kani::assume(invalid_total < 5);
+        let frame = [ACK, CONFIG_READ, 0, 0, invalid_total as u8, 0, 1];
+        assert!(reader.push(&frame) == Err(super::ReadError::InvalidChunk));
+        assert!(reader.completed().is_none());
+        assert!(reader.push(&frame) == Err(super::ReadError::Terminal));
+    }
+
+    #[kani::proof]
+    fn proof_config_reader_conflicting_duplicate_no_publish() {
+        let mut staging = [0; CONFIG_LEN];
+        let mut output = [0; CONFIG_LEN];
+        let mut slots = [ChunkSlot::default(); 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert!(reader.push(&CHUNK_ZERO_FRAME) == Ok(ReadProgress::Pending));
+        let conflicting = [ACK, CONFIG_READ, 0, 0, CONFIG_LEN as u8, 0, CONFIG[0] ^ 1];
+        assert!(reader.push(&conflicting) == Err(super::ReadError::ConflictingDuplicate));
+        assert!(reader.completed().is_none());
+        assert!(reader.push(&CHUNK_ONE_FRAME) == Err(super::ReadError::Terminal));
+    }
+
+    #[kani::proof]
+    fn proof_config_reader_capacity_no_publish() {
+        let mut staging = [0; CONFIG_LEN];
+        let mut output = [0; CONFIG_LEN - 1];
+        let mut slots = [ChunkSlot::default(); 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert!(reader.push(&CHUNK_ZERO_FRAME) == Err(super::ReadError::Capacity));
+        assert!(reader.completed().is_none());
+    }
+
+    #[kani::proof]
+    fn proof_config_reader_missing_index_no_publish() {
+        let mut staging = [0; CONFIG_LEN];
+        let mut output = [0; CONFIG_LEN];
+        let mut slots = [ChunkSlot::default(); 3];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert!(reader.push(&CHUNK_ZERO_FRAME) == Ok(ReadProgress::Pending));
+        let skipped_index_two = [ACK, CONFIG_READ, 2, 0, CONFIG[CONFIG_LEN - 1]];
+        assert!(reader.push(&skipped_index_two) == Err(super::ReadError::InvalidChunk));
+        assert!(reader.completed().is_none());
+    }
+
+    #[kani::proof]
+    fn proof_config_reader_corrupt_crc_no_publish() {
+        let mut corrupt = CONFIG;
+        corrupt[CONFIG_LEN - 1] ^= 1;
+        let first = [ACK, CONFIG_READ, 0, 0, CONFIG_LEN as u8, 0,
+            corrupt[0], corrupt[1], corrupt[2], corrupt[3]];
+        let second = [ACK, CONFIG_READ, 1, 0, corrupt[4]];
+        let mut staging = [0; CONFIG_LEN];
+        let mut output = [0; CONFIG_LEN];
+        let mut slots = [ChunkSlot::default(); 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert!(reader.push(&first) == Ok(ReadProgress::Pending));
+        assert!(reader.push(&second) == Err(super::ReadError::Config(crate::config::ConfigError::InvalidCrc)));
+        assert!(reader.completed().is_none());
+    }
 }
