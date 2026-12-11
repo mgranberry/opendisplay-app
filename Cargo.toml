@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/od-proto", "crates/od-crypto-rust", "crates/od-ota", "crates/od-imaging", "crates/od-host", "tools/od-specgen"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"

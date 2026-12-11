@@ -1,0 +1,4 @@
+[package]
+name = "od-ota"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,4 @@
+[package]
+name = "od-specgen"
+version.workspace = true
+edition.workspace = true

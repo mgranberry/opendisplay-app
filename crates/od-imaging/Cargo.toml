@@ -1,0 +1,4 @@
+[package]
+name = "od-imaging"
+version.workspace = true
+edition.workspace = true

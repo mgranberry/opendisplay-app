@@ -1,0 +1,3 @@
+//! Workspace crate; implementation will follow the architecture roadmap.
+#![no_std]
+#![forbid(unsafe_code)]

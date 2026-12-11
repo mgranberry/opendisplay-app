@@ -1,0 +1,6 @@
+[submodule "upstream/opendisplay-protocol"]
+	path = upstream/opendisplay-protocol
+	url = https://github.com/OpenDisplay/opendisplay-protocol.git
+[submodule "upstream/opendisplay.org"]
+	path = upstream/opendisplay.org
+	url = https://github.com/OpenDisplay/opendisplay.org.git
