@@ -24,17 +24,10 @@ pub fn config_crc(bytes_without_crc: &[u8]) -> Result<u16, ConfigError> {
     if bytes_without_crc.len() < 3 {
         return Err(ConfigError::Truncated);
     }
-    let mut crc = 0xffffu16;
+    let mut crc = CRC16_INITIAL;
     for (index, byte) in bytes_without_crc.iter().enumerate() {
         let value = if index < 2 { 0 } else { *byte };
-        crc ^= u16::from(value) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
+        crc = crc16_update(crc, value);
     }
     Ok(crc)
 }
@@ -193,17 +186,21 @@ impl<'a> PacketReader<'a> {
     }
 }
 
+const CRC16_INITIAL: u16 = 0xffff;
+const CRC16_POLYNOMIAL: u16 = 0x1021;
+
 fn crc16(input: &[u8]) -> u16 {
-    let mut crc = 0xffffu16;
-    for byte in input {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
+    input.iter().copied().fold(CRC16_INITIAL, crc16_update)
+}
+
+fn crc16_update(mut crc: u16, byte: u8) -> u16 {
+    crc ^= u16::from(byte) << 8;
+    for _ in 0..8 {
+        crc = if crc & 0x8000 != 0 {
+            (crc << 1) ^ CRC16_POLYNOMIAL
+        } else {
+            crc << 1
+        };
     }
     crc
 }
