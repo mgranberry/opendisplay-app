@@ -320,7 +320,10 @@ pub const fn config_crc_parts(version: u8, packets: &[u8]) -> u16 {
 
 /// CRC state after the zeroed length bytes and the format `version`.
 const fn outer_crc_prefix(version: u8) -> u16 {
-    crc16_update(crc16_update(crc16_update(CRC16_INITIAL, 0x00), 0x00), version)
+    crc16_update(
+        crc16_update(crc16_update(CRC16_INITIAL, 0x00), 0x00),
+        version,
+    )
 }
 
 /// Calculates the outer CRC of `bytes_without_crc` with `bytes[0..2]` treated as zero.

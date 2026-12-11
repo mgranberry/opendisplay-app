@@ -1,11 +1,11 @@
 use od_proto::config::{config_crc, decode_config, ConfigError};
-use od_proto::generated::tlv_schema::{ManufacturerData, PowerOption, SystemConfig};
 use od_proto::config::{
     crc16_ccitt_false, encode_config, DisplayLutWrite, FlexBuilder, FlexEnvelope,
 };
 use od_proto::generated::tlv_schema::{
     DisplayConfig, DisplayConfigMut, DisplayConfigRef, DisplayLut, SystemConfigRef,
 };
+use od_proto::generated::tlv_schema::{ManufacturerData, PowerOption, SystemConfig};
 
 #[test]
 fn upstream_crc_vectors_and_outer_length() {

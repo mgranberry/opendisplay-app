@@ -667,7 +667,14 @@ const ENVELOPE_LEN: usize =
 #[kani::proof]
 #[kani::unwind(12)]
 fn proof_outer_crc_zeroed_length_invariance_and_corruption() {
-    let packets = [0, OPAQUE_RECORD_ID, OPAQUE_BODY_LEN as u8, 0, kani::any(), kani::any()];
+    let packets = [
+        0,
+        OPAQUE_RECORD_ID,
+        OPAQUE_BODY_LEN as u8,
+        0,
+        kani::any(),
+        kani::any(),
+    ];
     let mut frame = [0; ENVELOPE_LEN];
     assert!(crate::config::encode_config(&packets, &mut frame) == Ok(ENVELOPE_LEN));
     assert!(FlexEnvelope::parse(&frame).is_ok());
@@ -819,7 +826,9 @@ fn proof_tlv_view_zero_copy_lookup() {
     packets[0] = seq;
     packets[1] = DisplayConfig::<()>::ID;
     packets[LEGACY_HEADER_LEN..].copy_from_slice(&body);
-    let found = TlvView::<FlexFraming>::new(&packets).iter_of::<DisplayConfigRef<'_>>().next();
+    let found = TlvView::<FlexFraming>::new(&packets)
+        .iter_of::<DisplayConfigRef<'_>>()
+        .next();
     match found {
         Some(Ok((number, record))) => {
             assert!(DisplayConfig::decode(&body).is_ok());
@@ -835,7 +844,8 @@ fn proof_tlv_view_zero_copy_lookup() {
 #[kani::unwind(130)]
 fn proof_flex_builder_sequence_and_order() {
     const TOTAL: usize = OUTER_HEADER_LEN
-        + LEGACY_HEADER_LEN + SYSTEM_CONFIG_BODY_LEN
+        + LEGACY_HEADER_LEN
+        + SYSTEM_CONFIG_BODY_LEN
         + 2 * (LEGACY_HEADER_LEN + DISPLAY_CONFIG_BODY_LEN)
         + OUTER_CRC_LEN;
     let mut storage = [0; TOTAL];
@@ -848,7 +858,11 @@ fn proof_flex_builder_sequence_and_order() {
     // A legacy record after a length-prefixed one is out of order.
     let mut small = [0; 64];
     let mut ordered = FlexBuilder::new(&mut small).unwrap();
-    let lut = DisplayLutWrite { instance_number: 0, lut_slot: 0, lut_bytes: &[] };
+    let lut = DisplayLutWrite {
+        instance_number: 0,
+        lut_slot: 0,
+        lut_bytes: &[],
+    };
     assert!(ordered.push(&lut) == Ok(0));
     assert!(ordered.push(&SystemConfig::zeroed()) == Err(ConfigError::InvalidPacketOrder));
 }

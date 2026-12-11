@@ -120,7 +120,11 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 }
                 writeln!(out, "}}\n")?;
 
-                let packet_mut = if masked_members.is_empty() { "" } else { "mut " };
+                let packet_mut = if masked_members.is_empty() {
+                    ""
+                } else {
+                    "mut "
+                };
                 // 3. Owned `[u8; N]` constructors (`decode`, `zeroed`, `symbolic`)
                 writeln!(
                     out,
@@ -196,7 +200,15 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                      \x20   }}"
                 )?;
                 for (field, _, width, _, kind) in &members {
-                    emit_getter(&mut out, &const_path, "self.as_bytes()", offset, field, *width, *kind)?;
+                    emit_getter(
+                        &mut out,
+                        &const_path,
+                        "self.as_bytes()",
+                        offset,
+                        field,
+                        *width,
+                        *kind,
+                    )?;
                 }
                 writeln!(out, "}}\n")?;
 
@@ -322,7 +334,15 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                      \x20   }}"
                 )?;
                 for (field, _, width, _, kind) in &members {
-                    emit_getter(&mut out, &const_path, "self.head", offset, field, *width, *kind)?;
+                    emit_getter(
+                        &mut out,
+                        &const_path,
+                        "self.head",
+                        offset,
+                        field,
+                        *width,
+                        *kind,
+                    )?;
                 }
                 writeln!(
                     out,
