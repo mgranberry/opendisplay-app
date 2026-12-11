@@ -11,7 +11,7 @@ This specification defines a cross-platform **OpenDisplay** sender, multiplexer,
 1. **Zero-C Pure Rust Wire Protocol (`od-proto`)**: `#![no_std]`, zero-allocation, zero-dependency Rust crate suitable for both host platforms and bare-metal `embassy-rs` firmware on **ESP32** (`esp-hal`) and **nRF52/nRF54** (`embassy-nrf`).
 2. **Mechanical Compliance with `opendisplay_protocol.h`**: An `xtask` pure-Rust specification compiler parses `opendisplay_protocol.h` and the `ble_proto` v1.6 TLV YAML schema directly as inert specification text, emitting strongly typed Rust wire constants, codecs, and Quint constants with a CI SHA-256 drift gate.
 3. **Formal Verification & 100% Test Coverage**: Verified via **Kani** bounded model checking, **Quint** temporal state-machine verification (with Informal Trace Format replay against Rust), mutation testing (`cargo-mutants`), and clean-room differential testing against `py-opendisplay`.
-4. **Mandatory Streaming Compression & Piped Write**: Pure-Rust 512-byte sliding-window zlib/DEFLATE encoder (`wbits = 9`, 1,088 B static RAM footprint) feeding the `0x0080`–`0x0082` sliding-window Selective-ACK (SACK) Pipe protocol, with automatic capability downgrade to `0x0070`/`0x0076`.
+4. **Pluggable Streaming Compression & Piped Write**: A caller-owned zlib encoder emitting a 512-byte-window stream feeds the `0x0080`–`0x0082` sliding-window Selective-ACK (SACK) Pipe protocol, with automatic capability downgrade to `0x0070`/`0x0076`. The protocol core defines the interface; backend selection and memory use stay outside it.
 5. **Dual Drawing Modes**: Supports both slice-backed `Framebuffer<'a>` rendering and zero-framebuffer pull-based `ScanlineSource` streaming for ultra-low-RAM MCUs.
 6. **Externalized Pure-Rust Cryptography**: Zero crypto primitives inside `od-proto`; injected via a clean `CryptoBackend` trait (with pure-Rust `RustCrypto`, hardware peripheral adapters for ESP32/nRF52, and an optional isolated C-ABI adapter crate if external HSMs are ever bridged).
 7. **Host Dithering & Android OS Deep Integration**: Uses `epaper-dithering-core` above the protocol layer for OKLab perceptual gamut mapping, paired with an Android `NotificationListenerService` rich-media compositor, an AIDL + `SharedMemory` IPC multiplexer with an interactive permission broker, native gallery playlists, and Google Images search/crop integration.
@@ -38,7 +38,7 @@ This specification defines a cross-platform **OpenDisplay** sender, multiplexer,
 │         od-proto (#![no_std], #![forbid(unsafe_code)], 0 deps, 0 C)        │
 │ • Generated opendisplay_protocol.h & ble_proto v1.6 TLV Wire Codecs        │
 │ • 0x0080–0x0082 Sliding-Window Pipe SACK & 0x0070/0x0076 Direct Fallback   │
-│ • Streaming 512B-Window DEFLATE Compressor (wbits=9, 1,088 B RAM)          │
+│ • Pluggable 512B-Window zlib Encoder Interface                             │
 │ • Dual Renderer: Framebuffer<'a> & ScanlineSource (0-FB streaming)         │
 │ • Externalized CryptoBackend Trait (Zero internal crypto)                  │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -94,10 +94,10 @@ Configuration writes use `ConfigWriter` over a CRC-validated serialized configur
 ### 4.2 Explicit Endianness & Context-Typed Decoding
 OpenDisplay mixes **big-endian** command headers (`[op_hi][op_lo]`) and `DirectWriteEnd` `ETag` (`[etag: 4 BE]`) with **little-endian** payload lengths, chunk indices, SACK bitmasks (`[mask: 4 LE]`), and TLV config structs. Rather than `#[repr(C, packed)]` casts, `od-proto` uses checked `WireReader<'a>` and `WireWriter<'a>` cursors and disambiguates responses via `ResponseDecoder::decode(expected_op: CommandOpcode, phase: SessionPhase, frame: &[u8])`.
 
-### 4.3 Mandatory 512-Byte Window Streaming Zlib Compressor
-Reference OpenDisplay firmware enforces streaming zlib decompression (`transmission_modes` bits 0 & 1) with a **512-byte sliding window (`wbits = 9`)** so low-RAM tags (`EFR32BG22`, `ESP32-C3/C6`) avoid 32 KB dictionaries.
-* `od_proto::compress::Deflate512Encoder` is a `#![no_std]` pure-Rust RFC 1950/1951 encoder emitting RFC 1950 header `CM = 8, CINFO = 1` ($2^{1+8} = 512$ B window), fixed/bitplane-tuned Huffman blocks over a 512-byte ring buffer + 128-entry 3-byte hash table (`[u16; 128]`), and big-endian Adler-32 trailer.
-* **Total Static RAM**: **1,088 bytes**, zero heap allocations.
+### 4.3 Pluggable 512-Byte Window Streaming Zlib Encoder
+Reference OpenDisplay firmware accepts streaming zlib decompression when either `transmission_modes` bit 0 or deprecated alias bit 1 is set. Receivers enforce a maximum **512-byte sliding window (`CINFO <= 1`)** so low-RAM tags (`EFR32BG22`, `ESP32-C3/C6`) avoid 32 KB dictionaries. The encoder policy is the exact 512-byte window (`CINFO = 1`).
+* `od_proto::compress::ZlibEncoder` is a caller-owned, allocation-free interface in the protocol core. Implementations emit complete RFC 1950 streams with `CM = 8, CINFO = 1`, no preset dictionary, RFC 1951 backward distances at most 512 bytes, and a big-endian Adler-32 trailer. The caller chooses input and output block sizes and owns the backend state.
+* `od_host::zlib::ZlibRsEncoder` is the provisional host backend, using zlib-rs 0.6.9 at compression level 6, `mem_level = 1`, and `window_bits = 9`. A host allocation probe measured 137,152 bytes for its encoder state (plus a 128-byte wrapper value). The adapter is a compatibility path; backend RAM is not part of the `od-proto` core budget, and a smaller implementation remains deferred.
 
 ### 4.4 Dual Drawing API (Framebuffered & Framebuffer-Free)
 
@@ -188,7 +188,7 @@ pub trait CryptoBackend {
 * **`proof_pipe_sack_mod256_window`**: Symbolically proves `acked_indexes(highest: u8, mask: u32, window_base: u32)` across `u8` wrap-around boundaries (`240..=270`, `500..=530`), ensuring `max_window <= 128` prevents epoch aliasing and advances `window_base` monotonically.
 * **`proof_config_chunk_roundtrip`**: Proves `ConfigWriter` emits exact 200-byte initial `0x0041` chunks whenever `len > 200`, and proves `ConfigReader` reconstructs `0x0040` payloads byte-for-byte under arbitrary chunk permutations and duplicates.
 * **`proof_tlv_unused_bits_zero_and_roundtrip`**: Proves every generated `ble_proto` v1.6 struct zeroes all unused/reserved bits upon encoding, validates CRC16, and round-trips losslessly.
-* **`proof_deflate512_rfc1950_compliance`**: Proves `Deflate512Encoder` never emits backward LZ77 distances `> 512`, never indexes outside `0..512`, emits `CINFO = 1`, and inflates bit-identically via a pure-Rust reference verifier.
+* **Encoder conformance proof**: Independently verify that `ZlibRsEncoder` emits `CINFO = 1`, never emits backward LZ77 distances `> 512`, and produces streams accepted by an independent inflater. Repeat these checks for any replacement backend; the `ZlibEncoder` interface does not itself prove backend behavior.
 
 **Current implementation evidence:** Kani 0.68.0 currently runs 50 harnesses covering decoder totality and aliases, cursor bounds, fixed and variable TLV round trips, generated packed-field masks, selected CRC mutations, and ConfigWriter's 199/200/201-byte boundaries and ACK/NACK state. ConfigReader's inductive out-of-order reconstruction proof remains open under OD-20. The Pipe SACK and DEFLATE properties above remain planned under OD-21; they are not in the current Kani harness set.
 
@@ -269,7 +269,7 @@ An Android `NotificationListenerService` extracts structured text and visual med
 
 ## 10. Phased Implementation Roadmap
 
-1. **Phase 1 — Pure-Rust Verified Core (`od-specgen` + `od-proto` + Proofs)**: Build the `opendisplay_protocol.h` & `ble_proto` v1.6 Rust codegen pipeline, `0x0080`–`0x0082` sliding-window SACK Pipe, `0x0070`/`0x0076` fallback, `Deflate512Encoder`, `ScanlineSource` / `Framebuffer`, `CryptoBackend`, Kani proof harnesses, Quint models + ITF trace runner, and `py-opendisplay` differential CI oracle. Validate on both a desktop CLI and a bare-metal `embassy-rs` ESP32/nRF52 target.
+1. **Phase 1 — Pure-Rust Verified Core (`od-specgen` + `od-proto` + Proofs)**: Build the `opendisplay_protocol.h` & `ble_proto` v1.6 Rust codegen pipeline, `0x0080`–`0x0082` sliding-window SACK Pipe, `0x0070`/`0x0076` fallback, the pluggable `ZlibEncoder` boundary, `ScanlineSource` / `Framebuffer`, `CryptoBackend`, Kani harnesses, Quint models + ITF trace runner, and `py-opendisplay` differential CI oracle. Validate on both a desktop CLI and a bare-metal `embassy-rs` ESP32/nRF52 target.
 2. **Phase 2 — Pure-Rust Imaging & Security (`od-crypto-rust`, `od-imaging`, `od-host`)**: Integrate `RustCrypto`, `epaper-dithering-core`, `cosmic-text` post-dither compositor, BLE + LAN mDNS transports, and FW 2.x/3.x auth/claiming.
 3. **Phase 3 — Cross-Platform Flutter Studio**: Wire `flutter_rust_bridge` v2 across Android, Desktop, WASM Web, and `--no-codesign` iOS; implement the Impeller paper-grain shader, Split-Curtain Dither Loupe, Flex TLV Workbench, gallery playlists, and Google Images search/crop studio.
 4. **Phase 4 — Android OS Multiplexer & Notification Relay**: Implement `IOpenDisplayService.aidl` + `SharedMemory` transport, Material 3 permission consent broker with per-app rate limits, and the `NotificationListenerService` rich-media coalescing compositor.

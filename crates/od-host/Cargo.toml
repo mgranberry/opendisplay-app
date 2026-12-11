@@ -2,3 +2,7 @@
 name = "od-host"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+od-proto = { path = "../od-proto" }
+zlib-rs = "=0.6.9"

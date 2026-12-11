@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod compress;
 pub mod config;
 pub mod config_read;
 pub mod generated;
