@@ -127,6 +127,10 @@ pub struct Framebuffer<'a> {
 }
 ```
 
+The framebuffer-free API pulls one complete row of palette indices at a time. The sender gives the source a scratch buffer whose length is the row width and asks it to fill that buffer for the requested plane and row. The source can render from drawing commands, sensor values, or another data source. The sender packs the indices into the display's wire format, feeds the packed bytes to the compressor, and passes the result to the transfer state machine. For dual-plane displays, request rows `0..height` for plane 0 before requesting rows for plane 1. The scratch buffer can be reused for every request.
+
+Before implementing the drawing path, evaluate a horizontal span API such as `render_span(plane, y, x_start, out_pixels)`, where `out_pixels.len()` defines the number of indices to pull. Spans can reduce scratch RAM on wide panels. The design would need to define how partial packed bytes carry across spans and how sources that dither across boundaries preserve output. Compare scratch RAM and packed-byte equivalence with whole-row rendering before changing the API. Whole rows are the current baseline.
+
 ### 4.5 Externalized Pure-Rust Cryptography Trait
 
 ```rust
