@@ -192,7 +192,7 @@ fn sender_window_enforces_each_negotiated_limit_and_hard_cap() {
 
     assert!(matches!(SackWindow::new(0, 1), Err(SackError::ZeroWindow)));
     assert!(matches!(
-        SackWindow::new(129, 1),
+        SackWindow::new(33, 1),
         Err(SackError::WindowTooLarge)
     ));
 }
@@ -270,27 +270,21 @@ fn stale_and_future_ack_indexes_do_not_retire_active_frames() {
 }
 
 #[test]
-fn future_highest_cannot_ack_mask_bits_at_the_128_frame_boundary() {
-    let mut window = SackWindow::new(128, 1_000).unwrap();
-    for _ in 0..3 {
-        let frames = reserve(&mut window, 128);
-        for chunk in frames.chunks(32) {
-            // The 128-frame batch is sent before its ACKs are applied; use the
-            // already reserved sequence values to acknowledge each 32-frame run.
-            let highest = chunk.last().unwrap().sequence();
-            let mask = (1u32 << (chunk.len() - 1)) - 1;
-            window.apply_sack(highest, mask, true).unwrap();
-        }
+fn future_highest_cannot_ack_active_mask_bits() {
+    let mut window = SackWindow::new(32, 1_000).unwrap();
+    for _ in 0..12 {
+        let frames = reserve(&mut window, 32);
+        let highest = frames.last().unwrap().sequence();
+        window.apply_sack(highest, 0x7fff_ffff, true).unwrap();
     }
     assert_eq!(window.window_base().logical(), 384);
-    reserve(&mut window, 128);
+    reserve(&mut window, 32);
 
-    // At base 384, highest_seen=0 ties at delta 128 and resolves as future 512.
-    // Its bit 0 would otherwise alias active frame 511.
-    let stale_alias = window.apply_sack(0, 1, true).unwrap();
-    assert_eq!(stale_alias.newly_acked, 0);
-    assert_eq!(stale_alias.window_base.logical(), 384);
-    assert_eq!(window.in_flight(), 128);
+    // Highest 416 is unsent; bit 0 would otherwise report active frame 415.
+    let future = window.apply_sack(160, 1, true).unwrap();
+    assert_eq!(future.newly_acked, 0);
+    assert_eq!(future.window_base.logical(), 384);
+    assert_eq!(window.in_flight(), 32);
 }
 
 #[test]
@@ -446,5 +440,5 @@ fn retry_budget_matches_pinned_python_policy() {
         Some(u32::MAX / 2 + 1)
     );
     assert_eq!(recommended_retry_budget(10, 0), None);
-    assert_eq!(recommended_retry_budget(10, 129), None);
+    assert_eq!(recommended_retry_budget(10, 33), None);
 }

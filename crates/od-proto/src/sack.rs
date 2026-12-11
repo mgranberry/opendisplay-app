@@ -5,8 +5,8 @@ use crate::generated::wire_constants as wire;
 /// Number of distinct PIPE DATA sequence values.
 /// Half the modulo-256 sequence space; the Python reference treats delta 128 as forward.
 const SEQUENCE_HALF_RANGE: u8 = 128;
-/// Largest sender window that can be resolved without modulo-256 epoch aliasing.
-pub const MAX_SACK_WINDOW: usize = SEQUENCE_HALF_RANGE as usize;
+/// PIPE START's pinned protocol ceiling for the negotiated window (1..=32).
+pub const MAX_SACK_WINDOW: usize = 32;
 const ACK_BITMAP_WORD_BITS: usize = u32::BITS as usize;
 /// Maximum number of active indices represented by the local sent/ACK bitmaps.
 const WINDOW_BITMAP_WORDS: usize = MAX_SACK_WINDOW / ACK_BITMAP_WORD_BITS;
@@ -267,7 +267,8 @@ pub struct SackUpdate {
 /// the transport must ensure any SACK whose true highest frame is `H` has been
 /// delivered or discarded. The same rule applies across transfers. Such an old SACK
 /// is indistinguishable from a current one once the sequence value is reused. The
-/// 128-frame cap resolves sequence values only within that half-range assumption.
+/// 32-frame negotiated cap lies within the modulo half-range, but does not add an
+/// epoch to the wire.
 pub struct SackWindow {
     window_base: u32,
     next_to_send: u32,
@@ -281,8 +282,7 @@ pub struct SackWindow {
 impl SackWindow {
     /// Start a transfer with the negotiated active-window size and resend budget.
     ///
-    /// `window_limit` must be in `1..=128`. The protocol header currently limits
-    /// PIPE negotiation to 32; 128 is the modulo-sequence unambiguity ceiling.
+    /// `window_limit` must be in `1..=32`, matching PIPE START negotiation.
     pub fn new(window_limit: u8, retry_budget: u32) -> Result<Self, SackError> {
         if window_limit == 0 {
             return Err(SackError::ZeroWindow);
@@ -361,8 +361,8 @@ impl SackWindow {
         // A SACK whose implicit highest frame is in the active range may update
         // ACK state. A stale highest may age retransmit spacing for an already
         // proven hole, as the Python sender does, but cannot acknowledge frames.
-        // A future highest is rejected entirely so it cannot smuggle an active
-        // mask bit through the modulo-128 ambiguity boundary.
+        // A future highest is rejected entirely so its older mask bits cannot
+        // acknowledge frames from the current active window.
         let highest_logical = resolve_highest(highest_seen, self.window_base);
         match highest_logical {
             LogicalIndex::BeforeZero => {}
