@@ -1,3 +1,6 @@
+# Backwards compatibility
+- Wire format backwards compatibility should be maintained, but there are no external users of this library or application at the moment and backwards compatibility SHOULD NOT be a goal until a public-facing 0.5 release is made.
+
 # Readability in OpenDisplay
 
 - Use the protocol's terms for commands, fields, statuses, and phases. Name wire values when the reader would otherwise need to look up a number. Use the generated constants in production code when they express the correct meaning. When a byte means different things in different contexts, name it for its meaning in that context. For example, `0xFE` can mean authentication required or frame too large, depending on the response envelope.
@@ -6,7 +9,7 @@
 - Look for existing helpers before adding protocol logic. Keep each shared algorithm or wire rule in one place, including CRC arithmetic, framing, and schema-derived offsets. Keep each caller's input rules visible, such as zeroing the outer config length for CRC while hashing LUT bytes as stored. Independent test vectors and proof expectations are intentional checks against shared mistakes.
 - Make generated Rust readable too. Emit named field offsets and masks from the schema and reuse them in handwritten validators where practical. Edit the generator under `tools/od-specgen`, regenerate with `cargo xtask sync-spec`, and verify with `cargo xtask sync-spec --check`. Review the generated diff alongside the generator change.
 - Make proof intent readable at the assertion. Name lengths, masks, fixture fields, and capacity bounds. Keep expected wire values independent of the production constants or logic they verify so a shared mistake cannot make the proof pass. Preserve symbolic coverage and check reachability when restructuring a harness.
-- Preserve the allocation-free, dependency-free `no_std` protocol core. Prefer compile-time names and checked slices. When checking efficiency, distinguish generated source size, compiled code size, and measured runtime. For OD-20, keep Kani runs within the requested 30-second wall-clock limit.
+- Preserve the allocation-free, dependency-free `no_std` protocol core. Prefer compile-time names and checked slices. When checking efficiency, distinguish generated source size, compiled code size, and measured runtime.
 
 ## Task history in commits
 
@@ -14,3 +17,8 @@
 - When implementation or reference comparison reveals a real OpenDisplay protocol defect, ambiguity, or cross-implementation inconsistency, record it in the Obsidian note `~/SyncThing/SyncThinged/Personal/OpenDisplayApp/OpenDisplay Protocol Issues.md` for upstream maintainers. Include reproducible wire evidence and a suggested protocol clarification/fix. This note tracks upstream protocol issues only; do not put bugs or omissions in this app/project there. Keep task-local implementation findings in the task card.
 - Keep task notes and board status in sync with the committed work. Refer to the stable task identifier so a reader can find the task even when a commit hash changes.
 - Commit messages explain changes at the commit level. Use `git log` alongside `git blame` to read the task context for a line.
+
+## Proofs
+
+- Keep every individual Kani proof under 30 seconds and the complete proof suite under 3 minutes.
+- Prefer Kani inductive proofs to exhaustive tests while keeping covered surface complete.  Estabilish a base case, transition steps, and boundaries.  Being thoughtful about the structure of proofs leads to faster execution and better structure of code to be tested.

@@ -185,6 +185,8 @@ pub trait CryptoBackend {
 * **`proof_tlv_unused_bits_zero_and_roundtrip`**: Proves every generated `ble_proto` v1.6 struct zeroes all unused/reserved bits upon encoding, validates CRC16, and round-trips losslessly.
 * **`proof_deflate512_rfc1950_compliance`**: Proves `Deflate512Encoder` never emits backward LZ77 distances `> 512`, never indexes outside `0..512`, emits `CINFO = 1`, and inflates bit-identically via a pure-Rust reference verifier.
 
+**Current implementation evidence:** Kani 0.68.0 currently runs 50 harnesses covering decoder totality and aliases, cursor bounds, fixed and variable TLV round trips, generated packed-field masks, selected CRC mutations, and ConfigWriter's 199/200/201-byte boundaries and ACK/NACK state. ConfigReader's inductive out-of-order reconstruction proof remains open under OD-20. The Pipe SACK and DEFLATE properties above remain planned under OD-21; they are not in the current Kani harness set.
+
 ### 6.2 Quint Specification & ITF Trace Replay (`specs/opendisplay.qnt`)
 * **Modeled Adversaries**: Packet loss, notification reordering (BlueZ/Android Binder signal reordering), `ETag` invalidation from concurrent writers, mid-transfer `0xFE` session expiration, and `{FF FF}`/`{FF 70}` legacy fallback negotiation.
 * **Verified Temporal/Safety Invariants (`apalache-mc`)**:

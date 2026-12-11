@@ -214,3 +214,150 @@ impl<'a> ConfigReader<'a> {
         Ok(ReadProgress::Pending)
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::{ChunkSlot, ConfigReader, ReadProgress, State};
+
+    // The smallest valid outer config (length 5, version 1, no packets) split
+    // 4 + 1 bytes. A small config keeps the CRC and copy loops short; chunk
+    // sizes are not tied to the wire maximum, so two chunks still exercise every
+    // transition.
+    const CONFIG_LEN: usize = 5;
+    const FIRST_CHUNK_DATA_LEN: usize = 4;
+    const FIRST_CHUNK_FRAME_LEN: usize = 10;
+    const ACK: u8 = 0x00;
+    const CONFIG_READ: u8 = 0x40;
+    const CHUNK_ZERO: usize = 0;
+    const CHUNK_ONE: usize = 1;
+
+    // Outer length 5, version 1, and the CRC-16/CCITT-FALSE of [0, 0, 1],
+    // 0xdcbd, taken from the upstream vector rather than computed here.
+    const CONFIG: [u8; CONFIG_LEN] = [CONFIG_LEN as u8, 0, 1, 0xbd, 0xdc];
+
+    // Responses include the response status/opcode header and chunk metadata.
+    const CHUNK_ZERO_FRAME: [u8; FIRST_CHUNK_FRAME_LEN] = {
+        let mut frame = [0; FIRST_CHUNK_FRAME_LEN];
+        frame[0] = ACK;
+        frame[1] = CONFIG_READ;
+        frame[2] = 0;
+        frame[3] = 0;
+        frame[4] = CONFIG_LEN as u8;
+        frame[5] = 0;
+        let mut index = 0;
+        while index < FIRST_CHUNK_DATA_LEN {
+            frame[6 + index] = CONFIG[index];
+            index += 1;
+        }
+        frame
+    };
+    const CHUNK_ONE_FRAME: [u8; 5] = [ACK, CONFIG_READ, 1, 0, CONFIG[CONFIG_LEN - 1]];
+
+    /// State relation for this two-chunk trace: accepted slot ranges partition
+    /// exactly `0..received` and contain their indexed pieces of CONFIG.
+    fn reader_invariant(reader: &ConfigReader<'_>, accepted_mask: u8, probe: usize) -> bool {
+        const CHUNK_ZERO_BIT: u8 = 1;
+        const CHUNK_ONE_BIT: u8 = 2;
+        let has_zero = accepted_mask & CHUNK_ZERO_BIT != 0;
+        let has_one = accepted_mask & CHUNK_ONE_BIT != 0;
+        let expected_received = usize::from(has_zero) * FIRST_CHUNK_DATA_LEN
+            + usize::from(has_one) * (CONFIG_LEN - FIRST_CHUNK_DATA_LEN);
+        if reader.received != expected_received
+            || reader.total != if has_zero { Some(CONFIG_LEN) } else { None }
+            || reader.slots.len() != 2
+        {
+            return false;
+        }
+        if reader.state
+            != if accepted_mask == 0b11 {
+                State::Complete
+            } else {
+                State::Receiving
+            }
+        {
+            return false;
+        }
+
+        let slot_zero = reader.slots[CHUNK_ZERO];
+        let slot_one = reader.slots[CHUNK_ONE];
+        if has_zero {
+            let expected_start = usize::from(has_one);
+            let actual_start = usize::from(slot_zero.start);
+            if usize::from(slot_zero.len) != FIRST_CHUNK_DATA_LEN
+                || actual_start != expected_start
+                || actual_start + FIRST_CHUNK_DATA_LEN > reader.received
+            {
+                return false;
+            }
+            if probe < FIRST_CHUNK_DATA_LEN && reader.staging[actual_start + probe] != CONFIG[probe]
+            {
+                return false;
+            }
+        } else if slot_zero != ChunkSlot::default() {
+            return false;
+        }
+
+        if has_one {
+            let expected_start = if has_zero { FIRST_CHUNK_DATA_LEN } else { 0 };
+            let actual_start = usize::from(slot_one.start);
+            if slot_one.len != 1
+                || actual_start != expected_start
+                || actual_start >= reader.received
+                || reader.staging[actual_start] != CONFIG[CONFIG_LEN - 1]
+            {
+                return false;
+            }
+        } else if slot_one != ChunkSlot::default() {
+            return false;
+        }
+
+        match reader.completed() {
+            Some(completed) => {
+                accepted_mask == 0b11
+                    && completed.len() == CONFIG_LEN
+                    && completed[probe] == CONFIG[probe]
+            }
+            None => accepted_mask != 0b11,
+        }
+    }
+
+    /// One arrival order: `first` then a duplicate of `first`, then `second`.
+    /// A separate harness per order keeps each proof small; the shared
+    /// invariant holds before and after every transition.
+    macro_rules! two_chunk_order_proof {
+        ($harness:ident, $first_frame:ident, $first_mask:expr, $second_frame:ident, $first_progress:expr) => {
+            #[kani::proof]
+            #[kani::unwind(12)]
+            fn $harness() {
+                let mut staging = [0; CONFIG_LEN];
+                let mut output = [0; CONFIG_LEN];
+                let mut slots = [ChunkSlot::default(); 2];
+                let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+                let probe: usize = kani::any();
+                kani::assume(probe < CONFIG_LEN);
+                assert!(reader_invariant(&reader, 0, probe));
+                assert!(reader.push(&$first_frame) == Ok($first_progress));
+                assert!(reader_invariant(&reader, $first_mask, probe));
+                assert!(reader.push(&$first_frame) == Ok(ReadProgress::Duplicate));
+                assert!(reader_invariant(&reader, $first_mask, probe));
+                assert!(reader.push(&$second_frame) == Ok(ReadProgress::Complete));
+                assert!(reader.completed() == Some(&CONFIG[..]));
+            }
+        };
+    }
+
+    two_chunk_order_proof!(
+        proof_config_reader_chunk_zero_first,
+        CHUNK_ZERO_FRAME,
+        0b01,
+        CHUNK_ONE_FRAME,
+        ReadProgress::Pending
+    );
+    two_chunk_order_proof!(
+        proof_config_reader_chunk_one_first,
+        CHUNK_ONE_FRAME,
+        0b10,
+        CHUNK_ZERO_FRAME,
+        ReadProgress::Pending
+    );
+}

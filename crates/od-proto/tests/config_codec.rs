@@ -1,5 +1,11 @@
 use od_proto::config::{config_crc, decode_config, ConfigError};
 use od_proto::generated::tlv_schema::{ManufacturerData, PowerOption, SystemConfig};
+use od_proto::config::{
+    crc16_ccitt_false, encode_config, DisplayLutWrite, FlexBuilder, FlexEnvelope,
+};
+use od_proto::generated::tlv_schema::{
+    DisplayConfig, DisplayConfigMut, DisplayConfigRef, DisplayLut, SystemConfigRef,
+};
 
 #[test]
 fn upstream_crc_vectors_and_outer_length() {
@@ -170,12 +176,12 @@ fn config_encoding_and_write_limit_boundaries() {
 #[test]
 fn new_config_requires_extended_records_last_but_reads_keep_legacy_compatibility() {
     use od_proto::config::{encode_config, ConfigError, ConfigWriter};
-    let mut system_body = [0; SystemConfig::HEAD_LEN];
+    let mut system_body = [0; SystemConfig::<()>::HEAD_LEN];
     SystemConfig::zeroed().encode(&mut system_body).unwrap();
-    let mut packets = std::vec![0, SystemConfig::ID];
+    let mut packets = std::vec![0, SystemConfig::<()>::ID];
     packets.extend_from_slice(&system_body);
     packets.extend_from_slice(&[0, 0x80, 0, 0]);
-    packets.extend_from_slice(&[0, SystemConfig::ID]);
+    packets.extend_from_slice(&[0, SystemConfig::<()>::ID]);
     packets.extend_from_slice(&system_body);
     let mut output = std::vec![0; 128];
     assert_eq!(
@@ -200,8 +206,8 @@ fn new_config_requires_extended_records_last_but_reads_keep_legacy_compatibility
 fn fixed_body_roundtrip_and_checked_buffer() {
     let mut power = PowerOption::zeroed();
     power.set_battery_capacity_mah(0x123456).unwrap();
-    let mut body = [0; PowerOption::HEAD_LEN];
-    assert_eq!(power.encode(&mut body), Ok(PowerOption::HEAD_LEN));
+    let mut body = [0; PowerOption::<()>::HEAD_LEN];
+    assert_eq!(power.encode(&mut body), Ok(PowerOption::<()>::HEAD_LEN));
     assert_eq!(&body[1..4], &[0x56, 0x34, 0x12]);
     assert_eq!(PowerOption::decode(&body), Ok(power));
     assert_eq!(
@@ -213,11 +219,11 @@ fn fixed_body_roundtrip_and_checked_buffer() {
         Err(ConfigError::InvalidBody)
     );
     assert_eq!(
-        SystemConfig::decode(&[0; SystemConfig::HEAD_LEN]),
+        SystemConfig::decode(&[0; SystemConfig::<()>::HEAD_LEN]),
         Ok(SystemConfig::zeroed())
     );
     assert_eq!(
-        ManufacturerData::decode(&[0; ManufacturerData::HEAD_LEN]),
+        ManufacturerData::decode(&[0; ManufacturerData::<()>::HEAD_LEN]),
         Ok(ManufacturerData::zeroed())
     );
 }
@@ -265,13 +271,13 @@ fn calibration_and_lut_tail_validation() {
 
 #[test]
 fn packed_bits_and_reserved_bytes() {
-    let mut bytes = [0; SystemConfig::HEAD_LEN];
+    let mut bytes = [0; SystemConfig::<()>::HEAD_LEN];
     bytes[2] = 0b101;
     bytes[5] = 0x97;
     let mut packet = SystemConfig::decode(&bytes).unwrap();
     assert_eq!(packet.communication_modes(), 0b101);
     packet.set_ic_type(0x1234);
-    let mut out = [0; SystemConfig::HEAD_LEN];
+    let mut out = [0; SystemConfig::<()>::HEAD_LEN];
     packet.encode(&mut out).unwrap();
     assert_eq!(out[5], 0x97);
     assert_eq!(&out[..3], &[0x34, 0x12, 0b101]);
@@ -294,4 +300,179 @@ fn extended_reserved_bits_are_checked() {
     );
     assert!(ActionTable::decode(&[6, 0, 0, 0, 1, 0]).is_ok());
     assert!(ActionTable::decode(&[6, 0, 0, 0, 1, 0, 0xaa]).is_ok());
+}
+
+// --- Flex builder, envelope and TLV view -------------------------------------
+
+const LUT_BYTES: [u8; 5] = [0x10, 0x20, 0x30, 0x40, 0x50];
+const LUT_INSTANCE: u8 = 3;
+const LUT_SLOT: u8 = 0x01;
+/// Wire ID of DisplayLut and the first ID that uses a `u16` length prefix.
+const LUT_ID: u8 = 0xaf;
+/// Wire offset of the inner CRC16 inside a DisplayLut body, after instance and slot.
+const LUT_CRC_BODY_OFFSET: usize = 2;
+const LEGACY_HEADER_LEN: usize = 2;
+const EXTENDED_HEADER_LEN: usize = 4;
+const OUTER_HEADER_LEN: usize = 3;
+
+fn build_sample(storage: &mut [u8]) -> &[u8] {
+    let mut display = DisplayConfig::zeroed();
+    display.set_instance_number(0);
+    let mut builder = FlexBuilder::new(storage).unwrap();
+    assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
+    assert_eq!(builder.push(&display), Ok(1));
+    let lut = DisplayLutWrite {
+        instance_number: LUT_INSTANCE,
+        lut_slot: LUT_SLOT,
+        lut_bytes: &LUT_BYTES,
+    };
+    assert_eq!(builder.push(&lut), Ok(2));
+    builder.finish().unwrap()
+}
+
+#[test]
+fn builder_output_parses_and_views_zero_copy() {
+    let mut storage = [0u8; 400];
+    let bytes = build_sample(&mut storage);
+    let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
+    assert_eq!(envelope.raw(), bytes);
+    assert_eq!(
+        envelope.stored_crc(),
+        u16::from_le_bytes([bytes[bytes.len() - 2], bytes[bytes.len() - 1]])
+    );
+    let view = envelope.tlvs();
+    let system = view.get::<SystemConfigRef<'_>>().unwrap().unwrap();
+    assert_eq!(system.as_bytes(), &[0; 22]);
+    let displays: std::vec::Vec<_> = view
+        .iter_of::<DisplayConfigRef<'_>>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(displays.len(), 1);
+    assert_eq!(displays[0].0, 1);
+    let luts: std::vec::Vec<_> = view
+        .iter_of::<DisplayLut<'_>>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(luts.len(), 1);
+    assert_eq!(luts[0].0, 2);
+    assert_eq!(luts[0].1.tail(), &LUT_BYTES);
+    assert_eq!(luts[0].1.instance_number(), LUT_INSTANCE);
+}
+
+#[test]
+fn builder_matches_batch_encoder() {
+    let mut storage = [0u8; 400];
+    let built = build_sample(&mut storage).to_vec();
+    let packets = &built[OUTER_HEADER_LEN..built.len() - 2];
+    let mut batch = [0u8; 400];
+    let len = encode_config(packets, &mut batch).unwrap();
+    assert_eq!(&batch[..len], &built[..]);
+}
+
+#[test]
+fn outer_and_inner_crc_corruption() {
+    let mut storage = [0u8; 400];
+    let good = build_sample(&mut storage).to_vec();
+
+    let mut outer = good.clone();
+    outer[OUTER_HEADER_LEN + LEGACY_HEADER_LEN] ^= 1;
+    assert_eq!(FlexEnvelope::parse(&outer), Err(ConfigError::InvalidCrc));
+
+    // Corrupt a LUT byte, then restamp the outer CRC so only the inner CRC is wrong.
+    let mut inner = good.clone();
+    let last_payload = inner.len() - 2 - 1;
+    inner[last_payload] ^= 1;
+    let crc = config_crc(&inner[..inner.len() - 2]).unwrap();
+    let crc_at = inner.len() - 2;
+    inner[crc_at..].copy_from_slice(&crc.to_le_bytes());
+    assert!(FlexEnvelope::parse(&inner).is_ok());
+    assert_eq!(
+        FlexEnvelope::parse_validated(&inner),
+        Err(ConfigError::InvalidBody)
+    );
+
+    // The stamped inner CRC covers only the LUT bytes.
+    let lut_record_start = good.len() - 2 - (EXTENDED_HEADER_LEN + 4 + LUT_BYTES.len());
+    let crc_offset = lut_record_start + EXTENDED_HEADER_LEN + LUT_CRC_BODY_OFFSET;
+    assert_eq!(good[lut_record_start + 1], LUT_ID);
+    assert_eq!(
+        &good[crc_offset..crc_offset + 2],
+        &crc16_ccitt_false(&LUT_BYTES).to_le_bytes()
+    );
+}
+
+#[test]
+fn zeroed_and_mismatched_length_header() {
+    let mut storage = [0u8; 400];
+    let mut bytes = build_sample(&mut storage).to_vec();
+    bytes[..2].copy_from_slice(&0u16.to_le_bytes());
+    assert!(decode_config(&bytes).is_ok());
+    let wrong = (bytes.len() as u16 + 1).to_le_bytes();
+    bytes[..2].copy_from_slice(&wrong);
+    assert_eq!(decode_config(&bytes), Err(ConfigError::InvalidLength));
+}
+
+#[test]
+fn in_place_mutation_then_push() {
+    let mut raw = [0u8; 46];
+    let mut view = DisplayConfigMut::zeroed_in(&mut raw);
+    view.set_instance_number(7);
+    let mut storage = [0u8; 100];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    builder.push(&view).unwrap();
+    let bytes = builder.finish().unwrap();
+    let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
+    let (_, display) = envelope
+        .tlvs()
+        .iter_of::<DisplayConfigRef<'_>>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(display.instance_number(), 7);
+}
+
+#[test]
+fn ordering_rejected_and_burned_ids_skipped() {
+    let mut storage = [0u8; 400];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let lut = DisplayLutWrite {
+        instance_number: 0,
+        lut_slot: 0,
+        lut_bytes: &LUT_BYTES,
+    };
+    builder.push(&lut).unwrap();
+    assert_eq!(
+        builder.push(&SystemConfig::zeroed()),
+        Err(ConfigError::InvalidPacketOrder)
+    );
+
+    // A burned legacy ID (0x2e, 157-byte body) is skipped by typed lookups.
+    const BURNED_ID: u8 = 0x2e;
+    const BURNED_BODY_LEN: usize = 157;
+    let mut packets = std::vec![0, BURNED_ID];
+    packets.extend(std::iter::repeat(0).take(BURNED_BODY_LEN));
+    packets.extend([1, SystemConfig::<()>::ID]);
+    packets.extend([0; 22]);
+    let mut out = [0u8; 300];
+    let len = encode_config(&packets, &mut out).unwrap();
+    let envelope = FlexEnvelope::parse_validated(&out[..len]).unwrap();
+    let (number, _) = envelope
+        .tlvs()
+        .iter_of::<SystemConfigRef<'_>>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(number, 1);
+}
+
+#[test]
+fn display_lut_write_rejects_reserved_slot_bits() {
+    let mut storage = [0u8; 100];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let lut = DisplayLutWrite {
+        instance_number: 0,
+        lut_slot: 0x70,
+        lut_bytes: &LUT_BYTES,
+    };
+    assert_eq!(builder.push(&lut), Err(ConfigError::ReservedBits));
 }
