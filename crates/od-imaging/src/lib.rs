@@ -1,6 +1,10 @@
 //! Allocation-free framebuffer packing for OpenDisplay palette indices.
 #![forbid(unsafe_code)]
 
+mod layout;
+use layout::pack_plane_by;
+pub use layout::{pack_plane, resolve_layout, FrameGeometry, FrameLayout, FrameLayoutError};
+
 /// Pixel packing used by the supported OpenDisplay panel color schemes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -106,6 +110,77 @@ impl<'a> Framebuffer<'a> {
     }
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         self.buf
+    }
+
+    /// Write this framebuffer through the configured panel layout into caller-owned storage.
+    /// The input framebuffer remains unchanged; plane transforms and concatenation are shared
+    /// with scanline producers through [`pack_plane`].
+    pub fn pack_layout(
+        &self,
+        layout: FrameLayout,
+        output: &mut [u8],
+    ) -> Result<usize, FrameLayoutError> {
+        let width = usize::from(self.width);
+        let height = usize::from(self.height);
+        let planes = self.scheme.planes();
+        let (bits, white) = match self.scheme {
+            ColorScheme::Mono1Bpp => (1, 1),
+            ColorScheme::BwrDualPlane | ColorScheme::BwyDualPlane | ColorScheme::Gray4Bpp2 => {
+                (1, 1)
+            }
+            ColorScheme::Bwry2Bpp => (2, 1),
+            ColorScheme::Spectra6Nibble => (4, 1),
+            ColorScheme::Gray16Bpp4 => (4, 15),
+        };
+        let geometry = resolve_layout(layout, bits, width, height, planes)?;
+        let required = geometry
+            .plane_bytes
+            .checked_mul(planes)
+            .ok_or(FrameLayoutError::SizeOverflow)?;
+        if output.len() < required {
+            return Err(FrameLayoutError::BufferTooSmall {
+                required,
+                available: output.len(),
+            });
+        }
+        let source_row_bytes = self.row_bytes;
+        let source_plane_bytes = self.plane_bytes;
+        for plane in 0..planes {
+            let packed_plane =
+                &self.buf[plane * source_plane_bytes..(plane + 1) * source_plane_bytes];
+            let output_plane =
+                &mut output[plane * geometry.plane_bytes..(plane + 1) * geometry.plane_bytes];
+            pack_plane_by(
+                width * height,
+                width,
+                height,
+                bits,
+                layout,
+                (white >> plane) & ((1 << bits) - 1),
+                plane,
+                planes,
+                output_plane,
+                |i| {
+                    let y = i / width;
+                    let x = i % width;
+                    match self.scheme {
+                        ColorScheme::Mono1Bpp
+                        | ColorScheme::BwrDualPlane
+                        | ColorScheme::BwyDualPlane
+                        | ColorScheme::Gray4Bpp2 => {
+                            (packed_plane[y * source_row_bytes + x / 8] >> (7 - x % 8)) & 1
+                        }
+                        ColorScheme::Bwry2Bpp => {
+                            (packed_plane[y * source_row_bytes + x / 4] >> (6 - 2 * (x % 4))) & 3
+                        }
+                        ColorScheme::Spectra6Nibble | ColorScheme::Gray16Bpp4 => {
+                            (packed_plane[y * source_row_bytes + x / 2] >> (4 - 4 * (x % 2))) & 0x0f
+                        }
+                    }
+                },
+            )?;
+        }
+        Ok(required)
     }
 
     pub fn set_pixel(&mut self, x: u16, y: u16, index: u8) -> Result<(), FramebufferError> {
@@ -286,5 +361,109 @@ mod tests {
             ColorScheme::Mono1Bpp.required_len(0, 2),
             Err(FramebufferError::ZeroDimension)
         );
+    }
+
+    #[test]
+    fn framebuffer_layout_matches_direct_plane_packing() {
+        let pixels = [1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0, 1];
+        let layout = FrameLayout {
+            frame_scan: 2 | 4 | 8,
+            plane_invert: 1,
+            ..FrameLayout::default()
+        };
+        let mut storage = [0; 2];
+        let mut framebuffer = Framebuffer::new(&mut storage, 8, 2, ColorScheme::Mono1Bpp).unwrap();
+        for (i, pixel) in pixels.iter().copied().enumerate() {
+            framebuffer
+                .set_pixel((i % 8) as u16, (i / 8) as u16, pixel)
+                .unwrap();
+        }
+        let mut expected = [0; 2];
+        pack_plane(&pixels, 8, 2, 1, layout, 1, 0, 1, &mut expected).unwrap();
+        let mut actual = [0; 2];
+        assert_eq!(framebuffer.pack_layout(layout, &mut actual), Ok(2));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn identity_layout_preserves_every_scheme_and_plane() {
+        let schemes = [
+            ColorScheme::Mono1Bpp,
+            ColorScheme::BwrDualPlane,
+            ColorScheme::BwyDualPlane,
+            ColorScheme::Bwry2Bpp,
+            ColorScheme::Spectra6Nibble,
+            ColorScheme::Gray4Bpp2,
+            ColorScheme::Gray16Bpp4,
+        ];
+        for scheme in schemes {
+            let required = scheme.required_len(5, 3).unwrap();
+            let mut storage = [0; 64];
+            let mut frame = Framebuffer::new(&mut storage[..required], 5, 3, scheme).unwrap();
+            let max = match scheme {
+                ColorScheme::Mono1Bpp => 2,
+                ColorScheme::BwrDualPlane
+                | ColorScheme::BwyDualPlane
+                | ColorScheme::Bwry2Bpp
+                | ColorScheme::Gray4Bpp2 => 4,
+                ColorScheme::Spectra6Nibble => 6,
+                ColorScheme::Gray16Bpp4 => 16,
+            };
+            for y in 0..3 {
+                for x in 0..5 {
+                    frame.set_pixel(x, y, ((x + y * 5) % max) as u8).unwrap();
+                }
+            }
+            let expected = frame.as_bytes().to_vec();
+            let mut packed = [0; 64];
+            assert_eq!(
+                frame.pack_layout(FrameLayout::default(), &mut packed),
+                Ok(required)
+            );
+            assert_eq!(&packed[..required], expected);
+        }
+    }
+
+    #[test]
+    fn invalid_layout_and_short_output_leave_storage_unchanged() {
+        let codes = [0, 1, 2, 3];
+        let invalid = FrameLayout {
+            frame_split: 1,
+            part_width: 1,
+            part_stride: 1,
+            ..FrameLayout::default()
+        };
+        let mut output = [0xa5; 4];
+        assert!(pack_plane(&codes, 4, 1, 2, invalid, 1, 0, 1, &mut output).is_err());
+        assert_eq!(output, [0xa5; 4]);
+
+        let mut short = [0x5a; 1];
+        let two_rows = [0, 1, 2, 3, 0, 1, 2, 3];
+        assert!(matches!(
+            pack_plane(
+                &two_rows,
+                4,
+                2,
+                2,
+                FrameLayout::default(),
+                1,
+                0,
+                1,
+                &mut short
+            ),
+            Err(FrameLayoutError::BufferTooSmall { .. })
+        ));
+        assert_eq!(short, [0x5a]);
+
+        let nibble_halves = FrameLayout {
+            frame_split: 1,
+            part_width: 2,
+            part_stride: 2,
+            pixel_pack: 1,
+            ..FrameLayout::default()
+        };
+        let mut untouched = [0x33; 2];
+        assert!(pack_plane(&codes, 4, 1, 2, nibble_halves, 1, 0, 1, &mut untouched).is_err());
+        assert_eq!(untouched, [0x33; 2]);
     }
 }
