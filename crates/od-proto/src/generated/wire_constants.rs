@@ -268,3 +268,5 @@ pub const SPI_RAW_SUB_DATA: u32 = 2;
 pub const SPI_RAW_SUB_DATA_NOACK: u32 = 6;
 pub const SPI_RAW_SUB_OPEN: u32 = 0;
 pub const SPI_RAW_SUB_RESET: u32 = 4;
+pub const OD_LAN_MDNS_SERVICE: &str = "_opendisplay._tcp";
+pub const OD_PROTOCOL_VERSION_STR: &str = "2.9";
