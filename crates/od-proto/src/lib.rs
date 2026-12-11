@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod config_read;
 pub mod generated;
 pub mod identity;
 pub mod response;
