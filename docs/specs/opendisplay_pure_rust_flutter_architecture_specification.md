@@ -257,10 +257,12 @@ An Android `NotificationListenerService` extracts structured text and visual med
 ## 10. Phased Implementation Roadmap
 
 1. **Phase 1 — Pure-Rust Verified Core (`od-specgen` + `od-proto` + Proofs)**: Build the `opendisplay_protocol.h` & `ble_proto` v1.6 Rust codegen pipeline, `0x0080`–`0x0082` sliding-window SACK Pipe, `0x0070`/`0x0076` fallback, `Deflate512Encoder`, `ScanlineSource` / `Framebuffer`, `CryptoBackend`, Kani proof harnesses, Quint models + ITF trace runner, and `py-opendisplay` differential CI oracle. Validate on both a desktop CLI and a bare-metal `embassy-rs` ESP32/nRF52 target.
-2. **Phase 2 — Pure-Rust Imaging, Security & OTA (`od-crypto-rust`, `od-imaging`, `od-ota`, `od-host`)**: Integrate `RustCrypto`, `epaper-dithering-core`, `cosmic-text` post-dither compositor, BLE + LAN mDNS transports, FW 2.x/3.x auth/claiming, and MCUboot/Silabs/ESP32/Legacy DFU updaters with automatic TLV config backup/restore.
+2. **Phase 2 — Pure-Rust Imaging & Security (`od-crypto-rust`, `od-imaging`, `od-host`)**: Integrate `RustCrypto`, `epaper-dithering-core`, `cosmic-text` post-dither compositor, BLE + LAN mDNS transports, and FW 2.x/3.x auth/claiming.
 3. **Phase 3 — Cross-Platform Flutter Studio**: Wire `flutter_rust_bridge` v2 across Android, Desktop, WASM Web, and `--no-codesign` iOS; implement the Impeller paper-grain shader, Split-Curtain Dither Loupe, Flex TLV Workbench, gallery playlists, and Google Images search/crop studio.
 4. **Phase 4 — Android OS Multiplexer & Notification Relay**: Implement `IOpenDisplayService.aidl` + `SharedMemory` transport, Material 3 permission consent broker with per-app rate limits, and the `NotificationListenerService` rich-media coalescing compositor.
 5. **Phase 5 — Remote Android Tag Bridge**: Run virtual tags in a self-hostable backend. Let unmodified OpenDisplay clients send images over standard BLE or TCP, and let the Android app sync committed virtual frames to the paired physical tag over local BLE. Report bridge delivery state separately from the virtual tag’s wire responses. See §11.4.
+
+6. **Phase 6 — Firmware Updates (`od-ota`)**: Implement MCUboot, Silicon Labs, ESP32 and Nordic legacy updaters with configuration backup and restore, and add the Flutter OTA wizard.
 
 ---
 

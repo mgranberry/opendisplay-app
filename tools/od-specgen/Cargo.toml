@@ -2,3 +2,6 @@
 name = "od-specgen"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+sha2 = "0.10"
