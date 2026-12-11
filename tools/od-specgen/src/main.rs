@@ -14,7 +14,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         None | Some("help") => {
-            println!("Usage: cargo xtask sync-spec [--check]\n\nGenerates or checks wire constants; TLV generation is tracked in OD-04.");
+            println!("Usage: cargo xtask sync-spec [--check]\n\nGenerates or checks Rust wire and TLV codecs and Quint constants.");
             Ok(())
         }
         Some("sync-spec") => match (args.next().as_deref(), args.next()) {

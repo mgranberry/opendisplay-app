@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  generated-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+      - name: Verify generated specification
+        run: cargo xtask sync-spec --check
+      - name: Verify drift check failure cases
+        run: python3 tools/od-specgen/tests/check_drift.py
+      - name: Check protocol on embedded target
+        run: cargo check --locked -p od-proto --target thumbv7em-none-eabihf
