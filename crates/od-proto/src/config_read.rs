@@ -253,6 +253,23 @@ mod proofs {
     };
     const CHUNK_ONE_FRAME: [u8; 5] = [ACK, CONFIG_READ, 1, 0, CONFIG[CONFIG_LEN - 1]];
 
+    // A three-chunk partition of the same valid config. These short payloads
+    // make the receiver transition graph exhaustive while keeping CRC work at
+    // the five-byte config boundary.
+    const CHUNK_ZERO_THREE_FRAME: [u8; 8] = [
+        ACK,
+        CONFIG_READ,
+        0,
+        0,
+        CONFIG_LEN as u8,
+        0,
+        CONFIG[0],
+        CONFIG[1],
+    ];
+    const CHUNK_ONE_THREE_FRAME: [u8; 6] = [ACK, CONFIG_READ, 1, 0, CONFIG[2], CONFIG[3]];
+    const CHUNK_TWO_THREE_FRAME: [u8; 5] = [ACK, CONFIG_READ, 2, 0, CONFIG[4]];
+    const THREE_CHUNK_LENGTHS: [usize; 3] = [2, 2, 1];
+
     /// State relation for this two-chunk trace: accepted slot ranges partition
     /// exactly `0..received` and contain their indexed pieces of CONFIG.
     fn reader_invariant(reader: &ConfigReader<'_>, accepted_mask: u8, probe: usize) -> bool {
@@ -321,6 +338,183 @@ mod proofs {
         }
     }
 
+    /// Invariant over every reachable subset of the three fixed config chunks.
+    /// Occupied ranges are disjoint and partition exactly `0..received`, and
+    /// each range contains the byte sequence belonging to its slot index.
+    fn three_chunk_reader_invariant(
+        reader: &ConfigReader<'_>,
+        accepted_mask: u8,
+        probe: usize,
+    ) -> bool {
+        let has_zero = accepted_mask & 0b001 != 0;
+        let has_one = accepted_mask & 0b010 != 0;
+        let has_two = accepted_mask & 0b100 != 0;
+        let expected_received = usize::from(has_zero) * THREE_CHUNK_LENGTHS[0]
+            + usize::from(has_one) * THREE_CHUNK_LENGTHS[1]
+            + usize::from(has_two) * THREE_CHUNK_LENGTHS[2];
+        if reader.received != expected_received
+            || reader.total != if has_zero { Some(CONFIG_LEN) } else { None }
+            || reader.slots.len() != 3
+        {
+            return false;
+        }
+        if reader.state
+            != if accepted_mask == 0b111 {
+                State::Complete
+            } else {
+                State::Receiving
+            }
+        {
+            return false;
+        }
+
+        let mut range_sum = 0;
+        let mut probe_cover_count = 0;
+        let mut slot_index = 0;
+        while slot_index < 3 {
+            let slot = reader.slots[slot_index];
+            let is_accepted = accepted_mask & (1 << slot_index) != 0;
+            if !is_accepted {
+                if slot != ChunkSlot::default() {
+                    return false;
+                }
+                slot_index += 1;
+                continue;
+            }
+
+            let length = THREE_CHUNK_LENGTHS[slot_index];
+            let start = usize::from(slot.start);
+            let end = start + length;
+            if usize::from(slot.len) != length || end > reader.received {
+                return false;
+            }
+            range_sum += length;
+            let config_start = match slot_index {
+                0 => 0,
+                1 => 2,
+                2 => 4,
+                _ => return false,
+            };
+            let mut byte_index = 0;
+            while byte_index < length {
+                if reader.staging[start + byte_index] != CONFIG[config_start + byte_index] {
+                    return false;
+                }
+                byte_index += 1;
+            }
+
+            let mut earlier_slot = 0;
+            while earlier_slot < slot_index {
+                if accepted_mask & (1 << earlier_slot) != 0 {
+                    let earlier = reader.slots[earlier_slot];
+                    let earlier_start = usize::from(earlier.start);
+                    let earlier_end = earlier_start + usize::from(earlier.len);
+                    if start < earlier_end && earlier_start < end {
+                        return false;
+                    }
+                }
+                earlier_slot += 1;
+            }
+
+            if probe >= start && probe < end {
+                probe_cover_count += 1;
+                if probe < reader.received
+                    && reader.staging[probe] != CONFIG[config_start + probe - start]
+                {
+                    return false;
+                }
+            }
+            slot_index += 1;
+        }
+        if range_sum != reader.received {
+            return false;
+        }
+        if probe < reader.received && probe_cover_count != 1 {
+            return false;
+        }
+
+        match reader.completed() {
+            Some(completed) => accepted_mask == 0b111 && completed == &CONFIG[..],
+            None => accepted_mask != 0b111,
+        }
+    }
+
+    /// Structural invariant for any partial read supported by three slots.
+    /// Occupied ranges are disjoint and cover exactly `0..received`; chunk zero
+    /// is present exactly when its advertised total is known.
+    fn partial_reader_invariant(reader: &ConfigReader<'_>) -> bool {
+        if reader.state != State::Receiving
+            || reader.slots.len() != 3
+            || reader.received > reader.staging.len()
+            || reader.completed().is_some()
+        {
+            return false;
+        }
+        match reader.total {
+            Some(total) => {
+                if total < 5
+                    || total > reader.staging.len()
+                    || total > reader.output.len()
+                    || reader.received >= total
+                    || reader.slots[0].len == 0
+                {
+                    return false;
+                }
+            }
+            None => {
+                if reader.slots[0].len != 0 {
+                    return false;
+                }
+            }
+        }
+
+        let mut range_sum = 0;
+        let mut slot_index = 0;
+        while slot_index < reader.slots.len() {
+            let slot = reader.slots[slot_index];
+            if slot.len == 0 {
+                if slot != ChunkSlot::default() {
+                    return false;
+                }
+                slot_index += 1;
+                continue;
+            }
+
+            let length = usize::from(slot.len);
+            let start = usize::from(slot.start);
+            let end = start + length;
+            let capacity = if slot_index == 0 {
+                super::FIRST_DATA_LEN
+            } else {
+                super::NEXT_DATA_LEN
+            };
+            if length > capacity || end > reader.received {
+                return false;
+            }
+            if let Some(total) = reader.total {
+                if slot_index >= total {
+                    return false;
+                }
+            }
+            range_sum += length;
+
+            let mut earlier_index = 0;
+            while earlier_index < slot_index {
+                let earlier = reader.slots[earlier_index];
+                if earlier.len != 0 {
+                    let earlier_start = usize::from(earlier.start);
+                    let earlier_end = earlier_start + usize::from(earlier.len);
+                    if start < earlier_end && earlier_start < end {
+                        return false;
+                    }
+                }
+                earlier_index += 1;
+            }
+            slot_index += 1;
+        }
+        range_sum == reader.received
+    }
+
     /// One arrival order: `first` then a duplicate of `first`, then `second`.
     /// A separate harness per order keeps each proof small; the shared
     /// invariant holds before and after every transition.
@@ -375,15 +569,159 @@ mod proofs {
         ReadProgress::Pending
     );
 
+    macro_rules! three_chunk_completion_proof {
+        ($harness:ident, $first:ident, $first_mask:expr, $second:ident, $second_mask:expr, $last:ident) => {
+            #[kani::proof]
+            #[kani::unwind(12)]
+            fn $harness() {
+                let mut staging = [0; CONFIG_LEN];
+                let mut output = [0; CONFIG_LEN];
+                let mut slots = [ChunkSlot::default(); 3];
+                let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+                let probe: usize = kani::any();
+                kani::assume(probe < CONFIG_LEN);
+                assert!(three_chunk_reader_invariant(&reader, 0, probe));
+                assert!(reader.push(&$first) == Ok(ReadProgress::Pending));
+                assert!(three_chunk_reader_invariant(&reader, $first_mask, probe));
+                assert!(reader.push(&$second) == Ok(ReadProgress::Pending));
+                assert!(three_chunk_reader_invariant(&reader, $second_mask, probe));
+                assert!(reader.push(&$last) == Ok(ReadProgress::Complete));
+                assert!(three_chunk_reader_invariant(&reader, 0b111, probe));
+                assert!(reader.completed() == Some(&CONFIG[..]));
+            }
+        };
+    }
+
+    three_chunk_completion_proof!(
+        proof_config_reader_three_chunks_012,
+        CHUNK_ZERO_THREE_FRAME,
+        0b001,
+        CHUNK_ONE_THREE_FRAME,
+        0b011,
+        CHUNK_TWO_THREE_FRAME
+    );
+    three_chunk_completion_proof!(
+        proof_config_reader_three_chunks_021,
+        CHUNK_ZERO_THREE_FRAME,
+        0b001,
+        CHUNK_TWO_THREE_FRAME,
+        0b101,
+        CHUNK_ONE_THREE_FRAME
+    );
+    three_chunk_completion_proof!(
+        proof_config_reader_three_chunks_102,
+        CHUNK_ONE_THREE_FRAME,
+        0b010,
+        CHUNK_ZERO_THREE_FRAME,
+        0b011,
+        CHUNK_TWO_THREE_FRAME
+    );
+    three_chunk_completion_proof!(
+        proof_config_reader_three_chunks_120,
+        CHUNK_ONE_THREE_FRAME,
+        0b010,
+        CHUNK_TWO_THREE_FRAME,
+        0b110,
+        CHUNK_ZERO_THREE_FRAME
+    );
+    three_chunk_completion_proof!(
+        proof_config_reader_three_chunks_201,
+        CHUNK_TWO_THREE_FRAME,
+        0b100,
+        CHUNK_ZERO_THREE_FRAME,
+        0b101,
+        CHUNK_ONE_THREE_FRAME
+    );
+    three_chunk_completion_proof!(
+        proof_config_reader_three_chunks_210,
+        CHUNK_TWO_THREE_FRAME,
+        0b100,
+        CHUNK_ONE_THREE_FRAME,
+        0b110,
+        CHUNK_ZERO_THREE_FRAME
+    );
+
+    fn frame_with_symbolic_payload(
+        index: usize,
+        payload: [u8; 2],
+        payload_len: usize,
+    ) -> ([u8; 8], usize) {
+        let mut frame = [0; 8];
+        frame[0] = ACK;
+        frame[1] = CONFIG_READ;
+        frame[2] = index as u8;
+        if index == 0 {
+            frame[4] = CONFIG_LEN as u8;
+            frame[6] = payload[0];
+            frame[7] = payload[1];
+            (frame, 6 + payload_len)
+        } else {
+            frame[4] = payload[0];
+            frame[5] = payload[1];
+            (frame, 4 + payload_len)
+        }
+    }
+
+    /// For each permutation, arbitrary payload bytes and each incoming payload
+    /// length in 1..=2 preserve the structural invariant through every receiving
+    /// transition. The other chunks are one byte, so the trace stays below the
+    /// five-byte total and leaves completion to its own proofs.
+    macro_rules! symbolic_three_chunk_trace_proof {
+        ($harness:ident, $first_index:expr, $second_index:expr, $second_len:expr, $last_index:expr) => {
+            #[kani::proof]
+            #[kani::unwind(12)]
+            fn $harness() {
+                let mut staging = [0; CONFIG_LEN];
+                let mut output = [0; CONFIG_LEN];
+                let mut slots = [ChunkSlot::default(); 3];
+                let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+                assert!(partial_reader_invariant(&reader));
+
+                let first_payload: [u8; 2] = kani::any();
+                let (first, first_frame_len) =
+                    frame_with_symbolic_payload($first_index, first_payload, 1);
+                assert!(reader.push(&first[..first_frame_len]) == Ok(ReadProgress::Pending));
+                assert!(partial_reader_invariant(&reader));
+
+                let second_payload: [u8; 2] = kani::any();
+                let (second, second_frame_len) =
+                    frame_with_symbolic_payload($second_index, second_payload, $second_len);
+                assert!(reader.push(&second[..second_frame_len]) == Ok(ReadProgress::Pending));
+                assert!(partial_reader_invariant(&reader));
+
+                let last_payload: [u8; 2] = kani::any();
+                let (last, last_frame_len) =
+                    frame_with_symbolic_payload($last_index, last_payload, 1);
+                assert!(reader.push(&last[..last_frame_len]) == Ok(ReadProgress::Pending));
+                assert!(partial_reader_invariant(&reader));
+                assert!(reader.completed().is_none());
+            }
+        };
+    }
+
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_012_len1, 0, 1, 1, 2);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_012_len2, 0, 1, 2, 2);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_021_len1, 0, 2, 1, 1);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_021_len2, 0, 2, 2, 1);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_102_len1, 1, 0, 1, 2);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_102_len2, 1, 0, 2, 2);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_120_len1, 1, 2, 1, 0);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_120_len2, 1, 2, 2, 0);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_201_len1, 2, 0, 1, 1);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_201_len2, 2, 0, 2, 1);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_210_len1, 2, 1, 1, 0);
+    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_210_len2, 2, 1, 2, 0);
+
     #[kani::proof]
     fn proof_config_reader_initial_state_and_bad_total() {
         let mut staging = [0; CONFIG_LEN];
         let mut output = [0; CONFIG_LEN];
-        let mut slots = [ChunkSlot { start: 7, len: 1 }; 2];
+        let mut slots = [ChunkSlot { start: 7, len: 1 }; 3];
         let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
         assert!(reader.received == 0);
         assert!(reader.total.is_none());
         assert!(reader.completed().is_none());
+        assert!(partial_reader_invariant(&reader));
         assert!(reader
             .slots
             .iter()
