@@ -1,6 +1,7 @@
 use crate::config::{
     config_crc, crc16_update, decode_config, ConfigError, ConfigWriter, DisplayLutWrite,
-    FlexBuilder, FlexEnvelope, FlexFraming, TlvFraming, TlvView, WriteProgress, WriteReplyError,
+    FlexBuilder, FlexEnvelope, FlexFraming, TlvEncode, TlvFraming, TlvView, WriteProgress,
+    WriteReplyError,
 };
 use crate::generated::{tlv_schema::*, wire_constants::CommandOpcode};
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase::*};
@@ -865,4 +866,65 @@ fn proof_flex_builder_sequence_and_order() {
     };
     assert!(ordered.push(&lut) == Ok(0));
     assert!(ordered.push(&SystemConfig::zeroed()) == Err(ConfigError::InvalidPacketOrder));
+}
+
+/// Preflight capacity includes the trailing CRC: one byte short rejects without writes, while
+/// exact capacity admits and validates the complete envelope.
+#[kani::proof]
+#[kani::unwind(52)]
+fn proof_flex_builder_crc_capacity_boundary() {
+    const SHORT_CAPACITY: usize = 12;
+    const EXACT_CAPACITY: usize = 13;
+    const EMPTY_LUT_BODY_LEN: usize = 4;
+    const EXTENDED_PACKET_HEADER_LEN: usize = 4;
+
+    assert!(
+        OUTER_HEADER_LEN + OUTER_CRC_LEN + EMPTY_LUT_BODY_LEN + EXTENDED_PACKET_HEADER_LEN
+            == EXACT_CAPACITY
+    );
+    let lut = DisplayLutWrite {
+        instance_number: 0,
+        lut_slot: 0,
+        lut_bytes: &[],
+    };
+    let mut short_storage = [0xa5; SHORT_CAPACITY];
+    let mut short_builder = FlexBuilder::new(&mut short_storage).unwrap();
+    let crc_before_rejection = short_builder.running_crc();
+    assert!(short_builder.push(&lut) == Err(ConfigError::BufferTooShort));
+    assert!(short_builder.running_crc() == crc_before_rejection);
+    drop(short_builder);
+    assert!(short_storage == [0xa5; SHORT_CAPACITY]);
+
+    let mut exact_storage = [0; EXACT_CAPACITY];
+    let mut exact_builder = FlexBuilder::new(&mut exact_storage).unwrap();
+    assert!(exact_builder.push(&lut) == Ok(0));
+    let frame = exact_builder.finish().unwrap();
+    assert!(frame.len() == EXACT_CAPACITY);
+    assert!(FlexEnvelope::parse_validated(frame).is_ok());
+}
+
+/// An unrepresentable extended body is rejected before the encoder callback or output writes.
+#[kani::proof]
+fn proof_flex_builder_rejects_overflowing_encoded_length() {
+    const EXTENDED_PACKET_ID: u8 = 0x80;
+    struct OversizedRecord;
+    impl TlvEncode<u8> for OversizedRecord {
+        const ID: u8 = EXTENDED_PACKET_ID;
+
+        fn encoded_len(&self) -> usize {
+            usize::MAX
+        }
+
+        fn encode_tlv(&self, _output: &mut [u8]) -> Result<usize, ConfigError> {
+            Err(ConfigError::InvalidBody)
+        }
+    }
+
+    let mut storage = [0xa5; 32];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let crc_before_rejection = builder.running_crc();
+    assert!(builder.push(&OversizedRecord) == Err(ConfigError::TooLarge));
+    assert!(builder.running_crc() == crc_before_rejection);
+    drop(builder);
+    assert!(storage == [0xa5; 32]);
 }

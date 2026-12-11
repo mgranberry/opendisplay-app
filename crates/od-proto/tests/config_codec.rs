@@ -1,6 +1,6 @@
 use od_proto::config::{config_crc, decode_config, ConfigError};
 use od_proto::config::{
-    crc16_ccitt_false, encode_config, DisplayLutWrite, FlexBuilder, FlexEnvelope,
+    crc16_ccitt_false, encode_config, DisplayLutWrite, FlexBuilder, FlexEnvelope, TlvEncode,
 };
 use od_proto::generated::tlv_schema::{
     DisplayConfig, DisplayConfigMut, DisplayConfigRef, DisplayLut, SystemConfigRef,
@@ -475,4 +475,68 @@ fn display_lut_write_rejects_reserved_slot_bits() {
         lut_bytes: &LUT_BYTES,
     };
     assert_eq!(builder.push(&lut), Err(ConfigError::ReservedBits));
+}
+
+#[test]
+fn flex_builder_reserves_crc_capacity_before_accepting_a_record() {
+    const OUTER_HEADER_BYTES: usize = 3;
+    const OUTER_CRC_BYTES: usize = 2;
+    const MINIMUM_ENVELOPE_LEN: usize = 5;
+    const LUT_RECORD_LEN: usize = 8;
+    const EXACT_CAPACITY: usize = 13;
+    const SHORT_CAPACITIES: [usize; 2] = [11, 12];
+    assert_eq!(MINIMUM_ENVELOPE_LEN + LUT_RECORD_LEN, EXACT_CAPACITY);
+
+    let lut = DisplayLutWrite {
+        instance_number: 0,
+        lut_slot: 0,
+        lut_bytes: &[],
+    };
+    for capacity in SHORT_CAPACITIES {
+        let mut storage = std::vec![0xa5; capacity];
+        let mut builder = FlexBuilder::new(&mut storage).unwrap();
+        let crc_before_failed_push = builder.running_crc();
+        assert_eq!(builder.push(&lut), Err(ConfigError::BufferTooShort));
+        assert_eq!(builder.running_crc(), crc_before_failed_push);
+        drop(builder);
+        assert_eq!(storage, std::vec![0xa5; capacity]);
+    }
+
+    let mut exact_storage = [0xa5; EXACT_CAPACITY];
+    let mut exact_builder = FlexBuilder::new(&mut exact_storage).unwrap();
+    assert_eq!(exact_builder.push(&lut), Ok(0));
+    let exact = exact_builder.finish().unwrap();
+    assert_eq!(exact.len(), EXACT_CAPACITY);
+    assert!(FlexEnvelope::parse_validated(exact).is_ok());
+    assert_eq!(MINIMUM_ENVELOPE_LEN, OUTER_HEADER_BYTES + OUTER_CRC_BYTES);
+}
+
+#[test]
+fn flex_builder_rejects_overflowing_encoded_length_before_writing() {
+    /// First Flex packet ID using a length-prefixed header, independently fixed by the wire format.
+    const EXTENDED_RECORD_ID: u8 = 0x80;
+    const MINIMUM_ENVELOPE_LEN: usize = 5;
+    const REMAINING_STORAGE_LEN: usize = 59;
+
+    struct HugeLengthRecord;
+    impl TlvEncode<u8> for HugeLengthRecord {
+        const ID: u8 = EXTENDED_RECORD_ID;
+
+        fn encoded_len(&self) -> usize {
+            usize::MAX
+        }
+
+        fn encode_tlv(&self, _output: &mut [u8]) -> Result<usize, ConfigError> {
+            panic!("encoding must not run for an overflowing length")
+        }
+    }
+
+    let mut storage = [0xa5; 64];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let crc_before_failed_push = builder.running_crc();
+    assert_eq!(builder.push(&HugeLengthRecord), Err(ConfigError::TooLarge));
+    assert_eq!(builder.running_crc(), crc_before_failed_push);
+    drop(builder);
+    assert_eq!(storage, [0xa5; 64]);
+    assert_eq!(MINIMUM_ENVELOPE_LEN + REMAINING_STORAGE_LEN, storage.len());
 }

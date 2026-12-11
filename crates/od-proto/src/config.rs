@@ -543,7 +543,9 @@ pub trait TlvDecode<'a, Tag: Copy + Eq = u8>: Sized {
 /// Writes one TLV record body.
 pub trait TlvEncode<Tag: Copy + Eq = u8> {
     const ID: Tag;
+    /// Exact body size that `encode_tlv` writes. This value must be stable between calls.
     fn encoded_len(&self) -> usize;
+    /// Writes the body and returns its encoded length. An error may leave `output` modified.
     fn encode_tlv(&self, output: &mut [u8]) -> Result<usize, ConfigError>;
 }
 
@@ -803,10 +805,21 @@ impl<'a> FlexBuilder<'a> {
         if self.extended_seen && !is_extended {
             return Err(ConfigError::InvalidPacketOrder);
         }
-        let needed = header_len(R::ID) + record.encoded_len();
-        let end = self.cursor + needed;
-        if end + CONFIG_CRC_LEN > ConfigWriter::MAX_SIZE {
+        let needed = header_len(R::ID)
+            .checked_add(record.encoded_len())
+            .ok_or(ConfigError::TooLarge)?;
+        let end = self
+            .cursor
+            .checked_add(needed)
+            .ok_or(ConfigError::TooLarge)?;
+        let end_with_crc = end
+            .checked_add(CONFIG_CRC_LEN)
+            .ok_or(ConfigError::TooLarge)?;
+        if end_with_crc > ConfigWriter::MAX_SIZE {
             return Err(ConfigError::TooLarge);
+        }
+        if end_with_crc > self.output.len() {
+            return Err(ConfigError::BufferTooShort);
         }
         let slot = self
             .output
