@@ -48,7 +48,7 @@ pub struct FrameGeometry {
     pub plane_bytes: usize,
 }
 
-const COLUMN_MAJOR: u8 = 1;
+pub(crate) const COLUMN_MAJOR: u8 = 1;
 const MIRROR_X: u8 = 2;
 const MIRROR_Y: u8 = 4;
 const LSB_FIRST: u8 = 8;
@@ -60,6 +60,92 @@ const ROW_ORDER_FOLD: u8 = 1;
 const ROW_ORDER_INTERLEAVE: u8 = 2;
 const ONE_PLANE: usize = 1;
 const TWO_PLANES: usize = 2;
+pub(crate) const MAX_CELLS_PER_BYTE: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LayoutCell {
+    pub source_x: usize,
+    pub source_y: usize,
+    pub inside_panel: bool,
+}
+
+/// Maps one packed cell to its source coordinate after split, mirrors, and row order.
+pub(crate) fn map_layout_cell(
+    layout: FrameLayout,
+    geometry: FrameGeometry,
+    width: usize,
+    height: usize,
+    part: usize,
+    row: usize,
+    stream_col: usize,
+) -> Option<LayoutCell> {
+    let cells_per_stream_row = if layout.row_order == ROW_ORDER_INTERLEAVE {
+        geometry.part_width.checked_mul(2)?
+    } else {
+        geometry.part_width
+    };
+    if part >= geometry.parts || row >= geometry.stream_rows || stream_col >= cells_per_stream_row {
+        return None;
+    }
+    let col = if layout.row_order == ROW_ORDER_INTERLEAVE {
+        stream_col / 2
+    } else {
+        stream_col
+    };
+    let part_col = if layout.frame_scan & MIRROR_X != 0 {
+        geometry.part_width - 1 - col
+    } else {
+        col
+    };
+    let mut source_y = match layout.row_order {
+        ROW_ORDER_FOLD => {
+            if row % 2 == 0 {
+                height - 1 - row / 2
+            } else {
+                row / 2
+            }
+        }
+        ROW_ORDER_INTERLEAVE => 2 * row + if stream_col % 2 == 0 { 1 } else { 0 },
+        _ => row,
+    };
+    if layout.frame_scan & MIRROR_Y != 0 {
+        source_y = height - 1 - source_y;
+    }
+    let source_x = part
+        .checked_mul(geometry.part_stride)?
+        .checked_add(part_col)?;
+    Some(LayoutCell {
+        source_x,
+        source_y,
+        inside_panel: source_x < width,
+    })
+}
+
+/// Packs already mapped code values into one byte and applies this plane's inversion.
+pub(crate) fn pack_code_byte(
+    codes: &[u8; MAX_CELLS_PER_BYTE],
+    bits: usize,
+    cell_bits: usize,
+    layout: FrameLayout,
+    plane: usize,
+) -> u8 {
+    let cells_per_byte = 8 / cell_bits;
+    let code_mask = ((1u16 << bits) - 1) as u8;
+    let mut byte = 0;
+    for (slot, code) in codes.iter().copied().enumerate().take(cells_per_byte) {
+        let shift = if layout.frame_scan & LSB_FIRST != 0 {
+            slot * cell_bits
+        } else {
+            (cells_per_byte - 1 - slot) * cell_bits
+        };
+        byte |= (code & code_mask) << shift;
+    }
+    if layout.plane_invert & (1 << plane) != 0 {
+        !byte
+    } else {
+        byte
+    }
+}
 
 pub fn resolve_layout(
     layout: FrameLayout,
@@ -254,62 +340,23 @@ pub(crate) fn pack_plane_by(
             available: output.len(),
         });
     }
-    let height_last = height - 1;
-    let invert = if layout.plane_invert & (1 << plane) != 0 {
-        0xff
-    } else {
-        0
-    };
     let per_byte = 8 / geometry.cell_bits;
     for part in 0..geometry.parts {
-        let start_col = part
-            .checked_mul(geometry.part_stride)
-            .ok_or(FrameLayoutError::SizeOverflow)?;
         let base = part * geometry.bytes_per_part;
         for row in 0..geometry.stream_rows {
             for packed_col in 0..geometry.row_bytes {
-                let mut byte = 0u8;
+                let mut cell_codes = [0u8; MAX_CELLS_PER_BYTE];
                 for slot in 0..per_byte {
                     let stream_col = packed_col * per_byte + slot;
-                    let col = if layout.row_order == ROW_ORDER_INTERLEAVE {
-                        stream_col / 2
-                    } else {
-                        stream_col
-                    };
-                    if col >= geometry.part_width {
-                        continue;
+                    if let Some(cell) =
+                        map_layout_cell(layout, geometry, width, height, part, row, stream_col)
+                    {
+                        cell_codes[slot] = if cell.inside_panel {
+                            code_at(cell.source_y * width + cell.source_x)
+                        } else {
+                            white
+                        };
                     }
-                    let sx = if layout.frame_scan & MIRROR_X != 0 {
-                        geometry.part_width - 1 - col
-                    } else {
-                        col
-                    };
-                    let mut sy = match layout.row_order {
-                        ROW_ORDER_FOLD => {
-                            if row % 2 == 0 {
-                                height_last - row / 2
-                            } else {
-                                row / 2
-                            }
-                        }
-                        ROW_ORDER_INTERLEAVE => 2 * row + if stream_col % 2 == 0 { 1 } else { 0 },
-                        _ => row,
-                    };
-                    if layout.frame_scan & MIRROR_Y != 0 {
-                        sy = height_last - sy;
-                    }
-                    let source_col = start_col + sx;
-                    let code = if source_col < width {
-                        code_at(sy * width + source_col)
-                    } else {
-                        white
-                    };
-                    let shift = if layout.frame_scan & LSB_FIRST != 0 {
-                        slot * geometry.cell_bits
-                    } else {
-                        (per_byte - 1 - slot) * geometry.cell_bits
-                    };
-                    byte |= (code & ((1 << bits) - 1)) << shift;
                 }
                 let out_index = base
                     + if layout.frame_scan & COLUMN_MAJOR != 0 {
@@ -317,7 +364,8 @@ pub(crate) fn pack_plane_by(
                     } else {
                         row * geometry.row_bytes + packed_col
                     };
-                output[out_index] = byte ^ invert;
+                output[out_index] =
+                    pack_code_byte(&cell_codes, bits, geometry.cell_bits, layout, plane);
             }
         }
     }

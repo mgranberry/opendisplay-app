@@ -113,11 +113,16 @@ pub enum ColorScheme {
     Gray16Bpp4,        // FW 3.0 4-bpp colour16 / grayscale drive mode
 }
 
-/// Pull-based trait for ZERO-FRAMEBUFFER rendering on ESP32 / nRF52 Embassy targets
+/// Caller-owned layout plan and block pull for ZERO-FRAMEBUFFER rendering
 pub trait ScanlineSource {
-    /// Fill `out_pixels` with palette indices for row `y` and `plane`.
-    /// Dual-plane (BWR/BWY) automatically requests `plane = 0` (y=0..H), then `plane = 1` (y=0..H).
-    fn render_scanline(&mut self, plane: u8, y: u16, out_pixels: &mut [u8]);
+    type Error;
+    /// Fill palette indices in the request's transformed wire order.
+    fn render_block(
+        &mut self,
+        plan: &ScanlinePlan,
+        request: ScanlineRequest,
+        out_pixels: &mut [u8],
+    ) -> Result<(), Self::Error>;
 }
 
 /// Slice-backed framebuffer when full-frame RAM composition is desired
@@ -129,9 +134,9 @@ pub struct Framebuffer<'a> {
 }
 ```
 
-The framebuffer-free API pulls one complete row of palette indices at a time. The sender gives the source a scratch buffer whose length is the row width and asks it to fill that buffer for the requested plane and row. The source can render from drawing commands, sensor values, or another data source. The sender packs the indices into the display's wire format, feeds the packed bytes to the compressor, and passes the result to the transfer state machine. For dual-plane displays, request rows `0..height` for plane 0 before requesting rows for plane 1. The scratch buffer can be reused for every request.
+The framebuffer-free API accepts caller-owned pixel scratch and output storage. For each pull, the caller provides the largest byte-rectangle shape its renderer supports. The packer clips that shape to the next contiguous rectangle in wire order and passes the resolved `ScanlinePlan` and `ScanlineRequest` to the source. The source uses the plan's cell mapping to render palette indices directly in that order; the library only validates and packs those indices. This avoids a framebuffer and a reorder buffer. Row-major layouts favor horizontal byte stripes; column-major layouts favor vertical byte stripes. If the caller cannot support a larger rectangle, it selects a smaller shape, down to one packed byte.
 
-Before implementing the drawing path, evaluate a horizontal span API such as `render_span(plane, y, x_start, out_pixels)`, where `out_pixels.len()` defines the number of indices to pull. Spans can reduce scratch RAM on wide panels. The design would need to define how partial packed bytes carry across spans and how sources that dither across boundaries preserve output. Compare scratch RAM and packed-byte equivalence with whole-row rendering before changing the API. Whole rows are the current baseline.
+The same plan and cell mapping drive framebuffer packing and framebuffer-free rendering. The source must keep palette output stable by source coordinate across block partitions and retries, including any dither-neighbor context. Dual-plane schemes request the complete plane 0 stream before plane 1. Tests compare caller-owned framebuffer output with block streams across schemes, transforms, odd widths, split padding, and several client-selected shapes. The image library owns neither framebuffer storage nor stream scratch.
 
 ### 4.5 Externalized Pure-Rust Cryptography Trait
 
