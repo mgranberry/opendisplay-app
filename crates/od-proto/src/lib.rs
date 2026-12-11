@@ -8,6 +8,7 @@ pub mod config_read;
 pub mod generated;
 pub mod identity;
 pub mod response;
+pub mod sack;
 pub mod wire;
 
 #[cfg(kani)]
