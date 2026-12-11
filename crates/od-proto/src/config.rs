@@ -1,8 +1,11 @@
 //! Outer configuration framing and CRC-16/CCITT-FALSE.
 
 use crate::generated::tlv_schema::{
-    legacy_body_len, ActionTable, DisplayCalibration, DisplayLut, DisplayMode, DisplayPanel,
+    self as tlv, legacy_body_len, ActionTable, DisplayCalibration, DisplayLut, DisplayMode,
+    DisplayPanel,
 };
+use crate::generated::wire_constants as wire;
+use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::WireReader;
 
 const LENGTH_PREFIXED_PACKET_ID: u8 = 0x80;
@@ -17,7 +20,279 @@ pub enum ConfigError {
     UnknownPacket,
     ReservedBits,
     BufferTooShort,
+    TooLarge,
+    AwaitingResponse,
+    Failed,
+    InvalidPacketOrder,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteProgress<'a> {
+    ChunkAccepted,
+    Complete,
+    Rejected { opcode: u16, details: &'a [u8] },
+    AuthenticationRequired,
+    IntegrityFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteReplyError {
+    Unexpected,
+    Decode(DecodeError),
+}
+
+/// Decode CONFIG_CLEAR's ACK/NACK separately from config-write replies.
+pub fn decode_config_clear_reply(frame: &[u8]) -> Result<WriteProgress<'_>, WriteReplyError> {
+    let response = ResponseDecoder::decode(
+        wire::CommandOpcode(wire::CMD_CONFIG_CLEAR as u16),
+        SessionPhase::Reply,
+        frame,
+    )
+    .map_err(WriteReplyError::Decode)?;
+    match response {
+        Response::Ack { data: [], .. } | Response::Ack { data: [0, 0], .. } => {
+            Ok(WriteProgress::Complete)
+        }
+        Response::Nack { opcode, data } => Ok(WriteProgress::Rejected {
+            opcode: opcode.0,
+            details: data,
+        }),
+        Response::AuthRequired { .. } => Ok(WriteProgress::AuthenticationRequired),
+        Response::IntegrityFailure { .. } => Ok(WriteProgress::IntegrityFailure),
+        _ => Err(WriteReplyError::Unexpected),
+    }
+}
+
+const CONFIG_FORMAT_VERSION: u8 = 1;
+const CONFIG_HEADER_LEN: usize = 3;
+const CONFIG_CRC_LEN: usize = 2;
+
+/// Build a complete outer config from already encoded TLV packets.
+pub fn encode_config(packets: &[u8], output: &mut [u8]) -> Result<usize, ConfigError> {
+    let total_len = CONFIG_HEADER_LEN + packets.len() + CONFIG_CRC_LEN;
+    if total_len > ConfigWriter::MAX_SIZE {
+        return Err(ConfigError::TooLarge);
+    }
+    validate_config_packets_inner(packets, true)?;
+    let frame = output
+        .get_mut(..total_len)
+        .ok_or(ConfigError::BufferTooShort)?;
+    frame[..2].copy_from_slice(&(total_len as u16).to_le_bytes());
+    frame[2] = CONFIG_FORMAT_VERSION;
+    frame[CONFIG_HEADER_LEN..CONFIG_HEADER_LEN + packets.len()].copy_from_slice(packets);
+    let crc_offset = total_len - CONFIG_CRC_LEN;
+    let crc = config_crc(&frame[..crc_offset])?;
+    frame[crc_offset..].copy_from_slice(&crc.to_le_bytes());
+    Ok(total_len)
+}
+
+/// Parse packet boundaries and validate bodies for every known generated TLV.
+/// Unknown extended and burned packet IDs remain opaque, matching CONFIG_READ.
+pub fn validate_config_packets(bytes: &[u8]) -> Result<(), ConfigError> {
+    validate_config_packets_inner(bytes, false)
+}
+
+fn validate_config_packets_inner(
+    bytes: &[u8],
+    enforce_extended_last: bool,
+) -> Result<(), ConfigError> {
+    let mut reader = PacketReader::new(bytes);
+    let mut extended_packet_seen = false;
+    while let Some(packet) = reader.next_packet()? {
+        let is_extended = packet.id >= LENGTH_PREFIXED_PACKET_ID;
+        if enforce_extended_last && extended_packet_seen && !is_extended {
+            return Err(ConfigError::InvalidPacketOrder);
+        }
+        extended_packet_seen |= is_extended;
+        macro_rules! decode_known {
+            ($($kind:ident),* $(,)?) => {
+                match packet.id {
+                    $(tlv::$kind::ID => { tlv::$kind::decode(packet.body)?; })*
+                    _ => {}
+                }
+            };
+        }
+        decode_known!(
+            SystemConfig,
+            ManufacturerData,
+            PowerOption,
+            DisplayConfig,
+            LedConfig,
+            SensorData,
+            DataBus,
+            BinaryInputs,
+            WifiConfig,
+            SecurityConfig,
+            TouchController,
+            PassiveBuzzer,
+            NfcConfig,
+            FlashConfig,
+            DataExtended,
+            FindMyConfig,
+            DisplayMode,
+            DisplayLut,
+            DisplayCalibration,
+            DisplayPanel,
+            ActionTable,
+        );
+    }
+    Ok(())
+}
+
+/// One host-to-device frame in a Flex configuration write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigWriteFrame<'a> {
+    pub opcode: u16,
+    /// Complete frame including the two-byte big-endian command header.
+    pub bytes: &'a [u8],
+}
+
+/// Produces complete CONFIG_WRITE (0x0041) and CONFIG_CHUNK (0x0042) frames.
+/// `config` is a complete, CRC-validated outer configuration frame.
+pub struct ConfigWriter<'a> {
+    config: &'a [u8],
+    offset: usize,
+    started: bool,
+    outstanding_opcode: Option<u16>,
+    failed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct WriteFrameShape {
+    opcode: u16,
+    prefix_len: usize,
+    data_len: usize,
+}
+
+impl<'a> ConfigWriter<'a> {
+    pub const CHUNK_SIZE: usize = wire::CONFIG_CHUNK_SIZE as usize;
+    pub const MAX_SIZE: usize = wire::MAX_CONFIG_CHUNKS as usize * wire::CONFIG_CHUNK_SIZE as usize;
+    const LENGTH_PREFIX_LEN: usize = 2;
+
+    pub fn new(config: &'a [u8]) -> Result<Self, ConfigError> {
+        if config.len() > Self::MAX_SIZE {
+            return Err(ConfigError::TooLarge);
+        }
+        let packets = decode_config(config)?;
+        validate_config_packets_inner(packets, true)?;
+        Ok(Self {
+            config,
+            offset: 0,
+            started: false,
+            outstanding_opcode: None,
+            failed: false,
+        })
+    }
+
+    /// Writes the next command header and payload into `output`.
+    /// Returns `Ok(None)` once all config bytes have been emitted.
+    pub fn next_frame<'b>(
+        &mut self,
+        output: &'b mut [u8],
+    ) -> Result<Option<ConfigWriteFrame<'b>>, ConfigError> {
+        if self.failed {
+            return Err(ConfigError::Failed);
+        }
+        if self.outstanding_opcode.is_some() {
+            return Err(ConfigError::AwaitingResponse);
+        }
+        if self.offset == self.config.len() {
+            return Ok(None);
+        }
+        let shape = self.next_shape();
+        let command_header_len = wire::BLE_CMD_HEADER_SIZE as usize;
+        let payload_len = shape.prefix_len + shape.data_len;
+        let frame_len = command_header_len + payload_len;
+        let frame = output
+            .get_mut(..frame_len)
+            .ok_or(ConfigError::BufferTooShort)?;
+        frame[..command_header_len].copy_from_slice(&shape.opcode.to_be_bytes());
+        let payload = &mut frame[command_header_len..];
+        if shape.prefix_len != 0 {
+            payload[..Self::LENGTH_PREFIX_LEN]
+                .copy_from_slice(&(self.config.len() as u16).to_le_bytes());
+        }
+        let data_end = self.offset + shape.data_len;
+        payload[shape.prefix_len..].copy_from_slice(&self.config[self.offset..data_end]);
+        self.offset = data_end;
+        self.started = true;
+        self.outstanding_opcode = Some(shape.opcode);
+        Ok(Some(ConfigWriteFrame {
+            opcode: shape.opcode,
+            bytes: frame,
+        }))
+    }
+
+    /// Consume the reply for the outstanding frame before emitting another.
+    /// Rejection is terminal; construct a fresh writer to retry from the start.
+    pub fn accept_response<'b>(
+        &mut self,
+        frame: &'b [u8],
+    ) -> Result<WriteProgress<'b>, WriteReplyError> {
+        if self.failed {
+            return Err(WriteReplyError::Unexpected);
+        }
+        let opcode = self.outstanding_opcode.ok_or(WriteReplyError::Unexpected)?;
+        let response =
+            ResponseDecoder::decode(wire::CommandOpcode(opcode), SessionPhase::Reply, frame)
+                .map_err(WriteReplyError::Decode)?;
+        let progress = match response {
+            Response::Ack { data: [], .. } | Response::Ack { data: [0, 0], .. }
+                if self.offset == self.config.len() =>
+            {
+                WriteProgress::Complete
+            }
+            Response::Ack { data: [], .. } | Response::Ack { data: [0, 0], .. } => {
+                WriteProgress::ChunkAccepted
+            }
+            Response::Nack { opcode, data } => WriteProgress::Rejected {
+                opcode: opcode.0,
+                details: data,
+            },
+            Response::AuthRequired { .. } => WriteProgress::AuthenticationRequired,
+            Response::IntegrityFailure { .. } => WriteProgress::IntegrityFailure,
+            _ => return Err(WriteReplyError::Unexpected),
+        };
+        self.outstanding_opcode = None;
+        if matches!(
+            progress,
+            WriteProgress::Rejected { .. }
+                | WriteProgress::AuthenticationRequired
+                | WriteProgress::IntegrityFailure
+        ) {
+            self.failed = true;
+        }
+        Ok(progress)
+    }
+
+    fn next_shape(&self) -> WriteFrameShape {
+        let needs_chunk_header = self.config.len() > Self::CHUNK_SIZE;
+        if !self.started {
+            return WriteFrameShape {
+                opcode: wire::CMD_CONFIG_WRITE as u16,
+                prefix_len: if needs_chunk_header {
+                    Self::LENGTH_PREFIX_LEN
+                } else {
+                    0
+                },
+                data_len: if needs_chunk_header {
+                    Self::CHUNK_SIZE
+                } else {
+                    self.config.len()
+                },
+            };
+        }
+        WriteFrameShape {
+            opcode: wire::CMD_CONFIG_CHUNK as u16,
+            prefix_len: 0,
+            data_len: (self.config.len() - self.offset).min(Self::CHUNK_SIZE),
+        }
+    }
+}
+
+/// Encodes CONFIG_CLEAR. Its ACK/NACK is decoded with `ResponseDecoder` using opcode 0x0045.
+pub const CONFIG_CLEAR_COMMAND: [u8; wire::BLE_CMD_HEADER_SIZE as usize] =
+    [0, wire::CMD_CONFIG_CLEAR as u8];
 
 /// Calculates the CRC of a configuration with its length bytes set to zero.
 pub fn config_crc(bytes_without_crc: &[u8]) -> Result<u16, ConfigError> {

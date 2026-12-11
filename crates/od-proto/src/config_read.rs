@@ -1,6 +1,6 @@
 //! Reassemble CONFIG_READ notifications in caller-owned storage.
-use crate::config::{decode_config, ConfigError, PacketReader};
-use crate::generated::{tlv_schema as tlv, wire_constants as wire};
+use crate::config::{decode_config, validate_config_packets, ConfigError};
+use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::WireReader;
 
@@ -205,7 +205,7 @@ impl<'a> ConfigReader<'a> {
             }
             if written == self.received {
                 let packets = decode_config(&self.output[..written]).map_err(ReadError::Config)?;
-                validate_packets(packets)?;
+                validate_config_packets(packets).map_err(ReadError::Config)?;
                 self.state = State::Complete;
                 return Ok(ReadProgress::Complete);
             }
@@ -213,43 +213,4 @@ impl<'a> ConfigReader<'a> {
         }
         Ok(ReadProgress::Pending)
     }
-}
-
-fn validate_packets(bytes: &[u8]) -> Result<(), ReadError> {
-    let mut reader = PacketReader::new(bytes);
-    while let Some(packet) = reader.next_packet().map_err(ReadError::Config)? {
-        macro_rules! check {
-            ($($kind:ident),* $(,)?) => {
-                match packet.id {
-                    $(tlv::$kind::ID => { tlv::$kind::decode(packet.body).map_err(ReadError::Config)?; })*
-                    // Burned legacy and unknown length-prefixed records remain opaque.
-                    _ => {}
-                }
-            };
-        }
-        check!(
-            SystemConfig,
-            ManufacturerData,
-            PowerOption,
-            DisplayConfig,
-            LedConfig,
-            SensorData,
-            DataBus,
-            BinaryInputs,
-            WifiConfig,
-            SecurityConfig,
-            TouchController,
-            PassiveBuzzer,
-            NfcConfig,
-            FlashConfig,
-            DataExtended,
-            FindMyConfig,
-            DisplayMode,
-            DisplayLut,
-            DisplayCalibration,
-            DisplayPanel,
-            ActionTable
-        );
-    }
-    Ok(())
 }
