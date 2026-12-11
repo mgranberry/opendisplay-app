@@ -6,3 +6,6 @@ pub mod config;
 pub mod generated;
 pub mod response;
 pub mod wire;
+
+#[cfg(kani)]
+mod proofs;
