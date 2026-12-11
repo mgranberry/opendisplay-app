@@ -11,6 +11,14 @@ pub struct SystemConfig {
 impl SystemConfig {
     pub const ID: u8 = 0x01;
     pub const HEAD_LEN: usize = 22;
+    const IC_TYPE_OFFSET: usize = 0;
+    const COMMUNICATION_MODES_OFFSET: usize = 2;
+    const COMMUNICATION_MODES_MASK: u8 = 0x07;
+    const DEVICE_FLAGS_OFFSET: usize = 3;
+    const PWR_PIN_OFFSET: usize = 4;
+    const RESERVED_OFFSET: usize = 5;
+    const PWR_PIN_2_OFFSET: usize = 20;
+    const PWR_PIN_3_OFFSET: usize = 21;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -21,7 +29,7 @@ impl SystemConfig {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[2] & 0xf8 != 0 {
+        if self.head[Self::COMMUNICATION_MODES_OFFSET] & !Self::COMMUNICATION_MODES_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -43,60 +51,60 @@ impl SystemConfig {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[2] &= 0x07;
+        packet.head[Self::COMMUNICATION_MODES_OFFSET] &= Self::COMMUNICATION_MODES_MASK;
         packet
     }
 
     pub fn ic_type(&self) -> u16 {
-        u16::from_le_bytes([self.head[0], self.head[1]])
+        u16::from_le_bytes([self.head[Self::IC_TYPE_OFFSET + 0], self.head[Self::IC_TYPE_OFFSET + 1]])
     }
 
     pub fn set_ic_type(&mut self, value: u16) {
-        self.head[0..2].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::IC_TYPE_OFFSET..Self::IC_TYPE_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn communication_modes(&self) -> u8 {
-        self.head[2]
+        self.head[Self::COMMUNICATION_MODES_OFFSET]
     }
 
     pub fn set_communication_modes(&mut self, value: u8) {
-        self.head[2] = value & 0x07;
+        self.head[Self::COMMUNICATION_MODES_OFFSET] = value & Self::COMMUNICATION_MODES_MASK;
     }
 
     pub fn device_flags(&self) -> u8 {
-        self.head[3]
+        self.head[Self::DEVICE_FLAGS_OFFSET]
     }
 
     pub fn set_device_flags(&mut self, value: u8) {
-        self.head[3] = value & 0xff;
+        self.head[Self::DEVICE_FLAGS_OFFSET] = value;
     }
 
     pub fn pwr_pin(&self) -> u8 {
-        self.head[4]
+        self.head[Self::PWR_PIN_OFFSET]
     }
 
     pub fn set_pwr_pin(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::PWR_PIN_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 15] {
-        self.head[5..20].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 15].try_into().expect("generated field width")
     }
 
     pub fn pwr_pin_2(&self) -> u8 {
-        self.head[20]
+        self.head[Self::PWR_PIN_2_OFFSET]
     }
 
     pub fn set_pwr_pin_2(&mut self, value: u8) {
-        self.head[20] = value & 0xff;
+        self.head[Self::PWR_PIN_2_OFFSET] = value;
     }
 
     pub fn pwr_pin_3(&self) -> u8 {
-        self.head[21]
+        self.head[Self::PWR_PIN_3_OFFSET]
     }
 
     pub fn set_pwr_pin_3(&mut self, value: u8) {
-        self.head[21] = value & 0xff;
+        self.head[Self::PWR_PIN_3_OFFSET] = value;
     }
 }
 
@@ -108,6 +116,16 @@ pub struct ManufacturerData {
 impl ManufacturerData {
     pub const ID: u8 = 0x02;
     pub const HEAD_LEN: usize = 22;
+    const MANUFACTURER_ID_OFFSET: usize = 0;
+    const BOARD_TYPE_OFFSET: usize = 2;
+    const BOARD_REVISION_OFFSET: usize = 3;
+    const SIMPLE_CONFIG_DRIVER_INDEX_OFFSET: usize = 4;
+    const SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET: usize = 6;
+    const SIMPLE_CONFIG_POWER_INDEX_OFFSET: usize = 8;
+    const SIMPLE_CONFIG_CONFIGURED_AT_OFFSET: usize = 10;
+    const FIRMWARE_FLAGS_OFFSET: usize = 16;
+    const FIRMWARE_FLAGS_MASK: u8 = 0x03;
+    const RESERVED_OFFSET: usize = 17;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -118,7 +136,7 @@ impl ManufacturerData {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[16] & 0xfc != 0 {
+        if self.head[Self::FIRMWARE_FLAGS_OFFSET] & !Self::FIRMWARE_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -140,76 +158,76 @@ impl ManufacturerData {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[16] &= 0x03;
+        packet.head[Self::FIRMWARE_FLAGS_OFFSET] &= Self::FIRMWARE_FLAGS_MASK;
         packet
     }
 
     pub fn manufacturer_id(&self) -> u16 {
-        u16::from_le_bytes([self.head[0], self.head[1]])
+        u16::from_le_bytes([self.head[Self::MANUFACTURER_ID_OFFSET + 0], self.head[Self::MANUFACTURER_ID_OFFSET + 1]])
     }
 
     pub fn set_manufacturer_id(&mut self, value: u16) {
-        self.head[0..2].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::MANUFACTURER_ID_OFFSET..Self::MANUFACTURER_ID_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn board_type(&self) -> u8 {
-        self.head[2]
+        self.head[Self::BOARD_TYPE_OFFSET]
     }
 
     pub fn set_board_type(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::BOARD_TYPE_OFFSET] = value;
     }
 
     pub fn board_revision(&self) -> u8 {
-        self.head[3]
+        self.head[Self::BOARD_REVISION_OFFSET]
     }
 
     pub fn set_board_revision(&mut self, value: u8) {
-        self.head[3] = value & 0xff;
+        self.head[Self::BOARD_REVISION_OFFSET] = value;
     }
 
     pub fn simple_config_driver_index(&self) -> u16 {
-        u16::from_le_bytes([self.head[4], self.head[5]])
+        u16::from_le_bytes([self.head[Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET + 0], self.head[Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET + 1]])
     }
 
     pub fn set_simple_config_driver_index(&mut self, value: u16) {
-        self.head[4..6].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET..Self::SIMPLE_CONFIG_DRIVER_INDEX_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn simple_config_display_index(&self) -> u16 {
-        u16::from_le_bytes([self.head[6], self.head[7]])
+        u16::from_le_bytes([self.head[Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET + 0], self.head[Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET + 1]])
     }
 
     pub fn set_simple_config_display_index(&mut self, value: u16) {
-        self.head[6..8].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET..Self::SIMPLE_CONFIG_DISPLAY_INDEX_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn simple_config_power_index(&self) -> u16 {
-        u16::from_le_bytes([self.head[8], self.head[9]])
+        u16::from_le_bytes([self.head[Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET + 0], self.head[Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET + 1]])
     }
 
     pub fn set_simple_config_power_index(&mut self, value: u16) {
-        self.head[8..10].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET..Self::SIMPLE_CONFIG_POWER_INDEX_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn simple_config_configured_at(&self) -> &[u8; 6] {
-        self.head[10..16].try_into().expect("generated field width")
+        self.head[Self::SIMPLE_CONFIG_CONFIGURED_AT_OFFSET..Self::SIMPLE_CONFIG_CONFIGURED_AT_OFFSET + 6].try_into().expect("generated field width")
     }
 
     pub fn set_simple_config_configured_at(&mut self, value: &[u8; 6]) {
-        self.head[10..16].copy_from_slice(value);
+        self.head[Self::SIMPLE_CONFIG_CONFIGURED_AT_OFFSET..Self::SIMPLE_CONFIG_CONFIGURED_AT_OFFSET + 6].copy_from_slice(value);
     }
 
     pub fn firmware_flags(&self) -> u8 {
-        self.head[16]
+        self.head[Self::FIRMWARE_FLAGS_OFFSET]
     }
 
     pub fn set_firmware_flags(&mut self, value: u8) {
-        self.head[16] = value & 0x03;
+        self.head[Self::FIRMWARE_FLAGS_OFFSET] = value & Self::FIRMWARE_FLAGS_MASK;
     }
 
     pub fn reserved(&self) -> &[u8; 5] {
-        self.head[17..22].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 5].try_into().expect("generated field width")
     }
 }
 
@@ -221,6 +239,27 @@ pub struct PowerOption {
 impl PowerOption {
     pub const ID: u8 = 0x04;
     pub const HEAD_LEN: usize = 30;
+    const POWER_MODE_OFFSET: usize = 0;
+    const BATTERY_CAPACITY_MAH_OFFSET: usize = 1;
+    const SLEEP_TIMEOUT_MS_OFFSET: usize = 4;
+    const TX_POWER_OFFSET: usize = 6;
+    const SLEEP_FLAGS_OFFSET: usize = 7;
+    const SLEEP_FLAGS_MASK: u8 = 0x00;
+    const BATTERY_SENSE_PIN_OFFSET: usize = 8;
+    const BATTERY_SENSE_ENABLE_PIN_OFFSET: usize = 9;
+    const BATTERY_SENSE_FLAGS_OFFSET: usize = 10;
+    const BATTERY_SENSE_FLAGS_MASK: u8 = 0x00;
+    const CAPACITY_ESTIMATOR_OFFSET: usize = 11;
+    const VOLTAGE_SCALING_FACTOR_OFFSET: usize = 12;
+    const DEEP_SLEEP_CURRENT_UA_OFFSET: usize = 14;
+    const DEEP_SLEEP_TIME_SECONDS_OFFSET: usize = 18;
+    const CHARGE_ENABLE_PIN_OFFSET: usize = 20;
+    const CHARGE_STATE_PIN_OFFSET: usize = 21;
+    const CHARGER_FLAGS_OFFSET: usize = 22;
+    const CHARGER_FLAGS_MASK: u8 = 0x03;
+    const MIN_WAKE_TIME_SECONDS_OFFSET: usize = 23;
+    const SCREEN_TIMEOUT_SECONDS_OFFSET: usize = 25;
+    const RESERVED_OFFSET: usize = 26;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -231,13 +270,13 @@ impl PowerOption {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[7] & 0xff != 0 {
+        if self.head[Self::SLEEP_FLAGS_OFFSET] & !Self::SLEEP_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
-        if self.head[10] & 0xff != 0 {
+        if self.head[Self::BATTERY_SENSE_FLAGS_OFFSET] & !Self::BATTERY_SENSE_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
-        if self.head[22] & 0xfc != 0 {
+        if self.head[Self::CHARGER_FLAGS_OFFSET] & !Self::CHARGER_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -259,154 +298,154 @@ impl PowerOption {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[7] &= 0x00;
-        packet.head[10] &= 0x00;
-        packet.head[22] &= 0x03;
+        packet.head[Self::SLEEP_FLAGS_OFFSET] &= Self::SLEEP_FLAGS_MASK;
+        packet.head[Self::BATTERY_SENSE_FLAGS_OFFSET] &= Self::BATTERY_SENSE_FLAGS_MASK;
+        packet.head[Self::CHARGER_FLAGS_OFFSET] &= Self::CHARGER_FLAGS_MASK;
         packet
     }
 
     pub fn power_mode(&self) -> u8 {
-        self.head[0]
+        self.head[Self::POWER_MODE_OFFSET]
     }
 
     pub fn set_power_mode(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::POWER_MODE_OFFSET] = value;
     }
 
     pub fn battery_capacity_mah(&self) -> u32 {
-        u32::from_le_bytes([self.head[1], self.head[2], self.head[3], 0])
+        u32::from_le_bytes([self.head[Self::BATTERY_CAPACITY_MAH_OFFSET], self.head[Self::BATTERY_CAPACITY_MAH_OFFSET + 1], self.head[Self::BATTERY_CAPACITY_MAH_OFFSET + 2], 0])
     }
 
     pub fn set_battery_capacity_mah(&mut self, value: u32) -> Result<(), ConfigError> {
         if value > 0x00ff_ffff {
             return Err(ConfigError::InvalidBody);
         }
-        self.head[1..4].copy_from_slice(&value.to_le_bytes()[..3]);
+        self.head[Self::BATTERY_CAPACITY_MAH_OFFSET..Self::BATTERY_CAPACITY_MAH_OFFSET + 3].copy_from_slice(&value.to_le_bytes()[..3]);
         Ok(())
     }
 
     pub fn sleep_timeout_ms(&self) -> u16 {
-        u16::from_le_bytes([self.head[4], self.head[5]])
+        u16::from_le_bytes([self.head[Self::SLEEP_TIMEOUT_MS_OFFSET + 0], self.head[Self::SLEEP_TIMEOUT_MS_OFFSET + 1]])
     }
 
     pub fn set_sleep_timeout_ms(&mut self, value: u16) {
-        self.head[4..6].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::SLEEP_TIMEOUT_MS_OFFSET..Self::SLEEP_TIMEOUT_MS_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn tx_power(&self) -> u8 {
-        self.head[6]
+        self.head[Self::TX_POWER_OFFSET]
     }
 
     pub fn set_tx_power(&mut self, value: u8) {
-        self.head[6] = value & 0xff;
+        self.head[Self::TX_POWER_OFFSET] = value;
     }
 
     pub fn sleep_flags(&self) -> u8 {
-        self.head[7]
+        self.head[Self::SLEEP_FLAGS_OFFSET]
     }
 
     pub fn set_sleep_flags(&mut self, value: u8) {
-        self.head[7] = value & 0x00;
+        self.head[Self::SLEEP_FLAGS_OFFSET] = value & Self::SLEEP_FLAGS_MASK;
     }
 
     pub fn battery_sense_pin(&self) -> u8 {
-        self.head[8]
+        self.head[Self::BATTERY_SENSE_PIN_OFFSET]
     }
 
     pub fn set_battery_sense_pin(&mut self, value: u8) {
-        self.head[8] = value & 0xff;
+        self.head[Self::BATTERY_SENSE_PIN_OFFSET] = value;
     }
 
     pub fn battery_sense_enable_pin(&self) -> u8 {
-        self.head[9]
+        self.head[Self::BATTERY_SENSE_ENABLE_PIN_OFFSET]
     }
 
     pub fn set_battery_sense_enable_pin(&mut self, value: u8) {
-        self.head[9] = value & 0xff;
+        self.head[Self::BATTERY_SENSE_ENABLE_PIN_OFFSET] = value;
     }
 
     pub fn battery_sense_flags(&self) -> u8 {
-        self.head[10]
+        self.head[Self::BATTERY_SENSE_FLAGS_OFFSET]
     }
 
     pub fn set_battery_sense_flags(&mut self, value: u8) {
-        self.head[10] = value & 0x00;
+        self.head[Self::BATTERY_SENSE_FLAGS_OFFSET] = value & Self::BATTERY_SENSE_FLAGS_MASK;
     }
 
     pub fn capacity_estimator(&self) -> u8 {
-        self.head[11]
+        self.head[Self::CAPACITY_ESTIMATOR_OFFSET]
     }
 
     pub fn set_capacity_estimator(&mut self, value: u8) {
-        self.head[11] = value & 0xff;
+        self.head[Self::CAPACITY_ESTIMATOR_OFFSET] = value;
     }
 
     pub fn voltage_scaling_factor(&self) -> u16 {
-        u16::from_le_bytes([self.head[12], self.head[13]])
+        u16::from_le_bytes([self.head[Self::VOLTAGE_SCALING_FACTOR_OFFSET + 0], self.head[Self::VOLTAGE_SCALING_FACTOR_OFFSET + 1]])
     }
 
     pub fn set_voltage_scaling_factor(&mut self, value: u16) {
-        self.head[12..14].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::VOLTAGE_SCALING_FACTOR_OFFSET..Self::VOLTAGE_SCALING_FACTOR_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn deep_sleep_current_ua(&self) -> u32 {
-        u32::from_le_bytes([self.head[14], self.head[15], self.head[16], self.head[17]])
+        u32::from_le_bytes([self.head[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 0], self.head[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 1], self.head[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 2], self.head[Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 3]])
     }
 
     pub fn set_deep_sleep_current_ua(&mut self, value: u32) {
-        self.head[14..18].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::DEEP_SLEEP_CURRENT_UA_OFFSET..Self::DEEP_SLEEP_CURRENT_UA_OFFSET + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn deep_sleep_time_seconds(&self) -> u16 {
-        u16::from_le_bytes([self.head[18], self.head[19]])
+        u16::from_le_bytes([self.head[Self::DEEP_SLEEP_TIME_SECONDS_OFFSET + 0], self.head[Self::DEEP_SLEEP_TIME_SECONDS_OFFSET + 1]])
     }
 
     pub fn set_deep_sleep_time_seconds(&mut self, value: u16) {
-        self.head[18..20].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::DEEP_SLEEP_TIME_SECONDS_OFFSET..Self::DEEP_SLEEP_TIME_SECONDS_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn charge_enable_pin(&self) -> u8 {
-        self.head[20]
+        self.head[Self::CHARGE_ENABLE_PIN_OFFSET]
     }
 
     pub fn set_charge_enable_pin(&mut self, value: u8) {
-        self.head[20] = value & 0xff;
+        self.head[Self::CHARGE_ENABLE_PIN_OFFSET] = value;
     }
 
     pub fn charge_state_pin(&self) -> u8 {
-        self.head[21]
+        self.head[Self::CHARGE_STATE_PIN_OFFSET]
     }
 
     pub fn set_charge_state_pin(&mut self, value: u8) {
-        self.head[21] = value & 0xff;
+        self.head[Self::CHARGE_STATE_PIN_OFFSET] = value;
     }
 
     pub fn charger_flags(&self) -> u8 {
-        self.head[22]
+        self.head[Self::CHARGER_FLAGS_OFFSET]
     }
 
     pub fn set_charger_flags(&mut self, value: u8) {
-        self.head[22] = value & 0x03;
+        self.head[Self::CHARGER_FLAGS_OFFSET] = value & Self::CHARGER_FLAGS_MASK;
     }
 
     pub fn min_wake_time_seconds(&self) -> u16 {
-        u16::from_le_bytes([self.head[23], self.head[24]])
+        u16::from_le_bytes([self.head[Self::MIN_WAKE_TIME_SECONDS_OFFSET + 0], self.head[Self::MIN_WAKE_TIME_SECONDS_OFFSET + 1]])
     }
 
     pub fn set_min_wake_time_seconds(&mut self, value: u16) {
-        self.head[23..25].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::MIN_WAKE_TIME_SECONDS_OFFSET..Self::MIN_WAKE_TIME_SECONDS_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn screen_timeout_seconds(&self) -> u8 {
-        self.head[25]
+        self.head[Self::SCREEN_TIMEOUT_SECONDS_OFFSET]
     }
 
     pub fn set_screen_timeout_seconds(&mut self, value: u8) {
-        self.head[25] = value & 0xff;
+        self.head[Self::SCREEN_TIMEOUT_SECONDS_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 4] {
-        self.head[26..30].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 4].try_into().expect("generated field width")
     }
 }
 
@@ -418,6 +457,43 @@ pub struct DisplayConfig {
 impl DisplayConfig {
     pub const ID: u8 = 0x20;
     pub const HEAD_LEN: usize = 46;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const DISPLAY_TECHNOLOGY_OFFSET: usize = 1;
+    const PANEL_IC_TYPE_OFFSET: usize = 2;
+    const PIXEL_WIDTH_OFFSET: usize = 4;
+    const PIXEL_HEIGHT_OFFSET: usize = 6;
+    const ACTIVE_WIDTH_MM_OFFSET: usize = 8;
+    const ACTIVE_HEIGHT_MM_OFFSET: usize = 10;
+    const LEGACY_TAGTYPE_OFFSET: usize = 12;
+    const ROTATION_OFFSET: usize = 14;
+    const RESET_PIN_OFFSET: usize = 15;
+    const BUSY_PIN_OFFSET: usize = 16;
+    const DC_PIN_OFFSET: usize = 17;
+    const CS_PIN_OFFSET: usize = 18;
+    const DATA_PIN_OFFSET: usize = 19;
+    const PARTIAL_UPDATE_SUPPORT_OFFSET: usize = 20;
+    const COLOR_SCHEME_OFFSET: usize = 21;
+    const TRANSMISSION_MODES_OFFSET: usize = 22;
+    const TRANSMISSION_MODES_MASK: u8 = 0x9f;
+    const CLK_PIN_OFFSET: usize = 23;
+    const CS_PIN_2_OFFSET: usize = 24;
+    const RESERVED_PIN_3_OFFSET: usize = 25;
+    const RESERVED_PIN_4_OFFSET: usize = 26;
+    const RESERVED_PIN_5_OFFSET: usize = 27;
+    const RESERVED_PIN_6_OFFSET: usize = 28;
+    const RESERVED_PIN_7_OFFSET: usize = 29;
+    const RESERVED_PIN_8_OFFSET: usize = 30;
+    const FULL_UPDATE_MC_OFFSET: usize = 31;
+    const FRAME_SPLIT_OFFSET: usize = 33;
+    const FRAME_SCAN_OFFSET: usize = 34;
+    const FRAME_SCAN_MASK: u8 = 0x0f;
+    const PART_WIDTH_OFFSET: usize = 35;
+    const PART_STRIDE_OFFSET: usize = 37;
+    const PLANE_INVERT_OFFSET: usize = 39;
+    const PLANE_INVERT_MASK: u8 = 0x03;
+    const PIXEL_PACK_OFFSET: usize = 40;
+    const ROW_ORDER_OFFSET: usize = 41;
+    const RESERVED_OFFSET: usize = 42;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -428,13 +504,13 @@ impl DisplayConfig {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[22] & 0x60 != 0 {
+        if self.head[Self::TRANSMISSION_MODES_OFFSET] & !Self::TRANSMISSION_MODES_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
-        if self.head[34] & 0xf0 != 0 {
+        if self.head[Self::FRAME_SCAN_OFFSET] & !Self::FRAME_SCAN_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
-        if self.head[39] & 0xfc != 0 {
+        if self.head[Self::PLANE_INVERT_OFFSET] & !Self::PLANE_INVERT_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -456,254 +532,254 @@ impl DisplayConfig {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[22] &= 0x9f;
-        packet.head[34] &= 0x0f;
-        packet.head[39] &= 0x03;
+        packet.head[Self::TRANSMISSION_MODES_OFFSET] &= Self::TRANSMISSION_MODES_MASK;
+        packet.head[Self::FRAME_SCAN_OFFSET] &= Self::FRAME_SCAN_MASK;
+        packet.head[Self::PLANE_INVERT_OFFSET] &= Self::PLANE_INVERT_MASK;
         packet
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn display_technology(&self) -> u8 {
-        self.head[1]
+        self.head[Self::DISPLAY_TECHNOLOGY_OFFSET]
     }
 
     pub fn set_display_technology(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::DISPLAY_TECHNOLOGY_OFFSET] = value;
     }
 
     pub fn panel_ic_type(&self) -> u16 {
-        u16::from_le_bytes([self.head[2], self.head[3]])
+        u16::from_le_bytes([self.head[Self::PANEL_IC_TYPE_OFFSET + 0], self.head[Self::PANEL_IC_TYPE_OFFSET + 1]])
     }
 
     pub fn set_panel_ic_type(&mut self, value: u16) {
-        self.head[2..4].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::PANEL_IC_TYPE_OFFSET..Self::PANEL_IC_TYPE_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn pixel_width(&self) -> u16 {
-        u16::from_le_bytes([self.head[4], self.head[5]])
+        u16::from_le_bytes([self.head[Self::PIXEL_WIDTH_OFFSET + 0], self.head[Self::PIXEL_WIDTH_OFFSET + 1]])
     }
 
     pub fn set_pixel_width(&mut self, value: u16) {
-        self.head[4..6].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::PIXEL_WIDTH_OFFSET..Self::PIXEL_WIDTH_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn pixel_height(&self) -> u16 {
-        u16::from_le_bytes([self.head[6], self.head[7]])
+        u16::from_le_bytes([self.head[Self::PIXEL_HEIGHT_OFFSET + 0], self.head[Self::PIXEL_HEIGHT_OFFSET + 1]])
     }
 
     pub fn set_pixel_height(&mut self, value: u16) {
-        self.head[6..8].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::PIXEL_HEIGHT_OFFSET..Self::PIXEL_HEIGHT_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn active_width_mm(&self) -> u16 {
-        u16::from_le_bytes([self.head[8], self.head[9]])
+        u16::from_le_bytes([self.head[Self::ACTIVE_WIDTH_MM_OFFSET + 0], self.head[Self::ACTIVE_WIDTH_MM_OFFSET + 1]])
     }
 
     pub fn set_active_width_mm(&mut self, value: u16) {
-        self.head[8..10].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::ACTIVE_WIDTH_MM_OFFSET..Self::ACTIVE_WIDTH_MM_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn active_height_mm(&self) -> u16 {
-        u16::from_le_bytes([self.head[10], self.head[11]])
+        u16::from_le_bytes([self.head[Self::ACTIVE_HEIGHT_MM_OFFSET + 0], self.head[Self::ACTIVE_HEIGHT_MM_OFFSET + 1]])
     }
 
     pub fn set_active_height_mm(&mut self, value: u16) {
-        self.head[10..12].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::ACTIVE_HEIGHT_MM_OFFSET..Self::ACTIVE_HEIGHT_MM_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn legacy_tagtype(&self) -> u16 {
-        u16::from_le_bytes([self.head[12], self.head[13]])
+        u16::from_le_bytes([self.head[Self::LEGACY_TAGTYPE_OFFSET + 0], self.head[Self::LEGACY_TAGTYPE_OFFSET + 1]])
     }
 
     pub fn set_legacy_tagtype(&mut self, value: u16) {
-        self.head[12..14].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::LEGACY_TAGTYPE_OFFSET..Self::LEGACY_TAGTYPE_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn rotation(&self) -> u8 {
-        self.head[14]
+        self.head[Self::ROTATION_OFFSET]
     }
 
     pub fn set_rotation(&mut self, value: u8) {
-        self.head[14] = value & 0xff;
+        self.head[Self::ROTATION_OFFSET] = value;
     }
 
     pub fn reset_pin(&self) -> u8 {
-        self.head[15]
+        self.head[Self::RESET_PIN_OFFSET]
     }
 
     pub fn set_reset_pin(&mut self, value: u8) {
-        self.head[15] = value & 0xff;
+        self.head[Self::RESET_PIN_OFFSET] = value;
     }
 
     pub fn busy_pin(&self) -> u8 {
-        self.head[16]
+        self.head[Self::BUSY_PIN_OFFSET]
     }
 
     pub fn set_busy_pin(&mut self, value: u8) {
-        self.head[16] = value & 0xff;
+        self.head[Self::BUSY_PIN_OFFSET] = value;
     }
 
     pub fn dc_pin(&self) -> u8 {
-        self.head[17]
+        self.head[Self::DC_PIN_OFFSET]
     }
 
     pub fn set_dc_pin(&mut self, value: u8) {
-        self.head[17] = value & 0xff;
+        self.head[Self::DC_PIN_OFFSET] = value;
     }
 
     pub fn cs_pin(&self) -> u8 {
-        self.head[18]
+        self.head[Self::CS_PIN_OFFSET]
     }
 
     pub fn set_cs_pin(&mut self, value: u8) {
-        self.head[18] = value & 0xff;
+        self.head[Self::CS_PIN_OFFSET] = value;
     }
 
     pub fn data_pin(&self) -> u8 {
-        self.head[19]
+        self.head[Self::DATA_PIN_OFFSET]
     }
 
     pub fn set_data_pin(&mut self, value: u8) {
-        self.head[19] = value & 0xff;
+        self.head[Self::DATA_PIN_OFFSET] = value;
     }
 
     pub fn partial_update_support(&self) -> u8 {
-        self.head[20]
+        self.head[Self::PARTIAL_UPDATE_SUPPORT_OFFSET]
     }
 
     pub fn set_partial_update_support(&mut self, value: u8) {
-        self.head[20] = value & 0xff;
+        self.head[Self::PARTIAL_UPDATE_SUPPORT_OFFSET] = value;
     }
 
     pub fn color_scheme(&self) -> u8 {
-        self.head[21]
+        self.head[Self::COLOR_SCHEME_OFFSET]
     }
 
     pub fn set_color_scheme(&mut self, value: u8) {
-        self.head[21] = value & 0xff;
+        self.head[Self::COLOR_SCHEME_OFFSET] = value;
     }
 
     pub fn transmission_modes(&self) -> u8 {
-        self.head[22]
+        self.head[Self::TRANSMISSION_MODES_OFFSET]
     }
 
     pub fn set_transmission_modes(&mut self, value: u8) {
-        self.head[22] = value & 0x9f;
+        self.head[Self::TRANSMISSION_MODES_OFFSET] = value & Self::TRANSMISSION_MODES_MASK;
     }
 
     pub fn clk_pin(&self) -> u8 {
-        self.head[23]
+        self.head[Self::CLK_PIN_OFFSET]
     }
 
     pub fn set_clk_pin(&mut self, value: u8) {
-        self.head[23] = value & 0xff;
+        self.head[Self::CLK_PIN_OFFSET] = value;
     }
 
     pub fn cs_pin_2(&self) -> u8 {
-        self.head[24]
+        self.head[Self::CS_PIN_2_OFFSET]
     }
 
     pub fn set_cs_pin_2(&mut self, value: u8) {
-        self.head[24] = value & 0xff;
+        self.head[Self::CS_PIN_2_OFFSET] = value;
     }
 
     pub fn reserved_pin_3(&self) -> u8 {
-        self.head[25]
+        self.head[Self::RESERVED_PIN_3_OFFSET]
     }
 
     pub fn reserved_pin_4(&self) -> u8 {
-        self.head[26]
+        self.head[Self::RESERVED_PIN_4_OFFSET]
     }
 
     pub fn reserved_pin_5(&self) -> u8 {
-        self.head[27]
+        self.head[Self::RESERVED_PIN_5_OFFSET]
     }
 
     pub fn reserved_pin_6(&self) -> u8 {
-        self.head[28]
+        self.head[Self::RESERVED_PIN_6_OFFSET]
     }
 
     pub fn reserved_pin_7(&self) -> u8 {
-        self.head[29]
+        self.head[Self::RESERVED_PIN_7_OFFSET]
     }
 
     pub fn reserved_pin_8(&self) -> u8 {
-        self.head[30]
+        self.head[Self::RESERVED_PIN_8_OFFSET]
     }
 
     pub fn full_update_mc(&self) -> u16 {
-        u16::from_le_bytes([self.head[31], self.head[32]])
+        u16::from_le_bytes([self.head[Self::FULL_UPDATE_MC_OFFSET + 0], self.head[Self::FULL_UPDATE_MC_OFFSET + 1]])
     }
 
     pub fn set_full_update_mc(&mut self, value: u16) {
-        self.head[31..33].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::FULL_UPDATE_MC_OFFSET..Self::FULL_UPDATE_MC_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn frame_split(&self) -> u8 {
-        self.head[33]
+        self.head[Self::FRAME_SPLIT_OFFSET]
     }
 
     pub fn set_frame_split(&mut self, value: u8) {
-        self.head[33] = value & 0xff;
+        self.head[Self::FRAME_SPLIT_OFFSET] = value;
     }
 
     pub fn frame_scan(&self) -> u8 {
-        self.head[34]
+        self.head[Self::FRAME_SCAN_OFFSET]
     }
 
     pub fn set_frame_scan(&mut self, value: u8) {
-        self.head[34] = value & 0x0f;
+        self.head[Self::FRAME_SCAN_OFFSET] = value & Self::FRAME_SCAN_MASK;
     }
 
     pub fn part_width(&self) -> u16 {
-        u16::from_le_bytes([self.head[35], self.head[36]])
+        u16::from_le_bytes([self.head[Self::PART_WIDTH_OFFSET + 0], self.head[Self::PART_WIDTH_OFFSET + 1]])
     }
 
     pub fn set_part_width(&mut self, value: u16) {
-        self.head[35..37].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::PART_WIDTH_OFFSET..Self::PART_WIDTH_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn part_stride(&self) -> u16 {
-        u16::from_le_bytes([self.head[37], self.head[38]])
+        u16::from_le_bytes([self.head[Self::PART_STRIDE_OFFSET + 0], self.head[Self::PART_STRIDE_OFFSET + 1]])
     }
 
     pub fn set_part_stride(&mut self, value: u16) {
-        self.head[37..39].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::PART_STRIDE_OFFSET..Self::PART_STRIDE_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn plane_invert(&self) -> u8 {
-        self.head[39]
+        self.head[Self::PLANE_INVERT_OFFSET]
     }
 
     pub fn set_plane_invert(&mut self, value: u8) {
-        self.head[39] = value & 0x03;
+        self.head[Self::PLANE_INVERT_OFFSET] = value & Self::PLANE_INVERT_MASK;
     }
 
     pub fn pixel_pack(&self) -> u8 {
-        self.head[40]
+        self.head[Self::PIXEL_PACK_OFFSET]
     }
 
     pub fn set_pixel_pack(&mut self, value: u8) {
-        self.head[40] = value & 0xff;
+        self.head[Self::PIXEL_PACK_OFFSET] = value;
     }
 
     pub fn row_order(&self) -> u8 {
-        self.head[41]
+        self.head[Self::ROW_ORDER_OFFSET]
     }
 
     pub fn set_row_order(&mut self, value: u8) {
-        self.head[41] = value & 0xff;
+        self.head[Self::ROW_ORDER_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 4] {
-        self.head[42..46].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 4].try_into().expect("generated field width")
     }
 }
 
@@ -715,6 +791,15 @@ pub struct LedConfig {
 impl LedConfig {
     pub const ID: u8 = 0x21;
     pub const HEAD_LEN: usize = 22;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const LED_TYPE_OFFSET: usize = 1;
+    const LED_1_R_OFFSET: usize = 2;
+    const LED_2_G_OFFSET: usize = 3;
+    const LED_3_B_OFFSET: usize = 4;
+    const LED_4_OFFSET: usize = 5;
+    const LED_FLAGS_OFFSET: usize = 6;
+    const LED_FLAGS_MASK: u8 = 0x1f;
+    const RESERVED_OFFSET: usize = 7;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -725,7 +810,7 @@ impl LedConfig {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[6] & 0xe0 != 0 {
+        if self.head[Self::LED_FLAGS_OFFSET] & !Self::LED_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -747,68 +832,68 @@ impl LedConfig {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[6] &= 0x1f;
+        packet.head[Self::LED_FLAGS_OFFSET] &= Self::LED_FLAGS_MASK;
         packet
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn led_type(&self) -> u8 {
-        self.head[1]
+        self.head[Self::LED_TYPE_OFFSET]
     }
 
     pub fn set_led_type(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::LED_TYPE_OFFSET] = value;
     }
 
     pub fn led_1_r(&self) -> u8 {
-        self.head[2]
+        self.head[Self::LED_1_R_OFFSET]
     }
 
     pub fn set_led_1_r(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::LED_1_R_OFFSET] = value;
     }
 
     pub fn led_2_g(&self) -> u8 {
-        self.head[3]
+        self.head[Self::LED_2_G_OFFSET]
     }
 
     pub fn set_led_2_g(&mut self, value: u8) {
-        self.head[3] = value & 0xff;
+        self.head[Self::LED_2_G_OFFSET] = value;
     }
 
     pub fn led_3_b(&self) -> u8 {
-        self.head[4]
+        self.head[Self::LED_3_B_OFFSET]
     }
 
     pub fn set_led_3_b(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::LED_3_B_OFFSET] = value;
     }
 
     pub fn led_4(&self) -> u8 {
-        self.head[5]
+        self.head[Self::LED_4_OFFSET]
     }
 
     pub fn set_led_4(&mut self, value: u8) {
-        self.head[5] = value & 0xff;
+        self.head[Self::LED_4_OFFSET] = value;
     }
 
     pub fn led_flags(&self) -> u8 {
-        self.head[6]
+        self.head[Self::LED_FLAGS_OFFSET]
     }
 
     pub fn set_led_flags(&mut self, value: u8) {
-        self.head[6] = value & 0x1f;
+        self.head[Self::LED_FLAGS_OFFSET] = value & Self::LED_FLAGS_MASK;
     }
 
     pub fn reserved(&self) -> &[u8; 15] {
-        self.head[7..22].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 15].try_into().expect("generated field width")
     }
 }
 
@@ -820,6 +905,12 @@ pub struct SensorData {
 impl SensorData {
     pub const ID: u8 = 0x23;
     pub const HEAD_LEN: usize = 30;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const SENSOR_TYPE_OFFSET: usize = 1;
+    const BUS_ID_OFFSET: usize = 3;
+    const I2C_ADDR_7BIT_OFFSET: usize = 4;
+    const MSD_DATA_START_BYTE_OFFSET: usize = 5;
+    const RESERVED_OFFSET: usize = 6;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -853,47 +944,47 @@ impl SensorData {
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn sensor_type(&self) -> u16 {
-        u16::from_le_bytes([self.head[1], self.head[2]])
+        u16::from_le_bytes([self.head[Self::SENSOR_TYPE_OFFSET + 0], self.head[Self::SENSOR_TYPE_OFFSET + 1]])
     }
 
     pub fn set_sensor_type(&mut self, value: u16) {
-        self.head[1..3].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::SENSOR_TYPE_OFFSET..Self::SENSOR_TYPE_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn bus_id(&self) -> u8 {
-        self.head[3]
+        self.head[Self::BUS_ID_OFFSET]
     }
 
     pub fn set_bus_id(&mut self, value: u8) {
-        self.head[3] = value & 0xff;
+        self.head[Self::BUS_ID_OFFSET] = value;
     }
 
     pub fn i2c_addr_7bit(&self) -> u8 {
-        self.head[4]
+        self.head[Self::I2C_ADDR_7BIT_OFFSET]
     }
 
     pub fn set_i2c_addr_7bit(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::I2C_ADDR_7BIT_OFFSET] = value;
     }
 
     pub fn msd_data_start_byte(&self) -> u8 {
-        self.head[5]
+        self.head[Self::MSD_DATA_START_BYTE_OFFSET]
     }
 
     pub fn set_msd_data_start_byte(&mut self, value: u8) {
-        self.head[5] = value & 0xff;
+        self.head[Self::MSD_DATA_START_BYTE_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 24] {
-        self.head[6..30].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 24].try_into().expect("generated field width")
     }
 }
 
@@ -905,6 +996,23 @@ pub struct DataBus {
 impl DataBus {
     pub const ID: u8 = 0x24;
     pub const HEAD_LEN: usize = 30;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const BUS_TYPE_OFFSET: usize = 1;
+    const PIN_1_OFFSET: usize = 2;
+    const PIN_2_OFFSET: usize = 3;
+    const PIN_3_OFFSET: usize = 4;
+    const PIN_4_OFFSET: usize = 5;
+    const PIN_5_OFFSET: usize = 6;
+    const PIN_6_OFFSET: usize = 7;
+    const PIN_7_OFFSET: usize = 8;
+    const BUS_SPEED_HZ_OFFSET: usize = 9;
+    const BUS_FLAGS_OFFSET: usize = 13;
+    const BUS_FLAGS_MASK: u8 = 0x00;
+    const PULLUPS_OFFSET: usize = 14;
+    const PULLUPS_MASK: u8 = 0x7f;
+    const PULLDOWNS_OFFSET: usize = 15;
+    const PULLDOWNS_MASK: u8 = 0x7f;
+    const RESERVED_OFFSET: usize = 16;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -915,13 +1023,13 @@ impl DataBus {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[13] & 0xff != 0 {
+        if self.head[Self::BUS_FLAGS_OFFSET] & !Self::BUS_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
-        if self.head[14] & 0x80 != 0 {
+        if self.head[Self::PULLUPS_OFFSET] & !Self::PULLUPS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
-        if self.head[15] & 0x80 != 0 {
+        if self.head[Self::PULLDOWNS_OFFSET] & !Self::PULLDOWNS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -943,118 +1051,118 @@ impl DataBus {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[13] &= 0x00;
-        packet.head[14] &= 0x7f;
-        packet.head[15] &= 0x7f;
+        packet.head[Self::BUS_FLAGS_OFFSET] &= Self::BUS_FLAGS_MASK;
+        packet.head[Self::PULLUPS_OFFSET] &= Self::PULLUPS_MASK;
+        packet.head[Self::PULLDOWNS_OFFSET] &= Self::PULLDOWNS_MASK;
         packet
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn bus_type(&self) -> u8 {
-        self.head[1]
+        self.head[Self::BUS_TYPE_OFFSET]
     }
 
     pub fn set_bus_type(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::BUS_TYPE_OFFSET] = value;
     }
 
     pub fn pin_1(&self) -> u8 {
-        self.head[2]
+        self.head[Self::PIN_1_OFFSET]
     }
 
     pub fn set_pin_1(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::PIN_1_OFFSET] = value;
     }
 
     pub fn pin_2(&self) -> u8 {
-        self.head[3]
+        self.head[Self::PIN_2_OFFSET]
     }
 
     pub fn set_pin_2(&mut self, value: u8) {
-        self.head[3] = value & 0xff;
+        self.head[Self::PIN_2_OFFSET] = value;
     }
 
     pub fn pin_3(&self) -> u8 {
-        self.head[4]
+        self.head[Self::PIN_3_OFFSET]
     }
 
     pub fn set_pin_3(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::PIN_3_OFFSET] = value;
     }
 
     pub fn pin_4(&self) -> u8 {
-        self.head[5]
+        self.head[Self::PIN_4_OFFSET]
     }
 
     pub fn set_pin_4(&mut self, value: u8) {
-        self.head[5] = value & 0xff;
+        self.head[Self::PIN_4_OFFSET] = value;
     }
 
     pub fn pin_5(&self) -> u8 {
-        self.head[6]
+        self.head[Self::PIN_5_OFFSET]
     }
 
     pub fn set_pin_5(&mut self, value: u8) {
-        self.head[6] = value & 0xff;
+        self.head[Self::PIN_5_OFFSET] = value;
     }
 
     pub fn pin_6(&self) -> u8 {
-        self.head[7]
+        self.head[Self::PIN_6_OFFSET]
     }
 
     pub fn set_pin_6(&mut self, value: u8) {
-        self.head[7] = value & 0xff;
+        self.head[Self::PIN_6_OFFSET] = value;
     }
 
     pub fn pin_7(&self) -> u8 {
-        self.head[8]
+        self.head[Self::PIN_7_OFFSET]
     }
 
     pub fn set_pin_7(&mut self, value: u8) {
-        self.head[8] = value & 0xff;
+        self.head[Self::PIN_7_OFFSET] = value;
     }
 
     pub fn bus_speed_hz(&self) -> u32 {
-        u32::from_le_bytes([self.head[9], self.head[10], self.head[11], self.head[12]])
+        u32::from_le_bytes([self.head[Self::BUS_SPEED_HZ_OFFSET + 0], self.head[Self::BUS_SPEED_HZ_OFFSET + 1], self.head[Self::BUS_SPEED_HZ_OFFSET + 2], self.head[Self::BUS_SPEED_HZ_OFFSET + 3]])
     }
 
     pub fn set_bus_speed_hz(&mut self, value: u32) {
-        self.head[9..13].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::BUS_SPEED_HZ_OFFSET..Self::BUS_SPEED_HZ_OFFSET + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn bus_flags(&self) -> u8 {
-        self.head[13]
+        self.head[Self::BUS_FLAGS_OFFSET]
     }
 
     pub fn set_bus_flags(&mut self, value: u8) {
-        self.head[13] = value & 0x00;
+        self.head[Self::BUS_FLAGS_OFFSET] = value & Self::BUS_FLAGS_MASK;
     }
 
     pub fn pullups(&self) -> u8 {
-        self.head[14]
+        self.head[Self::PULLUPS_OFFSET]
     }
 
     pub fn set_pullups(&mut self, value: u8) {
-        self.head[14] = value & 0x7f;
+        self.head[Self::PULLUPS_OFFSET] = value & Self::PULLUPS_MASK;
     }
 
     pub fn pulldowns(&self) -> u8 {
-        self.head[15]
+        self.head[Self::PULLDOWNS_OFFSET]
     }
 
     pub fn set_pulldowns(&mut self, value: u8) {
-        self.head[15] = value & 0x7f;
+        self.head[Self::PULLDOWNS_OFFSET] = value & Self::PULLDOWNS_MASK;
     }
 
     pub fn reserved(&self) -> &[u8; 14] {
-        self.head[16..30].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 14].try_into().expect("generated field width")
     }
 }
 
@@ -1066,6 +1174,25 @@ pub struct BinaryInputs {
 impl BinaryInputs {
     pub const ID: u8 = 0x25;
     pub const HEAD_LEN: usize = 30;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const INPUT_TYPE_OFFSET: usize = 1;
+    const DISPLAY_AS_OFFSET: usize = 2;
+    const INPUTPIN1_OFFSET: usize = 3;
+    const INPUTPIN2_OFFSET: usize = 4;
+    const INPUTPIN3_OFFSET: usize = 5;
+    const INPUTPIN4_OFFSET: usize = 6;
+    const INPUTPIN5_OFFSET: usize = 7;
+    const INPUTPIN6_OFFSET: usize = 8;
+    const INPUTPIN7_OFFSET: usize = 9;
+    const INPUTPIN8_OFFSET: usize = 10;
+    const ISUSED_OFFSET: usize = 11;
+    const INVERT_OFFSET: usize = 12;
+    const PULLUPS_OFFSET: usize = 13;
+    const PULLDOWNS_OFFSET: usize = 14;
+    const BUTTON_DATA_BYTE_INDEX_OFFSET: usize = 15;
+    const POWER_OFF_FLAGS_OFFSET: usize = 16;
+    const POWER_OFF_HOLD_SEC_OFFSET: usize = 17;
+    const RESERVED_OFFSET: usize = 18;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -1099,151 +1226,151 @@ impl BinaryInputs {
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn input_type(&self) -> u8 {
-        self.head[1]
+        self.head[Self::INPUT_TYPE_OFFSET]
     }
 
     pub fn set_input_type(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::INPUT_TYPE_OFFSET] = value;
     }
 
     pub fn display_as(&self) -> u8 {
-        self.head[2]
+        self.head[Self::DISPLAY_AS_OFFSET]
     }
 
     pub fn set_display_as(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::DISPLAY_AS_OFFSET] = value;
     }
 
     pub fn inputpin1(&self) -> u8 {
-        self.head[3]
+        self.head[Self::INPUTPIN1_OFFSET]
     }
 
     pub fn set_inputpin1(&mut self, value: u8) {
-        self.head[3] = value & 0xff;
+        self.head[Self::INPUTPIN1_OFFSET] = value;
     }
 
     pub fn inputpin2(&self) -> u8 {
-        self.head[4]
+        self.head[Self::INPUTPIN2_OFFSET]
     }
 
     pub fn set_inputpin2(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::INPUTPIN2_OFFSET] = value;
     }
 
     pub fn inputpin3(&self) -> u8 {
-        self.head[5]
+        self.head[Self::INPUTPIN3_OFFSET]
     }
 
     pub fn set_inputpin3(&mut self, value: u8) {
-        self.head[5] = value & 0xff;
+        self.head[Self::INPUTPIN3_OFFSET] = value;
     }
 
     pub fn inputpin4(&self) -> u8 {
-        self.head[6]
+        self.head[Self::INPUTPIN4_OFFSET]
     }
 
     pub fn set_inputpin4(&mut self, value: u8) {
-        self.head[6] = value & 0xff;
+        self.head[Self::INPUTPIN4_OFFSET] = value;
     }
 
     pub fn inputpin5(&self) -> u8 {
-        self.head[7]
+        self.head[Self::INPUTPIN5_OFFSET]
     }
 
     pub fn set_inputpin5(&mut self, value: u8) {
-        self.head[7] = value & 0xff;
+        self.head[Self::INPUTPIN5_OFFSET] = value;
     }
 
     pub fn inputpin6(&self) -> u8 {
-        self.head[8]
+        self.head[Self::INPUTPIN6_OFFSET]
     }
 
     pub fn set_inputpin6(&mut self, value: u8) {
-        self.head[8] = value & 0xff;
+        self.head[Self::INPUTPIN6_OFFSET] = value;
     }
 
     pub fn inputpin7(&self) -> u8 {
-        self.head[9]
+        self.head[Self::INPUTPIN7_OFFSET]
     }
 
     pub fn set_inputpin7(&mut self, value: u8) {
-        self.head[9] = value & 0xff;
+        self.head[Self::INPUTPIN7_OFFSET] = value;
     }
 
     pub fn inputpin8(&self) -> u8 {
-        self.head[10]
+        self.head[Self::INPUTPIN8_OFFSET]
     }
 
     pub fn set_inputpin8(&mut self, value: u8) {
-        self.head[10] = value & 0xff;
+        self.head[Self::INPUTPIN8_OFFSET] = value;
     }
 
     pub fn isused(&self) -> u8 {
-        self.head[11]
+        self.head[Self::ISUSED_OFFSET]
     }
 
     pub fn set_isused(&mut self, value: u8) {
-        self.head[11] = value & 0xff;
+        self.head[Self::ISUSED_OFFSET] = value;
     }
 
     pub fn invert(&self) -> u8 {
-        self.head[12]
+        self.head[Self::INVERT_OFFSET]
     }
 
     pub fn set_invert(&mut self, value: u8) {
-        self.head[12] = value & 0xff;
+        self.head[Self::INVERT_OFFSET] = value;
     }
 
     pub fn pullups(&self) -> u8 {
-        self.head[13]
+        self.head[Self::PULLUPS_OFFSET]
     }
 
     pub fn set_pullups(&mut self, value: u8) {
-        self.head[13] = value & 0xff;
+        self.head[Self::PULLUPS_OFFSET] = value;
     }
 
     pub fn pulldowns(&self) -> u8 {
-        self.head[14]
+        self.head[Self::PULLDOWNS_OFFSET]
     }
 
     pub fn set_pulldowns(&mut self, value: u8) {
-        self.head[14] = value & 0xff;
+        self.head[Self::PULLDOWNS_OFFSET] = value;
     }
 
     pub fn button_data_byte_index(&self) -> u8 {
-        self.head[15]
+        self.head[Self::BUTTON_DATA_BYTE_INDEX_OFFSET]
     }
 
     pub fn set_button_data_byte_index(&mut self, value: u8) {
-        self.head[15] = value & 0xff;
+        self.head[Self::BUTTON_DATA_BYTE_INDEX_OFFSET] = value;
     }
 
     pub fn power_off_flags(&self) -> u8 {
-        self.head[16]
+        self.head[Self::POWER_OFF_FLAGS_OFFSET]
     }
 
     pub fn set_power_off_flags(&mut self, value: u8) {
-        self.head[16] = value & 0xff;
+        self.head[Self::POWER_OFF_FLAGS_OFFSET] = value;
     }
 
     pub fn power_off_hold_sec(&self) -> u8 {
-        self.head[17]
+        self.head[Self::POWER_OFF_HOLD_SEC_OFFSET]
     }
 
     pub fn set_power_off_hold_sec(&mut self, value: u8) {
-        self.head[17] = value & 0xff;
+        self.head[Self::POWER_OFF_HOLD_SEC_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 12] {
-        self.head[18..30].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 12].try_into().expect("generated field width")
     }
 }
 
@@ -1255,6 +1382,10 @@ pub struct WifiConfig {
 impl WifiConfig {
     pub const ID: u8 = 0x26;
     pub const HEAD_LEN: usize = 160;
+    const SSID_OFFSET: usize = 0;
+    const PASSWORD_OFFSET: usize = 32;
+    const ENCRYPTION_TYPE_OFFSET: usize = 64;
+    const RESERVED_OFFSET: usize = 65;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -1288,31 +1419,31 @@ impl WifiConfig {
     }
 
     pub fn ssid(&self) -> &[u8; 32] {
-        self.head[0..32].try_into().expect("generated field width")
+        self.head[Self::SSID_OFFSET..Self::SSID_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_ssid(&mut self, value: &[u8; 32]) {
-        self.head[0..32].copy_from_slice(value);
+        self.head[Self::SSID_OFFSET..Self::SSID_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn password(&self) -> &[u8; 32] {
-        self.head[32..64].try_into().expect("generated field width")
+        self.head[Self::PASSWORD_OFFSET..Self::PASSWORD_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_password(&mut self, value: &[u8; 32]) {
-        self.head[32..64].copy_from_slice(value);
+        self.head[Self::PASSWORD_OFFSET..Self::PASSWORD_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn encryption_type(&self) -> u8 {
-        self.head[64]
+        self.head[Self::ENCRYPTION_TYPE_OFFSET]
     }
 
     pub fn set_encryption_type(&mut self, value: u8) {
-        self.head[64] = value & 0xff;
+        self.head[Self::ENCRYPTION_TYPE_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 95] {
-        self.head[65..160].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 95].try_into().expect("generated field width")
     }
 }
 
@@ -1324,6 +1455,13 @@ pub struct SecurityConfig {
 impl SecurityConfig {
     pub const ID: u8 = 0x27;
     pub const HEAD_LEN: usize = 64;
+    const ENCRYPTION_ENABLED_OFFSET: usize = 0;
+    const ENCRYPTION_KEY_OFFSET: usize = 1;
+    const SESSION_TIMEOUT_SECONDS_OFFSET: usize = 17;
+    const FLAGS_OFFSET: usize = 19;
+    const FLAGS_MASK: u8 = 0x7f;
+    const RESET_PIN_OFFSET: usize = 20;
+    const RESERVED_OFFSET: usize = 21;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -1334,7 +1472,7 @@ impl SecurityConfig {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[19] & 0x80 != 0 {
+        if self.head[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -1356,52 +1494,52 @@ impl SecurityConfig {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[19] &= 0x7f;
+        packet.head[Self::FLAGS_OFFSET] &= Self::FLAGS_MASK;
         packet
     }
 
     pub fn encryption_enabled(&self) -> u8 {
-        self.head[0]
+        self.head[Self::ENCRYPTION_ENABLED_OFFSET]
     }
 
     pub fn set_encryption_enabled(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::ENCRYPTION_ENABLED_OFFSET] = value;
     }
 
     pub fn encryption_key(&self) -> &[u8; 16] {
-        self.head[1..17].try_into().expect("generated field width")
+        self.head[Self::ENCRYPTION_KEY_OFFSET..Self::ENCRYPTION_KEY_OFFSET + 16].try_into().expect("generated field width")
     }
 
     pub fn set_encryption_key(&mut self, value: &[u8; 16]) {
-        self.head[1..17].copy_from_slice(value);
+        self.head[Self::ENCRYPTION_KEY_OFFSET..Self::ENCRYPTION_KEY_OFFSET + 16].copy_from_slice(value);
     }
 
     pub fn session_timeout_seconds(&self) -> u16 {
-        u16::from_le_bytes([self.head[17], self.head[18]])
+        u16::from_le_bytes([self.head[Self::SESSION_TIMEOUT_SECONDS_OFFSET + 0], self.head[Self::SESSION_TIMEOUT_SECONDS_OFFSET + 1]])
     }
 
     pub fn set_session_timeout_seconds(&mut self, value: u16) {
-        self.head[17..19].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::SESSION_TIMEOUT_SECONDS_OFFSET..Self::SESSION_TIMEOUT_SECONDS_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn flags(&self) -> u8 {
-        self.head[19]
+        self.head[Self::FLAGS_OFFSET]
     }
 
     pub fn set_flags(&mut self, value: u8) {
-        self.head[19] = value & 0x7f;
+        self.head[Self::FLAGS_OFFSET] = value & Self::FLAGS_MASK;
     }
 
     pub fn reset_pin(&self) -> u8 {
-        self.head[20]
+        self.head[Self::RESET_PIN_OFFSET]
     }
 
     pub fn set_reset_pin(&mut self, value: u8) {
-        self.head[20] = value & 0xff;
+        self.head[Self::RESET_PIN_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 43] {
-        self.head[21..64].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 43].try_into().expect("generated field width")
     }
 }
 
@@ -1413,6 +1551,19 @@ pub struct TouchController {
 impl TouchController {
     pub const ID: u8 = 0x28;
     pub const HEAD_LEN: usize = 32;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const TOUCH_IC_TYPE_OFFSET: usize = 1;
+    const BUS_ID_OFFSET: usize = 3;
+    const I2C_ADDR_7BIT_OFFSET: usize = 4;
+    const INT_PIN_OFFSET: usize = 5;
+    const RST_PIN_OFFSET: usize = 6;
+    const DISPLAY_INSTANCE_OFFSET: usize = 7;
+    const FLAGS_OFFSET: usize = 8;
+    const FLAGS_MASK: u8 = 0x07;
+    const POLL_INTERVAL_MS_OFFSET: usize = 9;
+    const TOUCH_DATA_START_BYTE_OFFSET: usize = 10;
+    const ENABLE_PIN_OFFSET: usize = 11;
+    const RESERVED_OFFSET: usize = 12;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -1423,7 +1574,7 @@ impl TouchController {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[8] & 0xf8 != 0 {
+        if self.head[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -1445,100 +1596,100 @@ impl TouchController {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[8] &= 0x07;
+        packet.head[Self::FLAGS_OFFSET] &= Self::FLAGS_MASK;
         packet
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn touch_ic_type(&self) -> u16 {
-        u16::from_le_bytes([self.head[1], self.head[2]])
+        u16::from_le_bytes([self.head[Self::TOUCH_IC_TYPE_OFFSET + 0], self.head[Self::TOUCH_IC_TYPE_OFFSET + 1]])
     }
 
     pub fn set_touch_ic_type(&mut self, value: u16) {
-        self.head[1..3].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::TOUCH_IC_TYPE_OFFSET..Self::TOUCH_IC_TYPE_OFFSET + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn bus_id(&self) -> u8 {
-        self.head[3]
+        self.head[Self::BUS_ID_OFFSET]
     }
 
     pub fn set_bus_id(&mut self, value: u8) {
-        self.head[3] = value & 0xff;
+        self.head[Self::BUS_ID_OFFSET] = value;
     }
 
     pub fn i2c_addr_7bit(&self) -> u8 {
-        self.head[4]
+        self.head[Self::I2C_ADDR_7BIT_OFFSET]
     }
 
     pub fn set_i2c_addr_7bit(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::I2C_ADDR_7BIT_OFFSET] = value;
     }
 
     pub fn int_pin(&self) -> u8 {
-        self.head[5]
+        self.head[Self::INT_PIN_OFFSET]
     }
 
     pub fn set_int_pin(&mut self, value: u8) {
-        self.head[5] = value & 0xff;
+        self.head[Self::INT_PIN_OFFSET] = value;
     }
 
     pub fn rst_pin(&self) -> u8 {
-        self.head[6]
+        self.head[Self::RST_PIN_OFFSET]
     }
 
     pub fn set_rst_pin(&mut self, value: u8) {
-        self.head[6] = value & 0xff;
+        self.head[Self::RST_PIN_OFFSET] = value;
     }
 
     pub fn display_instance(&self) -> u8 {
-        self.head[7]
+        self.head[Self::DISPLAY_INSTANCE_OFFSET]
     }
 
     pub fn set_display_instance(&mut self, value: u8) {
-        self.head[7] = value & 0xff;
+        self.head[Self::DISPLAY_INSTANCE_OFFSET] = value;
     }
 
     pub fn flags(&self) -> u8 {
-        self.head[8]
+        self.head[Self::FLAGS_OFFSET]
     }
 
     pub fn set_flags(&mut self, value: u8) {
-        self.head[8] = value & 0x07;
+        self.head[Self::FLAGS_OFFSET] = value & Self::FLAGS_MASK;
     }
 
     pub fn poll_interval_ms(&self) -> u8 {
-        self.head[9]
+        self.head[Self::POLL_INTERVAL_MS_OFFSET]
     }
 
     pub fn set_poll_interval_ms(&mut self, value: u8) {
-        self.head[9] = value & 0xff;
+        self.head[Self::POLL_INTERVAL_MS_OFFSET] = value;
     }
 
     pub fn touch_data_start_byte(&self) -> u8 {
-        self.head[10]
+        self.head[Self::TOUCH_DATA_START_BYTE_OFFSET]
     }
 
     pub fn set_touch_data_start_byte(&mut self, value: u8) {
-        self.head[10] = value & 0xff;
+        self.head[Self::TOUCH_DATA_START_BYTE_OFFSET] = value;
     }
 
     pub fn enable_pin(&self) -> u8 {
-        self.head[11]
+        self.head[Self::ENABLE_PIN_OFFSET]
     }
 
     pub fn set_enable_pin(&mut self, value: u8) {
-        self.head[11] = value & 0xff;
+        self.head[Self::ENABLE_PIN_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 20] {
-        self.head[12..32].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 20].try_into().expect("generated field width")
     }
 }
 
@@ -1550,6 +1701,13 @@ pub struct PassiveBuzzer {
 impl PassiveBuzzer {
     pub const ID: u8 = 0x29;
     pub const HEAD_LEN: usize = 32;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const DRIVE_PIN_OFFSET: usize = 1;
+    const ENABLE_PIN_OFFSET: usize = 2;
+    const FLAGS_OFFSET: usize = 3;
+    const FLAGS_MASK: u8 = 0x03;
+    const DUTY_PERCENT_OFFSET: usize = 4;
+    const RESERVED_OFFSET: usize = 5;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -1560,7 +1718,7 @@ impl PassiveBuzzer {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[3] & 0xfc != 0 {
+        if self.head[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -1582,52 +1740,52 @@ impl PassiveBuzzer {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[3] &= 0x03;
+        packet.head[Self::FLAGS_OFFSET] &= Self::FLAGS_MASK;
         packet
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn drive_pin(&self) -> u8 {
-        self.head[1]
+        self.head[Self::DRIVE_PIN_OFFSET]
     }
 
     pub fn set_drive_pin(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::DRIVE_PIN_OFFSET] = value;
     }
 
     pub fn enable_pin(&self) -> u8 {
-        self.head[2]
+        self.head[Self::ENABLE_PIN_OFFSET]
     }
 
     pub fn set_enable_pin(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::ENABLE_PIN_OFFSET] = value;
     }
 
     pub fn flags(&self) -> u8 {
-        self.head[3]
+        self.head[Self::FLAGS_OFFSET]
     }
 
     pub fn set_flags(&mut self, value: u8) {
-        self.head[3] = value & 0x03;
+        self.head[Self::FLAGS_OFFSET] = value & Self::FLAGS_MASK;
     }
 
     pub fn duty_percent(&self) -> u8 {
-        self.head[4]
+        self.head[Self::DUTY_PERCENT_OFFSET]
     }
 
     pub fn set_duty_percent(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::DUTY_PERCENT_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 27] {
-        self.head[5..32].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 27].try_into().expect("generated field width")
     }
 }
 
@@ -1639,6 +1797,24 @@ pub struct NfcConfig {
 impl NfcConfig {
     pub const ID: u8 = 0x2a;
     pub const HEAD_LEN: usize = 32;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const NFC_IC_TYPE_OFFSET: usize = 1;
+    const BUS_INSTANCE_OFFSET: usize = 2;
+    const FLAGS_OFFSET: usize = 3;
+    const FLAGS_MASK: u8 = 0x01;
+    const FIELD_DETECT_PIN_OFFSET: usize = 4;
+    const FIELD_DETECT_MODE_OFFSET: usize = 5;
+    const FIELD_DETECT_ACTIVE_OFFSET: usize = 6;
+    const FIELD_DETECT_DEBOUNCE_MS_OFFSET: usize = 7;
+    const POWER_PIN_OFFSET: usize = 8;
+    const POWER_ACTIVE_OFFSET: usize = 9;
+    const POWER_ON_DELAY_MS_OFFSET: usize = 10;
+    const POWER_OFF_DELAY_MS_OFFSET: usize = 11;
+    const ADV_BUTTON_BYTE_INDEX_OFFSET: usize = 12;
+    const ADV_BUTTON_BUTTON_ID_OFFSET: usize = 13;
+    const RESERVED_PIN_1_OFFSET: usize = 14;
+    const RESERVED_PIN_2_OFFSET: usize = 15;
+    const RESERVED_OFFSET: usize = 16;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -1649,7 +1825,7 @@ impl NfcConfig {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[3] & 0xfe != 0 {
+        if self.head[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -1671,132 +1847,132 @@ impl NfcConfig {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[3] &= 0x01;
+        packet.head[Self::FLAGS_OFFSET] &= Self::FLAGS_MASK;
         packet
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn nfc_ic_type(&self) -> u8 {
-        self.head[1]
+        self.head[Self::NFC_IC_TYPE_OFFSET]
     }
 
     pub fn set_nfc_ic_type(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::NFC_IC_TYPE_OFFSET] = value;
     }
 
     pub fn bus_instance(&self) -> u8 {
-        self.head[2]
+        self.head[Self::BUS_INSTANCE_OFFSET]
     }
 
     pub fn set_bus_instance(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::BUS_INSTANCE_OFFSET] = value;
     }
 
     pub fn flags(&self) -> u8 {
-        self.head[3]
+        self.head[Self::FLAGS_OFFSET]
     }
 
     pub fn set_flags(&mut self, value: u8) {
-        self.head[3] = value & 0x01;
+        self.head[Self::FLAGS_OFFSET] = value & Self::FLAGS_MASK;
     }
 
     pub fn field_detect_pin(&self) -> u8 {
-        self.head[4]
+        self.head[Self::FIELD_DETECT_PIN_OFFSET]
     }
 
     pub fn set_field_detect_pin(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::FIELD_DETECT_PIN_OFFSET] = value;
     }
 
     pub fn field_detect_mode(&self) -> u8 {
-        self.head[5]
+        self.head[Self::FIELD_DETECT_MODE_OFFSET]
     }
 
     pub fn set_field_detect_mode(&mut self, value: u8) {
-        self.head[5] = value & 0xff;
+        self.head[Self::FIELD_DETECT_MODE_OFFSET] = value;
     }
 
     pub fn field_detect_active(&self) -> u8 {
-        self.head[6]
+        self.head[Self::FIELD_DETECT_ACTIVE_OFFSET]
     }
 
     pub fn set_field_detect_active(&mut self, value: u8) {
-        self.head[6] = value & 0xff;
+        self.head[Self::FIELD_DETECT_ACTIVE_OFFSET] = value;
     }
 
     pub fn field_detect_debounce_ms(&self) -> u8 {
-        self.head[7]
+        self.head[Self::FIELD_DETECT_DEBOUNCE_MS_OFFSET]
     }
 
     pub fn set_field_detect_debounce_ms(&mut self, value: u8) {
-        self.head[7] = value & 0xff;
+        self.head[Self::FIELD_DETECT_DEBOUNCE_MS_OFFSET] = value;
     }
 
     pub fn power_pin(&self) -> u8 {
-        self.head[8]
+        self.head[Self::POWER_PIN_OFFSET]
     }
 
     pub fn set_power_pin(&mut self, value: u8) {
-        self.head[8] = value & 0xff;
+        self.head[Self::POWER_PIN_OFFSET] = value;
     }
 
     pub fn power_active(&self) -> u8 {
-        self.head[9]
+        self.head[Self::POWER_ACTIVE_OFFSET]
     }
 
     pub fn set_power_active(&mut self, value: u8) {
-        self.head[9] = value & 0xff;
+        self.head[Self::POWER_ACTIVE_OFFSET] = value;
     }
 
     pub fn power_on_delay_ms(&self) -> u8 {
-        self.head[10]
+        self.head[Self::POWER_ON_DELAY_MS_OFFSET]
     }
 
     pub fn set_power_on_delay_ms(&mut self, value: u8) {
-        self.head[10] = value & 0xff;
+        self.head[Self::POWER_ON_DELAY_MS_OFFSET] = value;
     }
 
     pub fn power_off_delay_ms(&self) -> u8 {
-        self.head[11]
+        self.head[Self::POWER_OFF_DELAY_MS_OFFSET]
     }
 
     pub fn set_power_off_delay_ms(&mut self, value: u8) {
-        self.head[11] = value & 0xff;
+        self.head[Self::POWER_OFF_DELAY_MS_OFFSET] = value;
     }
 
     pub fn adv_button_byte_index(&self) -> u8 {
-        self.head[12]
+        self.head[Self::ADV_BUTTON_BYTE_INDEX_OFFSET]
     }
 
     pub fn set_adv_button_byte_index(&mut self, value: u8) {
-        self.head[12] = value & 0xff;
+        self.head[Self::ADV_BUTTON_BYTE_INDEX_OFFSET] = value;
     }
 
     pub fn adv_button_button_id(&self) -> u8 {
-        self.head[13]
+        self.head[Self::ADV_BUTTON_BUTTON_ID_OFFSET]
     }
 
     pub fn set_adv_button_button_id(&mut self, value: u8) {
-        self.head[13] = value & 0xff;
+        self.head[Self::ADV_BUTTON_BUTTON_ID_OFFSET] = value;
     }
 
     pub fn reserved_pin_1(&self) -> u8 {
-        self.head[14]
+        self.head[Self::RESERVED_PIN_1_OFFSET]
     }
 
     pub fn reserved_pin_2(&self) -> u8 {
-        self.head[15]
+        self.head[Self::RESERVED_PIN_2_OFFSET]
     }
 
     pub fn reserved(&self) -> &[u8; 16] {
-        self.head[16..32].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 16].try_into().expect("generated field width")
     }
 }
 
@@ -1808,6 +1984,23 @@ pub struct FlashConfig {
 impl FlashConfig {
     pub const ID: u8 = 0x2b;
     pub const HEAD_LEN: usize = 32;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const FLASH_IC_TYPE_OFFSET: usize = 1;
+    const BUS_INSTANCE_OFFSET: usize = 2;
+    const FLAGS_OFFSET: usize = 3;
+    const FLAGS_MASK: u8 = 0x01;
+    const MOSI_PIN_OFFSET: usize = 4;
+    const SCK_PIN_OFFSET: usize = 5;
+    const CS_PIN_OFFSET: usize = 6;
+    const POWER_PIN_OFFSET: usize = 7;
+    const POWER_ACTIVE_OFFSET: usize = 8;
+    const POWER_ON_DELAY_MS_OFFSET: usize = 9;
+    const POWER_OFF_DELAY_MS_OFFSET: usize = 10;
+    const MODE_OFFSET: usize = 11;
+    const MISO_PIN_OFFSET: usize = 12;
+    const WP_PIN_OFFSET: usize = 13;
+    const HOLD_PIN_OFFSET: usize = 14;
+    const RESERVED_OFFSET: usize = 15;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -1818,7 +2011,7 @@ impl FlashConfig {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[3] & 0xfe != 0 {
+        if self.head[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -1840,132 +2033,132 @@ impl FlashConfig {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[3] &= 0x01;
+        packet.head[Self::FLAGS_OFFSET] &= Self::FLAGS_MASK;
         packet
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn set_instance_number(&mut self, value: u8) {
-        self.head[0] = value & 0xff;
+        self.head[Self::INSTANCE_NUMBER_OFFSET] = value;
     }
 
     pub fn flash_ic_type(&self) -> u8 {
-        self.head[1]
+        self.head[Self::FLASH_IC_TYPE_OFFSET]
     }
 
     pub fn set_flash_ic_type(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::FLASH_IC_TYPE_OFFSET] = value;
     }
 
     pub fn bus_instance(&self) -> u8 {
-        self.head[2]
+        self.head[Self::BUS_INSTANCE_OFFSET]
     }
 
     pub fn set_bus_instance(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::BUS_INSTANCE_OFFSET] = value;
     }
 
     pub fn flags(&self) -> u8 {
-        self.head[3]
+        self.head[Self::FLAGS_OFFSET]
     }
 
     pub fn set_flags(&mut self, value: u8) {
-        self.head[3] = value & 0x01;
+        self.head[Self::FLAGS_OFFSET] = value & Self::FLAGS_MASK;
     }
 
     pub fn mosi_pin(&self) -> u8 {
-        self.head[4]
+        self.head[Self::MOSI_PIN_OFFSET]
     }
 
     pub fn set_mosi_pin(&mut self, value: u8) {
-        self.head[4] = value & 0xff;
+        self.head[Self::MOSI_PIN_OFFSET] = value;
     }
 
     pub fn sck_pin(&self) -> u8 {
-        self.head[5]
+        self.head[Self::SCK_PIN_OFFSET]
     }
 
     pub fn set_sck_pin(&mut self, value: u8) {
-        self.head[5] = value & 0xff;
+        self.head[Self::SCK_PIN_OFFSET] = value;
     }
 
     pub fn cs_pin(&self) -> u8 {
-        self.head[6]
+        self.head[Self::CS_PIN_OFFSET]
     }
 
     pub fn set_cs_pin(&mut self, value: u8) {
-        self.head[6] = value & 0xff;
+        self.head[Self::CS_PIN_OFFSET] = value;
     }
 
     pub fn power_pin(&self) -> u8 {
-        self.head[7]
+        self.head[Self::POWER_PIN_OFFSET]
     }
 
     pub fn set_power_pin(&mut self, value: u8) {
-        self.head[7] = value & 0xff;
+        self.head[Self::POWER_PIN_OFFSET] = value;
     }
 
     pub fn power_active(&self) -> u8 {
-        self.head[8]
+        self.head[Self::POWER_ACTIVE_OFFSET]
     }
 
     pub fn set_power_active(&mut self, value: u8) {
-        self.head[8] = value & 0xff;
+        self.head[Self::POWER_ACTIVE_OFFSET] = value;
     }
 
     pub fn power_on_delay_ms(&self) -> u8 {
-        self.head[9]
+        self.head[Self::POWER_ON_DELAY_MS_OFFSET]
     }
 
     pub fn set_power_on_delay_ms(&mut self, value: u8) {
-        self.head[9] = value & 0xff;
+        self.head[Self::POWER_ON_DELAY_MS_OFFSET] = value;
     }
 
     pub fn power_off_delay_ms(&self) -> u8 {
-        self.head[10]
+        self.head[Self::POWER_OFF_DELAY_MS_OFFSET]
     }
 
     pub fn set_power_off_delay_ms(&mut self, value: u8) {
-        self.head[10] = value & 0xff;
+        self.head[Self::POWER_OFF_DELAY_MS_OFFSET] = value;
     }
 
     pub fn mode(&self) -> u8 {
-        self.head[11]
+        self.head[Self::MODE_OFFSET]
     }
 
     pub fn set_mode(&mut self, value: u8) {
-        self.head[11] = value & 0xff;
+        self.head[Self::MODE_OFFSET] = value;
     }
 
     pub fn miso_pin(&self) -> u8 {
-        self.head[12]
+        self.head[Self::MISO_PIN_OFFSET]
     }
 
     pub fn set_miso_pin(&mut self, value: u8) {
-        self.head[12] = value & 0xff;
+        self.head[Self::MISO_PIN_OFFSET] = value;
     }
 
     pub fn wp_pin(&self) -> u8 {
-        self.head[13]
+        self.head[Self::WP_PIN_OFFSET]
     }
 
     pub fn set_wp_pin(&mut self, value: u8) {
-        self.head[13] = value & 0xff;
+        self.head[Self::WP_PIN_OFFSET] = value;
     }
 
     pub fn hold_pin(&self) -> u8 {
-        self.head[14]
+        self.head[Self::HOLD_PIN_OFFSET]
     }
 
     pub fn set_hold_pin(&mut self, value: u8) {
-        self.head[14] = value & 0xff;
+        self.head[Self::HOLD_PIN_OFFSET] = value;
     }
 
     pub fn reserved(&self) -> &[u8; 17] {
-        self.head[15..32].try_into().expect("generated field width")
+        self.head[Self::RESERVED_OFFSET..Self::RESERVED_OFFSET + 17].try_into().expect("generated field width")
     }
 }
 
@@ -1977,6 +2170,15 @@ pub struct DataExtended {
 impl DataExtended {
     pub const ID: u8 = 0x2c;
     pub const HEAD_LEN: usize = 288;
+    const MANUFACTURER_NAME_OFFSET: usize = 0;
+    const MODEL_NAME_OFFSET: usize = 32;
+    const SERIAL_NUMBER_OFFSET: usize = 64;
+    const FRIENDLY_NAME_OFFSET: usize = 96;
+    const DEVICE_LOCATION_OFFSET: usize = 128;
+    const DEVICE_ID_OFFSET: usize = 160;
+    const CUSTOM_STRING_1_OFFSET: usize = 192;
+    const CUSTOM_STRING_2_OFFSET: usize = 224;
+    const CUSTOM_STRING_3_OFFSET: usize = 256;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -2010,75 +2212,75 @@ impl DataExtended {
     }
 
     pub fn manufacturer_name(&self) -> &[u8; 32] {
-        self.head[0..32].try_into().expect("generated field width")
+        self.head[Self::MANUFACTURER_NAME_OFFSET..Self::MANUFACTURER_NAME_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_manufacturer_name(&mut self, value: &[u8; 32]) {
-        self.head[0..32].copy_from_slice(value);
+        self.head[Self::MANUFACTURER_NAME_OFFSET..Self::MANUFACTURER_NAME_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn model_name(&self) -> &[u8; 32] {
-        self.head[32..64].try_into().expect("generated field width")
+        self.head[Self::MODEL_NAME_OFFSET..Self::MODEL_NAME_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_model_name(&mut self, value: &[u8; 32]) {
-        self.head[32..64].copy_from_slice(value);
+        self.head[Self::MODEL_NAME_OFFSET..Self::MODEL_NAME_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn serial_number(&self) -> &[u8; 32] {
-        self.head[64..96].try_into().expect("generated field width")
+        self.head[Self::SERIAL_NUMBER_OFFSET..Self::SERIAL_NUMBER_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_serial_number(&mut self, value: &[u8; 32]) {
-        self.head[64..96].copy_from_slice(value);
+        self.head[Self::SERIAL_NUMBER_OFFSET..Self::SERIAL_NUMBER_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn friendly_name(&self) -> &[u8; 32] {
-        self.head[96..128].try_into().expect("generated field width")
+        self.head[Self::FRIENDLY_NAME_OFFSET..Self::FRIENDLY_NAME_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_friendly_name(&mut self, value: &[u8; 32]) {
-        self.head[96..128].copy_from_slice(value);
+        self.head[Self::FRIENDLY_NAME_OFFSET..Self::FRIENDLY_NAME_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn device_location(&self) -> &[u8; 32] {
-        self.head[128..160].try_into().expect("generated field width")
+        self.head[Self::DEVICE_LOCATION_OFFSET..Self::DEVICE_LOCATION_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_device_location(&mut self, value: &[u8; 32]) {
-        self.head[128..160].copy_from_slice(value);
+        self.head[Self::DEVICE_LOCATION_OFFSET..Self::DEVICE_LOCATION_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn device_id(&self) -> &[u8; 32] {
-        self.head[160..192].try_into().expect("generated field width")
+        self.head[Self::DEVICE_ID_OFFSET..Self::DEVICE_ID_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_device_id(&mut self, value: &[u8; 32]) {
-        self.head[160..192].copy_from_slice(value);
+        self.head[Self::DEVICE_ID_OFFSET..Self::DEVICE_ID_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn custom_string_1(&self) -> &[u8; 32] {
-        self.head[192..224].try_into().expect("generated field width")
+        self.head[Self::CUSTOM_STRING_1_OFFSET..Self::CUSTOM_STRING_1_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_custom_string_1(&mut self, value: &[u8; 32]) {
-        self.head[192..224].copy_from_slice(value);
+        self.head[Self::CUSTOM_STRING_1_OFFSET..Self::CUSTOM_STRING_1_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn custom_string_2(&self) -> &[u8; 32] {
-        self.head[224..256].try_into().expect("generated field width")
+        self.head[Self::CUSTOM_STRING_2_OFFSET..Self::CUSTOM_STRING_2_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_custom_string_2(&mut self, value: &[u8; 32]) {
-        self.head[224..256].copy_from_slice(value);
+        self.head[Self::CUSTOM_STRING_2_OFFSET..Self::CUSTOM_STRING_2_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn custom_string_3(&self) -> &[u8; 32] {
-        self.head[256..288].try_into().expect("generated field width")
+        self.head[Self::CUSTOM_STRING_3_OFFSET..Self::CUSTOM_STRING_3_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_custom_string_3(&mut self, value: &[u8; 32]) {
-        self.head[256..288].copy_from_slice(value);
+        self.head[Self::CUSTOM_STRING_3_OFFSET..Self::CUSTOM_STRING_3_OFFSET + 32].copy_from_slice(value);
     }
 }
 
@@ -2090,6 +2292,17 @@ pub struct FindMyConfig {
 impl FindMyConfig {
     pub const ID: u8 = 0x2d;
     pub const HEAD_LEN: usize = 128;
+    const FLAGS_OFFSET: usize = 0;
+    const FLAGS_MASK: u8 = 0x03;
+    const FMDN_K_OFFSET: usize = 1;
+    const FMDN_CURVE_OFFSET: usize = 2;
+    const RESERVED0_OFFSET: usize = 3;
+    const EIK_OFFSET: usize = 8;
+    const NET_A_ADV_KEY_OFFSET: usize = 40;
+    const TIME_BASE_UNIX_OFFSET: usize = 68;
+    const NET_A_TIME_BASE_OFFSET: usize = 72;
+    const ADVERTISEMENT_KEY_OFFSET: usize = 76;
+    const RESERVED1_OFFSET: usize = 96;
 
     pub fn decode(body: &[u8]) -> Result<Self, ConfigError> {
         let head = body;
@@ -2100,7 +2313,7 @@ impl FindMyConfig {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[0] & 0xfc != 0 {
+        if self.head[Self::FLAGS_OFFSET] & !Self::FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2122,80 +2335,80 @@ impl FindMyConfig {
     #[cfg(kani)]
     pub fn symbolic() -> Self {
         let mut packet = Self { head: kani::any() };
-        packet.head[0] &= 0x03;
+        packet.head[Self::FLAGS_OFFSET] &= Self::FLAGS_MASK;
         packet
     }
 
     pub fn flags(&self) -> u8 {
-        self.head[0]
+        self.head[Self::FLAGS_OFFSET]
     }
 
     pub fn set_flags(&mut self, value: u8) {
-        self.head[0] = value & 0x03;
+        self.head[Self::FLAGS_OFFSET] = value & Self::FLAGS_MASK;
     }
 
     pub fn fmdn_k(&self) -> u8 {
-        self.head[1]
+        self.head[Self::FMDN_K_OFFSET]
     }
 
     pub fn set_fmdn_k(&mut self, value: u8) {
-        self.head[1] = value & 0xff;
+        self.head[Self::FMDN_K_OFFSET] = value;
     }
 
     pub fn fmdn_curve(&self) -> u8 {
-        self.head[2]
+        self.head[Self::FMDN_CURVE_OFFSET]
     }
 
     pub fn set_fmdn_curve(&mut self, value: u8) {
-        self.head[2] = value & 0xff;
+        self.head[Self::FMDN_CURVE_OFFSET] = value;
     }
 
     pub fn reserved0(&self) -> &[u8; 5] {
-        self.head[3..8].try_into().expect("generated field width")
+        self.head[Self::RESERVED0_OFFSET..Self::RESERVED0_OFFSET + 5].try_into().expect("generated field width")
     }
 
     pub fn eik(&self) -> &[u8; 32] {
-        self.head[8..40].try_into().expect("generated field width")
+        self.head[Self::EIK_OFFSET..Self::EIK_OFFSET + 32].try_into().expect("generated field width")
     }
 
     pub fn set_eik(&mut self, value: &[u8; 32]) {
-        self.head[8..40].copy_from_slice(value);
+        self.head[Self::EIK_OFFSET..Self::EIK_OFFSET + 32].copy_from_slice(value);
     }
 
     pub fn net_a_adv_key(&self) -> &[u8; 28] {
-        self.head[40..68].try_into().expect("generated field width")
+        self.head[Self::NET_A_ADV_KEY_OFFSET..Self::NET_A_ADV_KEY_OFFSET + 28].try_into().expect("generated field width")
     }
 
     pub fn set_net_a_adv_key(&mut self, value: &[u8; 28]) {
-        self.head[40..68].copy_from_slice(value);
+        self.head[Self::NET_A_ADV_KEY_OFFSET..Self::NET_A_ADV_KEY_OFFSET + 28].copy_from_slice(value);
     }
 
     pub fn time_base_unix(&self) -> u32 {
-        u32::from_le_bytes([self.head[68], self.head[69], self.head[70], self.head[71]])
+        u32::from_le_bytes([self.head[Self::TIME_BASE_UNIX_OFFSET + 0], self.head[Self::TIME_BASE_UNIX_OFFSET + 1], self.head[Self::TIME_BASE_UNIX_OFFSET + 2], self.head[Self::TIME_BASE_UNIX_OFFSET + 3]])
     }
 
     pub fn set_time_base_unix(&mut self, value: u32) {
-        self.head[68..72].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::TIME_BASE_UNIX_OFFSET..Self::TIME_BASE_UNIX_OFFSET + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn net_a_time_base(&self) -> u32 {
-        u32::from_le_bytes([self.head[72], self.head[73], self.head[74], self.head[75]])
+        u32::from_le_bytes([self.head[Self::NET_A_TIME_BASE_OFFSET + 0], self.head[Self::NET_A_TIME_BASE_OFFSET + 1], self.head[Self::NET_A_TIME_BASE_OFFSET + 2], self.head[Self::NET_A_TIME_BASE_OFFSET + 3]])
     }
 
     pub fn set_net_a_time_base(&mut self, value: u32) {
-        self.head[72..76].copy_from_slice(&value.to_le_bytes());
+        self.head[Self::NET_A_TIME_BASE_OFFSET..Self::NET_A_TIME_BASE_OFFSET + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     pub fn advertisement_key(&self) -> &[u8; 20] {
-        self.head[76..96].try_into().expect("generated field width")
+        self.head[Self::ADVERTISEMENT_KEY_OFFSET..Self::ADVERTISEMENT_KEY_OFFSET + 20].try_into().expect("generated field width")
     }
 
     pub fn set_advertisement_key(&mut self, value: &[u8; 20]) {
-        self.head[76..96].copy_from_slice(value);
+        self.head[Self::ADVERTISEMENT_KEY_OFFSET..Self::ADVERTISEMENT_KEY_OFFSET + 20].copy_from_slice(value);
     }
 
     pub fn reserved1(&self) -> &[u8; 32] {
-        self.head[96..128].try_into().expect("generated field width")
+        self.head[Self::RESERVED1_OFFSET..Self::RESERVED1_OFFSET + 32].try_into().expect("generated field width")
     }
 }
 
@@ -2208,6 +2421,17 @@ pub struct DisplayMode<'a> {
 impl<'a> DisplayMode<'a> {
     pub const ID: u8 = 0xae;
     pub const HEAD_LEN: usize = 37;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const MODE_INDEX_OFFSET: usize = 1;
+    const MODE_NAME_OFFSET: usize = 2;
+    const COLOR_SCHEME_OFFSET: usize = 14;
+    const PASSES_OFFSET: usize = 15;
+    const TEMP_MIN_C_OFFSET: usize = 16;
+    const TEMP_MAX_C_OFFSET: usize = 17;
+    const TEMP_POLICY_OFFSET: usize = 18;
+    const LUT_SLOT_OFFSET: usize = 19;
+    const VSN1_OFFSET: usize = 27;
+    pub(crate) const SEQ_LEN_OFFSET: usize = 35;
 
     pub fn decode(body: &'a [u8]) -> Result<Self, ConfigError> {
         let (head, tail) = body
@@ -2246,47 +2470,47 @@ impl<'a> DisplayMode<'a> {
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn mode_index(&self) -> u8 {
-        self.head[1]
+        self.head[Self::MODE_INDEX_OFFSET]
     }
 
     pub fn mode_name(&self) -> &[u8; 12] {
-        self.head[2..14].try_into().expect("generated field width")
+        self.head[Self::MODE_NAME_OFFSET..Self::MODE_NAME_OFFSET + 12].try_into().expect("generated field width")
     }
 
     pub fn color_scheme(&self) -> u8 {
-        self.head[14]
+        self.head[Self::COLOR_SCHEME_OFFSET]
     }
 
     pub fn passes(&self) -> u8 {
-        self.head[15]
+        self.head[Self::PASSES_OFFSET]
     }
 
     pub fn temp_min_c(&self) -> i8 {
-        self.head[16] as i8
+        self.head[Self::TEMP_MIN_C_OFFSET] as i8
     }
 
     pub fn temp_max_c(&self) -> i8 {
-        self.head[17] as i8
+        self.head[Self::TEMP_MAX_C_OFFSET] as i8
     }
 
     pub fn temp_policy(&self) -> u8 {
-        self.head[18]
+        self.head[Self::TEMP_POLICY_OFFSET]
     }
 
     pub fn lut_slot(&self) -> &[u8; 8] {
-        self.head[19..27].try_into().expect("generated field width")
+        self.head[Self::LUT_SLOT_OFFSET..Self::LUT_SLOT_OFFSET + 8].try_into().expect("generated field width")
     }
 
     pub fn vsn1(&self) -> &[u8; 8] {
-        self.head[27..35].try_into().expect("generated field width")
+        self.head[Self::VSN1_OFFSET..Self::VSN1_OFFSET + 8].try_into().expect("generated field width")
     }
 
     pub fn seq_len(&self) -> u16 {
-        u16::from_le_bytes([self.head[35], self.head[36]])
+        u16::from_le_bytes([self.head[Self::SEQ_LEN_OFFSET + 0], self.head[Self::SEQ_LEN_OFFSET + 1]])
     }
 }
 
@@ -2299,6 +2523,10 @@ pub struct DisplayLut<'a> {
 impl<'a> DisplayLut<'a> {
     pub const ID: u8 = 0xaf;
     pub const HEAD_LEN: usize = 4;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const LUT_SLOT_OFFSET: usize = 1;
+    const LUT_SLOT_MASK: u8 = 0x8f;
+    pub(crate) const CRC16_OFFSET: usize = 2;
 
     pub fn decode(body: &'a [u8]) -> Result<Self, ConfigError> {
         let (head, tail) = body
@@ -2312,7 +2540,7 @@ impl<'a> DisplayLut<'a> {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[1] & 0x70 != 0 {
+        if self.head[Self::LUT_SLOT_OFFSET] & !Self::LUT_SLOT_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2340,15 +2568,15 @@ impl<'a> DisplayLut<'a> {
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn lut_slot(&self) -> u8 {
-        self.head[1]
+        self.head[Self::LUT_SLOT_OFFSET]
     }
 
     pub fn crc16(&self) -> u16 {
-        u16::from_le_bytes([self.head[2], self.head[3]])
+        u16::from_le_bytes([self.head[Self::CRC16_OFFSET + 0], self.head[Self::CRC16_OFFSET + 1]])
     }
 }
 
@@ -2361,6 +2589,11 @@ pub struct DisplayCalibration<'a> {
 impl<'a> DisplayCalibration<'a> {
     pub const ID: u8 = 0xb0;
     pub const HEAD_LEN: usize = 4;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const MODE_INDEX_OFFSET: usize = 1;
+    pub(crate) const CAL_FLAGS_OFFSET: usize = 2;
+    const CAL_FLAGS_MASK: u8 = 0x0f;
+    pub(crate) const ENTRY_COUNT_OFFSET: usize = 3;
 
     pub fn decode(body: &'a [u8]) -> Result<Self, ConfigError> {
         let (head, tail) = body
@@ -2374,7 +2607,7 @@ impl<'a> DisplayCalibration<'a> {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[2] & 0xf0 != 0 {
+        if self.head[Self::CAL_FLAGS_OFFSET] & !Self::CAL_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2402,19 +2635,19 @@ impl<'a> DisplayCalibration<'a> {
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn mode_index(&self) -> u8 {
-        self.head[1]
+        self.head[Self::MODE_INDEX_OFFSET]
     }
 
     pub fn cal_flags(&self) -> u8 {
-        self.head[2]
+        self.head[Self::CAL_FLAGS_OFFSET]
     }
 
     pub fn entry_count(&self) -> u8 {
-        self.head[3]
+        self.head[Self::ENTRY_COUNT_OFFSET]
     }
 }
 
@@ -2427,6 +2660,15 @@ pub struct DisplayPanel<'a> {
 impl<'a> DisplayPanel<'a> {
     pub const ID: u8 = 0xb1;
     pub const HEAD_LEN: usize = 13;
+    const INSTANCE_NUMBER_OFFSET: usize = 0;
+    const PANEL_FLAGS_OFFSET: usize = 1;
+    const PANEL_FLAGS_MASK: u8 = 0x07;
+    const BUSY_IDLE_LEVEL_OFFSET: usize = 2;
+    const BUSY_TIMEOUT_MS_OFFSET: usize = 3;
+    const BUSY_FIXED_DELAY_MS_OFFSET: usize = 5;
+    const CODE_MAP_OFFSET: usize = 7;
+    const MODE_COUNT_OFFSET: usize = 11;
+    pub(crate) const SLEEP_SEQ_LEN_OFFSET: usize = 12;
 
     pub fn decode(body: &'a [u8]) -> Result<Self, ConfigError> {
         let (head, tail) = body
@@ -2440,7 +2682,7 @@ impl<'a> DisplayPanel<'a> {
     }
 
     pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {
-        if self.head[1] & 0xf8 != 0 {
+        if self.head[Self::PANEL_FLAGS_OFFSET] & !Self::PANEL_FLAGS_MASK != 0 {
             return Err(ConfigError::ReservedBits);
         }
         Ok(())
@@ -2468,35 +2710,35 @@ impl<'a> DisplayPanel<'a> {
     }
 
     pub fn instance_number(&self) -> u8 {
-        self.head[0]
+        self.head[Self::INSTANCE_NUMBER_OFFSET]
     }
 
     pub fn panel_flags(&self) -> u8 {
-        self.head[1]
+        self.head[Self::PANEL_FLAGS_OFFSET]
     }
 
     pub fn busy_idle_level(&self) -> u8 {
-        self.head[2]
+        self.head[Self::BUSY_IDLE_LEVEL_OFFSET]
     }
 
     pub fn busy_timeout_ms(&self) -> u16 {
-        u16::from_le_bytes([self.head[3], self.head[4]])
+        u16::from_le_bytes([self.head[Self::BUSY_TIMEOUT_MS_OFFSET + 0], self.head[Self::BUSY_TIMEOUT_MS_OFFSET + 1]])
     }
 
     pub fn busy_fixed_delay_ms(&self) -> u16 {
-        u16::from_le_bytes([self.head[5], self.head[6]])
+        u16::from_le_bytes([self.head[Self::BUSY_FIXED_DELAY_MS_OFFSET + 0], self.head[Self::BUSY_FIXED_DELAY_MS_OFFSET + 1]])
     }
 
     pub fn code_map(&self) -> &[u8; 4] {
-        self.head[7..11].try_into().expect("generated field width")
+        self.head[Self::CODE_MAP_OFFSET..Self::CODE_MAP_OFFSET + 4].try_into().expect("generated field width")
     }
 
     pub fn mode_count(&self) -> u8 {
-        self.head[11]
+        self.head[Self::MODE_COUNT_OFFSET]
     }
 
     pub fn sleep_seq_len(&self) -> u8 {
-        self.head[12]
+        self.head[Self::SLEEP_SEQ_LEN_OFFSET]
     }
 }
 

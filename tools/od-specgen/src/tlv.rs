@@ -92,6 +92,22 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 writeln!(out, "    tail: &'a [u8],")?;
             }
             writeln!(out, "}}\n\nimpl{lifetime} {type_name}{lifetime} {{\n    pub const ID: u8 = {id:#04x};\n    pub const HEAD_LEN: usize = {offset};")?;
+            // Keep the wire layout next to the accessors. Associated constants
+            // compile to the same offsets and masks as numeric literals.
+            for (field, index, _, mask, _) in &members {
+                let name = field.to_ascii_uppercase();
+                let visibility = match (id, *field) {
+                    (0xae, "seq_len")
+                    | (0xaf, "crc16")
+                    | (0xb0, "cal_flags" | "entry_count")
+                    | (0xb1, "sleep_seq_len") => "pub(crate) ",
+                    _ => "",
+                };
+                writeln!(out, "    {visibility}const {name}_OFFSET: usize = {index};")?;
+                if *mask != 0xff {
+                    writeln!(out, "    const {name}_MASK: u8 = {mask:#04x};")?;
+                }
+            }
             let slice = if extended { "&'a [u8]" } else { "&[u8]" };
             writeln!(
                 out,
@@ -121,8 +137,9 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 out,
                 "\n    pub fn validate_reserved_bits(&self) -> Result<(), ConfigError> {{"
             )?;
-            for (_, index, _, mask, _) in members.iter().filter(|member| member.3 != 0xff) {
-                writeln!(out, "        if self.head[{index}] & {:#04x} != 0 {{\n            return Err(ConfigError::ReservedBits);\n        }}", !mask)?;
+            for (field, _, _, _, _) in members.iter().filter(|member| member.3 != 0xff) {
+                let name = field.to_ascii_uppercase();
+                writeln!(out, "        if self.head[Self::{name}_OFFSET] & !Self::{name}_MASK != 0 {{\n            return Err(ConfigError::ReservedBits);\n        }}")?;
             }
             writeln!(out, "        Ok(())\n    }}")?;
             let size = if extended {
@@ -147,13 +164,24 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
             } else {
                 writeln!(out, "\n    /// Creates a packet with zeroed fields and reserved bytes.\n    pub const fn zeroed() -> Self {{\n        Self {{ head: [0; {offset}] }}\n    }}")?;
                 writeln!(out, "\n    #[cfg(kani)]\n    pub fn symbolic() -> Self {{\n        let mut packet = Self {{ head: kani::any() }};")?;
-                for (_, index, _, mask, _) in members.iter().filter(|member| member.3 != 0xff) {
-                    writeln!(out, "        packet.head[{index}] &= {mask:#04x};")?;
+                for (field, _, _, _, _) in members.iter().filter(|member| member.3 != 0xff) {
+                    let name = field.to_ascii_uppercase();
+                    writeln!(
+                        out,
+                        "        packet.head[Self::{name}_OFFSET] &= Self::{name}_MASK;"
+                    )?;
                 }
                 writeln!(out, "        packet\n    }}")?;
             }
-            for (field, index, width, mask, kind) in members {
-                let end = index + width;
+            for (field, _, width, mask, kind) in members {
+                let name = field.to_ascii_uppercase();
+                let index = format!("Self::{name}_OFFSET");
+                let end = format!("{index} + {width}");
+                let masked_value = if mask == 0xff {
+                    "value".to_owned()
+                } else {
+                    format!("value & Self::{name}_MASK")
+                };
                 let opaque = matches!(kind, Some("text" | "bytes"))
                     || field.starts_with("reserved") && width > 1
                     || matches!(field, "lut_slot" | "vsn1" | "code_map") && width > 1;
@@ -164,13 +192,13 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 };
                 let (ty, read, write) = match (width, opaque, field) {
                     (1, _, "temp_min_c" | "temp_max_c") => ("i8".into(), format!("self.head[{index}] as i8"), format!("self.head[{index}] = value as u8;")),
-                    (1, _, _) => ("u8".into(), format!("self.head[{index}]"), format!("self.head[{index}] = value & {mask:#04x};")),
+                    (1, _, _) => ("u8".into(), format!("self.head[{index}]"), format!("self.head[{index}] = {masked_value};")),
                     (2 | 4, false, _) => {
                         let ty = format!("u{}", width * 8);
-                        let bytes = (index..end).map(|i| format!("self.head[{i}]")).collect::<Vec<_>>().join(", ");
+                        let bytes = (0..width).map(|byte| format!("self.head[{index} + {byte}]")).collect::<Vec<_>>().join(", ");
                         (ty.clone(), format!("{ty}::from_le_bytes([{bytes}])"), format!("self.head[{index}..{end}].copy_from_slice(&value.to_le_bytes());"))
                     }
-                    (3, false, _) => ("u32".into(), format!("u32::from_le_bytes([self.head[{index}], self.head[{}], self.head[{}], 0])", index + 1, index + 2), format!("if value > 0x00ff_ffff {{\n            return Err(ConfigError::InvalidBody);\n        }}\n        self.head[{index}..{end}].copy_from_slice(&value.to_le_bytes()[..3]);")),
+                    (3, false, _) => ("u32".into(), format!("u32::from_le_bytes([self.head[{index}], self.head[{index} + 1], self.head[{index} + 2], 0])"), format!("if value > 0x00ff_ffff {{\n            return Err(ConfigError::InvalidBody);\n        }}\n        self.head[{index}..{end}].copy_from_slice(&value.to_le_bytes()[..3]);")),
                     _ => (format!("&[u8; {width}]"), format!("self.head[{index}..{end}].try_into().expect(\"generated field width\")"), format!("self.head[{index}..{end}].copy_from_slice(value);")),
                 };
                 writeln!(
