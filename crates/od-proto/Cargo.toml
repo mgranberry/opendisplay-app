@@ -2,3 +2,6 @@
 name = "od-proto"
 version.workspace = true
 edition.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

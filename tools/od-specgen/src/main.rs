@@ -1,3 +1,4 @@
+mod tlv;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode};
 
@@ -174,7 +175,11 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     quint.push_str("}\n");
     let rust_path = root.join("crates/od-proto/src/generated/wire_constants.rs");
     let quint_path = root.join("specs/generated_constants.qnt");
-    for (path, generated) in [(rust_path, rust), (quint_path, quint)] {
+    let tlv_path = root.join("crates/od-proto/src/generated/tlv_schema.rs");
+    let tlv = tlv::generate(&fs::read_to_string(
+        root.join("upstream/opendisplay.org/httpdocs/firmware/toolbox/config.yaml"),
+    )?)?;
+    for (path, generated) in [(rust_path, rust), (quint_path, quint), (tlv_path, tlv)] {
         if check {
             match fs::read(&path) {
                 Ok(existing) if existing == generated.as_bytes() => {}
