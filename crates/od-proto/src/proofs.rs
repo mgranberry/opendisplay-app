@@ -3,9 +3,26 @@ use crate::generated::{tlv_schema::*, wire_constants::CommandOpcode};
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase::*};
 use crate::wire::{BufferTooShort, WireReader, WireWriter};
 
+// Keep expected wire values independent of the constants used by the decoder.
+const MAX_FRAME_LEN: usize = 516;
+const RESPONSE_HEADER_LEN: usize = 2;
+const ACK: u8 = 0x00;
+const NACK: u8 = 0xff;
+const INTEGRITY_FAILURE: u8 = 0xff;
+const FLASH_ERASE: u8 = 0x49;
+const AUTHENTICATE: u8 = 0x50;
+const DIRECT_WRITE_END: u8 = 0x72;
+const LED_ACK_OR_REFRESH_COMPLETE: u8 = 0x73;
+const PARTIAL_WRITE_START: u8 = 0x76;
+const PIPE_WRITE_START: u8 = 0x80;
+
+fn command(echo: u8) -> CommandOpcode {
+    CommandOpcode(u16::from(echo))
+}
+
 #[kani::proof]
 fn proof_decoder_total_and_disjoint() {
-    let bytes: [u8; 516] = kani::any();
+    let bytes: [u8; MAX_FRAME_LEN] = kani::any();
     let length: usize = kani::any();
     kani::assume(length <= bytes.len());
     let phase = match kani::any::<u8>() {
@@ -18,10 +35,10 @@ fn proof_decoder_total_and_disjoint() {
     };
     let opcode = CommandOpcode(kani::any());
     let result = ResponseDecoder::decode(opcode, phase, &bytes[..length]);
-    if length < 2 {
+    if length < RESPONSE_HEADER_LEN {
         assert!((result) == (Err(DecodeError::Truncated)));
     }
-    kani::cover!(length == 516 && result.is_ok());
+    kani::cover!(length == MAX_FRAME_LEN && result.is_ok());
 }
 
 #[kani::proof]
@@ -29,33 +46,54 @@ fn proof_decoder_total_and_disjoint() {
 fn proof_response_aliases() {
     let decode = ResponseDecoder::decode;
     assert!(
-        (decode(CommandOpcode(0x73), Reply, &[0, 0x73]))
-            == (Ok(Response::Ack {
-                opcode: CommandOpcode(0x73),
-                data: &[]
-            }))
+        (decode(
+            command(LED_ACK_OR_REFRESH_COMPLETE),
+            Reply,
+            &[ACK, LED_ACK_OR_REFRESH_COMPLETE]
+        )) == (Ok(Response::Ack {
+            opcode: command(LED_ACK_OR_REFRESH_COMPLETE),
+            data: &[]
+        }))
     );
-    assert!((decode(CommandOpcode(0x72), Refresh, &[0, 0x73])) == (Ok(Response::RefreshSuccess)));
+    assert!(
+        (decode(
+            command(DIRECT_WRITE_END),
+            Refresh,
+            &[ACK, LED_ACK_OR_REFRESH_COMPLETE]
+        )) == (Ok(Response::RefreshSuccess))
+    );
     let code = kani::any();
-    let echo = if kani::any() { 0x76 } else { 0x80 };
-    let nack = [0xff, echo, code];
+    let echo = if kani::any() {
+        PARTIAL_WRITE_START
+    } else {
+        PIPE_WRITE_START
+    };
+    let nack = [NACK, echo, code];
     let opcode = CommandOpcode(u16::from(echo));
     assert!(matches!(decode(opcode, Reply, &nack),
         Ok(Response::Nack { opcode: actual, data: [actual_code] })
         if actual == opcode && *actual_code == code));
-    assert!((decode(CommandOpcode(0x72), Reply, &nack)) == (Err(DecodeError::UnexpectedResponse)));
     assert!(
-        (decode(CommandOpcode(0x72), Reply, &[0, 0x72, 0xff]))
-            == (Ok(Response::IntegrityFailure {
-                opcode: CommandOpcode(0x72)
-            }))
+        (decode(command(DIRECT_WRITE_END), Reply, &nack)) == (Err(DecodeError::UnexpectedResponse))
     );
     assert!(
-        (decode(CommandOpcode(0x49), Reply, &[0, 0x49, 0xff]))
-            == (Ok(Response::AmbiguousGateOrAck {
-                opcode: CommandOpcode(0x49),
-                value: 0xff
-            }))
+        (decode(
+            command(DIRECT_WRITE_END),
+            Reply,
+            &[ACK, DIRECT_WRITE_END, INTEGRITY_FAILURE]
+        )) == (Ok(Response::IntegrityFailure {
+            opcode: command(DIRECT_WRITE_END)
+        }))
+    );
+    assert!(
+        (decode(
+            command(FLASH_ERASE),
+            Reply,
+            &[ACK, FLASH_ERASE, INTEGRITY_FAILURE]
+        )) == (Ok(Response::AmbiguousGateOrAck {
+            opcode: command(FLASH_ERASE),
+            value: INTEGRITY_FAILURE
+        }))
     );
 }
 
@@ -63,10 +101,10 @@ fn proof_response_aliases() {
 fn proof_auth_response_lengths() {
     let mut bytes: [u8; 24] = kani::any();
     let status = bytes[2];
-    bytes[..2].copy_from_slice(&[0, 0x50]);
+    bytes[..2].copy_from_slice(&[ACK, AUTHENTICATE]);
     let len = usize::from(kani::any::<u8>());
     kani::assume((3..=24).contains(&len));
-    let opcode = CommandOpcode(0x50);
+    let opcode = command(AUTHENTICATE);
     let challenge = ResponseDecoder::decode(opcode, AuthChallenge, &bytes[..len]);
     match (len, status) {
         (23, 0) => {
@@ -84,10 +122,10 @@ fn proof_auth_response_lengths() {
     let proof = ResponseDecoder::decode(opcode, AuthProof, &bytes[..len]);
     if len == 3 {
         assert!(proof == Ok(Response::AuthStatus(status)));
-        bytes[0] = 0xff;
+        bytes[0] = NACK;
         assert!(
             matches!(ResponseDecoder::decode(opcode, AuthProof, &bytes[..3]),
-            Ok(Response::Nack { opcode: CommandOpcode(0x50), data: [code] }) if *code == status)
+            Ok(Response::Nack { opcode: actual, data: [code] }) if actual == opcode && *code == status)
         );
     } else {
         assert!(proof == Err(DecodeError::InvalidFrame));
@@ -230,24 +268,31 @@ macro_rules! variable_roundtrip {
 
 #[kani::proof]
 fn proof_tlv_mode() {
-    let mut bytes = [0; 40];
-    // One sequence byte, followed by the version-1 extension and its flags.
-    bytes[35] = 1;
-    bytes[37] = kani::any();
-    bytes[38] = 1;
-    bytes[39] = kani::any();
+    const SEQUENCE_LENGTH_OFFSET: usize = 35;
+    const SEQUENCE_OFFSET: usize = 37;
+    const EXTENSION_VERSION_OFFSET: usize = SEQUENCE_OFFSET + 1;
+    const FLAGS_OFFSET: usize = EXTENSION_VERSION_OFFSET + 1;
+    const BODY_LEN: usize = FLAGS_OFFSET + 1;
+    const RESERVED_FLAGS: u8 = 0xf8;
+
+    let mut bytes = [0; BODY_LEN];
+    bytes[SEQUENCE_LENGTH_OFFSET] = 1;
+    bytes[SEQUENCE_OFFSET] = kani::any();
+    bytes[EXTENSION_VERSION_OFFSET] = 1;
+    let flags: u8 = kani::any();
+    bytes[FLAGS_OFFSET] = flags;
     let decoded = DisplayMode::decode(&bytes);
-    if bytes[39] & 0xf8 != 0 {
+    if flags & RESERVED_FLAGS != 0 {
         assert!(matches!(decoded, Err(ConfigError::InvalidBody)));
         return;
     }
     let Ok(packet) = decoded else {
         panic!("expected valid display mode");
     };
-    let mut encoded = [0; 40];
-    assert!(packet.encode(&mut encoded) == Ok(40));
+    let mut encoded = [0; BODY_LEN];
+    assert!(packet.encode(&mut encoded) == Ok(BODY_LEN));
     let index = usize::from(kani::any::<u8>());
-    kani::assume(index < 40);
+    kani::assume(index < BODY_LEN);
     assert!(encoded[index] == bytes[index]);
 }
 

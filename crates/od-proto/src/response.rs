@@ -1,5 +1,24 @@
 //! Context-aware decoding of plaintext device notifications.
-use crate::generated::wire_constants::CommandOpcode;
+use crate::generated::wire_constants::{self as wire, CommandOpcode};
+
+const ACK: u8 = wire::RESP_ACK as u8;
+const NACK: u8 = wire::RESP_NACK as u8;
+const AUTH_REQUIRED: u8 = wire::RESP_AUTH_REQUIRED as u8;
+// An ACK envelope with this single status byte signals an integrity failure.
+const INTEGRITY_FAILURE: u8 = 0xff;
+// A NACK envelope uses the same byte as AUTH_REQUIRED for an oversized frame.
+const FRAME_TOO_LARGE: u8 = 0xfe;
+const CLAIM_MODE_REFUSAL: u8 = wire::OD_GATE_CLAIM_MODE as u8;
+const RECORD_ERROR: u8 = wire::OD_SEC_NACK_RECORD as u8;
+const RECORD_INTEGRITY_ERROR: u8 = wire::OD_SEC_NACK_INTEGRITY as u8;
+const REFRESH_SUCCESS: u8 = wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8;
+const REFRESH_TIMEOUT: u8 = wire::RESP_DIRECT_WRITE_REFRESH_TIMEOUT as u8;
+const DIRECT_END_ACK: u8 = wire::RESP_DIRECT_WRITE_END_ACK as u8;
+const PIPE_DATA_OPCODE: u16 = wire::CMD_PIPE_WRITE_DATA as u16;
+const PIPE_DATA_ECHO: u8 = PIPE_DATA_OPCODE as u8;
+const AUTH_CHALLENGE_STATUS: u8 = wire::AUTH_STATUS_CHALLENGE as u8;
+const AUTH_NONCE_LEN: usize = 16;
+const AUTH_DEVICE_ID_LEN: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {
@@ -39,8 +58,8 @@ pub enum Response<'a> {
         value: u8,
     },
     AuthChallenge {
-        nonce: &'a [u8; 16],
-        device_id: &'a [u8; 4],
+        nonce: &'a [u8; AUTH_NONCE_LEN],
+        device_id: &'a [u8; AUTH_DEVICE_ID_LEN],
     },
     AuthStatus(u8),
     RefreshSuccess,
@@ -62,44 +81,51 @@ impl ResponseDecoder {
     ) -> Result<Response<'_>, DecodeError> {
         let (&status, rest) = frame.split_first().ok_or(DecodeError::Truncated)?;
         let (&echo, data) = rest.split_first().ok_or(DecodeError::Truncated)?;
-        if expected.0 > 0xff {
+        if expected.0 > u16::from(u8::MAX) {
             return Err(DecodeError::UnexpectedResponse);
         }
-        if status == 0 && phase == SessionPhase::Refresh {
+        // The same 0x73 echo can acknowledge a command or report a refresh.
+        if status == ACK && phase == SessionPhase::Refresh {
             return match (echo, data.is_empty()) {
-                (0x73, true) => Ok(Response::RefreshSuccess),
-                (0x74, true) => Ok(Response::RefreshTimeout),
-                (0x72, true) if expected.0 == 0x72 => Ok(Response::DirectEndAck),
+                (REFRESH_SUCCESS, true) => Ok(Response::RefreshSuccess),
+                (REFRESH_TIMEOUT, true) => Ok(Response::RefreshTimeout),
+                (DIRECT_END_ACK, true) if expected.0 == wire::CMD_DIRECT_WRITE_END as u16 => {
+                    Ok(Response::DirectEndAck)
+                }
                 _ => Err(DecodeError::UnexpectedResponse),
             };
         }
-        if status == 0 && phase == SessionPhase::FinalDirectData && echo == 0x72 && data.is_empty()
+        if status == ACK
+            && phase == SessionPhase::FinalDirectData
+            && echo == DIRECT_END_ACK
+            && data.is_empty()
         {
             return Ok(Response::DirectEndAck);
         }
-        if echo == 0x81
-            && ((phase == SessionPhase::PipeEnd && expected.0 == 0x82)
-                || (phase == SessionPhase::Reply && expected.0 == 0x81))
+        if echo == PIPE_DATA_ECHO
+            && ((phase == SessionPhase::PipeEnd && expected.0 == wire::CMD_PIPE_WRITE_END as u16)
+                || (phase == SessionPhase::Reply && expected.0 == PIPE_DATA_OPCODE))
         {
             return match (status, data) {
-                (0xfe, []) | (0, [0xfe]) => Ok(Response::AuthRequired {
-                    opcode: CommandOpcode(0x81),
+                (AUTH_REQUIRED, []) | (ACK, [AUTH_REQUIRED]) => Ok(Response::AuthRequired {
+                    opcode: CommandOpcode(PIPE_DATA_OPCODE),
                 }),
-                (0, [0xff]) => Ok(Response::IntegrityFailure {
-                    opcode: CommandOpcode(0x81),
+                (ACK, [INTEGRITY_FAILURE]) => Ok(Response::IntegrityFailure {
+                    opcode: CommandOpcode(PIPE_DATA_OPCODE),
                 }),
-                (0xff, []) | (0xff, [0xf1..=0xf3]) | (0xff, [0xfd]) | (0xff, [0xfe]) => {
-                    Ok(Response::Nack {
-                        opcode: CommandOpcode(0x81),
-                        data,
-                    })
-                }
-                (0, [highest, a, b, c, d]) => Ok(Response::PipeDataAck {
+                (NACK, [])
+                | (NACK, [RECORD_ERROR..=RECORD_INTEGRITY_ERROR])
+                | (NACK, [CLAIM_MODE_REFUSAL])
+                | (NACK, [FRAME_TOO_LARGE]) => Ok(Response::Nack {
+                    opcode: CommandOpcode(PIPE_DATA_OPCODE),
+                    data,
+                }),
+                (ACK, [highest, a, b, c, d]) => Ok(Response::PipeDataAck {
                     highest: *highest,
                     mask: u32::from_le_bytes([*a, *b, *c, *d]),
                 }),
-                (0xff, [_, _, _, _, _, _]) => Ok(Response::Nack {
-                    opcode: CommandOpcode(0x81),
+                (NACK, [_, _, _, _, _, _]) => Ok(Response::Nack {
+                    opcode: CommandOpcode(PIPE_DATA_OPCODE),
                     data,
                 }),
                 _ => Err(DecodeError::InvalidFrame),
@@ -109,16 +135,18 @@ impl ResponseDecoder {
             return Err(DecodeError::UnexpectedResponse);
         }
         match status {
-            0xfe if data.is_empty() => Ok(Response::AuthRequired { opcode: expected }),
-            0xff => Ok(Response::Nack {
+            AUTH_REQUIRED if data.is_empty() => Ok(Response::AuthRequired { opcode: expected }),
+            NACK => Ok(Response::Nack {
                 opcode: expected,
                 data,
             }),
-            0 => {
-                if expected.0 == 0x50 {
+            ACK => {
+                if expected.0 == wire::CMD_AUTHENTICATE as u16 {
                     return match (phase, data) {
-                        (SessionPhase::AuthChallenge, [0, nonce @ ..]) if nonce.len() == 20 => {
-                            let (nonce, device_id) = nonce.split_at(16);
+                        (SessionPhase::AuthChallenge, [AUTH_CHALLENGE_STATUS, challenge @ ..])
+                            if challenge.len() == AUTH_NONCE_LEN + AUTH_DEVICE_ID_LEN =>
+                        {
+                            let (nonce, device_id) = challenge.split_at(AUTH_NONCE_LEN);
                             Ok(Response::AuthChallenge {
                                 nonce: nonce.try_into().map_err(|_| DecodeError::InvalidFrame)?,
                                 device_id: device_id
@@ -126,7 +154,9 @@ impl ResponseDecoder {
                                     .map_err(|_| DecodeError::InvalidFrame)?,
                             })
                         }
-                        (SessionPhase::AuthChallenge, [status]) if *status != 0 => {
+                        (SessionPhase::AuthChallenge, [status])
+                            if *status != AUTH_CHALLENGE_STATUS =>
+                        {
                             Ok(Response::AuthStatus(*status))
                         }
                         (SessionPhase::AuthProof, [status]) => Ok(Response::AuthStatus(*status)),
@@ -134,16 +164,20 @@ impl ResponseDecoder {
                     };
                 }
                 match data {
-                    [value @ (0xfe | 0xff)]
-                        if expected.0 == 0x4d || (expected.0 == 0x49 && *value == 0xff) =>
+                    [value @ (AUTH_REQUIRED | INTEGRITY_FAILURE)]
+                        if expected.0 == wire::CMD_ACTION_FIRE as u16
+                            || (expected.0 == wire::CMD_FLASH_ERASE as u16
+                                && *value == INTEGRITY_FAILURE) =>
                     {
                         return Ok(Response::AmbiguousGateOrAck {
                             opcode: expected,
                             value: *value,
                         });
                     }
-                    [0xfe] => return Ok(Response::AuthRequired { opcode: expected }),
-                    [0xff] => return Ok(Response::IntegrityFailure { opcode: expected }),
+                    [AUTH_REQUIRED] => return Ok(Response::AuthRequired { opcode: expected }),
+                    [INTEGRITY_FAILURE] => {
+                        return Ok(Response::IntegrityFailure { opcode: expected })
+                    }
                     _ => {}
                 }
                 Ok(Response::Ack {
