@@ -9,3 +9,6 @@ pub mod wire;
 
 #[cfg(kani)]
 mod proofs;
+
+pub mod session;
+pub use session::Session;
