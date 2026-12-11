@@ -6,3 +6,9 @@
 - Make generated Rust readable too. Emit named field offsets and masks from the schema and reuse them in handwritten validators where practical. Edit the generator under `tools/od-specgen`, regenerate with `cargo xtask sync-spec`, and verify with `cargo xtask sync-spec --check`. Review the generated diff alongside the generator change.
 - Make proof intent readable at the assertion. Name lengths, masks, fixture fields, and capacity bounds. Keep expected wire values independent of the production constants or logic they verify so a shared mistake cannot make the proof pass. Preserve symbolic coverage and check reachability when restructuring a harness.
 - Preserve the allocation-free, dependency-free `no_std` protocol core. Prefer compile-time names and checked slices. When checking efficiency, distinguish generated source size, compiled code size, and measured runtime. For OD-20, keep Kani runs within the requested 30-second wall-clock limit.
+
+## Task history in commits
+
+- Treat Git history as a durable record of the task tracker. For each task-related commit, include the task identifier and title, its state at that commit, the change made, verification commands and outcomes, review, and any material remaining work or limitations. Record only evidence actually obtained. For cross-cutting changes, identify the relevant tasks and their respective states.
+- Keep task notes and board status in sync with the committed work. Refer to the stable task identifier so a reader can find the task even when a commit hash changes.
+- Commit messages explain changes at the commit level. Use `git log` alongside `git blame` to read the task context for a line.
