@@ -338,7 +338,21 @@ mod proofs {
                 assert!(reader_invariant(&reader, 0, probe));
                 assert!(reader.push(&$first_frame) == Ok($first_progress));
                 assert!(reader_invariant(&reader, $first_mask, probe));
+                let received_before_duplicate = reader.received;
+                let total_before_duplicate = reader.total;
+                let state_before_duplicate = reader.state;
+                let mut staging_before_duplicate = [0; CONFIG_LEN];
+                staging_before_duplicate.copy_from_slice(reader.staging);
+                let mut output_before_duplicate = [0; CONFIG_LEN];
+                output_before_duplicate.copy_from_slice(reader.output);
+                let slots_before_duplicate = [reader.slots[0], reader.slots[1]];
                 assert!(reader.push(&$first_frame) == Ok(ReadProgress::Duplicate));
+                assert!(reader.received == received_before_duplicate);
+                assert!(reader.total == total_before_duplicate);
+                assert!(reader.state == state_before_duplicate);
+                assert!(reader.staging == staging_before_duplicate);
+                assert!(reader.output == output_before_duplicate);
+                assert!(reader.slots == slots_before_duplicate);
                 assert!(reader_invariant(&reader, $first_mask, probe));
                 assert!(reader.push(&$second_frame) == Ok(ReadProgress::Complete));
                 assert!(reader.completed() == Some(&CONFIG[..]));
@@ -370,7 +384,10 @@ mod proofs {
         assert!(reader.received == 0);
         assert!(reader.total.is_none());
         assert!(reader.completed().is_none());
-        assert!(reader.slots.iter().all(|slot| *slot == ChunkSlot::default()));
+        assert!(reader
+            .slots
+            .iter()
+            .all(|slot| *slot == ChunkSlot::default()));
 
         let invalid_total: u16 = kani::any();
         kani::assume(invalid_total < 5);
@@ -419,15 +436,64 @@ mod proofs {
     fn proof_config_reader_corrupt_crc_no_publish() {
         let mut corrupt = CONFIG;
         corrupt[CONFIG_LEN - 1] ^= 1;
-        let first = [ACK, CONFIG_READ, 0, 0, CONFIG_LEN as u8, 0,
-            corrupt[0], corrupt[1], corrupt[2], corrupt[3]];
+        let first = [
+            ACK,
+            CONFIG_READ,
+            0,
+            0,
+            CONFIG_LEN as u8,
+            0,
+            corrupt[0],
+            corrupt[1],
+            corrupt[2],
+            corrupt[3],
+        ];
         let second = [ACK, CONFIG_READ, 1, 0, corrupt[4]];
         let mut staging = [0; CONFIG_LEN];
         let mut output = [0; CONFIG_LEN];
         let mut slots = [ChunkSlot::default(); 2];
         let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
         assert!(reader.push(&first) == Ok(ReadProgress::Pending));
-        assert!(reader.push(&second) == Err(super::ReadError::Config(crate::config::ConfigError::InvalidCrc)));
+        assert!(
+            reader.push(&second)
+                == Err(super::ReadError::Config(
+                    crate::config::ConfigError::InvalidCrc
+                ))
+        );
+        assert!(reader.completed().is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(32)]
+    fn proof_config_reader_invalid_known_tlv_no_publish() {
+        const TOTAL: usize = 29;
+        const FIRST_DATA_LEN: usize = TOTAL - 1;
+        let mut config = [0; TOTAL];
+        config[0] = TOTAL as u8;
+        config[2] = 1;
+        config[4] = 0x01; // SystemConfig is a known 22-byte legacy TLV.
+        config[3 + 2 + 2] = 0x80; // Reserved SystemConfig communication mode bit.
+        let crc = crate::config::config_crc(&config[..TOTAL - 2]).unwrap();
+        config[TOTAL - 2..].copy_from_slice(&crc.to_le_bytes());
+
+        let mut first = [0; 2 + 4 + FIRST_DATA_LEN];
+        first[0] = ACK;
+        first[1] = CONFIG_READ;
+        first[4] = TOTAL as u8;
+        first[6..].copy_from_slice(&config[..FIRST_DATA_LEN]);
+        let last = [ACK, CONFIG_READ, 1, 0, config[TOTAL - 1]];
+
+        let mut staging = [0; TOTAL];
+        let mut output = [0; TOTAL];
+        let mut slots = [ChunkSlot::default(); 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert!(reader.push(&first) == Ok(ReadProgress::Pending));
+        assert!(
+            reader.push(&last)
+                == Err(super::ReadError::Config(
+                    crate::config::ConfigError::ReservedBits
+                ))
+        );
         assert!(reader.completed().is_none());
     }
 }
