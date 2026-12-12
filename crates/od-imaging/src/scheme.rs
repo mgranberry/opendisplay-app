@@ -124,6 +124,18 @@ pub(crate) fn palette_plane_code(scheme: ColorScheme, index: u8, plane: usize) -
     })
 }
 
+/// Convert a logical palette entry to its final packed panel code.
+pub(crate) fn palette_panel_code(scheme: ColorScheme, index: u8) -> Option<u8> {
+    if validate_index(scheme, index).is_err() {
+        return None;
+    }
+    let mut code = 0;
+    for plane in 0..scheme.planes() {
+        code |= palette_plane_code(scheme, index, plane)? << plane;
+    }
+    Some(code)
+}
+
 pub(crate) const fn spectra6_panel_code(index: u8) -> Option<u8> {
     match index {
         0..=3 => Some(index),

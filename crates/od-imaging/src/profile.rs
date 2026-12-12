@@ -5,7 +5,7 @@ use od_proto::{
     generated::tlv_schema::{DisplayCalibration, DisplayConfigRef, DisplayMode, DisplayPanel},
 };
 
-use crate::scheme::{spectra6_panel_code, GRAY4_DEFAULT_CODE_MAP};
+use crate::scheme::{palette_panel_code, GRAY4_DEFAULT_CODE_MAP};
 use crate::{resolve_layout, ColorScheme, FrameLayout, FrameLayoutError};
 use od_proto::generated::wire_constants as wire;
 
@@ -46,7 +46,6 @@ pub struct ColorProfile<'a> {
     passes: u8,
     calibration: Option<CalibrationPalette<'a>>,
     panel_code_map: Option<[u8; 4]>,
-    raw_panel_codes: bool,
 }
 
 /// Borrowed calibration entries selected by display instance and mode.
@@ -265,9 +264,8 @@ impl<'a> ColorProfile<'a> {
         )
         .map_err(ColorProfileError::Layout)?;
 
-        let raw_panel_codes = panel_code_map.is_some()
-            || frame_scheme == ColorScheme::Spectra6Nibble
-            || matches!(calibration, Some(palette) if palette.code_bits == 3);
+        // A resolved profile always exposes final panel codes. Multi-plane
+        // schemes combine their plane bits into that code before returning it.
         Ok(Self {
             instance_number,
             mode_index,
@@ -278,7 +276,6 @@ impl<'a> ColorProfile<'a> {
             height: display.pixel_height(),
             passes: mode.passes(),
             calibration,
-            raw_panel_codes,
             panel_code_map,
         })
     }
@@ -325,12 +322,19 @@ impl<'a> ColorProfile<'a> {
     pub const fn palette_len(self) -> u8 {
         match self.calibration {
             Some(palette) => palette.entries,
+            None if matches!(
+                self.frame_scheme,
+                ColorScheme::BwrDualPlane | ColorScheme::BwyDualPlane
+            ) =>
+            {
+                3
+            }
             None => self.frame_scheme.palette_len(),
         }
     }
 
     pub const fn uses_raw_panel_codes(self) -> bool {
-        self.raw_panel_codes
+        true
     }
 
     pub fn white_panel_code(self) -> u8 {
@@ -355,14 +359,10 @@ impl<'a> ColorProfile<'a> {
         } else {
             self.pixel_code(self.frame_scheme.white_index(), pass)?
         };
-        if self.raw_panel_codes {
-            Some(if self.frame_scheme.planes() > 1 {
-                (code >> plane) & 1
-            } else {
-                code
-            })
+        if self.frame_scheme.planes() > 1 {
+            Some((code >> plane) & 1)
         } else {
-            crate::scheme::palette_plane_code(self.frame_scheme, code, plane)
+            Some(code)
         }
     }
 
@@ -376,10 +376,7 @@ impl<'a> ColorProfile<'a> {
             None => match self.panel_code_map {
                 Some(map) if palette_index < 4 => Some(map[usize::from(palette_index)]),
                 Some(_) => None,
-                None if self.frame_scheme == ColorScheme::Spectra6Nibble => {
-                    Some(spectra6_panel_code(palette_index)?)
-                }
-                None => Some(palette_index),
+                None => palette_panel_code(self.frame_scheme, palette_index),
             },
         }
     }
@@ -611,6 +608,65 @@ mod tests {
     }
 
     #[test]
+    fn bwr_and_bwy_profiles_expose_three_logical_colors_and_final_panel_codes() {
+        for (scheme, expected_accent_code, expected_bytes) in [
+            (wire::ColorScheme::Bwr as u8, 3, [0x80, 0x80]),
+            (wire::ColorScheme::Bwy as u8, 2, [0x00, 0x80]),
+        ] {
+            let mut display = DisplayConfig::zeroed();
+            display.set_pixel_width(1);
+            display.set_pixel_height(1);
+            display.set_color_scheme(scheme);
+            let mut mode_bytes = [0; DisplayMode::HEAD_LEN];
+            mode_bytes[1] = 1;
+            mode_bytes[14] = COLOR_SCHEME_INHERIT;
+            mode_bytes[15] = 1;
+            let mode = DisplayMode::decode(&mode_bytes).unwrap();
+            let mut wire_bytes = [0; 160];
+            let mut builder = FlexBuilder::new(&mut wire_bytes).unwrap();
+            builder.push(&display).unwrap();
+            builder.push(&mode).unwrap();
+            let bytes = builder.finish().unwrap();
+            let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
+            let profile = ColorProfile::from_flex(&envelope, 0, 1).unwrap();
+
+            assert_eq!(profile.palette_len(), 3);
+            assert_eq!(profile.pixel_code(2, 0), Some(expected_accent_code));
+            assert_eq!(profile.pixel_code(3, 0), None);
+
+            let mut framebuffer_bytes = [0; 2];
+            let mut framebuffer =
+                Framebuffer::new_for_profile(&mut framebuffer_bytes, profile).unwrap();
+            framebuffer
+                .draw_profile_target(profile, 0, |_| 2)
+                .unwrap()
+                .draw_iter([Pixel(Point::new(0, 0), Gray2::new(0))])
+                .unwrap();
+            let mut packed = [0; 2];
+            assert_eq!(framebuffer.pack_profile_layout(profile, &mut packed), Ok(2));
+            assert_eq!(packed, expected_bytes);
+
+            let mut packer = crate::ScanlinePacker::new_for_profile(profile, 0).unwrap();
+            let mut source = FixedIndexSource(2);
+            let mut pixels = [0; 8];
+            let mut scanline = [0; 2];
+            assert_eq!(
+                packer.write_next(
+                    &mut source,
+                    crate::ScanlineShape {
+                        byte_columns: 1,
+                        rows: 1,
+                    },
+                    &mut pixels,
+                    &mut scanline,
+                ),
+                Ok(2)
+            );
+            assert_eq!(scanline, expected_bytes);
+        }
+    }
+
+    #[test]
     fn resolves_bwry16_calibration_entries_and_pass_codes() {
         let mut display = DisplayConfig::zeroed();
         display.set_instance_number(1);
@@ -666,10 +722,12 @@ mod tests {
         let mut framebuffer = Framebuffer::new_for_profile(&mut bytes, profile).unwrap();
         assert_eq!((framebuffer.width(), framebuffer.height()), (2, 1));
         framebuffer
-            .set_pixel(0, 0, palette.code_for_pass(0, 0).unwrap())
-            .unwrap();
-        framebuffer
-            .set_pixel(1, 0, palette.code_for_pass(1, 0).unwrap())
+            .draw_profile_target(profile, 0, |gray: Gray2| gray.into_storage())
+            .unwrap()
+            .draw_iter([
+                Pixel(Point::new(0, 0), Gray2::new(0)),
+                Pixel(Point::new(1, 0), Gray2::new(1)),
+            ])
             .unwrap();
         assert_eq!(framebuffer.as_bytes(), &[0x60]);
 
@@ -724,7 +782,9 @@ mod tests {
         calibration_bytes[1] = 1;
         calibration_bytes[2] = 0x02;
         calibration_bytes[3] = 1;
-        calibration_bytes[4..6].copy_from_slice(&5u16.to_le_bytes());
+        // Codes 4 and 7 are valid hold-previous-color slots in this 3-bit
+        // palette, not reserved values.
+        calibration_bytes[4..6].copy_from_slice(&((4u16 << 3) | 7).to_le_bytes());
         let calibration = DisplayCalibration::decode(&calibration_bytes).unwrap();
 
         let mut wire = [0; 160];
@@ -735,6 +795,9 @@ mod tests {
         let bytes = builder.finish().unwrap();
         let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
         let profile = ColorProfile::from_flex(&envelope, 0, 1).unwrap();
+        let palette = profile.palette().unwrap();
+        assert_eq!(palette.code_for_pass(0, 0), Some(7));
+        assert_eq!(palette.code_for_pass(0, 1), Some(4));
 
         let mut bytes = [0; 4];
         let mut framebuffer = Framebuffer::new_for_profile(&mut bytes, profile).unwrap();
@@ -749,7 +812,7 @@ mod tests {
             .unwrap();
         let mut packed = [0; 4];
         assert_eq!(framebuffer.pack_profile_layout(profile, &mut packed), Ok(4));
-        assert_eq!(packed, [0x55, 0x55, 0x55, 0x11]);
+        assert_eq!(packed, [0x77, 0x77, 0x77, 0x11]);
 
         let mut packer = crate::ScanlinePacker::new_for_profile(profile, 0).unwrap();
         let mut source = FixedIndexSource(0);
@@ -1048,10 +1111,26 @@ mod tests {
         let bytes = builder.finish().unwrap();
         let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
         let profile = ColorProfile::from_flex(&envelope, 0, 1).unwrap();
+        assert!(profile.palette().is_some());
         assert_eq!(profile.palette_len(), 2);
         assert_eq!(profile.pixel_code(0, 0), Some(0));
         assert_eq!(profile.pixel_code(1, 0), Some(1));
         assert_eq!(profile.pixel_code(2, 0), None);
+
+        calibration_bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        calibration_bytes[12..14].copy_from_slice(&0u16.to_le_bytes());
+        let reordered_calibration = DisplayCalibration::decode(&calibration_bytes).unwrap();
+        let mut wire = [0; 192];
+        let mut builder = FlexBuilder::new(&mut wire).unwrap();
+        builder.push(&display).unwrap();
+        builder.push(&mode).unwrap();
+        builder.push(&reordered_calibration).unwrap();
+        let bytes = builder.finish().unwrap();
+        let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
+        let native_profile = ColorProfile::from_flex(&envelope, 0, 1).unwrap();
+        assert_eq!(native_profile.palette(), None);
+        assert_eq!(native_profile.pixel_code(0, 0), Some(0));
+        assert_eq!(native_profile.pixel_code(1, 0), Some(1));
     }
 
     #[test]
@@ -1115,6 +1194,31 @@ mod tests {
     }
 
     #[test]
+    fn gray4_panel_ic_fallback_uses_v2_code_map_without_panel_record() {
+        let mut display = DisplayConfig::zeroed();
+        display.set_pixel_width(1);
+        display.set_pixel_height(1);
+        display.set_color_scheme(wire::ColorScheme::Gray4 as u8);
+        display.set_panel_ic_type(wire::PanelIC::Ep426800x4804gray as u16);
+        let mut mode_bytes = [0; DisplayMode::HEAD_LEN];
+        mode_bytes[1] = 3;
+        mode_bytes[14] = COLOR_SCHEME_INHERIT;
+        mode_bytes[15] = 1;
+        let mode = DisplayMode::decode(&mode_bytes).unwrap();
+        let mut wire_bytes = [0; 160];
+        let mut builder = FlexBuilder::new(&mut wire_bytes).unwrap();
+        builder.push(&display).unwrap();
+        builder.push(&mode).unwrap();
+        let bytes = builder.finish().unwrap();
+        let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
+        let profile = ColorProfile::from_flex(&envelope, 0, 3).unwrap();
+
+        assert_eq!(profile.panel_code_map, Some([3, 2, 1, 0]));
+        assert_eq!(profile.pixel_code(0, 0), Some(3));
+        assert_eq!(profile.pixel_code(1, 0), Some(2));
+    }
+
+    #[test]
     fn single_pass_gray16_uses_calibration_only_for_identity_code_palette() {
         let mut display = DisplayConfig::zeroed();
         display.set_pixel_width(2);
@@ -1143,6 +1247,7 @@ mod tests {
         let bytes = builder.finish().unwrap();
         let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
         let profile = ColorProfile::from_flex(&envelope, 0, 5).unwrap();
+        assert!(profile.palette().is_some());
         assert_eq!(profile.palette_len(), 16);
         assert_eq!(profile.pixel_code(15, 0), Some(15));
 
@@ -1157,5 +1262,19 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(framebuffer.as_bytes(), &[0x01]);
+
+        calibration_bytes[DisplayCalibration::HEAD_LEN..DisplayCalibration::HEAD_LEN + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let reordered_calibration = DisplayCalibration::decode(&calibration_bytes).unwrap();
+        let mut wire = [0; 256];
+        let mut builder = FlexBuilder::new(&mut wire).unwrap();
+        builder.push(&display).unwrap();
+        builder.push(&mode).unwrap();
+        builder.push(&reordered_calibration).unwrap();
+        let bytes = builder.finish().unwrap();
+        let envelope = FlexEnvelope::parse_validated(bytes).unwrap();
+        let native_profile = ColorProfile::from_flex(&envelope, 0, 5).unwrap();
+        assert_eq!(native_profile.palette(), None);
+        assert_eq!(native_profile.pixel_code(15, 0), Some(15));
     }
 }
