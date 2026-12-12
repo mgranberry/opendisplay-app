@@ -9,6 +9,14 @@ const CMD_DIRECT_DATA: u16 = wire::CMD_DIRECT_WRITE_DATA as u16;
 const CMD_DIRECT_END: u16 = wire::CMD_DIRECT_WRITE_END as u16;
 const CMD_PARTIAL_START: u16 = wire::CMD_PARTIAL_WRITE_START as u16;
 const MAX_START_PLAINTEXT: usize = wire::CONFIG_CHUNK_SIZE as usize;
+const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
+
+const OD_ERR_PARTIAL_ETAG_MISMATCH: u8 = 0x01;
+const OD_ERR_PARTIAL_RECT_OOB: u8 = 0x03;
+const OD_ERR_PARTIAL_RECT_ALIGN: u8 = 0x04;
+const OD_ERR_PARTIAL_FLAGS: u8 = 0x05;
+const OD_ERR_PARTIAL_STREAM: u8 = 0x06;
+const OD_ERR_PARTIAL_UNSUPPORTED: u8 = 0x07;
 
 /// Device capabilities used to route an image transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,12 +89,12 @@ pub enum PartialNack {
 impl PartialNack {
     pub const fn from_wire(code: u8) -> Self {
         match code {
-            0x01 => Self::EtagMismatch,
-            0x03 => Self::RectOob,
-            0x04 => Self::RectAlign,
-            0x05 => Self::Flags,
-            0x06 => Self::Stream,
-            0x07 => Self::Unsupported,
+            OD_ERR_PARTIAL_ETAG_MISMATCH => Self::EtagMismatch,
+            OD_ERR_PARTIAL_RECT_OOB => Self::RectOob,
+            OD_ERR_PARTIAL_RECT_ALIGN => Self::RectAlign,
+            OD_ERR_PARTIAL_FLAGS => Self::Flags,
+            OD_ERR_PARTIAL_STREAM => Self::Stream,
+            OD_ERR_PARTIAL_UNSUPPORTED => Self::Unsupported,
             other => Self::Other(other),
         }
     }
@@ -173,7 +181,10 @@ impl DirectTransfer {
         out: &mut [u8],
     ) -> Result<usize, DirectError> {
         let payload_len = match uncompressed_size {
-            Some(_) => 4 + initial_zlib.len(),
+            Some(_) => initial_zlib
+                .len()
+                .checked_add(4)
+                .ok_or(DirectError::StartTooLarge)?,
             None => 0,
         };
         if payload_len > MAX_START_PLAINTEXT {
@@ -212,7 +223,10 @@ impl DirectTransfer {
         {
             return Err(DirectError::InvalidPartial);
         }
-        let payload_len = 17 + initial_stream.len();
+        let payload_len = initial_stream
+            .len()
+            .checked_add(17)
+            .ok_or(DirectError::StartTooLarge)?;
         if payload_len > MAX_START_PLAINTEXT {
             return Err(DirectError::StartTooLarge);
         }
@@ -250,7 +264,10 @@ impl DirectTransfer {
         if self.phase != Phase::Sending {
             return Err(DirectError::WrongPhase);
         }
-        let needed = 2 + chunk.len();
+        let needed = chunk
+            .len()
+            .checked_add(2)
+            .ok_or(DirectError::BufferTooShort)?;
         let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
         w.u16_be(CMD_DIRECT_DATA)
@@ -298,7 +315,7 @@ impl DirectTransfer {
     }
 
     fn handle_start_reply(&mut self, frame: &[u8]) -> Result<DirectEvent, DirectError> {
-        if !self.is_partial && self.compressed_start && frame == [0xff, 0xff] {
+        if !self.is_partial && self.compressed_start && frame == LEGACY_COMPRESSION_REFUSAL {
             self.phase = Phase::Failed;
             return Ok(DirectEvent::CompressionRefused);
         }
