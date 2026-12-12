@@ -11,12 +11,12 @@ const CMD_PARTIAL_START: u16 = wire::CMD_PARTIAL_WRITE_START as u16;
 const MAX_START_PLAINTEXT: usize = wire::CONFIG_CHUNK_SIZE as usize;
 const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
 
-const OD_ERR_PARTIAL_ETAG_MISMATCH: u8 = 0x01;
-const OD_ERR_PARTIAL_RECT_OOB: u8 = 0x03;
-const OD_ERR_PARTIAL_RECT_ALIGN: u8 = 0x04;
-const OD_ERR_PARTIAL_FLAGS: u8 = 0x05;
-const OD_ERR_PARTIAL_STREAM: u8 = 0x06;
-const OD_ERR_PARTIAL_UNSUPPORTED: u8 = 0x07;
+const OD_ERR_PARTIAL_ETAG_MISMATCH: u8 = wire::OD_ERR_PARTIAL_ETAG_MISMATCH as u8;
+const OD_ERR_PARTIAL_RECT_OOB: u8 = wire::OD_ERR_PARTIAL_RECT_OOB as u8;
+const OD_ERR_PARTIAL_RECT_ALIGN: u8 = wire::OD_ERR_PARTIAL_RECT_ALIGN as u8;
+const OD_ERR_PARTIAL_FLAGS: u8 = wire::OD_ERR_PARTIAL_FLAGS as u8;
+const OD_ERR_PARTIAL_STREAM: u8 = wire::OD_ERR_PARTIAL_STREAM as u8;
+const OD_ERR_PARTIAL_UNSUPPORTED: u8 = wire::OD_ERR_PARTIAL_UNSUPPORTED as u8;
 
 /// Device capabilities used to route an image transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
