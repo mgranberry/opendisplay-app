@@ -10,6 +10,7 @@ pub mod direct;
 pub mod drive_modes;
 pub mod generated;
 pub mod identity;
+pub mod lifecycle;
 pub mod pipe;
 pub mod response;
 pub mod sack;
