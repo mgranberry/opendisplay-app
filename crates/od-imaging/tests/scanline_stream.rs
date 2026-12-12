@@ -19,6 +19,7 @@ impl RasterSource {
             | ColorScheme::Gray4Bpp2 => 4,
             ColorScheme::Spectra6Nibble => 6,
             ColorScheme::Gray16Bpp4 => 16,
+            ColorScheme::SevenColor => 7,
         };
         let pixels = (0..width * height)
             .map(|i| ((i * 7 + i / width * 13) % palette_size) as u8)
@@ -116,6 +117,7 @@ fn transformed_blocks_match_framebuffer_for_schemes_and_layouts() {
         ColorScheme::Spectra6Nibble,
         ColorScheme::Gray4Bpp2,
         ColorScheme::Gray16Bpp4,
+        ColorScheme::SevenColor,
     ];
     for scheme in schemes {
         let mut layouts = vec![FrameLayout::default()];

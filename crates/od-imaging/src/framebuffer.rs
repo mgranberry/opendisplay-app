@@ -2,10 +2,11 @@ use crate::layout::{
     pack_plane_by, resolve_layout, FrameLayout, FrameLayoutError, PlanePackOptions,
 };
 use crate::scheme::{palette_plane_code, validate_index, ColorScheme};
+use crate::ColorProfile;
 use core::marker::PhantomData;
 use embedded_graphics_core::{
     geometry::{OriginDimensions, Size},
-    pixelcolor::{raw::RawData, PixelColor},
+    pixelcolor::PixelColor,
     prelude::{DrawTarget, Pixel},
 };
 
@@ -22,7 +23,16 @@ pub enum FramebufferError {
     BufferTooSmall { required: usize, available: usize },
     OutOfBounds { x: u16, y: u16 },
     InvalidPaletteIndex { index: u8, scheme: ColorScheme },
-    ColorDepthMismatch { required: usize, provided: usize },
+    ProfileDrawTargetRequired,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FramebufferProfileError {
+    SchemeMismatch,
+    GeometryMismatch,
+    CodeModeMismatch,
+    PassOutOfRange,
+    Layout(FrameLayoutError),
 }
 
 /// Row-padded, plane-major framebuffer. Each packed row starts on a byte boundary.
@@ -33,9 +43,29 @@ pub struct Framebuffer<'a> {
     scheme: ColorScheme,
     row_bytes: usize,
     plane_bytes: usize,
+    raw_panel_codes: bool,
+    raw_white_code: u8,
 }
 
 impl<'a> Framebuffer<'a> {
+    /// Creates a framebuffer for the resolved mode profile's per-frame packing scheme.
+    /// For profiles with raw per-pixel panel codes, draw through `draw_profile_target` so the
+    /// calibration or panel code map is applied exactly once.
+    pub fn new_for_profile(
+        buf: &'a mut [u8],
+        profile: ColorProfile<'_>,
+    ) -> Result<Self, FramebufferError> {
+        let mut framebuffer = Self::new(
+            buf,
+            profile.width(),
+            profile.height(),
+            profile.frame_scheme(),
+        )?;
+        framebuffer.raw_panel_codes = profile.uses_raw_panel_codes();
+        framebuffer.raw_white_code = profile.white_panel_code();
+        Ok(framebuffer)
+    }
+
     pub fn new(
         buf: &'a mut [u8],
         width: u16,
@@ -63,6 +93,8 @@ impl<'a> Framebuffer<'a> {
             scheme,
             row_bytes,
             plane_bytes,
+            raw_panel_codes: false,
+            raw_white_code: scheme.white_index(),
         })
     }
 
@@ -91,16 +123,63 @@ impl<'a> Framebuffer<'a> {
     pub fn draw_target_with<C, M>(
         &mut self,
         color_to_index: M,
-    ) -> FramebufferDrawTarget<'_, 'a, C, M>
+    ) -> FramebufferDrawTarget<'_, 'a, C, impl Fn(C) -> Result<u8, FramebufferError>>
     where
         C: PixelColor,
         M: Fn(C) -> u8,
     {
+        let map = move |color| Ok(color_to_index(color));
         FramebufferDrawTarget {
             framebuffer: self,
-            color_to_index,
+            color_to_index: map,
+            raw_panel_codes: false,
             _color: PhantomData,
         }
+    }
+
+    /// Creates a DrawTarget that maps source colors to profile palette entries,
+    /// then to the panel code for the requested mode pass.
+    #[allow(clippy::type_complexity)]
+    pub fn draw_profile_target<'p, C, M>(
+        &mut self,
+        profile: ColorProfile<'p>,
+        pass: u8,
+        palette_index: M,
+    ) -> Result<
+        FramebufferDrawTarget<'_, 'a, C, impl Fn(C) -> Result<u8, FramebufferError> + 'p>,
+        FramebufferProfileError,
+    >
+    where
+        C: PixelColor,
+        M: Fn(C) -> u8 + 'p,
+    {
+        if self.scheme != profile.frame_scheme() {
+            return Err(FramebufferProfileError::SchemeMismatch);
+        }
+        if self.width != profile.width() || self.height != profile.height() {
+            return Err(FramebufferProfileError::GeometryMismatch);
+        }
+        if self.raw_panel_codes != profile.uses_raw_panel_codes() {
+            return Err(FramebufferProfileError::CodeModeMismatch);
+        }
+        if pass >= profile.passes() {
+            return Err(FramebufferProfileError::PassOutOfRange);
+        }
+        let map = move |color| {
+            let index = palette_index(color);
+            profile
+                .pixel_code(index, pass)
+                .ok_or(FramebufferError::InvalidPaletteIndex {
+                    index,
+                    scheme: profile.frame_scheme(),
+                })
+        };
+        Ok(FramebufferDrawTarget {
+            framebuffer: self,
+            color_to_index: map,
+            raw_panel_codes: profile.uses_raw_panel_codes(),
+            _color: PhantomData,
+        })
     }
 
     /// Write this framebuffer through the configured panel layout into caller-owned storage.
@@ -109,6 +188,15 @@ impl<'a> Framebuffer<'a> {
     pub fn pack_layout(
         &self,
         layout: FrameLayout,
+        output: &mut [u8],
+    ) -> Result<usize, FrameLayoutError> {
+        self.pack_layout_with_white(layout, self.raw_white_code, output)
+    }
+
+    fn pack_layout_with_white(
+        &self,
+        layout: FrameLayout,
+        raw_white_code: u8,
         output: &mut [u8],
     ) -> Result<usize, FrameLayoutError> {
         let width = usize::from(self.width);
@@ -140,8 +228,16 @@ impl<'a> Framebuffer<'a> {
                 PlanePackOptions {
                     bits: bits as u8,
                     layout,
-                    white_code: palette_plane_code(self.scheme, self.scheme.white_index(), plane)
-                        .expect("the scheme white index is valid for each plane"),
+                    white_code: if self.raw_panel_codes {
+                        if planes > 1 {
+                            (raw_white_code >> plane) & 1
+                        } else {
+                            raw_white_code
+                        }
+                    } else {
+                        palette_plane_code(self.scheme, self.scheme.white_index(), plane)
+                            .expect("the scheme white index is valid for each plane")
+                    },
                     plane: plane as u8,
                     plane_count: planes as u8,
                 },
@@ -160,20 +256,75 @@ impl<'a> Framebuffer<'a> {
         Ok(required)
     }
 
+    /// Packs this framebuffer using the display layout resolved into `profile`.
+    /// Pass the same profile used to map colors while drawing so edge white codes agree.
+    pub fn pack_profile_layout(
+        &self,
+        profile: ColorProfile<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, FramebufferProfileError> {
+        if self.scheme != profile.frame_scheme() {
+            return Err(FramebufferProfileError::SchemeMismatch);
+        }
+        if self.width != profile.width() || self.height != profile.height() {
+            return Err(FramebufferProfileError::GeometryMismatch);
+        }
+        if self.raw_panel_codes != profile.uses_raw_panel_codes() {
+            return Err(FramebufferProfileError::CodeModeMismatch);
+        }
+        self.pack_layout_with_white(profile.frame_layout(), profile.white_panel_code(), output)
+            .map_err(FramebufferProfileError::Layout)
+    }
+
     pub fn set_pixel(&mut self, x: u16, y: u16, index: u8) -> Result<(), FramebufferError> {
+        if self.raw_panel_codes {
+            return Err(FramebufferError::ProfileDrawTargetRequired);
+        }
+        self.set_pixel_with_code_mode(x, y, index, false)
+    }
+
+    fn set_panel_code(&mut self, x: u16, y: u16, code: u8) -> Result<(), FramebufferError> {
+        self.set_pixel_with_code_mode(x, y, code, true)
+    }
+
+    fn set_pixel_with_code_mode(
+        &mut self,
+        x: u16,
+        y: u16,
+        index: u8,
+        raw_code: bool,
+    ) -> Result<(), FramebufferError> {
         if x >= self.width || y >= self.height {
             return Err(FramebufferError::OutOfBounds { x, y });
         }
-        validate_index(self.scheme, index)?;
+        if raw_code {
+            let code_bits = self.scheme.bits().max(self.scheme.planes());
+            if usize::from(index) >= (1usize << code_bits) {
+                return Err(FramebufferError::InvalidPaletteIndex {
+                    index,
+                    scheme: self.scheme,
+                });
+            }
+        } else {
+            validate_index(self.scheme, index)?;
+        }
         let row = usize::from(y) * self.row_bytes;
         let column = usize::from(x);
         for plane in 0..self.scheme.planes() {
-            let code = palette_plane_code(self.scheme, index, plane).ok_or(
-                FramebufferError::InvalidPaletteIndex {
-                    index,
-                    scheme: self.scheme,
-                },
-            )?;
+            let code = if raw_code {
+                if self.scheme.planes() > 1 {
+                    (index >> plane) & 1
+                } else {
+                    index
+                }
+            } else {
+                palette_plane_code(self.scheme, index, plane).ok_or(
+                    FramebufferError::InvalidPaletteIndex {
+                        index,
+                        scheme: self.scheme,
+                    },
+                )?
+            };
             let plane_offset = plane * self.plane_bytes;
             let bits = self.scheme.bits();
             let cells_per_byte = 8 / bits;
@@ -192,14 +343,14 @@ impl<'a> Framebuffer<'a> {
 pub struct FramebufferDrawTarget<'f, 'buf, C, M> {
     framebuffer: &'f mut Framebuffer<'buf>,
     color_to_index: M,
+    raw_panel_codes: bool,
     _color: PhantomData<C>,
 }
 
 impl<C, M> OriginDimensions for FramebufferDrawTarget<'_, '_, C, M>
 where
     C: PixelColor,
-    M: Fn(C) -> u8,
-    C::Raw: RawData<Storage = u8>,
+    M: Fn(C) -> Result<u8, FramebufferError>,
 {
     fn size(&self) -> Size {
         Size::new(
@@ -212,8 +363,7 @@ where
 impl<C, M> DrawTarget for FramebufferDrawTarget<'_, '_, C, M>
 where
     C: PixelColor,
-    M: Fn(C) -> u8,
-    C::Raw: RawData<Storage = u8>,
+    M: Fn(C) -> Result<u8, FramebufferError>,
 {
     type Color = C;
     type Error = FramebufferError;
@@ -222,23 +372,6 @@ where
     where
         I: IntoIterator<Item = Pixel<Self::Color>>,
     {
-        let scheme = self.framebuffer.scheme;
-        let required = match scheme {
-            ColorScheme::Mono1Bpp => 1,
-            ColorScheme::BwrDualPlane
-            | ColorScheme::BwyDualPlane
-            | ColorScheme::Bwry2Bpp
-            | ColorScheme::Gray4Bpp2 => 2,
-            ColorScheme::Spectra6Nibble => 3,
-            ColorScheme::Gray16Bpp4 => 4,
-        };
-        if C::Raw::BITS_PER_PIXEL < required {
-            return Err(FramebufferError::ColorDepthMismatch {
-                required,
-                provided: C::Raw::BITS_PER_PIXEL,
-            });
-        }
-
         for Pixel(point, color) in pixels {
             let (Ok(x), Ok(y)) = (u16::try_from(point.x), u16::try_from(point.y)) else {
                 continue;
@@ -246,8 +379,12 @@ where
             if x >= self.framebuffer.width || y >= self.framebuffer.height {
                 continue;
             }
-            let index = (self.color_to_index)(color);
-            self.framebuffer.set_pixel(x, y, index)?;
+            let index = (self.color_to_index)(color)?;
+            if self.raw_panel_codes {
+                self.framebuffer.set_panel_code(x, y, index)?;
+            } else {
+                self.framebuffer.set_pixel(x, y, index)?;
+            }
         }
         Ok(())
     }

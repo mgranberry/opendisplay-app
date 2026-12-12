@@ -9,6 +9,51 @@ use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::WireReader;
 use core::marker::PhantomData;
 
+const CALIBRATION_ENTRY_LEN: usize = 8;
+const CALIBRATION_ABSOLUTE_WHITE_LEN: usize = 6;
+const CALIBRATION_ABSOLUTE_WHITE_FLAG: u8 = 1 << 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibrationRecordEntry {
+    pub codes: u16,
+    pub lab_x100: [i16; 3],
+}
+
+impl DisplayCalibration<'_> {
+    /// Read one checked entry using the shared 0xB0 wire stride.
+    pub fn entry(&self, index: u8) -> Option<CalibrationRecordEntry> {
+        if index >= self.entry_count() {
+            return None;
+        }
+        let offset = usize::from(index).checked_mul(CALIBRATION_ENTRY_LEN)?;
+        let entry = self.tail().get(offset..offset + CALIBRATION_ENTRY_LEN)?;
+        Some(CalibrationRecordEntry {
+            codes: u16::from_le_bytes([entry[0], entry[1]]),
+            lab_x100: [
+                i16::from_le_bytes([entry[2], entry[3]]),
+                i16::from_le_bytes([entry[4], entry[5]]),
+                i16::from_le_bytes([entry[6], entry[7]]),
+            ],
+        })
+    }
+
+    /// Read the optional six-byte ABS WHITE Lab tail.
+    pub fn absolute_white_lab_x100(&self) -> Option<[i16; 3]> {
+        if self.cal_flags() & CALIBRATION_ABSOLUTE_WHITE_FLAG == 0 {
+            return None;
+        }
+        let offset = usize::from(self.entry_count()).checked_mul(CALIBRATION_ENTRY_LEN)?;
+        let white = self
+            .tail()
+            .get(offset..offset + CALIBRATION_ABSOLUTE_WHITE_LEN)?;
+        Some([
+            i16::from_le_bytes([white[0], white[1]]),
+            i16::from_le_bytes([white[2], white[3]]),
+            i16::from_le_bytes([white[4], white[5]]),
+        ])
+    }
+}
+
 /// First packet ID whose header carries a little-endian `u16` body length.
 pub const LENGTH_PREFIXED_PACKET_ID: u8 = 0x80;
 
@@ -437,18 +482,15 @@ fn display_mode_tail_is_valid(sequence_length: u16, tail: &[u8]) -> bool {
 }
 
 fn calibration_tail_is_valid(flags: u8, entry_count: u8, tail_len: usize) -> bool {
-    const ENTRY_LEN: usize = 8;
     const MAX_ENTRIES: u8 = 32;
-    const ABSOLUTE_WHITE_FLAG: u8 = 0x08;
-    const ABSOLUTE_WHITE_LEN: usize = 6;
 
-    let extra_len = if flags & ABSOLUTE_WHITE_FLAG != 0 {
-        ABSOLUTE_WHITE_LEN
+    let extra_len = if flags & CALIBRATION_ABSOLUTE_WHITE_FLAG != 0 {
+        CALIBRATION_ABSOLUTE_WHITE_LEN
     } else {
         0
     };
     (1..=MAX_ENTRIES).contains(&entry_count)
-        && tail_len == usize::from(entry_count) * ENTRY_LEN + extra_len
+        && tail_len == usize::from(entry_count) * CALIBRATION_ENTRY_LEN + extra_len
 }
 
 fn action_entries_are_valid(mut remaining: &[u8]) -> bool {

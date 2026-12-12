@@ -3,6 +3,7 @@ use crate::layout::{
     COLUMN_MAJOR, MAX_CELLS_PER_BYTE,
 };
 use crate::scheme::{palette_plane_code, ColorScheme};
+use crate::ColorProfile;
 
 /// Immutable transform information shared by framebuffer and framebuffer-free renderers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,6 +178,12 @@ pub enum ScanlineError<E> {
     InvalidPaletteIndex { index: u8, scheme: ColorScheme },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanlineProfileError {
+    PassOutOfRange,
+    Layout(FrameLayoutError),
+}
+
 /// Error while filling caller output. `written` bytes form a valid prefix; the byte that failed
 /// was not written and can be retried if the source is repeatable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,13 +197,15 @@ pub struct ScanlineWriteError<E> {
 /// The caller owns scratch and output storage and chooses a shape per call. Each callback receives
 /// a contiguous rectangle in wire order; the client can choose narrow stripes when that best fits
 /// its renderer. Dual-plane schemes request every row for plane 0 before any row for plane 1.
-pub struct ScanlinePacker {
+pub struct ScanlinePacker<'a> {
     plan: ScanlinePlan,
     total_bytes: usize,
     cursor: usize,
+    profile: Option<ColorProfile<'a>>,
+    profile_pass: u8,
 }
 
-impl ScanlinePacker {
+impl<'a> ScanlinePacker<'a> {
     pub fn new(
         width: u16,
         height: u16,
@@ -221,7 +230,29 @@ impl ScanlinePacker {
             },
             total_bytes,
             cursor: 0,
+            profile: None,
+            profile_pass: 0,
         })
+    }
+
+    /// Builds a pull packer from a resolved display profile and output pass.
+    pub fn new_for_profile(
+        profile: ColorProfile<'a>,
+        pass: u8,
+    ) -> Result<Self, ScanlineProfileError> {
+        if pass >= profile.passes() {
+            return Err(ScanlineProfileError::PassOutOfRange);
+        }
+        let mut packer = Self::new(
+            profile.width(),
+            profile.height(),
+            profile.frame_scheme(),
+            profile.frame_layout(),
+        )
+        .map_err(ScanlineProfileError::Layout)?;
+        packer.profile = Some(profile);
+        packer.profile_pass = pass;
+        Ok(packer)
     }
 
     pub const fn total_bytes(&self) -> usize {
@@ -289,28 +320,23 @@ impl ScanlinePacker {
                     let cell = first_pixel + slot;
                     *code = match request.source_cell(&self.plan, cell) {
                         None => 0,
-                        Some(source_cell) if !source_cell.inside_panel => palette_plane_code(
-                            self.plan.scheme,
-                            self.plan.scheme.white_index(),
-                            request.plane,
-                        )
-                        .expect("the scheme white index is valid for each plane"),
-                        Some(_) => match palette_plane_code(
-                            self.plan.scheme,
-                            pixel_scratch[cell],
-                            request.plane,
-                        ) {
-                            Some(code) => code,
-                            None => {
-                                return Err(ScanlineWriteError {
-                                    written,
-                                    error: ScanlineError::InvalidPaletteIndex {
-                                        index: pixel_scratch[cell],
-                                        scheme: self.plan.scheme,
-                                    },
-                                });
+                        Some(source_cell) if !source_cell.inside_panel => self
+                            .mapped_padding_code(request.plane)
+                            .expect("the scheme padding code is valid for each plane"),
+                        Some(_) => {
+                            match self.mapped_palette_code(pixel_scratch[cell], request.plane) {
+                                Some(code) => code,
+                                None => {
+                                    return Err(ScanlineWriteError {
+                                        written,
+                                        error: ScanlineError::InvalidPaletteIndex {
+                                            index: pixel_scratch[cell],
+                                            scheme: self.plan.scheme,
+                                        },
+                                    });
+                                }
                             }
-                        },
+                        }
                     };
                 }
                 output[written] = pack_code_byte(
@@ -325,6 +351,29 @@ impl ScanlinePacker {
             }
         }
         Ok(written)
+    }
+
+    fn mapped_palette_code(&self, index: u8, plane: usize) -> Option<u8> {
+        let Some(profile) = self.profile else {
+            return palette_plane_code(self.plan.scheme, index, plane);
+        };
+        let panel_code = profile.pixel_code(index, self.profile_pass)?;
+        if profile.uses_raw_panel_codes() {
+            Some(if self.plan.scheme.planes() > 1 {
+                (panel_code >> plane) & 1
+            } else {
+                panel_code
+            })
+        } else {
+            palette_plane_code(self.plan.scheme, panel_code, plane)
+        }
+    }
+
+    fn mapped_padding_code(&self, plane: usize) -> Option<u8> {
+        match self.profile {
+            Some(profile) => profile.padding_code(self.profile_pass, plane),
+            None => palette_plane_code(self.plan.scheme, self.plan.scheme.white_index(), plane),
+        }
     }
 
     fn next_request(&self, shape: ScanlineShape, maximum_bytes: usize) -> ScanlineRequest {

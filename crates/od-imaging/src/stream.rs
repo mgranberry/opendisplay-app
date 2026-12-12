@@ -33,8 +33,8 @@ pub enum CompressedStreamError<SourceError, EncoderError> {
 /// pixel scratch buffer and output buffer per pull, and the source and encoder.
 /// Retain emitted payloads until their indices are retired below the Pipe window
 /// base. An acknowledged frame may still be included in a rewind retransmission.
-pub struct CompressedFrameStream<'a> {
-    packer: ScanlinePacker,
+pub struct CompressedFrameStream<'a, 'profile> {
+    packer: ScanlinePacker<'profile>,
     raw: &'a mut [u8],
     consumed: usize,
     available: usize,
@@ -42,9 +42,9 @@ pub struct CompressedFrameStream<'a> {
     failed: bool,
 }
 
-impl<'a> CompressedFrameStream<'a> {
+impl<'a, 'profile> CompressedFrameStream<'a, 'profile> {
     pub fn new(
-        packer: ScanlinePacker,
+        packer: ScanlinePacker<'profile>,
         raw: &'a mut [u8],
     ) -> Result<Self, CompressedStreamInitError> {
         if raw.is_empty() {

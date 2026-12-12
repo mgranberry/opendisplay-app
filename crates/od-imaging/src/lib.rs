@@ -3,17 +3,21 @@
 
 mod framebuffer;
 mod layout;
+mod profile;
 mod scanline;
 mod scheme;
 mod stream;
 
-pub use framebuffer::{Framebuffer, FramebufferDrawTarget, FramebufferError};
+pub use framebuffer::{
+    Framebuffer, FramebufferDrawTarget, FramebufferError, FramebufferProfileError,
+};
 pub use layout::{
     pack_plane, resolve_layout, FrameGeometry, FrameLayout, FrameLayoutError, PlanePackOptions,
 };
+pub use profile::{CalibrationEntry, CalibrationPalette, ColorProfile, ColorProfileError};
 pub use scanline::{
-    ScanlineCell, ScanlineError, ScanlinePacker, ScanlinePlan, ScanlineRequest, ScanlineShape,
-    ScanlineSource, ScanlineWriteError,
+    ScanlineCell, ScanlineError, ScanlinePacker, ScanlinePlan, ScanlineProfileError,
+    ScanlineRequest, ScanlineShape, ScanlineSource, ScanlineWriteError,
 };
 pub use scheme::ColorScheme;
 pub use stream::{
@@ -116,6 +120,15 @@ mod tests {
             Framebuffer::new(&mut [], 1, 1, ColorScheme::Mono1Bpp),
             Err(FramebufferError::BufferTooSmall { .. })
         ));
+        let mut short_buffer = [0xa5; 1];
+        assert!(matches!(
+            Framebuffer::new(&mut short_buffer, 9, 1, ColorScheme::Mono1Bpp),
+            Err(FramebufferError::BufferTooSmall {
+                required: 2,
+                available: 1
+            })
+        ));
+        assert_eq!(short_buffer, [0xa5]);
         assert_eq!(
             ColorScheme::Mono1Bpp.required_len(0, 2),
             Err(FramebufferError::ZeroDimension)
@@ -141,6 +154,35 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(framebuffer.as_bytes(), &[0xb0]);
+    }
+
+    #[test]
+    fn draw_target_mapper_can_target_a_deeper_palette() {
+        let mut bytes = [0u8; 1];
+        let mut framebuffer = Framebuffer::new(&mut bytes, 2, 1, ColorScheme::Gray16Bpp4).unwrap();
+        framebuffer
+            .draw_target_with(|gray: Gray2| gray.into_storage() * 5)
+            .draw_iter([
+                Pixel(Point::new(0, 0), Gray2::new(1)),
+                Pixel(Point::new(1, 0), Gray2::new(2)),
+            ])
+            .unwrap();
+        assert_eq!(framebuffer.as_bytes(), &[0x5a]);
+    }
+
+    #[test]
+    fn seven_color_profile_uses_its_wire_scheme_and_palette_size() {
+        let scheme = ColorScheme::from_display_config(7).unwrap();
+        assert_eq!(scheme, ColorScheme::SevenColor);
+        assert_eq!(scheme.required_len(2, 1), Ok(1));
+        assert_eq!(ColorScheme::from_display_config(8), None);
+        assert_eq!(ColorScheme::from_display_config(10), None);
+
+        let mut bytes = [0; 1];
+        let mut framebuffer = Framebuffer::new(&mut bytes, 2, 1, scheme).unwrap();
+        framebuffer.set_pixel(0, 0, 6).unwrap();
+        framebuffer.set_pixel(1, 0, 1).unwrap();
+        assert_eq!(framebuffer.as_bytes(), &[0x61]);
     }
 
     #[test]
@@ -188,6 +230,7 @@ mod tests {
             ColorScheme::Spectra6Nibble,
             ColorScheme::Gray4Bpp2,
             ColorScheme::Gray16Bpp4,
+            ColorScheme::SevenColor,
         ];
         for scheme in schemes {
             let required = scheme.required_len(5, 3).unwrap();
@@ -201,19 +244,53 @@ mod tests {
                 | ColorScheme::Gray4Bpp2 => 4,
                 ColorScheme::Spectra6Nibble => 6,
                 ColorScheme::Gray16Bpp4 => 16,
+                ColorScheme::SevenColor => 7,
             };
-            for y in 0..3 {
-                for x in 0..5 {
-                    frame.set_pixel(x, y, ((x + y * 5) % max) as u8).unwrap();
+            for y in 0..3usize {
+                for x in 0..5usize {
+                    frame
+                        .set_pixel(x as u16, y as u16, ((x + y * 5) % max) as u8)
+                        .unwrap();
                 }
             }
-            let expected = frame.as_bytes().to_vec();
             let mut packed = [0; 64];
             assert_eq!(
                 frame.pack_layout(FrameLayout::default(), &mut packed),
                 Ok(required)
             );
-            assert_eq!(&packed[..required], expected);
+            let row_bytes = scheme.row_bytes(5).unwrap();
+            let plane_bytes = row_bytes * 3;
+            let bits = scheme.bits();
+            let cells_per_byte = 8 / bits;
+            for y in 0..3usize {
+                for x in 0..5usize {
+                    let index = ((x + y * 5) % max) as u8;
+                    for plane in 0..scheme.planes() {
+                        let byte = packed[plane * plane_bytes + y * row_bytes + x / cells_per_byte];
+                        let shift = (cells_per_byte - 1 - x % cells_per_byte) * bits;
+                        let actual = (byte >> shift) & ((1 << bits) - 1) as u8;
+                        assert_eq!(
+                            actual,
+                            scheme::palette_plane_code(scheme, index, plane).unwrap(),
+                            "scheme {scheme:?}, pixel ({x}, {y}), plane {plane}"
+                        );
+                    }
+                }
+            }
+            let trailing_cells = 5 % cells_per_byte;
+            if trailing_cells != 0 {
+                for plane in 0..scheme.planes() {
+                    let byte = packed[plane * plane_bytes + row_bytes - 1];
+                    for slot in trailing_cells..cells_per_byte {
+                        let shift = (cells_per_byte - 1 - slot) * bits;
+                        let actual = (byte >> shift) & ((1 << bits) - 1) as u8;
+                        assert_eq!(
+                            actual, 0,
+                            "scheme {scheme:?}, padding slot {slot}, plane {plane}"
+                        );
+                    }
+                }
+            }
         }
     }
 
