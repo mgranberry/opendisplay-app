@@ -268,3 +268,86 @@ fn proof_refresh_codes_depend_on_session_phase() {
     kani::cover!(refresh && timeout);
     kani::cover!(!refresh && !timeout);
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_all_phases_classification_and_disjointness() {
+    const DIRECT_END_ECHO: u8 = 0x72;
+    const REFRESH_DONE_ECHO: u8 = 0x73;
+    const REFRESH_TIMEOUT_ECHO: u8 = 0x74;
+    const PIPE_DATA_ECHO: u8 = 0x81;
+    const PIPE_END_ECHO: u8 = 0x82;
+    const AUTH_REQ_STATUS: u8 = 0xfe;
+
+    let phase = match kani::any::<u8>() {
+        0 => Reply,
+        1 => AuthChallenge,
+        2 => AuthProof,
+        3 => Refresh,
+        4 => FinalDirectData,
+        _ => PipeEnd,
+    };
+    let expected_raw: u16 = kani::any();
+    let expected = CommandOpcode(expected_raw);
+    let mut frame = [0u8; 8];
+    frame[0] = kani::any();
+    frame[1] = kani::any();
+    frame[2] = kani::any();
+    let len: usize = kani::any();
+    kani::assume((2..=8).contains(&len));
+    let slice = &frame[..len];
+    let status = frame[0];
+    let echo = frame[1];
+    let data = &slice[2..];
+
+    let result = ResponseDecoder::decode(expected, phase, slice);
+
+    // Any expected opcode > 255 cannot match a single-byte echo.
+    if expected_raw > u16::from(u8::MAX) {
+        assert_eq!(result, Err(DecodeError::UnexpectedResponse));
+        return;
+    }
+
+    // Refresh phase ACK classification is strictly limited to 0x73, 0x74, and 0x72 (when expected == 0x72).
+    if phase == Refresh && status == ACK {
+        if echo == REFRESH_DONE_ECHO && data.is_empty() {
+            assert_eq!(result, Ok(Response::RefreshSuccess));
+        } else if echo == REFRESH_TIMEOUT_ECHO && data.is_empty() {
+            assert_eq!(result, Ok(Response::RefreshTimeout));
+        } else if echo == DIRECT_END_ECHO
+            && data.is_empty()
+            && expected_raw == u16::from(DIRECT_END_ECHO)
+        {
+            assert_eq!(result, Ok(Response::DirectEndAck));
+        } else {
+            assert_eq!(result, Err(DecodeError::UnexpectedResponse));
+        }
+        return;
+    }
+
+    // FinalDirectData phase accepts bare [0x00, 0x72] as DirectEndAck regardless of expected <= 255.
+    if phase == FinalDirectData && status == ACK && echo == DIRECT_END_ECHO && data.is_empty() {
+        assert_eq!(result, Ok(Response::DirectEndAck));
+        return;
+    }
+
+    // Non-matching echo is UnexpectedResponse unless it is the PipeEnd 0x81 tail-flush for 0x82.
+    let is_pipe_tail_flush =
+        phase == PipeEnd && expected_raw == u16::from(PIPE_END_ECHO) && echo == PIPE_DATA_ECHO;
+    if echo != expected_raw as u8 && !is_pipe_tail_flush {
+        assert_eq!(result, Err(DecodeError::UnexpectedResponse));
+        return;
+    }
+
+    // Matching echo (non-pipe-data) with unknown status byte is InvalidFrame.
+    let is_pipe_data_path = echo == PIPE_DATA_ECHO
+        && (is_pipe_tail_flush || (phase == Reply && expected_raw == u16::from(PIPE_DATA_ECHO)));
+    if !is_pipe_data_path && status != ACK && status != NACK && status != AUTH_REQ_STATUS {
+        assert_eq!(result, Err(DecodeError::InvalidFrame));
+    }
+
+    kani::cover!(phase == Refresh && result == Ok(Response::DirectEndAck));
+    kani::cover!(phase == FinalDirectData && result == Ok(Response::DirectEndAck));
+    kani::cover!(phase == AuthProof && result == Err(DecodeError::InvalidFrame));
+    kani::cover!(phase == PipeEnd && is_pipe_tail_flush);
+}
