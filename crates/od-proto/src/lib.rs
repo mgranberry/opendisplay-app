@@ -19,4 +19,5 @@ mod proofs;
 
 pub mod session;
 pub mod virtual_tag;
+pub mod virtual_tag_rx;
 pub use session::Session;
