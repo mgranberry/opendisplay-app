@@ -5,6 +5,7 @@
 pub mod compress;
 pub mod config;
 pub mod config_read;
+pub mod crypto;
 pub mod direct;
 pub mod drive_modes;
 pub mod generated;
