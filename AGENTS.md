@@ -3,6 +3,7 @@
 
 # Readability in OpenDisplay
 
+- Remember the KISS principle: “Keep It Simple, Stupid”. It claims that “most systems work best if they are kept simple rather than made complicated; therefore, simplicity should be a key goal in design, and unnecessary complexity should be avoided”.  Reuse, idiomatic Rust design patterns, and composition aid this goal.  Keep responsibilities separate.
 - Use the protocol's terms for commands, fields, statuses, and phases. Name wire values when the reader would otherwise need to look up a number. Use the generated constants in production code when they express the correct meaning. When a byte means different things in different contexts, name it for its meaning in that context. For example, `0xFE` can mean authentication required or frame too large, depending on the response envelope.
 - Do not introduce protocol magic numbers in production code. Use generated protocol constants when available; otherwise define a named constant next to the implementation and cite or test its pinned wire meaning. Avoid positional tuples for decisions with multiple meanings; use named fields or a small helper so opcode, prefix length, data length, limits, and wire version remain evident at the call site.
 - Make parsing steps visible. Read named fields with the checked wire cursors, and keep byte order explicit. Extract a format rule into a small helper when the name explains the rule more clearly than an inline expression. Keep failure and cursor advancement easy to follow.
