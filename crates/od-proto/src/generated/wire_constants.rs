@@ -4,6 +4,10 @@ pub const HEADER_SHA256: [u8; 32] = [
     0x2f, 0xa4, 0x6a, 0xb6, 0xce, 0xcb, 0x70, 0x28, 0x02, 0xd4, 0x82, 0x3d, 0x03, 0x33, 0x8c, 0xb9,
     0x65, 0x6d, 0xef, 0xb1, 0x06, 0xbe, 0xe8, 0x12, 0xe8, 0xbd, 0x7c, 0xe3, 0xc3, 0xc4, 0x45, 0xc9,
 ];
+pub const STRUCTS_HEADER_SHA256: [u8; 32] = [
+    0x3d, 0x85, 0x99, 0x39, 0xd6, 0xfc, 0x7a, 0xea, 0x02, 0x30, 0x19, 0x0c, 0x33, 0x4a, 0x3f, 0xa6,
+    0xa1, 0xa4, 0x1d, 0xaa, 0x0b, 0xbb, 0xf5, 0xb0, 0x66, 0x10, 0x51, 0x8d, 0xd5, 0x36, 0xe8, 0xe1,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandOpcode(pub u16);
@@ -86,7 +90,56 @@ pub const NFC_SUB_WRITE: u32 = 1;
 pub const NFC_SUB_WRITE_DATA: u32 = 17;
 pub const NFC_SUB_WRITE_END: u32 = 18;
 pub const NFC_SUB_WRITE_START: u32 = 16;
+pub const OD_ACTION_EFF_BUZZER: u32 = 4;
+pub const OD_ACTION_EFF_DISPLAY_SLOT: u32 = 3;
+pub const OD_ACTION_EFF_LED: u32 = 1;
+pub const OD_ACTION_EFF_LED_STOP: u32 = 2;
+pub const OD_ACTION_EFF_NONE: u32 = 0;
+pub const OD_ACTION_FLAG_ENABLED: u32 = 1;
+pub const OD_ACTION_STEPS_MAX: u32 = 8;
+pub const OD_ACTION_TRIG_BOOT: u32 = 1;
+pub const OD_ACTION_TRIG_BUTTON_LONG: u32 = 3;
+pub const OD_ACTION_TRIG_BUTTON_PRESS: u32 = 2;
+pub const OD_ACTION_TRIG_HOST: u32 = 5;
+pub const OD_ACTION_TRIG_NFC_FIELD: u32 = 4;
+pub const OD_ACTION_TRIG_NONE: u32 = 0;
+pub const OD_ACTION_TRIG_TEMP_ENTER: u32 = 6;
+pub const OD_ACTION_TRIG_TEMP_EXIT: u32 = 7;
+pub const OD_ACTIVE_HIGH: u32 = 1;
+pub const OD_ACTIVE_LOW: u32 = 0;
+pub const OD_BATTERY_SENSE_FLAG_ENABLE_INVERTED: u32 = 1;
 pub const OD_BLE_MAX_FRAME: u32 = 256;
+pub const OD_BUS_TYPE_I2C: u32 = 1;
+pub const OD_BUS_TYPE_SPI: u32 = 2;
+pub const OD_BUZZER_FLAG_BUTTON_PRESS: u32 = 2;
+pub const OD_BUZZER_FLAG_ENABLE_ACTIVE_HIGH: u32 = 1;
+pub const OD_CAPACITY_EST_LIFEPO4: u32 = 2;
+pub const OD_CAPACITY_EST_LITHIUM_PRIMARY: u32 = 4;
+pub const OD_CAPACITY_EST_LI_ION: u32 = 1;
+pub const OD_CAPACITY_EST_SEEED_LI_ION: u32 = 5;
+pub const OD_CAPACITY_EST_SUPERCAP: u32 = 3;
+pub const OD_CHARGER_FLAG_ENABLE_ACTIVE_LOW: u32 = 1;
+pub const OD_CHARGER_FLAG_STATE_ACTIVE_LOW: u32 = 2;
+pub const OD_COLOR_SCHEME_BWGBRY: u32 = 4;
+pub const OD_COLOR_SCHEME_BWGBRY_SPLIT: u32 = 8;
+pub const OD_COLOR_SCHEME_BWR: u32 = 1;
+pub const OD_COLOR_SCHEME_BWRY: u32 = 3;
+pub const OD_COLOR_SCHEME_BWRY16: u32 = 10;
+pub const OD_COLOR_SCHEME_BWY: u32 = 2;
+pub const OD_COLOR_SCHEME_GRAY16: u32 = 6;
+pub const OD_COLOR_SCHEME_GRAY4: u32 = 5;
+pub const OD_COLOR_SCHEME_MONO: u32 = 0;
+pub const OD_COLOR_SCHEME_RGB16BPC: u32 = 102;
+pub const OD_COLOR_SCHEME_RGB565: u32 = 100;
+pub const OD_COLOR_SCHEME_RGB888: u32 = 101;
+pub const OD_COLOR_SCHEME_SEVEN_COLOR: u32 = 7;
+pub const OD_COMM_MODE_BLE: u32 = 1;
+pub const OD_COMM_MODE_OEPL: u32 = 2;
+pub const OD_COMM_MODE_WIFI: u32 = 4;
+pub const OD_CONFIG_CRC_INIT: u32 = 65535;
+pub const OD_CONFIG_CRC_POLY: u32 = 4129;
+pub const OD_CONFIG_MINOR_VERSION: u32 = 6;
+pub const OD_CONFIG_VERSION: u32 = 1;
 pub const OD_DEEP_SLEEP_CYCLE_PERSISTED: u32 = 1;
 pub const OD_DEEP_SLEEP_CYCLE_RTC: u32 = 0;
 pub const OD_DEEP_SLEEP_CYCLE_UNCHANGED: u32 = 2;
@@ -97,6 +150,41 @@ pub const OD_DEEP_SLEEP_FLAG_RESERVED: u32 = 254;
 pub const OD_DEEP_SLEEP_MAX_SECONDS: u32 = 604800;
 pub const OD_DEEP_SLEEP_MIN_SECONDS: u32 = 60;
 pub const OD_DEEP_SLEEP_PERSIST_MAX_SECONDS: u32 = 65535;
+pub const OD_DEVICE_FLAG_CHANNEL_SOUNDING: u32 = 128;
+pub const OD_DEVICE_FLAG_NM420_INIT: u32 = 32;
+pub const OD_DEVICE_FLAG_PWR_LATCH: u32 = 8;
+pub const OD_DEVICE_FLAG_PWR_LATCH_DFF: u32 = 16;
+pub const OD_DEVICE_FLAG_PWR_PIN: u32 = 1;
+pub const OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW: u32 = 64;
+pub const OD_DEVICE_FLAG_WS_PP_INIT: u32 = 4;
+pub const OD_DEVICE_FLAG_XIAO_INIT: u32 = 2;
+pub const OD_DISPLAY_TECH_E_PAPER: u32 = 1;
+pub const OD_DISPLAY_TECH_LCD: u32 = 2;
+pub const OD_DISPLAY_TECH_LED_MATRIX: u32 = 3;
+pub const OD_DISPLAY_TECH_UNDEFINED: u32 = 0;
+pub const OD_DRIVE_CAL_ABS_WHITE_LEN: u32 = 6;
+pub const OD_DRIVE_CAL_FLAG_ABS_WHITE: u32 = 8;
+pub const OD_DRIVE_CAL_FLAG_CODES_3BIT: u32 = 2;
+pub const OD_DRIVE_CAL_FLAG_CODES_4BIT: u32 = 4;
+pub const OD_DRIVE_CAL_FLAG_MEASURED: u32 = 1;
+pub const OD_DRIVE_MODE_EXT_OFF_ALIGN: u32 = 6;
+pub const OD_DRIVE_MODE_EXT_OFF_BUDGET: u32 = 2;
+pub const OD_DRIVE_MODE_EXT_OFF_FLAGS: u32 = 1;
+pub const OD_DRIVE_MODE_EXT_OFF_HELD_K: u32 = 5;
+pub const OD_DRIVE_MODE_EXT_OFF_HOLD: u32 = 4;
+pub const OD_DRIVE_MODE_EXT_OFF_SCRUB: u32 = 3;
+pub const OD_DRIVE_MODE_EXT_VERSION: u32 = 1;
+pub const OD_DRIVE_MODE_FLAG_AREA: u32 = 2;
+pub const OD_DRIVE_MODE_FLAG_EXPERIMENTAL: u32 = 1;
+pub const OD_DRIVE_MODE_FLAG_FAST: u32 = 4;
+pub const OD_DRIVE_MODE_HELD_K_NONE: u32 = 255;
+pub const OD_DRIVE_MODE_RECT_ALIGN_DEFAULT: u32 = 8;
+pub const OD_DRIVE_MODE_SCRUB_NONE: u32 = 255;
+pub const OD_DRIVE_NATIVE_LOAD_STATE: u32 = 254;
+pub const OD_DRIVE_NATIVE_NONE: u32 = 255;
+pub const OD_DRIVE_TEMP_ADVISORY: u32 = 0;
+pub const OD_DRIVE_TEMP_REJECT: u32 = 2;
+pub const OD_DRIVE_TEMP_SUBSTITUTE: u32 = 1;
 pub const OD_ERR_CONFIG_KEY_MISMATCH: u32 = 17;
 pub const OD_ERR_CONFIG_READ_ONLY: u32 = 2;
 pub const OD_ERR_CONFIG_SECRET_NEEDS_CLAIM: u32 = 16;
@@ -136,8 +224,35 @@ pub const OD_ERR_SPI_RAW_NOT_OPEN: u32 = 2;
 pub const OD_ERR_SPI_RAW_NO_CONFIG: u32 = 3;
 pub const OD_ERR_SPI_RAW_PANEL: u32 = 4;
 pub const OD_ERR_SPI_RAW_UNKNOWN_SUB: u32 = 5;
+pub const OD_FINDMY_CURVE_SECP160R1: u32 = 0;
+pub const OD_FINDMY_CURVE_SECP256R1: u32 = 1;
+pub const OD_FINDMY_FLAG_FMDN_ENABLE: u32 = 1;
+pub const OD_FINDMY_FLAG_NET_A_ENABLE: u32 = 2;
+pub const OD_FLASH_FLAG_ENABLED: u32 = 1;
+pub const OD_FLASH_IC_AUTO: u32 = 0;
 pub const OD_FLASH_MAX_SLOTS: u32 = 32;
+pub const OD_FLASH_SLOT_BAD: u32 = 0;
+pub const OD_FLASH_SLOT_FREE: u32 = 255;
+pub const OD_FLASH_SLOT_VALID: u32 = 252;
+pub const OD_FLASH_SLOT_WRITING: u32 = 254;
+pub const OD_FRAME_SCAN_COLUMN_MAJOR: u32 = 1;
+pub const OD_FRAME_SCAN_LSB_FIRST: u32 = 8;
+pub const OD_FRAME_SCAN_MIRROR_X: u32 = 2;
+pub const OD_FRAME_SCAN_MIRROR_Y: u32 = 4;
+pub const OD_FRAME_SPLIT_HALVES: u32 = 1;
+pub const OD_FRAME_SPLIT_NONE: u32 = 0;
+pub const OD_FW_FLAG_CONFIG_READ_ONLY: u32 = 2;
+pub const OD_FW_FLAG_THIRD_PARTY: u32 = 1;
 pub const OD_GATE_CLAIM_MODE: u32 = 253;
+pub const OD_IC_TYPE_EFR32BG22C222F352GM40: u32 = 6;
+pub const OD_IC_TYPE_ESP32: u32 = 9;
+pub const OD_IC_TYPE_ESP32C3: u32 = 3;
+pub const OD_IC_TYPE_ESP32C6: u32 = 4;
+pub const OD_IC_TYPE_ESP32S3: u32 = 2;
+pub const OD_IC_TYPE_NRF52811: u32 = 5;
+pub const OD_IC_TYPE_NRF52840: u32 = 1;
+pub const OD_IC_TYPE_NRF54L15: u32 = 7;
+pub const OD_IC_TYPE_NRF54LM20: u32 = 8;
 pub const OD_IDENT_BOARD_MAX: u32 = 32;
 pub const OD_IDENT_ESC_FILL: u32 = 2;
 pub const OD_IDENT_ESC_WINDOW: u32 = 1;
@@ -156,11 +271,50 @@ pub const OD_IDENT_TARGET_NRF54: u32 = 2;
 pub const OD_IDENT_TARGET_SILABS: u32 = 3;
 pub const OD_IDENT_TARGET_TELINK: u32 = 6;
 pub const OD_IDENT_TARGET_THIRD_PARTY: u32 = 128;
+pub const OD_INPUT_DISPLAY_AS_BUTTON: u32 = 1;
+pub const OD_INPUT_DISPLAY_AS_SWITCH: u32 = 2;
+pub const OD_INPUT_TYPE_BUTTON: u32 = 1;
+pub const OD_INPUT_TYPE_SWITCH: u32 = 2;
 pub const OD_LAN_MAX_FRAME: u32 = 4096;
 pub const OD_LAN_MAX_PAYLOAD: u32 = 4094;
 pub const OD_LAN_READ_TIMEOUT_S: u32 = 30;
 pub const OD_LAN_TCP_PORT: u32 = 2446;
 pub const OD_LAN_TLS_PORT: u32 = 2447;
+pub const OD_LED_FLAG_BUTTON_PRESS: u32 = 16;
+pub const OD_LED_FLAG_LED1_INVERT: u32 = 1;
+pub const OD_LED_FLAG_LED2_INVERT: u32 = 2;
+pub const OD_LED_FLAG_LED3_INVERT: u32 = 4;
+pub const OD_LED_FLAG_LED4_INVERT: u32 = 8;
+pub const OD_LED_TYPE_FOUR_SEPARATE: u32 = 3;
+pub const OD_LED_TYPE_RGB: u32 = 0;
+pub const OD_LED_TYPE_RY: u32 = 2;
+pub const OD_LED_TYPE_SINGLE: u32 = 1;
+pub const OD_LUT_SLOT_COMPRESSED: u32 = 128;
+pub const OD_LUT_SLOT_ID_MASK: u32 = 15;
+pub const OD_MANUFACTURER_DIY: u32 = 0;
+pub const OD_MANUFACTURER_GOOD_DISPLAY: u32 = 6;
+pub const OD_MANUFACTURER_OPENDISPLAY: u32 = 4;
+pub const OD_MANUFACTURER_PAPERLESSPAPER: u32 = 8;
+pub const OD_MANUFACTURER_ROCKBASE: u32 = 7;
+pub const OD_MANUFACTURER_SEEED: u32 = 1;
+pub const OD_MANUFACTURER_SOL: u32 = 3;
+pub const OD_MANUFACTURER_SOLDERED: u32 = 5;
+pub const OD_MANUFACTURER_WAVESHARE: u32 = 2;
+pub const OD_MODE_SEQ_COMPRESSED: u32 = 32768;
+pub const OD_MODE_SEQ_LEN_MASK: u32 = 32767;
+pub const OD_MSD_STATUS_BATTERY_VOLTAGE_BIT8: u32 = 1;
+pub const OD_MSD_STATUS_CLAIM_MODE: u32 = 4;
+pub const OD_MSD_STATUS_CONNECTION_REQUESTED: u32 = 4;
+pub const OD_MSD_STATUS_ENCRYPTION_ENABLED: u32 = 8;
+pub const OD_MSD_STATUS_MAIN_LOOP_COUNTER_MASK: u32 = 240;
+pub const OD_MSD_STATUS_MAIN_LOOP_COUNTER_SHIFT: u32 = 4;
+pub const OD_MSD_STATUS_REBOOT_FLAG: u32 = 2;
+pub const OD_MSD_STATUS_RESERVED_3: u32 = 8;
+pub const OD_MSD_STATUS_SESSION_REQUIRED: u32 = 8;
+pub const OD_NFC_FIELD_DETECT_DISABLED: u32 = 0;
+pub const OD_NFC_FIELD_DETECT_GPIO_LEVEL: u32 = 1;
+pub const OD_NFC_FIELD_DETECT_IRQ_LATCHED: u32 = 2;
+pub const OD_NFC_FLAG_ENABLED: u32 = 1;
 pub const OD_NFC_IC_AUTO: u32 = 0;
 pub const OD_NFC_IC_TNB132M: u32 = 1;
 pub const OD_NFC_REC_MIME: u32 = 3;
@@ -168,9 +322,167 @@ pub const OD_NFC_REC_RAW_NDEF: u32 = 4;
 pub const OD_NFC_REC_TEXT: u32 = 0;
 pub const OD_NFC_REC_URI: u32 = 1;
 pub const OD_NFC_REC_WELL_KNOWN_RAW: u32 = 2;
+pub const OD_PANEL_FLAG_BUSY_USABLE: u32 = 1;
+pub const OD_PANEL_FLAG_GRAY4_MAP: u32 = 4;
+pub const OD_PANEL_FLAG_LUT_SUPPORTED: u32 = 2;
+pub const OD_PANEL_IC_ED103TC2_1872X1404: u32 = 3000;
+pub const OD_PANEL_IC_ED103TC2_1872X1404_4GRAY: u32 = 3001;
+pub const OD_PANEL_IC_EP102_80X128: u32 = 10;
+pub const OD_PANEL_IC_EP1085_1360X480: u32 = 62;
+pub const OD_PANEL_IC_EP122_192X176: u32 = 13;
+pub const OD_PANEL_IC_EP133A_SPECTRA_1200X1600: u32 = 66;
+pub const OD_PANEL_IC_EP154B_200X200: u32 = 27;
+pub const OD_PANEL_IC_EP154R_152X152: u32 = 14;
+pub const OD_PANEL_IC_EP154YR_200X200: u32 = 56;
+pub const OD_PANEL_IC_EP154Z_152X152: u32 = 50;
+pub const OD_PANEL_IC_EP154_200X200: u32 = 26;
+pub const OD_PANEL_IC_EP154_200X200_4GRAY: u32 = 67;
+pub const OD_PANEL_IC_EP213B_122X250: u32 = 4;
+pub const OD_PANEL_IC_EP213R2_122X250: u32 = 45;
+pub const OD_PANEL_IC_EP213R_122X250: u32 = 25;
+pub const OD_PANEL_IC_EP213YR_122X250: u32 = 52;
+pub const OD_PANEL_IC_EP213ZZ_122X250: u32 = 73;
+pub const OD_PANEL_IC_EP213Z_122X250: u32 = 48;
+pub const OD_PANEL_IC_EP213Z_122X250_4GRAY: u32 = 49;
+pub const OD_PANEL_IC_EP213_104X212: u32 = 19;
+pub const OD_PANEL_IC_EP213_122X250: u32 = 3;
+pub const OD_PANEL_IC_EP215YR_160X296: u32 = 61;
+pub const OD_PANEL_IC_EP266YR2_184X360: u32 = 57;
+pub const OD_PANEL_IC_EP266YR_184X360: u32 = 28;
+pub const OD_PANEL_IC_EP266_152X296: u32 = 9;
+pub const OD_PANEL_IC_EP26R_152X296: u32 = 33;
+pub const OD_PANEL_IC_EP27B_176X264: u32 = 11;
+pub const OD_PANEL_IC_EP27_176X264: u32 = 75;
+pub const OD_PANEL_IC_EP27_176X264_4GRAY: u32 = 76;
+pub const OD_PANEL_IC_EP293_128X296: u32 = 5;
+pub const OD_PANEL_IC_EP294_128X296: u32 = 6;
+pub const OD_PANEL_IC_EP295_128X296: u32 = 7;
+pub const OD_PANEL_IC_EP295_128X296_4GRAY: u32 = 8;
+pub const OD_PANEL_IC_EP296_128X296: u32 = 32;
+pub const OD_PANEL_IC_EP29R2_128X296: u32 = 41;
+pub const OD_PANEL_IC_EP29R_128X296: u32 = 12;
+pub const OD_PANEL_IC_EP29YR_128X296: u32 = 29;
+pub const OD_PANEL_IC_EP29YR_168X384: u32 = 30;
+pub const OD_PANEL_IC_EP29Z_128X296: u32 = 46;
+pub const OD_PANEL_IC_EP29Z_128X296_4GRAY: u32 = 47;
+pub const OD_PANEL_IC_EP29_128X296: u32 = 23;
+pub const OD_PANEL_IC_EP29_128X296_4GRAY: u32 = 24;
+pub const OD_PANEL_IC_EP31_240X320: u32 = 63;
+pub const OD_PANEL_IC_EP35YR_184X384: u32 = 54;
+pub const OD_PANEL_IC_EP368_792X528: u32 = 71;
+pub const OD_PANEL_IC_EP368_792X528_4GRAY: u32 = 72;
+pub const OD_PANEL_IC_EP37B_240X416: u32 = 18;
+pub const OD_PANEL_IC_EP37YR_240X416: u32 = 53;
+pub const OD_PANEL_IC_EP37_240X416: u32 = 17;
+pub const OD_PANEL_IC_EP397YR_800X480: u32 = 55;
+pub const OD_PANEL_IC_EP397_800X480: u32 = 69;
+pub const OD_PANEL_IC_EP397_800X480_4GRAY: u32 = 70;
+pub const OD_PANEL_IC_EP40_SPECTRA_400X600: u32 = 74;
+pub const OD_PANEL_IC_EP41_640X400: u32 = 42;
+pub const OD_PANEL_IC_EP426_800X480: u32 = 39;
+pub const OD_PANEL_IC_EP426_800X480_4GRAY: u32 = 40;
+pub const OD_PANEL_IC_EP42B_400X300: u32 = 2;
+pub const OD_PANEL_IC_EP42B_400X300_4GRAY: u32 = 68;
+pub const OD_PANEL_IC_EP42R2_400X300: u32 = 16;
+pub const OD_PANEL_IC_EP42R_400X300: u32 = 15;
+pub const OD_PANEL_IC_EP42YR_400X300: u32 = 58;
+pub const OD_PANEL_IC_EP42_400X300: u32 = 1;
+pub const OD_PANEL_IC_EP579YR_792X272: u32 = 78;
+pub const OD_PANEL_IC_EP579_792X272: u32 = 51;
+pub const OD_PANEL_IC_EP583R_600X448: u32 = 37;
+pub const OD_PANEL_IC_EP583_648X480: u32 = 31;
+pub const OD_PANEL_IC_EP73_800X480: u32 = 34;
+pub const OD_PANEL_IC_EP73_SPECTRA_800X480: u32 = 35;
+pub const OD_PANEL_IC_EP74R_640X384: u32 = 36;
+pub const OD_PANEL_IC_EP75R_800X480: u32 = 38;
+pub const OD_PANEL_IC_EP75YR_800X480: u32 = 64;
+pub const OD_PANEL_IC_EP75_800X480: u32 = 20;
+pub const OD_PANEL_IC_EP75_800X480_4GRAY: u32 = 21;
+pub const OD_PANEL_IC_EP75_800X480_4GRAY_GEN2: u32 = 60;
+pub const OD_PANEL_IC_EP75_800X480_4GRAY_V2: u32 = 22;
+pub const OD_PANEL_IC_EP75_800X480_GEN2: u32 = 59;
+pub const OD_PANEL_IC_EP7_960X640: u32 = 44;
+pub const OD_PANEL_IC_EP81_SPECTRA_1024X576: u32 = 43;
+pub const OD_PANEL_IC_EP_PANEL_UNDEFINED: u32 = 0;
+pub const OD_PANEL_IC_INKPLATE10_1200X825: u32 = 3003;
+pub const OD_PANEL_IC_INKPLATE5V2_1280X720: u32 = 3002;
+pub const OD_PANEL_IC_JD79665_583_BWRY: u32 = 1012;
+pub const OD_PANEL_IC_JD79665_750_BWRY: u32 = 1011;
+pub const OD_PANEL_IC_JD79668_420_BWRY: u32 = 1004;
+pub const OD_PANEL_IC_M5PAPERS3_960X540: u32 = 3004;
+pub const OD_PANEL_IC_M5PAPER_960X540: u32 = 3005;
+pub const OD_PANEL_IC_SSD1619_013_BW: u32 = 1027;
+pub const OD_PANEL_IC_SSD1619_013_BWR: u32 = 1028;
+pub const OD_PANEL_IC_SSD1619_016_BW: u32 = 1017;
+pub const OD_PANEL_IC_SSD1619_016_BWR: u32 = 1018;
+pub const OD_PANEL_IC_SSD1619_022_BW: u32 = 1019;
+pub const OD_PANEL_IC_SSD1619_022_BWR: u32 = 1020;
+pub const OD_PANEL_IC_SSD1619_022_LITE_BW: u32 = 1029;
+pub const OD_PANEL_IC_SSD1619_022_LITE_BWR: u32 = 1030;
+pub const OD_PANEL_IC_SSD1619_026_BW: u32 = 1021;
+pub const OD_PANEL_IC_SSD1619_026_BWR: u32 = 1022;
+pub const OD_PANEL_IC_SSD1619_029_BW: u32 = 1015;
+pub const OD_PANEL_IC_SSD1619_029_BWR: u32 = 1016;
+pub const OD_PANEL_IC_SSD1619_420_BW: u32 = 1003;
+pub const OD_PANEL_IC_SSD1619_420_BWR: u32 = 1001;
+pub const OD_PANEL_IC_SSD1677_750_HD_BW: u32 = 1009;
+pub const OD_PANEL_IC_SSD1677_750_HD_BWR: u32 = 1010;
+pub const OD_PANEL_IC_UC43_430_BW: u32 = 1025;
+pub const OD_PANEL_IC_UC43_430_BWR: u32 = 1026;
+pub const OD_PANEL_IC_UC8151_027_BW: u32 = 1023;
+pub const OD_PANEL_IC_UC8151_027_BWR: u32 = 1024;
+pub const OD_PANEL_IC_UC8151_029_BW: u32 = 1013;
+pub const OD_PANEL_IC_UC8151_029_BWR: u32 = 1014;
+pub const OD_PANEL_IC_UC8159_750_LOW_BW: u32 = 1007;
+pub const OD_PANEL_IC_UC8159_750_LOW_BWR: u32 = 1008;
+pub const OD_PANEL_IC_UC8176_420_BW: u32 = 1000;
+pub const OD_PANEL_IC_UC8176_420_BWR: u32 = 1002;
+pub const OD_PANEL_IC_UC8179_750_BW: u32 = 1005;
+pub const OD_PANEL_IC_UC8179_750_BWR: u32 = 1006;
+pub const OD_PARTIAL_UPDATE_FULL_FRAME: u32 = 2;
+pub const OD_PARTIAL_UPDATE_NONE: u32 = 0;
+pub const OD_PARTIAL_UPDATE_SUPPORTED: u32 = 1;
+pub const OD_PIN_UNUSED: u32 = 255;
 pub const OD_PIPE_MAX_PAYLOAD: u32 = 244;
+pub const OD_PIXEL_PACK_NIBBLE: u32 = 1;
+pub const OD_PIXEL_PACK_SCHEME: u32 = 0;
+pub const OD_PKT_ACTION_TABLE: u32 = 178;
+pub const OD_PKT_BINARY_INPUT: u32 = 37;
+pub const OD_PKT_BUZZER: u32 = 41;
+pub const OD_PKT_DATA_BUS: u32 = 36;
+pub const OD_PKT_DATA_EXTENDED: u32 = 44;
+pub const OD_PKT_DISPLAY: u32 = 32;
+pub const OD_PKT_DISPLAY_CAL: u32 = 176;
+pub const OD_PKT_DISPLAY_CONTROLLER: u32 = 179;
+pub const OD_PKT_DISPLAY_LUT: u32 = 175;
+pub const OD_PKT_DISPLAY_MODE: u32 = 174;
+pub const OD_PKT_DISPLAY_PANEL: u32 = 177;
+pub const OD_PKT_FINDMY: u32 = 45;
+pub const OD_PKT_FLASH: u32 = 43;
+pub const OD_PKT_LED: u32 = 33;
+pub const OD_PKT_MANUFACTURER: u32 = 2;
+pub const OD_PKT_NFC: u32 = 42;
+pub const OD_PKT_POWER: u32 = 4;
+pub const OD_PKT_SECURITY: u32 = 39;
+pub const OD_PKT_SENSOR: u32 = 35;
+pub const OD_PKT_SYSTEM: u32 = 1;
+pub const OD_PKT_TOUCH: u32 = 40;
+pub const OD_PKT_WIFI: u32 = 38;
+pub const OD_PLANE_INVERT_0: u32 = 1;
+pub const OD_PLANE_INVERT_1: u32 = 2;
+pub const OD_POWER_MODE_BATTERY: u32 = 1;
+pub const OD_POWER_MODE_SOLAR: u32 = 3;
+pub const OD_POWER_MODE_USB: u32 = 2;
 pub const OD_PROTOCOL_VERSION_MAJOR: u32 = 2;
 pub const OD_PROTOCOL_VERSION_MINOR: u32 = 9;
+pub const OD_ROTATION_0: u32 = 0;
+pub const OD_ROTATION_180: u32 = 2;
+pub const OD_ROTATION_270: u32 = 3;
+pub const OD_ROTATION_90: u32 = 1;
+pub const OD_ROW_ORDER_FOLD: u32 = 1;
+pub const OD_ROW_ORDER_INTERLEAVE: u32 = 2;
+pub const OD_ROW_ORDER_LINEAR: u32 = 0;
+pub const OD_SEC27_AT_REST_SEC2: u32 = 2;
 pub const OD_SEC2_AUTH_FINISH: u32 = 2;
 pub const OD_SEC2_AUTH_HELLO: u32 = 1;
 pub const OD_SEC2_CLAIM_ABORT: u32 = 4;
@@ -202,6 +514,13 @@ pub const OD_SEC2_STATE_LOCKED: u32 = 3;
 pub const OD_SEC2_STATE_UNCLAIMED: u32 = 0;
 pub const OD_SEC2_STATUS_LEN: u32 = 19;
 pub const OD_SEC2_VERSION: u32 = 2;
+pub const OD_SECURITY_FLAG_NO_RESET_PATTERN: u32 = 64;
+pub const OD_SECURITY_FLAG_RESET_PIN_ENABLED: u32 = 4;
+pub const OD_SECURITY_FLAG_RESET_PIN_POLARITY: u32 = 8;
+pub const OD_SECURITY_FLAG_RESET_PIN_PULLDOWN: u32 = 32;
+pub const OD_SECURITY_FLAG_RESET_PIN_PULLUP: u32 = 16;
+pub const OD_SECURITY_FLAG_REWRITE_ALLOWED: u32 = 1;
+pub const OD_SECURITY_FLAG_SHOW_KEY_ON_SCREEN: u32 = 2;
 pub const OD_SEC_ERR_ALREADY_CLAIMED: u32 = 5;
 pub const OD_SEC_ERR_ATTEMPTS_EXHAUSTED: u32 = 13;
 pub const OD_SEC_ERR_AUTH_FAILED: u32 = 7;
@@ -220,7 +539,61 @@ pub const OD_SEC_ERR_WRONG_TRANSPORT: u32 = 15;
 pub const OD_SEC_NACK_INTEGRITY: u32 = 243;
 pub const OD_SEC_NACK_RECORD: u32 = 241;
 pub const OD_SEC_NACK_REPLAY: u32 = 242;
+pub const OD_SENSOR_TYPE_AHT20: u32 = 7;
+pub const OD_SENSOR_TYPE_AXP2101: u32 = 3;
+pub const OD_SENSOR_TYPE_BQ27220: u32 = 5;
+pub const OD_SENSOR_TYPE_HUMIDITY: u32 = 2;
+pub const OD_SENSOR_TYPE_PCF8563: u32 = 8;
+pub const OD_SENSOR_TYPE_SHT40: u32 = 4;
+pub const OD_SENSOR_TYPE_TEMPERATURE: u32 = 1;
+pub const OD_SEQ_ESC_BUSY: u32 = 1;
+pub const OD_SEQ_ESC_CS_SELECT: u32 = 8;
+pub const OD_SEQ_ESC_DELAY: u32 = 5;
+pub const OD_SEQ_ESC_END: u32 = 0;
+pub const OD_SEQ_ESC_FILL: u32 = 13;
+pub const OD_SEQ_ESC_IMAGE: u32 = 3;
+pub const OD_SEQ_ESC_IMAGE_SLICE: u32 = 7;
+pub const OD_SEQ_ESC_LUT: u32 = 4;
+pub const OD_SEQ_ESC_LUT_SLICE: u32 = 11;
+pub const OD_SEQ_ESC_READ_SCRATCH: u32 = 9;
+pub const OD_SEQ_ESC_SET_PIN: u32 = 6;
+pub const OD_SEQ_ESC_SUBST: u32 = 2;
+pub const OD_SEQ_ESC_WINDOW: u32 = 12;
+pub const OD_SEQ_ESC_WRITE_SCRATCH: u32 = 10;
+pub const OD_SEQ_PINREF_AUX_1: u32 = 0;
+pub const OD_SEQ_PINREF_AUX_2: u32 = 1;
+pub const OD_SEQ_PINREF_AUX_3: u32 = 2;
+pub const OD_SEQ_PINREF_AUX_4: u32 = 3;
+pub const OD_SEQ_PINREF_AUX_5: u32 = 4;
+pub const OD_SEQ_PINREF_AUX_6: u32 = 5;
+pub const OD_SEQ_PINREF_CLK: u32 = 21;
+pub const OD_SEQ_PINREF_CS: u32 = 18;
+pub const OD_SEQ_PINREF_CS_2: u32 = 19;
+pub const OD_SEQ_PINREF_DATA: u32 = 20;
+pub const OD_SEQ_PINREF_DC: u32 = 17;
+pub const OD_SEQ_PINREF_RESET: u32 = 16;
+pub const OD_SLEEP_FLAG_BUTTON_WAKE_DISABLE: u32 = 1;
 pub const OD_STANDARD_PROTO_MINOR: u32 = 9;
+pub const OD_STRUCTS_VERSION_MAJOR: u32 = 2;
+pub const OD_STRUCTS_VERSION_MINOR: u32 = 15;
+pub const OD_TOUCH_FLAG_INVERT_X: u32 = 1;
+pub const OD_TOUCH_FLAG_INVERT_Y: u32 = 2;
+pub const OD_TOUCH_FLAG_SWAP_XY: u32 = 4;
+pub const OD_TOUCH_IC_GT911: u32 = 1;
+pub const OD_TOUCH_IC_NONE: u32 = 0;
+pub const OD_TRANSMISSION_MODE_CLEAR_ON_BOOT: u32 = 128;
+pub const OD_TRANSMISSION_MODE_DIRECT_WRITE: u32 = 8;
+pub const OD_TRANSMISSION_MODE_G5: u32 = 4;
+pub const OD_TRANSMISSION_MODE_PIPE_WRITE: u32 = 16;
+pub const OD_TRANSMISSION_MODE_RESERVED_5: u32 = 32;
+pub const OD_TRANSMISSION_MODE_RESERVED_6: u32 = 64;
+pub const OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION: u32 = 1;
+pub const OD_TRANSMISSION_MODE_ZIP: u32 = 2;
+pub const OD_WIFI_ENC_NONE: u32 = 0;
+pub const OD_WIFI_ENC_WEP: u32 = 1;
+pub const OD_WIFI_ENC_WPA: u32 = 2;
+pub const OD_WIFI_ENC_WPA2: u32 = 3;
+pub const OD_WIFI_ENC_WPA3: u32 = 4;
 pub const PIPE_ACK_MASK_BITS: u32 = 32;
 pub const PIPE_FLAG_COMPRESSED: u32 = 1;
 pub const PIPE_FLAG_PARTIAL: u32 = 2;
@@ -274,3 +647,1115 @@ pub const SPI_RAW_SUB_OPEN: u32 = 0;
 pub const SPI_RAW_SUB_RESET: u32 = 4;
 pub const OD_LAN_MDNS_SERVICE: &str = "_opendisplay._tcp";
 pub const OD_PROTOCOL_VERSION_STR: &str = "2.9";
+pub const OD_STRUCTS_VERSION_STR: &str = "2.15";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ConfigPacketType {
+    System = 1,
+    Manufacturer = 2,
+    Power = 4,
+    Display = 32,
+    Led = 33,
+    Sensor = 35,
+    DataBus = 36,
+    BinaryInput = 37,
+    Wifi = 38,
+    Security = 39,
+    Touch = 40,
+    Buzzer = 41,
+    Nfc = 42,
+    Flash = 43,
+    DataExtended = 44,
+    Findmy = 45,
+    DisplayMode = 174,
+    DisplayLut = 175,
+    DisplayCal = 176,
+    DisplayPanel = 177,
+    ActionTable = 178,
+    DisplayController = 179,
+}
+impl ConfigPacketType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::System),
+            2 => Some(Self::Manufacturer),
+            4 => Some(Self::Power),
+            32 => Some(Self::Display),
+            33 => Some(Self::Led),
+            35 => Some(Self::Sensor),
+            36 => Some(Self::DataBus),
+            37 => Some(Self::BinaryInput),
+            38 => Some(Self::Wifi),
+            39 => Some(Self::Security),
+            40 => Some(Self::Touch),
+            41 => Some(Self::Buzzer),
+            42 => Some(Self::Nfc),
+            43 => Some(Self::Flash),
+            44 => Some(Self::DataExtended),
+            45 => Some(Self::Findmy),
+            174 => Some(Self::DisplayMode),
+            175 => Some(Self::DisplayLut),
+            176 => Some(Self::DisplayCal),
+            177 => Some(Self::DisplayPanel),
+            178 => Some(Self::ActionTable),
+            179 => Some(Self::DisplayController),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for ConfigPacketType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ActiveLevel {
+    Low = 0,
+    High = 1,
+}
+impl ActiveLevel {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Low),
+            1 => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for ActiveLevel {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ICType {
+    Nrf52840 = 1,
+    Esp32s3 = 2,
+    Esp32c3 = 3,
+    Esp32c6 = 4,
+    Nrf52811 = 5,
+    Efr32bg22c222f352gm40 = 6,
+    Nrf54l15 = 7,
+    Nrf54lm20 = 8,
+    Esp32 = 9,
+}
+impl ICType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Nrf52840),
+            2 => Some(Self::Esp32s3),
+            3 => Some(Self::Esp32c3),
+            4 => Some(Self::Esp32c6),
+            5 => Some(Self::Nrf52811),
+            6 => Some(Self::Efr32bg22c222f352gm40),
+            7 => Some(Self::Nrf54l15),
+            8 => Some(Self::Nrf54lm20),
+            9 => Some(Self::Esp32),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for ICType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ManufacturerId {
+    Diy = 0,
+    Seeed = 1,
+    Waveshare = 2,
+    Sol = 3,
+    Opendisplay = 4,
+    Soldered = 5,
+    GoodDisplay = 6,
+    Rockbase = 7,
+    Paperlesspaper = 8,
+}
+impl ManufacturerId {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Diy),
+            1 => Some(Self::Seeed),
+            2 => Some(Self::Waveshare),
+            3 => Some(Self::Sol),
+            4 => Some(Self::Opendisplay),
+            5 => Some(Self::Soldered),
+            6 => Some(Self::GoodDisplay),
+            7 => Some(Self::Rockbase),
+            8 => Some(Self::Paperlesspaper),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for ManufacturerId {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PowerMode {
+    Battery = 1,
+    Usb = 2,
+    Solar = 3,
+}
+impl PowerMode {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Battery),
+            2 => Some(Self::Usb),
+            3 => Some(Self::Solar),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for PowerMode {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CapacityEstimator {
+    LiIon = 1,
+    Lifepo4 = 2,
+    Supercap = 3,
+    LithiumPrimary = 4,
+    SeeedLiIon = 5,
+}
+impl CapacityEstimator {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::LiIon),
+            2 => Some(Self::Lifepo4),
+            3 => Some(Self::Supercap),
+            4 => Some(Self::LithiumPrimary),
+            5 => Some(Self::SeeedLiIon),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for CapacityEstimator {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DisplayTechnology {
+    Undefined = 0,
+    EPaper = 1,
+    Lcd = 2,
+    LedMatrix = 3,
+}
+impl DisplayTechnology {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Undefined),
+            1 => Some(Self::EPaper),
+            2 => Some(Self::Lcd),
+            3 => Some(Self::LedMatrix),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for DisplayTechnology {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Rotation {
+    Degrees0 = 0,
+    Degrees90 = 1,
+    Degrees180 = 2,
+    Degrees270 = 3,
+}
+impl Rotation {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Degrees0),
+            1 => Some(Self::Degrees90),
+            2 => Some(Self::Degrees180),
+            3 => Some(Self::Degrees270),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for Rotation {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PartialUpdateSupport {
+    None = 0,
+    Supported = 1,
+    FullFrame = 2,
+}
+impl PartialUpdateSupport {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Supported),
+            2 => Some(Self::FullFrame),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for PartialUpdateSupport {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ColorScheme {
+    Mono = 0,
+    Bwr = 1,
+    Bwy = 2,
+    Bwry = 3,
+    Bwgbry = 4,
+    Gray4 = 5,
+    Gray16 = 6,
+    SevenColor = 7,
+    BwgbrySplit = 8,
+    Bwry16 = 10,
+    Rgb565 = 100,
+    Rgb888 = 101,
+    Rgb16bpc = 102,
+}
+impl ColorScheme {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Mono),
+            1 => Some(Self::Bwr),
+            2 => Some(Self::Bwy),
+            3 => Some(Self::Bwry),
+            4 => Some(Self::Bwgbry),
+            5 => Some(Self::Gray4),
+            6 => Some(Self::Gray16),
+            7 => Some(Self::SevenColor),
+            8 => Some(Self::BwgbrySplit),
+            10 => Some(Self::Bwry16),
+            100 => Some(Self::Rgb565),
+            101 => Some(Self::Rgb888),
+            102 => Some(Self::Rgb16bpc),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for ColorScheme {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PanelIC {
+    EpPanelUndefined = 0,
+    Ep42400x300 = 1,
+    Ep42b400x300 = 2,
+    Ep213122x250 = 3,
+    Ep213b122x250 = 4,
+    Ep293128x296 = 5,
+    Ep294128x296 = 6,
+    Ep295128x296 = 7,
+    Ep295128x2964gray = 8,
+    Ep266152x296 = 9,
+    Ep10280x128 = 10,
+    Ep27b176x264 = 11,
+    Ep29r128x296 = 12,
+    Ep122192x176 = 13,
+    Ep154r152x152 = 14,
+    Ep42r400x300 = 15,
+    Ep42r2400x300 = 16,
+    Ep37240x416 = 17,
+    Ep37b240x416 = 18,
+    Ep213104x212 = 19,
+    Ep75800x480 = 20,
+    Ep75800x4804gray = 21,
+    Ep75800x4804grayV2 = 22,
+    Ep29128x296 = 23,
+    Ep29128x2964gray = 24,
+    Ep213r122x250 = 25,
+    Ep154200x200 = 26,
+    Ep154b200x200 = 27,
+    Ep266yr184x360 = 28,
+    Ep29yr128x296 = 29,
+    Ep29yr168x384 = 30,
+    Ep583648x480 = 31,
+    Ep296128x296 = 32,
+    Ep26r152x296 = 33,
+    Ep73800x480 = 34,
+    Ep73Spectra800x480 = 35,
+    Ep74r640x384 = 36,
+    Ep583r600x448 = 37,
+    Ep75r800x480 = 38,
+    Ep426800x480 = 39,
+    Ep426800x4804gray = 40,
+    Ep29r2128x296 = 41,
+    Ep41640x400 = 42,
+    Ep81Spectra1024x576 = 43,
+    Ep7960x640 = 44,
+    Ep213r2122x250 = 45,
+    Ep29z128x296 = 46,
+    Ep29z128x2964gray = 47,
+    Ep213z122x250 = 48,
+    Ep213z122x2504gray = 49,
+    Ep154z152x152 = 50,
+    Ep579792x272 = 51,
+    Ep213yr122x250 = 52,
+    Ep37yr240x416 = 53,
+    Ep35yr184x384 = 54,
+    Ep397yr800x480 = 55,
+    Ep154yr200x200 = 56,
+    Ep266yr2184x360 = 57,
+    Ep42yr400x300 = 58,
+    Ep75800x480Gen2 = 59,
+    Ep75800x4804grayGen2 = 60,
+    Ep215yr160x296 = 61,
+    Ep10851360x480 = 62,
+    Ep31240x320 = 63,
+    Ep75yr800x480 = 64,
+    Ep133aSpectra1200x1600 = 66,
+    Ep154200x2004gray = 67,
+    Ep42b400x3004gray = 68,
+    Ep397800x480 = 69,
+    Ep397800x4804gray = 70,
+    Ep368792x528 = 71,
+    Ep368792x5284gray = 72,
+    Ep213zz122x250 = 73,
+    Ep40Spectra400x600 = 74,
+    Ep27176x264 = 75,
+    Ep27176x2644gray = 76,
+    Ep579yr792x272 = 78,
+    Uc8176420Bw = 1000,
+    Ssd1619420Bwr = 1001,
+    Uc8176420Bwr = 1002,
+    Ssd1619420Bw = 1003,
+    Jd79668420Bwry = 1004,
+    Uc8179750Bw = 1005,
+    Uc8179750Bwr = 1006,
+    Uc8159750LowBw = 1007,
+    Uc8159750LowBwr = 1008,
+    Ssd1677750HdBw = 1009,
+    Ssd1677750HdBwr = 1010,
+    Jd79665750Bwry = 1011,
+    Jd79665583Bwry = 1012,
+    Uc8151029Bw = 1013,
+    Uc8151029Bwr = 1014,
+    Ssd1619029Bw = 1015,
+    Ssd1619029Bwr = 1016,
+    Ssd1619016Bw = 1017,
+    Ssd1619016Bwr = 1018,
+    Ssd1619022Bw = 1019,
+    Ssd1619022Bwr = 1020,
+    Ssd1619026Bw = 1021,
+    Ssd1619026Bwr = 1022,
+    Uc8151027Bw = 1023,
+    Uc8151027Bwr = 1024,
+    Uc43430Bw = 1025,
+    Uc43430Bwr = 1026,
+    Ssd1619013Bw = 1027,
+    Ssd1619013Bwr = 1028,
+    Ssd1619022LiteBw = 1029,
+    Ssd1619022LiteBwr = 1030,
+    Ed103tc21872x1404 = 3000,
+    Ed103tc21872x14044gray = 3001,
+    Inkplate5v21280x720 = 3002,
+    Inkplate101200x825 = 3003,
+    M5papers3960x540 = 3004,
+    M5paper960x540 = 3005,
+}
+impl PanelIC {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::EpPanelUndefined),
+            1 => Some(Self::Ep42400x300),
+            2 => Some(Self::Ep42b400x300),
+            3 => Some(Self::Ep213122x250),
+            4 => Some(Self::Ep213b122x250),
+            5 => Some(Self::Ep293128x296),
+            6 => Some(Self::Ep294128x296),
+            7 => Some(Self::Ep295128x296),
+            8 => Some(Self::Ep295128x2964gray),
+            9 => Some(Self::Ep266152x296),
+            10 => Some(Self::Ep10280x128),
+            11 => Some(Self::Ep27b176x264),
+            12 => Some(Self::Ep29r128x296),
+            13 => Some(Self::Ep122192x176),
+            14 => Some(Self::Ep154r152x152),
+            15 => Some(Self::Ep42r400x300),
+            16 => Some(Self::Ep42r2400x300),
+            17 => Some(Self::Ep37240x416),
+            18 => Some(Self::Ep37b240x416),
+            19 => Some(Self::Ep213104x212),
+            20 => Some(Self::Ep75800x480),
+            21 => Some(Self::Ep75800x4804gray),
+            22 => Some(Self::Ep75800x4804grayV2),
+            23 => Some(Self::Ep29128x296),
+            24 => Some(Self::Ep29128x2964gray),
+            25 => Some(Self::Ep213r122x250),
+            26 => Some(Self::Ep154200x200),
+            27 => Some(Self::Ep154b200x200),
+            28 => Some(Self::Ep266yr184x360),
+            29 => Some(Self::Ep29yr128x296),
+            30 => Some(Self::Ep29yr168x384),
+            31 => Some(Self::Ep583648x480),
+            32 => Some(Self::Ep296128x296),
+            33 => Some(Self::Ep26r152x296),
+            34 => Some(Self::Ep73800x480),
+            35 => Some(Self::Ep73Spectra800x480),
+            36 => Some(Self::Ep74r640x384),
+            37 => Some(Self::Ep583r600x448),
+            38 => Some(Self::Ep75r800x480),
+            39 => Some(Self::Ep426800x480),
+            40 => Some(Self::Ep426800x4804gray),
+            41 => Some(Self::Ep29r2128x296),
+            42 => Some(Self::Ep41640x400),
+            43 => Some(Self::Ep81Spectra1024x576),
+            44 => Some(Self::Ep7960x640),
+            45 => Some(Self::Ep213r2122x250),
+            46 => Some(Self::Ep29z128x296),
+            47 => Some(Self::Ep29z128x2964gray),
+            48 => Some(Self::Ep213z122x250),
+            49 => Some(Self::Ep213z122x2504gray),
+            50 => Some(Self::Ep154z152x152),
+            51 => Some(Self::Ep579792x272),
+            52 => Some(Self::Ep213yr122x250),
+            53 => Some(Self::Ep37yr240x416),
+            54 => Some(Self::Ep35yr184x384),
+            55 => Some(Self::Ep397yr800x480),
+            56 => Some(Self::Ep154yr200x200),
+            57 => Some(Self::Ep266yr2184x360),
+            58 => Some(Self::Ep42yr400x300),
+            59 => Some(Self::Ep75800x480Gen2),
+            60 => Some(Self::Ep75800x4804grayGen2),
+            61 => Some(Self::Ep215yr160x296),
+            62 => Some(Self::Ep10851360x480),
+            63 => Some(Self::Ep31240x320),
+            64 => Some(Self::Ep75yr800x480),
+            66 => Some(Self::Ep133aSpectra1200x1600),
+            67 => Some(Self::Ep154200x2004gray),
+            68 => Some(Self::Ep42b400x3004gray),
+            69 => Some(Self::Ep397800x480),
+            70 => Some(Self::Ep397800x4804gray),
+            71 => Some(Self::Ep368792x528),
+            72 => Some(Self::Ep368792x5284gray),
+            73 => Some(Self::Ep213zz122x250),
+            74 => Some(Self::Ep40Spectra400x600),
+            75 => Some(Self::Ep27176x264),
+            76 => Some(Self::Ep27176x2644gray),
+            78 => Some(Self::Ep579yr792x272),
+            1000 => Some(Self::Uc8176420Bw),
+            1001 => Some(Self::Ssd1619420Bwr),
+            1002 => Some(Self::Uc8176420Bwr),
+            1003 => Some(Self::Ssd1619420Bw),
+            1004 => Some(Self::Jd79668420Bwry),
+            1005 => Some(Self::Uc8179750Bw),
+            1006 => Some(Self::Uc8179750Bwr),
+            1007 => Some(Self::Uc8159750LowBw),
+            1008 => Some(Self::Uc8159750LowBwr),
+            1009 => Some(Self::Ssd1677750HdBw),
+            1010 => Some(Self::Ssd1677750HdBwr),
+            1011 => Some(Self::Jd79665750Bwry),
+            1012 => Some(Self::Jd79665583Bwry),
+            1013 => Some(Self::Uc8151029Bw),
+            1014 => Some(Self::Uc8151029Bwr),
+            1015 => Some(Self::Ssd1619029Bw),
+            1016 => Some(Self::Ssd1619029Bwr),
+            1017 => Some(Self::Ssd1619016Bw),
+            1018 => Some(Self::Ssd1619016Bwr),
+            1019 => Some(Self::Ssd1619022Bw),
+            1020 => Some(Self::Ssd1619022Bwr),
+            1021 => Some(Self::Ssd1619026Bw),
+            1022 => Some(Self::Ssd1619026Bwr),
+            1023 => Some(Self::Uc8151027Bw),
+            1024 => Some(Self::Uc8151027Bwr),
+            1025 => Some(Self::Uc43430Bw),
+            1026 => Some(Self::Uc43430Bwr),
+            1027 => Some(Self::Ssd1619013Bw),
+            1028 => Some(Self::Ssd1619013Bwr),
+            1029 => Some(Self::Ssd1619022LiteBw),
+            1030 => Some(Self::Ssd1619022LiteBwr),
+            3000 => Some(Self::Ed103tc21872x1404),
+            3001 => Some(Self::Ed103tc21872x14044gray),
+            3002 => Some(Self::Inkplate5v21280x720),
+            3003 => Some(Self::Inkplate101200x825),
+            3004 => Some(Self::M5papers3960x540),
+            3005 => Some(Self::M5paper960x540),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for PanelIC {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FrameSplit {
+    None = 0,
+    Halves = 1,
+}
+impl FrameSplit {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Halves),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for FrameSplit {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RowOrder {
+    Linear = 0,
+    Fold = 1,
+    Interleave = 2,
+}
+impl RowOrder {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Linear),
+            1 => Some(Self::Fold),
+            2 => Some(Self::Interleave),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for RowOrder {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PixelPack {
+    Scheme = 0,
+    Nibble = 1,
+}
+impl PixelPack {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Scheme),
+            1 => Some(Self::Nibble),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for PixelPack {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LedType {
+    Rgb = 0,
+    Single = 1,
+    Ry = 2,
+    FourSeparate = 3,
+}
+impl LedType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Rgb),
+            1 => Some(Self::Single),
+            2 => Some(Self::Ry),
+            3 => Some(Self::FourSeparate),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for LedType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SensorType {
+    Temperature = 1,
+    Humidity = 2,
+    Axp2101 = 3,
+    Sht40 = 4,
+    Bq27220 = 5,
+    Aht20 = 7,
+    Pcf8563 = 8,
+}
+impl SensorType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Temperature),
+            2 => Some(Self::Humidity),
+            3 => Some(Self::Axp2101),
+            4 => Some(Self::Sht40),
+            5 => Some(Self::Bq27220),
+            7 => Some(Self::Aht20),
+            8 => Some(Self::Pcf8563),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for SensorType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BusType {
+    I2c = 1,
+    Spi = 2,
+}
+impl BusType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::I2c),
+            2 => Some(Self::Spi),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for BusType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum InputType {
+    Button = 1,
+    Switch = 2,
+}
+impl InputType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Button),
+            2 => Some(Self::Switch),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for InputType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum InputDisplayAs {
+    Button = 1,
+    Switch = 2,
+}
+impl InputDisplayAs {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Button),
+            2 => Some(Self::Switch),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for InputDisplayAs {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum WifiEncryptionType {
+    None = 0,
+    Wep = 1,
+    Wpa = 2,
+    Wpa2 = 3,
+    Wpa3 = 4,
+}
+impl WifiEncryptionType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Wep),
+            2 => Some(Self::Wpa),
+            3 => Some(Self::Wpa2),
+            4 => Some(Self::Wpa3),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for WifiEncryptionType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TouchIcType {
+    None = 0,
+    Gt911 = 1,
+}
+impl TouchIcType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Gt911),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for TouchIcType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NfcFieldDetectMode {
+    Disabled = 0,
+    GpioLevel = 1,
+    IrqLatched = 2,
+}
+impl NfcFieldDetectMode {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Disabled),
+            1 => Some(Self::GpioLevel),
+            2 => Some(Self::IrqLatched),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for NfcFieldDetectMode {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FlashIcType {
+    FlashIcAuto = 0,
+}
+impl FlashIcType {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::FlashIcAuto),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for FlashIcType {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FindMyCurve {
+    Secp160r1 = 0,
+    Secp256r1 = 1,
+}
+impl FindMyCurve {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Secp160r1),
+            1 => Some(Self::Secp256r1),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for FindMyCurve {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DriveSeqEscape {
+    End = 0,
+    Busy = 1,
+    Subst = 2,
+    Image = 3,
+    Lut = 4,
+    Delay = 5,
+    SetPin = 6,
+    ImageSlice = 7,
+    CsSelect = 8,
+    ReadScratch = 9,
+    WriteScratch = 10,
+    LutSlice = 11,
+    Window = 12,
+    Fill = 13,
+}
+impl DriveSeqEscape {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::End),
+            1 => Some(Self::Busy),
+            2 => Some(Self::Subst),
+            3 => Some(Self::Image),
+            4 => Some(Self::Lut),
+            5 => Some(Self::Delay),
+            6 => Some(Self::SetPin),
+            7 => Some(Self::ImageSlice),
+            8 => Some(Self::CsSelect),
+            9 => Some(Self::ReadScratch),
+            10 => Some(Self::WriteScratch),
+            11 => Some(Self::LutSlice),
+            12 => Some(Self::Window),
+            13 => Some(Self::Fill),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for DriveSeqEscape {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DriveSeqPinRef {
+    Aux1 = 0,
+    Aux2 = 1,
+    Aux3 = 2,
+    Aux4 = 3,
+    Aux5 = 4,
+    Aux6 = 5,
+    Reset = 16,
+    Dc = 17,
+    Cs = 18,
+    Cs2 = 19,
+    Data = 20,
+    Clk = 21,
+}
+impl DriveSeqPinRef {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Aux1),
+            1 => Some(Self::Aux2),
+            2 => Some(Self::Aux3),
+            3 => Some(Self::Aux4),
+            4 => Some(Self::Aux5),
+            5 => Some(Self::Aux6),
+            16 => Some(Self::Reset),
+            17 => Some(Self::Dc),
+            18 => Some(Self::Cs),
+            19 => Some(Self::Cs2),
+            20 => Some(Self::Data),
+            21 => Some(Self::Clk),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for DriveSeqPinRef {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DriveTempPolicy {
+    Advisory = 0,
+    Substitute = 1,
+    Reject = 2,
+}
+impl DriveTempPolicy {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Advisory),
+            1 => Some(Self::Substitute),
+            2 => Some(Self::Reject),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for DriveTempPolicy {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ActionTrigger {
+    None = 0,
+    Boot = 1,
+    ButtonPress = 2,
+    ButtonLong = 3,
+    NfcField = 4,
+    Host = 5,
+    TempEnter = 6,
+    TempExit = 7,
+}
+impl ActionTrigger {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Boot),
+            2 => Some(Self::ButtonPress),
+            3 => Some(Self::ButtonLong),
+            4 => Some(Self::NfcField),
+            5 => Some(Self::Host),
+            6 => Some(Self::TempEnter),
+            7 => Some(Self::TempExit),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for ActionTrigger {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ActionEffect {
+    None = 0,
+    Led = 1,
+    LedStop = 2,
+    DisplaySlot = 3,
+    Buzzer = 4,
+}
+impl ActionEffect {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Led),
+            2 => Some(Self::LedStop),
+            3 => Some(Self::DisplaySlot),
+            4 => Some(Self::Buzzer),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for ActionEffect {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FlashSlotState {
+    Bad = 0,
+    Valid = 252,
+    Writing = 254,
+    Free = 255,
+}
+impl FlashSlotState {
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Bad),
+            252 => Some(Self::Valid),
+            254 => Some(Self::Writing),
+            255 => Some(Self::Free),
+            _ => None,
+        }
+    }
+}
+impl core::convert::TryFrom<u32> for FlashSlotState {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_wire(value).ok_or(())
+    }
+}

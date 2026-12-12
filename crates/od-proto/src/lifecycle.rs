@@ -4,14 +4,6 @@ use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::WireWriter;
 
-const CMD_REBOOT: u16 = wire::CMD_REBOOT as u16;
-const CMD_ENTER_DFU: u16 = wire::CMD_ENTER_DFU as u16;
-const CMD_POWER_OFF: u16 = wire::CMD_POWER_OFF as u16;
-const CMD_DEEP_SLEEP: u16 = wire::CMD_DEEP_SLEEP as u16;
-const CMD_LED_ACTIVATE: u16 = wire::CMD_LED_ACTIVATE as u16;
-const CMD_LED_STOP: u16 = wire::CMD_LED_STOP as u16;
-const CMD_BUZZER: u16 = wire::CMD_BUZZER as u16;
-
 /// Typed lifecycle and peripheral command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifecycleCommand<'a> {
@@ -39,13 +31,13 @@ pub enum LifecycleCommand<'a> {
 impl LifecycleCommand<'_> {
     pub const fn opcode(&self) -> u16 {
         match self {
-            Self::Reboot => CMD_REBOOT,
-            Self::EnterDfu => CMD_ENTER_DFU,
-            Self::PowerOff => CMD_POWER_OFF,
-            Self::DeepSleep { .. } => CMD_DEEP_SLEEP,
-            Self::LedActivate { .. } => CMD_LED_ACTIVATE,
-            Self::LedStop { .. } => CMD_LED_STOP,
-            Self::Buzzer { .. } => CMD_BUZZER,
+            Self::Reboot => wire::CMD_REBOOT as u16,
+            Self::EnterDfu => wire::CMD_ENTER_DFU as u16,
+            Self::PowerOff => wire::CMD_POWER_OFF as u16,
+            Self::DeepSleep { .. } => wire::CMD_DEEP_SLEEP as u16,
+            Self::LedActivate { .. } => wire::CMD_LED_ACTIVATE as u16,
+            Self::LedStop { .. } => wire::CMD_LED_STOP as u16,
+            Self::Buzzer { .. } => wire::CMD_BUZZER as u16,
         }
     }
 

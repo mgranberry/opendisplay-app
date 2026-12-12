@@ -2,13 +2,17 @@
 
 use crate::config::{ConfigError, FlexEnvelope, PacketReader};
 use crate::generated::tlv_schema::{DisplayConfigRef, DisplayMode};
+use crate::generated::wire_constants as wire;
 
-use super::{COLOR_SCHEME_INHERIT, MODE_FLAG_AREA, MODE_FLAG_FAST};
-
-const DISPLAY_CONTROLLER_PACKET_ID: u8 = 0xb3;
+// DisplayMode.color_scheme uses 0xff to inherit DisplayConfig.color_scheme.
+const COLOR_SCHEME_INHERIT: u8 = 0xff;
+// Display-controller v0's documented fixed body prefix in opendisplay_structs.h.
 const DISPLAY_CONTROLLER_BODY_LEN: usize = 12;
+// The header documents v0 and class 1 as the IT8951 controller.
 const DISPLAY_CONTROLLER_VERSION: u8 = 0;
 const DISPLAY_CONTROLLER_CLASS_IT8951: u8 = 1;
+// The extension offsets below implement the currently specified v1 layout.
+const _: () = assert!(wire::OD_DRIVE_MODE_EXT_VERSION == 1);
 
 #[derive(Clone, Copy)]
 pub(super) struct DisplayContext<'a> {
@@ -67,6 +71,7 @@ pub(super) struct ModeSelection<'a> {
     pub(super) mode: DisplayMode<'a>,
     pub(super) native_controller: bool,
     pub(super) effective_color_scheme: u8,
+    pub(super) color_scheme: Option<wire::ColorScheme>,
 }
 
 impl<'a> ModeSelection<'a> {
@@ -76,11 +81,13 @@ impl<'a> ModeSelection<'a> {
         } else {
             mode.color_scheme()
         };
+        let color_scheme = wire::ColorScheme::try_from(u32::from(effective_color_scheme)).ok();
         Self {
             display: context.display,
             mode,
             native_controller: context.native_controller,
             effective_color_scheme,
+            color_scheme,
         }
     }
 }
@@ -108,8 +115,10 @@ fn has_native_controller(
 ) -> Result<bool, ConfigError> {
     let mut packets = PacketReader::new(envelope.tlvs().packets());
     while let Some(packet) = packets.next_packet()? {
-        if packet.id != DISPLAY_CONTROLLER_PACKET_ID
-            || packet.body.first() != Some(&instance_number)
+        if !matches!(
+            wire::ConfigPacketType::try_from(u32::from(packet.id)),
+            Ok(wire::ConfigPacketType::DisplayController)
+        ) || packet.body.first() != Some(&instance_number)
         {
             continue;
         }
@@ -137,19 +146,22 @@ pub(super) fn mode_extension(mode: &DisplayMode<'_>) -> ModeExtension {
     let Some(extension) = crate::config::display_mode_extension(mode.seq_len(), mode.tail()) else {
         return default_mode_extension();
     };
-    if extension.first() != Some(&MODE_TAIL_VERSION_1) {
+    if extension.first() != Some(&(wire::OD_DRIVE_MODE_EXT_VERSION as u8)) {
         return default_mode_extension();
     }
-    let flags = extension.get(MODE_TAIL_FLAGS_OFFSET).copied().unwrap_or(0);
+    let flags = extension
+        .get(wire::OD_DRIVE_MODE_EXT_OFF_FLAGS as usize)
+        .copied()
+        .unwrap_or(0);
     let hold_code_mask = extension
-        .get(MODE_TAIL_HOLD_MASK_OFFSET)
+        .get(wire::OD_DRIVE_MODE_EXT_OFF_HOLD as usize)
         .copied()
         .unwrap_or(0);
     let rectangle_alignment = extension
-        .get(MODE_TAIL_RECT_ALIGN_OFFSET)
+        .get(wire::OD_DRIVE_MODE_EXT_OFF_ALIGN as usize)
         .copied()
         .filter(|&alignment| alignment != 0)
-        .unwrap_or(RECT_ALIGN_DEFAULT);
+        .unwrap_or(wire::OD_DRIVE_MODE_RECT_ALIGN_DEFAULT as u8);
     ModeExtension {
         flags,
         hold_code_mask,
@@ -161,20 +173,14 @@ fn default_mode_extension() -> ModeExtension {
     ModeExtension {
         flags: 0,
         hold_code_mask: 0,
-        rectangle_alignment: RECT_ALIGN_DEFAULT,
+        rectangle_alignment: wire::OD_DRIVE_MODE_RECT_ALIGN_DEFAULT as u8,
     }
 }
 
 pub(super) const fn mode_is_fast(flags: u8) -> bool {
-    flags & MODE_FLAG_FAST != 0
+    flags & wire::OD_DRIVE_MODE_FLAG_FAST as u8 != 0
 }
 
 pub(super) const fn mode_allows_area(flags: u8) -> bool {
-    flags & MODE_FLAG_AREA != 0
+    flags & wire::OD_DRIVE_MODE_FLAG_AREA as u8 != 0
 }
-
-const MODE_TAIL_VERSION_1: u8 = 1;
-const MODE_TAIL_HOLD_MASK_OFFSET: usize = 4;
-const MODE_TAIL_RECT_ALIGN_OFFSET: usize = 6;
-const MODE_TAIL_FLAGS_OFFSET: usize = 1;
-pub(super) const RECT_ALIGN_DEFAULT: u8 = 8;

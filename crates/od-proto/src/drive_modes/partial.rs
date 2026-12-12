@@ -2,6 +2,7 @@
 
 use crate::compress::RawDeflateDecoder;
 use crate::config::FlexEnvelope;
+use crate::direct::PARTIAL_PIXEL_ALIGNMENT;
 
 use super::{
     ConfiguredDriveMode, DriveModeCapabilities, DriveModeKind, RectangleModeSupport,
@@ -44,8 +45,6 @@ pub enum DriveModeError {
     RectUnaligned,
 }
 
-const ALIGNMENT_8PX: u16 = 8;
-
 impl PartialRect {
     /// Validates non-empty bounds within `(width, height)` and optional 8-pixel X/W alignment.
     pub const fn validate(
@@ -58,7 +57,8 @@ impl PartialRect {
             return Err(DriveModeError::EmptyRect);
         }
         if require_8px_align
-            && (!self.x.is_multiple_of(ALIGNMENT_8PX) || !self.w.is_multiple_of(ALIGNMENT_8PX))
+            && (!self.x.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT)
+                || !self.w.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT))
         {
             return Err(DriveModeError::RectUnaligned);
         }

@@ -2,21 +2,13 @@
 
 use crate::config::display_mode_sequence_is_compressed;
 use crate::generated::tlv_schema::DisplayConfigRef;
+use crate::generated::wire_constants as wire;
 
-use super::config::{
-    mode_allows_area, mode_extension, mode_is_fast, ModeExtension, ModeSelection,
-    RECT_ALIGN_DEFAULT,
-};
+use super::config::{mode_allows_area, mode_extension, mode_is_fast, ModeExtension, ModeSelection};
 use super::sequence::{mode_sequence_features, SequenceFeatures};
-use super::{
-    ConfiguredDriveMode, FastStreamRequirement, RectangleModeSupport, COLOR_SCHEME_BWGBRY,
-    COLOR_SCHEME_BWR, COLOR_SCHEME_BWRY, COLOR_SCHEME_BWRY16, COLOR_SCHEME_BWY,
-    COLOR_SCHEME_GRAY16, COLOR_SCHEME_GRAY4, COLOR_SCHEME_MONO, COLOR_SCHEME_SEVEN_COLOR,
-};
+use super::{ConfiguredDriveMode, FastStreamRequirement, RectangleModeSupport};
 
-const NATIVE_LOAD_STATE: u8 = 0xfe;
 const NATIVE_WAVEFORM_MAX: u8 = 7;
-const NATIVE_WAVEFORM_NONE: u8 = 0xff;
 
 #[derive(Clone, Copy)]
 pub(super) struct RectangleAssessment {
@@ -68,7 +60,7 @@ pub(super) fn assess_rectangle_support(input: RectangleAssessmentInput<'_>) -> R
         decoded_sequence,
     } = input;
     let alignment = if extension.rectangle_alignment == 0 {
-        RECT_ALIGN_DEFAULT
+        wire::OD_DRIVE_MODE_RECT_ALIGN_DEFAULT as u8
     } else {
         extension.rectangle_alignment
     };
@@ -80,10 +72,10 @@ pub(super) fn assess_rectangle_support(input: RectangleAssessmentInput<'_>) -> R
 
     if (!mode_allows_area(extension.flags) && !mode_is_fast(extension.flags))
         || !is_linear_frame_layout(&selected.display)
-        || !pixels_per_byte(selected.effective_color_scheme)
+        || !pixels_per_byte(selected.color_scheme)
             .is_some_and(|pixels| u16::from(alignment).is_multiple_of(pixels))
         || (mode_is_fast(extension.flags) && selected.mode.passes() != 1)
-        || selected.mode.lut_slot()[0] == NATIVE_LOAD_STATE
+        || selected.mode.lut_slot()[0] == wire::OD_DRIVE_NATIVE_LOAD_STATE as u8
     {
         return unsupported(false);
     }
@@ -93,11 +85,12 @@ pub(super) fn assess_rectangle_support(input: RectangleAssessmentInput<'_>) -> R
         let native_mode_valid = selected.mode.passes() == 1
             && selected.mode.seq_len() == 0
             && matches!(
-                selected.effective_color_scheme,
-                COLOR_SCHEME_MONO | COLOR_SCHEME_GRAY16
+                selected.color_scheme,
+                Some(wire::ColorScheme::Mono | wire::ColorScheme::Gray16)
             )
             && draw_waveform <= NATIVE_WAVEFORM_MAX
-            && (clear_waveform == NATIVE_WAVEFORM_NONE || clear_waveform <= NATIVE_WAVEFORM_MAX);
+            && (clear_waveform == wire::OD_DRIVE_NATIVE_NONE as u8
+                || clear_waveform <= NATIVE_WAVEFORM_MAX);
         return RectangleAssessment {
             support: if native_mode_valid {
                 RectangleModeSupport::Supported
@@ -108,7 +101,7 @@ pub(super) fn assess_rectangle_support(input: RectangleAssessmentInput<'_>) -> R
             sequence_has_window: false,
         };
     }
-    if mode_is_fast(extension.flags) && !is_single_plane_scheme(selected.effective_color_scheme) {
+    if mode_is_fast(extension.flags) && !is_single_plane_scheme(selected.color_scheme) {
         return unsupported(false);
     }
     let Some(sequence) = decoded_sequence.or_else(|| mode_sequence_features(&selected.mode)) else {
@@ -134,9 +127,9 @@ pub(super) fn assess_rectangle_support(input: RectangleAssessmentInput<'_>) -> R
             // Firmware treats 0/1 as a whole image, but window_drawable only
             // permits slice_of 1 for a full-panel window.
             1 => RectangleModeSupport::FullFrameOnly,
-            2 if is_two_plane_scheme(selected.effective_color_scheme)
+            2 if is_two_plane_scheme(selected.color_scheme)
                 || (mode_is_fast(extension.flags)
-                    && is_single_plane_scheme(selected.effective_color_scheme)) =>
+                    && is_single_plane_scheme(selected.color_scheme)) =>
             {
                 RectangleModeSupport::Supported
             }
@@ -162,30 +155,39 @@ fn is_linear_frame_layout(display: &DisplayConfigRef<'_>) -> bool {
         && display.reserved().iter().all(|&byte| byte == 0)
 }
 
-fn pixels_per_byte(scheme: u8) -> Option<u16> {
+fn pixels_per_byte(scheme: Option<wire::ColorScheme>) -> Option<u16> {
     match scheme {
-        COLOR_SCHEME_MONO | COLOR_SCHEME_BWR | COLOR_SCHEME_BWY | COLOR_SCHEME_GRAY4 => Some(8),
-        COLOR_SCHEME_BWRY | COLOR_SCHEME_BWRY16 => Some(4),
-        COLOR_SCHEME_BWGBRY | COLOR_SCHEME_GRAY16 | COLOR_SCHEME_SEVEN_COLOR => Some(2),
+        Some(
+            wire::ColorScheme::Mono
+            | wire::ColorScheme::Bwr
+            | wire::ColorScheme::Bwy
+            | wire::ColorScheme::Gray4,
+        ) => Some(8),
+        Some(wire::ColorScheme::Bwry | wire::ColorScheme::Bwry16) => Some(4),
+        Some(
+            wire::ColorScheme::Bwgbry | wire::ColorScheme::Gray16 | wire::ColorScheme::SevenColor,
+        ) => Some(2),
         _ => None,
     }
 }
 
-fn is_single_plane_scheme(scheme: u8) -> bool {
+fn is_single_plane_scheme(scheme: Option<wire::ColorScheme>) -> bool {
     matches!(
         scheme,
-        COLOR_SCHEME_MONO
-            | COLOR_SCHEME_BWRY
-            | COLOR_SCHEME_BWRY16
-            | COLOR_SCHEME_BWGBRY
-            | COLOR_SCHEME_GRAY16
-            | COLOR_SCHEME_SEVEN_COLOR
+        Some(
+            wire::ColorScheme::Mono
+                | wire::ColorScheme::Bwry
+                | wire::ColorScheme::Bwry16
+                | wire::ColorScheme::Bwgbry
+                | wire::ColorScheme::Gray16
+                | wire::ColorScheme::SevenColor
+        )
     )
 }
 
-fn is_two_plane_scheme(scheme: u8) -> bool {
+fn is_two_plane_scheme(scheme: Option<wire::ColorScheme>) -> bool {
     matches!(
         scheme,
-        COLOR_SCHEME_BWR | COLOR_SCHEME_BWY | COLOR_SCHEME_GRAY4
+        Some(wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4)
     )
 }

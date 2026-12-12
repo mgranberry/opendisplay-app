@@ -3,24 +3,11 @@
 use crate::compress::{RawDeflateDecoder, RawDeflateStatus};
 use crate::config::{display_mode_sequence, display_mode_stored_sequence, ConfigError};
 use crate::generated::tlv_schema::DisplayMode;
+use crate::generated::wire_constants as wire;
 
 use super::{ModeResolveError, MODE_SEQUENCE_OUTPUT_MAX};
 
 // DriveSeqEscape wire values from pinned upstream opendisplay_structs.h.
-const DRIVE_SEQ_ESCAPE_END: u8 = 0;
-const DRIVE_SEQ_ESCAPE_BUSY: u8 = 1;
-const DRIVE_SEQ_ESCAPE_SUBST: u8 = 2;
-const DRIVE_SEQ_ESCAPE_IMAGE: u8 = 3;
-const DRIVE_SEQ_ESCAPE_LUT: u8 = 4;
-const DRIVE_SEQ_ESCAPE_DELAY: u8 = 5;
-const DRIVE_SEQ_ESCAPE_SET_PIN: u8 = 6;
-const DRIVE_SEQ_ESCAPE_IMAGE_SLICE: u8 = 7;
-const DRIVE_SEQ_ESCAPE_CS_SELECT: u8 = 8;
-const DRIVE_SEQ_ESCAPE_READ_SCRATCH: u8 = 9;
-const DRIVE_SEQ_ESCAPE_WRITE_SCRATCH: u8 = 10;
-const DRIVE_SEQ_ESCAPE_LUT_SLICE: u8 = 11;
-const DRIVE_SEQ_ESCAPE_WINDOW: u8 = 12;
-const DRIVE_SEQ_ESCAPE_FILL: u8 = 13;
 const DRIVE_SEQ_WINDOW_MAX_COMMANDS: u8 = 32;
 const DRIVE_SEQ_SCRATCH_LEN: u8 = 16;
 const WINDOW_KIND_LITERAL: u8 = 0;
@@ -98,18 +85,22 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
             remaining = next;
             continue;
         }
-        let Some((&escape, args)) = remaining.get(1..).and_then(|bytes| bytes.split_first()) else {
+        let Some((&escape_byte, args)) = remaining.get(1..).and_then(|bytes| bytes.split_first())
+        else {
+            return invalid_sequence_features();
+        };
+        let Ok(escape) = wire::DriveSeqEscape::try_from(u32::from(escape_byte)) else {
             return invalid_sequence_features();
         };
         let consumed = match escape {
-            DRIVE_SEQ_ESCAPE_END => return features,
-            DRIVE_SEQ_ESCAPE_BUSY | DRIVE_SEQ_ESCAPE_LUT => 2,
-            DRIVE_SEQ_ESCAPE_IMAGE => {
+            wire::DriveSeqEscape::End => return features,
+            wire::DriveSeqEscape::Busy | wire::DriveSeqEscape::Lut => 2,
+            wire::DriveSeqEscape::Image => {
                 features.has_image = true;
                 features.window_precedes_image |= features.has_window;
                 2
             }
-            DRIVE_SEQ_ESCAPE_SUBST => {
+            wire::DriveSeqEscape::Subst => {
                 let Some(&count) = args.first() else {
                     return invalid_sequence_features();
                 };
@@ -118,8 +109,8 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                 }
                 3 + usize::from(count) * 2
             }
-            DRIVE_SEQ_ESCAPE_DELAY => 4,
-            DRIVE_SEQ_ESCAPE_SET_PIN => {
+            wire::DriveSeqEscape::Delay => 4,
+            wire::DriveSeqEscape::SetPin => {
                 let Some(&value) = args.get(1) else {
                     return invalid_sequence_features();
                 };
@@ -128,7 +119,7 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                 }
                 4
             }
-            DRIVE_SEQ_ESCAPE_READ_SCRATCH => {
+            wire::DriveSeqEscape::ReadScratch => {
                 let Some(&length) = args.get(1) else {
                     return invalid_sequence_features();
                 };
@@ -137,7 +128,7 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                 }
                 4
             }
-            DRIVE_SEQ_ESCAPE_IMAGE_SLICE => {
+            wire::DriveSeqEscape::ImageSlice => {
                 let (Some(&slice), Some(&slice_of)) = (args.first(), args.get(1)) else {
                     return invalid_sequence_features();
                 };
@@ -149,7 +140,7 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                 features.image_slice_of = features.image_slice_of.max(slice_of);
                 4
             }
-            DRIVE_SEQ_ESCAPE_CS_SELECT => {
+            wire::DriveSeqEscape::CsSelect => {
                 let Some(&select) = args.first() else {
                     return invalid_sequence_features();
                 };
@@ -159,7 +150,7 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                 features.selects_second_cs |= select == 1;
                 3
             }
-            DRIVE_SEQ_ESCAPE_WRITE_SCRATCH => {
+            wire::DriveSeqEscape::WriteScratch => {
                 let (Some(&offset), Some(&length)) = (args.get(1), args.get(2)) else {
                     return invalid_sequence_features();
                 };
@@ -168,8 +159,8 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                 }
                 5
             }
-            DRIVE_SEQ_ESCAPE_LUT_SLICE => 6,
-            DRIVE_SEQ_ESCAPE_WINDOW => {
+            wire::DriveSeqEscape::LutSlice => 6,
+            wire::DriveSeqEscape::Window => {
                 let Some(&count) = args.first() else {
                     return invalid_sequence_features();
                 };
@@ -202,7 +193,7 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                 features.has_window = true;
                 needed
             }
-            DRIVE_SEQ_ESCAPE_FILL => {
+            wire::DriveSeqEscape::Fill => {
                 let Some(&format) = args.get(2) else {
                     return invalid_sequence_features();
                 };
@@ -210,9 +201,6 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                     return invalid_sequence_features();
                 }
                 5
-            }
-            _ => {
-                return invalid_sequence_features();
             }
         };
         let Some(next) = remaining.get(consumed..) else {

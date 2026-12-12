@@ -4,31 +4,16 @@ use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::WireWriter;
 
-const CMD_DIRECT_START: u16 = wire::CMD_DIRECT_WRITE_START as u16;
-const CMD_DIRECT_DATA: u16 = wire::CMD_DIRECT_WRITE_DATA as u16;
-const CMD_DIRECT_END: u16 = wire::CMD_DIRECT_WRITE_END as u16;
-const CMD_PARTIAL_START: u16 = wire::CMD_PARTIAL_WRITE_START as u16;
 const OPCODE_LEN: usize = size_of::<u16>();
 const COMPRESSED_START_PREFIX_LEN: usize = size_of::<u32>();
 const PARTIAL_START_PREFIX_LEN: usize =
     size_of::<u8>() + 2 * size_of::<u32>() + 4 * size_of::<u16>();
-const MAX_START_PLAINTEXT: usize = wire::CONFIG_CHUNK_SIZE as usize;
 const MAX_START_ENCRYPTED: usize = 154;
 const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
 // Pinned protocol header CMD_DIRECT_WRITE_DATA payload ceilings.
 const MAX_DIRECT_DATA_UNENCRYPTED: usize = 230;
 const MAX_DIRECT_DATA_ENCRYPTED: usize = 154;
 pub(crate) const PARTIAL_PIXEL_ALIGNMENT: u16 = 8;
-const START_REFUSAL_CLAIM_MODE: u8 = wire::OD_GATE_CLAIM_MODE as u8;
-const START_REFUSAL_NEEDS_MIGRATION: u8 = wire::OD_ERR_NEEDS_MIGRATION as u8;
-const START_REFUSAL_PANEL_BUSY: u8 = wire::OD_ERR_PANEL_BUSY as u8;
-
-const OD_ERR_PARTIAL_ETAG_MISMATCH: u8 = wire::OD_ERR_PARTIAL_ETAG_MISMATCH as u8;
-const OD_ERR_PARTIAL_RECT_OOB: u8 = wire::OD_ERR_PARTIAL_RECT_OOB as u8;
-const OD_ERR_PARTIAL_RECT_ALIGN: u8 = wire::OD_ERR_PARTIAL_RECT_ALIGN as u8;
-const OD_ERR_PARTIAL_FLAGS: u8 = wire::OD_ERR_PARTIAL_FLAGS as u8;
-const OD_ERR_PARTIAL_STREAM: u8 = wire::OD_ERR_PARTIAL_STREAM as u8;
-const OD_ERR_PARTIAL_UNSUPPORTED: u8 = wire::OD_ERR_PARTIAL_UNSUPPORTED as u8;
 
 /// Device capabilities used to route an image transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +43,7 @@ pub enum DirectSecurity {
 impl DirectSecurity {
     pub const fn max_start_payload(self) -> usize {
         match self {
-            Self::Plaintext => MAX_START_PLAINTEXT,
+            Self::Plaintext => wire::CONFIG_CHUNK_SIZE as usize,
             Self::Encrypted => MAX_START_ENCRYPTED,
         }
     }
@@ -123,14 +108,14 @@ pub enum PartialNack {
 
 impl PartialNack {
     pub const fn from_wire(code: u8) -> Self {
-        match code {
-            OD_ERR_PARTIAL_ETAG_MISMATCH => Self::EtagMismatch,
-            OD_ERR_PARTIAL_RECT_OOB => Self::RectOob,
-            OD_ERR_PARTIAL_RECT_ALIGN => Self::RectAlign,
-            OD_ERR_PARTIAL_FLAGS => Self::Flags,
-            OD_ERR_PARTIAL_STREAM => Self::Stream,
-            OD_ERR_PARTIAL_UNSUPPORTED => Self::Unsupported,
-            other => Self::Other(other),
+        match code as u32 {
+            wire::OD_ERR_PARTIAL_ETAG_MISMATCH => Self::EtagMismatch,
+            wire::OD_ERR_PARTIAL_RECT_OOB => Self::RectOob,
+            wire::OD_ERR_PARTIAL_RECT_ALIGN => Self::RectAlign,
+            wire::OD_ERR_PARTIAL_FLAGS => Self::Flags,
+            wire::OD_ERR_PARTIAL_STREAM => Self::Stream,
+            wire::OD_ERR_PARTIAL_UNSUPPORTED => Self::Unsupported,
+            other => Self::Other(other as u8),
         }
     }
 }
@@ -285,13 +270,13 @@ impl DirectTransfer {
             StartFormat::Bare
         };
         let lengths = format.lengths(initial_zlib.len())?;
-        if lengths.payload > MAX_START_PLAINTEXT {
+        if lengths.payload > wire::CONFIG_CHUNK_SIZE as usize {
             return Err(DirectError::StartTooLarge);
         }
         let needed = lengths.frame;
         let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(CMD_DIRECT_START)
+        w.u16_be(wire::CMD_DIRECT_WRITE_START as u16)
             .map_err(|_| DirectError::BufferTooShort)?;
         if let Some(size) = uncompressed_size {
             w.u32_le(size).map_err(|_| DirectError::BufferTooShort)?;
@@ -325,13 +310,13 @@ impl DirectTransfer {
             return Err(DirectError::InvalidPartial);
         }
         let lengths = StartFormat::Partial.lengths(initial_stream.len())?;
-        if lengths.payload > MAX_START_PLAINTEXT {
+        if lengths.payload > wire::CONFIG_CHUNK_SIZE as usize {
             return Err(DirectError::StartTooLarge);
         }
         let needed = lengths.frame;
         let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(CMD_PARTIAL_START)
+        w.u16_be(wire::CMD_PARTIAL_WRITE_START as u16)
             .map_err(|_| DirectError::BufferTooShort)?;
         w.u8(partial.flags)
             .map_err(|_| DirectError::BufferTooShort)?;
@@ -381,7 +366,7 @@ impl DirectTransfer {
             .ok_or(DirectError::BufferTooShort)?;
         let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(CMD_DIRECT_DATA)
+        w.u16_be(wire::CMD_DIRECT_WRITE_DATA as u16)
             .map_err(|_| DirectError::BufferTooShort)?;
         w.write(chunk).map_err(|_| DirectError::BufferTooShort)?;
         Ok(needed)
@@ -400,7 +385,7 @@ impl DirectTransfer {
         let needed = if new_etag.is_some() { 7 } else { 3 };
         let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(CMD_DIRECT_END)
+        w.u16_be(wire::CMD_DIRECT_WRITE_END as u16)
             .map_err(|_| DirectError::BufferTooShort)?;
         w.u8(refresh as u8)
             .map_err(|_| DirectError::BufferTooShort)?;
@@ -421,7 +406,7 @@ impl DirectTransfer {
         }
         let slot = out.get_mut(..2).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(CMD_DIRECT_END)
+        w.u16_be(wire::CMD_DIRECT_WRITE_END as u16)
             .map_err(|_| DirectError::BufferTooShort)?;
         self.phase = Phase::WaitEnd;
         Ok(2)
@@ -444,9 +429,9 @@ impl DirectTransfer {
             return Ok(DirectEvent::CompressionRefused);
         }
         let expected = if self.is_partial {
-            CMD_PARTIAL_START
+            wire::CMD_PARTIAL_WRITE_START as u16
         } else {
-            CMD_DIRECT_START
+            wire::CMD_DIRECT_WRITE_START as u16
         };
         let resp =
             ResponseDecoder::decode(wire::CommandOpcode(expected), SessionPhase::Reply, frame)?;
@@ -467,10 +452,10 @@ impl DirectTransfer {
                 } else if self.compressed_start {
                     let reason = data.first().copied().unwrap_or(0);
                     if matches!(
-                        reason,
-                        START_REFUSAL_CLAIM_MODE
-                            | START_REFUSAL_NEEDS_MIGRATION
-                            | START_REFUSAL_PANEL_BUSY
+                        u32::from(reason),
+                        wire::OD_GATE_CLAIM_MODE
+                            | wire::OD_ERR_NEEDS_MIGRATION
+                            | wire::OD_ERR_PANEL_BUSY
                     ) {
                         Err(DirectError::StartRejected)
                     } else {
@@ -497,7 +482,7 @@ impl DirectTransfer {
 
     fn handle_data_reply(&mut self, frame: &[u8]) -> Result<DirectEvent, DirectError> {
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(CMD_DIRECT_DATA),
+            wire::CommandOpcode(wire::CMD_DIRECT_WRITE_DATA as u16),
             SessionPhase::Reply,
             frame,
         )?;
@@ -521,7 +506,7 @@ impl DirectTransfer {
 
     fn handle_end_reply(&mut self, frame: &[u8]) -> Result<DirectEvent, DirectError> {
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(CMD_DIRECT_END),
+            wire::CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16),
             SessionPhase::Reply,
             frame,
         )?;
@@ -551,7 +536,7 @@ impl DirectTransfer {
 
     fn handle_refresh_reply(&mut self, frame: &[u8]) -> Result<DirectEvent, DirectError> {
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(CMD_DIRECT_END),
+            wire::CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16),
             SessionPhase::Refresh,
             frame,
         )?;

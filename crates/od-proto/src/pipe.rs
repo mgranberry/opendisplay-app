@@ -5,24 +5,7 @@ use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow};
 use crate::wire::{WireReader, WireWriter};
 
-const PIPE_CMD_START: u16 = wire::CMD_PIPE_WRITE_START as u16;
-const PIPE_CMD_DATA: u16 = wire::CMD_PIPE_WRITE_DATA as u16;
-const PIPE_CMD_END: u16 = wire::CMD_PIPE_WRITE_END as u16;
-
-const PIPE_START_ERR_BAD_HEADER: u8 = wire::OD_ERR_PIPE_START_BAD_HEADER as u8;
-const PIPE_START_ERR_UNKNOWN_FLAG: u8 = wire::OD_ERR_PIPE_START_UNKNOWN_FLAG as u8;
-const PIPE_START_ERR_SIZE_MISMATCH: u8 = wire::OD_ERR_PIPE_START_SIZE_MISMATCH as u8;
-const PIPE_START_ERR_ETAG_MISMATCH: u8 = wire::OD_ERR_PIPE_START_ETAG_MISMATCH as u8;
-const PIPE_START_ERR_PARTIAL_UNSUPPORTED: u8 = wire::OD_ERR_PIPE_START_PARTIAL_UNSUPPORTED as u8;
-const PIPE_START_ERR_RECT_INVALID: u8 = wire::OD_ERR_PIPE_START_RECT_INVALID as u8;
-const PIPE_START_ERR_NEEDS_MIGRATION: u8 = wire::OD_ERR_NEEDS_MIGRATION as u8;
-const PIPE_START_ERR_PANEL_BUSY: u8 = wire::OD_ERR_PANEL_BUSY as u8;
-
 const PIPE_MIN_WINDOW: u8 = 1;
-const PIPE_MAX_WINDOW: u8 = wire::PIPE_ACK_MASK_BITS as u8;
-const PIPE_VERSION: u8 = wire::PIPE_VERSION as u8;
-const PIPE_MAX_FRAME: u16 = wire::PIPE_MAX_FRAME as u16;
-const PIPE_FRAME_OVERHEAD: u16 = wire::PIPE_FRAME_OVERHEAD as u16;
 // CMD_PIPE_WRITE_START has a 10-byte body and an optional 12-byte partial extension.
 pub(crate) const PIPE_START_FRAME_LEN: usize = 12;
 pub(crate) const PIPE_PARTIAL_EXTENSION_LEN: usize = 12;
@@ -117,16 +100,16 @@ pub enum PipeDisposition {
 
 impl PipeStartNack {
     pub const fn from_wire(code: u8) -> Self {
-        match code {
-            PIPE_START_ERR_BAD_HEADER => Self::BadHeader,
-            PIPE_START_ERR_UNKNOWN_FLAG => Self::UnknownFlag,
-            PIPE_START_ERR_SIZE_MISMATCH => Self::SizeMismatch,
-            PIPE_START_ERR_ETAG_MISMATCH => Self::EtagMismatch,
-            PIPE_START_ERR_PARTIAL_UNSUPPORTED => Self::PartialUnsupported,
-            PIPE_START_ERR_RECT_INVALID => Self::RectInvalid,
-            PIPE_START_ERR_NEEDS_MIGRATION => Self::NeedsMigration,
-            PIPE_START_ERR_PANEL_BUSY => Self::PanelBusy,
-            other => Self::Other(other),
+        match code as u32 {
+            wire::OD_ERR_PIPE_START_BAD_HEADER => Self::BadHeader,
+            wire::OD_ERR_PIPE_START_UNKNOWN_FLAG => Self::UnknownFlag,
+            wire::OD_ERR_PIPE_START_SIZE_MISMATCH => Self::SizeMismatch,
+            wire::OD_ERR_PIPE_START_ETAG_MISMATCH => Self::EtagMismatch,
+            wire::OD_ERR_PIPE_START_PARTIAL_UNSUPPORTED => Self::PartialUnsupported,
+            wire::OD_ERR_PIPE_START_RECT_INVALID => Self::RectInvalid,
+            wire::OD_ERR_NEEDS_MIGRATION => Self::NeedsMigration,
+            wire::OD_ERR_PANEL_BUSY => Self::PanelBusy,
+            other => Self::Other(other as u8),
         }
     }
 
@@ -287,10 +270,10 @@ impl PipeTransfer {
     pub fn start(&mut self, config: PipeStartConfig, out: &mut [u8]) -> Result<usize, PipeError> {
         if config.total_size == 0
             || config.flags & !((wire::PIPE_FLAG_COMPRESSED | wire::PIPE_FLAG_PARTIAL) as u8) != 0
-            || !(PIPE_MIN_WINDOW..=PIPE_MAX_WINDOW).contains(&config.req_window)
-            || !(PIPE_MIN_WINDOW..=PIPE_MAX_WINDOW).contains(&config.req_ack_every)
-            || config.client_max_frame <= PIPE_FRAME_OVERHEAD
-            || config.client_max_frame > PIPE_MAX_FRAME
+            || !(PIPE_MIN_WINDOW..=wire::PIPE_ACK_MASK_BITS as u8).contains(&config.req_window)
+            || !(PIPE_MIN_WINDOW..=wire::PIPE_ACK_MASK_BITS as u8).contains(&config.req_ack_every)
+            || config.client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
+            || config.client_max_frame > wire::PIPE_MAX_FRAME as u16
         {
             return Err(PipeError::InvalidConfig);
         }
@@ -311,9 +294,10 @@ impl PipeTransfer {
             };
         let slot = out.get_mut(..needed).ok_or(PipeError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(PIPE_CMD_START)
+        w.u16_be(wire::CMD_PIPE_WRITE_START as u16)
             .map_err(|_| PipeError::BufferTooShort)?;
-        w.u8(PIPE_VERSION).map_err(|_| PipeError::BufferTooShort)?;
+        w.u8(wire::PIPE_VERSION as u8)
+            .map_err(|_| PipeError::BufferTooShort)?;
         w.u8(config.flags).map_err(|_| PipeError::BufferTooShort)?;
         w.u8(config.req_window)
             .map_err(|_| PipeError::BufferTooShort)?;
@@ -376,7 +360,7 @@ impl PipeTransfer {
         self.in_flight += 1;
         self.uncompressed_bytes_queued = next_uncompressed_bytes;
         let mut w = WireWriter::new(slot);
-        w.u16_be(PIPE_CMD_DATA)
+        w.u16_be(wire::CMD_PIPE_WRITE_DATA as u16)
             .map_err(|_| PipeError::BufferTooShort)?;
         w.u8(idx.sequence())
             .map_err(|_| PipeError::BufferTooShort)?;
@@ -407,7 +391,7 @@ impl PipeTransfer {
         let needed = 3 + payload.len();
         let slot = out.get_mut(..needed).ok_or(PipeError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(PIPE_CMD_DATA)
+        w.u16_be(wire::CMD_PIPE_WRITE_DATA as u16)
             .map_err(|_| PipeError::BufferTooShort)?;
         w.u8(idx.sequence())
             .map_err(|_| PipeError::BufferTooShort)?;
@@ -444,7 +428,7 @@ impl PipeTransfer {
         let needed = if new_etag.is_some() { 7 } else { 3 };
         let slot = out.get_mut(..needed).ok_or(PipeError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(PIPE_CMD_END)
+        w.u16_be(wire::CMD_PIPE_WRITE_END as u16)
             .map_err(|_| PipeError::BufferTooShort)?;
         w.u8(refresh as u8).map_err(|_| PipeError::BufferTooShort)?;
         if let Some(etag) = new_etag {
@@ -459,7 +443,9 @@ impl PipeTransfer {
     pub fn handle_frame(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
         // Firmware_Unified completes an uncompressed full transfer as soon as
         // total_size bytes arrive, then emits END ACK without an END command.
-        if self.accepts_automatic_end() && frame == [wire::RESP_ACK as u8, PIPE_CMD_END as u8] {
+        if self.accepts_automatic_end()
+            && frame == [wire::RESP_ACK as u8, wire::CMD_PIPE_WRITE_END as u8]
+        {
             self.in_flight = 0;
             self.pending_etag = None;
             self.phase = Phase::WaitRefresh;
@@ -476,7 +462,7 @@ impl PipeTransfer {
 
     fn handle_start_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(PIPE_CMD_START),
+            wire::CommandOpcode(wire::CMD_PIPE_WRITE_START as u16),
             SessionPhase::Reply,
             frame,
         )?;
@@ -488,7 +474,7 @@ impl PipeTransfer {
                 let max_ack_every = r.u8().map_err(|_| PipeError::UnexpectedResponse)?;
                 let max_frame = r.u16_le().map_err(|_| PipeError::UnexpectedResponse)?;
                 let resp_flags = r.u8().map_err(|_| PipeError::UnexpectedResponse)?;
-                if !r.remaining().is_empty() || version != PIPE_VERSION {
+                if !r.remaining().is_empty() || version != wire::PIPE_VERSION as u8 {
                     self.phase = Phase::Failed;
                     return Err(PipeError::UnexpectedResponse);
                 }
@@ -505,14 +491,18 @@ impl PipeTransfer {
                 let effective_window = req
                     .req_window
                     .min(max_window)
-                    .clamp(PIPE_MIN_WINDOW, PIPE_MAX_WINDOW);
+                    .clamp(PIPE_MIN_WINDOW, wire::PIPE_ACK_MASK_BITS as u8);
                 let effective_ack_every = req
                     .req_ack_every
                     .min(max_ack_every)
                     .clamp(PIPE_MIN_WINDOW, effective_window);
-                let effective_max_frame = req.client_max_frame.min(max_frame).min(PIPE_MAX_FRAME);
-                let effective_payload_cap =
-                    usize::from(effective_max_frame.saturating_sub(PIPE_FRAME_OVERHEAD));
+                let effective_max_frame = req
+                    .client_max_frame
+                    .min(max_frame)
+                    .min(wire::PIPE_MAX_FRAME as u16);
+                let effective_payload_cap = usize::from(
+                    effective_max_frame.saturating_sub(wire::PIPE_FRAME_OVERHEAD as u16),
+                );
                 if effective_payload_cap == 0 {
                     self.phase = Phase::Failed;
                     return Err(PipeError::InvalidConfig);
@@ -581,7 +571,7 @@ impl PipeTransfer {
 
     fn handle_data_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(PIPE_CMD_DATA),
+            wire::CommandOpcode(wire::CMD_PIPE_WRITE_DATA as u16),
             SessionPhase::Reply,
             frame,
         )?;
@@ -607,7 +597,7 @@ impl PipeTransfer {
     fn handle_end_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
         // A tail-flush DATA SACK can arrive before the END ACK.
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(PIPE_CMD_END),
+            wire::CommandOpcode(wire::CMD_PIPE_WRITE_END as u16),
             SessionPhase::PipeEnd,
             frame,
         )?;
@@ -638,7 +628,7 @@ impl PipeTransfer {
 
     fn handle_refresh_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(PIPE_CMD_END),
+            wire::CommandOpcode(wire::CMD_PIPE_WRITE_END as u16),
             SessionPhase::Refresh,
             frame,
         )?;

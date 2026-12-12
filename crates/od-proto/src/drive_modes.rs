@@ -3,6 +3,7 @@
 use crate::compress::RawDeflateDecoder;
 use crate::config::{ConfigError, FlexEnvelope};
 use crate::generated::tlv_schema::DisplayMode;
+use crate::generated::wire_constants as wire;
 
 mod config;
 mod partial;
@@ -13,24 +14,6 @@ pub use partial::{DriveModeError, InvalidationReason, PartialOutcome, PartialRec
 use rectangle::{assess_rectangle_support, configured_mode, RectangleAssessmentInput};
 use sequence::inflate_mode_sequence;
 
-// Values are pinned from upstream opendisplay_structs.h (PartialUpdateSupport,
-// ColorScheme and DriveModeFlags). The TLV IDs and all field offsets come from
-// the generated schema views below.
-const PARTIAL_UPDATE_NONE: u8 = 0;
-const PARTIAL_UPDATE_SUPPORTED: u8 = 1;
-const PARTIAL_UPDATE_FULL_FRAME: u8 = 2;
-const COLOR_SCHEME_MONO: u8 = 0;
-const COLOR_SCHEME_BWRY16: u8 = 10;
-const COLOR_SCHEME_BWR: u8 = 1;
-const COLOR_SCHEME_BWY: u8 = 2;
-const COLOR_SCHEME_BWRY: u8 = 3;
-const COLOR_SCHEME_BWGBRY: u8 = 4;
-const COLOR_SCHEME_GRAY4: u8 = 5;
-const COLOR_SCHEME_GRAY16: u8 = 6;
-const COLOR_SCHEME_SEVEN_COLOR: u8 = 7;
-const COLOR_SCHEME_INHERIT: u8 = 0xff;
-const MODE_FLAG_AREA: u8 = 1 << 1;
-const MODE_FLAG_FAST: u8 = 1 << 2;
 pub const MODE_SEQUENCE_OUTPUT_MAX: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,24 +201,21 @@ impl DriveModeCapabilities {
     ) -> Result<Self, ConfigError> {
         let context = display_context(envelope, instance_number)?;
         let display = context.display;
-        let partial_support = display.partial_update_support();
-        if !matches!(
-            partial_support,
-            PARTIAL_UPDATE_NONE | PARTIAL_UPDATE_SUPPORTED | PARTIAL_UPDATE_FULL_FRAME
-        ) {
-            return Err(ConfigError::InvalidBody);
-        }
+        let partial_support =
+            wire::PartialUpdateSupport::try_from(u32::from(display.partial_update_support()))
+                .map_err(|_| ConfigError::InvalidBody)?;
 
         let mut result = Self {
             supports_fast_mono: false,
             supports_colour16: false,
             supports_rectangle: false,
             supports_hold_code: false,
-            supports_partial_update: partial_support != PARTIAL_UPDATE_NONE,
-            is_1bpp: display.color_scheme() == COLOR_SCHEME_MONO,
+            supports_partial_update: partial_support != wire::PartialUpdateSupport::None,
+            is_1bpp: wire::ColorScheme::try_from(u32::from(display.color_scheme())).ok()
+                == Some(wire::ColorScheme::Mono),
             width: display.pixel_width(),
             height: display.pixel_height(),
-            partial_requires_full_frame: partial_support == PARTIAL_UPDATE_FULL_FRAME,
+            partial_requires_full_frame: partial_support == wire::PartialUpdateSupport::FullFrame,
         };
 
         for item in envelope.tlvs().iter_of::<DisplayMode<'_>>() {
@@ -245,9 +225,9 @@ impl DriveModeCapabilities {
             }
             let selected = ModeSelection::new(context, mode);
             let extension = mode_extension(&mode);
-            result.supports_fast_mono |= selected.effective_color_scheme == COLOR_SCHEME_MONO
+            result.supports_fast_mono |= selected.color_scheme == Some(wire::ColorScheme::Mono)
                 && (mode_is_fast(extension.flags) || is_named_fast_mode(mode.mode_name()));
-            result.supports_colour16 |= selected.effective_color_scheme == COLOR_SCHEME_BWRY16;
+            result.supports_colour16 |= selected.color_scheme == Some(wire::ColorScheme::Bwry16);
             let assessment = assess_rectangle_support(RectangleAssessmentInput {
                 selected,
                 extension,

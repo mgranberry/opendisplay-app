@@ -1,45 +1,41 @@
 //! Color scheme metadata and palette-to-plane code mappings.
 
+use od_proto::generated::wire_constants as wire;
+
 // Values follow OD_COLOR_SCHEME_* in the pinned
 // `upstream/opendisplay-protocol/src/opendisplay_structs.h` enum.
 pub(crate) const GRAY4_DEFAULT_CODE_MAP: [u8; 4] = [3, 1, 2, 0];
-
-const DISPLAY_SCHEME_MONO: u8 = 0;
-const DISPLAY_SCHEME_BWR: u8 = 1;
-const DISPLAY_SCHEME_BWY: u8 = 2;
-const DISPLAY_SCHEME_BWRY: u8 = 3;
-const DISPLAY_SCHEME_BWGBRY: u8 = 4;
-const DISPLAY_SCHEME_GRAY4: u8 = 5;
-const DISPLAY_SCHEME_GRAY16: u8 = 6;
-const DISPLAY_SCHEME_SEVEN_COLOR: u8 = 7;
 
 /// Pixel packing used by the supported OpenDisplay panel color schemes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum ColorScheme {
-    Mono1Bpp = 0,
-    BwrDualPlane = 1,
-    BwyDualPlane = 2,
-    Bwry2Bpp = 3,
-    Spectra6Nibble = 4,
-    Gray4Bpp2 = 5,
-    Gray16Bpp4 = 6,
-    SevenColor = 7,
+    Mono1Bpp = wire::ColorScheme::Mono as u8,
+    BwrDualPlane = wire::ColorScheme::Bwr as u8,
+    BwyDualPlane = wire::ColorScheme::Bwy as u8,
+    Bwry2Bpp = wire::ColorScheme::Bwry as u8,
+    Spectra6Nibble = wire::ColorScheme::Bwgbry as u8,
+    Gray4Bpp2 = wire::ColorScheme::Gray4 as u8,
+    Gray16Bpp4 = wire::ColorScheme::Gray16 as u8,
+    SevenColor = wire::ColorScheme::SevenColor as u8,
 }
 
 impl ColorScheme {
     /// Resolve a DisplayConfig `color_scheme` value supported by this packer.
     /// Mode-only schemes such as BWRY16 (10) need calibration and pass selection.
     pub const fn from_display_config(value: u8) -> Option<Self> {
-        match value {
-            DISPLAY_SCHEME_MONO => Some(Self::Mono1Bpp),
-            DISPLAY_SCHEME_BWR => Some(Self::BwrDualPlane),
-            DISPLAY_SCHEME_BWY => Some(Self::BwyDualPlane),
-            DISPLAY_SCHEME_BWRY => Some(Self::Bwry2Bpp),
-            DISPLAY_SCHEME_BWGBRY => Some(Self::Spectra6Nibble),
-            DISPLAY_SCHEME_GRAY4 => Some(Self::Gray4Bpp2),
-            DISPLAY_SCHEME_GRAY16 => Some(Self::Gray16Bpp4),
-            DISPLAY_SCHEME_SEVEN_COLOR => Some(Self::SevenColor),
+        let Some(scheme) = wire::ColorScheme::from_wire(value as u32) else {
+            return None;
+        };
+        match scheme {
+            wire::ColorScheme::Mono => Some(Self::Mono1Bpp),
+            wire::ColorScheme::Bwr => Some(Self::BwrDualPlane),
+            wire::ColorScheme::Bwy => Some(Self::BwyDualPlane),
+            wire::ColorScheme::Bwry => Some(Self::Bwry2Bpp),
+            wire::ColorScheme::Bwgbry => Some(Self::Spectra6Nibble),
+            wire::ColorScheme::Gray4 => Some(Self::Gray4Bpp2),
+            wire::ColorScheme::Gray16 => Some(Self::Gray16Bpp4),
+            wire::ColorScheme::SevenColor => Some(Self::SevenColor),
             _ => None,
         }
     }

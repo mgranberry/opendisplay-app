@@ -7,20 +7,11 @@ use od_proto::{
 
 use crate::scheme::{spectra6_panel_code, GRAY4_DEFAULT_CODE_MAP};
 use crate::{resolve_layout, ColorScheme, FrameLayout, FrameLayoutError};
+use od_proto::generated::wire_constants as wire;
 
 // Values follow DisplayMode.color_scheme in the pinned upstream structs header.
 const COLOR_SCHEME_INHERIT: u8 = 0xff;
-const COLOR_SCHEME_BWRY16: u8 = 10;
-const CAL_FLAG_CODES_3BIT: u8 = 1 << 1;
-const CAL_FLAG_CODES_4BIT: u8 = 1 << 2;
-const CAL_FLAG_MEASURED: u8 = 1 << 0;
-const CAL_FLAG_ABS_WHITE: u8 = 1 << 3;
-const CAL_FLAG_KNOWN_MASK: u8 =
-    CAL_FLAG_MEASURED | CAL_FLAG_CODES_3BIT | CAL_FLAG_CODES_4BIT | CAL_FLAG_ABS_WHITE;
 const MAX_MODE_PASSES: u8 = 8;
-const PANEL_FLAG_GRAY4_MAP: u8 = 1 << 2;
-const PANEL_IC_GRAY4_OLD_MAP_A: u16 = 0x0028;
-const PANEL_IC_GRAY4_OLD_MAP_B: u16 = 0x0048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorProfileError {
@@ -118,17 +109,19 @@ impl<'a> ColorProfile<'a> {
         } else {
             mode.color_scheme()
         };
+        let wire_scheme_type = wire::ColorScheme::from_wire(u32::from(wire_scheme));
+        let is_bwry16 = wire_scheme_type == Some(wire::ColorScheme::Bwry16);
 
         // BWRY16 only describes a multi-pass mode. The Python reference routes
         // one-pass modes through ordinary ColorScheme resolution, where 10 is
         // intentionally unsupported.
-        if wire_scheme == COLOR_SCHEME_BWRY16 && mode.passes() == 1 {
+        if is_bwry16 && mode.passes() == 1 {
             return Err(ColorProfileError::UnsupportedScheme(wire_scheme));
         }
 
         // BWRY16 is mode-only. Its pass images use the panel's BWRY packing;
         // the 16-entry palette and per-pass panel codes come from 0xB0.
-        let (frame_scheme, required_code_bits) = if wire_scheme == COLOR_SCHEME_BWRY16 {
+        let (frame_scheme, required_code_bits) = if is_bwry16 {
             if panel_scheme != ColorScheme::Bwry2Bpp {
                 return Err(ColorProfileError::UnsupportedScheme(wire_scheme));
             }
@@ -152,12 +145,12 @@ impl<'a> ColorProfile<'a> {
         let panel_code_map = match frame_scheme {
             ColorScheme::Bwry2Bpp => panel.map(|panel| *panel.code_map()),
             ColorScheme::Gray4Bpp2 => match panel {
-                Some(panel) if panel.panel_flags() & PANEL_FLAG_GRAY4_MAP != 0 => {
+                Some(panel) if panel.panel_flags() & wire::OD_PANEL_FLAG_GRAY4_MAP as u8 != 0 => {
                     Some(*panel.code_map())
                 }
                 _ if matches!(
-                    display.panel_ic_type(),
-                    PANEL_IC_GRAY4_OLD_MAP_A | PANEL_IC_GRAY4_OLD_MAP_B
+                    wire::PanelIC::from_wire(u32::from(display.panel_ic_type())),
+                    Some(wire::PanelIC::Ep426800x4804gray | wire::PanelIC::Ep368792x5284gray)
                 ) =>
                 {
                     Some([3, 2, 1, 0])
@@ -184,11 +177,17 @@ impl<'a> ColorProfile<'a> {
         let calibration = match calibration {
             Some(record) => {
                 let flags = record.cal_flags();
-                if flags & !CAL_FLAG_KNOWN_MASK != 0 {
+                if flags
+                    & !(wire::OD_DRIVE_CAL_FLAG_MEASURED as u8
+                        | wire::OD_DRIVE_CAL_FLAG_CODES_3BIT as u8
+                        | wire::OD_DRIVE_CAL_FLAG_CODES_4BIT as u8
+                        | wire::OD_DRIVE_CAL_FLAG_ABS_WHITE as u8)
+                    != 0
+                {
                     return Err(ColorProfileError::InvalidCalibration);
                 }
-                let three_bit = flags & CAL_FLAG_CODES_3BIT != 0;
-                let four_bit = flags & CAL_FLAG_CODES_4BIT != 0;
+                let three_bit = flags & wire::OD_DRIVE_CAL_FLAG_CODES_3BIT as u8 != 0;
+                let four_bit = flags & wire::OD_DRIVE_CAL_FLAG_CODES_4BIT as u8 != 0;
                 if three_bit && four_bit {
                     if mode.passes() > 1 {
                         return Err(ColorProfileError::InvalidCalibration);
@@ -203,16 +202,17 @@ impl<'a> ColorProfile<'a> {
                         2
                     };
                     if mode.passes() > 1 {
-                        let valid_multipass = (wire_scheme == COLOR_SCHEME_BWRY16
-                            && required_code_bits == Some(2)
-                            && code_bits == 2)
-                            || (frame_scheme == ColorScheme::Spectra6Nibble && code_bits == 3);
+                        let valid_multipass =
+                            (is_bwry16 && required_code_bits == Some(2) && code_bits == 2)
+                                || (frame_scheme == ColorScheme::Spectra6Nibble && code_bits == 3);
                         if !valid_multipass || mode.passes() > 16 / code_bits {
                             return Err(ColorProfileError::InvalidCalibration);
                         }
                     }
                     let absolute_white_lab_x100 = record.absolute_white_lab_x100();
-                    if flags & CAL_FLAG_ABS_WHITE != 0 && absolute_white_lab_x100.is_none() {
+                    if flags & wire::OD_DRIVE_CAL_FLAG_ABS_WHITE as u8 != 0
+                        && absolute_white_lab_x100.is_none()
+                    {
                         return Err(ColorProfileError::InvalidCalibration);
                     }
                     let palette = CalibrationPalette {
@@ -220,7 +220,7 @@ impl<'a> ColorProfile<'a> {
                         entries: record.entry_count(),
                         code_bits,
                         passes: mode.passes(),
-                        measured: flags & CAL_FLAG_MEASURED != 0,
+                        measured: flags & wire::OD_DRIVE_CAL_FLAG_MEASURED as u8 != 0,
                         absolute_white_lab_x100,
                     };
                     if mode.passes() > 1 && code_bits == 3 {
@@ -334,7 +334,7 @@ impl<'a> ColorProfile<'a> {
     }
 
     pub fn white_panel_code(self) -> u8 {
-        if self.wire_scheme == COLOR_SCHEME_BWRY16 {
+        if self.wire_scheme == wire::ColorScheme::Bwry16 as u8 {
             return self.panel_code_map.map_or(1, |map| map[1]);
         }
         if matches!(self.calibration, Some(palette) if palette.code_bits == 3) {
@@ -348,7 +348,7 @@ impl<'a> ColorProfile<'a> {
         if pass >= self.passes {
             return None;
         }
-        let code = if self.wire_scheme == COLOR_SCHEME_BWRY16 {
+        let code = if self.wire_scheme == wire::ColorScheme::Bwry16 as u8 {
             self.panel_code_map.map_or(1, |map| map[1])
         } else if matches!(self.calibration, Some(palette) if palette.code_bits == 3) {
             1
@@ -621,7 +621,7 @@ mod tests {
         let mut mode_bytes = [0; DisplayMode::HEAD_LEN];
         mode_bytes[0] = 1;
         mode_bytes[1] = 2;
-        mode_bytes[14] = COLOR_SCHEME_BWRY16;
+        mode_bytes[14] = 10;
         mode_bytes[15] = 2;
         let mode = DisplayMode::decode(&mode_bytes).unwrap();
 
@@ -630,7 +630,7 @@ mod tests {
         calibration_bytes[0] = 1;
         calibration_bytes[1] = 2;
         calibration_bytes[3] = 2;
-        calibration_bytes[2] = CAL_FLAG_MEASURED | CAL_FLAG_ABS_WHITE;
+        calibration_bytes[2] = 0x09;
         calibration_bytes[4..6].copy_from_slice(&9u16.to_le_bytes());
         calibration_bytes[6..8].copy_from_slice(&[0x10, 0x27]); // L*=100.00
         calibration_bytes[12..14].copy_from_slice(&14u16.to_le_bytes());
@@ -722,7 +722,7 @@ mod tests {
 
         let mut calibration_bytes = [0; DisplayCalibration::HEAD_LEN + 8];
         calibration_bytes[1] = 1;
-        calibration_bytes[2] = CAL_FLAG_CODES_3BIT;
+        calibration_bytes[2] = 0x02;
         calibration_bytes[3] = 1;
         calibration_bytes[4..6].copy_from_slice(&5u16.to_le_bytes());
         let calibration = DisplayCalibration::decode(&calibration_bytes).unwrap();
@@ -781,7 +781,7 @@ mod tests {
         display.set_part_stride(4);
         let mut mode_bytes = [0; DisplayMode::HEAD_LEN];
         mode_bytes[1] = 2;
-        mode_bytes[14] = COLOR_SCHEME_BWRY16;
+        mode_bytes[14] = 10;
         mode_bytes[15] = 2;
         let mode = DisplayMode::decode(&mode_bytes).unwrap();
         let mut panel_bytes = [0; DisplayPanel::HEAD_LEN];
@@ -848,7 +848,7 @@ mod tests {
         let mut mode_bytes = [0; DisplayMode::HEAD_LEN];
         mode_bytes[0] = 0;
         mode_bytes[1] = 1;
-        mode_bytes[14] = COLOR_SCHEME_BWRY16;
+        mode_bytes[14] = 10;
         mode_bytes[15] = 2;
         let mode = DisplayMode::decode(&mode_bytes).unwrap();
 
@@ -865,7 +865,7 @@ mod tests {
 
         let mut calibration_bytes = [0; DisplayCalibration::HEAD_LEN + 8];
         calibration_bytes[1] = 1;
-        calibration_bytes[2] = CAL_FLAG_CODES_3BIT;
+        calibration_bytes[2] = 0x02;
         calibration_bytes[3] = 1;
         let calibration = DisplayCalibration::decode(&calibration_bytes).unwrap();
         let mut wire = [0; 192];
@@ -902,7 +902,7 @@ mod tests {
             Err(ConfigError::ReservedBits)
         );
 
-        let flags = CAL_FLAG_CODES_3BIT;
+        let flags = 0x02;
         let codes = 1u16 << 15;
         let mut calibration_bytes = [0; DisplayCalibration::HEAD_LEN + 8];
         calibration_bytes[1] = 1;
@@ -1066,7 +1066,7 @@ mod tests {
         mode_bytes[15] = 1;
         let mode = DisplayMode::decode(&mode_bytes).unwrap();
         let mut panel_bytes = [0; DisplayPanel::HEAD_LEN];
-        panel_bytes[1] = PANEL_FLAG_GRAY4_MAP;
+        panel_bytes[1] = 0x04;
         panel_bytes[7..11].copy_from_slice(&[2, 3, 0, 1]);
         let panel = DisplayPanel::decode(&panel_bytes).unwrap();
 
@@ -1127,7 +1127,7 @@ mod tests {
         let mode = DisplayMode::decode(&mode_bytes).unwrap();
         let mut calibration_bytes = [0; DisplayCalibration::HEAD_LEN + 16 * 8];
         calibration_bytes[1] = 5;
-        calibration_bytes[2] = CAL_FLAG_CODES_4BIT;
+        calibration_bytes[2] = 0x04;
         calibration_bytes[3] = 16;
         for index in 0..16usize {
             let offset = DisplayCalibration::HEAD_LEN + index * 8;
