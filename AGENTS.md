@@ -28,3 +28,7 @@
 ## Resource constraints
 
 - The target for this includes resource-constrained devices.  Be careful to pack bits where appropriate and use the smallest integer type available.  Avoid floating points without explicit confirmation.
+
+## Task hygiene
+
+- Read task description fully.  The checkboxes may not cover everything.  When starting work on the task, not necessarily when reviewing, read the references listed in the task, understand the context, and take a moment to think and plan.  Validate that everything in the task has been accomplished.  Have any reviewers do the same.

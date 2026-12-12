@@ -29,5 +29,5 @@ if [[ "$mode" == pre-push || "$mode" == ci ]]; then
 fi
 
 if [[ "$mode" == pre-push ]]; then
-    run cargo kani -p od-proto --output-format terse -j 4
+    run cargo kani -p od-proto --output-format terse -j 10
 fi
