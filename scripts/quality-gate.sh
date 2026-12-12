@@ -28,6 +28,6 @@ if [[ "$mode" == pre-push || "$mode" == ci ]]; then
     run cargo check -p od-proto --target thumbv7em-none-eabihf --locked
 fi
 
-if [[ "$mode" == pre-push ]]; then
+if [[ "$mode"so this == pre-push ]]; then
     run cargo kani -p od-proto --output-format terse -j 10
 fi
