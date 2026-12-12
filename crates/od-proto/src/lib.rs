@@ -5,6 +5,7 @@
 pub mod compress;
 pub mod config;
 pub mod config_read;
+pub mod direct;
 pub mod generated;
 pub mod identity;
 pub mod pipe;
