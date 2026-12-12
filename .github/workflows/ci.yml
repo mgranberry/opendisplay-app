@@ -17,7 +17,16 @@ jobs:
         with:
           components: clippy, rustfmt
           targets: thumbv7em-none-eabihf
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Checkout pinned py-opendisplay shadow reference
+        run: |
+          git clone https://github.com/OpenDisplay-org/py-opendisplay.git /tmp/py-opendisplay
+          git -C /tmp/py-opendisplay checkout f4065cf7c32de2af4cd5fc618ab8c6f3762e683a
       - name: Run repository quality gate
+        env:
+          PY_OPENDISPLAY_ROOT: /tmp/py-opendisplay
         run: ./scripts/quality-gate.sh ci
 
   kani:

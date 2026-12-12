@@ -1,6 +1,6 @@
 use core::num::NonZeroU16;
-use od_host::oracle::{run_stdio_oracle, OracleCase};
-use od_proto::config::config_crc;
+use od_host::shadow::{run_stdio_shadow, ShadowCase};
+use od_proto::config::{config_crc, ConfigWriter};
 use od_proto::direct::{DirectRefreshMode, DirectTransfer, PartialStartConfig};
 use od_proto::generated::wire_constants as wire;
 use od_proto::lifecycle::LedFlashPattern;
@@ -8,7 +8,11 @@ use od_proto::lifecycle::{encode_lifecycle_command, LifecycleCommand};
 use od_proto::pipe::{PipePartial, PipeRefreshMode, PipeStartConfig, PipeTransfer};
 
 #[test]
-fn python_stdio_differential_oracle_matches_byte_for_byte() {
+fn python_stdio_differential_shadow_matches_byte_for_byte() {
+    if std::env::var_os("PY_OPENDISPLAY_ROOT").is_none() {
+        eprintln!("skipping py-opendisplay shadow; set PY_OPENDISPLAY_ROOT to the pinned checkout to run it");
+        return;
+    }
     let mut out = [0u8; 64];
 
     let reboot_len = encode_lifecycle_command(LifecycleCommand::Reboot, &mut out).unwrap();
@@ -26,6 +30,9 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
     let mut direct = DirectTransfer::new();
     let direct_len = direct.start_direct(None, &[], &mut out).unwrap();
     let direct_bytes = out[..direct_len].to_vec();
+    direct.handle_frame(&[0x00, 0x70]).unwrap();
+    let direct_data_len = direct.encode_data(&[0xaa, 0xbb], &mut out).unwrap();
+    let direct_data_bytes = out[..direct_data_len].to_vec();
 
     let mut pipe = PipeTransfer::new();
     let pipe_len = pipe
@@ -42,9 +49,40 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
         )
         .unwrap();
     let pipe_bytes = out[..pipe_len].to_vec();
+    pipe.handle_frame(&[0x00, 0x80, 1, 4, 1, 64, 0, 16])
+        .unwrap();
+    let (_, pipe_data_len) = pipe.next_data_frame(&[0xaa, 0xbb], &mut out).unwrap();
+    let pipe_data_bytes = out[..pipe_data_len].to_vec();
 
     let crc_input = [0x2a, 0x00, 0x01, 0xaa, 0xbb];
     let crc_bytes = config_crc(&crc_input).unwrap().to_le_bytes();
+
+    // A valid 201-byte config exercises the upstream CONFIG_WRITE size prefix
+    // and its transition from 0x41 to follow-up 0x42 packets.
+    let mut config_input = std::vec![0; 201];
+    config_input[..2].copy_from_slice(&201u16.to_le_bytes());
+    config_input[2] = 1;
+    config_input[4] = 0x80;
+    config_input[5..7].copy_from_slice(&192u16.to_le_bytes());
+    config_input[7..199].fill(0xa5);
+    let crc_offset = config_input.len() - 2;
+    let crc = config_crc(&config_input[..crc_offset]).unwrap();
+    config_input[crc_offset..].copy_from_slice(&crc.to_le_bytes());
+    let mut config_writer = ConfigWriter::new(&config_input).unwrap();
+    let mut config_storage = [0u8; 204];
+    let mut config_write_bytes = Vec::new();
+    let mut config_frame_lengths = Vec::new();
+    while let Some(frame) = config_writer.next_frame(&mut config_storage).unwrap() {
+        let opcode = frame.opcode;
+        config_frame_lengths.push(frame.bytes.len());
+        config_write_bytes.extend_from_slice(frame.bytes);
+        let response = match opcode {
+            0x0041 => [0x00, 0x41],
+            0x0042 => [0x00, 0x42],
+            _ => unreachable!("config writer emits only CONFIG_WRITE and CONFIG_CHUNK"),
+        };
+        config_writer.accept_response(&response).unwrap();
+    }
 
     // Additional thorough cases: compressed direct, 1bpp partial, partial Pipe, END+ETag, LED, buzzer.
     let mut direct_c = DirectTransfer::new();
@@ -192,82 +230,132 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
     let buz_arg = [0x00, 0x03, 0x01, 0x01, 0x78, 0x04];
 
     let pipe_arg = [wire::PIPE_FLAG_COMPRESSED as u8, 4, 1, 64, 0, 16, 0, 0, 0];
+    let direct_data_arg = [0xaa, 0xbb];
+    let pipe_data_arg = [0, 0xaa, 0xbb];
     let wake_arg = 0x0102u16.to_be_bytes();
 
     let cases = [
-        OracleCase {
+        ShadowCase {
             op: "lifecycle_reboot",
             arg_bytes: &[],
             rust_bytes: &reboot_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "lifecycle_deep_sleep_wake",
             arg_bytes: &wake_arg,
             rust_bytes: &sleep_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "direct_start_uncompressed",
             arg_bytes: &[],
             rust_bytes: &direct_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
+            op: "direct_data",
+            arg_bytes: &direct_data_arg,
+            rust_bytes: &direct_data_bytes,
+            rust_frame_lengths: &[],
+        },
+        ShadowCase {
             op: "pipe_start_full",
             arg_bytes: &pipe_arg,
             rust_bytes: &pipe_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
+            op: "pipe_data",
+            arg_bytes: &pipe_data_arg,
+            rust_bytes: &pipe_data_bytes,
+            rust_frame_lengths: &[],
+        },
+        ShadowCase {
             op: "config_crc",
             arg_bytes: &crc_input,
             rust_bytes: &crc_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
+            op: "config_write",
+            arg_bytes: &config_input,
+            rust_bytes: &config_write_bytes,
+            rust_frame_lengths: &config_frame_lengths,
+        },
+        ShadowCase {
             op: "direct_start_compressed",
             arg_bytes: &dc_arg,
             rust_bytes: &dc_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "partial_start_1bpp",
             arg_bytes: &dp_arg,
             rust_bytes: &dp_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "pipe_start_partial",
             arg_bytes: &pp_arg,
             rust_bytes: &pp_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "pipe_end_etag",
             arg_bytes: &pe_arg,
             rust_bytes: &pe_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "direct_end_etag",
             arg_bytes: &de_arg,
             rust_bytes: &de_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "lifecycle_led_activate",
             arg_bytes: &led_arg,
             rust_bytes: &led_bytes,
+            rust_frame_lengths: &[],
         },
-        OracleCase {
+        ShadowCase {
             op: "lifecycle_buzzer",
             arg_bytes: &buz_arg,
             rust_bytes: &buz_bytes,
+            rust_frame_lengths: &[],
         },
     ];
 
     let script = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/od-oracle/oracle.py"
+        "/../../tools/od-shadow/shadow.py"
     );
-    let comparisons = run_stdio_oracle("python3", script, &cases).unwrap();
+    let comparisons = run_stdio_shadow("python3", script, &cases).unwrap();
     assert_eq!(comparisons.len(), cases.len());
     for c in comparisons {
         assert!(
             c.matched,
-            "mismatch for {}: rust={} python={}",
-            c.op, c.rust_hex, c.python_hex
+            "mismatch for {} at byte {:?}: rust={} python={}",
+            c.op, c.first_difference, c.rust_hex, c.python_hex
+        );
+    }
+}
+
+#[test]
+fn shadow_reports_the_first_different_byte_including_length_mismatches() {
+    let cases = [
+        (vec![0x00, 0x70, 0x01], vec![0x00, 0x71, 0x01], Some(1)),
+        (vec![0x00, 0x70], vec![0x00, 0x70, 0x01], Some(2)),
+        (vec![0x00, 0x70], vec![0x00, 0x70], None),
+    ];
+    for (rust, python, expected) in cases {
+        assert_eq!(
+            od_host::shadow::first_difference(&rust, &python),
+            expected,
+            "rust={} python={}",
+            od_host::shadow::to_hex(&rust),
+            od_host::shadow::to_hex(&python)
         );
     }
 }
