@@ -442,3 +442,59 @@ fn retry_budget_matches_pinned_python_policy() {
     assert_eq!(recommended_retry_budget(10, 0), None);
     assert_eq!(recommended_retry_budget(10, 33), None);
 }
+
+#[test]
+fn all_window_sizes_and_ring_alignments_match_reference_recovery() {
+    const MASKS: [u32; 5] = [0, u32::MAX, 0x5555_5555, 0xaaaa_aaaa, 0x8000_0001];
+    for base in 0u32..32 {
+        for count in 1u8..=32 {
+            for mask in MASKS {
+                for selective in [false, true] {
+                    let mut window = SackWindow::new(32, 128).unwrap();
+                    for index in 0..base {
+                        assert_eq!(window.reserve_next().unwrap().unwrap().logical(), index);
+                        window.apply_sack(index as u8, 0, true).unwrap();
+                    }
+                    for _ in 0..count {
+                        window.reserve_next().unwrap().unwrap();
+                    }
+                    let highest = base + u32::from(count) - 1;
+                    let acknowledged = |index: u32| {
+                        index == highest || (mask & (1u32 << (highest - index - 1))) != 0
+                    };
+                    let expected_new = (base..=highest)
+                        .filter(|&index| acknowledged(index))
+                        .count();
+                    let new_base = (base..=highest)
+                        .find(|&index| !acknowledged(index))
+                        .unwrap_or(highest + 1);
+                    let holes: Vec<_> = (new_base..highest)
+                        .filter(|&index| !acknowledged(index))
+                        .collect();
+                    let expected_resend: Vec<_> = if holes.is_empty() {
+                        Vec::new()
+                    } else if selective {
+                        holes
+                    } else {
+                        (new_base..=highest).collect()
+                    };
+                    let update = window.apply_sack(highest as u8, mask, selective).unwrap();
+                    assert_eq!(
+                        usize::from(update.newly_acked),
+                        expected_new,
+                        "base={base} count={count} mask={mask:#x}"
+                    );
+                    assert_eq!(update.window_base.logical(), new_base);
+                    assert_eq!(
+                        update
+                            .retransmit
+                            .iter()
+                            .map(|index| index.logical())
+                            .collect::<Vec<_>>(),
+                        expected_resend
+                    );
+                }
+            }
+        }
+    }
+}

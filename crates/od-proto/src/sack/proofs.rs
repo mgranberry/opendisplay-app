@@ -408,3 +408,180 @@ fn two_frame_sack_retransmits_the_missing_first_frame() {
     kani::cover!(base == 255 && selective);
     kani::cover!(base == 511 && !selective);
 }
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn multi_bit_sack_marks_exact_set_and_counts_newly_acked() {
+    let base = if kani::any() { 255u32 } else { 511u32 };
+    let count: u8 = kani::any();
+    let initial_acked: u8 = kani::any();
+    let highest_offset: u8 = kani::any();
+    let mask: u8 = kani::any();
+    kani::assume(count == 8 && highest_offset < count);
+    kani::assume(base <= u32::MAX - 8);
+    // Keep base >= 8 or rely on checked underflow in acked_indexes.
+    let active_mask: u8 = if count == 8 {
+        u8::MAX
+    } else {
+        (1u8 << count) - 1
+    };
+    let initial_active = initial_acked & active_mask;
+
+    let mut window = SackWindow::new(8, 32).unwrap();
+    window.window_base = base;
+    window.next_to_send = base + u32::from(count);
+    window.acked[0] = u32::from(initial_active).rotate_left(base % 32);
+
+    // Independent bitset of active offsets acknowledged by (highest_offset, mask).
+    let mut acked_by_sack: u8 = 1u8 << highest_offset;
+    let mut bit: u8 = 0;
+    while bit < 8 {
+        if (mask & (1u8 << bit)) != 0 && highest_offset > bit {
+            let offset = highest_offset - 1 - bit;
+            acked_by_sack |= 1u8 << offset;
+        }
+        bit += 1;
+    }
+    let expected_new = acked_by_sack & !initial_active;
+    let expected_final = initial_active | acked_by_sack;
+
+    let sequence = (base as u8).wrapping_add(highest_offset);
+    let result = window.record_sack(sequence, u32::from(mask));
+    assert!(result.accepted);
+    assert_eq!(result.newly_acked, expected_new.count_ones() as u8);
+
+    let observed: u8 = kani::any();
+    kani::assume(observed < count);
+    assert_eq!(
+        window.is_acked(FrameIndex(base + u32::from(observed))),
+        (expected_final & (1u8 << observed)) != 0
+    );
+
+    kani::cover!(base == 255 && count == 8 && result.newly_acked >= 3);
+    kani::cover!(base == 511 && count == 8 && initial_active != 0 && result.newly_acked >= 2);
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn ack_iterator_step_selects_and_removes_lowest_mask_bit() {
+    let highest: u32 = kani::any();
+    let mask: u32 = kani::any();
+    let bit: u8 = kani::any();
+    kani::assume(highest >= 32 && bit < 32);
+    let selected = 1u32 << bit;
+    kani::assume(mask & selected != 0 && mask & (selected - 1) == 0);
+    let mut iter = AckedIndexes {
+        highest_logical: LogicalIndex::InRange(highest),
+        highest_yielded: true,
+        ack_mask: mask,
+    };
+    assert_eq!(iter.next().unwrap().logical(), highest - u32::from(bit) - 1);
+    assert_eq!(iter.ack_mask, mask & !selected);
+    kani::cover!(bit == 31 && mask == 0x8000_0000);
+    kani::cover!(bit == 0 && mask == u32::MAX);
+}
+
+#[kani::proof]
+#[kani::unwind(35)]
+fn full_window_gap_recovery_across_rollover() {
+    let second_wrap: bool = kani::any();
+    let selective: bool = kani::any();
+    let base = if second_wrap { 511 } else { 255 };
+    let mut window = SackWindow::new(32, 32).unwrap();
+    window.window_base = base;
+    window.next_to_send = base + 32;
+    let update = window.apply_sack((base + 31) as u8, 0, selective).unwrap();
+    assert_eq!(update.newly_acked, 1);
+    assert_eq!(update.base_advanced, 0);
+    assert_eq!(update.retransmit.len(), if selective { 31 } else { 32 });
+    assert_eq!(window.retries_scheduled(), if selective { 31 } else { 1 });
+    assert_eq!(update.retransmit.start, base);
+    assert_eq!(
+        update.retransmit.end_exclusive,
+        base + if selective { 31 } else { 32 }
+    );
+    assert_eq!(update.retransmit.selective, selective);
+    if selective {
+        assert_eq!(update.retransmit.selected[0], 0x7fff_ffff);
+    }
+    kani::cover!(second_wrap && selective);
+    kani::cover!(!second_wrap && !selective);
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn full_window_recovery_iterator_yields_each_selected_frame() {
+    let selective: bool = kani::any();
+    let base: u32 = kani::any();
+    let offset: u8 = kani::any();
+    kani::assume(base <= u32::MAX - 32);
+    kani::assume(offset < if selective { 31 } else { 32 });
+    let plan = RetransmitPlan {
+        start: base,
+        end_exclusive: base + if selective { 31 } else { 32 },
+        selected: [if selective { 0x7fff_ffff } else { 0 }],
+        selective,
+    };
+    let mut iter = RetransmitIter {
+        plan,
+        next_offset: u32::from(offset),
+    };
+    assert_eq!(iter.next().unwrap().logical(), base + u32::from(offset));
+    assert_eq!(iter.next_offset, u32::from(offset) + 1);
+    kani::cover!(selective && offset == 30);
+    kani::cover!(!selective && offset == 31);
+}
+
+macro_rules! full_window_ack_group_proof {
+    ($name:ident, $shift:literal) => {
+        #[kani::proof]
+        #[kani::unwind(12)]
+        fn $name() {
+            let second_wrap: bool = kani::any();
+            let base: u32 = if second_wrap { 511 } else { 255 };
+            let group: u8 = kani::any();
+            let prior: u32 = kani::any();
+            let mask = u32::from(group) << $shift;
+            // With highest at offset 31, wire bit 0 is offset 30 and bit 31 is outside the window.
+            let selected = 0x8000_0000 | (mask.reverse_bits() >> 1);
+            let mut window = SackWindow::new(32, 0).unwrap();
+            window.window_base = base;
+            window.next_to_send = base + 32;
+            window.acked[0] = prior.rotate_left(base % 32);
+            let update = window.record_sack((base + 31) as u8, mask);
+            assert!(update.accepted);
+            assert_eq!(
+                u32::from(update.newly_acked),
+                (selected & !prior).count_ones()
+            );
+            let witness: u8 = kani::any();
+            kani::assume(witness < 32);
+            assert_eq!(
+                window.is_acked(FrameIndex(base + u32::from(witness))),
+                (prior | selected) & (1u32 << witness) != 0
+            );
+            kani::cover!(second_wrap && group == 0xff && prior == 0);
+            kani::cover!(!second_wrap && group == 0 && prior == u32::MAX);
+        }
+    };
+}
+full_window_ack_group_proof!(proof_full_window_ack_mask_bits_0_7, 0);
+full_window_ack_group_proof!(proof_full_window_ack_mask_bits_8_15, 8);
+full_window_ack_group_proof!(proof_full_window_ack_mask_bits_16_23, 16);
+full_window_ack_group_proof!(proof_full_window_ack_mask_bits_24_31, 24);
+
+#[kani::proof]
+fn ack_group_counts_compose_without_duplicates() {
+    let prior: u32 = kani::any();
+    let first: u32 = kani::any();
+    let second: u32 = kani::any();
+    let first_new = first & !prior;
+    let second_new = second & !(prior | first);
+    assert_eq!(first_new & second_new, 0);
+    assert_eq!(first_new | second_new, (first | second) & !prior);
+    assert_eq!(
+        first_new.count_ones() + second_new.count_ones(),
+        ((first | second) & !prior).count_ones()
+    );
+    kani::cover!(first == u32::MAX && second == u32::MAX && prior == 0);
+}

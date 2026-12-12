@@ -1266,170 +1266,218 @@ mod proofs {
     /// Inductive transition proof across arbitrary chunk partitions (1..=3 chunks,
     /// arbitrary strictly increasing split points) and arbitrary arrival orders
     /// (any pre-existing subset of occupied slots in arbitrary staging order).
-    #[kani::proof]
-    #[kani::unwind(12)]
-    fn proof_config_reader_inductive_step_arbitrary_partition() {
-        const MAX_TOTAL: usize = 8;
-        const MAX_CHUNKS: usize = 3;
+    macro_rules! reader_inductive_step {
+        ($name:ident, $chunks:expr, $duplicate:expr, $complete:expr) => {
+            #[kani::proof]
+            #[kani::unwind(12)]
+            fn $name() {
+                const MAX_TOTAL: usize = 8;
+                const MAX_CHUNKS: usize = 3;
 
-        let total: usize = kani::any();
-        kani::assume((5..=MAX_TOTAL).contains(&total));
-        let num_chunks: usize = kani::any();
-        kani::assume((1..=MAX_CHUNKS).contains(&num_chunks));
+                let total = usize::from(kani::any::<u8>());
+                kani::assume((5..=MAX_TOTAL).contains(&total));
+                let num_chunks: usize = $chunks;
 
-        // Arbitrary strictly increasing partition of 0..total into num_chunks non-empty chunks.
-        let mut offsets = [0usize; MAX_CHUNKS + 1];
-        offsets[0] = 0;
-        offsets[num_chunks] = total;
-        if num_chunks >= 2 {
-            offsets[1] = kani::any();
-            kani::assume(offsets[1] > 0 && offsets[1] < total);
-        }
-        if num_chunks == 3 {
-            offsets[2] = kani::any();
-            kani::assume(offsets[2] > offsets[1] && offsets[2] < total);
-        }
+                // Arbitrary strictly increasing partition of 0..total into num_chunks non-empty chunks.
+                let mut offsets = [0usize; MAX_CHUNKS + 1];
+                offsets[0] = 0;
+                offsets[num_chunks] = total;
+                if num_chunks >= 2 {
+                    offsets[1] = usize::from(kani::any::<u8>());
+                    kani::assume(offsets[1] > 0 && offsets[1] < total);
+                }
+                if num_chunks == 3 {
+                    offsets[2] = usize::from(kani::any::<u8>());
+                    kani::assume(offsets[2] > offsets[1] && offsets[2] < total);
+                }
 
-        let config: [u8; MAX_TOTAL] = kani::any();
-        let all_mask: u8 = (1u8 << num_chunks) - 1;
+                let config: [u8; MAX_TOTAL] = kani::any();
+                let all_mask: u8 = (1u8 << num_chunks) - 1;
 
-        // Arbitrary pre-step subset of occupied chunks (not yet complete).
-        let occupied_mask: u8 = kani::any();
-        kani::assume((occupied_mask & !all_mask) == 0 && occupied_mask != all_mask);
+                // Arbitrary pre-step subset of occupied chunks (not yet complete).
+                let occupied_mask: u8 = kani::any();
+                kani::assume((occupied_mask & !all_mask) == 0 && occupied_mask != all_mask);
 
-        // Build an arbitrary valid inductive state matching `occupied_mask`
-        // (with arbitrary arrival order of already-occupied chunks).
-        let mut staging = [0u8; MAX_TOTAL];
-        let mut output = [0u8; MAX_TOTAL];
-        let mut slots = [ChunkSlot::default(); MAX_CHUNKS];
-        let mut received = 0usize;
+                // Build an arbitrary valid inductive state matching `occupied_mask`
+                // (with arbitrary arrival order of already-occupied chunks).
+                let mut staging = [0u8; MAX_TOTAL];
+                let mut output = [0u8; MAX_TOTAL];
+                let mut slots = [ChunkSlot::default(); MAX_CHUNKS];
+                let mut received = 0usize;
 
-        let reverse_init: bool = kani::any();
-        let mut step = 0usize;
-        while step < num_chunks {
-            let idx = if reverse_init {
-                num_chunks - 1 - step
-            } else {
-                step
-            };
-            if (occupied_mask & (1u8 << idx)) != 0 {
-                let start = offsets[idx];
-                let end = offsets[idx + 1];
-                let len = end - start;
-                staging[received..received + len].copy_from_slice(&config[start..end]);
-                slots[idx] = ChunkSlot {
-                    start: received as u16,
-                    len: len as u8,
-                };
-                received += len;
-            }
-            step += 1;
-        }
+                let reverse_init: bool = kani::any();
+                let mut step = 0usize;
+                while step < num_chunks {
+                    let idx = if reverse_init {
+                        num_chunks - 1 - step
+                    } else {
+                        step
+                    };
+                    if (occupied_mask & (1u8 << idx)) != 0 {
+                        let start = offsets[idx];
+                        let end = offsets[idx + 1];
+                        let len = end - start;
+                        staging[received..received + len].copy_from_slice(&config[start..end]);
+                        slots[idx] = ChunkSlot {
+                            start: received as u16,
+                            len: len as u8,
+                        };
+                        received += len;
+                    }
+                    step += 1;
+                }
 
-        let mut reader = ConfigReader {
-            staging: &mut staging[..total],
-            output: &mut output[..total],
-            slots: &mut slots[..num_chunks],
-            received,
-            total: if (occupied_mask & 1) != 0 {
-                Some(total)
-            } else {
-                None
-            },
-            state: State::Receiving,
-        };
-
-        // Pick any symbolic next chunk index in 0..num_chunks.
-        let next_idx: usize = kani::any();
-        kani::assume(next_idx < num_chunks);
-        let c_start = offsets[next_idx];
-        let c_end = offsets[next_idx + 1];
-        let c_len = c_end - c_start;
-
-        let mut frame = [0u8; 6 + MAX_TOTAL];
-        frame[0] = ACK;
-        frame[1] = CONFIG_READ;
-        frame[2] = next_idx as u8;
-        frame[3] = 0;
-        let hdr_len = if next_idx == 0 {
-            frame[4] = total as u8;
-            frame[5] = 0;
-            6
-        } else {
-            4
-        };
-        frame[hdr_len..hdr_len + c_len].copy_from_slice(&config[c_start..c_end]);
-        let frame_slice = &frame[..hdr_len + c_len];
-
-        let witness: usize = kani::any();
-        kani::assume(witness < total);
-
-        if (occupied_mask & (1u8 << next_idx)) != 0 {
-            // Duplicate branch: returns Duplicate and preserves inductive state.
-            let old_received = reader.received;
-            let old_total = reader.total;
-            assert_eq!(
-                reader.push_with_validator(frame_slice, |_| panic!("duplicate validated")),
-                Ok(ReadProgress::Duplicate)
-            );
-            assert_eq!(reader.received, old_received);
-            assert_eq!(reader.total, old_total);
-            assert_eq!(reader.state, State::Receiving);
-            assert!(reader.completed().is_none());
-        } else {
-            let new_mask = occupied_mask | (1u8 << next_idx);
-            let mut validated = false;
-            let res = reader.push_with_validator(frame_slice, |bytes| {
-                validated = true;
-                assert_eq!(bytes.len(), total);
-                assert_eq!(bytes[witness], config[witness]);
-                Ok(())
-            });
-            if new_mask == all_mask {
-                // Completion step: validator received exact reconstructed config and output is published.
-                assert_eq!(res, Ok(ReadProgress::Complete));
-                assert!(validated);
-                assert_eq!(reader.received, total);
-                assert_eq!(reader.total, Some(total));
-                assert_eq!(reader.completed().unwrap()[witness], config[witness]);
-            } else {
-                // Pending transition: inductive invariant preserved for every occupied slot.
-                assert_eq!(res, Ok(ReadProgress::Pending));
-                assert!(!validated);
-                assert!(reader.completed().is_none());
-                assert_eq!(reader.received, received + c_len);
-                assert_eq!(
-                    reader.total,
-                    if (new_mask & 1) != 0 {
+                let mut reader = ConfigReader {
+                    staging: &mut staging[..total],
+                    output: &mut output[..total],
+                    slots: &mut slots[..num_chunks],
+                    received,
+                    total: if (occupied_mask & 1) != 0 {
                         Some(total)
                     } else {
                         None
-                    }
-                );
-                let check_idx: usize = kani::any();
-                kani::assume(check_idx < num_chunks);
-                let slot = reader.slots[check_idx];
-                if (new_mask & (1u8 << check_idx)) != 0 {
-                    let s_start = usize::from(slot.start);
-                    let s_len = usize::from(slot.len);
-                    let exp_start = offsets[check_idx];
-                    let exp_len = offsets[check_idx + 1] - exp_start;
-                    assert_eq!(s_len, exp_len);
-                    assert!(s_start + s_len <= reader.received);
-                    let byte_off: usize = kani::any();
-                    kani::assume(byte_off < s_len);
-                    assert_eq!(
-                        reader.staging[s_start + byte_off],
-                        config[exp_start + byte_off]
-                    );
+                    },
+                    state: State::Receiving,
+                };
+
+                // Pick any symbolic next chunk index in 0..num_chunks.
+                let next_idx = usize::from(kani::any::<u8>());
+                kani::assume(next_idx < num_chunks);
+                kani::assume(((occupied_mask & (1u8 << next_idx)) != 0) == $duplicate);
+                if !$duplicate {
+                    kani::assume(((occupied_mask | (1u8 << next_idx)) == all_mask) == $complete);
+                }
+                let c_start = offsets[next_idx];
+                let c_end = offsets[next_idx + 1];
+                let c_len = c_end - c_start;
+
+                let mut frame = [0u8; 6 + MAX_TOTAL];
+                frame[0] = ACK;
+                frame[1] = CONFIG_READ;
+                frame[2] = next_idx as u8;
+                frame[3] = 0;
+                let hdr_len = if next_idx == 0 {
+                    frame[4] = total as u8;
+                    frame[5] = 0;
+                    6
                 } else {
-                    assert_eq!(slot, ChunkSlot::default());
+                    4
+                };
+                frame[hdr_len..hdr_len + c_len].copy_from_slice(&config[c_start..c_end]);
+                let frame_slice = &frame[..hdr_len + c_len];
+
+                let witness = usize::from(kani::any::<u8>());
+                kani::assume(witness < total);
+
+                if $duplicate {
+                    // Duplicate branch: returns Duplicate and preserves inductive state.
+                    let old_received = reader.received;
+                    let old_total = reader.total;
+                    let old_staging_byte = reader.staging[witness];
+                    let old_output_byte = reader.output[witness];
+                    let slot_witness = usize::from(kani::any::<u8>());
+                    kani::assume(slot_witness < num_chunks);
+                    let old_slot = reader.slots[slot_witness];
+                    assert_eq!(
+                        reader.push_with_validator(frame_slice, |_| panic!("duplicate validated")),
+                        Ok(ReadProgress::Duplicate)
+                    );
+                    assert_eq!(reader.received, old_received);
+                    assert_eq!(reader.total, old_total);
+                    assert_eq!(reader.state, State::Receiving);
+                    assert_eq!(reader.staging[witness], old_staging_byte);
+                    assert_eq!(reader.output[witness], old_output_byte);
+                    assert_eq!(reader.slots[slot_witness], old_slot);
+                    assert!(reader.completed().is_none());
+                } else {
+                    let new_mask = occupied_mask | (1u8 << next_idx);
+                    let mut validated = false;
+                    let res = reader.push_with_validator(frame_slice, |bytes| {
+                        validated = true;
+                        assert_eq!(bytes.len(), total);
+                        assert_eq!(bytes[witness], config[witness]);
+                        Ok(())
+                    });
+                    if $complete {
+                        // Completion step: validator received exact reconstructed config and output is published.
+                        assert_eq!(res, Ok(ReadProgress::Complete));
+                        assert!(validated);
+                        assert_eq!(reader.received, total);
+                        assert_eq!(reader.total, Some(total));
+                        assert_eq!(reader.completed().unwrap()[witness], config[witness]);
+                    } else {
+                        // Pending transition: inductive invariant preserved for every occupied slot.
+                        assert_eq!(res, Ok(ReadProgress::Pending));
+                        assert!(!validated);
+                        assert!(reader.completed().is_none());
+                        assert_eq!(reader.received, received + c_len);
+                        assert_eq!(
+                            reader.total,
+                            if (new_mask & 1) != 0 {
+                                Some(total)
+                            } else {
+                                None
+                            }
+                        );
+                        let mut packed_len = 0usize;
+                        for slot in reader.slots.iter() {
+                            packed_len += usize::from(slot.len);
+                        }
+                        assert_eq!(packed_len, reader.received);
+                        let check_idx = usize::from(kani::any::<u8>());
+                        kani::assume(check_idx < num_chunks);
+                        let slot = reader.slots[check_idx];
+                        if (new_mask & (1u8 << check_idx)) != 0 {
+                            let s_start = usize::from(slot.start);
+                            let s_len = usize::from(slot.len);
+                            let exp_start = offsets[check_idx];
+                            let exp_len = offsets[check_idx + 1] - exp_start;
+                            assert_eq!(s_len, exp_len);
+                            assert!(s_start + s_len <= reader.received);
+                            let other_idx = usize::from(kani::any::<u8>());
+                            kani::assume(other_idx < num_chunks);
+                            let other = reader.slots[other_idx];
+                            if other_idx != check_idx && other.len != 0 {
+                                let other_start = usize::from(other.start);
+                                let other_end = other_start + usize::from(other.len);
+                                assert!(s_start + s_len <= other_start || other_end <= s_start);
+                            }
+                            let byte_off = usize::from(kani::any::<u8>());
+                            kani::assume(byte_off < s_len);
+                            assert_eq!(
+                                reader.staging[s_start + byte_off],
+                                config[exp_start + byte_off]
+                            );
+                        } else {
+                            assert_eq!(slot, ChunkSlot::default());
+                        }
+                    }
+                }
+
+                kani::cover!(true);
+                if $chunks == 3 && !$duplicate && $complete {
+                    kani::cover!(occupied_mask == 0b110 && next_idx == 0);
+                }
+                if $chunks == 3 && !$duplicate && !$complete {
+                    kani::cover!(occupied_mask == 0b010 && next_idx == 2);
+                }
+                if $chunks == 3 && $duplicate {
+                    kani::cover!((occupied_mask & (1u8 << next_idx)) != 0);
                 }
             }
-        }
-
-        kani::cover!(num_chunks == 3 && occupied_mask == 0b110 && next_idx == 0);
-        kani::cover!(num_chunks == 3 && (occupied_mask & (1u8 << next_idx)) != 0);
-        kani::cover!(num_chunks == 3 && occupied_mask == 0b010 && next_idx == 2);
+        };
     }
+
+    reader_inductive_step!(proof_config_reader_inductive_one_complete, 1, false, true);
+    reader_inductive_step!(proof_config_reader_inductive_two_pending, 2, false, false);
+    reader_inductive_step!(proof_config_reader_inductive_two_complete, 2, false, true);
+    reader_inductive_step!(proof_config_reader_inductive_two_duplicate, 2, true, false);
+    reader_inductive_step!(proof_config_reader_inductive_three_pending, 3, false, false);
+    reader_inductive_step!(proof_config_reader_inductive_three_complete, 3, false, true);
+    reader_inductive_step!(
+        proof_config_reader_inductive_three_duplicate,
+        3,
+        true,
+        false
+    );
 }

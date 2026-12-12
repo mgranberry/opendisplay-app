@@ -57,7 +57,6 @@ pub fn acked_indexes(highest_seen: u8, ack_mask: u32, window_base: u32) -> Acked
         highest_logical,
         highest_yielded: false,
         ack_mask,
-        next_mask_bit: 0,
     }
 }
 
@@ -91,7 +90,6 @@ pub struct AckedIndexes {
     highest_logical: LogicalIndex,
     highest_yielded: bool,
     ack_mask: u32,
-    next_mask_bit: u32,
 }
 
 impl Iterator for AckedIndexes {
@@ -105,12 +103,9 @@ impl Iterator for AckedIndexes {
             }
         }
 
-        while self.next_mask_bit < wire::PIPE_ACK_MASK_BITS {
-            let mask_bit = self.next_mask_bit;
-            self.next_mask_bit += 1;
-            if self.ack_mask & (1u32 << mask_bit) == 0 {
-                continue;
-            }
+        while self.ack_mask != 0 {
+            let mask_bit = self.ack_mask.trailing_zeros();
+            self.ack_mask &= self.ack_mask - 1;
             let distance_below_highest = mask_bit + 1;
             let index = match self.highest_logical {
                 LogicalIndex::InRange(highest) => highest.checked_sub(distance_below_highest),
