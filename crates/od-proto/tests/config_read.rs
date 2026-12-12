@@ -44,8 +44,8 @@ fn every_order_duplicates_and_missing_chunks() {
         [2, 0, 1],
         [2, 1, 0],
     ] {
-        let (mut staging, mut storage, mut slots) = ([0; 240], [0; 240], [ChunkSlot::default(); 3]);
-        let mut reader = ConfigReader::new(&mut staging, &mut storage, &mut slots);
+        let (mut staging, mut slots) = ([0; 240], [ChunkSlot::default(); 3]);
+        let mut reader = ConfigReader::new(&mut staging, &mut slots);
         assert_eq!(reader.push(&frames[order[0]]), Ok(ReadProgress::Pending));
         assert_eq!(reader.push(&frames[order[0]]), Ok(ReadProgress::Duplicate));
         assert!(reader.completed().is_none());
@@ -59,8 +59,8 @@ fn every_order_duplicates_and_missing_chunks() {
 #[test]
 fn invalid_crc_conflicts_and_bad_sizes_never_publish() {
     let data = blob(240);
-    let (mut staging, mut storage, mut slots) = ([0; 240], [0; 240], [ChunkSlot::default(); 3]);
-    let mut reader = ConfigReader::new(&mut staging, &mut storage, &mut slots);
+    let (mut staging, mut slots) = ([0; 240], [ChunkSlot::default(); 3]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     let mut chunk1 = chunk(&data, 1);
     assert_eq!(reader.push(&chunk1), Ok(ReadProgress::Pending));
     chunk1[4] ^= 1;
@@ -70,8 +70,8 @@ fn invalid_crc_conflicts_and_bad_sizes_never_publish() {
 
     let mut corrupt = data.clone();
     corrupt[80] ^= 1;
-    let (mut staging, mut storage, mut slots) = ([0; 240], [0; 240], [ChunkSlot::default(); 3]);
-    let mut reader = ConfigReader::new(&mut staging, &mut storage, &mut slots);
+    let (mut staging, mut slots) = ([0; 240], [ChunkSlot::default(); 3]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     assert_eq!(reader.push(&chunk(&corrupt, 2)), Ok(ReadProgress::Pending));
     assert_eq!(reader.push(&chunk(&corrupt, 0)), Ok(ReadProgress::Pending));
     assert_eq!(
@@ -80,8 +80,8 @@ fn invalid_crc_conflicts_and_bad_sizes_never_publish() {
     );
     assert!(reader.completed().is_none());
 
-    let (mut staging, mut storage, mut slots) = ([0; 240], [0; 240], [ChunkSlot::default(); 3]);
-    let mut reader = ConfigReader::new(&mut staging, &mut storage, &mut slots);
+    let (mut staging, mut slots) = ([0; 240], [ChunkSlot::default(); 3]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     let mut short = chunk(&data, 1);
     short.pop();
     assert_eq!(reader.push(&short), Ok(ReadProgress::Pending));
@@ -92,13 +92,13 @@ fn invalid_crc_conflicts_and_bad_sizes_never_publish() {
 #[test]
 fn empty_responses_and_bounds() {
     for response in [&[0xff, 0x40, 0, 0][..], &[0, 0x40, 0, 0, 0, 0]] {
-        let (mut staging, mut storage, mut slots) = ([0; 5], [0; 5], [ChunkSlot::default(); 1]);
-        let mut reader = ConfigReader::new(&mut staging, &mut storage, &mut slots);
+        let (mut staging, mut slots) = ([0; 5], [ChunkSlot::default(); 1]);
+        let mut reader = ConfigReader::new(&mut staging, &mut slots);
         assert_eq!(reader.push(response), Ok(ReadProgress::NoConfig));
         assert_eq!(reader.completed(), None);
     }
-    let (mut staging, mut storage, mut slots) = ([0; 240], [0; 240], [ChunkSlot::default(); 3]);
-    let mut reader = ConfigReader::new(&mut staging, &mut storage, &mut slots);
+    let (mut staging, mut slots) = ([0; 240], [ChunkSlot::default(); 3]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     assert_eq!(
         reader.push(&[0, 0x40, 0xff, 0xff, 1]),
         Err(ReadError::Capacity)
@@ -122,8 +122,8 @@ fn short_chunks_and_session_handoff() {
         frame.extend_from_slice(part);
         chunks.push(frame);
     }
-    let (mut staging, mut output, mut slots) = ([0; 50], [0; 50], [ChunkSlot::default(); 5]);
-    let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+    let (mut staging, mut slots) = ([0; 50], [ChunkSlot::default(); 5]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     let (mut tx, mut rx) = ([0; 2], []);
     let mut session = Session::new(&mut tx, &mut rx);
     let op = session
@@ -168,8 +168,8 @@ fn valid_crc_does_not_hide_invalid_tlv() {
     let crc = config_crc(&data[..data.len() - 2]).unwrap();
     let end = data.len();
     data[end - 2..].copy_from_slice(&crc.to_le_bytes());
-    let (mut staging, mut output, mut slots) = ([0; 50], [0; 50], [ChunkSlot::default(); 1]);
-    let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+    let (mut staging, mut slots) = ([0; 50], [ChunkSlot::default(); 1]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     assert_eq!(
         reader.push(&chunk(&data, 0)),
         Err(ReadError::Config(ConfigError::ReservedBits))
@@ -179,8 +179,8 @@ fn valid_crc_does_not_hide_invalid_tlv() {
 
 #[test]
 fn full_byte_count_with_missing_index_is_rejected() {
-    let (mut staging, mut output, mut slots) = ([0; 10], [0; 10], [ChunkSlot::default(); 3]);
-    let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+    let (mut staging, mut slots) = ([0; 10], [ChunkSlot::default(); 3]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     assert_eq!(
         reader.push(&[0, 0x40, 0, 0, 10, 0, 1, 2, 3, 4, 5]),
         Ok(ReadProgress::Pending)
@@ -204,6 +204,97 @@ fn fixed_capacity_storage_bounds_and_reassembly() {
     // Over-budget total is rejected and publishes nothing.
     let mut reader2 = storage.reader();
     let over_budget = [0x00, 0x40, 0, 0, 65, 0, 1, 2, 3];
-    assert_eq!(reader2.push(&over_budget), Err(ReadError::Capacity));
+    assert_eq!(
+        reader2.push(&over_budget),
+        Err(ReadError::ExceedsDeviceBudget)
+    );
     assert_eq!(reader2.completed(), None);
+}
+
+#[test]
+fn reader_storage_sizes_cover_common_website_and_full_wire_configs() {
+    assert_eq!(core::mem::size_of::<ConfigReaderStorage<512, 6>>(), 536);
+    // ChunkSlot alignment rounds the odd payload plus metadata from 537 to 538.
+    assert_eq!(core::mem::size_of::<ConfigReaderStorage<513, 6>>(), 538);
+    assert_eq!(core::mem::size_of::<ConfigReaderStorage<3072, 42>>(), 3240);
+    assert_eq!(core::mem::size_of::<ConfigReaderStorage<4000, 42>>(), 4168);
+
+    // OD-82's largest pinned website output is 3016 bytes. A 3072-byte
+    // caller-owned workspace reassembles it without a second payload copy.
+    let website_sized_config = blob(3016);
+    let chunk_count = 1 + website_sized_config.len().saturating_sub(94).div_ceil(96);
+    assert_eq!(chunk_count, 32);
+    let mut storage = ConfigReaderStorage::<3072, 42>::new();
+    let mut reader = storage.reader();
+    for index in (1..chunk_count).rev() {
+        assert_eq!(
+            reader.push(&chunk(&website_sized_config, index)),
+            Ok(ReadProgress::Pending)
+        );
+    }
+    assert_eq!(
+        reader.push(&chunk(&website_sized_config, 0)),
+        Ok(ReadProgress::Complete)
+    );
+    assert_eq!(reader.completed(), Some(website_sized_config.as_slice()));
+
+    // The protocol write ceiling remains representable when the caller opts
+    // into a full-size workspace and all 42 stock-sized read slots.
+    let max_wire_config = blob(4000);
+    let mut max_storage = ConfigReaderStorage::<4000, 42>::new();
+    let mut max_reader = max_storage.reader();
+    let max_chunk_count = 1 + max_wire_config.len().saturating_sub(94).div_ceil(96);
+    assert_eq!(max_chunk_count, 42);
+    for index in (1..max_chunk_count).rev() {
+        assert_eq!(
+            max_reader.push(&chunk(&max_wire_config, index)),
+            Ok(ReadProgress::Pending)
+        );
+    }
+    assert_eq!(
+        max_reader.push(&chunk(&max_wire_config, 0)),
+        Ok(ReadProgress::Complete)
+    );
+    assert_eq!(max_reader.completed(), Some(max_wire_config.as_slice()));
+}
+
+#[test]
+fn repeated_packet_types_survive_config_read_reassembly() {
+    use od_proto::config::{FlexBuilder, FlexEnvelope};
+    use od_proto::generated::tlv_schema::{DisplayConfig, DisplayConfigRef, SystemConfig};
+
+    let mut encoded = [0; 256];
+    let mut builder = FlexBuilder::new(&mut encoded).unwrap();
+    builder.push(&SystemConfig::zeroed()).unwrap();
+    let mut first_display = DisplayConfig::zeroed();
+    first_display.set_instance_number(0);
+    let mut second_display = DisplayConfig::zeroed();
+    second_display.set_instance_number(1);
+    builder.push(&first_display).unwrap();
+    builder.push(&second_display).unwrap();
+    let config = builder.finish().unwrap().to_vec();
+    assert!(FlexEnvelope::parse_validated(&config).is_ok());
+
+    let chunk_count = 1 + config.len().saturating_sub(94).div_ceil(96);
+    let mut storage = ConfigReaderStorage::<256, 4>::new();
+    let mut reader = storage.reader();
+    for index in (1..chunk_count).rev() {
+        assert_eq!(
+            reader.push(&chunk(&config, index)),
+            Ok(ReadProgress::Pending)
+        );
+    }
+    assert_eq!(reader.push(&chunk(&config, 0)), Ok(ReadProgress::Complete));
+    let completed = reader.completed().unwrap();
+    assert_eq!(completed, config.as_slice());
+
+    let parsed = FlexEnvelope::parse_validated(completed).unwrap();
+    let displays: Vec<_> = parsed
+        .tlvs()
+        .iter_of::<DisplayConfigRef<'_>>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(displays.len(), 2);
+    assert_eq!(displays[0].1.instance_number(), 0);
+    assert_eq!(displays[1].1.instance_number(), 1);
 }
