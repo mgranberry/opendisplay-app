@@ -145,6 +145,9 @@ pub enum LifecycleOutcome {
     RejectedWithoutCode,
     AuthRequired,
     IntegrityFailure,
+    SecureSessionGone,
+    SecureOversize,
+    SecureCryptoEngineFailure,
 }
 
 /// Errors from encoding or decoding lifecycle commands.
@@ -296,6 +299,13 @@ pub fn map_session_outcome(
             Ok(LifecycleOutcome::TransportFailed)
         }
         Outcome::Aborted | Outcome::ReplyTooLarge => Ok(LifecycleOutcome::TransportFailed),
+        Outcome::SecureSessionGone => Ok(LifecycleOutcome::SecureSessionGone),
+        Outcome::SecureFailure(crate::session::SecureFailure::Oversize) => {
+            Ok(LifecycleOutcome::SecureOversize)
+        }
+        Outcome::SecureFailure(crate::session::SecureFailure::CryptoEngine) => {
+            Ok(LifecycleOutcome::SecureCryptoEngineFailure)
+        }
         Outcome::Finished | Outcome::TimedOut { .. } => Ok(LifecycleOutcome::TransportFailed),
     }
 }

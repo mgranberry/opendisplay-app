@@ -150,28 +150,32 @@ Framebuffer drawing and pull rendering are separate choices that share profile a
 pub trait CryptoBackend {
     type Error;
     fn fill_random(&mut self, out: &mut [u8]) -> Result<(), Self::Error>;
-    fn compute_auth_mac(
+    fn transcript_mac(
         &mut self,
-        key_slot: u8,
-        transcript: &[&[u8]],
+        key_slot: KeySlot,
+        transcript: &[u8],
         out_mac: &mut [u8; 16],
     ) -> Result<(), Self::Error>;
-    fn seal_frame(
+    fn seal_in_place(
         &mut self,
-        nonce: &[u8],
+        key_slot: KeySlot,
+        nonce: &[u8; 13],
         aad: &[u8],
         payload_in_out: &mut [u8],
-        tag_out: &mut [u8; 16],
+        tag_out: &mut [u8; 12],
     ) -> Result<(), Self::Error>;
-    fn open_frame(
+    fn open_in_place(
         &mut self,
-        nonce: &[u8],
+        key_slot: KeySlot,
+        nonce: &[u8; 13],
         aad: &[u8],
         payload_in_out: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), Self::Error>;
+        tag: &[u8; 12],
+    ) -> Result<(), CryptoOpenError<Self::Error>>;
 }
 ```
+
+For SEC2 (pinned protocol header §10), H→D record AAD is `0x02 || command_hi || command_lo`, D→H AAD is `0x02 || 0xE5`, and the 13-byte CCM nonce is direction (`0x48` host, `0x44` device), a little-endian 32-bit counter, and eight zero bytes. Record tags are 12 bytes; transcript MACs are 16 bytes. The session formats records and owns response routing. The caller selects key slots and supplies/advances each directional counter; retire an H→D counter as soon as sealing is attempted, even on backend error. The caller keeps one D→H watermark per fresh SEC2 key pair, initialized to zero even if re-authentication reuses the transport. The record reader enforces strictly increasing values and advances the watermark only after authentication succeeds. It authenticates into caller scratch independently of operation routing, so late records cannot overwrite a completed reply; scratch is authenticated plaintext only on success. Authentication failure and local backend failure have separate outcomes. The caller owns connection expiry and the three-bad-tag disconnect policy. SEC2 sealing is forbidden for the header's always-plaintext opcodes. Legacy 2.x BLE framing and the complete authentication/claim handshake are separate protocol paths and are not implemented by this record API.
 *(An optional isolated crate `od-proto-ffi` provides an `#[repr(C)]` vtable wrapper around `CryptoBackend` if external C/Kotlin/Swift HSM callbacks are ever desired without introducing `unsafe` into `od-proto`.)*
 
 ---

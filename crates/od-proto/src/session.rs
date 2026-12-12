@@ -1,5 +1,9 @@
 //! Transport-independent driver for one outstanding protocol operation.
 
+use crate::crypto::{
+    open_sec2_record, sec2_nonce, CryptoBackend, CryptoSessionOutcome, KeySlot, Sec2RecordError,
+    SecureNotificationResult, CRYPTO_TAG_LEN,
+};
 use crate::generated::wire_constants::{self as wire, CommandOpcode};
 use crate::lifecycle::{
     encode_lifecycle_command, LifecycleCommand, LifecycleError, OperationCapability,
@@ -8,6 +12,10 @@ use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 
 /// Milliseconds on a monotonic wrapping `u32` clock supplied by the caller.
 pub type Ms = u32;
+
+/// SEC2 plaintext hard-NACK crypto-engine code (client §9.5).
+const SEC2_ENGINE_FAULT: u8 = 0x00;
+const SEC2_COMMAND_OPCODE_LEN: usize = 2;
 
 /// Maximum time interval that can be ordered unambiguously by a wrapping clock.
 const MAX_UNAMBIGUOUS_INTERVAL_MS: Ms = i32::MAX as u32;
@@ -19,6 +27,19 @@ fn is_before(left: Ms, right: Ms) -> bool {
 
 fn is_valid_timing(send_at: Ms, deadline: Ms) -> bool {
     is_before(send_at, deadline)
+}
+
+fn is_sec2_plaintext_opcode(opcode: u16) -> bool {
+    matches!(
+        u32::from(opcode),
+        wire::CMD_FIRMWARE_VERSION
+            | wire::CMD_READ_MSD
+            | wire::CMD_READ_IDENT
+            | wire::CMD_AUTHENTICATE
+            | wire::CMD_SEC_STATUS
+            | wire::CMD_SEC_CLAIM
+            | wire::CMD_SEC_AUTH
+    )
 }
 
 /// Identifies a single operation for transport callbacks and timers.
@@ -47,6 +68,14 @@ pub struct Request<'a> {
     pub deadline: Ms,
 }
 
+/// Caller-owned SEC2 receive buffers and per-connection D→H counter watermark.
+pub struct Sec2Notification<'a> {
+    pub key_slot: KeySlot,
+    pub frame: &'a [u8],
+    pub plaintext_scratch: &'a mut [u8],
+    pub last_accepted_counter: &'a mut u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {
     Busy,
@@ -58,6 +87,14 @@ pub enum StartError {
     InvalidLifecycleCommand,
     UnsupportedOperation,
     CapabilityUnknown,
+}
+
+/// Failure to create an outgoing SEC2 record before a session operation starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecureStartError<E> {
+    Start(StartError),
+    InvalidCounter,
+    Backend(E),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +130,16 @@ pub enum Outcome<'a> {
         frame_sent: bool,
     },
     ReplyTooLarge,
+    /// SEC2 reported that the secure session is no longer active.
+    SecureSessionGone,
+    /// An unauthenticated SEC2 refusal terminated the operation with an error.
+    SecureFailure(SecureFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecureFailure {
+    Oversize,
+    CryptoEngine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +182,8 @@ enum Completion {
     TransportFailed,
     Disconnected { frame_sent: bool },
     ReplyTooLarge,
+    SecureSessionGone,
+    SecureFailure(SecureFailure),
 }
 
 /// Supply caller-owned transmit and reply buffers and use timestamps from one
@@ -164,6 +213,7 @@ pub struct Session<'a> {
     mode: ReplyMode,
     send_at: Ms,
     deadline: Ms,
+    secure: bool,
 }
 
 impl<'a> Session<'a> {
@@ -183,6 +233,7 @@ impl<'a> Session<'a> {
             mode: ReplyMode::Single,
             send_at: 0,
             deadline: 0,
+            secure: false,
         }
     }
 
@@ -212,8 +263,139 @@ impl<'a> Session<'a> {
         self.mode = request.mode;
         self.send_at = request.send_at;
         self.deadline = request.deadline;
+        self.secure = false;
         self.state = State::Scheduled;
         Ok(OperationId(generation))
+    }
+
+    /// Start one SEC2 H->D record. The caller owns the key slot and monotonically
+    /// increasing send counter; the session constructs the protocol nonce/AAD.
+    /// The request frame is the plaintext command frame (opcode followed by body).
+    /// Once this calls `seal_in_place`, retire `counter` even if the backend
+    /// returns an error: a provider may have used the nonce or modified storage.
+    pub fn start_sec2<B: CryptoBackend>(
+        &mut self,
+        backend: &mut B,
+        key_slot: KeySlot,
+        counter: u32,
+        request: Request<'_>,
+    ) -> Result<OperationId, SecureStartError<B::Error>> {
+        if counter == 0 || counter == u32::MAX {
+            return Err(SecureStartError::InvalidCounter);
+        }
+        let [high, low, ..] = request.frame else {
+            return Err(SecureStartError::Start(StartError::MissingOpcode));
+        };
+        if *high != 0 {
+            return Err(SecureStartError::Start(StartError::UnsupportedOpcode));
+        }
+        if is_sec2_plaintext_opcode(u16::from_be_bytes([*high, *low])) {
+            return Err(SecureStartError::Start(StartError::UnsupportedOpcode));
+        }
+        let frame_len = request
+            .frame
+            .len()
+            .checked_add(wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize - SEC2_COMMAND_OPCODE_LEN)
+            .ok_or(SecureStartError::Start(StartError::FrameTooLarge))?;
+        self.prepare_new_operation(frame_len, request.send_at, request.deadline)
+            .map_err(SecureStartError::Start)?;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(SecureStartError::Start(StartError::OperationIdsExhausted))?;
+        let storage = self
+            .tx
+            .get_mut(..frame_len)
+            .ok_or(SecureStartError::Start(StartError::FrameTooLarge))?;
+        storage[..2].copy_from_slice(&request.frame[..2]);
+        storage[2..6].copy_from_slice(&counter.to_le_bytes());
+        let ciphertext_end = frame_len - CRYPTO_TAG_LEN;
+        storage[6..ciphertext_end].copy_from_slice(&request.frame[2..]);
+        let nonce = sec2_nonce(false, counter);
+        let aad = [wire::OD_SEC2_VERSION as u8, *high, *low];
+        let (header_and_ciphertext, tag_storage) = storage.split_at_mut(ciphertext_end);
+        let tag_out: &mut [u8; CRYPTO_TAG_LEN] = tag_storage
+            .try_into()
+            .expect("tag length is fixed by the checked frame layout");
+        backend
+            .seal_in_place(
+                key_slot,
+                &nonce,
+                &aad,
+                &mut header_and_ciphertext[6..],
+                tag_out,
+            )
+            .map_err(SecureStartError::Backend)?;
+        self.generation = generation;
+        self.tx_len = frame_len;
+        self.expected = CommandOpcode(u16::from(*low));
+        self.phase = request.phase;
+        self.mode = request.mode;
+        self.send_at = request.send_at;
+        self.deadline = request.deadline;
+        self.secure = true;
+        self.state = State::Scheduled;
+        Ok(OperationId(generation))
+    }
+
+    /// Authenticate a SEC2 D->H record before routing it to this operation.
+    /// `plaintext_scratch` must fit the largest record the connection accepts;
+    /// use one receive watermark for the full connection, initialized to zero.
+    /// SEC2 D→H requires strictly increasing counters; this method rejects 0,
+    /// `u32::MAX`, and any counter at or below the watermark.
+    /// This opens even when no operation is waiting, so unrelated records still
+    /// advance the connection-wide watermark without replacing a pending reply.
+    pub fn on_sec2_notification<'s, B: CryptoBackend>(
+        &'s mut self,
+        backend: &mut B,
+        operation: OperationId,
+        now: Ms,
+        notification: Sec2Notification<'_>,
+    ) -> SecureNotificationResult<'s, B::Error> {
+        let plaintext_len = match open_sec2_record(
+            backend,
+            notification.key_slot,
+            notification.frame,
+            notification.plaintext_scratch,
+            notification.last_accepted_counter,
+        ) {
+            Err(Sec2RecordError::InvalidFrame) => {
+                return SecureNotificationResult::Rejected(DecodeError::InvalidFrame)
+            }
+            Err(Sec2RecordError::ReplayCounter) => {
+                return SecureNotificationResult::Rejected(DecodeError::ReplayCounter)
+            }
+            Err(Sec2RecordError::AuthenticationFailed) => {
+                return SecureNotificationResult::Crypto(CryptoSessionOutcome::AuthenticationFailed)
+            }
+            Err(Sec2RecordError::Backend(error)) => {
+                return SecureNotificationResult::Crypto(CryptoSessionOutcome::BackendError(error))
+            }
+            Ok(plaintext_len) => plaintext_len,
+        };
+        if !self.secure
+            || !self.is_active(operation)
+            || self.expire(now)
+            || self.state != State::Waiting
+        {
+            return SecureNotificationResult::Ignored;
+        }
+        let Some(reply) = self.reply.get_mut(..plaintext_len) else {
+            return SecureNotificationResult::Rejected(DecodeError::InvalidFrame);
+        };
+        reply.copy_from_slice(&notification.plaintext_scratch[..plaintext_len]);
+        let response = match ResponseDecoder::decode(
+            self.expected,
+            self.phase,
+            &self.reply[..plaintext_len],
+        ) {
+            Ok(response) => response,
+            Err(error) => return SecureNotificationResult::Rejected(error),
+        };
+        if self.mode == ReplyMode::Single {
+            self.state = State::Complete(Completion::Reply(plaintext_len));
+        }
+        SecureNotificationResult::Notification(response)
     }
 
     /// Start a typed lifecycle/peripheral command after an explicit capability check.
@@ -259,6 +441,7 @@ impl<'a> Session<'a> {
         };
         self.send_at = send_at;
         self.deadline = deadline;
+        self.secure = false;
         self.state = State::Scheduled;
         Ok(OperationId(generation))
     }
@@ -344,6 +527,8 @@ impl<'a> Session<'a> {
                     Completion::TransportFailed => Outcome::TransportFailed,
                     Completion::Disconnected { frame_sent } => Outcome::Disconnected { frame_sent },
                     Completion::ReplyTooLarge => Outcome::ReplyTooLarge,
+                    Completion::SecureSessionGone => Outcome::SecureSessionGone,
+                    Completion::SecureFailure(failure) => Outcome::SecureFailure(failure),
                 };
                 PollResult::Complete { operation, outcome }
             }
@@ -381,6 +566,35 @@ impl<'a> Session<'a> {
             }
             (_, TransportEvent::TimerElapsed) => return EventResult::Ignored,
             (State::Waiting, TransportEvent::Notification(frame)) => {
+                if self.secure {
+                    if frame.len() == 3
+                        && frame[0] == wire::RESP_ACK as u8
+                        && frame[1] == self.expected.0 as u8
+                        && frame[2] == wire::RESP_AUTH_REQUIRED as u8
+                    {
+                        self.state = State::Complete(Completion::SecureSessionGone);
+                        return EventResult::Applied;
+                    }
+                    if frame.len() == 3
+                        && frame[0] == wire::RESP_NACK as u8
+                        && frame[1] == self.expected.0 as u8
+                        && frame[2] == wire::RESP_AUTH_REQUIRED as u8
+                    {
+                        self.state =
+                            State::Complete(Completion::SecureFailure(SecureFailure::Oversize));
+                        return EventResult::Applied;
+                    }
+                    if (frame.len() == 3 || (frame.len() == 4 && frame[3] == 0))
+                        && frame[0] == wire::RESP_NACK as u8
+                        && frame[1] == self.expected.0 as u8
+                        && frame[2] == SEC2_ENGINE_FAULT
+                    {
+                        self.state =
+                            State::Complete(Completion::SecureFailure(SecureFailure::CryptoEngine));
+                        return EventResult::Applied;
+                    }
+                    return EventResult::Rejected(DecodeError::UnexpectedResponse);
+                }
                 let response = match ResponseDecoder::decode(self.expected, self.phase, frame) {
                     Ok(response) => response,
                     Err(error) => return EventResult::Rejected(error),
@@ -465,6 +679,7 @@ impl<'a> Session<'a> {
         self.phase = phase;
         self.send_at = now;
         self.state = State::Scheduled;
+        self.secure = false;
         Ok(())
     }
 

@@ -24,6 +24,7 @@ pub enum DecodeError {
     Truncated,
     InvalidFrame,
     UnexpectedResponse,
+    ReplayCounter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
