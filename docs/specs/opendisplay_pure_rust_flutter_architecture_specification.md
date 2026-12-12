@@ -12,7 +12,7 @@ This specification defines a cross-platform **OpenDisplay** sender, multiplexer,
 2. **Mechanical Compliance with `opendisplay_protocol.h`**: An `xtask` pure-Rust specification compiler parses `opendisplay_protocol.h` and the `ble_proto` v1.6 TLV YAML schema directly as inert specification text, emitting strongly typed Rust wire constants, codecs, and Quint constants with a CI SHA-256 drift gate.
 3. **Formal Verification & 100% Test Coverage**: Verified via **Kani** bounded model checking, **Quint** temporal state-machine verification (with Informal Trace Format replay against Rust), mutation testing (`cargo-mutants`), and clean-room differential testing against `py-opendisplay`.
 4. **Pluggable Streaming Compression & Piped Write**: A caller-owned zlib encoder emitting a 512-byte-window stream feeds the `0x0080`–`0x0082` sliding-window Selective-ACK (SACK) Pipe protocol, with automatic capability downgrade to `0x0070`/`0x0076`. The protocol core defines the interface; backend selection and memory use stay outside it.
-5. **Dual Drawing Modes**: Supports both slice-backed `Framebuffer<'a>` rendering and zero-framebuffer pull-based `ScanlineSource` streaming for ultra-low-RAM MCUs.
+5. **Drawing and Pull Sources**: Supports `DrawTarget` rendering where a target is appropriate and bounded, zero-full-frame `ScanlineSource` pulls for low-RAM displays. Pull-based rendering does not require a retained framebuffer.
 6. **Externalized Pure-Rust Cryptography**: Zero crypto primitives inside `od-proto`; injected via a clean `CryptoBackend` trait (with pure-Rust `RustCrypto`, hardware peripheral adapters for ESP32/nRF52, and an optional isolated C-ABI adapter crate if external HSMs are ever bridged).
 7. **Host Dithering & Android OS Deep Integration**: Uses `epaper-dithering-core` above the protocol layer for OKLab perceptual gamut mapping, paired with an Android `NotificationListenerService` rich-media compositor, an AIDL + `SharedMemory` IPC multiplexer with an interactive permission broker, native gallery playlists, and Google Images search/crop integration.
 
@@ -113,7 +113,7 @@ pub enum ColorScheme {
     Gray16Bpp4,        // FW 3.0 4-bpp colour16 / grayscale drive mode
 }
 
-/// Caller-owned layout plan and block pull for ZERO-FRAMEBUFFER rendering
+/// Caller-owned layout plan and block pull for bounded rendering
 pub trait ScanlineSource {
     type Error;
     /// Fill palette indices in the request's transformed wire order.
@@ -134,9 +134,15 @@ pub struct Framebuffer<'a> {
 }
 ```
 
-The framebuffer-free API accepts caller-owned pixel scratch and output storage. For each pull, the caller provides the largest byte-rectangle shape its renderer supports. The packer clips that shape to the next contiguous rectangle in wire order and passes the resolved `ScanlinePlan` and `ScanlineRequest` to the source. The source uses the plan's cell mapping to render palette indices directly in that order; the library only validates and packs those indices. This avoids a framebuffer and a reorder buffer. Row-major layouts favor horizontal byte stripes; column-major layouts favor vertical byte stripes. If the caller cannot support a larger rectangle, it selects a smaller shape, down to one packed byte.
+`DrawTarget` is a push interface: a renderer calls `draw_iter`, `fill_solid`, or `fill_contiguous` on a target. `draw_iter` does not promise an order for its points. `fill_contiguous` pairs colors with the area's points in top-left to bottom-right row-first order, including colors for clipped points so later colors remain aligned with their coordinates. `fill_solid` repeats one color over the clipped area. Targets discard out-of-bounds points without panicking, preserve the trait's error behavior, and may optimize bulk operations while preserving these results. The packed `Framebuffer` is one caller-storage-backed target; its storage is optional when the selected rendering path does not need to retain a complete image.
 
-The same plan and cell mapping drive framebuffer packing and framebuffer-free rendering. The source must keep palette output stable by source coordinate across block partitions and retries, including any dither-neighbor context. Dual-plane schemes request the complete plane 0 stream before plane 1. Tests compare caller-owned framebuffer output with block streams across schemes, transforms, odd widths, split padding, and several client-selected shapes. The image library owns neither framebuffer storage nor stream scratch.
+`ScanlineSource` is a pull interface. It produces logical palette indices for the requested source coordinates, before profile mapping or panel-code encoding. It is not itself an `embedded-graphics::DrawTarget`, and a push-only target cannot be turned into a pull source without retaining pixels or rerunning the renderer. An OpenDisplay renderer can implement this callback and render requested regions without a full-frame buffer. A caller may also choose a stripe-readable source that can provide logical palette indices, or an on-demand generator. The existing packed `Framebuffer` stores scheme or panel codes and is a drawing target; it is not a `ScanlineSource` implementation.
+
+The caller owns pixel scratch and output storage. Each source request identifies a region and its logical pixel coordinates; a source must support the protocol-valid region and request order required by its consumer. This permits a stripe-readable source to serve arbitrary protocol-valid stripes without maintaining a sequential cursor. In the OpenDisplay `ScanlinePacker` path specifically, the caller selects the largest supported `ScanlineShape`; the packer clips that capacity to the next contiguous rectangle in sequential wire order and passes a `ScanlinePlan` and `ScanlineRequest` to the source. The source visits `request.source_pixel(plan, offset)` for each requested palette slot, treating `None` as layout padding. Row-major layouts favor horizontal byte stripes; column-major layouts favor vertical byte stripes. A smaller shape can be selected down to one packed byte. The source does not schedule stripes or change plane order.
+
+The source fills logical palette indices in request order and must produce stable output for a source coordinate across request shapes and any retries its consumer supports, including required dither-neighbor context. With direct `ScanlinePacker::write_next`, a source error leaves the cursor at the beginning of the failed block; `ScanlineWriteError::written` identifies the valid output prefix from earlier blocks in that call, and the caller may retry with a repeatable source. `CompressedFrameStream` treats render or encoder errors as terminal for that stream. The packer then applies the selected profile, layout transforms, padding, plane order, and packing exactly once before the normal compression and transfer path.
+
+Framebuffer drawing and pull rendering are separate choices that share profile and packing rules. Tests compare their packed output where both are applicable; the imaging library owns neither framebuffer storage nor stream scratch.
 
 ### 4.5 Externalized Pure-Rust Cryptography Trait
 

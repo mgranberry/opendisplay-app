@@ -93,7 +93,7 @@ pub struct ScanlineShape {
     pub rows: usize,
 }
 
-/// One contiguous rectangle of bytes in the transformed wire stream.
+/// One contiguous rectangle of bytes in the next required part of the wire stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanlineRequest {
     pub plane: usize,
@@ -113,7 +113,7 @@ impl ScanlineRequest {
             .saturating_mul(self.cells_per_byte)
     }
 
-    /// Map a pixel slot in the callback buffer to its source coordinate. `None` is padding.
+    /// Map a pixel slot in the callback buffer to its source coordinate. `None` is layout padding.
     pub fn source_cell(self, plan: &ScanlinePlan, pixel_offset: usize) -> Option<ScanlineCell> {
         if self.rows == 0
             || self.byte_columns == 0
@@ -151,14 +151,21 @@ impl ScanlineRequest {
     }
 }
 
-/// Renders palette indices directly in transformed wire order into caller-owned scratch.
+/// Supplies palette indices to the pull packer in transformed wire order.
 ///
-/// The client chooses a supported `ScanlineShape` for each pull. The packer clips it to the next
-/// contiguous wire rectangle and passes the transform plan and coordinate mapping to the source.
-/// Fill `pixels` in request order; this lets a renderer visit the source coordinates in the needed
-/// order without a framebuffer or a reorder buffer. Callbacks can be split differently as output
-/// capacity changes and may repeat on retry, so each source coordinate must produce the same index
-/// throughout a frame. Dithering across block boundaries must preserve the same neighbor context.
+/// A source can render requested regions directly, read logical palette indices from caller-owned
+/// storage, or generate them on demand. A push-style `DrawTarget` does not become a pull source
+/// automatically: adapting one requires retained pixels or rerunning the renderer for each request.
+///
+/// The caller chooses a maximum `ScanlineShape`; the packer requests only the next contiguous
+/// rectangle in protocol stream order. Fill `pixels` in request order, using
+/// [`ScanlineRequest::source_pixel`] to map each slot to its source coordinate. Padding slots map
+/// to `None` and are ignored by the packer. Requests may be split differently as output and pixel
+/// scratch capacities change, and consumers may retry a failed request. Therefore each source
+/// coordinate must produce the same palette index throughout a frame, including any dither-neighbor
+/// context. The OpenDisplay `ScanlinePacker` requests regions in sequential wire order. Other
+/// consumers can request any region and order their protocol allows that can be expressed by
+/// [`ScanlinePlan`] and [`ScanlineRequest`].
 pub trait ScanlineSource {
     type Error;
 
