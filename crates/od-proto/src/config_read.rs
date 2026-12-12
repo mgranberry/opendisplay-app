@@ -77,10 +77,18 @@ impl<'a> ConfigReader<'a> {
 
     /// Consume a complete plaintext CONFIG_READ response from a streaming Session.
     pub fn push(&mut self, frame: &[u8]) -> Result<ReadProgress, ReadError> {
+        self.push_with_validator(frame, validate_received)
+    }
+
+    fn push_with_validator(
+        &mut self,
+        frame: &[u8],
+        validate: impl FnOnce(&[u8]) -> Result<(), ReadError>,
+    ) -> Result<ReadProgress, ReadError> {
         if self.state != State::Receiving {
             return Err(ReadError::Terminal);
         }
-        let result = self.accept(frame);
+        let result = self.accept(frame, validate);
         if result.is_err() {
             self.state = State::Failed;
         }
@@ -95,7 +103,11 @@ impl<'a> ConfigReader<'a> {
         Some(&self.output[..self.total?])
     }
 
-    fn accept(&mut self, frame: &[u8]) -> Result<ReadProgress, ReadError> {
+    fn accept(
+        &mut self,
+        frame: &[u8],
+        validate: impl FnOnce(&[u8]) -> Result<(), ReadError>,
+    ) -> Result<ReadProgress, ReadError> {
         if frame.len() > wire::MAX_RESPONSE_DATA_SIZE as usize {
             return Err(ReadError::InvalidChunk);
         }
@@ -204,8 +216,7 @@ impl<'a> ConfigReader<'a> {
                 }
             }
             if written == self.received {
-                let packets = decode_config(&self.output[..written]).map_err(ReadError::Config)?;
-                validate_config_packets(packets).map_err(ReadError::Config)?;
+                validate(&self.output[..written])?;
                 self.state = State::Complete;
                 return Ok(ReadProgress::Complete);
             }
@@ -213,6 +224,11 @@ impl<'a> ConfigReader<'a> {
         }
         Ok(ReadProgress::Pending)
     }
+}
+
+fn validate_received(bytes: &[u8]) -> Result<(), ReadError> {
+    let packets = decode_config(bytes).map_err(ReadError::Config)?;
+    validate_config_packets(packets).map_err(ReadError::Config)
 }
 
 #[cfg(kani)]
@@ -667,12 +683,25 @@ mod proofs {
         }
     }
 
+    fn payload_byte_matches(
+        reader: &ConfigReader<'_>,
+        chunk_index: usize,
+        payload: &[u8; 2],
+        expected_len: usize,
+        offset: usize,
+    ) -> bool {
+        let slot = reader.slots[chunk_index];
+        usize::from(slot.len) == expected_len
+            && (offset >= expected_len
+                || reader.staging[usize::from(slot.start) + offset] == payload[offset])
+    }
+
     /// For each permutation, arbitrary payload bytes and each incoming payload
     /// length in 1..=2 preserve the structural invariant through every receiving
     /// transition. The other chunks are one byte, so the trace stays below the
     /// five-byte total and leaves completion to its own proofs.
     macro_rules! symbolic_three_chunk_trace_proof {
-        ($harness:ident, $first_index:expr, $second_index:expr, $second_len:expr, $last_index:expr) => {
+        ($harness:ident, $first_index:expr, $first_len:expr, $second_index:expr, $second_len:expr, $last_index:expr, $last_len:expr) => {
             #[kani::proof]
             #[kani::unwind(12)]
             fn $harness() {
@@ -682,40 +711,292 @@ mod proofs {
                 let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
                 assert!(partial_reader_invariant(&reader));
 
+                let offset = usize::from(kani::any::<u8>());
+                kani::assume(offset < 2);
                 let first_payload: [u8; 2] = kani::any();
                 let (first, first_frame_len) =
-                    frame_with_symbolic_payload($first_index, first_payload, 1);
+                    frame_with_symbolic_payload($first_index, first_payload, $first_len);
                 assert!(reader.push(&first[..first_frame_len]) == Ok(ReadProgress::Pending));
+                assert_eq!(reader.received, $first_len);
                 assert!(partial_reader_invariant(&reader));
 
+                assert!(payload_byte_matches(
+                    &reader,
+                    $first_index,
+                    &first_payload,
+                    $first_len,
+                    offset
+                ));
                 let second_payload: [u8; 2] = kani::any();
                 let (second, second_frame_len) =
                     frame_with_symbolic_payload($second_index, second_payload, $second_len);
                 assert!(reader.push(&second[..second_frame_len]) == Ok(ReadProgress::Pending));
+                assert_eq!(reader.received, $first_len + $second_len);
                 assert!(partial_reader_invariant(&reader));
 
+                assert!(payload_byte_matches(
+                    &reader,
+                    $first_index,
+                    &first_payload,
+                    $first_len,
+                    offset
+                ));
+                assert!(payload_byte_matches(
+                    &reader,
+                    $second_index,
+                    &second_payload,
+                    $second_len,
+                    offset
+                ));
                 let last_payload: [u8; 2] = kani::any();
                 let (last, last_frame_len) =
-                    frame_with_symbolic_payload($last_index, last_payload, 1);
+                    frame_with_symbolic_payload($last_index, last_payload, $last_len);
                 assert!(reader.push(&last[..last_frame_len]) == Ok(ReadProgress::Pending));
+                assert_eq!(reader.received, $first_len + $second_len + $last_len);
                 assert!(partial_reader_invariant(&reader));
                 assert!(reader.completed().is_none());
+                assert!(payload_byte_matches(
+                    &reader,
+                    $first_index,
+                    &first_payload,
+                    $first_len,
+                    offset
+                ));
+                assert!(payload_byte_matches(
+                    &reader,
+                    $second_index,
+                    &second_payload,
+                    $second_len,
+                    offset
+                ));
+                assert!(payload_byte_matches(
+                    &reader,
+                    $last_index,
+                    &last_payload,
+                    $last_len,
+                    offset
+                ));
             }
         };
     }
 
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_012_len1, 0, 1, 1, 2);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_012_len2, 0, 1, 2, 2);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_021_len1, 0, 2, 1, 1);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_021_len2, 0, 2, 2, 1);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_102_len1, 1, 0, 1, 2);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_102_len2, 1, 0, 2, 2);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_120_len1, 1, 2, 1, 0);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_120_len2, 1, 2, 2, 0);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_201_len1, 2, 0, 1, 1);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_201_len2, 2, 0, 2, 1);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_210_len1, 2, 1, 1, 0);
-    symbolic_three_chunk_trace_proof!(proof_config_reader_symbolic_bytes_210_len2, 2, 1, 2, 0);
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_012_len1,
+        0,
+        1,
+        1,
+        1,
+        2,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_012_len2,
+        0,
+        1,
+        1,
+        2,
+        2,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_021_len1,
+        0,
+        1,
+        2,
+        1,
+        1,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_021_len2,
+        0,
+        1,
+        2,
+        2,
+        1,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_102_len1,
+        1,
+        1,
+        0,
+        1,
+        2,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_102_len2,
+        1,
+        1,
+        0,
+        2,
+        2,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_120_len1,
+        1,
+        1,
+        2,
+        1,
+        0,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_120_len2,
+        1,
+        1,
+        2,
+        2,
+        0,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_201_len1,
+        2,
+        1,
+        0,
+        1,
+        1,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_201_len2,
+        2,
+        1,
+        0,
+        2,
+        1,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_210_len1,
+        2,
+        1,
+        1,
+        1,
+        0,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_210_len2,
+        2,
+        1,
+        1,
+        2,
+        0,
+        1
+    );
+
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_012_first_len2,
+        0,
+        2,
+        1,
+        1,
+        2,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_012_last_len2,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_021_first_len2,
+        0,
+        2,
+        2,
+        1,
+        1,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_021_last_len2,
+        0,
+        1,
+        2,
+        1,
+        1,
+        2
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_102_first_len2,
+        1,
+        2,
+        0,
+        1,
+        2,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_102_last_len2,
+        1,
+        1,
+        0,
+        1,
+        2,
+        2
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_120_first_len2,
+        1,
+        2,
+        2,
+        1,
+        0,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_120_last_len2,
+        1,
+        1,
+        2,
+        1,
+        0,
+        2
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_201_first_len2,
+        2,
+        2,
+        0,
+        1,
+        1,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_201_last_len2,
+        2,
+        1,
+        0,
+        1,
+        1,
+        2
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_210_first_len2,
+        2,
+        2,
+        1,
+        1,
+        0,
+        1
+    );
+    symbolic_three_chunk_trace_proof!(
+        proof_config_reader_symbolic_bytes_210_last_len2,
+        2,
+        1,
+        1,
+        1,
+        0,
+        2
+    );
 
     #[kani::proof]
     fn proof_config_reader_initial_state_and_bad_total() {
@@ -751,6 +1032,44 @@ mod proofs {
         assert!(reader.push(&conflicting) == Err(super::ReadError::ConflictingDuplicate));
         assert!(reader.completed().is_none());
         assert!(reader.push(&CHUNK_ONE_FRAME) == Err(super::ReadError::Terminal));
+    }
+
+    #[kani::proof]
+    fn proof_config_reader_duplicate_with_equal_length_conflicting_data() {
+        let mut staging = [0; CONFIG_LEN];
+        let mut output = [0; CONFIG_LEN];
+        let mut slots = [ChunkSlot::default(); 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert_eq!(reader.push(&CHUNK_ZERO_FRAME), Ok(ReadProgress::Pending));
+        let mut conflicting = CHUNK_ZERO_FRAME;
+        let changed: u8 = kani::any();
+        kani::assume(changed != CONFIG[0]);
+        conflicting[6] = changed;
+        assert_eq!(
+            reader.push(&conflicting),
+            Err(super::ReadError::ConflictingDuplicate)
+        );
+        assert!(reader.completed().is_none());
+        kani::cover!(changed == (CONFIG[0] ^ 1));
+    }
+
+    #[kani::proof]
+    fn proof_config_reader_duplicate_with_conflicting_total() {
+        let mut staging = [0; CONFIG_LEN];
+        let mut output = [0; CONFIG_LEN];
+        let mut slots = [ChunkSlot::default(); 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        assert_eq!(reader.push(&CHUNK_ZERO_FRAME), Ok(ReadProgress::Pending));
+        let mut conflicting = CHUNK_ZERO_FRAME;
+        let different_total: u8 = kani::any();
+        kani::assume(different_total != 0 && usize::from(different_total) != CONFIG_LEN);
+        conflicting[4] = different_total;
+        assert_eq!(
+            reader.push(&conflicting),
+            Err(super::ReadError::ConflictingDuplicate)
+        );
+        assert!(reader.completed().is_none());
+        kani::cover!(different_total == (CONFIG_LEN as u8) + 1);
     }
 
     #[kani::proof]
@@ -838,5 +1157,79 @@ mod proofs {
                 ))
         );
         assert!(reader.completed().is_none());
+    }
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_config_reader_reassembles_symbolic_bytes_before_validation() {
+        const TOTAL: usize = 11;
+        let config: [u8; TOTAL] = kani::any();
+        let first = [
+            ACK,
+            CONFIG_READ,
+            0,
+            0,
+            TOTAL as u8,
+            0,
+            config[0],
+            config[1],
+            config[2],
+            config[3],
+        ];
+        let second = [
+            ACK,
+            CONFIG_READ,
+            1,
+            0,
+            config[4],
+            config[5],
+            config[6],
+            config[7],
+        ];
+        let last = [ACK, CONFIG_READ, 2, 0, config[8], config[9], config[10]];
+        let mut staging: [u8; TOTAL] = kani::any();
+        let mut output: [u8; TOTAL] = kani::any();
+        let mut slots = [ChunkSlot::default(); 3];
+        let mut reader = ConfigReader::new(&mut staging, &mut output, &mut slots);
+        let reverse: bool = kani::any();
+        let (one, two, three): (&[u8], &[u8], &[u8]) = if reverse {
+            (&last, &second, &first)
+        } else {
+            (&first, &second, &last)
+        };
+        assert_eq!(
+            reader.push_with_validator(one, |_| panic!("early validation")),
+            Ok(ReadProgress::Pending)
+        );
+        assert_eq!(
+            reader.push_with_validator(two, |_| panic!("early validation")),
+            Ok(ReadProgress::Pending)
+        );
+        let witness = usize::from(kani::any::<u8>());
+        kani::assume(witness < TOTAL);
+        let mut called = false;
+        assert_eq!(
+            reader.push_with_validator(three, |bytes| {
+                called = true;
+                assert_eq!(bytes.len(), TOTAL);
+                assert_eq!(bytes[witness], config[witness]);
+                Ok(())
+            }),
+            Ok(ReadProgress::Complete)
+        );
+        assert!(called);
+        assert_eq!(reader.received, TOTAL);
+        assert_eq!(reader.total, Some(TOTAL));
+        assert_eq!(reader.completed().unwrap()[witness], config[witness]);
+        kani::cover!(reverse && witness == 10);
+        kani::cover!(!reverse && witness == 0);
+    }
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_symbolic_opaque_packet_validation() {
+        let payload: [u8; 2] = kani::any();
+        let packets = [0, 0x80, 2, 0, payload[0], payload[1]];
+        assert_eq!(crate::config::validate_config_packets(&packets), Ok(()));
+        kani::cover!(payload == [0, 0xff]);
+        kani::cover!(payload == [0xff, 0]);
     }
 }

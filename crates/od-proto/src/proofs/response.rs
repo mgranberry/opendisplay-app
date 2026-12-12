@@ -127,3 +127,144 @@ fn proof_auth_response_lengths() {
         assert!(proof == Err(DecodeError::InvalidFrame));
     }
 }
+
+#[kani::proof]
+fn proof_pipe_ack_mask_and_malformed_lengths() {
+    let highest: u8 = kani::any();
+    let mask_bytes: [u8; 4] = kani::any();
+    let pipe_end: bool = kani::any();
+    let frame = [
+        ACK,
+        PIPE_WRITE_START + 1,
+        highest,
+        mask_bytes[0],
+        mask_bytes[1],
+        mask_bytes[2],
+        mask_bytes[3],
+    ];
+    let (opcode, phase) = if pipe_end {
+        (command(0x82), PipeEnd)
+    } else {
+        (command(0x81), Reply)
+    };
+    let expected_mask = u32::from(mask_bytes[0])
+        | (u32::from(mask_bytes[1]) << 8)
+        | (u32::from(mask_bytes[2]) << 16)
+        | (u32::from(mask_bytes[3]) << 24);
+    assert_eq!(
+        ResponseDecoder::decode(opcode, phase, &frame),
+        Ok(Response::PipeDataAck {
+            highest,
+            mask: expected_mask
+        })
+    );
+    for length in [2usize, 4, 5, 6] {
+        assert_eq!(
+            ResponseDecoder::decode(opcode, phase, &frame[..length]),
+            Err(DecodeError::InvalidFrame)
+        );
+    }
+    kani::cover!(pipe_end && highest == 255 && expected_mask == u32::MAX);
+    kani::cover!(!pipe_end && highest == 0 && expected_mask == 0);
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_action_ack_gate_alias_classification() {
+    const ACTION_FIRE: u8 = 0x4d;
+    const AUTH_REQUIRED_WIRE: u8 = 0xfe;
+    let value: u8 = kani::any();
+    let frame = [ACK, ACTION_FIRE, value];
+    let opcode = command(ACTION_FIRE);
+    let result = ResponseDecoder::decode(opcode, Reply, &frame);
+    if value == AUTH_REQUIRED_WIRE || value == 0xff {
+        assert_eq!(result, Ok(Response::AmbiguousGateOrAck { opcode, value }));
+    } else {
+        assert_eq!(
+            result,
+            Ok(Response::Ack {
+                opcode,
+                data: &frame[2..]
+            })
+        );
+    }
+    kani::cover!(value == AUTH_REQUIRED_WIRE);
+    kani::cover!(value == 0xff);
+    kani::cover!(value == 0);
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_pipe_gate_alias_and_oversized_ack() {
+    const PIPE_DATA: u8 = 0x81;
+    const PIPE_END: u8 = 0x82;
+    const AUTH_REQUIRED_WIRE: u8 = 0xfe;
+    let pipe_end: bool = kani::any();
+    let alias: bool = kani::any();
+    let expected = if pipe_end {
+        command(PIPE_END)
+    } else {
+        command(PIPE_DATA)
+    };
+    let phase = if pipe_end { PipeEnd } else { Reply };
+    let opcode = command(PIPE_DATA);
+    let frame = if alias {
+        [AUTH_REQUIRED_WIRE, PIPE_DATA, 0]
+    } else {
+        [ACK, PIPE_DATA, AUTH_REQUIRED_WIRE]
+    };
+    let length = if alias { 2 } else { 3 };
+    assert_eq!(
+        ResponseDecoder::decode(expected, phase, &frame[..length]),
+        Ok(Response::AuthRequired { opcode })
+    );
+    assert_eq!(
+        ResponseDecoder::decode(expected, phase, &[ACK, PIPE_DATA, 0xff]),
+        Ok(Response::IntegrityFailure { opcode })
+    );
+    let overlong = [ACK, PIPE_DATA, 1, 2, 3, 4, 5, 6];
+    assert_eq!(
+        ResponseDecoder::decode(expected, phase, &overlong),
+        Err(DecodeError::InvalidFrame)
+    );
+    let invalid: u8 = kani::any();
+    kani::assume(invalid != AUTH_REQUIRED_WIRE && invalid != 0xff);
+    assert_eq!(
+        ResponseDecoder::decode(expected, phase, &[ACK, PIPE_DATA, invalid]),
+        Err(DecodeError::InvalidFrame)
+    );
+    kani::cover!(alias && pipe_end);
+    kani::cover!(!alias && !pipe_end);
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_refresh_codes_depend_on_session_phase() {
+    const REFRESH_DONE: u8 = 0x73;
+    const REFRESH_TIMEOUT: u8 = 0x74;
+    let timeout: bool = kani::any();
+    let refresh: bool = kani::any();
+    let echo = if timeout {
+        REFRESH_TIMEOUT
+    } else {
+        REFRESH_DONE
+    };
+    let opcode = command(echo);
+    let frame = [ACK, echo];
+    let phase = if refresh { Refresh } else { Reply };
+    let result = ResponseDecoder::decode(opcode, phase, &frame);
+    if refresh {
+        assert_eq!(
+            result,
+            if timeout {
+                Ok(Response::RefreshTimeout)
+            } else {
+                Ok(Response::RefreshSuccess)
+            }
+        );
+    } else {
+        assert_eq!(result, Ok(Response::Ack { opcode, data: &[] }));
+    }
+    kani::cover!(refresh && timeout);
+    kani::cover!(!refresh && !timeout);
+}

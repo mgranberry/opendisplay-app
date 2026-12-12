@@ -508,6 +508,8 @@ fn flex_builder_reserves_crc_capacity_before_accepting_a_record() {
     assert_eq!(exact_builder.push(&lut), Ok(0));
     let exact = exact_builder.finish().unwrap();
     assert_eq!(exact.len(), EXACT_CAPACITY);
+    // CRC-16/CCITT-FALSE over 00 00 01 00 af 04 00 00 00 ff ff.
+    assert_eq!(&exact[EXACT_CAPACITY - 2..], &[0x64, 0x6b]);
     assert!(FlexEnvelope::parse_validated(exact).is_ok());
     assert_eq!(MINIMUM_ENVELOPE_LEN, OUTER_HEADER_BYTES + OUTER_CRC_BYTES);
 }

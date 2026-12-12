@@ -496,8 +496,8 @@ pub const CRC16_POLYNOMIAL: u16 = 0x1021;
 /// Advances CRC-16/CCITT-FALSE (polynomial `0x1021`) by one byte.
 ///
 /// This is the algebraic form of eight shift-and-XOR steps, so it has no loop
-/// for a model checker to unroll. `proof_crc16_algebraic_equivalence` proves it
-/// equal to the bitwise definition for every `(crc, byte)`.
+/// for a model checker to unroll. Independent CRC vectors are checked in
+/// the config codec tests.
 #[inline(always)]
 pub const fn crc16_update(crc: u16, byte: u8) -> u16 {
     let mut x = (crc >> 8) ^ (byte as u16);

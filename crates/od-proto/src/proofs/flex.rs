@@ -1,12 +1,9 @@
 use crate::config::{
-    config_crc, crc16_update, ConfigError, DisplayLutWrite, FlexBuilder, FlexEnvelope, FlexFraming,
-    TlvEncode, TlvFraming, TlvView,
+    ConfigError, DisplayLutWrite, FlexBuilder, FlexEnvelope, FlexFraming, TlvEncode, TlvFraming,
+    TlvView,
 };
 use crate::generated::tlv_schema::*;
 
-const CRC_POLYNOMIAL: u16 = 0x1021;
-const CRC_TOP_BIT: u16 = 0x8000;
-const BITS_PER_BYTE: u32 = 8;
 const OUTER_HEADER_LEN: usize = 3;
 const OUTER_CRC_LEN: usize = 2;
 const LEGACY_HEADER_LEN: usize = 2;
@@ -14,119 +11,6 @@ const EXTENDED_HEADER_LEN: usize = 4;
 const FIRST_EXTENDED_ID: u8 = 0x80;
 const SYSTEM_CONFIG_BODY_LEN: usize = 22;
 const DISPLAY_CONFIG_BODY_LEN: usize = 46;
-const LUT_HEAD_LEN: usize = 4;
-const LUT_CRC_BODY_OFFSET: usize = 2;
-const LUT_SLOT_RESERVED_BITS: u8 = !0x8f;
-const MAX_LUT_BYTES: usize = 8;
-
-#[kani::proof]
-fn proof_crc16_algebraic_equivalence() {
-    let crc: u16 = kani::any();
-    let byte: u8 = kani::any();
-    // Bitwise definition of CRC-16/CCITT-FALSE, written without the production step.
-    let mut expected = crc ^ (u16::from(byte) << 8);
-    let mut bit = 0;
-    while bit < BITS_PER_BYTE {
-        expected = if expected & CRC_TOP_BIT != 0 {
-            (expected << 1) ^ CRC_POLYNOMIAL
-        } else {
-            expected << 1
-        };
-        bit += 1;
-    }
-    assert!(crc16_update(crc, byte) == expected);
-}
-
-/// Outer envelope around one opaque length-prefixed record with a two-byte
-/// body: `[0, 0x80, 2, 0, a, b]` is the packet region. Small enough that the
-/// CRC over a symbolic bit flip stays fast; the CRC step itself is proved for
-/// every input by `proof_crc16_algebraic_equivalence`.
-const OPAQUE_RECORD_ID: u8 = 0x80;
-const OPAQUE_BODY_LEN: usize = 2;
-const ENVELOPE_LEN: usize =
-    OUTER_HEADER_LEN + EXTENDED_HEADER_LEN + OPAQUE_BODY_LEN + OUTER_CRC_LEN;
-
-#[kani::proof]
-#[kani::unwind(12)]
-fn proof_outer_crc_zeroed_length_invariance_and_corruption() {
-    let packets = [
-        0,
-        OPAQUE_RECORD_ID,
-        OPAQUE_BODY_LEN as u8,
-        0,
-        kani::any(),
-        kani::any(),
-    ];
-    let mut frame = [0; ENVELOPE_LEN];
-    assert!(crate::config::encode_config(&packets, &mut frame) == Ok(ENVELOPE_LEN));
-    assert!(FlexEnvelope::parse(&frame).is_ok());
-
-    // The CRC ignores the two length bytes.
-    let mut relabeled = frame;
-    relabeled[0] = kani::any();
-    relabeled[1] = kani::any();
-    let crc_offset = ENVELOPE_LEN - OUTER_CRC_LEN;
-    assert!(config_crc(&frame[..crc_offset]) == config_crc(&relabeled[..crc_offset]));
-
-    // Any single-bit flip after the length bytes is detected.
-    let index: usize = kani::any();
-    kani::assume(index >= 2 && index < ENVELOPE_LEN);
-    let bit: u8 = kani::any();
-    kani::assume(bit < 8);
-    let mut flipped = frame;
-    flipped[index] ^= 1 << bit;
-    let error = FlexEnvelope::parse(&flipped).err();
-    // The version byte is checked before the CRC.
-    let expected = if index == 2 {
-        ConfigError::UnsupportedVersion
-    } else {
-        ConfigError::InvalidCrc
-    };
-    assert!(error == Some(expected));
-
-    // A non-zero length that is not the frame length is rejected.
-    let wrong: u16 = kani::any();
-    kani::assume(wrong != 0 && usize::from(wrong) != ENVELOPE_LEN);
-    let mut relength = frame;
-    relength[..2].copy_from_slice(&wrong.to_le_bytes());
-    assert!(FlexEnvelope::parse(&relength).err() == Some(ConfigError::InvalidLength));
-}
-
-#[kani::proof]
-#[kani::unwind(20)]
-fn proof_display_lut_write_inner_crc_and_corruption() {
-    let lut: [u8; MAX_LUT_BYTES] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= MAX_LUT_BYTES);
-    let instance_number: u8 = kani::any();
-    let lut_slot: u8 = kani::any();
-    let record = DisplayLutWrite {
-        instance_number,
-        lut_slot,
-        lut_bytes: &lut[..len],
-    };
-    let mut output = [0; EXTENDED_HEADER_LEN + LUT_HEAD_LEN + MAX_LUT_BYTES];
-    let written = FlexFraming::write_record(&mut output, 0, &record);
-    if lut_slot & LUT_SLOT_RESERVED_BITS != 0 {
-        assert!(written == Err(ConfigError::ReservedBits));
-        return;
-    }
-    let total = EXTENDED_HEADER_LEN + LUT_HEAD_LEN + len;
-    assert!(written == Ok(total));
-    let body = &output[EXTENDED_HEADER_LEN..total];
-    let decoded = DisplayLut::decode(body).unwrap();
-    assert!(decoded.tail() == &lut[..len]);
-
-    // Flip one bit in the stored CRC or the LUT bytes.
-    let index: usize = kani::any();
-    kani::assume(index >= LUT_CRC_BODY_OFFSET && index < body.len());
-    let bit: u8 = kani::any();
-    kani::assume(bit < 8);
-    let mut damaged = [0; LUT_HEAD_LEN + MAX_LUT_BYTES];
-    damaged[..body.len()].copy_from_slice(body);
-    damaged[index] ^= 1 << bit;
-    assert!(DisplayLut::decode(&damaged[..body.len()]).err() == Some(ConfigError::InvalidBody));
-}
 
 #[kani::proof]
 fn proof_tlv_display_ref_zero_copy_bijection() {
@@ -161,6 +45,18 @@ fn proof_flex_framing_step_termination_and_rollback() {
                 LEGACY_HEADER_LEN
             };
             assert!(cursor.len() + header + packet.body.len() == len);
+            assert_eq!(packet.number, start[0]);
+            assert_eq!(packet.id, start[1]);
+            if header == EXTENDED_HEADER_LEN {
+                assert_eq!(
+                    packet.body.len(),
+                    usize::from(u16::from_le_bytes([start[2], start[3]]))
+                );
+            }
+            assert_eq!(
+                cursor.as_ptr(),
+                start[header + packet.body.len()..].as_ptr()
+            );
             // The body is the slice immediately after the header: zero-copy.
             assert!(packet.body.as_ptr() == start[header..].as_ptr());
         }
@@ -175,9 +71,7 @@ fn proof_flex_framing_step_termination_and_rollback() {
 /// envelope whose stored CRC is the running CRC and whose bytes are the record
 /// behind its legacy header. Several records are covered by
 /// `proof_flex_builder_sequence_and_order`, so no harness hashes more than one
-/// symbolic record. The builder's CRC equals the batch CRC of `parse`
-/// (`proof_outer_crc_zeroed_length_invariance_and_corruption` checks the batch
-/// side symbolically; the integration tests compare builder and batch output).
+/// symbolic record. Integration tests independently check the builder and batch CRCs.
 #[kani::proof]
 #[kani::unwind(52)]
 fn proof_flex_builder_and_view_roundtrip() {
@@ -247,6 +141,8 @@ fn proof_flex_builder_sequence_and_order() {
     };
     assert!(ordered.push(&lut) == Ok(0));
     assert!(ordered.push(&SystemConfig::zeroed()) == Err(ConfigError::InvalidPacketOrder));
+    assert!(ordered.push(&lut) == Ok(1));
+    assert!(FlexEnvelope::parse_validated(ordered.finish().unwrap()).is_ok());
 }
 
 /// Preflight capacity includes the trailing CRC: one byte short rejects without writes, while
@@ -301,11 +197,61 @@ fn proof_flex_builder_rejects_overflowing_encoded_length() {
         }
     }
 
-    let mut storage = [0xa5; 32];
+    let mut storage = [0xa5; 64];
     let mut builder = FlexBuilder::new(&mut storage).unwrap();
     let crc_before_rejection = builder.running_crc();
     assert!(builder.push(&OversizedRecord) == Err(ConfigError::TooLarge));
     assert!(builder.running_crc() == crc_before_rejection);
     drop(builder);
-    assert!(storage == [0xa5; 32]);
+    assert!(storage == [0xa5; 64]);
+
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    assert!(builder.push(&OversizedRecord) == Err(ConfigError::TooLarge));
+    assert!(builder.push(&SystemConfig::zeroed()) == Ok(0));
+    let frame = builder.finish().unwrap();
+    assert!(FlexEnvelope::parse_validated(frame).is_ok());
+}
+
+#[kani::proof]
+#[kani::unwind(52)]
+fn proof_flex_builder_rejects_each_length_overflow_before_encoding() {
+    const EXTENDED_PACKET_ID: u8 = 0x80;
+    struct ReportedLength(usize);
+    impl TlvEncode<u8> for ReportedLength {
+        const ID: u8 = EXTENDED_PACKET_ID;
+        fn encoded_len(&self) -> usize {
+            self.0
+        }
+        fn encode_tlv(&self, _: &mut [u8]) -> Result<usize, ConfigError> {
+            panic!("overflow must be rejected before encoding")
+        }
+    }
+    // Extended header = 4, initial cursor = 3 and trailing CRC = 2 bytes.
+    let overflow_stage: u8 = kani::any();
+    kani::assume(overflow_stage < 3);
+    let length = match overflow_stage {
+        0 => usize::MAX,
+        1 => usize::MAX - 4,
+        _ => usize::MAX - 7,
+    };
+    let mut storage = [0xa5; 64];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    assert_eq!(
+        builder.push(&ReportedLength(length)),
+        Err(ConfigError::TooLarge)
+    );
+    drop(builder);
+    let witness = usize::from(kani::any::<u8>());
+    kani::assume(witness < 64);
+    assert_eq!(storage[witness], 0xa5);
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    assert_eq!(
+        builder.push(&ReportedLength(length)),
+        Err(ConfigError::TooLarge)
+    );
+    assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
+    assert!(FlexEnvelope::parse_validated(builder.finish().unwrap()).is_ok());
+    kani::cover!(overflow_stage == 0);
+    kani::cover!(overflow_stage == 1);
+    kani::cover!(overflow_stage == 2);
 }

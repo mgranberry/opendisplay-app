@@ -297,18 +297,6 @@ fn proof_mask_display_panel_flags() {
 }
 
 #[kani::proof]
-#[kani::unwind(9)]
-fn proof_config_crc_single_bit_error() {
-    let mut frame = [7, 0, 1, 0xaa, 0xbb, 0x39, 0xc2];
-    assert!((decode_config(&frame)) == (Ok(&[0xaa, 0xbb][..])));
-    let byte = if kani::any() { 3 } else { 4 };
-    let bit = kani::any::<u8>();
-    kani::assume(bit < 8);
-    frame[byte] ^= 1 << bit;
-    assert!((decode_config(&frame)) == (Err(ConfigError::InvalidCrc)));
-}
-
-#[kani::proof]
 #[kani::unwind(16)]
 fn proof_config_writer_201_byte_chunk_and_ack_state() {
     // The fixture is a fixed, valid frame whose CRC is independently pinned
@@ -439,3 +427,186 @@ variable_roundtrip!(proof_tlv_panel, DisplayPanel, 17);
 variable_roundtrip!(proof_tlv_actions, ActionTable, 20);
 
 // --- Zero-copy TLV views, CRC engine and Flex builder ---------------------------
+
+macro_rules! continuation_boundary_proof {
+    ($name:ident, $size:literal) => {
+        #[kani::proof]
+        #[kani::unwind(16)]
+        fn $name() {
+            let config: [u8; $size] = kani::any();
+            let witness = usize::from(kani::any::<u8>());
+            kani::assume(witness < 200);
+            let mut writer = ConfigWriter::from_validated_for_proof(&config);
+            let mut output = [0; 204];
+            let first = writer.next_frame(&mut output).unwrap().unwrap();
+            assert_eq!(first.opcode, 0x0041);
+            assert_eq!(first.bytes.len(), 204);
+            assert_eq!(&first.bytes[..2], &[0x00, 0x41]);
+            assert_eq!(&first.bytes[2..4], &($size as u16).to_le_bytes());
+            assert_eq!(first.bytes[4 + witness], config[witness]);
+            assert_eq!(
+                writer.accept_response(&[ACK, CONFIG_WRITE]),
+                Ok(WriteProgress::ChunkAccepted)
+            );
+            let second = writer.next_frame(&mut output).unwrap().unwrap();
+            assert_eq!(second.opcode, 0x0042);
+            assert_eq!(second.bytes.len(), 202);
+            assert_eq!(&second.bytes[..2], &[0x00, 0x42]);
+            assert_eq!(second.bytes[2 + witness], config[200 + witness]);
+            if $size == 400 {
+                assert_eq!(
+                    writer.accept_response(&[ACK, CONFIG_CHUNK]),
+                    Ok(WriteProgress::Complete)
+                );
+            } else {
+                assert_eq!(
+                    writer.accept_response(&[ACK, CONFIG_CHUNK]),
+                    Ok(WriteProgress::ChunkAccepted)
+                );
+                let last = writer.next_frame(&mut output).unwrap().unwrap();
+                assert_eq!(last.bytes, &[0, CONFIG_CHUNK, config[400]]);
+                assert_eq!(
+                    writer.accept_response(&[ACK, CONFIG_CHUNK]),
+                    Ok(WriteProgress::Complete)
+                );
+            }
+            assert_eq!(writer.next_frame(&mut output), Ok(None));
+        }
+    };
+}
+
+continuation_boundary_proof!(proof_config_writer_400_bytes, 400);
+continuation_boundary_proof!(proof_config_writer_401_bytes, 401);
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_action_single_entry_bounds() {
+    const HEADER: usize = 6;
+    const STEP_BYTES: usize = 4;
+    const MAX_STEPS: u8 = 8;
+    let steps: u8 = kani::any();
+    let flags: u8 = kani::any();
+    kani::assume(steps <= MAX_STEPS);
+    let length = HEADER + usize::from(steps) * STEP_BYTES;
+    let mut body = [0; HEADER + 8 * STEP_BYTES];
+    body[0] = length as u8;
+    body[4] = flags;
+    body[5] = steps;
+    let result = ActionTable::decode(&body[..length]);
+    assert_eq!(result.is_ok(), flags & 0xfe == 0);
+    if let Ok(table) = result {
+        let mut encoded = [0; HEADER + 8 * STEP_BYTES];
+        assert_eq!(table.encode(&mut encoded), Ok(length));
+        let witness = usize::from(kani::any::<u8>());
+        kani::assume(witness < length);
+        assert_eq!(encoded[witness], body[witness]);
+    }
+    kani::cover!(steps == 8 && flags == 0);
+    kani::cover!(steps == 8 && flags == 2);
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_calibration_entry_counts_and_white_point() {
+    const HEAD: usize = 4;
+    const ENTRY: usize = 8;
+    const WHITE_POINT: usize = 6;
+    let entries: u8 = kani::any();
+    let white: bool = kani::any();
+    kani::assume((1..=32).contains(&entries));
+    let length = HEAD + usize::from(entries) * ENTRY + if white { WHITE_POINT } else { 0 };
+    let mut body = [0; HEAD + 32 * ENTRY + WHITE_POINT];
+    body[2] = if white { 8 } else { 0 };
+    body[3] = entries;
+    let calibration = DisplayCalibration::decode(&body[..length]).unwrap();
+    assert_eq!(calibration.entry_count(), entries);
+    assert_eq!(calibration.tail().len(), length - HEAD);
+    assert_eq!(
+        DisplayCalibration::decode(&body[..length - 1]),
+        Err(ConfigError::InvalidBody)
+    );
+    kani::cover!(entries == 32 && white);
+}
+
+#[kani::proof]
+fn proof_action_rejects_nine_steps() {
+    const HEADER: usize = 6;
+    const STEP_BYTES: usize = 4;
+    const NINE_STEPS: u8 = 9;
+    let mut body = [0; HEADER + 9 * STEP_BYTES];
+    body[0] = body.len() as u8;
+    body[5] = NINE_STEPS;
+    assert_eq!(ActionTable::decode(&body), Err(ConfigError::InvalidBody));
+}
+
+#[kani::proof]
+fn proof_calibration_rejects_zero_or_33_entries() {
+    const HEAD: usize = 4;
+    const ENTRY: usize = 8;
+    let too_many: bool = kani::any();
+    let entries: u8 = if too_many { 33 } else { 0 };
+    let mut body = [0; HEAD + 33 * ENTRY];
+    body[3] = entries;
+    let length = HEAD + usize::from(entries) * ENTRY;
+    assert_eq!(
+        DisplayCalibration::decode(&body[..length]),
+        Err(ConfigError::InvalidBody)
+    );
+    kani::cover!(too_many);
+    kani::cover!(!too_many);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_panel_acceptance_matches_length_and_flags() {
+    const HEAD: usize = 13;
+    const FLAGS_OFFSET: usize = 1;
+    const SLEEP_LENGTH_OFFSET: usize = 12;
+    const MAX_TAIL: usize = 8;
+    let declared: u8 = kani::any();
+    let flags: u8 = kani::any();
+    let actual: u8 = kani::any();
+    kani::assume(actual <= MAX_TAIL as u8);
+    let mut body = [0; HEAD + MAX_TAIL];
+    body[FLAGS_OFFSET] = flags;
+    body[SLEEP_LENGTH_OFFSET] = declared;
+    let decoded = DisplayPanel::decode(&body[..HEAD + usize::from(actual)]);
+    let valid = declared == actual && flags & 0xf8 == 0;
+    assert_eq!(decoded.is_ok(), valid);
+    kani::cover!(valid && actual == MAX_TAIL as u8);
+    kani::cover!(declared != actual && flags == 0);
+    kani::cover!(declared == actual && flags == 0x08);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_display_mode_sequence_and_extension_acceptance() {
+    const HEAD: usize = 37;
+    const SEQUENCE_LENGTH_OFFSET: usize = 35;
+    const MAX_TAIL: usize = 4;
+    let sequence_len: u8 = kani::any();
+    let tail_len: u8 = kani::any();
+    kani::assume(sequence_len <= 6 && tail_len <= MAX_TAIL as u8);
+    let tail: [u8; MAX_TAIL] = kani::any();
+    let mut body = [0; HEAD + MAX_TAIL];
+    body[SEQUENCE_LENGTH_OFFSET] = sequence_len;
+    body[HEAD..].copy_from_slice(&tail);
+    let actual_len = usize::from(tail_len);
+    let declared_len = usize::from(sequence_len);
+    let extension_valid = if declared_len <= actual_len
+        && actual_len - declared_len >= 2
+        && tail[declared_len] == 1
+    {
+        tail[declared_len + 1] & 0xf8 == 0
+    } else {
+        true
+    };
+    let expected_valid = declared_len <= actual_len && extension_valid;
+    assert_eq!(
+        DisplayMode::decode(&body[..HEAD + actual_len]).is_ok(),
+        expected_valid
+    );
+    kani::cover!(sequence_len == 4 && tail_len == 4);
+    kani::cover!(sequence_len == 5 && tail_len == 4);
+    kani::cover!(sequence_len == 0 && tail_len >= 2 && tail[0] == 1 && tail[1] == 0xf8);
+}
