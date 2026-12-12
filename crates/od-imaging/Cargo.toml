@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 od-proto = { path = "../od-proto" }
+embedded-graphics-core = "=0.4.1"

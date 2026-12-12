@@ -2,6 +2,12 @@ use crate::layout::{
     pack_plane_by, resolve_layout, FrameLayout, FrameLayoutError, PlanePackOptions,
 };
 use crate::scheme::{palette_plane_code, validate_index, ColorScheme};
+use core::marker::PhantomData;
+use embedded_graphics_core::{
+    geometry::{OriginDimensions, Size},
+    pixelcolor::{raw::RawData, PixelColor},
+    prelude::{DrawTarget, Pixel},
+};
 
 fn set_cell(byte: &mut u8, position: usize, bits: usize, value: u8) {
     let shift = 8 - bits * (position + 1);
@@ -16,6 +22,7 @@ pub enum FramebufferError {
     BufferTooSmall { required: usize, available: usize },
     OutOfBounds { x: u16, y: u16 },
     InvalidPaletteIndex { index: u8, scheme: ColorScheme },
+    ColorDepthMismatch { required: usize, provided: usize },
 }
 
 /// Row-padded, plane-major framebuffer. Each packed row starts on a byte boundary.
@@ -73,6 +80,27 @@ impl<'a> Framebuffer<'a> {
     }
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         self.buf
+    }
+
+    /// Borrows this packed framebuffer as an embedded-graphics drawing target.
+    ///
+    /// `color_to_index` must map the selected embedded-graphics color space to
+    /// this OpenDisplay scheme's palette. It uses static dispatch and does not
+    /// allocate. If the mapper returns an invalid palette index for a later
+    /// pixel, pixels earlier in the iterator may already have been written.
+    pub fn draw_target_with<C, M>(
+        &mut self,
+        color_to_index: M,
+    ) -> FramebufferDrawTarget<'_, 'a, C, M>
+    where
+        C: PixelColor,
+        M: Fn(C) -> u8,
+    {
+        FramebufferDrawTarget {
+            framebuffer: self,
+            color_to_index,
+            _color: PhantomData,
+        }
     }
 
     /// Write this framebuffer through the configured panel layout into caller-owned storage.
@@ -156,6 +184,70 @@ impl<'a> Framebuffer<'a> {
                 bits,
                 code,
             );
+        }
+        Ok(())
+    }
+}
+
+pub struct FramebufferDrawTarget<'f, 'buf, C, M> {
+    framebuffer: &'f mut Framebuffer<'buf>,
+    color_to_index: M,
+    _color: PhantomData<C>,
+}
+
+impl<C, M> OriginDimensions for FramebufferDrawTarget<'_, '_, C, M>
+where
+    C: PixelColor,
+    M: Fn(C) -> u8,
+    C::Raw: RawData<Storage = u8>,
+{
+    fn size(&self) -> Size {
+        Size::new(
+            u32::from(self.framebuffer.width),
+            u32::from(self.framebuffer.height),
+        )
+    }
+}
+
+impl<C, M> DrawTarget for FramebufferDrawTarget<'_, '_, C, M>
+where
+    C: PixelColor,
+    M: Fn(C) -> u8,
+    C::Raw: RawData<Storage = u8>,
+{
+    type Color = C;
+    type Error = FramebufferError;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        let scheme = self.framebuffer.scheme;
+        let required = match scheme {
+            ColorScheme::Mono1Bpp => 1,
+            ColorScheme::BwrDualPlane
+            | ColorScheme::BwyDualPlane
+            | ColorScheme::Bwry2Bpp
+            | ColorScheme::Gray4Bpp2 => 2,
+            ColorScheme::Spectra6Nibble => 3,
+            ColorScheme::Gray16Bpp4 => 4,
+        };
+        if C::Raw::BITS_PER_PIXEL < required {
+            return Err(FramebufferError::ColorDepthMismatch {
+                required,
+                provided: C::Raw::BITS_PER_PIXEL,
+            });
+        }
+
+        for Pixel(point, color) in pixels {
+            let (Ok(x), Ok(y)) = (u16::try_from(point.x), u16::try_from(point.y)) else {
+                continue;
+            };
+            if x >= self.framebuffer.width || y >= self.framebuffer.height {
+                continue;
+            }
+            let index = (self.color_to_index)(color);
+            self.framebuffer.set_pixel(x, y, index)?;
         }
         Ok(())
     }

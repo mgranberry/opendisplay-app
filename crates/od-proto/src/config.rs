@@ -410,6 +410,11 @@ pub(crate) fn display_mode_sequence(sequence_length: u16, tail: &[u8]) -> Option
     if sequence_length & DISPLAY_MODE_SEQ_COMPRESSED != 0 {
         return None;
     }
+    display_mode_stored_sequence(sequence_length, tail)
+}
+
+/// Returns the stored sequence bytes, whether raw or compressed.
+pub(crate) fn display_mode_stored_sequence(sequence_length: u16, tail: &[u8]) -> Option<&[u8]> {
     tail.get(..usize::from(sequence_length & DISPLAY_MODE_SEQ_LENGTH_MASK))
 }
 

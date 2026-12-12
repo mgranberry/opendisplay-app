@@ -7,7 +7,7 @@ mod scanline;
 mod scheme;
 mod stream;
 
-pub use framebuffer::{Framebuffer, FramebufferError};
+pub use framebuffer::{Framebuffer, FramebufferDrawTarget, FramebufferError};
 pub use layout::{
     pack_plane, resolve_layout, FrameGeometry, FrameLayout, FrameLayoutError, PlanePackOptions,
 };
@@ -24,6 +24,11 @@ pub use stream::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use embedded_graphics_core::{
+        pixelcolor::{Gray2, IntoStorage},
+        prelude::{DrawTarget, Point},
+        Pixel,
+    };
 
     #[test]
     fn mono_rows_pad_and_pack_msb_first() {
@@ -115,6 +120,27 @@ mod tests {
             ColorScheme::Mono1Bpp.required_len(0, 2),
             Err(FramebufferError::ZeroDimension)
         );
+    }
+
+    #[test]
+    fn framebuffer_is_a_draw_target_for_palette_colors() {
+        let mut bytes = [0u8; 1];
+        let mut framebuffer = Framebuffer::new(&mut bytes, 2, 1, ColorScheme::Bwry2Bpp).unwrap();
+        framebuffer
+            .draw_target_with(|gray: Gray2| match gray.into_storage() {
+                0 => 0,
+                1 => 2,
+                2 => 3,
+                3 => 1,
+                _ => unreachable!("Gray2 has only four values"),
+            })
+            .draw_iter([
+                Pixel(Point::new(0, 0), Gray2::new(1)),
+                Pixel(Point::new(1, 0), Gray2::new(2)),
+                Pixel(Point::new(-1, 0), Gray2::new(3)),
+            ])
+            .unwrap();
+        assert_eq!(framebuffer.as_bytes(), &[0xb0]);
     }
 
     #[test]

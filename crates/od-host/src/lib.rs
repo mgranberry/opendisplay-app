@@ -2,5 +2,5 @@
 #![forbid(unsafe_code)]
 
 pub mod oracle;
-pub mod virtual_transport;
+pub mod raw_deflate;
 pub mod zlib;

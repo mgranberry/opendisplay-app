@@ -59,3 +59,33 @@ pub trait ZlibEncoder {
         finish: bool,
     ) -> Result<EncodeProgress, Self::Error>;
 }
+
+/// One-shot status from decoding a raw RFC 1951 stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawDeflateStatus {
+    NeedInput,
+    NeedOutput,
+    Finished,
+}
+
+/// Progress made while decoding one complete raw-DEFLATE stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawDeflateProgress {
+    pub consumed: usize,
+    pub written: usize,
+    pub status: RawDeflateStatus,
+}
+
+/// Pluggable raw-DEFLATE decoder for bounded protocol data such as compressed
+/// `DisplayMode` sequences. Implementations must use a history window no larger
+/// than 1024 bytes, write only to the caller's output, and report `Finished`
+/// only after the final block. `consumed` must exclude any trailing input.
+pub trait RawDeflateDecoder {
+    type Error;
+
+    fn decode_raw(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<RawDeflateProgress, Self::Error>;
+}

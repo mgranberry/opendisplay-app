@@ -1,3 +1,4 @@
+use od_proto::compress::{RawDeflateDecoder, RawDeflateProgress, RawDeflateStatus};
 use od_proto::config::{encode_config, FlexEnvelope};
 use od_proto::drive_modes::{
     DriveModeCapabilities, DriveModeError, DriveModeKind, InvalidationReason, PartialOutcome,
@@ -156,6 +157,50 @@ fn custom_mode_config_with(
     let len = encode_config(&packets[..cursor], &mut config).unwrap();
     config[len..].fill(0);
     config
+}
+
+struct FixedSequenceDecoder {
+    calls: u8,
+    result: &'static [u8],
+}
+
+impl RawDeflateDecoder for FixedSequenceDecoder {
+    type Error = ();
+
+    fn decode_raw(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<RawDeflateProgress, Self::Error> {
+        self.calls += 1;
+        if output.len() < self.result.len() {
+            return Ok(RawDeflateProgress {
+                consumed: 0,
+                written: 0,
+                status: RawDeflateStatus::NeedOutput,
+            });
+        }
+        output[..self.result.len()].copy_from_slice(self.result);
+        Ok(RawDeflateProgress {
+            consumed: input.len(),
+            written: self.result.len(),
+            status: RawDeflateStatus::Finished,
+        })
+    }
+}
+
+struct ProgressDecoder(RawDeflateProgress);
+
+impl RawDeflateDecoder for ProgressDecoder {
+    type Error = ();
+
+    fn decode_raw(
+        &mut self,
+        _input: &[u8],
+        _output: &mut [u8],
+    ) -> Result<RawDeflateProgress, Self::Error> {
+        Ok(self.0)
+    }
 }
 
 fn native_mode_config_with_waveforms(draw: u8, clear: u8) -> [u8; 128] {
@@ -387,6 +432,18 @@ fn rectangle_planning_handles_native_and_uninspected_compressed_modes() {
         assert_eq!(mode.rectangle_support(), RectangleModeSupport::Unsupported);
     }
 
+    let invalid_after_window = custom_mode_config(9, &[0, 12, 1, 1, 0, 0, 3, 0, 0x7f], false);
+    let len = usize::from(u16::from_le_bytes([
+        invalid_after_window[0],
+        invalid_after_window[1],
+    ]));
+    let envelope = FlexEnvelope::parse_validated(&invalid_after_window[..len]).unwrap();
+    let mode = ConfiguredDriveMode::from_flex(&envelope, 0, 0)
+        .unwrap()
+        .unwrap();
+    assert!(!mode.sequence_has_window());
+    assert_eq!(mode.rectangle_support(), RectangleModeSupport::Unsupported);
+
     let fast_two_plane = custom_mode_config_with(7, &[0, 12, 1, 1, 0, 0, 3], false, 1, 4, 8);
     let len = usize::from(u16::from_le_bytes([fast_two_plane[0], fast_two_plane[1]]));
     let envelope = FlexEnvelope::parse_validated(&fast_two_plane[..len]).unwrap();
@@ -467,6 +524,145 @@ fn rectangle_planning_handles_native_and_uninspected_compressed_modes() {
             .rectangle_support(),
         RectangleModeSupport::Unsupported
     );
+}
+
+#[test]
+fn compressed_mode_inspection_uses_optional_caller_scratch() {
+    use od_proto::drive_modes::{
+        ConfiguredDriveMode, ModeResolveError, RectangleModeSupport, RectanglePlanError,
+    };
+
+    // This stored raw-DEFLATE payload expands to WINDOW followed by IMAGE.
+    let compressed = custom_mode_config(
+        0x800c,
+        &[0x01, 0x07, 0x00, 0xf8, 0xff, 0, 12, 1, 1, 0, 0, 3],
+        false,
+    );
+    let len = usize::from(u16::from_le_bytes([compressed[0], compressed[1]]));
+    let envelope = FlexEnvelope::parse_validated(&compressed[..len]).unwrap();
+    let mut decoder = FixedSequenceDecoder {
+        calls: 0,
+        result: &[0, 12, 1, 1, 0, 0, 3],
+    };
+
+    let unresolved =
+        ConfiguredDriveMode::from_flex_with_decoder(&envelope, 0, 0, &mut decoder, None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(decoder.calls, 0);
+    assert_eq!(
+        unresolved.rectangle_support(),
+        RectangleModeSupport::CompressedSequenceUninspected
+    );
+
+    let mut state = PartialState::new();
+    state.record_full_refresh(Some(0x1234));
+    assert_eq!(
+        state.plan_rectangle_with_decoder(
+            &envelope,
+            0,
+            0,
+            PartialRect {
+                x: 4,
+                y: 0,
+                w: 4,
+                h: 8
+            },
+            &mut decoder,
+            None,
+        ),
+        Err(RectanglePlanError::CompressedSequenceUninspected)
+    );
+    assert_eq!(decoder.calls, 0);
+
+    let mut scratch = [0u8; 32];
+    let resolved = ConfiguredDriveMode::from_flex_with_decoder(
+        &envelope,
+        0,
+        0,
+        &mut decoder,
+        Some(&mut scratch),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(decoder.calls, 1);
+    assert_eq!(
+        resolved.rectangle_support(),
+        RectangleModeSupport::Supported
+    );
+
+    let mut short_decoder = FixedSequenceDecoder {
+        calls: 0,
+        result: &[0, 12, 1, 1, 0, 0, 3],
+    };
+    let mut short_scratch = [0u8; 2];
+    assert_eq!(
+        ConfiguredDriveMode::from_flex_with_decoder(
+            &envelope,
+            0,
+            0,
+            &mut short_decoder,
+            Some(&mut short_scratch),
+        ),
+        Err(ModeResolveError::OutputBufferTooSmall)
+    );
+
+    let stored_len = 12;
+    let mut scratch = [0u8; 32];
+    for (progress, expected) in [
+        (
+            RawDeflateProgress {
+                consumed: stored_len,
+                written: 0,
+                status: RawDeflateStatus::Finished,
+            },
+            ModeResolveError::EmptySequence,
+        ),
+        (
+            RawDeflateProgress {
+                consumed: stored_len - 1,
+                written: 7,
+                status: RawDeflateStatus::Finished,
+            },
+            ModeResolveError::TrailingInput,
+        ),
+        (
+            RawDeflateProgress {
+                consumed: stored_len + 1,
+                written: 7,
+                status: RawDeflateStatus::Finished,
+            },
+            ModeResolveError::InvalidDecoderProgress,
+        ),
+        (
+            RawDeflateProgress {
+                consumed: stored_len,
+                written: scratch.len() + 1,
+                status: RawDeflateStatus::Finished,
+            },
+            ModeResolveError::InvalidDecoderProgress,
+        ),
+        (
+            RawDeflateProgress {
+                consumed: stored_len,
+                written: 0,
+                status: RawDeflateStatus::NeedInput,
+            },
+            ModeResolveError::IncompleteStream,
+        ),
+    ] {
+        let mut progress_decoder = ProgressDecoder(progress);
+        assert_eq!(
+            ConfiguredDriveMode::from_flex_with_decoder(
+                &envelope,
+                0,
+                0,
+                &mut progress_decoder,
+                Some(&mut scratch),
+            ),
+            Err(expected)
+        );
+    }
 }
 
 #[test]

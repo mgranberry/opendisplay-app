@@ -1,8 +1,10 @@
 //! FW 3.x drive-mode capability mapping and per-device partial/ETag state.
 
+use crate::compress::{RawDeflateDecoder, RawDeflateStatus};
 use crate::config::{
     display_mode_extension as mode_extension_bytes, display_mode_sequence,
-    display_mode_sequence_is_compressed, ConfigError, FlexEnvelope, PacketReader,
+    display_mode_sequence_is_compressed, display_mode_stored_sequence, ConfigError, FlexEnvelope,
+    PacketReader,
 };
 use crate::generated::tlv_schema::{DisplayConfigRef, DisplayMode};
 
@@ -59,6 +61,7 @@ const WINDOW_GEOMETRY_RESERVED_MASK: u8 = 0xc0;
 const WINDOW_GEOMETRY_MIRROR: u8 = 0x10;
 const WINDOW_GEOMETRY_SELECTOR_MASK: u8 = 0x07;
 const WINDOW_GEOMETRY_WIDTH_SELECTOR: u8 = 6;
+pub const MODE_SEQUENCE_OUTPUT_MAX: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RectangleModeSupport {
@@ -73,6 +76,24 @@ pub enum FastStreamRequirement {
     NotFast,
     CurrentFrameOnly,
     OldAndNewPlanes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeResolveError<E> {
+    Config(ConfigError),
+    Decoder(E),
+    OutputBufferTooSmall,
+    InvalidDecoderProgress,
+    IncompleteStream,
+    TrailingInput,
+    EmptySequence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RectanglePlanError<E> {
+    Plan(DriveModeError),
+    Resolve(ModeResolveError<E>),
+    CompressedSequenceUninspected,
 }
 
 /// Drive-mode capabilities declared for a device.
@@ -158,34 +179,62 @@ impl ConfiguredDriveMode {
             } else {
                 mode.color_scheme()
             };
-            let (flags, _, rect_align) = mode_extension(&mode);
-            let (rectangle_support, rectangle_alignment, sequence_has_window) =
-                rectangle_support_for(
-                    &display,
-                    &mode,
-                    color_scheme,
-                    flags,
-                    rect_align,
-                    native_controller,
-                );
-            let fast_stream_requirement = if flags & MODE_FLAG_FAST == 0 {
-                FastStreamRequirement::NotFast
-            } else if native_controller {
-                FastStreamRequirement::CurrentFrameOnly
-            } else {
-                FastStreamRequirement::OldAndNewPlanes
-            };
-            selected = Some(Self {
-                mode_index,
+            selected = Some(configured_mode_from_wire(
+                &display,
+                &mode,
                 color_scheme,
-                passes: mode.passes(),
-                fast_stream_requirement,
-                rectangle_alignment,
-                sequence_has_window,
-                rectangle_support,
-                width: display.pixel_width(),
-                height: display.pixel_height(),
-            });
+                native_controller,
+                None,
+            ));
+        }
+        Ok(selected)
+    }
+
+    /// Resolves a mode while optionally inflating its compressed sequence into
+    /// caller-provided scratch. `None` scratch leaves compressed sequences
+    /// explicitly uninspected without invoking the decoder.
+    pub fn from_flex_with_decoder<D: RawDeflateDecoder>(
+        envelope: &FlexEnvelope<'_>,
+        instance_number: u8,
+        mode_index: u8,
+        decoder: &mut D,
+        sequence_scratch: Option<&mut [u8]>,
+    ) -> Result<Option<Self>, ModeResolveError<D::Error>> {
+        let display =
+            find_display_config(envelope, instance_number).map_err(ModeResolveError::Config)?;
+        let native_controller =
+            has_native_controller(envelope, instance_number).map_err(ModeResolveError::Config)?;
+        let mut scratch = sequence_scratch;
+        let mut selected = None;
+        for item in envelope.tlvs().iter_of::<DisplayMode<'_>>() {
+            let (_, mode) = item.map_err(ModeResolveError::Config)?;
+            if mode.instance_number() != instance_number || mode.mode_index() != mode_index {
+                continue;
+            }
+            if selected.is_some() {
+                return Err(ModeResolveError::Config(ConfigError::InvalidBody));
+            }
+            let color_scheme = if mode.color_scheme() == COLOR_SCHEME_INHERIT {
+                display.color_scheme()
+            } else {
+                mode.color_scheme()
+            };
+            let decoded_sequence =
+                if !native_controller && display_mode_sequence_is_compressed(mode.seq_len()) {
+                    match scratch.as_deref_mut() {
+                        Some(output) => Some(inflate_mode_sequence(&mode, decoder, output)?),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+            selected = Some(configured_mode_from_wire(
+                &display,
+                &mode,
+                color_scheme,
+                native_controller,
+                decoded_sequence,
+            ));
         }
         Ok(selected)
     }
@@ -280,6 +329,7 @@ impl DriveModeCapabilities {
                 flags,
                 rect_align,
                 native_controller,
+                None,
             );
             result.supports_rectangle |= rect_support == RectangleModeSupport::Supported;
             result.supports_hold_code |= hold_mask != 0 && hold_mask != u8::MAX;
@@ -392,6 +442,7 @@ fn rectangle_support_for(
     flags: u8,
     rectangle_alignment: u8,
     native_controller: bool,
+    decoded_sequence: Option<SequenceFeatures>,
 ) -> (RectangleModeSupport, u8, bool) {
     let alignment = if rectangle_alignment == 0 {
         RECT_ALIGN_DEFAULT
@@ -429,7 +480,7 @@ fn rectangle_support_for(
     if flags & MODE_FLAG_FAST != 0 && !single_plane_scheme(effective_scheme) {
         return (RectangleModeSupport::Unsupported, alignment, false);
     }
-    let Some(sequence) = mode_sequence_features(mode) else {
+    let Some(sequence) = decoded_sequence.or_else(|| mode_sequence_features(mode)) else {
         return if display_mode_sequence_is_compressed(mode.seq_len()) {
             (
                 RectangleModeSupport::CompressedSequenceUninspected,
@@ -468,6 +519,80 @@ fn rectangle_support_for(
     }
 }
 
+fn configured_mode_from_wire(
+    display: &DisplayConfigRef<'_>,
+    mode: &DisplayMode<'_>,
+    color_scheme: u8,
+    native_controller: bool,
+    decoded_sequence: Option<SequenceFeatures>,
+) -> ConfiguredDriveMode {
+    let (flags, _, rect_align) = mode_extension(mode);
+    let (rectangle_support, rectangle_alignment, sequence_has_window) = rectangle_support_for(
+        display,
+        mode,
+        color_scheme,
+        flags,
+        rect_align,
+        native_controller,
+        decoded_sequence,
+    );
+    let fast_stream_requirement = if flags & MODE_FLAG_FAST == 0 {
+        FastStreamRequirement::NotFast
+    } else if native_controller {
+        FastStreamRequirement::CurrentFrameOnly
+    } else {
+        FastStreamRequirement::OldAndNewPlanes
+    };
+    ConfiguredDriveMode {
+        mode_index: mode.mode_index(),
+        color_scheme,
+        passes: mode.passes(),
+        fast_stream_requirement,
+        rectangle_alignment,
+        sequence_has_window,
+        rectangle_support,
+        width: display.pixel_width(),
+        height: display.pixel_height(),
+    }
+}
+
+fn inflate_mode_sequence<D: RawDeflateDecoder>(
+    mode: &DisplayMode<'_>,
+    decoder: &mut D,
+    scratch: &mut [u8],
+) -> Result<SequenceFeatures, ModeResolveError<D::Error>> {
+    let stored = display_mode_stored_sequence(mode.seq_len(), mode.tail())
+        .ok_or(ModeResolveError::Config(ConfigError::InvalidBody))?;
+    if stored.is_empty() {
+        return Err(ModeResolveError::Config(ConfigError::InvalidBody));
+    }
+    let output_capacity = scratch.len().min(MODE_SEQUENCE_OUTPUT_MAX);
+    let output = scratch
+        .get_mut(..output_capacity)
+        .ok_or(ModeResolveError::OutputBufferTooSmall)?;
+    if output.is_empty() {
+        return Err(ModeResolveError::OutputBufferTooSmall);
+    }
+    let progress = decoder
+        .decode_raw(stored, output)
+        .map_err(ModeResolveError::Decoder)?;
+    if progress.consumed > stored.len() || progress.written > output.len() {
+        return Err(ModeResolveError::InvalidDecoderProgress);
+    }
+    match progress.status {
+        RawDeflateStatus::Finished => {}
+        RawDeflateStatus::NeedOutput => return Err(ModeResolveError::OutputBufferTooSmall),
+        RawDeflateStatus::NeedInput => return Err(ModeResolveError::IncompleteStream),
+    }
+    if progress.consumed != stored.len() {
+        return Err(ModeResolveError::TrailingInput);
+    }
+    if progress.written == 0 {
+        return Err(ModeResolveError::EmptySequence);
+    }
+    Ok(scan_drive_sequence(&output[..progress.written]))
+}
+
 #[derive(Clone, Copy, Default)]
 struct SequenceFeatures {
     valid: bool,
@@ -479,7 +604,13 @@ struct SequenceFeatures {
 }
 
 fn mode_sequence_features(mode: &DisplayMode<'_>) -> Option<SequenceFeatures> {
-    let mut remaining = display_mode_sequence(mode.seq_len(), mode.tail())?;
+    Some(scan_drive_sequence(display_mode_sequence(
+        mode.seq_len(),
+        mode.tail(),
+    )?))
+}
+
+fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
     let mut features = SequenceFeatures {
         valid: true,
         ..SequenceFeatures::default()
@@ -488,18 +619,16 @@ fn mode_sequence_features(mode: &DisplayMode<'_>) -> Option<SequenceFeatures> {
         let step_len = usize::from(remaining[0]);
         if step_len != 0 {
             let Some(next) = remaining.get(1 + step_len..) else {
-                features.valid = false;
-                return Some(features);
+                return invalid_sequence_features();
             };
             remaining = next;
             continue;
         }
         let Some((&escape, args)) = remaining.get(1..).and_then(|bytes| bytes.split_first()) else {
-            features.valid = false;
-            return Some(features);
+            return invalid_sequence_features();
         };
         let consumed = match escape {
-            DRIVE_SEQ_ESCAPE_END => return Some(features),
+            DRIVE_SEQ_ESCAPE_END => return features,
             DRIVE_SEQ_ESCAPE_BUSY | DRIVE_SEQ_ESCAPE_LUT => 2,
             DRIVE_SEQ_ESCAPE_IMAGE => {
                 features.has_image = true;
@@ -508,46 +637,38 @@ fn mode_sequence_features(mode: &DisplayMode<'_>) -> Option<SequenceFeatures> {
             }
             DRIVE_SEQ_ESCAPE_SUBST => {
                 let Some(&count) = args.first() else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if count == 0 || count > DRIVE_SEQ_WINDOW_MAX_COMMANDS {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 3 + usize::from(count) * 2
             }
             DRIVE_SEQ_ESCAPE_DELAY => 4,
             DRIVE_SEQ_ESCAPE_SET_PIN => {
                 let Some(&value) = args.get(1) else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if value > 2 {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 4
             }
             DRIVE_SEQ_ESCAPE_READ_SCRATCH => {
                 let Some(&length) = args.get(1) else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if length == 0 || length > DRIVE_SEQ_SCRATCH_LEN {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 4
             }
             DRIVE_SEQ_ESCAPE_IMAGE_SLICE => {
                 let (Some(&slice), Some(&slice_of)) = (args.first(), args.get(1)) else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if slice_of == 0 || slice >= slice_of {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 features.has_image = true;
                 features.window_precedes_image |= features.has_window;
@@ -556,41 +677,34 @@ fn mode_sequence_features(mode: &DisplayMode<'_>) -> Option<SequenceFeatures> {
             }
             DRIVE_SEQ_ESCAPE_CS_SELECT => {
                 let Some(&select) = args.first() else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if select > 1 {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 features.selects_second_cs |= select == 1;
                 3
             }
             DRIVE_SEQ_ESCAPE_WRITE_SCRATCH => {
                 let (Some(&offset), Some(&length)) = (args.get(1), args.get(2)) else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if offset.saturating_add(length) > DRIVE_SEQ_SCRATCH_LEN {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 5
             }
             DRIVE_SEQ_ESCAPE_LUT_SLICE => 6,
             DRIVE_SEQ_ESCAPE_WINDOW => {
                 let Some(&count) = args.first() else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if count == 0 || count > DRIVE_SEQ_WINDOW_MAX_COMMANDS {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 let needed = 3 + usize::from(count) * 2;
                 if remaining.len() < needed {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 let pairs_end = 1 + usize::from(count) * 2;
                 let mut pair_offset = 1;
@@ -603,12 +717,10 @@ fn mode_sequence_features(mode: &DisplayMode<'_>) -> Option<SequenceFeatures> {
                             || (value & WINDOW_GEOMETRY_MIRROR != 0
                                 && selector >= WINDOW_GEOMETRY_WIDTH_SELECTOR)
                         {
-                            features.valid = false;
-                            return Some(features);
+                            return invalid_sequence_features();
                         }
                     } else if kind != WINDOW_KIND_LITERAL {
-                        features.valid = false;
-                        return Some(features);
+                        return invalid_sequence_features();
                     }
                     pair_offset += 2;
                 }
@@ -618,27 +730,23 @@ fn mode_sequence_features(mode: &DisplayMode<'_>) -> Option<SequenceFeatures> {
             }
             DRIVE_SEQ_ESCAPE_FILL => {
                 let Some(&format) = args.get(2) else {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 };
                 if format & 0x03 > 2 || format & 0x7c != 0 {
-                    features.valid = false;
-                    return Some(features);
+                    return invalid_sequence_features();
                 }
                 5
             }
             _ => {
-                features.valid = false;
-                return Some(features);
+                return invalid_sequence_features();
             }
         };
         let Some(next) = remaining.get(consumed..) else {
-            features.valid = false;
-            return Some(features);
+            return invalid_sequence_features();
         };
         remaining = next;
     }
-    Some(features)
+    features
 }
 
 /// Reads the optional v1 extension after the encoded drive sequence. Unknown
@@ -668,6 +776,13 @@ fn mode_extension(mode: &DisplayMode<'_>) -> (u8, u8, u8) {
 }
 
 /// Rectangle for a partial update.
+fn invalid_sequence_features() -> SequenceFeatures {
+    SequenceFeatures {
+        valid: false,
+        ..SequenceFeatures::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartialRect {
     pub x: u16,
@@ -839,6 +954,41 @@ impl PartialState {
         let mode = ConfiguredDriveMode::from_flex(envelope, instance_number, mode_index)
             .map_err(|_| DriveModeError::UnsupportedMode)?
             .ok_or(DriveModeError::UnsupportedMode)?;
+        self.plan_rectangle_for_mode(&mode, rect)
+    }
+
+    /// Plans a rectangle and, when scratch is supplied, inspects compressed
+    /// drive sequences using the caller's raw-DEFLATE decoder.
+    pub fn plan_rectangle_with_decoder<D: RawDeflateDecoder>(
+        &self,
+        envelope: &FlexEnvelope<'_>,
+        instance_number: u8,
+        mode_index: u8,
+        rect: PartialRect,
+        decoder: &mut D,
+        sequence_scratch: Option<&mut [u8]>,
+    ) -> Result<PartialOutcome, RectanglePlanError<D::Error>> {
+        let mode = ConfiguredDriveMode::from_flex_with_decoder(
+            envelope,
+            instance_number,
+            mode_index,
+            decoder,
+            sequence_scratch,
+        )
+        .map_err(RectanglePlanError::Resolve)?
+        .ok_or(RectanglePlanError::Plan(DriveModeError::UnsupportedMode))?;
+        if mode.rectangle_support == RectangleModeSupport::CompressedSequenceUninspected {
+            return Err(RectanglePlanError::CompressedSequenceUninspected);
+        }
+        self.plan_rectangle_for_mode(&mode, rect)
+            .map_err(RectanglePlanError::Plan)
+    }
+
+    fn plan_rectangle_for_mode(
+        &self,
+        mode: &ConfiguredDriveMode,
+        rect: PartialRect,
+    ) -> Result<PartialOutcome, DriveModeError> {
         if !mode.supports_rectangle() {
             return Err(DriveModeError::UnsupportedMode);
         }
@@ -851,7 +1001,7 @@ impl PartialState {
         match self.displayed_etag {
             Some(old_etag) => Ok(PartialOutcome::RectangleSupported {
                 old_etag,
-                mode_index,
+                mode_index: mode.mode_index,
             }),
             None => Ok(PartialOutcome::FullRefreshRequired(
                 self.last_invalidation
