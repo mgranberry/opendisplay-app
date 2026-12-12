@@ -54,6 +54,24 @@ impl DisplayCalibration<'_> {
     }
 }
 
+impl DisplayPanel<'_> {
+    /// Returns the sleep sequence, excluding any bytes appended after it.
+    ///
+    /// `decode` validates that the tail contains at least `sleep_seq_len()`
+    /// bytes, while preserving firmware-specific/versioned extension bytes.
+    pub fn sleep_sequence(&self) -> &[u8] {
+        &self.tail()[..usize::from(self.sleep_seq_len())]
+    }
+
+    /// Returns bytes appended after the declared sleep sequence.
+    ///
+    /// The pinned firmware uses a versioned extension here. Unknown extension
+    /// contents remain available to callers and are retained by re-encoding.
+    pub fn extension(&self) -> &[u8] {
+        &self.tail()[usize::from(self.sleep_seq_len())..]
+    }
+}
+
 /// First packet ID whose header carries a little-endian `u16` body length.
 pub const LENGTH_PREFIXED_PACKET_ID: u8 = 0x80;
 
@@ -429,7 +447,7 @@ pub fn validate_tail(id: u8, head: &[u8], tail: &[u8]) -> Result<(), ConfigError
         }
         DisplayPanel::ID if head.len() == DisplayPanel::HEAD_LEN => {
             let sleep_sequence_length = head[DisplayPanel::SLEEP_SEQ_LEN_OFFSET];
-            tail.len() == usize::from(sleep_sequence_length)
+            tail.len() >= usize::from(sleep_sequence_length)
         }
         ActionTable::ID if head.is_empty() => action_entries_are_valid(tail),
         _ => false,

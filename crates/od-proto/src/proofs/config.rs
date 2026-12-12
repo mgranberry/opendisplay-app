@@ -558,7 +558,7 @@ fn proof_calibration_rejects_zero_or_33_entries() {
 
 #[kani::proof]
 #[kani::unwind(10)]
-fn proof_panel_acceptance_matches_length_and_flags() {
+fn proof_panel_acceptance_matches_minimum_tail_length_and_flags() {
     const HEAD: usize = 13;
     const FLAGS_OFFSET: usize = 1;
     const SLEEP_LENGTH_OFFSET: usize = 12;
@@ -571,10 +571,12 @@ fn proof_panel_acceptance_matches_length_and_flags() {
     body[FLAGS_OFFSET] = flags;
     body[SLEEP_LENGTH_OFFSET] = declared;
     let decoded = DisplayPanel::decode(&body[..HEAD + usize::from(actual)]);
-    let valid = declared == actual && flags & 0xf8 == 0;
+    let has_sleep_sequence = declared <= actual;
+    let valid = has_sleep_sequence && flags & 0xf8 == 0;
     assert_eq!(decoded.is_ok(), valid);
     kani::cover!(valid && actual == MAX_TAIL as u8);
-    kani::cover!(declared != actual && flags == 0);
+    kani::cover!(valid && declared < actual && flags == 0);
+    kani::cover!(declared > actual && flags == 0);
     kani::cover!(declared == actual && flags == 0x08);
 }
 
