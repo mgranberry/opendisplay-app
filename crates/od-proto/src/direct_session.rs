@@ -2,7 +2,7 @@
 
 use crate::direct::{
     DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, DirectTransfer,
-    PartialStartConfig, TransferCapabilities, TransferRoute, PARTIAL_PIXEL_ALIGNMENT,
+    PartialStartConfig, StartFormat, TransferCapabilities, TransferRoute, PARTIAL_PIXEL_ALIGNMENT,
 };
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, SessionPhase};
@@ -85,15 +85,12 @@ impl<'buffers> Session<'buffers> {
         deadline: u32,
     ) -> Result<DirectSession<'s, 'buffers>, DirectSessionError> {
         let mut direct = DirectTransfer::new();
-        let frame_len = match start {
+        let lengths = match start {
             DirectStart::Compressed {
                 uncompressed_size: _,
                 initial_zlib,
-            } => initial_zlib
-                .len()
-                .checked_add(6)
-                .ok_or(DirectError::StartTooLarge)?,
-            DirectStart::Uncompressed => 2,
+            } => StartFormat::Compressed.lengths(initial_zlib.len())?,
+            DirectStart::Uncompressed => StartFormat::Bare.lengths(0)?,
             DirectStart::Partial {
                 config,
                 initial_stream,
@@ -101,18 +98,16 @@ impl<'buffers> Session<'buffers> {
                 panel_height,
             } => {
                 validate_partial(config, panel_width, panel_height)?;
-                initial_stream
-                    .len()
-                    .checked_add(19)
-                    .ok_or(DirectError::StartTooLarge)?
+                StartFormat::Partial.lengths(initial_stream.len())?
             }
         };
         if matches!(start, DirectStart::Compressed { .. }) && !capabilities.supports_compression {
             return Err(DirectSessionError::CompressionUnsupported);
         }
-        if frame_len.saturating_sub(2) > security.max_start_payload() {
+        if lengths.payload > security.max_start_payload() {
             return Err(DirectError::StartTooLarge.into());
         }
+        let frame_len = lengths.frame;
         self.prepare_new_operation(frame_len, send_at, deadline)?;
         if scratch.len() < frame_len {
             return Err(DirectError::BufferTooShort.into());

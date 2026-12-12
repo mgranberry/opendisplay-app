@@ -2,6 +2,8 @@
 
 // Values follow OD_COLOR_SCHEME_* in the pinned
 // `upstream/opendisplay-protocol/src/opendisplay_structs.h` enum.
+pub(crate) const GRAY4_DEFAULT_CODE_MAP: [u8; 4] = [3, 1, 2, 0];
+
 const DISPLAY_SCHEME_MONO: u8 = 0;
 const DISPLAY_SCHEME_BWR: u8 = 1;
 const DISPLAY_SCHEME_BWY: u8 = 2;
@@ -120,13 +122,17 @@ pub(crate) fn palette_plane_code(scheme: ColorScheme, index: u8, plane: usize) -
             0 => u8::from(index == 1),
             _ => u8::from(index == 2),
         },
-        ColorScheme::Gray4Bpp2 => ([3u8, 1, 2, 0][usize::from(index)] >> plane) & 1,
+        ColorScheme::Gray4Bpp2 => (GRAY4_DEFAULT_CODE_MAP[usize::from(index)] >> plane) & 1,
         ColorScheme::Bwry2Bpp | ColorScheme::Gray16Bpp4 | ColorScheme::SevenColor => index,
-        ColorScheme::Spectra6Nibble => match index {
-            0..=3 => index,
-            4 => 5,
-            5 => 6,
-            _ => return None,
-        },
+        ColorScheme::Spectra6Nibble => spectra6_panel_code(index)?,
     })
+}
+
+pub(crate) const fn spectra6_panel_code(index: u8) -> Option<u8> {
+    match index {
+        0..=3 => Some(index),
+        4 => Some(5),
+        5 => Some(6),
+        _ => None,
+    }
 }

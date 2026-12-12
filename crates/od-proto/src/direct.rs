@@ -8,6 +8,10 @@ const CMD_DIRECT_START: u16 = wire::CMD_DIRECT_WRITE_START as u16;
 const CMD_DIRECT_DATA: u16 = wire::CMD_DIRECT_WRITE_DATA as u16;
 const CMD_DIRECT_END: u16 = wire::CMD_DIRECT_WRITE_END as u16;
 const CMD_PARTIAL_START: u16 = wire::CMD_PARTIAL_WRITE_START as u16;
+const OPCODE_LEN: usize = size_of::<u16>();
+const COMPRESSED_START_PREFIX_LEN: usize = size_of::<u32>();
+const PARTIAL_START_PREFIX_LEN: usize =
+    size_of::<u8>() + 2 * size_of::<u32>() + 4 * size_of::<u16>();
 const MAX_START_PLAINTEXT: usize = wire::CONFIG_CHUNK_SIZE as usize;
 const MAX_START_ENCRYPTED: usize = 154;
 const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
@@ -161,6 +165,61 @@ pub enum DirectError {
     UnexpectedResponse,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StartFormat {
+    Bare,
+    Compressed,
+    Partial,
+}
+
+pub(crate) struct StartLengths {
+    pub payload: usize,
+    pub frame: usize,
+}
+
+impl StartFormat {
+    pub(crate) fn lengths(self, stream_len: usize) -> Result<StartLengths, DirectError> {
+        let payload = match self {
+            Self::Bare => 0,
+            Self::Compressed => COMPRESSED_START_PREFIX_LEN
+                .checked_add(stream_len)
+                .ok_or(DirectError::StartTooLarge)?,
+            Self::Partial => PARTIAL_START_PREFIX_LEN
+                .checked_add(stream_len)
+                .ok_or(DirectError::StartTooLarge)?,
+        };
+        let frame = OPCODE_LEN
+            .checked_add(payload)
+            .ok_or(DirectError::StartTooLarge)?;
+        Ok(StartLengths { payload, frame })
+    }
+}
+
+#[cfg(test)]
+mod start_length_tests {
+    use super::{DirectError, StartFormat};
+
+    #[test]
+    fn overflowing_start_lengths_are_rejected() {
+        for format in [StartFormat::Compressed, StartFormat::Partial] {
+            assert!(matches!(
+                format.lengths(usize::MAX),
+                Err(DirectError::StartTooLarge)
+            ));
+        }
+        const COMPRESSED_WIRE_PREFIX_BYTES: usize = 4;
+        const PARTIAL_WIRE_PREFIX_BYTES: usize = 17;
+        assert!(matches!(
+            StartFormat::Compressed.lengths(usize::MAX - COMPRESSED_WIRE_PREFIX_BYTES),
+            Err(DirectError::StartTooLarge)
+        ));
+        assert!(matches!(
+            StartFormat::Partial.lengths(usize::MAX - PARTIAL_WIRE_PREFIX_BYTES),
+            Err(DirectError::StartTooLarge)
+        ));
+    }
+}
+
 impl From<DecodeError> for DirectError {
     fn from(err: DecodeError) -> Self {
         Self::Decode(err)
@@ -220,17 +279,16 @@ impl DirectTransfer {
         if uncompressed_size == Some(0) {
             return Err(DirectError::InvalidSize);
         }
-        let payload_len = match uncompressed_size {
-            Some(_) => initial_zlib
-                .len()
-                .checked_add(4)
-                .ok_or(DirectError::StartTooLarge)?,
-            None => 0,
+        let format = if uncompressed_size.is_some() {
+            StartFormat::Compressed
+        } else {
+            StartFormat::Bare
         };
-        if payload_len > MAX_START_PLAINTEXT {
+        let lengths = format.lengths(initial_zlib.len())?;
+        if lengths.payload > MAX_START_PLAINTEXT {
             return Err(DirectError::StartTooLarge);
         }
-        let needed = 2 + payload_len;
+        let needed = lengths.frame;
         let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
         w.u16_be(CMD_DIRECT_START)
@@ -266,14 +324,11 @@ impl DirectTransfer {
         {
             return Err(DirectError::InvalidPartial);
         }
-        let payload_len = initial_stream
-            .len()
-            .checked_add(17)
-            .ok_or(DirectError::StartTooLarge)?;
-        if payload_len > MAX_START_PLAINTEXT {
+        let lengths = StartFormat::Partial.lengths(initial_stream.len())?;
+        if lengths.payload > MAX_START_PLAINTEXT {
             return Err(DirectError::StartTooLarge);
         }
-        let needed = 2 + payload_len;
+        let needed = lengths.frame;
         let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
         w.u16_be(CMD_PARTIAL_START)

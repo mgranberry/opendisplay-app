@@ -5,6 +5,7 @@ use od_proto::{
     generated::tlv_schema::{DisplayCalibration, DisplayConfigRef, DisplayMode, DisplayPanel},
 };
 
+use crate::scheme::{spectra6_panel_code, GRAY4_DEFAULT_CODE_MAP};
 use crate::{resolve_layout, ColorScheme, FrameLayout, FrameLayoutError};
 
 // Values follow DisplayMode.color_scheme in the pinned upstream structs header.
@@ -161,7 +162,7 @@ impl<'a> ColorProfile<'a> {
                 {
                     Some([3, 2, 1, 0])
                 }
-                _ => Some([3, 1, 2, 0]),
+                _ => Some(GRAY4_DEFAULT_CODE_MAP),
             },
             _ => None,
         };
@@ -381,15 +382,6 @@ impl<'a> ColorProfile<'a> {
                 None => Some(palette_index),
             },
         }
-    }
-}
-
-const fn spectra6_panel_code(palette_index: u8) -> Option<u8> {
-    match palette_index {
-        0..=3 => Some(palette_index),
-        4 => Some(5),
-        5 => Some(6),
-        _ => None,
     }
 }
 

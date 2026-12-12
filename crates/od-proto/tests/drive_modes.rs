@@ -1,5 +1,9 @@
+use core::mem::size_of;
+
 use od_proto::compress::{RawDeflateDecoder, RawDeflateProgress, RawDeflateStatus};
-use od_proto::config::{encode_config, FlexEnvelope};
+use od_proto::config::{
+    encode_config, FlexEnvelope, PacketReader, CONFIG_CRC_LEN, CONFIG_HEADER_LEN,
+};
 use od_proto::drive_modes::{
     DriveModeCapabilities, DriveModeError, DriveModeKind, InvalidationReason, PartialOutcome,
     PartialRect, PartialState,
@@ -159,6 +163,40 @@ fn custom_mode_config_with(
     config
 }
 
+fn duplicate_matching_mode_config(config: &[u8]) -> [u8; 256] {
+    const DISPLAY_MODE_PACKET_HEADER_LEN: usize = 2 * size_of::<u8>() + size_of::<u16>();
+    const DISPLAY_MODE_PACKET_ID: u8 = od_proto::generated::tlv_schema::DisplayMode::<'static>::ID;
+
+    let total_len = usize::from(u16::from_le_bytes([config[0], config[1]]));
+    let packets_end = total_len - CONFIG_CRC_LEN;
+    let packets = &config[CONFIG_HEADER_LEN..packets_end];
+    let mut reader = PacketReader::new(packets);
+    let mut matching_mode_range = None;
+    while let Some(packet) = reader.next_packet().unwrap() {
+        if packet.id != DISPLAY_MODE_PACKET_ID || packet.body.get(0..2) != Some(&[0, 0]) {
+            continue;
+        }
+        let packet_end = packets.len() - reader.remaining().len();
+        let packet_start = packet_end - packet.body.len() - DISPLAY_MODE_PACKET_HEADER_LEN;
+        matching_mode_range = Some((packet_start, packet_end));
+        break;
+    }
+    let (mode_start, mode_end) = matching_mode_range.expect("fixture contains its selected mode");
+
+    let mut duplicated_packets = [0u8; 240];
+    duplicated_packets[..packets.len()].copy_from_slice(packets);
+    let duplicate_start = packets.len();
+    let duplicate_end = duplicate_start + mode_end - mode_start;
+    duplicated_packets[duplicate_start..duplicate_end]
+        .copy_from_slice(&packets[mode_start..mode_end]);
+
+    let mut duplicated_config = [0u8; 256];
+    let length = encode_config(&duplicated_packets[..duplicate_end], &mut duplicated_config)
+        .expect("duplicated fixture fits");
+    duplicated_config[length..].fill(0);
+    duplicated_config
+}
+
 struct FixedSequenceDecoder {
     calls: u8,
     result: &'static [u8],
@@ -201,6 +239,55 @@ impl RawDeflateDecoder for ProgressDecoder {
     ) -> Result<RawDeflateProgress, Self::Error> {
         Ok(self.0)
     }
+}
+
+struct FailingSequenceDecoder {
+    calls: u8,
+}
+
+impl RawDeflateDecoder for FailingSequenceDecoder {
+    type Error = ();
+
+    fn decode_raw(
+        &mut self,
+        _input: &[u8],
+        _output: &mut [u8],
+    ) -> Result<RawDeflateProgress, Self::Error> {
+        self.calls += 1;
+        Err(())
+    }
+}
+
+#[test]
+fn mode_extraction_preserves_decoder_failure_before_later_duplicate() {
+    use od_proto::drive_modes::{ConfiguredDriveMode, ModeResolveError};
+
+    let single_mode = custom_mode_config(
+        0x800c,
+        &[0x01, 0x07, 0x00, 0xf8, 0xff, 0, 12, 1, 1, 0, 0, 3],
+        false,
+    );
+    let duplicate_modes = duplicate_matching_mode_config(&single_mode);
+    let total_len = usize::from(u16::from_le_bytes([duplicate_modes[0], duplicate_modes[1]]));
+    let envelope = FlexEnvelope::parse_validated(&duplicate_modes[..total_len]).unwrap();
+
+    assert_eq!(
+        ConfiguredDriveMode::from_flex(&envelope, 0, 0),
+        Err(od_proto::config::ConfigError::InvalidBody)
+    );
+
+    let mut decoder = FailingSequenceDecoder { calls: 0 };
+    assert_eq!(
+        ConfiguredDriveMode::from_flex_with_decoder(
+            &envelope,
+            0,
+            0,
+            &mut decoder,
+            Some(&mut [0; 32]),
+        ),
+        Err(ModeResolveError::Decoder(()))
+    );
+    assert_eq!(decoder.calls, 1);
 }
 
 fn native_mode_config_with_waveforms(draw: u8, clear: u8) -> [u8; 128] {

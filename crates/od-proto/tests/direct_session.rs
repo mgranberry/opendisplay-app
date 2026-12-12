@@ -1,6 +1,6 @@
 use od_proto::direct::{
-    DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, TransferCapabilities,
-    TransferRoute,
+    DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, PartialStartConfig,
+    TransferCapabilities, TransferRoute,
 };
 use od_proto::direct_session::{DirectSessionError, DirectSessionEvent, DirectStart};
 use od_proto::generated::wire_constants as wire;
@@ -12,6 +12,70 @@ fn capabilities(compression: bool) -> TransferCapabilities {
         supports_compression: compression,
         supports_partial: true,
         is_1bpp: true,
+    }
+}
+
+#[test]
+fn start_preflight_preserves_storage_and_accepts_exact_frame_capacity() {
+    let partial = PartialStartConfig {
+        flags: 1,
+        old_etag: 1,
+        new_etag: 2,
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 1,
+        is_1bpp: true,
+    };
+    let starts: [(DirectStart<'_>, &[u8]); 3] = [
+        (DirectStart::Uncompressed, &[0x00, 0x70]),
+        (
+            DirectStart::Compressed {
+                uncompressed_size: 8,
+                initial_zlib: &[0x78, 0x01],
+            },
+            &[0x00, 0x70, 8, 0, 0, 0, 0x78, 0x01],
+        ),
+        (
+            DirectStart::Partial {
+                config: partial,
+                initial_stream: &[0xaa],
+                panel_width: 8,
+                panel_height: 1,
+            },
+            &[
+                0x00, 0x76, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 8, 0, 1, 0xaa,
+            ],
+        ),
+    ];
+    for (start, expected) in starts {
+        let mut tx = [0xa5; 32];
+        let mut reply = [0; 16];
+        let mut scratch = [0xa5; 32];
+        let mut session = Session::new(&mut tx, &mut reply);
+        assert!(matches!(
+            session.start_direct(
+                start,
+                DirectSecurity::Plaintext,
+                capabilities(true),
+                &mut scratch[..expected.len() - 1],
+                0,
+                100
+            ),
+            Err(DirectSessionError::Direct(DirectError::BufferTooShort))
+        ));
+        assert_eq!(scratch, [0xa5; 32]);
+        let mut direct = session
+            .start_direct(
+                start,
+                DirectSecurity::Plaintext,
+                capabilities(true),
+                &mut scratch[..expected.len()],
+                0,
+                100,
+            )
+            .unwrap();
+        assert!(matches!(direct.poll(0), PollResult::Transmit { frame, .. } if frame == expected));
     }
 }
 
