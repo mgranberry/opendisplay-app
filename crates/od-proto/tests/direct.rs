@@ -1,6 +1,6 @@
 use od_proto::direct::{
-    select_transfer_route, DirectError, DirectEvent, DirectRefreshMode, DirectTransfer,
-    PartialNack, PartialStartConfig, TransferCapabilities, TransferRoute,
+    select_transfer_route, DirectError, DirectEvent, DirectRefreshMode, DirectSecurity,
+    DirectTransfer, PartialNack, PartialStartConfig, TransferCapabilities, TransferRoute,
 };
 
 #[test]
@@ -96,6 +96,17 @@ fn direct_compression_refusal_both_variants_restart_uncompressed() {
 }
 
 #[test]
+fn zero_compressed_size_is_rejected_without_changing_output() {
+    let mut transfer = DirectTransfer::new();
+    let mut out = [0xa5; 16];
+    assert_eq!(
+        transfer.start_direct(Some(0), &[], &mut out),
+        Err(DirectError::InvalidSize)
+    );
+    assert_eq!(out, [0xa5; 16]);
+}
+
+#[test]
 fn partial_write_validates_alignment_and_encodes_big_endian() {
     let mut transfer = DirectTransfer::new();
     let mut out = [0u8; 64];
@@ -151,5 +162,96 @@ fn partial_write_validates_alignment_and_encodes_big_endian() {
             .handle_frame(&[0xff, 0x76, 0x04, 0x00])
             .unwrap_err(),
         DirectError::PartialRejected(PartialNack::RectAlign)
+    );
+}
+
+#[test]
+fn direct_data_enforces_plaintext_and_encrypted_payload_ceilings() {
+    let mut transfer = DirectTransfer::new();
+    let mut out = [0xa5; 232];
+    transfer.start_direct(None, &[], &mut out).unwrap();
+    transfer.handle_frame(&[0, 0x70]).unwrap();
+
+    let plaintext = [0x11; 230];
+    assert_eq!(
+        transfer
+            .encode_data_with_security(&plaintext, DirectSecurity::Plaintext, &mut out)
+            .unwrap(),
+        232
+    );
+    let too_much_plaintext = [0x22; 231];
+    out.fill(0xa5);
+    assert_eq!(
+        transfer.encode_data(&too_much_plaintext, &mut out),
+        Err(DirectError::DataTooLarge)
+    );
+    assert_eq!(out, [0xa5; 232]);
+
+    let encrypted = [0x33; 154];
+    assert_eq!(
+        transfer
+            .encode_data_with_security(&encrypted, DirectSecurity::Encrypted, &mut out)
+            .unwrap(),
+        156
+    );
+    let too_much_encrypted = [0x44; 155];
+    out.fill(0xa5);
+    assert_eq!(
+        transfer.encode_data_with_security(
+            &too_much_encrypted,
+            DirectSecurity::Encrypted,
+            &mut out
+        ),
+        Err(DirectError::DataTooLarge)
+    );
+    assert_eq!(out, [0xa5; 232]);
+    assert_eq!(
+        transfer.encode_data(&[], &mut out),
+        Err(DirectError::DataTooLarge)
+    );
+}
+
+#[test]
+fn bare_end_is_two_bytes_and_means_default_full_refresh() {
+    let mut transfer = DirectTransfer::new();
+    let mut out = [0xa5; 8];
+    transfer.start_direct(None, &[], &mut out).unwrap();
+    transfer.handle_frame(&[0, 0x70]).unwrap();
+    assert_eq!(transfer.encode_bare_end(&mut out).unwrap(), 2);
+    assert_eq!(&out[..2], &[0, 0x72]);
+    assert_eq!(
+        transfer.handle_frame(&[0, 0x72]).unwrap(),
+        DirectEvent::EndAcked
+    );
+    assert_eq!(
+        transfer.handle_frame(&[0, 0x73]).unwrap(),
+        DirectEvent::Complete { new_etag: None }
+    );
+}
+
+#[test]
+fn bare_end_preserves_etag_staged_by_partial_start() {
+    let mut transfer = DirectTransfer::new();
+    let mut out = [0; 32];
+    let partial = PartialStartConfig {
+        flags: 0,
+        old_etag: 1,
+        new_etag: 0x1122_3344,
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 1,
+        is_1bpp: true,
+    };
+    transfer.start_partial(partial, &[], &mut out).unwrap();
+    transfer.handle_frame(&[0, 0x76]).unwrap();
+    assert_eq!(transfer.encode_bare_end(&mut out), Ok(2));
+    assert_eq!(&out[..2], &[0, 0x72]);
+    transfer.handle_frame(&[0, 0x72]).unwrap();
+    assert_eq!(
+        transfer.handle_frame(&[0, 0x73]),
+        Ok(DirectEvent::Complete {
+            new_etag: Some(0x1122_3344)
+        })
     );
 }

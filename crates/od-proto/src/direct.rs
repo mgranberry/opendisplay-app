@@ -9,7 +9,15 @@ const CMD_DIRECT_DATA: u16 = wire::CMD_DIRECT_WRITE_DATA as u16;
 const CMD_DIRECT_END: u16 = wire::CMD_DIRECT_WRITE_END as u16;
 const CMD_PARTIAL_START: u16 = wire::CMD_PARTIAL_WRITE_START as u16;
 const MAX_START_PLAINTEXT: usize = wire::CONFIG_CHUNK_SIZE as usize;
+const MAX_START_ENCRYPTED: usize = 154;
 const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
+// Pinned protocol header CMD_DIRECT_WRITE_DATA payload ceilings.
+const MAX_DIRECT_DATA_UNENCRYPTED: usize = 230;
+const MAX_DIRECT_DATA_ENCRYPTED: usize = 154;
+pub(crate) const PARTIAL_PIXEL_ALIGNMENT: u16 = 8;
+const START_REFUSAL_CLAIM_MODE: u8 = wire::OD_GATE_CLAIM_MODE as u8;
+const START_REFUSAL_NEEDS_MIGRATION: u8 = wire::OD_ERR_NEEDS_MIGRATION as u8;
+const START_REFUSAL_PANEL_BUSY: u8 = wire::OD_ERR_PANEL_BUSY as u8;
 
 const OD_ERR_PARTIAL_ETAG_MISMATCH: u8 = wire::OD_ERR_PARTIAL_ETAG_MISMATCH as u8;
 const OD_ERR_PARTIAL_RECT_OOB: u8 = wire::OD_ERR_PARTIAL_RECT_OOB as u8;
@@ -34,6 +42,29 @@ pub enum TransferRoute {
     DirectCompressed,
     DirectUncompressed,
     Partial1bpp,
+}
+
+/// Security envelope used by the transport for direct DATA frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectSecurity {
+    Plaintext,
+    Encrypted,
+}
+
+impl DirectSecurity {
+    pub const fn max_start_payload(self) -> usize {
+        match self {
+            Self::Plaintext => MAX_START_PLAINTEXT,
+            Self::Encrypted => MAX_START_ENCRYPTED,
+        }
+    }
+
+    pub const fn max_data_payload(self) -> usize {
+        match self {
+            Self::Plaintext => MAX_DIRECT_DATA_UNENCRYPTED,
+            Self::Encrypted => MAX_DIRECT_DATA_ENCRYPTED,
+        }
+    }
 }
 
 /// Selects the transfer route from device capabilities and update kind.
@@ -114,7 +145,9 @@ pub enum DirectEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectError {
     InvalidPartial,
+    InvalidSize,
     StartTooLarge,
+    DataTooLarge,
     BufferTooShort,
     WrongPhase,
     Decode(DecodeError),
@@ -170,6 +203,10 @@ impl DirectTransfer {
         self.committed_etag
     }
 
+    pub(crate) fn awaiting_compressed_start_reply(&self) -> bool {
+        self.phase == Phase::WaitStart && self.compressed_start && !self.is_partial
+    }
+
     /// Encodes `CMD_DIRECT_WRITE_START` (`0x0070`).
     ///
     /// When `uncompressed_size` is `Some(size)`, encodes `[0x00][0x70][size:4 LE][initial_zlib...]`.
@@ -180,6 +217,9 @@ impl DirectTransfer {
         initial_zlib: &[u8],
         out: &mut [u8],
     ) -> Result<usize, DirectError> {
+        if uncompressed_size == Some(0) {
+            return Err(DirectError::InvalidSize);
+        }
         let payload_len = match uncompressed_size {
             Some(_) => initial_zlib
                 .len()
@@ -216,10 +256,13 @@ impl DirectTransfer {
     ) -> Result<usize, DirectError> {
         if !partial.is_1bpp
             || partial.old_etag == 0
+            || partial.new_etag == 0
             || partial.w == 0
             || partial.h == 0
-            || !partial.x.is_multiple_of(8)
-            || !partial.w.is_multiple_of(8)
+            || !partial.x.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT)
+            || !partial.w.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT)
+            || u32::from(partial.x) + u32::from(partial.w) > u32::from(u16::MAX)
+            || u32::from(partial.y) + u32::from(partial.h) > u32::from(u16::MAX)
         {
             return Err(DirectError::InvalidPartial);
         }
@@ -261,8 +304,21 @@ impl DirectTransfer {
 
     /// Encodes `CMD_DIRECT_WRITE_DATA` (`0x0071`).
     pub fn encode_data(&self, chunk: &[u8], out: &mut [u8]) -> Result<usize, DirectError> {
+        self.encode_data_with_security(chunk, DirectSecurity::Plaintext, out)
+    }
+
+    /// Encodes DATA while enforcing the pinned plaintext or encrypted payload limit.
+    pub fn encode_data_with_security(
+        &self,
+        chunk: &[u8],
+        security: DirectSecurity,
+        out: &mut [u8],
+    ) -> Result<usize, DirectError> {
         if self.phase != Phase::Sending {
             return Err(DirectError::WrongPhase);
+        }
+        if chunk.is_empty() || chunk.len() > security.max_data_payload() {
+            return Err(DirectError::DataTooLarge);
         }
         let needed = chunk
             .len()
@@ -303,6 +359,19 @@ impl DirectTransfer {
         Ok(needed)
     }
 
+    /// Encodes the protocol's bare two-byte END, which means full refresh.
+    pub fn encode_bare_end(&mut self, out: &mut [u8]) -> Result<usize, DirectError> {
+        if self.phase != Phase::Sending {
+            return Err(DirectError::WrongPhase);
+        }
+        let slot = out.get_mut(..2).ok_or(DirectError::BufferTooShort)?;
+        let mut w = WireWriter::new(slot);
+        w.u16_be(CMD_DIRECT_END)
+            .map_err(|_| DirectError::BufferTooShort)?;
+        self.phase = Phase::WaitEnd;
+        Ok(2)
+    }
+
     /// Processes an incoming plaintext response frame.
     pub fn handle_frame(&mut self, frame: &[u8]) -> Result<DirectEvent, DirectError> {
         match self.phase {
@@ -341,7 +410,17 @@ impl DirectTransfer {
                     let code = data.first().copied().unwrap_or(0);
                     Err(DirectError::PartialRejected(PartialNack::from_wire(code)))
                 } else if self.compressed_start {
-                    Ok(DirectEvent::CompressionRefused)
+                    let reason = data.first().copied().unwrap_or(0);
+                    if matches!(
+                        reason,
+                        START_REFUSAL_CLAIM_MODE
+                            | START_REFUSAL_NEEDS_MIGRATION
+                            | START_REFUSAL_PANEL_BUSY
+                    ) {
+                        Err(DirectError::StartRejected)
+                    } else {
+                        Ok(DirectEvent::CompressionRefused)
+                    }
                 } else {
                     Err(DirectError::StartRejected)
                 }
