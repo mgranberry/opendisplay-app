@@ -1,9 +1,9 @@
 use od_host::oracle::{run_stdio_oracle, OracleCase};
 use od_proto::config::config_crc;
-use od_proto::direct::DirectTransfer;
+use od_proto::direct::{DirectRefreshMode, DirectTransfer, PartialStartConfig};
 use od_proto::generated::wire_constants as wire;
 use od_proto::lifecycle::{encode_lifecycle_command, LifecycleCommand};
-use od_proto::pipe::{PipeStartConfig, PipeTransfer};
+use od_proto::pipe::{PipePartial, PipeRefreshMode, PipeStartConfig, PipeTransfer};
 
 #[test]
 fn python_stdio_differential_oracle_matches_byte_for_byte() {
@@ -44,6 +44,138 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
     let crc_input = [0x2a, 0x00, 0x01, 0xaa, 0xbb];
     let crc_bytes = config_crc(&crc_input).unwrap().to_le_bytes();
 
+    // Additional thorough cases: compressed direct, 1bpp partial, partial Pipe, END+ETag, LED, buzzer.
+    let mut direct_c = DirectTransfer::new();
+    let dc_len = direct_c
+        .start_direct(Some(1024), &[0x78, 0x01], &mut out)
+        .unwrap();
+    let dc_bytes = out[..dc_len].to_vec();
+    let dc_arg = [0x00, 0x04, 0x00, 0x00, 0x78, 0x01];
+
+    let mut direct_p = DirectTransfer::new();
+    let dp_len = direct_p
+        .start_partial(
+            PartialStartConfig {
+                flags: 0x01,
+                old_etag: 0x0102_0304,
+                new_etag: 0x0506_0708,
+                x: 16,
+                y: 32,
+                w: 24,
+                h: 40,
+                is_1bpp: true,
+            },
+            &[0xaa, 0xbb],
+            &mut out,
+        )
+        .unwrap();
+    let dp_bytes = out[..dp_len].to_vec();
+    let dp_arg = [
+        0x01, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x10, 0x00, 0x20, 0x00, 0x18,
+        0x00, 0x28, 0xaa, 0xbb,
+    ];
+
+    let mut pipe_p = PipeTransfer::new();
+    let pp_len = pipe_p
+        .start(
+            PipeStartConfig {
+                flags: (wire::PIPE_FLAG_COMPRESSED | wire::PIPE_FLAG_PARTIAL) as u8,
+                req_window: 4,
+                req_ack_every: 1,
+                client_max_frame: 64,
+                total_size: 4,
+                partial: Some(PipePartial {
+                    old_etag: 0x1234_5678,
+                    x: 8,
+                    y: 16,
+                    w: 32,
+                    h: 24,
+                }),
+            },
+            &mut out,
+        )
+        .unwrap();
+    let pp_bytes = out[..pp_len].to_vec();
+    let pp_arg = [
+        (wire::PIPE_FLAG_COMPRESSED | wire::PIPE_FLAG_PARTIAL) as u8,
+        4,
+        1,
+        64,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0x78,
+        0x56,
+        0x34,
+        0x12,
+        8,
+        0,
+        16,
+        0,
+        32,
+        0,
+        24,
+        0,
+    ];
+
+    let mut pipe_end = PipeTransfer::new();
+    pipe_end
+        .start(
+            PipeStartConfig {
+                flags: wire::PIPE_FLAG_COMPRESSED as u8,
+                req_window: 4,
+                req_ack_every: 1,
+                client_max_frame: 64,
+                total_size: 4,
+                partial: None,
+            },
+            &mut out,
+        )
+        .unwrap();
+    pipe_end
+        .handle_frame(&[0x00, 0x80, 1, 4, 1, 64, 0, 1])
+        .unwrap();
+    let pe_len = pipe_end
+        .encode_end(PipeRefreshMode::Partial, Some(0xdead_beef), &mut out)
+        .unwrap();
+    let pe_bytes = out[..pe_len].to_vec();
+    let pe_arg = [2, 0xde, 0xad, 0xbe, 0xef];
+
+    let mut direct_end = DirectTransfer::new();
+    direct_end.start_direct(None, &[], &mut out).unwrap();
+    direct_end.handle_frame(&[0x00, 0x70]).unwrap();
+    let de_len = direct_end
+        .encode_end(DirectRefreshMode::Full, Some(0x1122_3344), &mut out)
+        .unwrap();
+    let de_bytes = out[..de_len].to_vec();
+    let de_arg = [0, 0x11, 0x22, 0x33, 0x44];
+
+    let led_len = encode_lifecycle_command(
+        LifecycleCommand::LedActivate {
+            instance: 0,
+            mode: 2,
+            duration_s: 10,
+        },
+        &mut out,
+    )
+    .unwrap();
+    let led_bytes = out[..led_len].to_vec();
+    let led_arg = [0x00, 0x02, 0x0a, 0x00];
+
+    let buz_len = encode_lifecycle_command(
+        LifecycleCommand::Buzzer {
+            instance: 0,
+            outer_repeats: 3,
+            patterns: &[0xaa, 0xbb],
+        },
+        &mut out,
+    )
+    .unwrap();
+    let buz_bytes = out[..buz_len].to_vec();
+    let buz_arg = [0x00, 0x03, 0x02, 0xaa, 0xbb];
+
     let pipe_arg = [wire::PIPE_FLAG_COMPRESSED as u8, 4, 1, 64, 0, 16, 0, 0, 0];
     let wake_arg = 0x0102_0304u32.to_le_bytes();
 
@@ -72,6 +204,41 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
             op: "config_crc",
             arg_bytes: &crc_input,
             rust_bytes: &crc_bytes,
+        },
+        OracleCase {
+            op: "direct_start_compressed",
+            arg_bytes: &dc_arg,
+            rust_bytes: &dc_bytes,
+        },
+        OracleCase {
+            op: "partial_start_1bpp",
+            arg_bytes: &dp_arg,
+            rust_bytes: &dp_bytes,
+        },
+        OracleCase {
+            op: "pipe_start_partial",
+            arg_bytes: &pp_arg,
+            rust_bytes: &pp_bytes,
+        },
+        OracleCase {
+            op: "pipe_end_etag",
+            arg_bytes: &pe_arg,
+            rust_bytes: &pe_bytes,
+        },
+        OracleCase {
+            op: "direct_end_etag",
+            arg_bytes: &de_arg,
+            rust_bytes: &de_bytes,
+        },
+        OracleCase {
+            op: "lifecycle_led_activate",
+            arg_bytes: &led_arg,
+            rust_bytes: &led_bytes,
+        },
+        OracleCase {
+            op: "lifecycle_buzzer",
+            arg_bytes: &buz_arg,
+            rust_bytes: &buz_bytes,
         },
     ];
 

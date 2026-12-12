@@ -29,6 +29,21 @@ def handle_line(line: str) -> str:
     if op == "pipe_start_full":
         # arg: flags(1) req_win(1) req_ack(1) max_frame(2 LE) total_size(4 LE)
         return (bytes([0x00, 0x80, 0x01]) + arg).hex()
+    if op == "pipe_start_partial":
+        # arg: flags(1) req_win(1) req_ack(1) max_frame(2 LE) total_size(4 LE) old_etag(4 LE) x(2 LE) y(2 LE) w(2 LE) h(2 LE)
+        return (bytes([0x00, 0x80, 0x01]) + arg).hex()
+    if op == "pipe_end_etag":
+        return (bytes([0x00, 0x82]) + arg).hex()
+    if op == "direct_start_compressed":
+        return (bytes([0x00, 0x70]) + arg).hex()
+    if op == "direct_end_etag":
+        return (bytes([0x00, 0x72]) + arg).hex()
+    if op == "partial_start_1bpp":
+        return (bytes([0x00, 0x76]) + arg).hex()
+    if op == "lifecycle_led_activate":
+        return (bytes([0x00, 0x73]) + arg).hex()
+    if op == "lifecycle_buzzer":
+        return (bytes([0x00, 0x77]) + arg).hex()
     if op == "config_crc":
         zeroed = b"\x00\x00" + arg[2:]
         return crc16_ccitt_false(zeroed).to_bytes(2, "little").hex()
