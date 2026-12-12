@@ -18,4 +18,5 @@ pub mod wire;
 mod proofs;
 
 pub mod session;
+pub mod virtual_tag;
 pub use session::Session;
