@@ -41,6 +41,7 @@ fn pipe_successful_partial_transfer_commits_etag_only_on_refresh_complete() {
 
     let mut cfg = base_start_config();
     cfg.flags |= wire::PIPE_FLAG_PARTIAL as u8;
+    cfg.total_size = 192;
     cfg.partial = Some(PipePartial {
         old_etag: 0x1234_5678,
         x: 8,
@@ -203,4 +204,28 @@ fn pipe_refresh_timeout_does_not_commit_etag() {
         Err(PipeError::RefreshTimeout)
     );
     assert_eq!(pipe.committed_etag(), None);
+}
+
+#[test]
+fn sack_retry_exhaustion_is_terminal_for_direct_pipe_users() {
+    let mut pipe = PipeTransfer::new();
+    let mut out = [0; 64];
+    pipe.start(base_start_config(), &mut out).unwrap();
+    pipe.handle_frame(&start_ack(2, 1, 64, 1)).unwrap();
+    pipe.next_data_frame(b"a", &mut out).unwrap();
+    pipe.next_data_frame(b"b", &mut out).unwrap();
+    for _ in 0..6 {
+        assert_eq!(pipe.timeout_retransmit().unwrap().len(), 1);
+    }
+    assert_eq!(
+        pipe.handle_frame(&sack_ack(1, 0)),
+        Err(PipeError::Sack(
+            od_proto::sack::SackError::RetryBudgetExceeded
+        ))
+    );
+    assert_eq!(
+        pipe.next_data_frame(b"c", &mut out),
+        Err(PipeError::WrongPhase)
+    );
+    assert_eq!(pipe.timeout_retransmit(), Err(PipeError::WrongPhase));
 }

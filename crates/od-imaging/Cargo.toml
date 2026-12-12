@@ -2,3 +2,6 @@
 name = "od-imaging"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+od-proto = { path = "../od-proto" }

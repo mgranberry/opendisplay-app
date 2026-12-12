@@ -214,6 +214,8 @@ module generated_constants {
   pure val PIPE_FLAG_PARTIAL = 2
   pure val PIPE_FRAME_OVERHEAD = 3
   pure val PIPE_MAX_FRAME = 244
+  pure val PIPE_RESP_FLAG_PARTIAL_ACCEPTED = 2
+  pure val PIPE_RESP_FLAG_SELECTIVE_REPEAT = 1
   pure val PIPE_VERSION = 1
   pure val RESP_ACK = 0
   pure val RESP_ACTION_FIRE = 77

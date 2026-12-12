@@ -113,7 +113,7 @@ fn pipe_compressed_full_and_partial_commit_preserves_outer_pixels() {
 
     // 2. Partial commit: 8x4 rectangle at (8, 2) with 0x99, preserving outer 0x11 pixels.
     let mut tx2 = PipeTransfer::new();
-    let partial_raw = [0x99u8; 4];
+    let partial_raw = [0x99u8; 8];
     let partial_zlib = zlib_stored_wrap(&partial_raw);
     let clen = tx2
         .start(
@@ -122,7 +122,7 @@ fn pipe_compressed_full_and_partial_commit_preserves_outer_pixels() {
                 req_window: 4,
                 req_ack_every: 1,
                 client_max_frame: 64,
-                total_size: 4,
+                total_size: 8,
                 partial: Some(PipePartial {
                     old_etag: 0xaaaa_0001,
                     x: 8,
@@ -183,7 +183,7 @@ fn pipe_compressed_full_and_partial_commit_preserves_outer_pixels() {
                 req_window: 4,
                 req_ack_every: 1,
                 client_max_frame: 64,
-                total_size: 4,
+                total_size: 8,
                 partial: Some(PipePartial {
                     old_etag: 0xaaaa_0001, // stale!
                     x: 8,

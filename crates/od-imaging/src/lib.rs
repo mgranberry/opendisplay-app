@@ -5,6 +5,7 @@ mod framebuffer;
 mod layout;
 mod scanline;
 mod scheme;
+mod stream;
 
 pub use framebuffer::{Framebuffer, FramebufferError};
 pub use layout::{
@@ -15,6 +16,10 @@ pub use scanline::{
     ScanlineSource, ScanlineWriteError,
 };
 pub use scheme::ColorScheme;
+pub use stream::{
+    CompressedFrameStream, CompressedStreamError, CompressedStreamInitError,
+    CompressedStreamProgress,
+};
 
 #[cfg(test)]
 mod tests {

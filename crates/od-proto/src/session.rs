@@ -150,6 +150,10 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
+    pub(crate) const fn transmit_capacity(&self) -> usize {
+        self.tx.len()
+    }
+
     pub fn new(tx: &'a mut [u8], reply: &'a mut [u8]) -> Self {
         Self {
             tx,
@@ -175,9 +179,7 @@ impl<'a> Session<'a> {
         if *high != 0 {
             return Err(StartError::UnsupportedOpcode);
         }
-        if !is_valid_timing(request.send_at, request.deadline) {
-            return Err(StartError::InvalidTiming);
-        }
+        self.prepare_new_operation(request.frame.len(), request.send_at, request.deadline)?;
         let generation = self
             .generation
             .checked_add(1)
@@ -195,6 +197,27 @@ impl<'a> Session<'a> {
         self.deadline = request.deadline;
         self.state = State::Scheduled;
         Ok(OperationId(generation))
+    }
+
+    pub(crate) fn prepare_new_operation(
+        &self,
+        frame_len: usize,
+        send_at: Ms,
+        deadline: Ms,
+    ) -> Result<(), StartError> {
+        if self.state != State::Idle {
+            return Err(StartError::Busy);
+        }
+        if !is_valid_timing(send_at, deadline) {
+            return Err(StartError::InvalidTiming);
+        }
+        if self.generation == u32::MAX {
+            return Err(StartError::OperationIdsExhausted);
+        }
+        if frame_len > self.tx.len() {
+            return Err(StartError::FrameTooLarge);
+        }
+        Ok(())
     }
 
     /// Offers each transmission exactly once and consumes each completion once.
@@ -294,6 +317,54 @@ impl<'a> Session<'a> {
         self.expected = opcode;
         self.phase = phase;
         true
+    }
+
+    // Reuse the same operation ID for each frame in a streaming operation.
+    pub(crate) fn prepare_stream_frame(
+        &mut self,
+        operation: OperationId,
+        now: Ms,
+        frame_len: usize,
+    ) -> Result<(), StartError> {
+        if !self.is_active(operation)
+            || self.state != State::Waiting
+            || self.mode != ReplyMode::Stream
+        {
+            return Err(StartError::Busy);
+        }
+        if !is_before(now, self.deadline) {
+            return Err(StartError::InvalidTiming);
+        }
+        if frame_len < 2 {
+            return Err(StartError::MissingOpcode);
+        }
+        if frame_len > self.tx.len() {
+            return Err(StartError::FrameTooLarge);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_stream_frame(
+        &mut self,
+        operation: OperationId,
+        now: Ms,
+        frame: &[u8],
+        phase: SessionPhase,
+    ) -> Result<(), StartError> {
+        self.prepare_stream_frame(operation, now, frame.len())?;
+        let [high, low, ..] = frame else {
+            return Err(StartError::MissingOpcode);
+        };
+        if *high != 0 {
+            return Err(StartError::UnsupportedOpcode);
+        }
+        self.tx[..frame.len()].copy_from_slice(frame);
+        self.tx_len = frame.len();
+        self.expected = CommandOpcode(u16::from(*low));
+        self.phase = phase;
+        self.send_at = now;
+        self.state = State::Scheduled;
+        Ok(())
     }
 
     pub fn finish(&mut self, operation: OperationId) -> bool {

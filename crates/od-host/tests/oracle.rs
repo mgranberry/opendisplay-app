@@ -83,7 +83,7 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
                 req_window: 4,
                 req_ack_every: 1,
                 client_max_frame: 64,
-                total_size: 4,
+                total_size: 192,
                 partial: Some(PipePartial {
                     old_etag: 0x1234_5678,
                     x: 8,
@@ -102,7 +102,7 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
         1,
         64,
         0,
-        4,
+        192,
         0,
         0,
         0,

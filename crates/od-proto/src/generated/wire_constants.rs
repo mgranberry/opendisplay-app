@@ -226,6 +226,10 @@ pub const PIPE_FLAG_COMPRESSED: u32 = 1;
 pub const PIPE_FLAG_PARTIAL: u32 = 2;
 pub const PIPE_FRAME_OVERHEAD: u32 = 3;
 pub const PIPE_MAX_FRAME: u32 = 244;
+/// Derived from the Pipe START response documentation in the pinned protocol header.
+pub const PIPE_RESP_FLAG_PARTIAL_ACCEPTED: u32 = 2;
+/// Derived from the Pipe START response documentation in the pinned protocol header.
+pub const PIPE_RESP_FLAG_SELECTIVE_REPEAT: u32 = 1;
 pub const PIPE_VERSION: u32 = 1;
 pub const RESP_ACK: u32 = 0;
 pub const RESP_ACTION_FIRE: u32 = 77;

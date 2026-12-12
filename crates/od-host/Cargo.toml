@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 od-proto = { path = "../od-proto" }
 zlib-rs = "=0.6.9"
+
+[dev-dependencies]
+od-imaging = { path = "../od-imaging" }

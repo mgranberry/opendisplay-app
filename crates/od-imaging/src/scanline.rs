@@ -228,6 +228,11 @@ impl ScanlinePacker {
         self.total_bytes
     }
 
+    /// Number of wire bytes already emitted by this packer.
+    pub const fn bytes_written(&self) -> usize {
+        self.cursor
+    }
+
     pub const fn plan(&self) -> ScanlinePlan {
         self.plan
     }

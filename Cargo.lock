@@ -98,6 +98,7 @@ version = "0.1.0"
 name = "od-host"
 version = "0.1.0"
 dependencies = [
+ "od-imaging",
  "od-proto",
  "zlib-rs",
 ]
@@ -105,6 +106,9 @@ dependencies = [
 [[package]]
 name = "od-imaging"
 version = "0.1.0"
+dependencies = [
+ "od-proto",
+]
 
 [[package]]
 name = "od-ota"
