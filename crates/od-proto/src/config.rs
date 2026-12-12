@@ -396,13 +396,32 @@ pub fn validate_tail(id: u8, head: &[u8], tail: &[u8]) -> Result<(), ConfigError
     }
 }
 
+const DISPLAY_MODE_SEQ_LENGTH_MASK: u16 = 0x7fff;
+const DISPLAY_MODE_SEQ_COMPRESSED: u16 = 1 << 15;
+
+/// Returns the optional extension bytes after a DisplayMode's stored sequence.
+/// Shared by packet validation and consumers of the versioned extension.
+pub(crate) fn display_mode_extension(sequence_length: u16, tail: &[u8]) -> Option<&[u8]> {
+    tail.get(usize::from(sequence_length & DISPLAY_MODE_SEQ_LENGTH_MASK)..)
+}
+
+/// Returns stored uncompressed sequence bytes, or `None` for compressed or truncated sequences.
+pub(crate) fn display_mode_sequence(sequence_length: u16, tail: &[u8]) -> Option<&[u8]> {
+    if sequence_length & DISPLAY_MODE_SEQ_COMPRESSED != 0 {
+        return None;
+    }
+    tail.get(..usize::from(sequence_length & DISPLAY_MODE_SEQ_LENGTH_MASK))
+}
+
+pub(crate) const fn display_mode_sequence_is_compressed(sequence_length: u16) -> bool {
+    sequence_length & DISPLAY_MODE_SEQ_COMPRESSED != 0
+}
+
 fn display_mode_tail_is_valid(sequence_length: u16, tail: &[u8]) -> bool {
-    const STORED_LENGTH_MASK: u16 = 0x7fff;
     const EXTENSION_VERSION: u8 = 1;
     const RESERVED_MODE_FLAGS: u8 = 0xf8;
 
-    let sequence_len = usize::from(sequence_length & STORED_LENGTH_MASK);
-    let Some(extension) = tail.get(sequence_len..) else {
+    let Some(extension) = display_mode_extension(sequence_length, tail) else {
         return false;
     };
     // Only version 1 defines a flags byte that this parser understands.
