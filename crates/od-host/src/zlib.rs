@@ -90,3 +90,44 @@ impl ZlibEncoder for ZlibRsEncoder {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_output_has_expected_header_and_checksum() {
+        let input = b"123456789";
+        let mut encoder = ZlibRsEncoder::new();
+        let mut encoded = Vec::new();
+        let mut consumed = 0;
+        loop {
+            let mut output = [0; 3];
+            let progress = encoder
+                .encode(&input[consumed..], &mut output, true)
+                .unwrap();
+            assert!(progress.consumed <= input.len() - consumed);
+            assert!(progress.written <= output.len());
+            consumed += progress.consumed;
+            encoded.extend_from_slice(&output[..progress.written]);
+            if progress.status == EncodeStatus::Finished {
+                break;
+            }
+            assert_eq!(progress.status, EncodeStatus::NeedOutput);
+            assert!(progress.consumed != 0 || progress.written != 0);
+        }
+        assert_eq!(consumed, input.len());
+        assert_eq!(encoded[0], 0x18);
+        assert_eq!(u16::from_be_bytes([encoded[0], encoded[1]]) % 31, 0);
+        assert_eq!(encoded[1] & 0x20, 0);
+        assert_eq!(&encoded[encoded.len() - 4..], &[0x09, 0x1e, 0x01, 0xde]);
+        let mut decoded = [0; 16];
+        let mut inflater = zlib_rs::Inflate::new(true, 15);
+        let status = inflater
+            .decompress(&encoded, &mut decoded, zlib_rs::InflateFlush::Finish)
+            .unwrap();
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        assert_eq!(inflater.total_out(), input.len() as u64);
+        assert_eq!(&decoded[..input.len()], input);
+    }
+}

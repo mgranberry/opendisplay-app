@@ -298,7 +298,7 @@ mod proofs {
         let slot_zero = reader.slots[CHUNK_ZERO];
         let slot_one = reader.slots[CHUNK_ONE];
         if has_zero {
-            let expected_start = usize::from(has_one);
+            let expected_start = usize::from(has_one && slot_one.start == 0);
             let actual_start = usize::from(slot_zero.start);
             if usize::from(slot_zero.len) != FIRST_CHUNK_DATA_LEN
                 || actual_start != expected_start
@@ -315,7 +315,11 @@ mod proofs {
         }
 
         if has_one {
-            let expected_start = if has_zero { FIRST_CHUNK_DATA_LEN } else { 0 };
+            let expected_start = if has_zero && slot_zero.start == 0 {
+                FIRST_CHUNK_DATA_LEN
+            } else {
+                0
+            };
             let actual_start = usize::from(slot_one.start);
             if slot_one.len != 1
                 || actual_start != expected_start
@@ -549,6 +553,7 @@ mod proofs {
                 assert!(reader.slots == slots_before_duplicate);
                 assert!(reader_invariant(&reader, $first_mask, probe));
                 assert!(reader.push(&$second_frame) == Ok(ReadProgress::Complete));
+                assert!(reader_invariant(&reader, 0b11, probe));
                 assert!(reader.completed() == Some(&CONFIG[..]));
             }
         };

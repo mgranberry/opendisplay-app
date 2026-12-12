@@ -25,6 +25,9 @@ const RETRY_COUNTER_MASK: u8 = (1 << RETRY_COUNTER_BITS) - 1;
 const INITIAL_RETRY_COUNTER_BYTE: u8 =
     RETRY_STATE_NEVER_SENT | (RETRY_STATE_NEVER_SENT << RETRY_COUNTER_BITS);
 
+#[cfg(kani)]
+mod proofs;
+
 /// Monotonic frame position. Its low byte is the PIPE wire sequence number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FrameIndex(u32);
@@ -131,6 +134,18 @@ impl Iterator for AckedIndexes {
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, Some(wire::PIPE_ACK_MASK_BITS as usize + 1))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SackClassification {
+    Stale,
+    Active,
+    Future,
+}
+
+struct RecordedSack {
+    newly_acked: u8,
+    accepted: bool,
 }
 
 /// Failure to configure or advance bounded SACK sender state.
@@ -355,47 +370,22 @@ impl SackWindow {
         selective_repeat: bool,
     ) -> Result<SackUpdate, SackError> {
         let old_base = self.window_base;
-        let mut newly_acked = 0u8;
-        let mut accepted_sack = false;
+        let recorded = self.record_sack(highest_seen, ack_mask);
 
-        // A SACK whose implicit highest frame is in the active range may update
-        // ACK state. A stale highest may age retransmit spacing for an already
-        // proven hole, as the Python sender does, but cannot acknowledge frames.
-        // A future highest is rejected entirely so its older mask bits cannot
-        // acknowledge frames from the current active window.
-        let highest_logical = resolve_highest(highest_seen, self.window_base);
-        match highest_logical {
-            LogicalIndex::BeforeZero => {}
-            LogicalIndex::AfterMax(_) => {}
-            LogicalIndex::InRange(highest_index) => {
-                if highest_index < self.window_base {
-                    accepted_sack = true;
-                } else if highest_index < self.next_to_send {
-                    accepted_sack = true;
-                    for index in acked_indexes(highest_seen, ack_mask, self.window_base) {
-                        if index.0 < self.window_base || index.0 >= self.next_to_send {
-                            continue;
-                        }
-                        if !self.is_acked(index) {
-                            self.set_acked(index);
-                            newly_acked += 1;
-                        }
-                        self.set_retry_state(index, RETRY_STATE_NEVER_SENT);
-                    }
-                }
-            }
-        }
+        self.advance_acked_prefix();
 
-        while self.window_base < self.next_to_send {
-            let base = FrameIndex(self.window_base);
-            if !self.is_acked(base) {
-                break;
-            }
-            self.clear_acked(base);
-            self.set_retry_state(base, RETRY_STATE_NEVER_SENT);
-            self.window_base += 1;
-        }
+        let retransmit = self.plan_retransmit(recorded.accepted, selective_repeat);
+        self.charge_retry_budget(retransmit.retry_cost())?;
 
+        Ok(SackUpdate {
+            newly_acked: recorded.newly_acked,
+            base_advanced: (self.window_base - old_base) as u8,
+            window_base: FrameIndex(self.window_base),
+            retransmit,
+        })
+    }
+
+    fn plan_retransmit(&mut self, accepted_sack: bool, selective_repeat: bool) -> RetransmitPlan {
         let mut selective_holes = [0u32; WINDOW_BITMAP_WORDS];
         let mut holes_found = false;
         // The Python sender retains out-of-order ACKs across SACKs. Use the
@@ -422,7 +412,7 @@ impl SackWindow {
             }
         }
 
-        let retransmit = if !holes_found {
+        if !holes_found {
             RetransmitPlan::empty(self.window_base)
         } else if selective_repeat {
             RetransmitPlan {
@@ -433,15 +423,63 @@ impl SackWindow {
             }
         } else {
             RetransmitPlan::rewind(self.window_base, self.next_to_send)
-        };
-        self.charge_retry_budget(retransmit.retry_cost())?;
+        }
+    }
 
-        Ok(SackUpdate {
-            newly_acked,
-            base_advanced: (self.window_base - old_base) as u8,
-            window_base: FrameIndex(self.window_base),
-            retransmit,
-        })
+    fn record_sack(&mut self, highest_seen: u8, ack_mask: u32) -> RecordedSack {
+        match self.classify_sack(highest_seen) {
+            SackClassification::Stale => RecordedSack {
+                newly_acked: 0,
+                accepted: true,
+            },
+            SackClassification::Future => RecordedSack {
+                newly_acked: 0,
+                accepted: false,
+            },
+            SackClassification::Active => {
+                let mut newly_acked = 0;
+                for index in acked_indexes(highest_seen, ack_mask, self.window_base) {
+                    if self.record_ack(index) {
+                        newly_acked += 1;
+                    }
+                }
+                RecordedSack {
+                    newly_acked,
+                    accepted: true,
+                }
+            }
+        }
+    }
+
+    fn classify_sack(&self, highest_seen: u8) -> SackClassification {
+        match resolve_highest(highest_seen, self.window_base) {
+            LogicalIndex::InRange(index) if index < self.window_base => SackClassification::Stale,
+            LogicalIndex::InRange(index) if index < self.next_to_send => SackClassification::Active,
+            _ => SackClassification::Future,
+        }
+    }
+
+    // Returns true only when this ACK newly marks an active frame.
+    fn record_ack(&mut self, index: FrameIndex) -> bool {
+        if index.0 < self.window_base || index.0 >= self.next_to_send {
+            return false;
+        }
+        let newly_acked = !self.is_acked(index);
+        self.set_acked(index);
+        self.set_retry_state(index, RETRY_STATE_NEVER_SENT);
+        newly_acked
+    }
+
+    fn advance_acked_prefix(&mut self) {
+        while self.window_base < self.next_to_send {
+            let base = FrameIndex(self.window_base);
+            if !self.is_acked(base) {
+                break;
+            }
+            self.clear_acked(base);
+            self.set_retry_state(base, RETRY_STATE_NEVER_SENT);
+            self.window_base += 1;
+        }
     }
 
     /// Request retransmission of the oldest outstanding frame after a timeout.
