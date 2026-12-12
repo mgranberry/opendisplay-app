@@ -7,6 +7,7 @@ pub mod config;
 pub mod config_read;
 pub mod generated;
 pub mod identity;
+pub mod pipe;
 pub mod response;
 pub mod sack;
 pub mod wire;
