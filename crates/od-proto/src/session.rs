@@ -1,6 +1,9 @@
 //! Transport-independent driver for one outstanding protocol operation.
 
-use crate::generated::wire_constants::CommandOpcode;
+use crate::generated::wire_constants::{self as wire, CommandOpcode};
+use crate::lifecycle::{
+    encode_lifecycle_command, LifecycleCommand, LifecycleError, OperationCapability,
+};
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 
 /// Milliseconds on a monotonic wrapping `u32` clock supplied by the caller.
@@ -26,6 +29,8 @@ pub struct OperationId(u32);
 pub enum ReplyMode {
     /// Finish on the first notification accepted by the response decoder.
     Single,
+    /// Finish as soon as the transport accepts the frame; ignore replies.
+    SendOnly,
     /// Let the caller inspect replies and decide when the operation finishes.
     Stream,
 }
@@ -50,6 +55,9 @@ pub enum StartError {
     InvalidTiming,
     FrameTooLarge,
     OperationIdsExhausted,
+    InvalidLifecycleCommand,
+    UnsupportedOperation,
+    CapabilityUnknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,10 +81,17 @@ pub enum EventResult<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome<'a> {
     Reply(&'a [u8]),
+    /// The transport accepted the frame; the peer's result is unknown.
+    Sent,
     Finished,
     Aborted,
-    TimedOut,
+    TimedOut {
+        frame_sent: bool,
+    },
     TransportFailed,
+    Disconnected {
+        frame_sent: bool,
+    },
     ReplyTooLarge,
 }
 
@@ -113,10 +128,12 @@ enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Completion {
     Reply(usize),
+    Sent,
     Finished,
     Aborted,
-    TimedOut,
+    TimedOut { frame_sent: bool },
     TransportFailed,
+    Disconnected { frame_sent: bool },
     ReplyTooLarge,
 }
 
@@ -199,6 +216,76 @@ impl<'a> Session<'a> {
         Ok(OperationId(generation))
     }
 
+    /// Start a typed lifecycle/peripheral command after an explicit capability check.
+    /// The command is encoded directly into caller-owned session storage.
+    pub fn start_lifecycle(
+        &mut self,
+        command: LifecycleCommand<'_>,
+        capability: OperationCapability,
+        send_at: Ms,
+        deadline: Ms,
+    ) -> Result<OperationId, StartError> {
+        match capability {
+            OperationCapability::Supported => {}
+            OperationCapability::Unsupported => return Err(StartError::UnsupportedOperation),
+            OperationCapability::Unknown => return Err(StartError::CapabilityUnknown),
+        }
+        let (frame_len, _) = command
+            .encoded_layout()
+            .map_err(|_| StartError::InvalidLifecycleCommand)?;
+        self.prepare_new_operation(frame_len, send_at, deadline)?;
+        {
+            let storage = self
+                .tx
+                .get_mut(..frame_len)
+                .ok_or(StartError::FrameTooLarge)?;
+            encode_lifecycle_command(command, storage).map_err(|error| match error {
+                LifecycleError::BufferTooShort => StartError::FrameTooLarge,
+                _ => StartError::InvalidLifecycleCommand,
+            })?;
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(StartError::OperationIdsExhausted)?;
+        self.generation = generation;
+        self.tx_len = frame_len;
+        self.expected = CommandOpcode(command.opcode());
+        self.phase = SessionPhase::Reply;
+        self.mode = if command.is_send_only() {
+            ReplyMode::SendOnly
+        } else {
+            ReplyMode::Single
+        };
+        self.send_at = send_at;
+        self.deadline = deadline;
+        self.state = State::Scheduled;
+        Ok(OperationId(generation))
+    }
+
+    /// Start a typed `READ_MSD` request. Support is caller-supplied because the
+    /// command's target coverage varies by firmware family.
+    pub fn start_read_msd(
+        &mut self,
+        capability: OperationCapability,
+        send_at: Ms,
+        deadline: Ms,
+    ) -> Result<OperationId, StartError> {
+        match capability {
+            OperationCapability::Supported => {}
+            OperationCapability::Unsupported => return Err(StartError::UnsupportedOperation),
+            OperationCapability::Unknown => return Err(StartError::CapabilityUnknown),
+        }
+        let frame = (wire::CMD_READ_MSD as u16).to_be_bytes();
+        self.start(Request {
+            frame: &frame,
+            phase: SessionPhase::Reply,
+            mode: ReplyMode::Single,
+            send_at,
+            deadline,
+        })
+    }
+
     pub(crate) fn prepare_new_operation(
         &self,
         frame_len: usize,
@@ -250,10 +337,12 @@ impl<'a> Session<'a> {
                 self.state = State::Idle;
                 let outcome = match completion {
                     Completion::Reply(len) => Outcome::Reply(&self.reply[..len]),
+                    Completion::Sent => Outcome::Sent,
                     Completion::Finished => Outcome::Finished,
                     Completion::Aborted => Outcome::Aborted,
-                    Completion::TimedOut => Outcome::TimedOut,
+                    Completion::TimedOut { frame_sent } => Outcome::TimedOut { frame_sent },
                     Completion::TransportFailed => Outcome::TransportFailed,
+                    Completion::Disconnected { frame_sent } => Outcome::Disconnected { frame_sent },
                     Completion::ReplyTooLarge => Outcome::ReplyTooLarge,
                 };
                 PollResult::Complete { operation, outcome }
@@ -274,9 +363,21 @@ impl<'a> Session<'a> {
             return EventResult::Applied;
         }
         match (self.state, event) {
-            (State::Sending, TransportEvent::Sent) => self.state = State::Waiting,
-            (State::Sending, TransportEvent::SendFailed) | (_, TransportEvent::Disconnected) => {
+            (State::Sending, TransportEvent::Sent) => {
+                if self.mode == ReplyMode::SendOnly {
+                    self.state = State::Complete(Completion::Sent);
+                } else {
+                    self.state = State::Waiting;
+                }
+            }
+            (State::Sending, TransportEvent::SendFailed) => {
                 self.state = State::Complete(Completion::TransportFailed);
+            }
+            (State::Waiting, TransportEvent::Disconnected) => {
+                self.state = State::Complete(Completion::Disconnected { frame_sent: true });
+            }
+            (State::Scheduled | State::Sending, TransportEvent::Disconnected) => {
+                self.state = State::Complete(Completion::Disconnected { frame_sent: false });
             }
             (_, TransportEvent::TimerElapsed) => return EventResult::Ignored,
             (State::Waiting, TransportEvent::Notification(frame)) => {
@@ -396,7 +497,8 @@ impl<'a> Session<'a> {
 
     fn expire(&mut self, now: Ms) -> bool {
         if !is_before(now, self.deadline) && self.is_active(OperationId(self.generation)) {
-            self.state = State::Complete(Completion::TimedOut);
+            let frame_sent = self.state == State::Waiting;
+            self.state = State::Complete(Completion::TimedOut { frame_sent });
             return true;
         }
         false

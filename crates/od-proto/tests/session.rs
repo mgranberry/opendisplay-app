@@ -166,7 +166,7 @@ fn wrapping_clock_times_out_at_deadline_and_rejects_ambiguous_durations() {
         session.poll(3),
         PollResult::Complete {
             operation,
-            outcome: Outcome::TimedOut
+            outcome: Outcome::TimedOut { frame_sent: true }
         }
     );
 }
@@ -220,7 +220,7 @@ fn stale_callbacks_and_wrong_echo_do_not_finish_a_new_request() {
         session.poll(10),
         PollResult::Complete {
             operation: old,
-            outcome: Outcome::TimedOut
+            outcome: Outcome::TimedOut { frame_sent: true }
         }
     );
 
@@ -272,7 +272,7 @@ fn stale_callbacks_and_wrong_echo_do_not_finish_a_new_request() {
         session.poll(20),
         PollResult::Complete {
             operation: current,
-            outcome: Outcome::TimedOut
+            outcome: Outcome::TimedOut { frame_sent: true }
         }
     );
 }

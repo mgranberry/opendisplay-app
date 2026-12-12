@@ -1,7 +1,9 @@
+use core::num::NonZeroU16;
 use od_host::oracle::{run_stdio_oracle, OracleCase};
 use od_proto::config::config_crc;
 use od_proto::direct::{DirectRefreshMode, DirectTransfer, PartialStartConfig};
 use od_proto::generated::wire_constants as wire;
+use od_proto::lifecycle::LedFlashPattern;
 use od_proto::lifecycle::{encode_lifecycle_command, LifecycleCommand};
 use od_proto::pipe::{PipePartial, PipeRefreshMode, PipeStartConfig, PipeTransfer};
 
@@ -14,7 +16,7 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
 
     let sleep_len = encode_lifecycle_command(
         LifecycleCommand::DeepSleep {
-            wake_seconds: Some(0x0102_0304),
+            wake_seconds: Some(NonZeroU16::new(0x0102).unwrap()),
         },
         &mut out,
     )
@@ -155,29 +157,42 @@ fn python_stdio_differential_oracle_matches_byte_for_byte() {
     let led_len = encode_lifecycle_command(
         LifecycleCommand::LedActivate {
             instance: 0,
-            mode: 2,
-            duration_s: 10,
+            pattern: LedFlashPattern {
+                mode_brightness: 0x21,
+                color1: 0xa2,
+                loop1_delay_count: 0x34,
+                inter_loop_delay1: 0x05,
+                color2: 0xb6,
+                loop2_delay_count: 0x78,
+                inter_loop_delay2: 0x09,
+                color3: 0xca,
+                loop3_delay_count: 0xbc,
+                inter_loop_delay3: 0x0d,
+                group_repeats: 0xee,
+            },
         },
         &mut out,
     )
     .unwrap();
     let led_bytes = out[..led_len].to_vec();
-    let led_arg = [0x00, 0x02, 0x0a, 0x00];
+    let led_arg = [
+        0x00, 0x21, 0xa2, 0x34, 0x05, 0xb6, 0x78, 0x09, 0xca, 0xbc, 0x0d, 0xee, 0x00,
+    ];
 
     let buz_len = encode_lifecycle_command(
         LifecycleCommand::Buzzer {
             instance: 0,
             outer_repeats: 3,
-            patterns: &[0xaa, 0xbb],
+            patterns: &[1, 120, 4],
         },
         &mut out,
     )
     .unwrap();
     let buz_bytes = out[..buz_len].to_vec();
-    let buz_arg = [0x00, 0x03, 0x02, 0xaa, 0xbb];
+    let buz_arg = [0x00, 0x03, 0x01, 0x01, 0x78, 0x04];
 
     let pipe_arg = [wire::PIPE_FLAG_COMPRESSED as u8, 4, 1, 64, 0, 16, 0, 0, 0];
-    let wake_arg = 0x0102_0304u32.to_le_bytes();
+    let wake_arg = 0x0102u16.to_be_bytes();
 
     let cases = [
         OracleCase {

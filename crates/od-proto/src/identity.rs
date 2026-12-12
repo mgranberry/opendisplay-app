@@ -1,10 +1,12 @@
 //! OpenDisplay discovery telemetry and device identity wire decoders.
 
+use crate::generated::tlv_schema::SensorDataRef;
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::{BufferTooShort, WireReader};
 
 pub const MANUFACTURER_ID: u16 = 0x2446;
+const MSD_DYNAMIC_DATA_LEN: usize = 11;
 const LEGACY_MSD_LEN: usize = 11;
 const V1_MSD_LEN: usize = 14;
 const LEGACY_PREFIX: [u8; 7] = [0x02, 0x36, 0x00, 0x6c, 0x00, 0xc3, 0x01];
@@ -15,6 +17,14 @@ const SESSION_REQUIRED_FLAG: u8 = 1 << 3;
 const LOOP_COUNTER_SHIFT: u8 = 4;
 const MAX_COMMIT_LEN: usize = 40;
 pub const MAX_DISPLAYS: usize = 4;
+const SHT40_MSD_LEN: usize = 3;
+const SHT40_DEFAULT_MSD_START: u8 = 7;
+const SHT40_HUMIDITY_MASK: u32 = 0x03ff;
+const SHT40_TEMPERATURE_MASK: u32 = 0x07ff;
+const SHT40_TEMPERATURE_SHIFT: u32 = 10;
+const SHT40_TEMPERATURE_BIAS_DECI_C: i16 = 400;
+const SHT40_MAX_HUMIDITY_DECI_PERCENT: u16 = 1000;
+const SHT40_MAX_TEMPERATURE_UNITS: u16 = 1650;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentityError {
@@ -40,7 +50,7 @@ impl From<BufferTooShort> for IdentityError {
 pub enum MsdFormat {
     Legacy,
     V1 {
-        dynamic_data: [u8; 11],
+        dynamic_data: [u8; MSD_DYNAMIC_DATA_LEN],
         flags: MsdFlags,
     },
 }
@@ -77,6 +87,16 @@ pub struct ManufacturerData {
     /// Signed temperature in half-degree Celsius units.
     pub temperature_half_c: i16,
     pub loop_counter: u8,
+}
+
+/// Live SHT40-compatible reading in tenths, with no floating-point fields.
+/// `temperature_deci_c = 234` means 23.4 °C; humidity `567` means 56.7 %.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorReading {
+    pub instance_number: u8,
+    pub sensor_type: wire::SensorType,
+    pub temperature_deci_c: i16,
+    pub humidity_deci_percent: u16,
 }
 
 impl ManufacturerData {
@@ -150,6 +170,51 @@ impl ManufacturerData {
             core::cmp::Ordering::Equal => Self::decode_record(record),
         }
     }
+}
+
+/// Decode an attached SHT40/AHT20 sample using the slot in its `SensorData`
+/// record. Unsupported sensor types and unavailable samples return `None`.
+pub fn decode_sensor_reading(
+    sensor: &SensorDataRef<'_>,
+    msd: &ManufacturerData,
+) -> Option<SensorReading> {
+    let sensor_type = wire::SensorType::from_wire(u32::from(sensor.sensor_type()))?;
+    if !matches!(
+        sensor_type,
+        wire::SensorType::Sht40 | wire::SensorType::Aht20
+    ) {
+        return None;
+    }
+    let MsdFormat::V1 { dynamic_data, .. } = msd.format else {
+        return None;
+    };
+
+    let configured_start = sensor.msd_data_start_byte();
+    let start = if configured_start == 0 || configured_start == u8::MAX {
+        usize::from(SHT40_DEFAULT_MSD_START)
+    } else {
+        usize::from(configured_start)
+    };
+    let end = start.checked_add(SHT40_MSD_LEN)?;
+    let bytes = dynamic_data.get(start..end)?;
+    let packed = u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16);
+    if packed == 0 || packed == 0x00ff_ffff {
+        return None;
+    }
+
+    let humidity_deci_percent = (packed & SHT40_HUMIDITY_MASK) as u16;
+    let temperature_units = ((packed >> SHT40_TEMPERATURE_SHIFT) & SHT40_TEMPERATURE_MASK) as u16;
+    if humidity_deci_percent > SHT40_MAX_HUMIDITY_DECI_PERCENT
+        || temperature_units > SHT40_MAX_TEMPERATURE_UNITS
+    {
+        return None;
+    }
+    Some(SensorReading {
+        instance_number: sensor.instance_number(),
+        sensor_type,
+        temperature_deci_c: temperature_units as i16 - SHT40_TEMPERATURE_BIAS_DECI_C,
+        humidity_deci_percent,
+    })
 }
 
 fn hex_digit(byte: u8) -> Result<u8, IdentityError> {

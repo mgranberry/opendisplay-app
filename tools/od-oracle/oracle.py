@@ -22,8 +22,9 @@ def handle_line(line: str) -> str:
     if op == "lifecycle_reboot":
         return bytes([0x00, 0x0F]).hex()
     if op == "lifecycle_deep_sleep_wake":
-        wake = int.from_bytes(arg, "little")
-        return (bytes([0x00, 0x53]) + wake.to_bytes(4, "little")).hex()
+        if len(arg) != 2:
+            raise ValueError("short deep-sleep wake requires two big-endian bytes")
+        return (bytes([0x00, 0x53]) + arg).hex()
     if op == "direct_start_uncompressed":
         return bytes([0x00, 0x70]).hex()
     if op == "pipe_start_full":
