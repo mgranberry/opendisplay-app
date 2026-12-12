@@ -1,5 +1,7 @@
 use od_proto::config::{config_crc, ConfigError};
-use od_proto::config_read::{ChunkSlot, ConfigReader, ReadError, ReadProgress};
+use od_proto::config_read::{
+    ChunkSlot, ConfigReader, ConfigReaderStorage, ReadError, ReadProgress,
+};
 
 fn blob(size: usize) -> Vec<u8> {
     // One opaque extension supplies enough bytes to exercise multiple chunks.
@@ -188,4 +190,20 @@ fn full_byte_count_with_missing_index_is_rejected() {
         Err(ReadError::InvalidChunk)
     );
     assert!(reader.completed().is_none());
+}
+
+#[test]
+fn fixed_capacity_storage_bounds_and_reassembly() {
+    let mut storage = ConfigReaderStorage::<64, 4>::new();
+    let mut reader = storage.reader();
+    let config = [5, 0, 1, 0xbd, 0xdc];
+    let frame = [0x00, 0x40, 0, 0, 5, 0, 5, 0, 1, 0xbd, 0xdc];
+    assert_eq!(reader.push(&frame), Ok(ReadProgress::Complete));
+    assert_eq!(reader.completed(), Some(&config[..]));
+
+    // Over-budget total is rejected and publishes nothing.
+    let mut reader2 = storage.reader();
+    let over_budget = [0x00, 0x40, 0, 0, 65, 0, 1, 2, 3];
+    assert_eq!(reader2.push(&over_budget), Err(ReadError::Capacity));
+    assert_eq!(reader2.completed(), None);
 }

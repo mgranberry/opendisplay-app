@@ -21,9 +21,39 @@ pub enum ReadError {
     Truncated,
     InvalidChunk,
     Capacity,
+    ExceedsDeviceBudget,
     ConflictingDuplicate,
     Config(ConfigError),
     Terminal,
+}
+
+/// Fixed-capacity caller storage for `ConfigReader` with compile-time RAM budget.
+#[derive(Debug)]
+pub struct ConfigReaderStorage<const CAP: usize, const SLOTS: usize> {
+    staging: [u8; CAP],
+    output: [u8; CAP],
+    slots: [ChunkSlot; SLOTS],
+}
+
+impl<const CAP: usize, const SLOTS: usize> ConfigReaderStorage<CAP, SLOTS> {
+    pub const fn new() -> Self {
+        Self {
+            staging: [0; CAP],
+            output: [0; CAP],
+            slots: [ChunkSlot { start: 0, len: 0 }; SLOTS],
+        }
+    }
+
+    /// Borrows this fixed-capacity storage as a `ConfigReader`.
+    pub fn reader(&mut self) -> ConfigReader<'_> {
+        ConfigReader::new(&mut self.staging, &mut self.output, &mut self.slots)
+    }
+}
+
+impl<const CAP: usize, const SLOTS: usize> Default for ConfigReaderStorage<CAP, SLOTS> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
