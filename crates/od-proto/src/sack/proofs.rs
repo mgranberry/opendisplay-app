@@ -150,7 +150,7 @@ fn timeout_retransmits_oldest_or_reports_budget_exhaustion() {
 }
 
 #[kani::proof]
-#[kani::unwind(34)]
+#[kani::unwind(2)]
 fn advancement_retires_only_acknowledged_prefix() {
     let base: u32 = kani::any();
     let count: u8 = kani::any();
@@ -175,6 +175,87 @@ fn advancement_retires_only_acknowledged_prefix() {
         assert!(!window.is_acked(FrameIndex(window.window_base)));
     }
     kani::cover!(base == 255 && count == 2 && window.window_base == 257);
+    kani::cover!(count > 0 && window.window_base == base);
+    kani::cover!(count == 32 && window.window_base == base + 32);
+    kani::cover!(base == 31 && count == 2 && window.window_base == 33);
+    kani::cover!(base == u32::MAX - 1 && count == 1 && window.window_base == u32::MAX);
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_advancement_empty_span_is_noop() {
+    let base: u32 = kani::any();
+    let bitmap: u32 = kani::any();
+    let counters: [u8; 16] = kani::any();
+    let mut window = SackWindow::new(32, 0).unwrap();
+    window.window_base = base;
+    window.next_to_send = base;
+    window.acked[0] = bitmap;
+    window.retry_ack_counters = counters;
+
+    window.advance_acked_prefix();
+
+    assert_eq!(window.window_base, base);
+    assert_eq!(window.acked[0], bitmap);
+    assert_eq!(
+        u128::from_le_bytes(window.retry_ack_counters),
+        u128::from_le_bytes(counters)
+    );
+    kani::cover!(bitmap == u32::MAX);
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_record_sack_slot_probe_matches_signed_oracle() {
+    let base: u32 = kani::any();
+    let count: u8 = kani::any();
+    let highest_offset: u8 = kani::any();
+    let prior: u32 = kani::any();
+    let counters: [u8; 16] = kani::any();
+    let mask: u32 = kani::any();
+    let witness: u8 = kani::any();
+    kani::assume((1..=32).contains(&count) && highest_offset < count && witness < 32);
+    kani::assume(base <= u32::MAX - u32::from(count));
+
+    let mut window = SackWindow::new(32, 0).unwrap();
+    window.window_base = base;
+    window.next_to_send = base + u32::from(count);
+    window.acked[0] = prior;
+    window.retry_ack_counters = counters;
+
+    let highest_seq = (base as u8).wrapping_add(highest_offset);
+    let result = window.record_sack(highest_seq, mask);
+    assert!(result.accepted);
+
+    let slot = ((base.wrapping_add(u32::from(witness))) & 31) as usize;
+    let was_acked = (prior & (1u32 << slot)) != 0;
+    let now_acked = (window.acked[0] & (1u32 << slot)) != 0;
+
+    // Independent widened signed oracle for whether `witness` offset is acknowledged by SACK.
+    let highest_i64 = i64::from(base) + i64::from(highest_offset);
+    let target_i64 = i64::from(base) + i64::from(witness);
+    let active = i64::from(witness) < i64::from(count);
+    let acked_by_sack = active
+        && (target_i64 == highest_i64
+            || (target_i64 < highest_i64 && {
+                let bit = (highest_i64 - 1 - target_i64) as u32;
+                bit < 32 && ((mask & (1u32 << bit)) != 0)
+            }));
+
+    assert_eq!(now_acked, was_acked || acked_by_sack);
+
+    let nibble_shift = (slot % 2) * 4;
+    let old_nibble = (counters[slot / 2] >> nibble_shift) & 0xF;
+    let new_nibble = (window.retry_ack_counters[slot / 2] >> nibble_shift) & 0xF;
+    if acked_by_sack {
+        assert_eq!(new_nibble, super::RETRY_STATE_NEVER_SENT);
+    } else {
+        assert_eq!(new_nibble, old_nibble);
+    }
+
+    kani::cover!(acked_by_sack && !was_acked);
+    kani::cover!(!acked_by_sack && witness >= count);
+    kani::cover!(base == 255 && witness == 0 && acked_by_sack);
 }
 
 #[kani::proof]
@@ -369,7 +450,7 @@ fn nonactive_sack_does_not_update_acknowledgements() {
 }
 
 #[kani::proof]
-#[kani::unwind(35)]
+#[kani::unwind(2)]
 fn active_sack_with_empty_mask_marks_only_highest() {
     let base: u32 = kani::any();
     let count: u8 = kani::any();
@@ -389,7 +470,7 @@ fn active_sack_with_empty_mask_marks_only_highest() {
 }
 
 #[kani::proof]
-#[kani::unwind(35)]
+#[kani::unwind(4)]
 fn two_frame_sack_retransmits_the_missing_first_frame() {
     let base: u32 = kani::any();
     let selective: bool = kani::any();
@@ -584,4 +665,21 @@ fn ack_group_counts_compose_without_duplicates() {
         ((first | second) & !prior).count_ones()
     );
     kani::cover!(first == u32::MAX && second == u32::MAX && prior == 0);
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_expand_bits_to_nibbles_matches_per_slot_nibbles() {
+    let mask: u32 = kani::any();
+    let slot: u32 = kani::any();
+    kani::assume(slot < 32);
+    let expanded = super::expand_bits_to_nibbles(mask);
+    let nibble = ((expanded >> (slot * 4)) & 0xF) as u8;
+    if (mask & (1u32 << slot)) != 0 {
+        assert_eq!(nibble, 0xF);
+    } else {
+        assert_eq!(nibble, 0x0);
+    }
+    kani::cover!(slot == 0 && (mask & 1) != 0);
+    kani::cover!(slot == 31 && (mask & (1u32 << 31)) == 0);
 }

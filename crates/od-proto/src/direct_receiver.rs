@@ -252,7 +252,7 @@ impl DirectReceiver {
             return self.reject_nack(op, out, DirectReceiveReject::WrongPhase);
         }
 
-        let cmd = match CommandDecoder::decode(frame) {
+        let cmd = match CommandDecoder::decode_direct(frame) {
             Ok(cmd) => cmd,
             Err(CommandDecodeError::InvalidPartialStart(nack)) => {
                 return self.reject_partial(nack, out);
@@ -261,6 +261,9 @@ impl DirectReceiver {
                 if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START =>
             {
                 return self.reject_partial(PartialNack::Stream, out);
+            }
+            Err(CommandDecodeError::UnknownOpcode) => {
+                return self.reject_nack(op, out, DirectReceiveReject::UnsupportedCommand);
             }
             Err(_) => {
                 return self.reject_nack(op, out, DirectReceiveReject::InvalidCommand);

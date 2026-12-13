@@ -256,7 +256,7 @@ impl PipeReceiver {
         if self.phase == PipeReceivePhase::Refreshing
             && u32::from(op_byte) == wire::CMD_PIPE_WRITE_DATA
         {
-            return match CommandDecoder::decode(frame) {
+            return match CommandDecoder::decode_pipe(frame) {
                 Ok(Command::PipeWriteData { .. }) => Ok(PipeReceiveOutcome {
                     reply_len: 0,
                     event: PipeReceiveEvent::DataAccepted {
@@ -277,7 +277,7 @@ impl PipeReceiver {
             return self.reject_nack(op, out, PipeReceiveReject::WrongPhase);
         }
 
-        let cmd = match CommandDecoder::decode(frame) {
+        let cmd = match CommandDecoder::decode_pipe(frame) {
             Ok(cmd) => cmd,
             Err(CommandDecodeError::InvalidPipePartial(nack))
                 if u32::from(op_byte) == wire::CMD_PIPE_WRITE_START =>
@@ -297,6 +297,9 @@ impl PipeReceiver {
                     PipeStartNack::BadHeader
                 };
                 return self.reject_start(nack, out);
+            }
+            Err(CommandDecodeError::UnknownOpcode) => {
+                return self.reject_nack(op, out, PipeReceiveReject::UnsupportedCommand);
             }
             Err(_) => {
                 return self.reject_nack(op, out, PipeReceiveReject::InvalidCommand);

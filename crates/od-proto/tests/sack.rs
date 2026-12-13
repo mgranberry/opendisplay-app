@@ -498,3 +498,220 @@ fn all_window_sizes_and_ring_alignments_match_reference_recovery() {
         }
     }
 }
+
+struct ScalarSackRef {
+    window_base: u32,
+    next_to_send: u32,
+    window_limit: u8,
+    retry_budget: u32,
+    retries_scheduled: u32,
+    acked: u32,
+    retry_states: [u8; 32],
+}
+
+impl ScalarSackRef {
+    fn new(window_limit: u8, retry_budget: u32) -> Self {
+        Self {
+            window_base: 0,
+            next_to_send: 0,
+            window_limit,
+            retry_budget,
+            retries_scheduled: 0,
+            acked: 0,
+            retry_states: [0; 32],
+        }
+    }
+
+    fn reserve(&mut self) -> Result<u32, SackError> {
+        if self.next_to_send - self.window_base >= u32::from(self.window_limit) {
+            return Err(SackError::WindowTooLarge);
+        }
+        if self.next_to_send == u32::MAX {
+            return Err(SackError::IndexExhausted);
+        }
+        let idx = self.next_to_send;
+        self.next_to_send += 1;
+        let slot = (idx & 31) as usize;
+        self.acked &= !(1u32 << slot);
+        self.retry_states[slot] = 0;
+        Ok(idx)
+    }
+
+    fn apply_sack(
+        &mut self,
+        highest_seen: u8,
+        ack_mask: u32,
+        selective: bool,
+    ) -> Result<(u8, u8, u32, Vec<u32>, u32), SackError> {
+        let base_seq = self.window_base as u8;
+        let fwd = highest_seen.wrapping_sub(base_seq);
+        let highest = if fwd > 128 {
+            let back = u32::from(base_seq.wrapping_sub(highest_seen));
+            self.window_base.checked_sub(back)
+        } else {
+            self.window_base.checked_add(u32::from(fwd))
+        };
+        let mut newly_acked = 0u8;
+        let mut accepted = false;
+        if let Some(h) = highest {
+            if h < self.window_base {
+                accepted = true;
+            } else if h < self.next_to_send {
+                accepted = true;
+                for idx in od_proto::sack::acked_indexes(highest_seen, ack_mask, self.window_base) {
+                    let l = idx.logical();
+                    if l >= self.window_base && l < self.next_to_send {
+                        let slot = (l & 31) as usize;
+                        if (self.acked & (1u32 << slot)) == 0 {
+                            newly_acked += 1;
+                        }
+                        self.acked |= 1u32 << slot;
+                        self.retry_states[slot] = 0;
+                    }
+                }
+            }
+        }
+        let old_base = self.window_base;
+        while self.window_base < self.next_to_send {
+            let slot = (self.window_base & 31) as usize;
+            if (self.acked & (1u32 << slot)) == 0 {
+                break;
+            }
+            self.acked &= !(1u32 << slot);
+            self.retry_states[slot] = 0;
+            self.window_base += 1;
+        }
+        let base_advanced = (self.window_base - old_base) as u8;
+        let mut resend = Vec::new();
+        if accepted && self.window_base < self.next_to_send {
+            if selective {
+                let mut highest_acked = None;
+                for l in self.window_base..self.next_to_send {
+                    if (self.acked & (1u32 << (l & 31))) != 0 {
+                        highest_acked = Some(l);
+                    }
+                }
+                if let Some(ha) = highest_acked {
+                    for l in self.window_base..ha {
+                        let slot = (l & 31) as usize;
+                        if (self.acked & (1u32 << slot)) == 0 {
+                            let should = match self.retry_states[slot] {
+                                0 | 2 => {
+                                    self.retry_states[slot] = 1;
+                                    true
+                                }
+                                _ => {
+                                    self.retry_states[slot] = 2;
+                                    false
+                                }
+                            };
+                            if should {
+                                resend.push(l);
+                            }
+                        }
+                    }
+                }
+            } else {
+                resend.extend(self.window_base..self.next_to_send);
+            }
+            let cost = if selective {
+                resend.len() as u32
+            } else if resend.is_empty() {
+                0
+            } else {
+                1
+            };
+            if self.retries_scheduled + cost > self.retry_budget {
+                return Err(SackError::RetryBudgetExceeded);
+            }
+            self.retries_scheduled += cost;
+        }
+        Ok((
+            newly_acked,
+            base_advanced,
+            self.window_base,
+            resend,
+            self.retries_scheduled,
+        ))
+    }
+}
+
+#[test]
+fn differential_sack_sequences_match_scalar_reference() {
+    for selective in [false, true] {
+        for win in [1u8, 3, 4, 8, 16, 32] {
+            let mut dut = SackWindow::new(win, 10_000).unwrap();
+            let mut ref_win = ScalarSackRef::new(win, 10_000);
+
+            // Step through 2 full rollovers + sparse holes + duplicates + wrap.
+            for step in 0..70u32 {
+                while dut.in_flight() < win {
+                    let a = dut.reserve_next().unwrap().unwrap().logical();
+                    let b = ref_win.reserve().unwrap();
+                    assert_eq!(a, b);
+                }
+                let highest =
+                    (dut.window_base().logical() as u8).wrapping_add(win.saturating_sub(1));
+                let mask = if win == 1 {
+                    0
+                } else if step % 3 == 0 {
+                    u32::MAX
+                } else {
+                    0x5555_5555u32.rotate_left(step)
+                };
+
+                let d_res = dut.apply_sack(highest, mask, selective).unwrap();
+                let r_res = ref_win.apply_sack(highest, mask, selective).unwrap();
+                assert_eq!(d_res.newly_acked, r_res.0);
+                assert_eq!(d_res.base_advanced, r_res.1);
+                assert_eq!(d_res.window_base.logical(), r_res.2);
+                assert_eq!(
+                    d_res
+                        .retransmit
+                        .iter()
+                        .map(|i| i.logical())
+                        .collect::<Vec<_>>(),
+                    r_res.3
+                );
+                assert_eq!(dut.retries_scheduled(), r_res.4);
+            }
+        }
+    }
+
+    assert_eq!(
+        SackWindow::new(4, 10)
+            .unwrap()
+            .reserve_next()
+            .unwrap()
+            .unwrap()
+            .logical(),
+        0
+    );
+}
+
+#[test]
+fn pinned_rollover_vector_255_to_258_and_bit_31_ignored() {
+    for selective in [false, true] {
+        for mask in [0x0000_0005u32, 0x8000_0005u32] {
+            let mut window = SackWindow::new(8, 16).unwrap();
+            for _ in 0..255 {
+                let idx = window.reserve_next().unwrap().unwrap();
+                let _ = window.apply_sack(idx.sequence(), 0, selective).unwrap();
+            }
+            assert_eq!(window.window_base().logical(), 255);
+            for expected in 255..=258u32 {
+                assert_eq!(window.reserve_next().unwrap().unwrap().logical(), expected);
+            }
+            let update = window.apply_sack(2, mask, selective).unwrap();
+            assert_eq!(update.newly_acked, 3);
+            assert_eq!(update.base_advanced, 1);
+            assert_eq!(update.window_base.logical(), 256);
+            let resend: Vec<u32> = update.retransmit.iter().map(|i| i.logical()).collect();
+            if selective {
+                assert_eq!(resend, vec![256]);
+            } else {
+                assert_eq!(resend, vec![256, 257, 258]);
+            }
+        }
+    }
+}

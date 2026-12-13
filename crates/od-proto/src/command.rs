@@ -90,11 +90,64 @@ pub enum Command<'a> {
 pub struct CommandDecoder;
 
 impl CommandDecoder {
+    /// Decode one plaintext host-to-device Direct upload command frame.
+    pub fn decode_direct(frame: &[u8]) -> Result<Command<'_>, CommandDecodeError> {
+        let mut reader = WireReader::new(frame);
+        let opcode = reader.u16_be()?;
+        Self::decode_direct_body(u32::from(opcode), &mut reader)
+    }
+
+    /// Decode one plaintext host-to-device Pipe upload command frame.
+    pub fn decode_pipe(frame: &[u8]) -> Result<Command<'_>, CommandDecodeError> {
+        let mut reader = WireReader::new(frame);
+        let opcode = reader.u16_be()?;
+        Self::decode_pipe_body(u32::from(opcode), &mut reader)
+    }
+
+    fn decode_direct_body<'a>(
+        opcode: u32,
+        reader: &mut WireReader<'a>,
+    ) -> Result<Command<'a>, CommandDecodeError> {
+        match opcode {
+            wire::CMD_DIRECT_WRITE_START => decode_direct_start(reader),
+            wire::CMD_PARTIAL_WRITE_START => decode_partial_start(reader),
+            wire::CMD_DIRECT_WRITE_DATA => {
+                let data = reader.remaining();
+                if data.is_empty() || data.len() > DIRECT_MAX_DATA_PAYLOAD {
+                    return Err(CommandDecodeError::InvalidPayload);
+                }
+                Ok(Command::DirectWriteData(data))
+            }
+            wire::CMD_DIRECT_WRITE_END => decode_direct_end(reader),
+            _ => Err(CommandDecodeError::UnknownOpcode),
+        }
+    }
+
+    fn decode_pipe_body<'a>(
+        opcode: u32,
+        reader: &mut WireReader<'a>,
+    ) -> Result<Command<'a>, CommandDecodeError> {
+        match opcode {
+            wire::CMD_PIPE_WRITE_START => decode_pipe_start(reader),
+            wire::CMD_PIPE_WRITE_DATA => {
+                let seq = reader.u8()?;
+                let data = reader.remaining();
+                if data.is_empty() || data.len() > PIPE_MAX_DATA_PAYLOAD {
+                    return Err(CommandDecodeError::InvalidPayload);
+                }
+                Ok(Command::PipeWriteData { seq, data })
+            }
+            wire::CMD_PIPE_WRITE_END => decode_pipe_end(reader),
+            _ => Err(CommandDecodeError::UnknownOpcode),
+        }
+    }
+
     /// Decode one plaintext host-to-device command frame.
     pub fn decode(frame: &[u8]) -> Result<Command<'_>, CommandDecodeError> {
         let mut reader = WireReader::new(frame);
         let opcode = reader.u16_be()?;
-        match u32::from(opcode) {
+        let op = u32::from(opcode);
+        match op {
             wire::CMD_CONFIG_READ => {
                 require_empty(&reader)?;
                 Ok(Command::ReadConfig)
@@ -119,26 +172,13 @@ impl CommandDecoder {
                 }
                 Ok(Command::ConfigChunk(data))
             }
-            wire::CMD_DIRECT_WRITE_START => decode_direct_start(&mut reader),
-            wire::CMD_PARTIAL_WRITE_START => decode_partial_start(&mut reader),
-            wire::CMD_DIRECT_WRITE_DATA => {
-                let data = reader.remaining();
-                if data.is_empty() || data.len() > DIRECT_MAX_DATA_PAYLOAD {
-                    return Err(CommandDecodeError::InvalidPayload);
-                }
-                Ok(Command::DirectWriteData(data))
+            wire::CMD_DIRECT_WRITE_START
+            | wire::CMD_PARTIAL_WRITE_START
+            | wire::CMD_DIRECT_WRITE_DATA
+            | wire::CMD_DIRECT_WRITE_END => Self::decode_direct_body(op, &mut reader),
+            wire::CMD_PIPE_WRITE_START | wire::CMD_PIPE_WRITE_DATA | wire::CMD_PIPE_WRITE_END => {
+                Self::decode_pipe_body(op, &mut reader)
             }
-            wire::CMD_DIRECT_WRITE_END => decode_direct_end(&mut reader),
-            wire::CMD_PIPE_WRITE_START => decode_pipe_start(&mut reader),
-            wire::CMD_PIPE_WRITE_DATA => {
-                let seq = reader.u8()?;
-                let data = reader.remaining();
-                if data.is_empty() || data.len() > PIPE_MAX_DATA_PAYLOAD {
-                    return Err(CommandDecodeError::InvalidPayload);
-                }
-                Ok(Command::PipeWriteData { seq, data })
-            }
-            wire::CMD_PIPE_WRITE_END => decode_pipe_end(&mut reader),
             wire::CMD_REBOOT
             | wire::CMD_ENTER_DFU
             | wire::CMD_POWER_OFF
@@ -417,7 +457,7 @@ mod kani_proofs {
             total_size
         );
         assert_eq!(
-            CommandDecoder::decode(&buf[..written]),
+            CommandDecoder::decode_pipe(&buf[..written]),
             Ok(Command::PipeWriteStart(cfg))
         );
         kani::cover!(compressed);
@@ -446,7 +486,7 @@ mod kani_proofs {
         assert_eq!(written, 12);
         // Truncated by 1 byte must fail cleanly.
         assert_eq!(
-            CommandDecoder::decode(&buf[..written - 1]),
+            CommandDecoder::decode_pipe(&buf[..written - 1]),
             Err(CommandDecodeError::Truncated)
         );
         kani::cover!(compressed);
@@ -475,7 +515,7 @@ mod kani_proofs {
         assert_eq!(written, 12);
         // Trailing byte must fail cleanly.
         assert_eq!(
-            CommandDecoder::decode(&buf[..written + 1]),
+            CommandDecoder::decode_pipe(&buf[..written + 1]),
             Err(CommandDecodeError::TrailingBytes)
         );
         kani::cover!(compressed);
@@ -499,7 +539,7 @@ mod kani_proofs {
         } else {
             3
         };
-        match CommandDecoder::decode(&end_buf[..end_len]) {
+        match CommandDecoder::decode_pipe(&end_buf[..end_len]) {
             Ok(Command::PipeWriteEnd { refresh, new_etag }) => {
                 assert!(mode_raw <= 2);
                 assert_eq!(refresh as u8, mode_raw);
@@ -560,7 +600,7 @@ mod kani_proofs {
             assert_eq!(written, 19);
             assert_eq!(&out[..19], &wire_frame);
             assert_eq!(
-                CommandDecoder::decode(&wire_frame),
+                CommandDecoder::decode_direct(&wire_frame),
                 Ok(Command::PartialWriteStart {
                     config: cfg,
                     initial_stream: &[],
@@ -575,7 +615,7 @@ mod kani_proofs {
             );
             assert_eq!(out, [0xA5u8; 24]);
             assert_eq!(
-                CommandDecoder::decode(&wire_frame),
+                CommandDecoder::decode_direct(&wire_frame),
                 Err(CommandDecodeError::InvalidPartialStart(PartialNack::Flags))
             );
             kani::cover!(flags == 0x02);
@@ -597,7 +637,7 @@ mod kani_proofs {
         frame[2] = mode_raw;
         frame[3..7].copy_from_slice(&etag.to_be_bytes());
 
-        let res = CommandDecoder::decode(&frame[..2 + payload_len]);
+        let res = CommandDecoder::decode_direct(&frame[..2 + payload_len]);
         match payload_len {
             0 => {
                 assert_eq!(

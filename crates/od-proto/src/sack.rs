@@ -432,14 +432,29 @@ impl SackWindow {
                 accepted: false,
             },
             SackClassification::Active => {
-                let mut newly_acked = 0;
-                for index in acked_indexes(highest_seen, ack_mask, self.window_base) {
-                    if self.record_ack(index) {
-                        newly_acked += 1;
-                    }
-                }
+                let LogicalIndex::InRange(highest) =
+                    resolve_highest(highest_seen, self.window_base)
+                else {
+                    return RecordedSack {
+                        newly_acked: 0,
+                        accepted: false,
+                    };
+                };
+                let highest_offset = highest - self.window_base;
+                let below_bits = if highest_offset == 0 {
+                    0
+                } else {
+                    ack_mask.reverse_bits() >> (32 - highest_offset)
+                };
+                let active_ack_mask = (1u32 << highest_offset) | below_bits;
+                let base_slot = self.window_base & 31;
+                let slot_mask = active_ack_mask.rotate_left(base_slot);
+                let newly_mask = slot_mask & !self.acked[0];
+                self.acked[0] |= slot_mask;
+                let nibble_mask = expand_bits_to_nibbles(slot_mask);
+                self.retry_ack_counters = reset_retry_nibbles(self.retry_ack_counters, nibble_mask);
                 RecordedSack {
-                    newly_acked,
+                    newly_acked: newly_mask.count_ones() as u8,
                     accepted: true,
                 }
             }
@@ -454,7 +469,7 @@ impl SackWindow {
         }
     }
 
-    // Returns true only when this ACK newly marks an active frame.
+    #[cfg(kani)]
     fn record_ack(&mut self, index: FrameIndex) -> bool {
         if index.0 < self.window_base || index.0 >= self.next_to_send {
             return false;
@@ -466,15 +481,30 @@ impl SackWindow {
     }
 
     fn advance_acked_prefix(&mut self) {
-        while self.window_base < self.next_to_send {
-            let base = FrameIndex(self.window_base);
-            if !self.is_acked(base) {
-                break;
-            }
-            self.clear_acked(base);
-            self.set_retry_state(base, RETRY_STATE_NEVER_SENT);
-            self.window_base += 1;
+        let in_flight = self.next_to_send - self.window_base;
+        if in_flight == 0 {
+            return;
         }
+        let base_slot = self.window_base & 31;
+        let advance = (!self.acked[0].rotate_right(base_slot))
+            .trailing_zeros()
+            .min(in_flight);
+        if advance == 0 {
+            return;
+        }
+        let clear_mask = if advance == 32 {
+            u32::MAX
+        } else {
+            ((1u32 << advance) - 1).rotate_left(base_slot)
+        };
+        self.acked[0] &= !clear_mask;
+        let nibble_clear_mask = if advance == 32 {
+            u128::MAX
+        } else {
+            ((1u128 << (advance * 4)) - 1).rotate_left(base_slot * 4)
+        };
+        self.retry_ack_counters = reset_retry_nibbles(self.retry_ack_counters, nibble_clear_mask);
+        self.window_base += advance;
     }
 
     /// Request retransmission of the oldest outstanding frame after a timeout.
@@ -498,6 +528,7 @@ impl SackWindow {
         self.acked[word] & (1u32 << bit) != 0
     }
 
+    #[cfg(kani)]
     fn set_acked(&mut self, index: FrameIndex) {
         let slot = self.slot(index);
         let word = slot / ACK_BITMAP_WORD_BITS;
@@ -558,6 +589,27 @@ impl SackWindow {
         self.retries_scheduled = total;
         Ok(())
     }
+}
+
+const NEVER_SENT_NIBBLES: u128 = 0x7777_7777_7777_7777_7777_7777_7777_7777_u128;
+
+fn reset_retry_nibbles(
+    counters: [u8; RETRY_COUNTER_BYTES],
+    nibble_mask: u128,
+) -> [u8; RETRY_COUNTER_BYTES] {
+    let updated =
+        (u128::from_le_bytes(counters) & !nibble_mask) | (NEVER_SENT_NIBBLES & nibble_mask);
+    updated.to_le_bytes()
+}
+
+fn expand_bits_to_nibbles(mask: u32) -> u128 {
+    let mut x = u128::from(mask);
+    x = (x | (x << 48)) & 0x0000_0000_0000_FFFF_0000_0000_0000_FFFF_u128;
+    x = (x | (x << 24)) & 0x0000_00FF_0000_00FF_0000_00FF_0000_00FF_u128;
+    x = (x | (x << 12)) & 0x000F_000F_000F_000F_000F_000F_000F_000F_u128;
+    x = (x | (x << 6)) & 0x0303_0303_0303_0303_0303_0303_0303_0303_u128;
+    x = (x | (x << 3)) & 0x1111_1111_1111_1111_1111_1111_1111_1111_u128;
+    x | (x << 1) | (x << 2) | (x << 3)
 }
 
 /// Compute the pinned Python client's retry budget for a transfer.
