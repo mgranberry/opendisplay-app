@@ -279,6 +279,10 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     pub fn image(&self) -> &[u8] {
         self.core.image()
     }
+
+    pub fn render_mono(&self, output: &mut [u8]) -> Result<usize, DeviceError> {
+        self.core.render_mono(output)
+    }
 }
 
 #[cfg(test)]

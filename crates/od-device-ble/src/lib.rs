@@ -2,8 +2,11 @@
 
 //! Shared Trouble BLE application for the named device targets.
 
+use core::cell::RefCell;
 use embassy_futures::join::join;
-use od_device::{DeviceCore, DeviceLogger, DevicePacket, DeviceProtocol, DisplayConfiguration};
+use od_device::{
+    DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, SharedDevice,
+};
 use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
 
@@ -49,6 +52,7 @@ pub async fn run<const FRAME: usize, const PIXELS: usize, C: Controller, L: Devi
     }))
     .unwrap();
 
+    let device = RefCell::new(SharedDevice::<FRAME>::new(config.display).unwrap());
     let _ = join(runner.run(), async {
         loop {
             let mut advertisement = [0; 31];
@@ -84,6 +88,7 @@ pub async fn run<const FRAME: usize, const PIXELS: usize, C: Controller, L: Devi
                 connection,
                 &server.display.command,
                 config.display,
+                &device,
                 logger.clone(),
             )
             .await;
@@ -92,19 +97,21 @@ pub async fn run<const FRAME: usize, const PIXELS: usize, C: Controller, L: Devi
     .await;
 }
 
-/// One owned cooperative client future. A scheduler may run up to its
-/// connection capacity concurrently; packet and protocol state are private to
-/// this client and released when it disconnects.
+/// One cooperative client future backed by a display-wide shared receiver.
+/// Dropping the future retires its connection generation.
 pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: usize>(
     connection: GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     display: DisplayConfiguration,
+    device: &RefCell<SharedDevice<FRAME>>,
     mut logger: L,
 ) where
     L: DeviceLogger,
 {
     let command_handle = command.handle;
-    let mut device = DeviceCore::<FRAME>::new(display).unwrap();
+    let Ok(client) = Client::connect(device) else {
+        return;
+    };
     let mut pixels = [0; PIXELS];
     loop {
         match connection.next().await {
@@ -127,7 +134,7 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
                 }
                 let mut complete = false;
                 if let Some(packet) = packet {
-                    if let Ok(result) = device.process_packet(packet).await {
+                    if let Ok(result) = client.process_packet(packet) {
                         response = result.response;
                         complete = result.image_complete;
                     }
@@ -136,8 +143,11 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
                     let _ = command.notify_raw(&connection, &response, false).await;
                 }
                 if complete {
-                    let count = device.render_mono(&mut pixels).unwrap();
-                    logger.image_received(device.image(), &pixels[..count], display);
+                    {
+                        let device = client.device.borrow();
+                        let count = device.render_mono(&mut pixels).unwrap();
+                        logger.image_received(device.image(), &pixels[..count], display);
+                    }
                     let _ = command
                         .notify_raw(
                             &connection,
@@ -157,5 +167,82 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
             }
             _ => {}
         }
+    }
+}
+
+/// Transport-independent connection boundary. The generation is captured when
+/// the connection is accepted and travels with every request.
+struct Client<'a, const FRAME: usize> {
+    device: &'a RefCell<SharedDevice<FRAME>>,
+    generation: u32,
+}
+
+impl<'a, const FRAME: usize> Client<'a, FRAME> {
+    fn connect(device: &'a RefCell<SharedDevice<FRAME>>) -> Result<Self, DeviceError> {
+        let generation = device.borrow_mut().connect()?;
+        Ok(Self { device, generation })
+    }
+
+    fn process_packet(&self, packet: DevicePacket) -> Result<DeviceReply, DeviceError> {
+        self.device
+            .borrow_mut()
+            .on_request(self.generation, packet.as_slice())
+    }
+}
+
+impl<const FRAME: usize> Drop for Client<'_, FRAME> {
+    fn drop(&mut self) {
+        self.device.borrow_mut().disconnect(self.generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_clients_share_receiver_and_retired_generation_is_rejected() {
+        let display = DisplayConfiguration {
+            width: 9,
+            height: 3,
+            color_scheme: wire::ColorScheme::Mono as u8,
+        };
+        let device = RefCell::new(SharedDevice::<6>::new(display).unwrap());
+        let a = Client::connect(&device).unwrap();
+        let b = Client::connect(&device).unwrap();
+        let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
+        let data = wire::CMD_DIRECT_WRITE_DATA as u8;
+        let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
+        let send = |client: &Client<'_, 6>, bytes: &[u8]| {
+            client
+                .process_packet(DevicePacket::copy_from(bytes).unwrap())
+                .unwrap()
+        };
+        assert_eq!(send(&a, &start).response[0], wire::RESP_ACK as u8);
+        send(&a, &[0, data, 1, 2, 3]);
+        assert_eq!(send(&b, &start).response[0], wire::RESP_NACK as u8);
+        assert_eq!(send(&b, &[0, data, 9]).response[0], wire::RESP_NACK as u8);
+        assert_eq!(send(&b, &end).response[0], wire::RESP_NACK as u8);
+        send(&a, &[0, data, 4, 5, 6]);
+        assert!(send(&a, &end).image_complete);
+        assert_eq!(device.borrow().image(), &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(send(&a, &start).response[0], wire::RESP_ACK as u8);
+        send(&a, &[0, data, 99, 98, 97]);
+        let retired = a.generation;
+        drop(a);
+        assert_eq!(
+            device.borrow_mut().on_request(retired, &start),
+            Err(DeviceError::RetiredConnection)
+        );
+        let replacement = Client::connect(&device).unwrap();
+        assert_ne!(retired, replacement.generation);
+        assert_eq!(send(&replacement, &start).response[0], wire::RESP_ACK as u8);
+        assert_eq!(
+            device.borrow_mut().on_request(retired, &[0, data, 9]),
+            Err(DeviceError::RetiredConnection)
+        );
+        send(&replacement, &[0, data, 6, 5, 4, 3, 2, 1]);
+        assert!(send(&replacement, &end).image_complete);
+        assert_eq!(device.borrow().image(), &[6, 5, 4, 3, 2, 1]);
     }
 }
