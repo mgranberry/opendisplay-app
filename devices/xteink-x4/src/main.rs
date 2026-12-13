@@ -3,8 +3,8 @@
 
 use esp_alloc as _;
 use esp_radio::ble::controller::BleConnector;
-use trouble_host::prelude::ExternalController;
-mod receiver;
+use od_device_ble::ExternalController;
+mod app;
 use esp_backtrace as _;
 use esp_hal::timer::timg::TimerGroup;
 
@@ -18,7 +18,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 72 * 1024);
     let connector = BleConnector::new(peripherals.BT, Default::default()).unwrap();
     let controller: ExternalController<_, 20> = ExternalController::new(connector);
-    receiver::run(controller).await;
+    app::run(controller).await;
     loop {
         core::hint::spin_loop();
     }

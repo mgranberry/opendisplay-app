@@ -33,6 +33,7 @@ impl DisplayConfiguration {
 pub enum DeviceError {
     UnsupportedDisplay,
     FrameTooLarge,
+    PacketTooLarge,
     InvalidRequest,
 }
 
@@ -40,6 +41,59 @@ pub enum DeviceError {
 pub struct DeviceReply {
     pub response: [u8; 2],
     pub image_complete: bool,
+}
+
+/// Platform logging boundary for a successfully received and rendered image.
+pub trait DeviceLogger: Clone {
+    fn image_received(&mut self, packed: &[u8], pixels: &[u8], display: DisplayConfiguration);
+}
+
+/// Maximum owned packet scratch allowed by the BLE frame format.
+pub const MAX_DEVICE_PACKET_LEN: usize = wire::OD_BLE_MAX_FRAME as usize;
+
+/// An owned bounded request packet. Passing this by value into a client future
+/// detaches it from the transport event buffer; dropping that future releases
+/// the packet storage with the rest of the client task.
+pub struct DevicePacket {
+    bytes: [u8; MAX_DEVICE_PACKET_LEN],
+    len: usize,
+}
+
+impl DevicePacket {
+    pub fn copy_from(packet: &[u8]) -> Result<Self, DeviceError> {
+        if packet.len() > MAX_DEVICE_PACKET_LEN {
+            return Err(DeviceError::PacketTooLarge);
+        }
+        let mut owned = Self {
+            bytes: [0; MAX_DEVICE_PACKET_LEN],
+            len: packet.len(),
+        };
+        owned.bytes[..packet.len()].copy_from_slice(packet);
+        Ok(owned)
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// Async handoff from a transport event to one client's protocol state.
+/// Implementations and their future are statically dispatched, allocation-free,
+/// and may yield while performing protocol work. The future is local-executor
+/// friendly and intentionally does not require `Send`.
+#[allow(async_fn_in_trait)]
+pub trait DeviceProtocol {
+    type Error;
+
+    async fn process_packet(&mut self, packet: DevicePacket) -> Result<DeviceReply, Self::Error>;
+}
+
+impl<const CAPACITY: usize> DeviceProtocol for DeviceCore<CAPACITY> {
+    type Error = DeviceError;
+
+    async fn process_packet(&mut self, packet: DevicePacket) -> Result<DeviceReply, Self::Error> {
+        self.on_request(packet.as_slice())
+    }
 }
 
 /// Direct image receiver state shared by all platform applications.
@@ -178,5 +232,18 @@ mod tests {
         assert_eq!(core.render_mono(&mut pixels), Ok(27));
         assert_eq!(pixels[0..9], [0, 1, 0, 1, 0, 1, 0, 1, 0]);
         assert_eq!(pixels[9..18], [1; 9]);
+    }
+
+    #[test]
+    fn device_packet_owns_the_transport_bytes() {
+        let mut transport_bytes = [0, wire::CMD_DIRECT_WRITE_START as u8];
+        let packet = DevicePacket::copy_from(&transport_bytes).unwrap();
+        transport_bytes[1] = 0;
+        assert_eq!(transport_bytes[1], 0);
+        assert_eq!(packet.as_slice(), &[0, wire::CMD_DIRECT_WRITE_START as u8]);
+        assert!(matches!(
+            DevicePacket::copy_from(&[0; MAX_DEVICE_PACKET_LEN + 1]),
+            Err(DeviceError::PacketTooLarge)
+        ));
     }
 }

@@ -8,9 +8,9 @@ use embassy_nrf::{bind_interrupts, rng};
 use nrf_sdc::{self as sdc, mpsl};
 use panic_probe as _;
 use static_cell::StaticCell;
-use trouble_host::prelude::*;
+use od_device_ble::{DefaultPacketPool, PacketPool};
 
-mod receiver;
+mod app;
 
 bind_interrupts!(struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
@@ -62,5 +62,5 @@ async fn main(spawner: Spawner) {
         .unwrap()
         .build(sdc_p, &mut rng, mpsl, &mut memory)
         .unwrap();
-    receiver::run(controller).await;
+    app::run(controller).await;
 }

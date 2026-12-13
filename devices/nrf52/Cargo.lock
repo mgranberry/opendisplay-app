@@ -920,6 +920,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "od-device-ble"
+version = "0.1.0"
+dependencies = [
+ "embassy-futures",
+ "heapless",
+ "od-device",
+ "od-proto",
+ "static_cell",
+ "trouble-host",
+]
+
+[[package]]
 name = "od-device-nrf52"
 version = "0.1.0"
 dependencies = [
@@ -928,17 +940,14 @@ dependencies = [
  "defmt",
  "defmt-rtt",
  "embassy-executor",
- "embassy-futures",
  "embassy-nrf",
- "embassy-time",
- "heapless",
  "nrf-mpsl",
  "nrf-sdc",
  "od-device",
+ "od-device-ble",
  "od-proto",
  "panic-probe",
  "static_cell",
- "trouble-host",
 ]
 
 [[package]]

@@ -53,13 +53,15 @@ Evidence collected on 2026-12-12:
 
 ### Firmware images built 2026-12-12
 
-Both named device targets build experimental TrouBLE peripherals on the shared
-`od-device` application core. Platform crates own their Embassy initialization,
-BLE controller, interrupts, and logging; the common `no_std` core owns the
-Direct upload state and configured mono-frame rendering. They receive
+Both named device targets build experimental peripherals through the shared
+`od-device` application core and `od-device-ble` BLE application. The board
+crates own Embassy/controller initialization, interrupt wiring, display/name
+configuration and a small `DeviceLogger` implementation. The common crates own
+GATT service setup, advertising, the connection loop, Direct upload state,
+owned packet handoff, and mono-frame rendering. They receive
 a fixed 9×3 monochrome Direct image and log the packed bytes and decoded pixels.
 They lack the discovery and config responses needed by ordinary clients. Neither
-example has been run on hardware. The earlier simulated round-trip code remains
+target has been run on hardware. The earlier simulated round-trip code remains
 in `crates/od-device/src/demo_roundtrip.rs` and is exercised by the host test.
 
 Build from the repository root:
@@ -78,16 +80,17 @@ flash configuration follows the documented 16 MB ESP32-C3 hardware. Replacing
 the bootloader and partition table affects the existing firmware and partition
 layout, so preserve a complete flash backup before programming a device.
 
-The shared-core nRF binary is 135,128 bytes, SHA-256
-`93521d6a3cd80de29aef2c6fd7ea9cddccf899da646665accc04864c59869e4f`.
-The merged shared-core Xteink X4 image is 392,960 bytes, SHA-256
-`b49fbe08be0fddccc66f8384e1960a71f95c33187a804adb486b6b3a40e0bf5f`.
-The nRF ELF has 4,248 bytes `.data`, 11,568 bytes `.bss` and 1,024 bytes
-`.uninit`. The ESP ELF has 7,428 bytes initialized data and 84,648 bytes
+The shared-core nRF binary is 144,544 bytes, SHA-256
+`28c992c3eb324b9f766cd82e039d6c37eb0bfb9670997ec64aa14b33f437fc70`.
+The merged shared-core Xteink X4 image is 386,864 bytes, SHA-256
+`38cf4366902ec45cd7c6506ec35878d75081e87ec9859797b5588aed3a76308e`.
+Espflash reports an app/partition size of 321,328 bytes in the merged image.
+The nRF ELF has 4,248 bytes `.data`, 11,984 bytes `.bss` and 1,024 bytes
+`.uninit`. The ESP ELF has 7,428 bytes initialized data and 85,648 bytes
 `.bss`, including a 72 KiB heap, and 34,776 bytes of code in shared instruction
 and data RAM. Peak stack use is unmeasured. Nordic's controller links prebuilt
 native libraries and uses bindgen, and Espressif's radio also links native
-components. These embedded examples therefore do not establish the architecture
+components. These embedded targets therefore do not establish the architecture
 specification's zero-C target.
 
 The installed target `thumbv7em-none-eabihf` is compatible with Cortex-M4
@@ -101,9 +104,15 @@ This only cross-compiles the protocol core. It is not an Embassy firmware build,
 does not name a complete board configuration, and provides no stack or static
 RAM measurements.
 
-The application core has one host unit test for Direct frame receipt and mono
-rendering (`cargo test -p od-device`). Both renamed device targets were rebuilt
-in release mode against the shared crate after the consolidation.
+The application core has host tests for Direct frame receipt/rendering and
+owned packet bounds (`cargo test -p od-device`). A received GATT write is copied
+into bounded `DevicePacket`, accepted by the BLE stack, then moved into the
+native async `DeviceProtocol` trait. Each `serve_client` future owns its protocol
+state, packet and pixel storage, and logger; disconnect drops those resources.
+This permits cooperative fanout without `Send`, allocation, or an async-trait
+dependency. The current `run` configures one BLE connection, so four-client
+fanout and hardware scheduling have not been exercised. Both device targets
+were rebuilt against Trouble 0.8.0 through `od-device-ble`.
 
 ## Remaining OD-26 acceptance work
 

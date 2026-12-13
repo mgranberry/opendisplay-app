@@ -1,0 +1,13 @@
+[package]
+name = "od-device-ble"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+od-device = { path = "../od-device" }
+od-proto = { path = "../od-proto" }
+embassy-futures = "0.1"
+heapless = "0.9"
+static_cell = "2"
+trouble-host = { version = "=0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"] }
