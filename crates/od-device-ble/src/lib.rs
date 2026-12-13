@@ -40,7 +40,7 @@ pub struct ApplicationConfiguration {
 
 /// Run the shared BLE peripheral application. Controller initialization,
 /// interrupt wiring, and image logging remain owned by the platform crate.
-pub async fn run<const FRAME: usize, const PIXELS: usize, C: Controller, L: DeviceLogger>(
+pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
     controller: C,
     config: ApplicationConfiguration,
     logger: L,
@@ -88,7 +88,7 @@ pub async fn run<const FRAME: usize, const PIXELS: usize, C: Controller, L: Devi
                 .unwrap()
                 .with_attribute_server(&server)
                 .unwrap();
-            serve_client::<_, FRAME, PIXELS>(
+            serve_client::<_, FRAME>(
                 connection,
                 &server.display.command,
                 config.display,
@@ -103,7 +103,7 @@ pub async fn run<const FRAME: usize, const PIXELS: usize, C: Controller, L: Devi
 
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
-pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: usize>(
+pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
     connection: GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     display: DisplayConfiguration,
@@ -117,7 +117,6 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
         connection.raw().disconnect();
         return;
     };
-    let mut pixels = [0; PIXELS];
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
@@ -157,7 +156,10 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
                 }
                 let mut complete = false;
                 if let Some(packet) = packet {
-                    if let Ok(result) = client.process_packet(packet) {
+                    if let Ok(result) = client.process_packet(&packet) {
+                        if let Some(offset) = result.data_offset {
+                            logger.image_chunk(offset, &packet.as_slice()[2..], display);
+                        }
                         response = result.response;
                         complete = result.image_complete;
                         if response[0] == wire::RESP_ACK as u8 {
@@ -179,11 +181,7 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
                     break;
                 }
                 if complete {
-                    {
-                        let device = client.device.borrow();
-                        let count = device.render_mono(&mut pixels).unwrap();
-                        logger.image_received(device.image(), &pixels[..count], display);
-                    }
+                    logger.image_complete(display);
                     let refresh = command.notify_raw(
                         &connection,
                         &[
@@ -230,7 +228,7 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         Ok(Self { device, generation })
     }
 
-    fn process_packet(&self, packet: DevicePacket) -> Result<DeviceReply, DeviceError> {
+    fn process_packet(&self, packet: &DevicePacket) -> Result<DeviceReply, DeviceError> {
         self.device
             .borrow_mut()
             .on_request(self.generation, packet.as_slice())
@@ -262,7 +260,7 @@ mod tests {
         let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
         let send = |client: &Client<'_, 6>, bytes: &[u8]| {
             client
-                .process_packet(DevicePacket::copy_from(bytes).unwrap())
+                .process_packet(&DevicePacket::copy_from(bytes).unwrap())
                 .unwrap()
         };
         assert_eq!(send(&a, &start).response[0], wire::RESP_ACK as u8);
@@ -272,7 +270,7 @@ mod tests {
         assert_eq!(send(&b, &end).response[0], wire::RESP_NACK as u8);
         send(&a, &[0, data, 4, 5, 6]);
         assert!(send(&a, &end).image_complete);
-        assert_eq!(device.borrow().image(), &[1, 2, 3, 4, 5, 6]);
+
         assert_eq!(send(&a, &start).response[0], wire::RESP_ACK as u8);
         send(&a, &[0, data, 99, 98, 97]);
         let retired = a.generation;
@@ -290,6 +288,5 @@ mod tests {
         );
         send(&replacement, &[0, data, 6, 5, 4, 3, 2, 1]);
         assert!(send(&replacement, &end).image_complete);
-        assert_eq!(device.borrow().image(), &[6, 5, 4, 3, 2, 1]);
     }
 }

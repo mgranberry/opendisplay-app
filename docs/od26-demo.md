@@ -58,8 +58,8 @@ Both named device targets build experimental peripherals through the shared
 crates own Embassy/controller initialization, interrupt wiring, display/name
 configuration and a small `DeviceLogger` implementation. The common crates own
 GATT service setup, advertising, the connection loop, Direct upload state,
-owned packet handoff, and mono-frame rendering. They receive
-a fixed 9×3 monochrome Direct image and log the packed bytes and decoded pixels.
+owned packet handoff, and bounded chunk logging. They receive
+a fixed 9×3 monochrome Direct image and log the packed bytes and offsets.
 They lack the discovery and config responses needed by ordinary clients. Neither
 target has been run on hardware. The earlier simulated round-trip code remains
 in `crates/od-device/src/demo_roundtrip.rs` and is exercised by the host test.
@@ -141,3 +141,14 @@ pixel framebuffer. It does not measure task stack or allocator high-water use.
 The current host `ZlibRsEncoder` separately allocates about 137 KiB of backend
 state, so 848 bytes is not a total compressed-sender RAM claim. The encoder is
 pluggable; a constrained device needs a backend with a suitable memory bound.
+
+
+## Framebuffer-free embedded receiver
+
+The embedded receiver tracks upload length and emits each accepted packed DATA
+chunk with its stream offset. It does not retain a packed framebuffer or a
+full-frame pixel array. The current board applications log the chunks. They
+do not drive display hardware, and their callback is not a fallible display
+sink. A real driver needs backpressure, controller-specific ordering and abort
+semantics before it can acknowledge panel writes. See OD-102 for the design
+and tests. The previously reported image sizes above predate this change.

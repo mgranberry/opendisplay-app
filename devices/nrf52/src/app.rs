@@ -11,23 +11,21 @@ const CONFIGURATION: od_device_ble::ApplicationConfiguration =
         },
     };
 const FRAME_CAPACITY: usize = 6;
-const PIXEL_CAPACITY: usize = 27;
 
 #[derive(Clone, Copy)]
 struct Logger;
 
 impl DeviceLogger for Logger {
-    fn image_received(
-        &mut self,
-        packed: &[u8],
-        pixels: &[u8],
-        _display: DisplayConfiguration,
-    ) {
-        defmt::info!("received bytes={=[u8]:x} pixels={=[u8]}", packed, pixels);
+    fn image_chunk(&mut self, offset: usize, packed: &[u8], _display: DisplayConfiguration) {
+        defmt::info!("received offset={} bytes={=[u8]:x}", offset, packed);
+    }
+
+    fn image_complete(&mut self, _display: DisplayConfiguration) {
+        defmt::info!("image stream complete");
     }
 }
 
 pub async fn run<C: od_device_ble::Controller>(controller: C) {
-    od_device_ble::run::<FRAME_CAPACITY, PIXEL_CAPACITY, _, _>(controller, CONFIGURATION, Logger)
+    od_device_ble::run::<FRAME_CAPACITY, _, _>(controller, CONFIGURATION, Logger)
         .await;
 }
