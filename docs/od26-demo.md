@@ -120,3 +120,22 @@ The desktop manifest work is implemented and verified as listed above. OD-26
 remains open because the embedded receivers have no physical-run logs or
 observed stack measurements, and the requested final nRF52 and ESP32-C3 Xteink
 X4 hardware run has not occurred. Firmware builds are build evidence only.
+
+## Large-frame scanline workspace demonstration
+
+`cargo test -p od-host --test scanline_low_ram` exercises a 640×480 mono
+source through `ScanlinePacker` and `CompressedFrameStream`, compresses the
+38,400-byte packed frame, then inflates and compares it byte-for-byte. The
+source reads a test-only 307,200-byte cheater image buffer. That backing image
+and the compressed/decompressed comparison buffers belong to the host test
+oracle and are excluded from sender operational workspace.
+
+The sender's explicit scanline and transport buffers are 10 bytes of packed
+stripe scratch, 80 bytes of logical pixel scratch, and a 128-byte payload (218
+bytes total). Each pull covers ten packed columns by one row (80 logical
+pixels), and the source is never asked for more than that.
+This demonstrates that the renderer/packer does not need a retained 307,200-
+pixel framebuffer. It does not measure task stack or allocator high-water use.
+The current host `ZlibRsEncoder` separately allocates about 137 KiB of backend
+state, so 848 bytes is not a total compressed-sender RAM claim. The encoder is
+pluggable; a constrained device needs a backend with a suitable memory bound.
