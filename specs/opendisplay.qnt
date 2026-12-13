@@ -16,7 +16,7 @@ module opendisplay {
     phase: str, locked: bool, challenge: int, verified: int,
     commitNonce: int, client: int, device: int, next: int, base: int,
     pending: Set[Packet], retained: Set[Packet], cursor: int, raw: List[int],
-    lost: bool, proof: int, expired: bool, lastAck: int, selected: Packet, received: List[int], acks: Set[Ack], acked: Set[int],
+    lost: bool, proof: int, expired: bool, lastAck: int, deliveredAck: Ack, selected: Packet, received: List[int], acks: Set[Ack], acked: Set[int],
     badAck: bool, etag: int, oldEtag: int, partial: bool, retry: int,
     refusal: List[int], reply: List[int], event: str
   }
@@ -31,7 +31,7 @@ module opendisplay {
       phase: "idle", locked: locked, challenge: 0, verified: 0,
       commitNonce: 0, client: client, device: device, next: first, base: first,
       pending: Set(), retained: Set(), cursor: 0, raw: List(),
-      lost: false, proof: 0, expired: false, lastAck: -1, selected: { seq: -1, byte: -1 }, received: List(-1, -1), acks: Set(), acked: Set(),
+      lost: false, proof: 0, expired: false, lastAck: -1, deliveredAck: { highest: -1, bits: Set(), origin: -1 }, selected: { seq: -1, byte: -1 }, received: List(-1, -1), acks: Set(), acked: Set(),
       badAck: false, etag: 1, oldEtag: 1, partial: partial, retry: 0,
       refusal: List(), reply: List(), event: "init"
     }
@@ -45,7 +45,7 @@ module opendisplay {
     s' = { ...s, challenge: 1, event: "challenge" }
   }
   action finishAuth(nonce) = all {
-    (s.phase == "idle" or s.phase == "pipe"), s.challenge > 0, s.verified == 0, nonce <= s.challenge,
+    (s.phase == "idle" or s.phase == "tag pending"), s.challenge > 0, s.verified == 0, nonce <= s.challenge,
     s' = { ...s, verified: if (nonce == s.challenge) nonce else 0,
            proof: if (nonce == s.challenge) nonce else s.proof,
            event: if (nonce == s.challenge) "verified" else "bad proof" }
@@ -109,15 +109,24 @@ module opendisplay {
     val originFrames = ack.bits.map(bit => ack.origin - 1 - bit).union(Set(ack.origin))
     val future = h >= s.next
     s' = { ...s, acks: s.acks.exclude(Set(ack)), acked: allAcked, base: newBase,
-           badAck: s.badAck or not(fresh.subseteq(originFrames)) or (future and fresh.size() > 0), lastAck: if (future) s.lastAck else ack.origin,
+           badAck: s.badAck or not(fresh.subseteq(originFrames)) or (future and fresh.size() > 0), lastAck: if (future) s.lastAck else ack.origin, deliveredAck: ack,
            event: if (future) "future notification"
                   else if (s.lastAck > ack.origin) "reordered notification"
                   else if (h < s.base) "stale notification" else "notification" }
   }
   action expire = all {
     s.phase == "pipe", s.locked, s.next > first, not(s.expired),
-    s' = { ...s, verified: 0, challenge: 2, expired: true, event: "auth expired",
+    s' = { ...s, phase: "aborted", verified: 0, challenge: 2, expired: true, event: "auth expired",
            reply: List(RESP_ACK, CMD_PIPE_WRITE_DATA, RESP_AUTH_REQUIRED) }
+  }
+  // Model an independently pending tag-side commit after a client abort.
+  action pendingTagCommit = all {
+    s.phase == "aborted", s.expired, s.base == last + 1,
+    s' = { ...s, phase: "tag pending", event: "tag commit pending" }
+  }
+  action tagCommit = all {
+    s.phase == "tag pending", authorized,
+    s' = { ...s, phase: "pipe end ack", commitNonce: s.proof, event: "tag commit" }
   }
   action endPipe = all {
     s.phase == "pipe", s.base == last + 1, authorized,
@@ -147,7 +156,7 @@ module opendisplay {
            event: "pipe refresh" }
   }
   action deniedEnd = all {
-    s.phase == "pipe", s.base == last + 1, not(authorized),
+    s.phase == "tag pending", not(authorized),
     s' = { ...s, phase: "aborted", event: "end denied",
            reply: List(RESP_ACK, CMD_PIPE_WRITE_END, RESP_AUTH_REQUIRED) }
   }
@@ -158,7 +167,7 @@ module opendisplay {
   }
   action step = any {
     challenge, finishAuth(0), finishAuth(1), finishAuth(2), otherWriter, startPipe, send, expire,
-    endPipe, pipeRefresh, deniedEnd, startDirect, refuse(refusalFF), refuse(refusal70), restartRaw, rawData, endDirect,
+    endPipe, pipeRefresh, pendingTagCommit, tagCommit, deniedEnd, startDirect, refuse(refusalFF), refuse(refusal70), restartRaw, rawData, endDirect,
     { nondet i = frames.oneOf(); nondet packet = s.retained.oneOf(); retryData(i, packet) },
     { nondet packet = s.pending.oneOf(); any { dropData(packet), receive(packet) } },
     { nondet ack = s.acks.oneOf(); notify(ack) },
@@ -178,13 +187,13 @@ module opendisplay {
     (s.locked and (s.phase == "pipe end ack" or s.phase == "pipe complete" or s.phase == "direct complete"))
     implies (s.commitNonce > 0 and s.commitNonce == s.challenge)
 
-  observation LockedCommit = s.locked and s.phase == "pipe end ack"
+  observation LockedCommit = s.locked and not(s.expired) and s.phase == "pipe end ack"
   observation DeniedEnd = s.event == "end denied"
   observation Recovered = s.phase == "pipe end ack" and s.retry > 0 and s.lost
   observation FutureAck = s.event == "future notification"
   observation Loss = s.event == "drop data"
   observation Retry = s.event == "retry"
-  observation Reordered = s.event == "reordered notification"
+  observation Reordered = s.event == "reordered notification" and not(s.expired)
   observation StaleEtag = s.event == "stale etag"
   observation Expired = s.event == "auth expired"
   observation PipeEnd = s.phase == "pipe end ack"

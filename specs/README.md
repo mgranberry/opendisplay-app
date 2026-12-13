@@ -24,11 +24,10 @@ the transport must discard old notifications before a sequence value is reused
 or a new upload starts.
 
 Authentication models trusted transcript verification and two challenges.
-It separates the proof record from current session authorization. The model
-keeps a queued mutation attempt reachable after expiration so the commit guard
-can be checked. Rust treats a received authentication-required reply as a
-transfer failure. OD-23 should project that reply to the Rust abort and treat
-the subsequent tag-side authorization checks as model-only transitions.
+It separates the proof record from current session authorization. A received
+authentication-required reply aborts the client operation. The optional
+independent tag-side pending commit after abort checks the authorization gate
+and is a model-only transition for OD-23.
 
 The Direct fallback consumes a source prefix, then rewinds and sends raw DATA
 before completion. Stale partial START produces a replan outcome. Pipe END ACK
@@ -46,15 +45,22 @@ for witness in Loss Retry Reordered StaleEtag Expired PipeEnd LegacyFF Legacy70 
 done
 ```
 
-TLC checked 48,685 distinct states with no violations. Seed 42 produced all
-twelve witnesses. Temporary model variants swapping the receive slots, skipping
+TLC checked 44,577 distinct states with no violations. Seed 42 produced all
+twelve witnesses. Temporary model variants swapping sender payload values, skipping
 the Direct rewind, or accepting an old proof each failed verification in TLC.
 
 For the negative checks, copy the spec and generated constants into the same
 scratch directory. Verify each changed copy with `--main=opendisplay --backend=tlc`.
-Change the receive slot from `i - first` to `last - i`, preserve `s.cursor` in
+Change the DATA byte expression from `source[s.next - first]` to
+`source[last - s.next]`, select `--invariant=ByteExactReconstructionInv`,
+preserve `s.cursor` in
 `restartRaw`, or let any positive proof set `verified` to the current challenge
 while preserving the original proof ledger. Apply each change independently.
 
 Apalache checked all five invariants through seven transitions. A separate
 search at the same bound reached Pipe END ACK from the same initial states.
+
+Delivered ACK fields, including the model-only logical origin, appear in
+`deliveredAck` for each notification transition. Reordered and locked commit
+witnesses exclude prior expiration and can be projected to an active client.
+The swapped-payload check reaches END with received bytes [91, 17].
