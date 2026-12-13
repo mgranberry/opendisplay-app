@@ -158,7 +158,103 @@ pub enum LifecycleError {
     InvalidBuzzerPatterns,
     TooManyBuzzerPatterns,
     BuzzerMelodyTooLong,
+    InvalidCommand,
     Decode(DecodeError),
+}
+
+/// Decodes a typed lifecycle or peripheral command frame from `frame`.
+pub fn decode_lifecycle_command(frame: &[u8]) -> Result<LifecycleCommand<'_>, LifecycleError> {
+    let mut reader = WireReader::new(frame);
+    let opcode = reader
+        .u16_be()
+        .map_err(|_| LifecycleError::InvalidCommand)?;
+    match u32::from(opcode) {
+        wire::CMD_REBOOT => {
+            if !reader.remaining().is_empty() {
+                return Err(LifecycleError::InvalidCommand);
+            }
+            Ok(LifecycleCommand::Reboot)
+        }
+        wire::CMD_ENTER_DFU => {
+            if !reader.remaining().is_empty() {
+                return Err(LifecycleError::InvalidCommand);
+            }
+            Ok(LifecycleCommand::EnterDfu)
+        }
+        wire::CMD_POWER_OFF => {
+            if !reader.remaining().is_empty() {
+                return Err(LifecycleError::InvalidCommand);
+            }
+            Ok(LifecycleCommand::PowerOff)
+        }
+        wire::CMD_DEEP_SLEEP => match reader.remaining() {
+            [] => Ok(LifecycleCommand::DeepSleep { wake_seconds: None }),
+            [_, _] => {
+                let raw = reader
+                    .u16_be()
+                    .map_err(|_| LifecycleError::InvalidCommand)?;
+                let wake_seconds = NonZeroU16::new(raw).ok_or(LifecycleError::InvalidCommand)?;
+                Ok(LifecycleCommand::DeepSleep {
+                    wake_seconds: Some(wake_seconds),
+                })
+            }
+            _ => Err(LifecycleError::InvalidCommand),
+        },
+        wire::CMD_LED_ACTIVATE => {
+            let instance = reader.u8().map_err(|_| LifecycleError::InvalidCommand)?;
+            let raw = reader
+                .take(LedFlashPattern::WIRE_LEN)
+                .map_err(|_| LifecycleError::InvalidCommand)?;
+            if !reader.remaining().is_empty() || raw[LedFlashPattern::WIRE_LEN - 1] != 0 {
+                return Err(LifecycleError::InvalidCommand);
+            }
+            Ok(LifecycleCommand::LedActivate {
+                instance,
+                pattern: LedFlashPattern {
+                    mode_brightness: raw[0],
+                    color1: raw[1],
+                    loop1_delay_count: raw[2],
+                    inter_loop_delay1: raw[3],
+                    color2: raw[4],
+                    loop2_delay_count: raw[5],
+                    inter_loop_delay2: raw[6],
+                    color3: raw[7],
+                    loop3_delay_count: raw[8],
+                    inter_loop_delay3: raw[9],
+                    group_repeats: raw[10],
+                },
+            })
+        }
+        wire::CMD_LED_STOP => {
+            let instance = reader.u8().map_err(|_| LifecycleError::InvalidCommand)?;
+            if !reader.remaining().is_empty() {
+                return Err(LifecycleError::InvalidCommand);
+            }
+            Ok(LifecycleCommand::LedStop { instance })
+        }
+        wire::CMD_BUZZER => {
+            let instance = reader.u8().map_err(|_| LifecycleError::InvalidCommand)?;
+            let outer_repeats = reader.u8().map_err(|_| LifecycleError::InvalidCommand)?;
+            let declared_count = reader.u8().map_err(|_| LifecycleError::InvalidCommand)?;
+            let patterns = reader.remaining();
+            let payload_len = 3usize
+                .checked_add(patterns.len())
+                .ok_or(LifecycleError::BuzzerMelodyTooLong)?;
+            if payload_len > MAX_BUZZER_PAYLOAD_LEN {
+                return Err(LifecycleError::BuzzerMelodyTooLong);
+            }
+            let actual_count = validate_buzzer_patterns(patterns)?;
+            if declared_count != actual_count {
+                return Err(LifecycleError::InvalidBuzzerPatterns);
+            }
+            Ok(LifecycleCommand::Buzzer {
+                instance,
+                outer_repeats,
+                patterns,
+            })
+        }
+        _ => Err(LifecycleError::InvalidCommand),
+    }
 }
 
 impl From<DecodeError> for LifecycleError {

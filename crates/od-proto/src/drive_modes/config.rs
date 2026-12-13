@@ -184,3 +184,74 @@ pub(super) const fn mode_is_fast(flags: u8) -> bool {
 pub(super) const fn mode_allows_area(flags: u8) -> bool {
     flags & wire::OD_DRIVE_MODE_FLAG_AREA as u8 != 0
 }
+
+/// Primary display panel dimensions, drive-mode capabilities, and transfer capabilities
+/// derived from a validated [`FlexEnvelope`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrimaryDisplayCapabilities {
+    pub panel: Option<(u16, u16)>,
+    pub drive_caps: super::DriveModeCapabilities,
+    pub transfer_caps: crate::direct::TransferCapabilities,
+}
+
+/// Error returned when deriving capabilities for instance 0 from a [`FlexEnvelope`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayCapabilitiesError {
+    Config(ConfigError),
+    DuplicatePrimaryDisplay,
+    DriveMode(super::DriveModeError),
+}
+
+impl From<ConfigError> for DisplayCapabilitiesError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl From<super::DriveModeError> for DisplayCapabilitiesError {
+    fn from(error: super::DriveModeError) -> Self {
+        Self::DriveMode(error)
+    }
+}
+
+/// Derives panel dimensions, [`DriveModeCapabilities`], and [`TransferCapabilities`]
+/// for primary display instance `0` from `envelope`. Returns `Ok(None)` if no primary
+/// `DisplayConfig` TLV is present.
+pub fn derive_primary_display_capabilities(
+    envelope: &FlexEnvelope<'_>,
+) -> Result<Option<PrimaryDisplayCapabilities>, DisplayCapabilitiesError> {
+    let mut primary_display: Option<DisplayConfigRef<'_>> = None;
+    for item in envelope.tlvs().iter_of::<DisplayConfigRef<'_>>() {
+        let (_, display) = item?;
+        if display.instance_number() == 0 {
+            if primary_display.is_some() {
+                return Err(DisplayCapabilitiesError::DuplicatePrimaryDisplay);
+            }
+            primary_display = Some(display);
+        }
+    }
+    let Some(display) = primary_display else {
+        return Ok(None);
+    };
+    let drive_caps = super::DriveModeCapabilities::from_flex(envelope, 0)?;
+    let w = display.pixel_width();
+    let h = display.pixel_height();
+    let panel = (w > 0 && h > 0).then_some((w, h));
+    let tm = u32::from(display.transmission_modes());
+    let supports_pipe = (tm & wire::OD_TRANSMISSION_MODE_PIPE_WRITE) != 0;
+    let supports_compression = (tm
+        & (wire::OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION | wire::OD_TRANSMISSION_MODE_ZIP))
+        != 0;
+    let transfer_caps = crate::direct::TransferCapabilities {
+        supports_pipe,
+        supports_compression,
+        supports_partial: drive_caps.supports_partial_update()
+            && !drive_caps.partial_requires_full_frame(),
+        is_1bpp: drive_caps.is_1bpp(),
+    };
+    Ok(Some(PrimaryDisplayCapabilities {
+        panel,
+        drive_caps,
+        transfer_caps,
+    }))
+}

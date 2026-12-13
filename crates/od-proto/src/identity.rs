@@ -278,6 +278,21 @@ pub enum FirmwareTarget {
     Unknown(u8),
 }
 
+impl FirmwareTarget {
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::Esp32 => wire::OD_IDENT_TARGET_ESP32 as u8,
+            Self::Nrf54 => wire::OD_IDENT_TARGET_NRF54 as u8,
+            Self::Efr32Bg22 => wire::OD_IDENT_TARGET_SILABS as u8,
+            Self::Nrf52811 => wire::OD_IDENT_TARGET_NRF52811 as u8,
+            Self::Nrf52840 => wire::OD_IDENT_TARGET_NRF52840 as u8,
+            Self::Telink => wire::OD_IDENT_TARGET_TELINK as u8,
+            Self::ThirdParty => wire::OD_IDENT_TARGET_THIRD_PARTY as u8,
+            Self::Unknown(value) => value,
+        }
+    }
+}
+
 impl From<u8> for FirmwareTarget {
     fn from(value: u8) -> Self {
         match u32::from(value) {
@@ -321,6 +336,32 @@ pub struct DeviceIdentity<'a> {
 }
 
 impl<'a> DeviceIdentity<'a> {
+    pub fn new(
+        protocol_minor: u8,
+        target: FirmwareTarget,
+        displays_in: &[DisplayIdentity],
+        tail: Option<IdentityTail<'a>>,
+    ) -> Result<Self, IdentityError> {
+        if displays_in.len() > MAX_DISPLAYS {
+            return Err(IdentityError::TooManyDisplays);
+        }
+        let mut displays = [DisplayIdentity::default(); MAX_DISPLAYS];
+        displays[..displays_in.len()].copy_from_slice(displays_in);
+        Ok(Self {
+            protocol_minor,
+            target,
+            tail,
+            displays,
+            count: displays_in.len(),
+        })
+    }
+
+    pub fn primary_panel(&self) -> Option<(u16, u16)> {
+        self.displays()
+            .first()
+            .map(|d| (d.pixel_width, d.pixel_height))
+    }
+
     pub fn decode(frame: &'a [u8]) -> Result<Self, IdentityError> {
         let mut reader = WireReader::new(ack_body(wire::CMD_READ_IDENT as u16, frame)?);
         let protocol_minor = reader.u8()?;

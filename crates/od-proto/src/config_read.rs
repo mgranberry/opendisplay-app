@@ -4,10 +4,10 @@ use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::WireReader;
 
-const FIRST_DATA_LEN: usize = wire::MAX_RESPONSE_DATA_SIZE as usize - 6;
-const NEXT_DATA_LEN: usize = wire::MAX_RESPONSE_DATA_SIZE as usize - 4;
+pub(crate) const FIRST_DATA_LEN: usize = wire::MAX_RESPONSE_DATA_SIZE as usize - 6;
+pub(crate) const NEXT_DATA_LEN: usize = wire::MAX_RESPONSE_DATA_SIZE as usize - 4;
 /// Minimum valid outer config envelope length (2-byte length + 1-byte version + 2-byte CRC).
-const MIN_CONFIG_ENVELOPE_LEN: usize =
+pub(crate) const MIN_CONFIG_ENVELOPE_LEN: usize =
     crate::config::CONFIG_HEADER_LEN + crate::config::CONFIG_CRC_LEN;
 /// Per-chunk metadata supplied by the caller. Each chunk may contain as little
 /// as one byte, so a caller chooses the maximum chunk count it can support.

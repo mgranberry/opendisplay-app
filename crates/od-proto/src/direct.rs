@@ -14,6 +14,14 @@ const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
 const MAX_DIRECT_DATA_UNENCRYPTED: usize = 230;
 const MAX_DIRECT_DATA_ENCRYPTED: usize = 154;
 pub(crate) const PARTIAL_PIXEL_ALIGNMENT: u16 = 8;
+/// `CMD_PARTIAL_WRITE_START` (`0x0076`) flag bit 0: payload stream is zlib-compressed
+/// (`OD_PARTIAL_FLAG_COMPRESSED` / `OD_PARTIAL_ALLOWED_FLAGS` in `od_xfer_partial.c`).
+pub const PARTIAL_FLAG_COMPRESSED: u8 = 0x01;
+pub(crate) const PARTIAL_ALLOWED_FLAGS: u8 = PARTIAL_FLAG_COMPRESSED;
+
+pub(crate) const fn partial_flags_valid(flags: u8) -> bool {
+    (flags & !PARTIAL_ALLOWED_FLAGS) == 0
+}
 
 /// Device capabilities used to route an image transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +124,18 @@ impl PartialNack {
             wire::OD_ERR_PARTIAL_STREAM => Self::Stream,
             wire::OD_ERR_PARTIAL_UNSUPPORTED => Self::Unsupported,
             other => Self::Other(other as u8),
+        }
+    }
+
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::EtagMismatch => wire::OD_ERR_PARTIAL_ETAG_MISMATCH as u8,
+            Self::RectOob => wire::OD_ERR_PARTIAL_RECT_OOB as u8,
+            Self::RectAlign => wire::OD_ERR_PARTIAL_RECT_ALIGN as u8,
+            Self::Flags => wire::OD_ERR_PARTIAL_FLAGS as u8,
+            Self::Stream => wire::OD_ERR_PARTIAL_STREAM as u8,
+            Self::Unsupported => wire::OD_ERR_PARTIAL_UNSUPPORTED as u8,
+            Self::Other(code) => code,
         }
     }
 }
@@ -298,6 +318,7 @@ impl DirectTransfer {
         out: &mut [u8],
     ) -> Result<usize, DirectError> {
         if !partial.is_1bpp
+            || !partial_flags_valid(partial.flags)
             || partial.old_etag == 0
             || partial.new_etag == 0
             || partial.w == 0

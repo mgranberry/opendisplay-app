@@ -5,7 +5,7 @@ use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow};
 use crate::wire::{WireReader, WireWriter};
 
-const PIPE_MIN_WINDOW: u8 = 1;
+pub(crate) const PIPE_MIN_WINDOW: u8 = 1;
 // CMD_PIPE_WRITE_START has a 10-byte body and an optional 12-byte partial extension.
 pub const PIPE_START_FRAME_LEN: usize = 12;
 pub const PIPE_PARTIAL_EXTENSION_LEN: usize = 12;
@@ -110,6 +110,20 @@ impl PipeStartNack {
             wire::OD_ERR_NEEDS_MIGRATION => Self::NeedsMigration,
             wire::OD_ERR_PANEL_BUSY => Self::PanelBusy,
             other => Self::Other(other as u8),
+        }
+    }
+
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::BadHeader => wire::OD_ERR_PIPE_START_BAD_HEADER as u8,
+            Self::UnknownFlag => wire::OD_ERR_PIPE_START_UNKNOWN_FLAG as u8,
+            Self::SizeMismatch => wire::OD_ERR_PIPE_START_SIZE_MISMATCH as u8,
+            Self::EtagMismatch => wire::OD_ERR_PIPE_START_ETAG_MISMATCH as u8,
+            Self::PartialUnsupported => wire::OD_ERR_PIPE_START_PARTIAL_UNSUPPORTED as u8,
+            Self::RectInvalid => wire::OD_ERR_PIPE_START_RECT_INVALID as u8,
+            Self::NeedsMigration => wire::OD_ERR_NEEDS_MIGRATION as u8,
+            Self::PanelBusy => wire::OD_ERR_PANEL_BUSY as u8,
+            Self::Other(code) => code,
         }
     }
 

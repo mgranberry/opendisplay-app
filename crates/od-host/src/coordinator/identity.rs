@@ -87,7 +87,7 @@ pub fn parse_discovery_payload(
             Ok(ParsedObservation {
                 msd: None,
                 target: Some(ident.target),
-                panel: primary_panel(&ident),
+                panel: ident.primary_panel(),
             })
         }
         DiscoveryPayload::None => Ok(ParsedObservation {
@@ -96,13 +96,6 @@ pub fn parse_discovery_payload(
             panel: None,
         }),
     }
-}
-
-pub(super) fn primary_panel(ident: &DeviceIdentity) -> Option<(u16, u16)> {
-    ident
-        .displays()
-        .first()
-        .map(|d| (d.pixel_width, d.pixel_height))
 }
 
 #[derive(Clone, Debug)]

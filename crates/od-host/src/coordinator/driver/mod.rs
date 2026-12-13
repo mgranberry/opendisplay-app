@@ -33,7 +33,6 @@ use od_proto::session::{
 
 use crate::zlib::ZlibRsEncoder;
 
-use super::identity::primary_panel;
 use super::state::WriteKind;
 use super::types::{
     FailureReason, JobStage, ProgressUnits, StepResult, TimeoutPhase, UploadImageSpec,
@@ -473,7 +472,7 @@ pub(super) fn decode_ident_step_result(frame: &[u8]) -> DriverProgress {
     match DeviceIdentity::decode(frame) {
         Ok(ident) => DriverProgress::Completed(StepResult::IdentRead {
             target: ident.target,
-            panel: primary_panel(&ident),
+            panel: ident.primary_panel(),
             protocol_minor: ident.protocol_minor,
         }),
         Err(e) => DriverProgress::Failed {

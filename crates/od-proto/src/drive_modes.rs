@@ -9,6 +9,9 @@ mod config;
 mod partial;
 mod rectangle;
 mod sequence;
+pub use config::{
+    derive_primary_display_capabilities, DisplayCapabilitiesError, PrimaryDisplayCapabilities,
+};
 use config::{display_context, mode_extension, mode_is_fast, ModeSelection};
 pub use partial::{DriveModeError, InvalidationReason, PartialOutcome, PartialRect, PartialState};
 use rectangle::{assess_rectangle_support, configured_mode, RectangleAssessmentInput};

@@ -2,9 +2,7 @@
 
 use od_proto::config::FlexEnvelope;
 use od_proto::config_read::{ChunkSlot, ConfigReader, ConfigReaderState, ReadProgress};
-use od_proto::direct::TransferCapabilities;
-use od_proto::drive_modes::DriveModeCapabilities;
-use od_proto::generated::tlv_schema::DisplayConfigRef;
+use od_proto::drive_modes::derive_primary_display_capabilities;
 use od_proto::generated::wire_constants as wire;
 use od_proto::session::{Outcome, PollResult, ReplyMode, TransportEvent};
 
@@ -175,63 +173,23 @@ impl ConfigReadCore {
                                 };
                             }
                         };
-                        let mut primary_display: Option<DisplayConfigRef<'_>> = None;
-                        for item in env.tlvs().iter_of::<DisplayConfigRef<'_>>() {
-                            match item {
-                                Ok((_, display)) if display.instance_number() == 0 => {
-                                    if primary_display.is_some() {
-                                        return DriverProgress::Failed {
-                                            reason: FailureReason::Protocol(
-                                                "duplicate primary display config".into(),
-                                            ),
-                                            outcome_uncertain: false,
-                                        };
-                                    }
-                                    primary_display = Some(display);
-                                }
-                                Ok(_) => {}
+                        let (caps, panel, transfer_caps) =
+                            match derive_primary_display_capabilities(&env) {
+                                Ok(Some(derived)) => (
+                                    Some(derived.drive_caps),
+                                    derived.panel,
+                                    Some(derived.transfer_caps),
+                                ),
+                                Ok(None) => (None, None, None),
                                 Err(e) => {
                                     return DriverProgress::Failed {
                                         reason: FailureReason::Protocol(format!(
-                                            "invalid display config TLV: {e:?}"
-                                        )),
-                                        outcome_uncertain: false,
-                                    };
-                                }
-                            }
-                        }
-                        let (caps, panel, transfer_caps) = if let Some(d) = primary_display {
-                            let caps = match DriveModeCapabilities::from_flex(&env, 0) {
-                                Ok(caps) => caps,
-                                Err(e) => {
-                                    return DriverProgress::Failed {
-                                        reason: FailureReason::Protocol(format!(
-                                            "invalid drive mode capabilities: {e:?}"
+                                            "display capabilities: {e:?}"
                                         )),
                                         outcome_uncertain: false,
                                     };
                                 }
                             };
-                            let w = d.pixel_width();
-                            let h = d.pixel_height();
-                            let panel = (w > 0 && h > 0).then_some((w, h));
-                            let tm = u32::from(d.transmission_modes());
-                            let supports_pipe = (tm & wire::OD_TRANSMISSION_MODE_PIPE_WRITE) != 0;
-                            let supports_compression = (tm
-                                & (wire::OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION
-                                    | wire::OD_TRANSMISSION_MODE_ZIP))
-                                != 0;
-                            let tc = TransferCapabilities {
-                                supports_pipe,
-                                supports_compression,
-                                supports_partial: caps.supports_partial_update()
-                                    && !caps.partial_requires_full_frame(),
-                                is_1bpp: caps.is_1bpp(),
-                            };
-                            (Some(caps), panel, Some(tc))
-                        } else {
-                            (None, None, None)
-                        };
                         DriverProgress::CompletedConfig {
                             result: StepResult::ConfigRead {
                                 raw_config: raw,
