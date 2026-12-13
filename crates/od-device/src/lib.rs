@@ -35,6 +35,9 @@ pub enum DeviceError {
     FrameTooLarge,
     PacketTooLarge,
     InvalidRequest,
+    ConnectionCapacity,
+    GenerationExhausted,
+    RetiredConnection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +198,8 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
 pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
     owner: Option<u32>,
+    next_generation: u32,
+    connections: [Option<u32>; 4],
 }
 
 impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
@@ -202,7 +207,26 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         Ok(Self {
             core: DeviceCore::new(display)?,
             owner: None,
+            next_generation: 0,
+            connections: [None; 4],
         })
+    }
+
+    /// Register a connection and return its unique generation. Generations are
+    /// never reused during this receiver's lifetime, including after disconnect.
+    pub fn connect(&mut self) -> Result<u32, DeviceError> {
+        let slot = self
+            .connections
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(DeviceError::ConnectionCapacity)?;
+        let generation = self
+            .next_generation
+            .checked_add(1)
+            .ok_or(DeviceError::GenerationExhausted)?;
+        self.next_generation = generation;
+        *slot = Some(generation);
+        Ok(generation)
     }
 
     pub fn on_request(
@@ -210,6 +234,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         generation: u32,
         request: &[u8],
     ) -> Result<DeviceReply, DeviceError> {
+        if !self.connections.contains(&Some(generation)) {
+            return Err(DeviceError::RetiredConnection);
+        }
         let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
         let (&command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
         if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
@@ -235,6 +262,13 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     }
 
     pub fn disconnect(&mut self, generation: u32) {
+        if let Some(slot) = self
+            .connections
+            .iter_mut()
+            .find(|slot| **slot == Some(generation))
+        {
+            *slot = None;
+        }
         if self.owner == Some(generation) {
             self.core.writing = false;
             self.core.received = 0;
@@ -333,6 +367,8 @@ mod tests {
         let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
         let data = wire::CMD_DIRECT_WRITE_DATA as u8;
         let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
+        assert_eq!(device.connect(), Ok(1));
+        assert_eq!(device.connect(), Ok(2));
         assert_eq!(
             device.on_request(1, &start).unwrap().response[0],
             wire::RESP_ACK as u8
@@ -346,7 +382,6 @@ mod tests {
             device.on_request(2, &[0, data, 9, 9, 9]).unwrap().response[0],
             wire::RESP_NACK as u8
         );
-        device.disconnect(2);
         device.on_request(1, &[0, data, 4, 5, 6]).unwrap();
         assert!(device.on_request(1, &end).unwrap().image_complete);
         assert_eq!(device.image(), &[1, 2, 3, 4, 5, 6]);
@@ -354,16 +389,43 @@ mod tests {
         device.on_request(1, &[0, data, 9]).unwrap();
         device.disconnect(1);
         assert_eq!(
+            device.on_request(1, &start),
+            Err(DeviceError::RetiredConnection)
+        );
+        assert_eq!(
             device.on_request(2, &start).unwrap().response[0],
             wire::RESP_ACK as u8
         );
         assert_eq!(
-            device.on_request(1, &[0, data, 9]).unwrap().response[0],
-            wire::RESP_NACK as u8
+            device.on_request(1, &[0, data, 9]),
+            Err(DeviceError::RetiredConnection)
         );
         device.on_request(2, &[0, data, 6, 5, 4, 3, 2, 1]).unwrap();
         assert!(device.on_request(2, &end).unwrap().image_complete);
         assert_eq!(device.image(), &[6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn connection_generations_are_bounded_and_never_reused() {
+        let mut device = SharedDevice::<6>::new(DISPLAY).unwrap();
+        for expected in 1..=4 {
+            assert_eq!(device.connect(), Ok(expected));
+        }
+        assert_eq!(device.connect(), Err(DeviceError::ConnectionCapacity));
+        device.disconnect(2);
+        assert_eq!(device.connect(), Ok(5));
+        let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
+        assert_eq!(
+            device.on_request(2, &start),
+            Err(DeviceError::RetiredConnection)
+        );
+        device.disconnect(5);
+        device.next_generation = u32::MAX;
+        assert_eq!(device.connect(), Err(DeviceError::GenerationExhausted));
+        assert_eq!(
+            device.on_request(5, &start),
+            Err(DeviceError::RetiredConnection)
+        );
     }
 
     #[test]
