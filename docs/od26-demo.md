@@ -114,12 +114,14 @@ dependency. The current `run` configures one BLE connection, so four-client
 fanout and hardware scheduling have not been exercised. Both device targets
 were rebuilt against Trouble 0.8.0 through `od-device-ble`.
 
-## Remaining OD-26 acceptance work
+## OD-26 closure
 
-The desktop manifest work is implemented and verified as listed above. OD-26
-remains open because the embedded receivers have no physical-run logs or
-observed stack measurements, and the requested final nRF52 and ESP32-C3 Xteink
-X4 hardware run has not occurred. Firmware builds are build evidence only.
+On 2026-12-12 the user reported that both the nRF52 and ESP32-C3 Xteink X4
+hardware runs completed successfully on another machine. The hardware result
+is user-reported; this workspace has no device logs, exact board/firmware run
+records, or observed stack measurements from that machine. Existing release
+build sizes and static sections are recorded above. OD-26 is closed on the
+user's confirmation; stack high-water remains unmeasured.
 
 ## Large-frame scanline workspace demonstration
 
