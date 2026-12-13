@@ -1,0 +1,10 @@
+[package]
+name = "od-device"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+od-proto = { path = "../od-proto" }
+
+[lib]
+path = "src/lib.rs"

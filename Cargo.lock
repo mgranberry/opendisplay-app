@@ -117,11 +117,19 @@ name = "od-crypto-rust"
 version = "0.1.0"
 
 [[package]]
+name = "od-device"
+version = "0.1.0"
+dependencies = [
+ "od-proto",
+]
+
+[[package]]
 name = "od-host"
 version = "0.1.0"
 dependencies = [
  "od-imaging",
  "od-proto",
+ "sha2",
  "zlib-rs",
 ]
 

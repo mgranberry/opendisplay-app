@@ -1,4 +1,5 @@
 //! Allocation-free transforms for OpenDisplay framebuffers and pixel streams.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 mod framebuffer;

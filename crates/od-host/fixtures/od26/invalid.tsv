@@ -1,0 +1,7 @@
+# Each invalid row must fail; the final valid row proves isolation.
+missing_config crates/od-imaging/tests/fixtures/python_layout.tsv mono_odd crates/od-host/fixtures/od26/malformed.bin 9 3 0 0,0,0,0,0,0,0 1 direct+pipe
+wrong_geometry crates/od-imaging/tests/fixtures/python_layout.tsv mono_odd crates/od-host/fixtures/od26/mono_odd.bin 8 3 0 0,0,0,0,0,0,0 1 direct+pipe
+wrong_mode crates/od-imaging/tests/fixtures/python_layout.tsv mono_odd crates/od-host/fixtures/od26/mono_odd.bin 9 3 0 0,0,0,0,0,0,0 2 direct+pipe
+valid_after_failure crates/od-imaging/tests/fixtures/python_layout.tsv mono_odd crates/od-host/fixtures/od26/mono_odd.bin 9 3 0 0,0,0,0,0,0,0 1 direct+pipe
+invalid_palette crates/od-host/fixtures/od26/invalid_palette.tsv invalid_palette crates/od-host/fixtures/od26/spectra_odd_width.bin 9 3 4 0,0,0,0,0,0,0 1 direct+pipe
+layout_mismatch crates/od-imaging/tests/fixtures/python_layout.tsv mono_odd crates/od-host/fixtures/od26/mono_odd.bin 9 3 0 0,1,0,0,0,0,0 1 direct+pipe

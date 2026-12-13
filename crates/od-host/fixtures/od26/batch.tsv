@@ -1,0 +1,5 @@
+# id fixture_file fixture_id config width height scheme layout mode route
+mono_odd crates/od-imaging/tests/fixtures/python_layout.tsv mono_odd crates/od-host/fixtures/od26/mono_odd.bin 9 3 0 0,0,0,0,0,0,0 1 direct+pipe
+bwr_odd crates/od-imaging/tests/fixtures/python_dual_plane.tsv bwr_odd crates/od-host/fixtures/od26/bwr_odd.bin 9 3 1 0,0,0,0,0,0,0 1 direct+pipe
+spectra_odd_width crates/od-imaging/tests/fixtures/python_layout.tsv spectra_odd_width crates/od-host/fixtures/od26/spectra_odd_width.bin 9 3 4 0,0,0,0,0,0,0 1 direct+pipe
+spectra_split crates/od-imaging/tests/fixtures/python_layout.tsv spectra_split crates/od-host/fixtures/od26/spectra_split.bin 16 3 4 1,0,0,0,0,0,0 1 direct+pipe
