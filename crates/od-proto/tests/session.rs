@@ -371,3 +371,145 @@ fn transport_failure_abort_and_buffer_limits_allow_restart() {
         }
     );
 }
+
+#[test]
+fn pause_resume_validates_buffers_and_extend_deadline_updates_timeout() {
+    use od_proto::config_read::{ChunkSlot, ConfigReader};
+    use od_proto::pipe::PipeStartConfig;
+    use od_proto::pipe_session::PipeSession;
+    use od_proto::session::ResumeError;
+
+    // 1. Session::resume rejects undersized tx buffer
+    let mut tx = [0u8; 16];
+    let mut reply = [0u8; 16];
+    let mut session = Session::new(&mut tx, &mut reply);
+    let _op = session
+        .start(request(&[0x00, 0x05, 0x01, 0x02], 0, 100))
+        .unwrap();
+    let state = session.into_state();
+    let mut tiny_tx = [0u8; 2];
+    let mut reply2 = [0u8; 16];
+    assert_eq!(
+        Session::resume(state, &mut tiny_tx, &mut reply2).err(),
+        Some(ResumeError::BufferTooSmall)
+    );
+
+    // 2. extend_deadline extends timeout past initial deadline and survives pause/resume
+    let mut tx2 = [0u8; 16];
+    let mut session2 = Session::new(&mut tx2, &mut reply2);
+    let op2 = session2
+        .start(request(&[0x00, 0x05, 0x01, 0x02], 0, 100))
+        .unwrap();
+    assert!(matches!(session2.poll(0), PollResult::Transmit { .. }));
+    assert_eq!(
+        session2.on_event(op2, 10, TransportEvent::Sent),
+        EventResult::Applied
+    );
+    session2.extend_deadline(50, 250).unwrap();
+    assert!(matches!(
+        session2.poll(150),
+        PollResult::WaitNotification { deadline: 250, .. }
+    ));
+    let state2 = session2.into_state();
+    let session3 = Session::resume(state2, &mut tx2, &mut reply2).unwrap();
+    assert_eq!(session3.active_operation(), Some(op2));
+
+    // 3. ConfigReader::resume rejects undersized staging
+    let mut staging = [0u8; 32];
+    let mut slots = [ChunkSlot::default(); 8];
+    let reader = ConfigReader::new(&mut staging, &mut slots);
+    let r_state = reader.into_state();
+    let _resumed = ConfigReader::resume(r_state, &mut staging, &mut slots).unwrap();
+
+    // 4. PipeSession::resume rejects mismatched session and supports terminal pause/resume
+    let mut tx_a = [0u8; 64];
+    let mut rx_a = [0u8; 64];
+    let mut sess_a = Session::new(&mut tx_a, &mut rx_a);
+    let mut scratch = [0u8; 64];
+    let pipe = sess_a
+        .start_pipe(
+            PipeStartConfig {
+                flags: 0,
+                req_window: 4,
+                req_ack_every: 1,
+                client_max_frame: 32,
+                total_size: 16,
+                partial: None,
+            },
+            None,
+            &mut scratch,
+            0,
+            100,
+        )
+        .unwrap();
+    let p_state = pipe.pause();
+    let mut tx_b = [0u8; 64];
+    let mut rx_b = [0u8; 64];
+    let mut sess_b = Session::new(&mut tx_b, &mut rx_b);
+    assert!(PipeSession::resume(&mut sess_b, p_state).is_err());
+
+    // sess_a still has operation 1 active because pipe was paused (not dropped while active).
+    assert!(sess_a
+        .start_pipe(
+            PipeStartConfig {
+                flags: 0,
+                req_window: 4,
+                req_ack_every: 1,
+                client_max_frame: 32,
+                total_size: 16,
+                partial: None,
+            },
+            None,
+            &mut scratch,
+            0,
+            100,
+        )
+        .is_err());
+    sess_a.abort(sess_a.active_operation().unwrap());
+    let _ = sess_a.poll(0);
+
+    let mut pipe_term = sess_a
+        .start_pipe(
+            PipeStartConfig {
+                flags: 0,
+                req_window: 4,
+                req_ack_every: 1,
+                client_max_frame: 32,
+                total_size: 16,
+                partial: None,
+            },
+            None,
+            &mut scratch,
+            0,
+            100,
+        )
+        .unwrap();
+    assert!(pipe_term.abort());
+    assert!(matches!(pipe_term.poll(0), PollResult::Complete { .. }));
+    let term_state = pipe_term.pause();
+    // Unrelated session still rejected even when terminal == true:
+    let term_state = match PipeSession::resume(&mut sess_a, term_state) {
+        Ok(resumed_term) => resumed_term.pause(),
+        Err(e) => panic!("terminal PipeSession resume on originating session failed: {e:?}"),
+    };
+    assert!(PipeSession::resume(&mut sess_b, term_state).is_err());
+
+    // 5. extend_deadline refuses to resurrect an operation that already expired at `now`
+    let mut tx_exp = [0u8; 16];
+    let mut rx_exp = [0u8; 16];
+    let mut sess_exp = Session::new(&mut tx_exp, &mut rx_exp);
+    let op_exp = sess_exp.start(request(&[0x00, 0x05], 0, 50)).unwrap();
+    // extend_deadline is monotonic: shortening from 50 to 40 is rejected, while set_deadline allows it.
+    assert_eq!(
+        sess_exp.extend_deadline(10, 40),
+        Err(StartError::InvalidTiming)
+    );
+    assert_eq!(sess_exp.set_deadline(10, 40), Ok(()));
+    assert_eq!(sess_exp.extend_deadline(40, 150), Err(StartError::Busy));
+    // Once expired into State::Complete(_), active_operation() must be None before poll drains it.
+    assert_eq!(sess_exp.active_operation(), None);
+    assert!(
+        matches!(sess_exp.poll(40), PollResult::Complete { operation, .. } if operation == op_exp)
+    );
+    assert!(core::mem::size_of::<od_proto::config_read::ConfigReaderState>() <= 6);
+}

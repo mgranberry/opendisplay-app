@@ -1,4 +1,4 @@
-use crate::config::{decode_config, ConfigError, ConfigWriter, WriteProgress, WriteReplyError};
+use crate::config::{ConfigError, ConfigWriter, WriteProgress, WriteReplyError};
 use crate::generated::tlv_schema::*;
 
 const ACK: u8 = 0x00;

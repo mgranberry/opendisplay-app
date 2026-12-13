@@ -186,6 +186,52 @@ enum Completion {
     SecureFailure(SecureFailure),
 }
 
+/// Error when resuming a paused [`Session`] with undersized buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeError {
+    BufferTooSmall,
+}
+
+/// Serializable, slice-free snapshot of [`Session`] state for pause/resume.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SessionState {
+    state: State,
+    generation: u32,
+    tx_len: usize,
+    expected: CommandOpcode,
+    phase: SessionPhase,
+    mode: ReplyMode,
+    send_at: Ms,
+    deadline: Ms,
+    secure: bool,
+}
+
+impl SessionState {
+    pub const fn new() -> Self {
+        Self {
+            state: State::Idle,
+            generation: 0,
+            tx_len: 0,
+            expected: CommandOpcode(0),
+            phase: SessionPhase::Reply,
+            mode: ReplyMode::Single,
+            send_at: 0,
+            deadline: 0,
+            secure: false,
+        }
+    }
+
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.state, State::Idle)
+    }
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Supply caller-owned transmit and reply buffers and use timestamps from one
 /// monotonic `u32` millisecond clock. Compared timestamps must be less than 2^31
 /// milliseconds apart; this includes the operation duration and time between
@@ -234,6 +280,107 @@ impl<'a> Session<'a> {
             send_at: 0,
             deadline: 0,
             secure: false,
+        }
+    }
+
+    /// Resume a [`Session`] from a previously saved [`SessionState`] and caller-owned buffers.
+    pub fn resume(
+        state: SessionState,
+        tx: &'a mut [u8],
+        reply: &'a mut [u8],
+    ) -> Result<Self, ResumeError> {
+        if tx.len() < state.tx_len {
+            return Err(ResumeError::BufferTooSmall);
+        }
+        if let State::Complete(Completion::Reply(n)) = state.state {
+            if reply.len() < n {
+                return Err(ResumeError::BufferTooSmall);
+            }
+        }
+        Ok(Self {
+            tx,
+            reply,
+            state: state.state,
+            generation: state.generation,
+            tx_len: state.tx_len,
+            expected: state.expected,
+            phase: state.phase,
+            mode: state.mode,
+            send_at: state.send_at,
+            deadline: state.deadline,
+            secure: state.secure,
+        })
+    }
+
+    /// Extract the slice-free [`SessionState`] so the caller can release buffer borrows.
+    pub fn into_state(self) -> SessionState {
+        SessionState {
+            state: self.state,
+            generation: self.generation,
+            tx_len: self.tx_len,
+            expected: self.expected,
+            phase: self.phase,
+            mode: self.mode,
+            send_at: self.send_at,
+            deadline: self.deadline,
+            secure: self.secure,
+        }
+    }
+
+    /// Returns the active [`OperationId`] if an operation is currently in progress.
+    pub const fn active_operation(&self) -> Option<OperationId> {
+        if matches!(self.state, State::Idle | State::Complete(_)) {
+            None
+        } else {
+            Some(OperationId(self.generation))
+        }
+    }
+
+    /// Extend the active operation's deadline monotonically on accepted progress.
+    pub fn extend_deadline(&mut self, now: Ms, new_deadline: Ms) -> Result<(), StartError> {
+        self.expire(now);
+        if matches!(self.state, State::Idle | State::Complete(_)) {
+            return Err(StartError::Busy);
+        }
+        if !is_valid_timing(now, new_deadline) || is_before(new_deadline, self.deadline) {
+            return Err(StartError::InvalidTiming);
+        }
+        self.deadline = new_deadline;
+        Ok(())
+    }
+
+    /// Set the active operation's deadline for an explicit phase transition.
+    pub fn set_deadline(&mut self, now: Ms, new_deadline: Ms) -> Result<(), StartError> {
+        self.expire(now);
+        if matches!(self.state, State::Idle | State::Complete(_)) {
+            return Err(StartError::Busy);
+        }
+        if !is_valid_timing(now, new_deadline) {
+            return Err(StartError::InvalidTiming);
+        }
+        self.deadline = new_deadline;
+        Ok(())
+    }
+
+    pub(crate) const fn is_terminal_for(&self, operation: OperationId) -> bool {
+        match self.state {
+            State::Idle => true,
+            State::Complete(_) => self.generation == operation.0,
+            State::Scheduled | State::Sending | State::Waiting => false,
+        }
+    }
+
+    pub(crate) const fn matches_resumed_operation(
+        &self,
+        operation: OperationId,
+        terminal: bool,
+    ) -> bool {
+        if self.generation != operation.0 {
+            return false;
+        }
+        match self.state {
+            State::Scheduled | State::Sending | State::Waiting | State::Complete(_) => true,
+            State::Idle => terminal,
         }
     }
 
@@ -743,6 +890,227 @@ mod tests {
         assert_eq!(
             session.start(request),
             Err(StartError::OperationIdsExhausted)
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{
+        Completion, EventResult, Ms, OperationId, Outcome, PollResult, ReplyMode, Request,
+        ResumeError, Session, SessionPhase, StartError, State, TransportEvent,
+    };
+
+    const FRAME_LEN: usize = 2;
+    const MAX_BUF_LEN: usize = 6;
+    const READ_MSD_FRAME: [u8; FRAME_LEN] = [0x00, 0x46];
+    const READ_MSD_ACK: [u8; 5] = [0x00, 0x46, 0x01, 0x02, 0x03];
+    const HALF_RANGE_U64: u64 = 1u64 << 31;
+    const MOD_U64: u64 = 1u64 << 32;
+
+    /// Independent widened 64-bit modular forward distance oracle.
+    fn modular_delta(origin: Ms, target: Ms) -> u64 {
+        (u64::from(target) + MOD_U64 - u64::from(origin)) & (MOD_U64 - 1)
+    }
+
+    fn oracle_strictly_before(origin: Ms, target: Ms) -> bool {
+        let delta = modular_delta(origin, target);
+        delta > 0 && delta < HALF_RANGE_U64
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_session_deadline_update_boundaries_and_expiry_precedence() {
+        let mut tx = [0u8; MAX_BUF_LEN];
+        let mut reply = [0u8; MAX_BUF_LEN];
+        let mut session = Session::new(&mut tx, &mut reply);
+        assert_eq!(session.active_operation(), None);
+
+        let send_at: Ms = kani::any();
+        let initial_window: u32 = kani::any();
+        kani::assume(initial_window > 0 && initial_window < (HALF_RANGE_U64 as u32));
+        let deadline = send_at.wrapping_add(initial_window);
+
+        let op = session
+            .start(Request {
+                frame: &READ_MSD_FRAME,
+                phase: SessionPhase::Reply,
+                mode: ReplyMode::Single,
+                send_at,
+                deadline,
+            })
+            .unwrap();
+        assert_eq!(session.active_operation(), Some(op));
+        assert_eq!(
+            session.poll(send_at),
+            PollResult::Transmit {
+                operation: op,
+                frame: &READ_MSD_FRAME,
+            }
+        );
+        assert_eq!(
+            session.on_event(op, send_at, TransportEvent::Sent),
+            EventResult::Applied
+        );
+
+        let progress_now: Ms = kani::any();
+        let new_deadline: Ms = kani::any();
+        let use_extend: bool = kani::any();
+
+        let expired = !oracle_strictly_before(progress_now, deadline);
+        let valid_window = oracle_strictly_before(progress_now, new_deadline);
+        let monotonic_ok = !oracle_strictly_before(new_deadline, deadline);
+
+        let res = if use_extend {
+            session.extend_deadline(progress_now, new_deadline)
+        } else {
+            session.set_deadline(progress_now, new_deadline)
+        };
+
+        if expired {
+            assert_eq!(res, Err(StartError::Busy));
+            assert_eq!(
+                session.state,
+                State::Complete(Completion::TimedOut { frame_sent: true })
+            );
+            assert_eq!(session.active_operation(), None);
+            kani::cover!(modular_delta(progress_now, deadline) == 0);
+            kani::cover!(modular_delta(progress_now, deadline) == HALF_RANGE_U64);
+        } else if !valid_window || (use_extend && !monotonic_ok) {
+            assert_eq!(res, Err(StartError::InvalidTiming));
+            assert_eq!(session.deadline, deadline);
+            assert_eq!(session.active_operation(), Some(op));
+            kani::cover!(modular_delta(progress_now, new_deadline) == 0);
+            kani::cover!(modular_delta(progress_now, new_deadline) == HALF_RANGE_U64);
+            kani::cover!(modular_delta(progress_now, new_deadline) == MOD_U64 - 1);
+            kani::cover!(use_extend && valid_window && !monotonic_ok);
+        } else {
+            assert_eq!(res, Ok(()));
+            assert_eq!(session.deadline, new_deadline);
+            assert_eq!(session.active_operation(), Some(op));
+            kani::cover!(modular_delta(progress_now, new_deadline) == 1);
+            kani::cover!(modular_delta(progress_now, new_deadline) == HALF_RANGE_U64 - 1);
+            kani::cover!(!use_extend && !monotonic_ok);
+            kani::cover!(send_at > deadline);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_session_pause_resume_step_equivalence_and_boundaries() {
+        let mut tx_direct = [0u8; MAX_BUF_LEN];
+        let mut reply_direct = [0u8; MAX_BUF_LEN];
+        let mut tx_paused = [0u8; MAX_BUF_LEN];
+        let mut reply_paused = [0u8; MAX_BUF_LEN];
+
+        let send_at: Ms = 0xFFFF_FFFC;
+        let deadline: Ms = 100;
+        let req = Request {
+            frame: &READ_MSD_FRAME,
+            phase: SessionPhase::Reply,
+            mode: ReplyMode::Single,
+            send_at,
+            deadline,
+        };
+
+        let mut direct = Session::new(&mut tx_direct, &mut reply_direct);
+        let op_d = direct.start(req).unwrap();
+
+        let mut paused = Session::new(&mut tx_paused, &mut reply_paused);
+        let op_p = paused.start(req).unwrap();
+        assert_eq!(op_d, op_p);
+
+        // Pause/resume at Scheduled: check 1-byte-short and exact-capacity buffers.
+        let saved = paused.into_state();
+        assert_eq!(
+            Session::resume(saved, &mut tx_paused[..FRAME_LEN - 1], &mut reply_paused).err(),
+            Some(ResumeError::BufferTooSmall)
+        );
+        let saved = {
+            let mut tmp = Session::new(&mut tx_paused, &mut reply_paused);
+            let _ = tmp.start(req).unwrap();
+            tmp.into_state()
+        };
+        let mut paused =
+            Session::resume(saved, &mut tx_paused[..FRAME_LEN], &mut reply_paused).unwrap();
+        assert_eq!(direct.poll(send_at), paused.poll(send_at));
+
+        // Pause/resume at Sending.
+        let saved = paused.into_state();
+        let mut paused = Session::resume(saved, &mut tx_paused, &mut reply_paused).unwrap();
+        assert_eq!(
+            direct.on_event(
+                OperationId(op_d.0.wrapping_add(1)),
+                send_at,
+                TransportEvent::Sent
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            paused.on_event(
+                OperationId(op_p.0.wrapping_add(1)),
+                send_at,
+                TransportEvent::Sent
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            direct.on_event(op_d, send_at, TransportEvent::Sent),
+            paused.on_event(op_p, send_at, TransportEvent::Sent)
+        );
+
+        // Pause/resume at Waiting.
+        let saved = paused.into_state();
+        let mut paused = Session::resume(saved, &mut tx_paused, &mut reply_paused).unwrap();
+        assert_eq!(direct.poll(10), paused.poll(10));
+        assert!(matches!(
+            direct.on_event(op_d, 20, TransportEvent::Notification(&READ_MSD_ACK)),
+            EventResult::Notification(_)
+        ));
+        assert!(matches!(
+            paused.on_event(op_p, 20, TransportEvent::Notification(&READ_MSD_ACK)),
+            EventResult::Notification(_)
+        ));
+        assert_eq!(direct.active_operation(), None);
+        assert_eq!(paused.active_operation(), None);
+
+        // Pause/resume at Complete(Reply): check 1-byte-short and exact-capacity reply buffer.
+        let saved_complete = paused.into_state();
+        assert_eq!(
+            Session::resume(
+                saved_complete,
+                &mut tx_paused,
+                &mut reply_paused[..READ_MSD_ACK.len() - 1]
+            )
+            .err(),
+            Some(ResumeError::BufferTooSmall)
+        );
+        // Re-run to Complete(Reply) and resume with exact reply length.
+        let mut paused2 = Session::new(&mut tx_paused, &mut reply_paused);
+        let op2 = paused2.start(req).unwrap();
+        let _ = paused2.poll(send_at);
+        let _ = paused2.on_event(op2, send_at, TransportEvent::Sent);
+        let _ = paused2.on_event(op2, 20, TransportEvent::Notification(&READ_MSD_ACK));
+        let saved2 = paused2.into_state();
+        let mut paused2 = Session::resume(
+            saved2,
+            &mut tx_paused,
+            &mut reply_paused[..READ_MSD_ACK.len()],
+        )
+        .unwrap();
+        assert_eq!(
+            direct.poll(20),
+            PollResult::Complete {
+                operation: op_d,
+                outcome: Outcome::Reply(&READ_MSD_ACK),
+            }
+        );
+        assert_eq!(
+            paused2.poll(20),
+            PollResult::Complete {
+                operation: op2,
+                outcome: Outcome::Reply(&READ_MSD_ACK),
+            }
         );
     }
 }

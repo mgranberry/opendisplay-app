@@ -7,8 +7,8 @@ use crate::wire::{WireReader, WireWriter};
 
 const PIPE_MIN_WINDOW: u8 = 1;
 // CMD_PIPE_WRITE_START has a 10-byte body and an optional 12-byte partial extension.
-pub(crate) const PIPE_START_FRAME_LEN: usize = 12;
-pub(crate) const PIPE_PARTIAL_EXTENSION_LEN: usize = 12;
+pub const PIPE_START_FRAME_LEN: usize = 12;
+pub const PIPE_PARTIAL_EXTENSION_LEN: usize = 12;
 // Firmware_Unified od_xfer_pipe_arm_partial packs two one-bit planes.
 const PARTIAL_PIXELS_PER_BYTE: u16 = 8;
 const PARTIAL_ALIGNMENT_MASK: u16 = PARTIAL_PIXELS_PER_BYTE - 1;

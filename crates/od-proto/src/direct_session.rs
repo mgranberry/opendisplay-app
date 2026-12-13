@@ -62,6 +62,17 @@ pub enum DirectStart<'a> {
     },
 }
 
+/// Slice-free snapshot of [`DirectSession`] state for pause/resume.
+pub struct DirectSessionState {
+    direct: DirectTransfer,
+    operation: OperationId,
+    security: DirectSecurity,
+    capabilities: TransferCapabilities,
+    restart_required: bool,
+    replay_used: bool,
+    terminal: bool,
+}
+
 /// One direct transfer operation. Payload/source storage remains with the caller.
 pub struct DirectSession<'s, 'buffers> {
     session: &'s mut Session<'buffers>,
@@ -72,6 +83,7 @@ pub struct DirectSession<'s, 'buffers> {
     restart_required: bool,
     replay_used: bool,
     terminal: bool,
+    paused: bool,
 }
 
 impl<'buffers> Session<'buffers> {
@@ -140,6 +152,7 @@ impl<'buffers> Session<'buffers> {
             restart_required: false,
             replay_used: false,
             terminal: false,
+            paused: false,
         })
     }
 }
@@ -164,6 +177,53 @@ fn validate_partial(
     Ok(())
 }
 
+impl<'s, 'buffers> DirectSession<'s, 'buffers> {
+    /// Resume a [`DirectSession`] from a previously paused [`DirectSessionState`].
+    pub fn resume(
+        session: &'s mut Session<'buffers>,
+        state: DirectSessionState,
+    ) -> Result<Self, StartError> {
+        if !session.matches_resumed_operation(state.operation, state.terminal) {
+            return Err(StartError::Busy);
+        }
+        Ok(Self {
+            session,
+            direct: state.direct,
+            operation: state.operation,
+            security: state.security,
+            capabilities: state.capabilities,
+            restart_required: state.restart_required,
+            replay_used: state.replay_used,
+            terminal: state.terminal,
+            paused: false,
+        })
+    }
+
+    /// Pause this [`DirectSession`] without aborting the underlying operation.
+    pub fn pause(mut self) -> DirectSessionState {
+        self.paused = true;
+        DirectSessionState {
+            direct: core::mem::take(&mut self.direct),
+            operation: self.operation,
+            security: self.security,
+            capabilities: self.capabilities,
+            restart_required: self.restart_required,
+            replay_used: self.replay_used,
+            terminal: self.terminal,
+        }
+    }
+
+    /// Extend the underlying session's deadline monotonically on accepted progress.
+    pub fn extend_deadline(&mut self, now: u32, new_deadline: u32) -> Result<(), StartError> {
+        self.session.extend_deadline(now, new_deadline)
+    }
+
+    /// Set the underlying session's deadline for an explicit phase transition.
+    pub fn set_deadline(&mut self, now: u32, new_deadline: u32) -> Result<(), StartError> {
+        self.session.set_deadline(now, new_deadline)
+    }
+}
+
 impl DirectSession<'_, '_> {
     pub const fn operation(&self) -> OperationId {
         self.operation
@@ -175,7 +235,7 @@ impl DirectSession<'_, '_> {
 
     pub fn poll(&mut self, now: u32) -> PollResult<'_> {
         let result = self.session.poll(now);
-        if matches!(result, PollResult::Complete { .. }) {
+        if matches!(result, PollResult::Idle | PollResult::Complete { .. }) {
             self.terminal = true;
         }
         result
@@ -196,10 +256,7 @@ impl DirectSession<'_, '_> {
             return Ok(DirectSessionEvent::Ignored);
         }
         let result = self.session.on_event(operation, now, event);
-        if matches!(
-            event,
-            TransportEvent::Disconnected | TransportEvent::SendFailed
-        ) {
+        if self.session.is_terminal_for(self.operation) {
             self.terminal = true;
         }
         if is_legacy_refusal
@@ -351,8 +408,92 @@ impl DirectSession<'_, '_> {
 
 impl Drop for DirectSession<'_, '_> {
     fn drop(&mut self) {
-        if !self.terminal {
+        if !self.paused && !self.terminal {
             self.session.abort(self.operation);
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{DirectSession, DirectSessionEvent, DirectStart};
+    use crate::direct::{DirectSecurity, TransferCapabilities};
+    use crate::session::{Outcome, PollResult, Session, StartError, TransportEvent};
+
+    const EXPECTED_BARE_DIRECT_START: [u8; 2] = [0x00, 0x70];
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_direct_session_pause_resume_and_drop_abort() {
+        let mut tx = [0u8; 32];
+        let mut reply = [0u8; 32];
+        let mut scratch = [0u8; 32];
+        let caps = TransferCapabilities {
+            supports_pipe: false,
+            supports_compression: false,
+            supports_partial: false,
+            is_1bpp: false,
+        };
+
+        let mut session = Session::new(&mut tx, &mut reply);
+        let direct = session
+            .start_direct(
+                DirectStart::Uncompressed,
+                DirectSecurity::Plaintext,
+                caps,
+                &mut scratch,
+                0,
+                100,
+            )
+            .unwrap();
+        let op = direct.operation();
+
+        // Pausing must NOT abort the underlying session.
+        let paused = direct.pause();
+        assert_eq!(session.active_operation(), Some(op));
+
+        // Resuming and stepping through transmit + Sent matches pinned wire bytes and exact Applied result.
+        let mut resumed = DirectSession::resume(&mut session, paused).unwrap();
+        assert_eq!(
+            resumed.poll(0),
+            PollResult::Transmit {
+                operation: op,
+                frame: &EXPECTED_BARE_DIRECT_START,
+            }
+        );
+        assert_eq!(
+            resumed.on_event(op, 0, TransportEvent::Sent),
+            Ok(DirectSessionEvent::Applied)
+        );
+
+        // Dropping a live DirectSession aborts the underlying session exactly once (next poll is Idle).
+        drop(resumed);
+        assert_eq!(
+            session.poll(10),
+            PollResult::Complete {
+                operation: op,
+                outcome: Outcome::Aborted,
+            }
+        );
+        assert_eq!(session.poll(10), PollResult::Idle);
+
+        // Resuming a non-terminal state against an idle session fails with Busy.
+        let mut session2 = Session::new(&mut tx, &mut reply);
+        let direct2 = session2
+            .start_direct(
+                DirectStart::Uncompressed,
+                DirectSecurity::Plaintext,
+                caps,
+                &mut scratch,
+                0,
+                100,
+            )
+            .unwrap();
+        let paused2 = direct2.pause();
+        let mut idle_session = Session::new(&mut tx, &mut reply);
+        assert_eq!(
+            DirectSession::resume(&mut idle_session, paused2).err(),
+            Some(StartError::Busy)
+        );
     }
 }

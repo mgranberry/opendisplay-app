@@ -6,6 +6,9 @@ use crate::wire::WireReader;
 
 const FIRST_DATA_LEN: usize = wire::MAX_RESPONSE_DATA_SIZE as usize - 6;
 const NEXT_DATA_LEN: usize = wire::MAX_RESPONSE_DATA_SIZE as usize - 4;
+/// Minimum valid outer config envelope length (2-byte length + 1-byte version + 2-byte CRC).
+const MIN_CONFIG_ENVELOPE_LEN: usize =
+    crate::config::CONFIG_HEADER_LEN + crate::config::CONFIG_CRC_LEN;
 /// Per-chunk metadata supplied by the caller. Each chunk may contain as little
 /// as one byte, so a caller chooses the maximum chunk count it can support.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +73,30 @@ enum State {
     Failed,
 }
 
+/// Serializable, slice-free snapshot of [`ConfigReader`] state for pause/resume.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfigReaderState {
+    received: u16,
+    total: Option<core::num::NonZeroU16>,
+    state: State,
+}
+
+impl ConfigReaderState {
+    pub const fn new() -> Self {
+        Self {
+            received: 0,
+            total: None,
+            state: State::Receiving,
+        }
+    }
+}
+
+impl Default for ConfigReaderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Reassembles one read in a single payload buffer. Allocate one slot per supported chunk;
 /// the protocol permits one data byte per chunk. If slots are exhausted,
 /// the read fails with Capacity. Metadata and payloads can arrive out of order.
@@ -97,6 +124,86 @@ impl<'a> ConfigReader<'a> {
             received: 0,
             total: None,
             state: State::Receiving,
+        }
+    }
+
+    /// Resume a [`ConfigReader`] from a previously saved [`ConfigReaderState`], preserving
+    /// `staging` and `slots` contents and validating buffer bounds and chunk-slot invariants.
+    pub fn resume(
+        state: ConfigReaderState,
+        staging: &'a mut [u8],
+        slots: &'a mut [ChunkSlot],
+    ) -> Result<Self, ReadError> {
+        let received = usize::from(state.received);
+        let total = state.total.map(|value| usize::from(value.get()));
+        if staging.len() < received {
+            return Err(ReadError::Capacity);
+        }
+        if let Some(total) = total {
+            if total > staging.len() {
+                return Err(ReadError::Capacity);
+            }
+        }
+        match state.state {
+            State::NoConfig => {
+                if received != 0
+                    || total.is_some()
+                    || slots.iter().any(|slot| *slot != ChunkSlot::default())
+                {
+                    return Err(ReadError::InvalidChunk);
+                }
+            }
+            State::Failed => {}
+            State::Complete => {
+                let Some(total) = total else {
+                    return Err(ReadError::InvalidChunk);
+                };
+                if total < MIN_CONFIG_ENVELOPE_LEN || received != total {
+                    return Err(ReadError::InvalidChunk);
+                }
+                validate_slots_partition(slots, received, Some(total), true)?;
+                validate_received(&staging[..total])?;
+            }
+            State::Receiving => {
+                match total {
+                    Some(total) => {
+                        if total < MIN_CONFIG_ENVELOPE_LEN || received >= total {
+                            return Err(ReadError::InvalidChunk);
+                        }
+                        let Some(first) = slots.first() else {
+                            return Err(ReadError::Capacity);
+                        };
+                        if first.len == 0 {
+                            return Err(ReadError::InvalidChunk);
+                        }
+                    }
+                    None => {
+                        if slots.first().is_some_and(|first| first.len != 0) {
+                            return Err(ReadError::InvalidChunk);
+                        }
+                    }
+                }
+                validate_slots_partition(slots, received, total, false)?;
+            }
+        }
+        Ok(Self {
+            staging,
+            slots,
+            received,
+            total,
+            state: state.state,
+        })
+    }
+
+    /// Extract the slice-free [`ConfigReaderState`] so the caller can release buffer borrows.
+    pub fn into_state(self) -> ConfigReaderState {
+        ConfigReaderState {
+            received: self.received as u16,
+            total: self
+                .total
+                .and_then(|value| u16::try_from(value).ok())
+                .and_then(core::num::NonZeroU16::new),
+            state: self.state,
         }
     }
 
@@ -190,7 +297,7 @@ impl<'a> ConfigReader<'a> {
             return Ok(ReadProgress::Duplicate);
         }
         if let Some(total) = total {
-            if total < 5 {
+            if total < MIN_CONFIG_ENVELOPE_LEN {
                 return Err(ReadError::InvalidChunk);
             }
             if total > self.staging.len() {
@@ -294,6 +401,68 @@ impl<'a> ConfigReader<'a> {
         }
         Ok(())
     }
+}
+
+fn validate_slots_partition(
+    slots: &[ChunkSlot],
+    received: usize,
+    total: Option<usize>,
+    require_ordered: bool,
+) -> Result<(), ReadError> {
+    let mut range_sum = 0usize;
+    let mut seen_empty_in_ordered = false;
+    for (slot_index, &slot) in slots.iter().enumerate() {
+        if slot.len == 0 {
+            if slot != ChunkSlot::default() {
+                return Err(ReadError::InvalidChunk);
+            }
+            seen_empty_in_ordered = true;
+            continue;
+        }
+        if require_ordered && seen_empty_in_ordered {
+            return Err(ReadError::InvalidChunk);
+        }
+        let length = usize::from(slot.len);
+        let start = usize::from(slot.start);
+        let capacity = if slot_index == 0 {
+            FIRST_DATA_LEN
+        } else {
+            NEXT_DATA_LEN
+        };
+        if length > capacity {
+            return Err(ReadError::InvalidChunk);
+        }
+        if let Some(total) = total {
+            if slot_index >= total {
+                return Err(ReadError::InvalidChunk);
+            }
+        }
+        if require_ordered && start != range_sum {
+            return Err(ReadError::InvalidChunk);
+        }
+        let end = start.checked_add(length).ok_or(ReadError::InvalidChunk)?;
+        if end > received {
+            return Err(ReadError::InvalidChunk);
+        }
+        range_sum = range_sum
+            .checked_add(length)
+            .ok_or(ReadError::InvalidChunk)?;
+        if !require_ordered {
+            for earlier in &slots[..slot_index] {
+                if earlier.len != 0 {
+                    let earlier_start = usize::from(earlier.start);
+                    let earlier_end = earlier_start + usize::from(earlier.len);
+                    if start < earlier_end && earlier_start < end {
+                        return Err(ReadError::InvalidChunk);
+                    }
+                }
+            }
+        }
+    }
+    if range_sum != received {
+        return Err(ReadError::InvalidChunk);
+    }
+    Ok(())
 }
 
 fn validate_received(bytes: &[u8]) -> Result<(), ReadError> {
@@ -1325,6 +1494,7 @@ mod proofs {
     );
 
     #[kani::proof]
+    #[kani::unwind(8)]
     fn proof_config_reader_initial_state_and_bad_total() {
         let mut staging = [0; CONFIG_LEN];
         let mut slots = [ChunkSlot { start: 7, len: 1 }; 3];
@@ -1340,10 +1510,30 @@ mod proofs {
 
         let invalid_total: u16 = kani::any();
         kani::assume(invalid_total < 5);
-        let frame = [ACK, CONFIG_READ, 0, 0, invalid_total as u8, 0, 1];
-        assert!(reader.push(&frame) == Err(super::ReadError::InvalidChunk));
+        let [lo, hi] = invalid_total.to_le_bytes();
+        let frame = [ACK, CONFIG_READ, 0, 0, lo, hi, 1];
+        assert!(
+            reader.push_with_validator(&frame, |_| panic!("validator must not run on bad total"))
+                == Err(super::ReadError::InvalidChunk)
+        );
         assert!(reader.completed().is_none());
-        assert!(reader.push(&frame) == Err(super::ReadError::Terminal));
+        assert!(
+            reader.push_with_validator(&frame, |_| panic!("validator must not run when terminal"))
+                == Err(super::ReadError::Terminal)
+        );
+
+        // Also exercise the public `push` entrypoint across all 5 concrete totals < 5.
+        let mut i = 0u8;
+        while i < 5 {
+            let mut s = [0; CONFIG_LEN];
+            let mut sl = [ChunkSlot::default(); 3];
+            let mut r = ConfigReader::new(&mut s, &mut sl);
+            let f = [ACK, CONFIG_READ, 0, 0, i, 0, 1];
+            assert!(r.push(&f) == Err(super::ReadError::InvalidChunk));
+            assert!(r.completed().is_none());
+            assert!(r.push(&f) == Err(super::ReadError::Terminal));
+            i += 1;
+        }
     }
 
     #[kani::proof]
@@ -1549,4 +1739,292 @@ mod proofs {
         kani::cover!(payload == [0, 0xff]);
         kani::cover!(payload == [0xff, 0]);
     }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_config_reader_resume_iff_partial_invariant() {
+        const MAX_STAGING: usize = 8;
+        let mut staging_backing = [0u8; MAX_STAGING];
+        let staging_len: usize = kani::any();
+        kani::assume(staging_len <= MAX_STAGING);
+
+        let received_u16: u16 = kani::any();
+        let has_total: bool = kani::any();
+        let raw_total_u16: u16 = kani::any();
+        kani::assume(
+            usize::from(received_u16) <= MAX_STAGING + 2
+                && usize::from(raw_total_u16) <= MAX_STAGING + 2,
+        );
+        let received = usize::from(received_u16);
+        let total_nz = if has_total {
+            core::num::NonZeroU16::new(raw_total_u16)
+        } else {
+            None
+        };
+        let total = total_nz.map(|v| usize::from(v.get()));
+
+        let mut slots = [
+            ChunkSlot {
+                start: kani::any(),
+                len: kani::any(),
+            },
+            ChunkSlot {
+                start: kani::any(),
+                len: kani::any(),
+            },
+            ChunkSlot {
+                start: kani::any(),
+                len: kani::any(),
+            },
+        ];
+
+        // Check what partial_reader_invariant would say on the raw fields if constructed directly.
+        let expected_valid = {
+            let direct = ConfigReader {
+                staging: &mut staging_backing[..staging_len],
+                slots: &mut slots,
+                received,
+                total,
+                state: State::Receiving,
+            };
+            partial_reader_invariant(&direct)
+        };
+
+        let saved = super::ConfigReaderState {
+            received: received_u16,
+            total: total_nz,
+            state: State::Receiving,
+        };
+        let resumed = ConfigReader::resume(saved, &mut staging_backing[..staging_len], &mut slots);
+        match resumed {
+            Ok(reader) => {
+                assert!(expected_valid);
+                assert!(partial_reader_invariant(&reader));
+                kani::cover!(reader.total.is_some());
+                kani::cover!(reader.total.is_none() && reader.received > 0);
+            }
+            Err(_) => {
+                assert!(!expected_valid);
+                kani::cover!(true);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_config_reader_resume_malformed_snapshots() {
+        // 1. NoConfig rejects non-zero received, Some(total), or non-default slots.
+        let mut staging = [0u8; CONFIG_LEN];
+        let mut slots = [ChunkSlot::default(); 2];
+        assert!(ConfigReader::resume(
+            super::ConfigReaderState {
+                received: 0,
+                total: None,
+                state: State::NoConfig,
+            },
+            &mut staging,
+            &mut slots,
+        )
+        .is_ok());
+        assert_eq!(
+            ConfigReader::resume(
+                super::ConfigReaderState {
+                    received: 1,
+                    total: None,
+                    state: State::NoConfig,
+                },
+                &mut staging,
+                &mut slots,
+            )
+            .err(),
+            Some(super::ReadError::InvalidChunk)
+        );
+        slots[0] = ChunkSlot { start: 0, len: 1 };
+        assert_eq!(
+            ConfigReader::resume(
+                super::ConfigReaderState {
+                    received: 0,
+                    total: None,
+                    state: State::NoConfig,
+                },
+                &mut staging,
+                &mut slots,
+            )
+            .err(),
+            Some(super::ReadError::InvalidChunk)
+        );
+
+        // 2. Failed resumes cleanly and rejects further pushes as Terminal.
+        slots = [ChunkSlot::default(); 2];
+        let mut failed = ConfigReader::resume(
+            super::ConfigReaderState {
+                received: 0,
+                total: None,
+                state: State::Failed,
+            },
+            &mut staging,
+            &mut slots,
+        )
+        .unwrap();
+        assert_eq!(
+            failed.push(&CHUNK_ZERO_FRAME),
+            Err(super::ReadError::Terminal)
+        );
+
+        // 3. Complete rejects corrupted CRC and out-of-order slots.
+        staging = CONFIG;
+        staging[CONFIG_LEN - 1] ^= 1;
+        slots = [
+            ChunkSlot { start: 0, len: 4 },
+            ChunkSlot { start: 4, len: 1 },
+        ];
+        assert_eq!(
+            ConfigReader::resume(
+                super::ConfigReaderState {
+                    received: CONFIG_LEN as u16,
+                    total: core::num::NonZeroU16::new(CONFIG_LEN as u16),
+                    state: State::Complete,
+                },
+                &mut staging,
+                &mut slots,
+            )
+            .err(),
+            Some(super::ReadError::Config(
+                crate::config::ConfigError::InvalidCrc
+            ))
+        );
+        staging = CONFIG;
+        slots = [
+            ChunkSlot { start: 1, len: 4 },
+            ChunkSlot { start: 0, len: 1 },
+        ];
+        assert_eq!(
+            ConfigReader::resume(
+                super::ConfigReaderState {
+                    received: CONFIG_LEN as u16,
+                    total: core::num::NonZeroU16::new(CONFIG_LEN as u16),
+                    state: State::Complete,
+                },
+                &mut staging,
+                &mut slots,
+            )
+            .err(),
+            Some(super::ReadError::InvalidChunk)
+        );
+
+        // 4. Oversized slot.len > FIRST_DATA_LEN / NEXT_DATA_LEN is rejected on 256-byte staging.
+        let mut large_staging = [0u8; 256];
+        let mut large_slots = [
+            ChunkSlot {
+                start: 0,
+                len: (super::FIRST_DATA_LEN + 1) as u8,
+            },
+            ChunkSlot::default(),
+        ];
+        assert_eq!(
+            ConfigReader::resume(
+                super::ConfigReaderState {
+                    received: (super::FIRST_DATA_LEN + 1) as u16,
+                    total: core::num::NonZeroU16::new(256),
+                    state: State::Receiving,
+                },
+                &mut large_staging,
+                &mut large_slots,
+            )
+            .err(),
+            Some(super::ReadError::InvalidChunk)
+        );
+        kani::cover!(true);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_config_reader_resume_complete_and_noconfig() {
+        // Complete state resumes cleanly, publishes CONFIG, and rejects further pushes as Terminal.
+        let mut staging = CONFIG;
+        let mut slots = [
+            ChunkSlot {
+                start: 0,
+                len: FIRST_CHUNK_DATA_LEN as u8,
+            },
+            ChunkSlot {
+                start: FIRST_CHUNK_DATA_LEN as u16,
+                len: 1,
+            },
+        ];
+        let mut complete = ConfigReader::resume(
+            super::ConfigReaderState {
+                received: CONFIG_LEN as u16,
+                total: core::num::NonZeroU16::new(CONFIG_LEN as u16),
+                state: State::Complete,
+            },
+            &mut staging,
+            &mut slots,
+        )
+        .unwrap();
+        assert_eq!(complete.completed(), Some(&CONFIG[..]));
+        assert_eq!(
+            complete.push(&CHUNK_ZERO_FRAME),
+            Err(super::ReadError::Terminal)
+        );
+
+        // NoConfig state resumes cleanly, publishes None, and rejects further pushes as Terminal.
+        let mut nc_staging = [0u8; CONFIG_LEN];
+        let mut nc_slots = [ChunkSlot::default(); 2];
+        let mut noconfig = ConfigReader::resume(
+            super::ConfigReaderState {
+                received: 0,
+                total: None,
+                state: State::NoConfig,
+            },
+            &mut nc_staging,
+            &mut nc_slots,
+        )
+        .unwrap();
+        assert_eq!(noconfig.completed(), None);
+        assert_eq!(
+            noconfig.push(&CHUNK_ZERO_FRAME),
+            Err(super::ReadError::Terminal)
+        );
+    }
+
+    macro_rules! pause_resume_two_chunk_proof {
+        ($harness:ident, $first_frame:ident, $first_mask:expr, $second_frame:ident) => {
+            #[kani::proof]
+            #[kani::unwind(12)]
+            fn $harness() {
+                let mut staging = [0u8; CONFIG_LEN];
+                let mut slots = [ChunkSlot::default(); 2];
+                let probe: usize = kani::any();
+                kani::assume(probe < CONFIG_LEN);
+
+                let r_state = {
+                    let mut reader = ConfigReader::new(&mut staging, &mut slots);
+                    assert_eq!(reader.push(&$first_frame), Ok(ReadProgress::Pending));
+                    assert!(reader_invariant(&reader, $first_mask, probe));
+                    reader.into_state()
+                };
+
+                let mut reader = ConfigReader::resume(r_state, &mut staging, &mut slots).unwrap();
+                assert!(reader_invariant(&reader, $first_mask, probe));
+                assert_eq!(reader.push(&$first_frame), Ok(ReadProgress::Duplicate));
+                assert_eq!(reader.push(&$second_frame), Ok(ReadProgress::Complete));
+                assert!(reader_invariant(&reader, 0b11, probe));
+                assert_eq!(reader.completed(), Some(&CONFIG[..]));
+            }
+        };
+    }
+
+    pause_resume_two_chunk_proof!(
+        proof_config_reader_pause_resume_forward,
+        CHUNK_ZERO_FRAME,
+        0b01,
+        CHUNK_ONE_FRAME
+    );
+    pause_resume_two_chunk_proof!(
+        proof_config_reader_pause_resume_reverse,
+        CHUNK_ONE_FRAME,
+        0b10,
+        CHUNK_ZERO_FRAME
+    );
 }

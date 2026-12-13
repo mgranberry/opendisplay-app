@@ -49,6 +49,14 @@ pub struct PipePanel {
     pub height: u16,
 }
 
+/// Slice-free snapshot of [`PipeSession`] state for pause/resume.
+pub struct PipeSessionState {
+    pipe: PipeTransfer,
+    operation: OperationId,
+    input_finished: bool,
+    terminal: bool,
+}
+
 /// A session operation which owns only Pipe bookkeeping. All frame bytes are caller-owned.
 ///
 /// The caller must retain each outstanding compressed payload, or reproduce it exactly,
@@ -61,6 +69,8 @@ pub struct PipeSession<'s, 'buffers> {
     pipe: PipeTransfer,
     operation: OperationId,
     input_finished: bool,
+    terminal: bool,
+    paused: bool,
 }
 
 impl<'buffers> Session<'buffers> {
@@ -112,7 +122,50 @@ impl<'buffers> Session<'buffers> {
             pipe,
             operation,
             input_finished: false,
+            terminal: false,
+            paused: false,
         })
+    }
+}
+
+impl<'s, 'buffers> PipeSession<'s, 'buffers> {
+    /// Resume a [`PipeSession`] from a previously paused [`PipeSessionState`].
+    pub fn resume(
+        session: &'s mut Session<'buffers>,
+        state: PipeSessionState,
+    ) -> Result<Self, StartError> {
+        if !session.matches_resumed_operation(state.operation, state.terminal) {
+            return Err(StartError::Busy);
+        }
+        Ok(Self {
+            session,
+            pipe: state.pipe,
+            operation: state.operation,
+            input_finished: state.input_finished,
+            terminal: state.terminal,
+            paused: false,
+        })
+    }
+
+    /// Pause this [`PipeSession`] without aborting the underlying operation.
+    pub fn pause(mut self) -> PipeSessionState {
+        self.paused = true;
+        PipeSessionState {
+            pipe: core::mem::take(&mut self.pipe),
+            operation: self.operation,
+            input_finished: self.input_finished,
+            terminal: self.terminal,
+        }
+    }
+
+    /// Extend the underlying session's deadline monotonically on accepted progress.
+    pub fn extend_deadline(&mut self, now: Ms, new_deadline: Ms) -> Result<(), StartError> {
+        self.session.extend_deadline(now, new_deadline)
+    }
+
+    /// Set the underlying session's deadline for an explicit phase transition.
+    pub fn set_deadline(&mut self, now: Ms, new_deadline: Ms) -> Result<(), StartError> {
+        self.session.set_deadline(now, new_deadline)
     }
 }
 
@@ -124,7 +177,11 @@ impl PipeSession<'_, '_> {
         &self.pipe
     }
     pub fn poll(&mut self, now: Ms) -> PollResult<'_> {
-        self.session.poll(now)
+        let result = self.session.poll(now);
+        if matches!(result, PollResult::Idle | PollResult::Complete { .. }) {
+            self.terminal = true;
+        }
+        result
     }
 
     /// Route a transport event. START, DATA, END and refresh responses share one operation ID.
@@ -134,12 +191,14 @@ impl PipeSession<'_, '_> {
         now: Ms,
         event: TransportEvent<'_>,
     ) -> Result<PipeSessionEvent, PipeSessionError> {
+        if operation != self.operation {
+            return Ok(PipeSessionEvent::Ignored);
+        }
         let frame = match event {
             TransportEvent::Notification(frame) => Some(frame),
             _ => None,
         };
-        if operation == self.operation
-            && self.pipe.accepts_automatic_end()
+        if self.pipe.accepts_automatic_end()
             && frame == Some(&[wire::RESP_ACK as u8, wire::CMD_PIPE_WRITE_END as u8][..])
         {
             self.session.expect(
@@ -148,7 +207,11 @@ impl PipeSession<'_, '_> {
                 SessionPhase::PipeEnd,
             );
         }
-        match self.session.on_event(operation, now, event) {
+        let event_result = self.session.on_event(operation, now, event);
+        if self.session.is_terminal_for(self.operation) {
+            self.terminal = true;
+        }
+        match event_result {
             EventResult::Applied => Ok(PipeSessionEvent::Applied),
             EventResult::Ignored => Ok(PipeSessionEvent::Ignored),
             EventResult::Rejected(error) => Ok(PipeSessionEvent::Rejected(error)),
@@ -160,6 +223,7 @@ impl PipeSession<'_, '_> {
                     Ok(result) => result,
                     Err(error) => {
                         self.session.abort(self.operation);
+                        self.terminal = true;
                         return Err(error.into());
                     }
                 };
@@ -172,6 +236,7 @@ impl PipeSession<'_, '_> {
                     );
                 } else if matches!(result, PipeEvent::Complete { .. }) {
                     self.session.finish(self.operation);
+                    self.terminal = true;
                 }
                 Ok(PipeSessionEvent::Pipe(result))
             }
@@ -214,6 +279,7 @@ impl PipeSession<'_, '_> {
                     PipeError::Sack(crate::sack::SackError::RetryBudgetExceeded)
                 ) {
                     self.session.abort(self.operation);
+                    self.terminal = true;
                 }
                 Err(error.into())
             }
@@ -278,12 +344,96 @@ impl PipeSession<'_, '_> {
     }
 
     pub fn abort(&mut self) -> bool {
-        self.session.abort(self.operation)
+        let aborted = self.session.abort(self.operation);
+        self.terminal = true;
+        aborted
     }
 }
 
 impl Drop for PipeSession<'_, '_> {
     fn drop(&mut self) {
-        self.session.abort(self.operation);
+        if !self.paused && !self.terminal {
+            self.session.abort(self.operation);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{PipeSession, PipeSessionEvent};
+    use crate::pipe::PipeStartConfig;
+    use crate::session::{Outcome, PollResult, Session, StartError, TransportEvent};
+
+    // Pinned 12-byte Pipe START wire frame: opcode(2 BE), version(1), flags(1), req_window(1),
+    // req_ack_every(1), client_max_frame(2 LE), total_size(4 LE).
+    const EXPECTED_PIPE_START: [u8; 12] = [
+        0x00, 0x80, // CMD_PIPE_WRITE_START (128)
+        0x01, // PIPE_VERSION = 1
+        0x00, // flags = 0
+        0x01, // req_window = 1
+        0x01, // req_ack_every = 1
+        0x20, 0x00, // client_max_frame = 32 LE
+        0x04, 0x00, 0x00, 0x00, // total_size = 4 LE
+    ];
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_pipe_session_pause_resume_and_drop_abort() {
+        let mut tx = [0u8; 32];
+        let mut reply = [0u8; 32];
+        let mut scratch = [0u8; 32];
+        let cfg = PipeStartConfig {
+            flags: 0,
+            total_size: 4,
+            client_max_frame: 32,
+            req_window: 1,
+            req_ack_every: 1,
+            partial: None,
+        };
+
+        let mut session = Session::new(&mut tx, &mut reply);
+        let pipe = session.start_pipe(cfg, None, &mut scratch, 0, 100).unwrap();
+        let op = pipe.operation();
+
+        // Pausing must NOT abort the underlying session.
+        let paused = pipe.pause();
+        assert_eq!(session.active_operation(), Some(op));
+
+        // Resuming and stepping through transmit + Sent matches pinned wire bytes and exact Applied result.
+        let mut resumed = PipeSession::resume(&mut session, paused).unwrap();
+        assert_eq!(
+            resumed.poll(0),
+            PollResult::Transmit {
+                operation: op,
+                frame: &EXPECTED_PIPE_START,
+            }
+        );
+        assert_eq!(
+            resumed.on_event(op, 0, TransportEvent::Sent),
+            Ok(PipeSessionEvent::Applied)
+        );
+
+        // Dropping a live PipeSession aborts the underlying session exactly once (next poll is Idle).
+        drop(resumed);
+        assert_eq!(
+            session.poll(10),
+            PollResult::Complete {
+                operation: op,
+                outcome: Outcome::Aborted,
+            }
+        );
+        assert_eq!(session.poll(10), PollResult::Idle);
+
+        // Resuming a non-terminal state against an idle session fails with Busy.
+        let mut session2 = Session::new(&mut tx, &mut reply);
+        let pipe2 = session2
+            .start_pipe(cfg, None, &mut scratch, 0, 100)
+            .unwrap();
+        let paused2 = pipe2.pause();
+        let mut idle_session = Session::new(&mut tx, &mut reply);
+        assert_eq!(
+            PipeSession::resume(&mut idle_session, paused2).err(),
+            Some(StartError::Busy)
+        );
     }
 }
