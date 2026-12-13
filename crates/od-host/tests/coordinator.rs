@@ -78,7 +78,7 @@ fn upload_spec(bytes: Vec<u8>, require_auth: bool) -> UploadImageSpec {
         height: 8,
         want_partial: false,
         partial_rect: None,
-        new_etag: Some(0x1234_5678),
+        new_etag: None,
         refresh_mode: UploadRefreshMode::Full,
         prefer_compression: true,
         require_auth,
@@ -341,7 +341,10 @@ fn ac2_pipe_decompressed_total_size_le_sack_and_direct_compression_refusal() {
             CallerPermissions::default(),
             dev,
             RouteSelection::Automatic,
-            JobSpec::UploadImage(upload_spec(raw_image.clone(), false)),
+            JobSpec::UploadImage(UploadImageSpec {
+                new_etag: Some(0x1234_5678),
+                ..upload_spec(raw_image.clone(), false)
+            }),
         )
         .unwrap();
 
@@ -3024,7 +3027,10 @@ fn ac4_reused_handle_stale_sack_end_ack_and_refresh_during_matching_stages() {
             CallerPermissions::default(),
             dev,
             RouteSelection::Automatic,
-            JobSpec::UploadImage(upload_spec(vec![0x77; 16], false)),
+            JobSpec::UploadImage(UploadImageSpec {
+                new_etag: Some(0x1234_5678),
+                ..upload_spec(vec![0x77; 16], false)
+            }),
         )
         .unwrap();
     let eff = coord.poll(4, &mut auth);
@@ -4615,7 +4621,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             supports_pipe: true,
             supports_compression: true,
             supports_partial: true,
-            is_1bpp: false,
+            is_1bpp: true,
         },
     );
     let j_partial = coord
@@ -6803,7 +6809,10 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 CallerPermissions::default(),
                 dev_b,
                 RouteSelection::Automatic,
-                JobSpec::UploadImage(upload_spec(vec![0x77; 16], false)),
+                JobSpec::UploadImage(UploadImageSpec {
+                    new_etag: Some(0x1234_5678),
+                    ..upload_spec(vec![0x77; 16], false)
+                }),
             )
             .unwrap();
 
@@ -10054,7 +10063,10 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 CallerPermissions::default(),
                 dev,
                 RouteSelection::Automatic,
-                JobSpec::UploadImage(upload_spec(vec![0x77; 16], false)),
+                JobSpec::UploadImage(UploadImageSpec {
+                    new_etag: Some(0x1234_5678),
+                    ..upload_spec(vec![0x77; 16], false)
+                }),
             )
             .unwrap();
         let eff = coord.poll(0, &mut auth);

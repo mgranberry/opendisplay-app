@@ -559,6 +559,7 @@ pub(crate) struct DeviceState {
     pub hw_confirmed_routes: HashSet<RouteId>,
     pub transfer_caps: TransferCapabilities,
     pub drive_caps: Option<DriveModeCapabilities>,
+    pub supports_fast_refresh: Option<bool>,
     pub partial_state: PartialState,
     pub needs_config_reconciliation: bool,
     pub needs_display_baseline: bool,
@@ -585,6 +586,7 @@ impl DeviceState {
             hw_confirmed_routes: HashSet::new(),
             transfer_caps: DEFAULT_TRANSFER_CAPS,
             drive_caps: None,
+            supports_fast_refresh: None,
             partial_state,
             needs_config_reconciliation,
             needs_display_baseline,
@@ -593,6 +595,15 @@ impl DeviceState {
             active: None,
             queue: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn supports_fast_refresh_effective(&self) -> bool {
+        self.supports_fast_refresh.unwrap_or_else(|| {
+            self.drive_caps.as_ref().map_or(
+                self.transfer_caps.supports_partial && self.transfer_caps.is_1bpp,
+                |dc| dc.supports_mode(od_proto::drive_modes::DriveModeKind::FastMono),
+            )
+        })
     }
 
     pub(crate) fn is_route_staged(&self, route_id: RouteId) -> bool {

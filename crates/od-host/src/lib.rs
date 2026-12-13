@@ -4,4 +4,5 @@
 pub mod coordinator;
 pub mod raw_deflate;
 pub mod shadow;
+pub mod update;
 pub mod zlib;

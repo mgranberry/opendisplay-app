@@ -38,6 +38,10 @@ use std::collections::BTreeMap;
 
 use od_proto::direct::TransferCapabilities;
 use od_proto::drive_modes::InvalidationReason;
+use od_proto::upload_policy::{
+    plan_upload, CompressionPolicy, UpdateKind, UploadBaseline, UploadPath, UploadPolicyError,
+    UploadPolicyRequest,
+};
 
 use cache::{CacheLookup, ProgressBroker, ResultCache};
 use driver::{
@@ -56,8 +60,8 @@ use types::{
     ConnectionGeneration, ConnectionHandle, CoordinatorConfig, CoordinatorSnapshot, DeviceId,
     DrainToken, FailureReason, JobId, JobProgress, JobResult, JobSpec, ProgressUnits, RejectReason,
     ResultLookup, ResumeStepError, RouteId, RouteKind, RouteSelection, RouteSnapshot,
-    SnapshotRevision, StepResult, SubscribeError, SubscriptionId, TerminalOutcome, WriteId,
-    DEFAULT_ROUTE_MAX_PAYLOAD,
+    SnapshotRevision, StepResult, SubscribeError, SubscriptionId, TerminalOutcome,
+    UploadRefreshMode, WriteId, DEFAULT_ROUTE_MAX_PAYLOAD,
 };
 pub use types::{CoordinatorEffect, CoordinatorEvent};
 
@@ -260,6 +264,51 @@ impl<S: Storage> Coordinator<S> {
             self.bump_revision();
         }
         self.check_invariants_if_debug();
+    }
+
+    pub fn set_fast_refresh_supported(&mut self, device_id: DeviceId, supported: bool) {
+        if let Some(dev) = self.devices.get_mut(&device_id) {
+            dev.supports_fast_refresh = Some(supported);
+            self.bump_revision();
+        }
+        self.check_invariants_if_debug();
+    }
+
+    pub fn supports_fast_refresh(&self, device_id: DeviceId) -> bool {
+        self.devices
+            .get(&device_id)
+            .is_some_and(DeviceState::supports_fast_refresh_effective)
+    }
+
+    pub fn transfer_capabilities(&self, device_id: DeviceId) -> Option<TransferCapabilities> {
+        self.devices.get(&device_id).map(|dev| dev.transfer_caps)
+    }
+
+    pub fn partial_state(
+        &self,
+        device_id: DeviceId,
+    ) -> Option<od_proto::drive_modes::PartialState> {
+        self.devices.get(&device_id).map(|dev| dev.partial_state)
+    }
+
+    pub fn max_route_payload(&self, device_id: DeviceId) -> Option<usize> {
+        self.selected_route_payload(device_id)
+    }
+
+    pub fn selected_route_payload(&self, device_id: DeviceId) -> Option<usize> {
+        self.devices.get(&device_id).map(|dev| {
+            let active_route = match dev.link {
+                LinkState::Connecting { route_id, .. }
+                | LinkState::Connected { route_id, .. }
+                | LinkState::CleaningUp { route_id, .. } => Some(route_id),
+                LinkState::Disconnected => None,
+            };
+            active_route
+                .and_then(|rid| dev.routes.iter().find(|r| r.route_id == rid))
+                .or_else(|| dev.routes.iter().find(|r| r.verified))
+                .or_else(|| dev.routes.first())
+                .map_or(DEFAULT_ROUTE_MAX_PAYLOAD, |r| r.capabilities.max_payload)
+        })
     }
 
     pub fn subscribe_progress(
@@ -1523,6 +1572,7 @@ impl<S: Storage> Coordinator<S> {
             let Some(dev) = self.devices.get_mut(&device_id) else {
                 break 'step Action::NotConnected;
             };
+            let supports_fast_refresh = dev.supports_fast_refresh_effective();
             let Some(active) = dev.active.as_mut() else {
                 break 'step Action::NotConnected;
             };
@@ -1593,33 +1643,73 @@ impl<S: Storage> Coordinator<S> {
                     }
                 }
                 CompoundStep::UploadImage(spec) => {
-                    let drv_res = if transfer_caps.supports_pipe {
-                        PipeUploadDriver::start(
-                            now_ms,
-                            self.config.upload_inactivity_timeout_ms,
-                            self.config.refresh_timeout_ms,
-                            self.config.pipe_ack_retry_timeout_ms,
-                            self.config.max_pending_early_notifications,
-                            self.config.pipe_req_window,
-                            self.config.pipe_req_ack_every,
-                            max_payload,
-                            transfer_caps,
-                            &partial_state,
-                            spec,
-                        )
-                        .map(|d| DriverStep::PipeUpload(Box::new(d)))
+                    let kind = if spec.want_partial {
+                        UpdateKind::Partial
                     } else {
-                        DirectUploadDriver::start(
-                            now_ms,
-                            self.config.upload_inactivity_timeout_ms,
-                            self.config.refresh_timeout_ms,
-                            self.config.max_pending_early_notifications,
-                            max_payload,
-                            transfer_caps,
-                            &partial_state,
-                            spec,
-                        )
-                        .map(|d| DriverStep::DirectUpload(Box::new(d)))
+                        match spec.refresh_mode {
+                            UploadRefreshMode::Full => UpdateKind::Full,
+                            UploadRefreshMode::Fast => UpdateKind::Fast,
+                            UploadRefreshMode::Partial => UpdateKind::Partial,
+                        }
+                    };
+                    let baseline = partial_state
+                        .displayed_etag()
+                        .map_or(UploadBaseline::None, |etag| UploadBaseline::Verified {
+                            etag,
+                        });
+                    let policy_req = UploadPolicyRequest {
+                        kind,
+                        width: spec.width,
+                        height: spec.height,
+                        partial_rect: spec.partial_rect,
+                        baseline,
+                        need_committed_etag: spec.new_etag.is_some() || spec.want_partial,
+                        supports_fast_refresh,
+                        compression: if spec.prefer_compression {
+                            CompressionPolicy::Auto
+                        } else {
+                            CompressionPolicy::ForceUncompressed
+                        },
+                        max_payload,
+                        security: spec.security,
+                        require_auth: spec.require_auth,
+                    };
+                    let drv_res = match plan_upload(&transfer_caps, &policy_req) {
+                        Err(UploadPolicyError::MissingBaseline) => Err(FailureReason::StaleEtag),
+                        Err(e) => Err(FailureReason::Protocol(format!(
+                            "upload policy rejected request: {e:?}"
+                        ))),
+                        Ok(plan) => {
+                            spec.prefer_compression = plan.encoding
+                                == od_proto::upload_policy::UploadEncoding::Compressed;
+                            match plan.path {
+                                UploadPath::Pipe => PipeUploadDriver::start(
+                                    now_ms,
+                                    self.config.upload_inactivity_timeout_ms,
+                                    self.config.refresh_timeout_ms,
+                                    self.config.pipe_ack_retry_timeout_ms,
+                                    self.config.max_pending_early_notifications,
+                                    self.config.pipe_req_window,
+                                    self.config.pipe_req_ack_every,
+                                    max_payload,
+                                    transfer_caps,
+                                    &partial_state,
+                                    spec,
+                                )
+                                .map(|d| DriverStep::PipeUpload(Box::new(d))),
+                                UploadPath::Direct => DirectUploadDriver::start(
+                                    now_ms,
+                                    self.config.upload_inactivity_timeout_ms,
+                                    self.config.refresh_timeout_ms,
+                                    self.config.max_pending_early_notifications,
+                                    max_payload,
+                                    transfer_caps,
+                                    &partial_state,
+                                    spec,
+                                )
+                                .map(|d| DriverStep::DirectUpload(Box::new(d))),
+                            }
+                        }
                     };
                     match drv_res {
                         Ok(drv) => {
