@@ -104,6 +104,7 @@ pub struct DeviceCore<const CAPACITY: usize> {
     display: DisplayConfiguration,
     expected: usize,
     frame: [u8; CAPACITY],
+    committed: [u8; CAPACITY],
     received: usize,
     writing: bool,
 }
@@ -120,6 +121,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             display,
             expected,
             frame: [0; CAPACITY],
+            committed: [0; CAPACITY],
             received: 0,
             writing: false,
         })
@@ -155,6 +157,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             wire::CMD_DIRECT_WRITE_END
                 if self.writing && payload.is_empty() && self.received == self.expected =>
             {
+                self.committed[..self.expected].copy_from_slice(&self.frame[..self.expected]);
                 self.writing = false;
                 status = wire::RESP_ACK as u8;
                 image_complete = true;
@@ -168,7 +171,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
     }
 
     pub fn image(&self) -> &[u8] {
-        &self.frame[..self.expected]
+        &self.committed[..self.expected]
     }
 
     /// Render a packed one-bit frame as row-major palette indices for the
@@ -184,7 +187,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         for y in 0..usize::from(self.display.height) {
             for x in 0..usize::from(self.display.width) {
                 output[y * usize::from(self.display.width) + x] =
-                    (self.frame[y * row_bytes + x / 8] >> (7 - x % 8)) & 1;
+                    (self.committed[y * row_bytes + x / 8] >> (7 - x % 8)) & 1;
             }
         }
         Ok(pixel_count)
@@ -261,18 +264,26 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         Ok(result)
     }
 
+    /// Discard an owner's incomplete upload while preserving the committed image.
+    /// Returns whether this connection owned an upload.
+    pub fn abort_upload(&mut self, generation: u32) -> bool {
+        if self.owner != Some(generation) {
+            return false;
+        }
+        self.core.writing = false;
+        self.core.received = 0;
+        self.owner = None;
+        true
+    }
+
     pub fn disconnect(&mut self, generation: u32) {
+        self.abort_upload(generation);
         if let Some(slot) = self
             .connections
             .iter_mut()
             .find(|slot| **slot == Some(generation))
         {
             *slot = None;
-        }
-        if self.owner == Some(generation) {
-            self.core.writing = false;
-            self.core.received = 0;
-            self.owner = None;
         }
     }
 
@@ -430,6 +441,33 @@ mod tests {
             device.on_request(5, &start),
             Err(DeviceError::RetiredConnection)
         );
+    }
+
+    #[test]
+    fn interrupted_upload_preserves_committed_image() {
+        let mut device = SharedDevice::<6>::new(DISPLAY).unwrap();
+        let a = device.connect().unwrap();
+        let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
+        let data = wire::CMD_DIRECT_WRITE_DATA as u8;
+        let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
+        device.on_request(a, &start).unwrap();
+        device.on_request(a, &[0, data, 1, 2, 3, 4, 5, 6]).unwrap();
+        assert!(device.on_request(a, &end).unwrap().image_complete);
+        device.on_request(a, &start).unwrap();
+        device.on_request(a, &[0, data, 9, 8, 7]).unwrap();
+        assert_eq!(device.image(), &[1, 2, 3, 4, 5, 6]);
+        let other = device.connect().unwrap();
+        assert!(!device.abort_upload(other));
+        assert!(device.abort_upload(a));
+        assert!(!device.abort_upload(a));
+        assert_eq!(device.image(), &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            device.on_request(other, &start).unwrap().response[0],
+            wire::RESP_ACK as u8
+        );
+        device.disconnect(other);
+        device.disconnect(a);
+        assert_eq!(device.image(), &[1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

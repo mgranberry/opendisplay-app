@@ -4,6 +4,8 @@
 
 use core::cell::RefCell;
 use embassy_futures::join::join;
+use embassy_futures::select::{select, Either};
+use embassy_time::{Duration, Instant, Timer};
 use od_device::{
     DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, SharedDevice,
 };
@@ -15,6 +17,8 @@ pub use trouble_host::prelude::{Controller, DefaultPacketPool, ExternalControlle
 const MAX_CONNECTIONS: usize = 1;
 const MAX_BONDS: usize = 2;
 const CHARACTERISTIC_CAPACITY: usize = 244;
+/// Maximum interval without an accepted upload command or completed image.
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[gatt_server]
 struct Server {
@@ -110,11 +114,24 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
 {
     let command_handle = command.handle;
     let Ok(client) = Client::connect(device) else {
+        connection.raw().disconnect();
         return;
     };
     let mut pixels = [0; PIXELS];
+    let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
-        match connection.next().await {
+        if Instant::now() >= deadline {
+            connection.raw().disconnect();
+            break;
+        }
+        let event = match select(connection.next(), Timer::at(deadline)).await {
+            Either::First(event) => event,
+            Either::Second(()) => {
+                connection.raw().disconnect();
+                break;
+            }
+        };
+        match event {
             GattConnectionEvent::Disconnected { .. } => break,
             GattConnectionEvent::Gatt {
                 event: GattEvent::Write(event),
@@ -130,17 +147,36 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
                     }
                 });
                 if let Ok(reply) = event.accept_unprocessed() {
-                    reply.send().await;
+                    if matches!(
+                        select(reply.send(), Timer::at(deadline)).await,
+                        Either::Second(())
+                    ) {
+                        connection.raw().disconnect();
+                        break;
+                    }
                 }
                 let mut complete = false;
                 if let Some(packet) = packet {
                     if let Ok(result) = client.process_packet(packet) {
                         response = result.response;
                         complete = result.image_complete;
+                        if response[0] == wire::RESP_ACK as u8 {
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                        }
                     }
                 }
-                if has_command {
-                    let _ = command.notify_raw(&connection, &response, false).await;
+                if has_command
+                    && !matches!(
+                        select(
+                            command.notify_raw(&connection, &response, false),
+                            Timer::at(deadline)
+                        )
+                        .await,
+                        Either::First(Ok(()))
+                    )
+                {
+                    connection.raw().disconnect();
+                    break;
                 }
                 if complete {
                     {
@@ -148,21 +184,32 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize, const PIXELS: 
                         let count = device.render_mono(&mut pixels).unwrap();
                         logger.image_received(device.image(), &pixels[..count], display);
                     }
-                    let _ = command
-                        .notify_raw(
-                            &connection,
-                            &[
-                                wire::RESP_ACK as u8,
-                                wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-                            ],
-                            false,
-                        )
-                        .await;
+                    let refresh = command.notify_raw(
+                        &connection,
+                        &[
+                            wire::RESP_ACK as u8,
+                            wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                        ],
+                        false,
+                    );
+                    if !matches!(
+                        select(refresh, Timer::at(deadline)).await,
+                        Either::First(Ok(()))
+                    ) {
+                        connection.raw().disconnect();
+                        break;
+                    }
                 }
             }
             GattConnectionEvent::Gatt { event } => {
                 if let Ok(reply) = event.accept() {
-                    reply.send().await;
+                    if matches!(
+                        select(reply.send(), Timer::at(deadline)).await,
+                        Either::Second(())
+                    ) {
+                        connection.raw().disconnect();
+                        break;
+                    }
                 }
             }
             _ => {}

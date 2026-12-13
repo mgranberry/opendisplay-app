@@ -1471,6 +1471,7 @@ name = "od-device-ble"
 version = "0.1.0"
 dependencies = [
  "embassy-futures",
+ "embassy-time",
  "heapless",
  "od-device",
  "od-proto",
