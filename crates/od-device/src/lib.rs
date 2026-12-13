@@ -133,7 +133,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         let mut status = wire::RESP_NACK as u8;
         let mut image_complete = false;
         match u32::from(command) {
-            wire::CMD_DIRECT_WRITE_START if payload.is_empty() => {
+            wire::CMD_DIRECT_WRITE_START if payload.is_empty() && !self.writing => {
                 self.received = 0;
                 self.writing = true;
                 status = wire::RESP_ACK as u8;
@@ -147,8 +147,6 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                     self.frame[self.received..end].copy_from_slice(payload);
                     self.received = end;
                     status = wire::RESP_ACK as u8;
-                } else {
-                    self.writing = false;
                 }
             }
             wire::CMD_DIRECT_WRITE_END
@@ -158,7 +156,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 status = wire::RESP_ACK as u8;
                 image_complete = true;
             }
-            _ => self.writing = false,
+            _ => {}
         }
         Ok(DeviceReply {
             response: [status, command],
@@ -187,6 +185,65 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             }
         }
         Ok(pixel_count)
+    }
+}
+
+/// Routes multiple transport connections to one display receiver.
+///
+/// Each live connection must receive a distinct generation from the transport.
+/// The owner is released explicitly on disconnect or after a complete upload.
+pub struct SharedDevice<const CAPACITY: usize> {
+    core: DeviceCore<CAPACITY>,
+    owner: Option<u32>,
+}
+
+impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
+    pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
+        Ok(Self {
+            core: DeviceCore::new(display)?,
+            owner: None,
+        })
+    }
+
+    pub fn on_request(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+    ) -> Result<DeviceReply, DeviceError> {
+        let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Err(DeviceError::InvalidRequest);
+        }
+        if self.owner.is_some_and(|owner| owner != generation) {
+            return Ok(DeviceReply {
+                response: [wire::RESP_NACK as u8, command],
+                image_complete: false,
+            });
+        }
+        let result = self.core.on_request(request)?;
+        if self.owner.is_none()
+            && u32::from(command) == wire::CMD_DIRECT_WRITE_START
+            && result.response[0] == wire::RESP_ACK as u8
+        {
+            self.owner = Some(generation);
+        }
+        if result.image_complete {
+            self.owner = None;
+        }
+        Ok(result)
+    }
+
+    pub fn disconnect(&mut self, generation: u32) {
+        if self.owner == Some(generation) {
+            self.core.writing = false;
+            self.core.received = 0;
+            self.owner = None;
+        }
+    }
+
+    pub fn image(&self) -> &[u8] {
+        self.core.image()
     }
 }
 
@@ -232,6 +289,81 @@ mod tests {
         assert_eq!(core.render_mono(&mut pixels), Ok(27));
         assert_eq!(pixels[0..9], [0, 1, 0, 1, 0, 1, 0, 1, 0]);
         assert_eq!(pixels[9..18], [1; 9]);
+    }
+
+    #[test]
+    fn conflicting_commands_do_not_destroy_an_active_upload() {
+        let mut core = DeviceCore::<6>::new(DISPLAY).unwrap();
+        let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
+        let data = wire::CMD_DIRECT_WRITE_DATA as u8;
+        let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
+        assert_eq!(
+            core.on_request(&start).unwrap().response[0],
+            wire::RESP_ACK as u8
+        );
+        assert_eq!(
+            core.on_request(&[0, data, 1, 2, 3]).unwrap().response[0],
+            wire::RESP_ACK as u8
+        );
+        assert_eq!(
+            core.on_request(&start).unwrap().response[0],
+            wire::RESP_NACK as u8
+        );
+        assert_eq!(
+            core.on_request(&[0, data, 4, 5, 6, 7]).unwrap().response[0],
+            wire::RESP_NACK as u8
+        );
+        assert_eq!(
+            core.on_request(&[0, wire::CMD_LED_ACTIVATE as u8])
+                .unwrap()
+                .response[0],
+            wire::RESP_NACK as u8
+        );
+        assert_eq!(
+            core.on_request(&[0, data, 4, 5, 6]).unwrap().response[0],
+            wire::RESP_ACK as u8
+        );
+        assert!(core.on_request(&end).unwrap().image_complete);
+        assert_eq!(core.image(), &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn competing_connections_cannot_disrupt_the_owner() {
+        let mut device = SharedDevice::<6>::new(DISPLAY).unwrap();
+        let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
+        let data = wire::CMD_DIRECT_WRITE_DATA as u8;
+        let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
+        assert_eq!(
+            device.on_request(1, &start).unwrap().response[0],
+            wire::RESP_ACK as u8
+        );
+        device.on_request(1, &[0, data, 1, 2, 3]).unwrap();
+        assert_eq!(
+            device.on_request(2, &start).unwrap().response[0],
+            wire::RESP_NACK as u8
+        );
+        assert_eq!(
+            device.on_request(2, &[0, data, 9, 9, 9]).unwrap().response[0],
+            wire::RESP_NACK as u8
+        );
+        device.disconnect(2);
+        device.on_request(1, &[0, data, 4, 5, 6]).unwrap();
+        assert!(device.on_request(1, &end).unwrap().image_complete);
+        assert_eq!(device.image(), &[1, 2, 3, 4, 5, 6]);
+        device.on_request(1, &start).unwrap();
+        device.on_request(1, &[0, data, 9]).unwrap();
+        device.disconnect(1);
+        assert_eq!(
+            device.on_request(2, &start).unwrap().response[0],
+            wire::RESP_ACK as u8
+        );
+        assert_eq!(
+            device.on_request(1, &[0, data, 9]).unwrap().response[0],
+            wire::RESP_NACK as u8
+        );
+        device.on_request(2, &[0, data, 6, 5, 4, 3, 2, 1]).unwrap();
+        assert!(device.on_request(2, &end).unwrap().image_complete);
+        assert_eq!(device.image(), &[6, 5, 4, 3, 2, 1]);
     }
 
     #[test]

@@ -64,3 +64,9 @@ Delivered ACK fields, including the model-only logical origin, appear in
 `deliveredAck` for each notification transition. Reordered and locked commit
 witnesses exclude prior expiration and can be projected to an active client.
 The swapped-payload check reaches END with received bytes [91, 17].
+
+The additional `connections.qnt` is an abstract two-client ownership sketch.
+Run `npx --yes --package @informalsystems/quint@0.35.0 quint verify
+specs/connections.qnt --backend=tlc`. TLC explored 1,925 states with no
+invariant violation. It assumes generation filtering and ownership enforcement,
+and does not model the real BLE adapter, authentication, or image bytes.
