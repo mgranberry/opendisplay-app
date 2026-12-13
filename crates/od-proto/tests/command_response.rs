@@ -211,7 +211,7 @@ fn partial_start_reserved_flags_regression_and_state_preservation() {
     ];
     assert_eq!(
         CommandDecoder::decode(&reproduced),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(PartialNack::Flags))
     );
 
     // Exhaustively test all 256 flag values in both decoder and encoder.
@@ -245,7 +245,7 @@ fn partial_start_reserved_flags_regression_and_state_preservation() {
         } else {
             assert_eq!(
                 CommandDecoder::decode(&frame),
-                Err(CommandDecodeError::InvalidPartial)
+                Err(CommandDecodeError::InvalidPartialStart(PartialNack::Flags))
             );
             assert_eq!(
                 dt.start_partial(cfg, &[], &mut out),
@@ -568,49 +568,65 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
     bad_p[3..7].copy_from_slice(&0u32.to_be_bytes());
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::EtagMismatch
+        ))
     );
     let mut bad_p = pinned_partial;
     bad_p[7..11].copy_from_slice(&0u32.to_be_bytes());
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::EtagMismatch
+        ))
     );
     let mut bad_p = pinned_partial;
     bad_p[12] = 0x09; // x = 9
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectAlign
+        ))
     );
     let mut bad_p = pinned_partial;
     bad_p[16] = 0x09; // w = 9
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectAlign
+        ))
     );
     let mut bad_p = pinned_partial;
     bad_p[15..17].copy_from_slice(&0u16.to_be_bytes()); // w = 0
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectOob
+        ))
     );
     let mut bad_p = pinned_partial;
     bad_p[17..19].copy_from_slice(&0u16.to_be_bytes()); // h = 0
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectOob
+        ))
     );
     let mut bad_p = pinned_partial;
     bad_p[11..13].copy_from_slice(&0xfff8u16.to_be_bytes()); // x + w > u16::MAX
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectOob
+        ))
     );
     let mut bad_p = pinned_partial;
     bad_p[13..15].copy_from_slice(&0xfff8u16.to_be_bytes()); // y + h > u16::MAX
     assert_eq!(
         CommandDecoder::decode(&bad_p),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectOob
+        ))
     );
 
     // Direct DATA & END.
@@ -623,7 +639,7 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
         Err(CommandDecodeError::InvalidPayload)
     );
     let mut oversized_ddata = vec![0x00, 0x71];
-    oversized_ddata.extend_from_slice(&[0xaa; 231]); // max plaintext data = 230
+    oversized_ddata.extend_from_slice(&[0xaa; 255]); // max BLE direct data = 254 (OD_BLE_MAX_FRAME - 2)
     assert_eq!(
         CommandDecoder::decode(&oversized_ddata),
         Err(CommandDecodeError::InvalidPayload)

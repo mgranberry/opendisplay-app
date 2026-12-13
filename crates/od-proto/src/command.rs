@@ -1,7 +1,7 @@
 //! Checked decoding of plaintext host-to-device command frames.
 
 use crate::direct::{
-    partial_flags_valid, DirectRefreshMode, DirectSecurity, PartialStartConfig,
+    partial_flags_valid, DirectRefreshMode, PartialNack, PartialStartConfig,
     PARTIAL_PIXEL_ALIGNMENT,
 };
 use crate::generated::wire_constants as wire;
@@ -11,6 +11,7 @@ use crate::wire::{BufferTooShort, WireReader};
 
 const PIPE_MAX_DATA_PAYLOAD: usize =
     (wire::PIPE_MAX_FRAME as usize) - (wire::PIPE_FRAME_OVERHEAD as usize);
+const DIRECT_MAX_DATA_PAYLOAD: usize = (wire::OD_BLE_MAX_FRAME as usize) - size_of::<u16>();
 const CONFIG_WRITE_FIRST_HEADER_LEN: usize = size_of::<u16>();
 
 /// Error returned when decoding a host-to-device command frame.
@@ -21,6 +22,7 @@ pub enum CommandDecodeError {
     UnknownOpcode,
     InvalidConfig,
     InvalidPartial,
+    InvalidPartialStart(PartialNack),
     InvalidRefreshMode,
     InvalidPayload,
 }
@@ -121,7 +123,7 @@ impl CommandDecoder {
             wire::CMD_PARTIAL_WRITE_START => decode_partial_start(&mut reader),
             wire::CMD_DIRECT_WRITE_DATA => {
                 let data = reader.remaining();
-                if data.is_empty() || data.len() > DirectSecurity::Plaintext.max_data_payload() {
+                if data.is_empty() || data.len() > DIRECT_MAX_DATA_PAYLOAD {
                     return Err(CommandDecodeError::InvalidPayload);
                 }
                 Ok(Command::DirectWriteData(data))
@@ -215,17 +217,27 @@ fn decode_partial_start<'a>(
     let y = reader.u16_be()?;
     let w = reader.u16_be()?;
     let h = reader.u16_be()?;
-    if !partial_flags_valid(flags)
-        || old_etag == 0
-        || new_etag == 0
-        || w == 0
+    if !partial_flags_valid(flags) {
+        return Err(CommandDecodeError::InvalidPartialStart(PartialNack::Flags));
+    }
+    if old_etag == 0 || new_etag == 0 {
+        return Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::EtagMismatch,
+        ));
+    }
+    if w == 0
         || h == 0
-        || !x.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT)
-        || !w.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT)
         || u32::from(x) + u32::from(w) > u32::from(u16::MAX)
         || u32::from(y) + u32::from(h) > u32::from(u16::MAX)
     {
-        return Err(CommandDecodeError::InvalidPartial);
+        return Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectOob,
+        ));
+    }
+    if !x.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT) || !w.is_multiple_of(PARTIAL_PIXEL_ALIGNMENT) {
+        return Err(CommandDecodeError::InvalidPartialStart(
+            PartialNack::RectAlign,
+        ));
     }
     Ok(Command::PartialWriteStart {
         config: PartialStartConfig {
@@ -356,7 +368,9 @@ fn parse_pipe_refresh_mode(value: u8) -> Result<PipeRefreshMode, CommandDecodeEr
 #[cfg(kani)]
 mod kani_proofs {
     use super::{Command, CommandDecodeError, CommandDecoder, DirectEnd};
-    use crate::direct::{DirectError, DirectRefreshMode, DirectTransfer, PartialStartConfig};
+    use crate::direct::{
+        DirectError, DirectRefreshMode, DirectTransfer, PartialNack, PartialStartConfig,
+    };
     use crate::generated::wire_constants as wire;
     use crate::pipe::{PipeRefreshMode, PipeStartConfig, PipeTransfer};
 
@@ -563,7 +577,7 @@ mod kani_proofs {
             assert_eq!(out, [0xA5u8; 24]);
             assert_eq!(
                 CommandDecoder::decode(&wire_frame),
-                Err(CommandDecodeError::InvalidPartial)
+                Err(CommandDecodeError::InvalidPartialStart(PartialNack::Flags))
             );
             kani::cover!(flags == 0x02);
             kani::cover!((flags & 0x01) != 0 && flags > 0x01);

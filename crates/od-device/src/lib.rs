@@ -4,7 +4,12 @@
 //! controller bring-up, BLE event delivery, logging, interrupts and a display
 //! configuration; this crate owns the application state for a Direct upload.
 
-use od_proto::generated::wire_constants as wire;
+use od_proto::direct_receiver::{
+    DirectReceiveError, DirectReceiveEvent, DirectReceivePhase, DirectReceiver,
+    DirectReceiverConfig, NoInflater,
+};
+use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
+use od_proto::response::ResponseEncoder;
 
 /// Current client command frames carry a zero-valued leading envelope byte.
 /// This is the command envelope prefix, not the protocol major version.
@@ -40,12 +45,47 @@ pub enum DeviceError {
     RetiredConnection,
 }
 
+/// Maximum byte length of a synchronous device-to-host reply frame.
+pub const MAX_DEVICE_REPLY_LEN: usize = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceReply {
-    pub response: [u8; 2],
+    response: [u8; MAX_DEVICE_REPLY_LEN],
+    response_len: u8,
+    pub refresh_pending: bool,
     pub image_complete: bool,
     /// Offset of accepted DATA within the packed frame.
     pub data_offset: Option<usize>,
+}
+
+impl DeviceReply {
+    pub fn from_slice(
+        bytes: &[u8],
+        refresh_pending: bool,
+        image_complete: bool,
+        data_offset: Option<usize>,
+    ) -> Result<Self, DeviceError> {
+        if bytes.is_empty() || bytes.len() > MAX_DEVICE_REPLY_LEN {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let mut response = [0u8; MAX_DEVICE_REPLY_LEN];
+        response[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            response,
+            response_len: bytes.len() as u8,
+            refresh_pending,
+            image_complete,
+            data_offset,
+        })
+    }
+
+    pub fn response(&self) -> &[u8] {
+        &self.response[..usize::from(self.response_len)]
+    }
+
+    pub fn is_ack(&self) -> bool {
+        self.response().first() == Some(&(wire::RESP_ACK as u8))
+    }
 }
 
 /// Receives accepted packed DATA in wire order, in bounded transport chunks.
@@ -107,9 +147,7 @@ impl<const CAPACITY: usize> DeviceProtocol for DeviceCore<CAPACITY> {
 
 /// Direct image receiver state shared by all platform applications.
 pub struct DeviceCore<const CAPACITY: usize> {
-    expected: usize,
-    received: usize,
-    writing: bool,
+    receiver: DirectReceiver,
 }
 
 impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
@@ -120,55 +158,86 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         if expected > CAPACITY {
             return Err(DeviceError::FrameTooLarge);
         }
-        Ok(Self {
-            expected,
-            received: 0,
-            writing: false,
+        let expected_u32 = u32::try_from(expected).map_err(|_| DeviceError::FrameTooLarge)?;
+        let receiver = DirectReceiver::new(DirectReceiverConfig {
+            panel_width: display.width,
+            panel_height: display.height,
+            expected_frame_bytes: expected_u32,
+            supports_compression: false,
+            supports_partial: false,
+            is_1bpp: true,
+            initial_etag: None,
         })
+        .map_err(|_| DeviceError::UnsupportedDisplay)?;
+        Ok(Self { receiver })
     }
 
-    /// Consume one unencrypted v2 request payload and return its simulated
-    /// command response. The transport adapter owns notification delivery.
+    fn is_active(&self) -> bool {
+        matches!(
+            self.receiver.phase(),
+            DirectReceivePhase::Receiving | DirectReceivePhase::Refreshing
+        )
+    }
+
+    fn reset(&mut self) {
+        self.receiver.reset();
+    }
+
+    /// Consume one unencrypted v2 request payload and return its command reply.
+    /// The transport adapter owns notification delivery and triggers `complete_refresh`
+    /// when `reply.refresh_pending` is true.
     pub fn on_request(&mut self, request: &[u8]) -> Result<DeviceReply, DeviceError> {
-        let (&version, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
-        let (&command, payload) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
-        if version != CURRENT_COMMAND_ENVELOPE_PREFIX {
-            return Err(DeviceError::InvalidRequest);
-        }
-        let mut status = wire::RESP_NACK as u8;
-        let mut image_complete = false;
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        let mut inflater = NoInflater;
+        let outcome = self
+            .receiver
+            .handle_frame(request, &mut inflater, &mut reply_buf, |_, _| {
+                Ok::<(), ()>(())
+            })
+            .map_err(|err| match err {
+                DirectReceiveError::InvalidFrame
+                | DirectReceiveError::InvalidConfig
+                | DirectReceiveError::WrongPhase => DeviceError::InvalidRequest,
+                DirectReceiveError::BufferTooShort => DeviceError::FrameTooLarge,
+            })?;
+
+        let mut refresh_pending = false;
         let mut data_offset = None;
-        match u32::from(command) {
-            wire::CMD_DIRECT_WRITE_START if payload.is_empty() && !self.writing => {
-                self.received = 0;
-                self.writing = true;
-                status = wire::RESP_ACK as u8;
+        match outcome.event {
+            DirectReceiveEvent::DataWritten { offset, .. } => {
+                data_offset = usize::try_from(offset).ok();
             }
-            wire::CMD_DIRECT_WRITE_DATA if self.writing && !payload.is_empty() => {
-                if let Some(end) = self
-                    .received
-                    .checked_add(payload.len())
-                    .filter(|&n| n <= self.expected)
-                {
-                    data_offset = Some(self.received);
-                    self.received = end;
-                    status = wire::RESP_ACK as u8;
-                }
-            }
-            wire::CMD_DIRECT_WRITE_END
-                if self.writing && payload.is_empty() && self.received == self.expected =>
-            {
-                self.writing = false;
-                status = wire::RESP_ACK as u8;
-                image_complete = true;
+            DirectReceiveEvent::RefreshRequested { .. } => {
+                refresh_pending = true;
             }
             _ => {}
         }
-        Ok(DeviceReply {
-            response: [status, command],
-            image_complete,
+        if self.receiver.phase() == DirectReceivePhase::Failed {
+            self.receiver.reset();
+        }
+
+        DeviceReply::from_slice(
+            &reply_buf[..outcome.reply_len],
+            refresh_pending,
+            false,
             data_offset,
-        })
+        )
+    }
+
+    /// Complete the pending display refresh and return the receiver to `Idle`.
+    pub fn complete_refresh(&mut self, success: bool) -> Result<DeviceReply, DeviceError> {
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        let outcome = self
+            .receiver
+            .complete_refresh(success, &mut reply_buf)
+            .map_err(|err| match err {
+                DirectReceiveError::BufferTooShort => DeviceError::FrameTooLarge,
+                DirectReceiveError::InvalidFrame
+                | DirectReceiveError::InvalidConfig
+                | DirectReceiveError::WrongPhase => DeviceError::InvalidRequest,
+            })?;
+        self.receiver.reset();
+        DeviceReply::from_slice(&reply_buf[..outcome.reply_len], false, success, None)
     }
 }
 
@@ -224,23 +293,35 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return Err(DeviceError::InvalidRequest);
         }
         if self.owner.is_some_and(|owner| owner != generation) {
-            return Ok(DeviceReply {
-                response: [wire::RESP_NACK as u8, command],
-                image_complete: false,
-                data_offset: None,
-            });
+            let mut nack = [0u8; 2];
+            ResponseEncoder::encode_nack(CommandOpcode(u16::from(command)), &[], &mut nack)
+                .map_err(|_| DeviceError::InvalidRequest)?;
+            return DeviceReply::from_slice(&nack, false, false, None);
         }
         let result = self.core.on_request(request)?;
-        if self.owner.is_none()
-            && u32::from(command) == wire::CMD_DIRECT_WRITE_START
-            && result.response[0] == wire::RESP_ACK as u8
-        {
+        if self.owner == Some(generation) && !self.core.is_active() {
+            self.owner = None;
+        } else if self.owner.is_none() && self.core.is_active() {
             self.owner = Some(generation);
         }
-        if result.image_complete {
-            self.owner = None;
-        }
         Ok(result)
+    }
+
+    /// Complete the owning connection's pending refresh and release ownership.
+    pub fn complete_refresh(
+        &mut self,
+        generation: u32,
+        success: bool,
+    ) -> Result<DeviceReply, DeviceError> {
+        if !self.connections.contains(&Some(generation)) {
+            return Err(DeviceError::RetiredConnection);
+        }
+        if self.owner != Some(generation) {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let reply = self.core.complete_refresh(success)?;
+        self.owner = None;
+        Ok(reply)
     }
 
     /// Discard an owner's incomplete upload state.
@@ -250,8 +331,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if self.owner != Some(generation) {
             return false;
         }
-        self.core.writing = false;
-        self.core.received = 0;
+        self.core.reset();
         self.owner = None;
         true
     }
@@ -286,12 +366,12 @@ mod tests {
         let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
         let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
         assert_eq!(
-            device.on_request(a, &start).unwrap().response[0],
-            wire::RESP_ACK as u8
+            device.on_request(a, &start).unwrap().response(),
+            &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
         );
         assert_eq!(
-            device.on_request(b, &start).unwrap().response[0],
-            wire::RESP_NACK as u8
+            device.on_request(b, &start).unwrap().response(),
+            &[wire::RESP_NACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
         );
         let mut packet = [0u8; 242];
         packet[1] = wire::CMD_DIRECT_WRITE_DATA as u8;
@@ -302,7 +382,22 @@ mod tests {
                 Some(index * 240)
             );
         }
-        assert!(device.on_request(a, &end).unwrap().image_complete);
+        let end_reply = device.on_request(a, &end).unwrap();
+        assert!(end_reply.refresh_pending);
+        assert!(!end_reply.image_complete);
+        assert_eq!(
+            end_reply.response(),
+            &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8]
+        );
+        let refresh_reply = device.complete_refresh(a, true).unwrap();
+        assert!(refresh_reply.image_complete);
+        assert_eq!(
+            refresh_reply.response(),
+            &[
+                wire::RESP_ACK as u8,
+                wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8
+            ]
+        );
         device.disconnect(a);
         assert_eq!(
             device.on_request(a, &start),
@@ -330,21 +425,12 @@ mod tests {
                 .data_offset,
             Some(0)
         );
-        assert_eq!(
-            device.on_request(a, &start).unwrap().response[0],
-            wire::RESP_NACK as u8
-        );
-        assert_eq!(
-            device.on_request(b, &[0, data, 9]).unwrap().response[0],
-            wire::RESP_NACK as u8
-        );
-        assert_eq!(
-            device
-                .on_request(a, &[0, data, 4, 5, 6, 7])
-                .unwrap()
-                .response[0],
-            wire::RESP_NACK as u8
-        );
+        assert!(!device.on_request(a, &start).unwrap().is_ack());
+        assert!(!device.on_request(b, &[0, data, 9]).unwrap().is_ack());
+        assert!(!device
+            .on_request(a, &[0, data, 4, 5, 6, 7])
+            .unwrap()
+            .is_ack());
         assert_eq!(
             device
                 .on_request(a, &[0, data, 4, 5, 6])
@@ -352,13 +438,99 @@ mod tests {
                 .data_offset,
             Some(3)
         );
-        assert!(device.on_request(a, &end).unwrap().image_complete);
+        assert!(device.on_request(a, &end).unwrap().refresh_pending);
+        assert!(device.complete_refresh(a, true).unwrap().image_complete);
         assert!(device.on_request(a, &start).is_ok());
         assert!(!device.abort_upload(b));
         assert!(device.abort_upload(a));
+        assert!(device.on_request(b, &start).unwrap().is_ack());
+    }
+
+    #[test]
+    fn failed_upload_releases_ownership_and_preserves_partial_nack_length() {
+        use od_proto::direct::{
+            DirectError, DirectEvent, DirectRefreshMode, DirectTransfer, PartialNack,
+            PartialStartConfig,
+        };
+
+        let display = DisplayConfiguration {
+            width: 16,
+            height: 8,
+            color_scheme: wire::ColorScheme::Mono as u8,
+        };
+        let mut device = SharedDevice::<16>::new(display).unwrap();
+        let a = device.connect().unwrap();
+        let b = device.connect().unwrap();
+        let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
+        let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
+
+        // 1. A starts, sends premature END -> NACK, ownership released for A retry and B acquire.
+        assert!(device.on_request(a, &start).unwrap().is_ack());
+        let bad_end = device.on_request(a, &end).unwrap();
         assert_eq!(
-            device.on_request(b, &start).unwrap().response[0],
-            wire::RESP_ACK as u8
+            bad_end.response(),
+            &[wire::RESP_NACK as u8, wire::CMD_DIRECT_WRITE_END as u8]
+        );
+        assert!(device.on_request(b, &start).unwrap().is_ack());
+        // Stale A cannot abort B's newly acquired upload.
+        assert!(!device.abort_upload(a));
+        assert!(device.abort_upload(b));
+        // A can also re-acquire after failure recovery.
+        assert!(device.on_request(a, &start).unwrap().is_ack());
+        assert!(device.abort_upload(a));
+
+        // 2. Partial START against device with partial disabled returns exact 3-byte FF 76 07.
+        let mut dt = DirectTransfer::new();
+        let mut pframe = [0u8; 32];
+        let plen = dt
+            .start_partial(
+                PartialStartConfig {
+                    flags: 0,
+                    old_etag: 1,
+                    new_etag: 2,
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 4,
+                    is_1bpp: true,
+                },
+                &[],
+                &mut pframe,
+            )
+            .unwrap();
+        let preply = device.on_request(a, &pframe[..plen]).unwrap();
+        assert_eq!(preply.response(), &[0xFF, 0x76, 0x07]);
+        assert_eq!(
+            dt.handle_frame(preply.response()),
+            Err(DirectError::PartialRejected(PartialNack::Unsupported))
+        );
+
+        // 3. Complete refresh ordering: exactly one END ACK then refresh timeout or success.
+        let mut dt_ok = DirectTransfer::new();
+        let mut buf = [0u8; 32];
+        let n = dt_ok.start_direct(None, &[], &mut buf).unwrap();
+        let r = device.on_request(a, &buf[..n]).unwrap();
+        assert_eq!(dt_ok.handle_frame(r.response()), Ok(DirectEvent::Started));
+        let n = dt_ok.encode_data(&[0xAA; 16], &mut buf).unwrap();
+        let r = device.on_request(a, &buf[..n]).unwrap();
+        assert_eq!(dt_ok.handle_frame(r.response()), Ok(DirectEvent::DataAcked));
+        let n = dt_ok
+            .encode_end(DirectRefreshMode::Full, None, &mut buf)
+            .unwrap();
+        let r = device.on_request(a, &buf[..n]).unwrap();
+        assert!(r.refresh_pending);
+        assert_eq!(dt_ok.handle_frame(r.response()), Ok(DirectEvent::EndAcked));
+        // B cannot complete A's refresh or start during A's refresh.
+        assert_eq!(
+            device.complete_refresh(b, true),
+            Err(DeviceError::InvalidRequest)
+        );
+        assert!(!device.on_request(b, &start).unwrap().is_ack());
+        let fin = device.complete_refresh(a, true).unwrap();
+        assert_eq!(fin.response(), &[0x00, 0x73]);
+        assert_eq!(
+            dt_ok.handle_frame(fin.response()),
+            Ok(DirectEvent::Complete { new_etag: None })
         );
     }
 

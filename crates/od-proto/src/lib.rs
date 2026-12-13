@@ -8,6 +8,7 @@ pub mod config;
 pub mod config_read;
 pub mod crypto;
 pub mod direct;
+pub mod direct_receiver;
 pub mod direct_session;
 pub mod drive_modes;
 pub mod generated;

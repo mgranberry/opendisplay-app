@@ -8,6 +8,7 @@ use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 use od_device::{
     DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, SharedDevice,
+    MAX_DEVICE_REPLY_LEN,
 };
 use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
@@ -135,7 +136,9 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
             GattConnectionEvent::Gatt {
                 event: GattEvent::Write(event),
             } if event.handle() == command_handle => {
-                let mut response = [wire::RESP_NACK as u8, 0];
+                let mut response = [0u8; MAX_DEVICE_REPLY_LEN];
+                response[0] = wire::RESP_NACK as u8;
+                let mut response_len = 2usize;
                 let mut packet = None;
                 let mut has_command = false;
                 event.with_data(|_, data| {
@@ -154,15 +157,17 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                         break;
                     }
                 }
-                let mut complete = false;
+                let mut refresh_pending = false;
                 if let Some(packet) = packet {
                     if let Ok(result) = client.process_packet(&packet) {
                         if let Some(offset) = result.data_offset {
                             logger.image_chunk(offset, &packet.as_slice()[2..], display);
                         }
-                        response = result.response;
-                        complete = result.image_complete;
-                        if response[0] == wire::RESP_ACK as u8 {
+                        let reply_bytes = result.response();
+                        response_len = reply_bytes.len();
+                        response[..response_len].copy_from_slice(reply_bytes);
+                        refresh_pending = result.refresh_pending;
+                        if result.is_ack() {
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                         }
                     }
@@ -170,7 +175,7 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                 if has_command
                     && !matches!(
                         select(
-                            command.notify_raw(&connection, &response, false),
+                            command.notify_raw(&connection, &response[..response_len], false),
                             Timer::at(deadline)
                         )
                         .await,
@@ -180,22 +185,18 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                     connection.raw().disconnect();
                     break;
                 }
-                if complete {
+                if refresh_pending {
                     logger.image_complete(display);
-                    let refresh = command.notify_raw(
-                        &connection,
-                        &[
-                            wire::RESP_ACK as u8,
-                            wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-                        ],
-                        false,
-                    );
-                    if !matches!(
-                        select(refresh, Timer::at(deadline)).await,
-                        Either::First(Ok(()))
-                    ) {
-                        connection.raw().disconnect();
-                        break;
+                    if let Ok(refresh_reply) = client.complete_refresh(true) {
+                        let refresh =
+                            command.notify_raw(&connection, refresh_reply.response(), false);
+                        if !matches!(
+                            select(refresh, Timer::at(deadline)).await,
+                            Either::First(Ok(()))
+                        ) {
+                            connection.raw().disconnect();
+                            break;
+                        }
                     }
                 }
             }
@@ -233,6 +234,12 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
             .borrow_mut()
             .on_request(self.generation, packet.as_slice())
     }
+
+    fn complete_refresh(&self, success: bool) -> Result<DeviceReply, DeviceError> {
+        self.device
+            .borrow_mut()
+            .complete_refresh(self.generation, success)
+    }
 }
 
 impl<const FRAME: usize> Drop for Client<'_, FRAME> {
@@ -263,15 +270,16 @@ mod tests {
                 .process_packet(&DevicePacket::copy_from(bytes).unwrap())
                 .unwrap()
         };
-        assert_eq!(send(&a, &start).response[0], wire::RESP_ACK as u8);
+        assert!(send(&a, &start).is_ack());
         send(&a, &[0, data, 1, 2, 3]);
-        assert_eq!(send(&b, &start).response[0], wire::RESP_NACK as u8);
-        assert_eq!(send(&b, &[0, data, 9]).response[0], wire::RESP_NACK as u8);
-        assert_eq!(send(&b, &end).response[0], wire::RESP_NACK as u8);
+        assert!(!send(&b, &start).is_ack());
+        assert!(!send(&b, &[0, data, 9]).is_ack());
+        assert!(!send(&b, &end).is_ack());
         send(&a, &[0, data, 4, 5, 6]);
-        assert!(send(&a, &end).image_complete);
+        assert!(send(&a, &end).refresh_pending);
+        assert!(a.complete_refresh(true).unwrap().image_complete);
 
-        assert_eq!(send(&a, &start).response[0], wire::RESP_ACK as u8);
+        assert!(send(&a, &start).is_ack());
         send(&a, &[0, data, 99, 98, 97]);
         let retired = a.generation;
         drop(a);
@@ -281,12 +289,28 @@ mod tests {
         );
         let replacement = Client::connect(&device).unwrap();
         assert_ne!(retired, replacement.generation);
-        assert_eq!(send(&replacement, &start).response[0], wire::RESP_ACK as u8);
+        assert!(send(&replacement, &start).is_ack());
         assert_eq!(
             device.borrow_mut().on_request(retired, &[0, data, 9]),
             Err(DeviceError::RetiredConnection)
         );
         send(&replacement, &[0, data, 6, 5, 4, 3, 2, 1]);
-        assert!(send(&replacement, &end).image_complete);
+        assert!(send(&replacement, &end).refresh_pending);
+        assert!(replacement.complete_refresh(true).unwrap().image_complete);
+
+        // Partial START with partial disabled returns exact 3-byte FF 76 07.
+        let partial_start = [
+            0x00, 0x76, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x08, 0x00, 0x01,
+        ];
+        assert_eq!(
+            send(&replacement, &partial_start).response(),
+            &[0xFF, 0x76, 0x07]
+        );
+
+        // Premature END releases ownership so another client can acquire immediately.
+        assert!(send(&replacement, &start).is_ack());
+        assert!(!send(&replacement, &end).is_ack());
+        assert!(send(&b, &start).is_ack());
     }
 }
