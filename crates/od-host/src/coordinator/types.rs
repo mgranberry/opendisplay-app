@@ -58,6 +58,8 @@ impl CallerId {
 /// assert_eq!(cfg.max_pending_early_notifications, 16);
 /// assert_eq!(cfg.max_compound_steps, 16);
 /// assert_eq!(cfg.max_concurrent_pipe_writes, 4);
+/// assert_eq!(cfg.pipe_req_window, 32);
+/// assert_eq!(cfg.pipe_req_ack_every, 1);
 /// assert_eq!(cfg.max_pending_driver_effects, 256);
 /// assert_eq!(cfg.max_progress_subscriptions, 256);
 /// assert_eq!(cfg.max_metadata_string_bytes, 256);
@@ -84,6 +86,10 @@ pub struct CoordinatorConfig {
     pub max_pending_early_notifications: usize,
     pub max_compound_steps: usize,
     pub max_concurrent_pipe_writes: usize,
+    /// Requested Pipe SACK window (`1..=32`, clamped by tag's `max_window` in START ACK).
+    pub pipe_req_window: u8,
+    /// Requested Pipe ACK cadence (`1..=pipe_req_window`, clamped by tag's `max_ack_every`).
+    pub pipe_req_ack_every: u8,
     pub max_pending_driver_effects: usize,
     pub max_progress_subscriptions: usize,
     pub max_metadata_string_bytes: usize,
@@ -112,6 +118,8 @@ impl Default for CoordinatorConfig {
             max_pending_early_notifications: 16,
             max_compound_steps: 16,
             max_concurrent_pipe_writes: 4,
+            pipe_req_window: 32,
+            pipe_req_ack_every: 1,
             max_pending_driver_effects: 256,
             max_progress_subscriptions: 256,
             max_metadata_string_bytes: 256,

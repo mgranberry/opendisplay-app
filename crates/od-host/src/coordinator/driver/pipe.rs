@@ -22,9 +22,8 @@ use super::super::types::{
 use super::{
     compress_all, map_session_outcome, session_deadline, to_ms, tx_buf_cap, usize_to_u64,
     validate_partial_upload_inputs, DriverDeadlineKind, DriverPoll, DriverProgress, DriverTransmit,
-    SessionBuffers, UploadDeadlines, ValidatedPartialInputs, PIPE_DEFAULT_ACK_EVERY,
-    PIPE_DEFAULT_WINDOW, PIPE_END_ETAG_FRAME_LEN, PIPE_END_FRAME_LEN, PIPE_START_SCRATCH_CAP,
-    SESSION_REPLY_CAP,
+    SessionBuffers, UploadDeadlines, ValidatedPartialInputs, PIPE_END_ETAG_FRAME_LEN,
+    PIPE_END_FRAME_LEN, PIPE_START_SCRATCH_CAP, SESSION_REPLY_CAP,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +270,8 @@ impl PipeUploadDriver {
         refresh_timeout_ms: u64,
         ack_retry_timeout_ms: u64,
         max_pending_notifications: usize,
+        req_window: u8,
+        req_ack_every: u8,
         max_payload: usize,
         transfer_caps: TransferCapabilities,
         partial_state: &PartialState,
@@ -332,10 +333,13 @@ impl PipeUploadDriver {
 
         // Pipe frames are protocol-bounded by PIPE_MAX_FRAME even on higher-MTU routes (e.g. LAN).
         let pipe_max_frame = max_payload.min(wire::PIPE_MAX_FRAME as usize);
+        let max_proto_window = u8::try_from(wire::PIPE_ACK_MASK_BITS).unwrap_or(32);
+        let clamped_window = req_window.clamp(1, max_proto_window);
+        let clamped_ack_every = req_ack_every.clamp(1, clamped_window);
         let config = PipeStartConfig {
             flags,
-            req_window: PIPE_DEFAULT_WINDOW,
-            req_ack_every: PIPE_DEFAULT_ACK_EVERY,
+            req_window: clamped_window,
+            req_ack_every: clamped_ack_every,
             client_max_frame: u16::try_from(pipe_max_frame)
                 .map_err(|_| FailureReason::Protocol("pipe max frame exceeds u16".into()))?,
             total_size,

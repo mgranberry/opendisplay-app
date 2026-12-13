@@ -1600,6 +1600,8 @@ impl<S: Storage> Coordinator<S> {
                             self.config.refresh_timeout_ms,
                             self.config.pipe_ack_retry_timeout_ms,
                             self.config.max_pending_early_notifications,
+                            self.config.pipe_req_window,
+                            self.config.pipe_req_ack_every,
                             max_payload,
                             transfer_caps,
                             &partial_state,

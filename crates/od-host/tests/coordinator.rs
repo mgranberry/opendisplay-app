@@ -12880,3 +12880,183 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
         let _ = coord.cancel_job(1, &caller, j_20).unwrap();
     }
 }
+
+#[test]
+fn pipe_window_negotiates_more_than_four_unacked_packets_when_tag_supports_it() {
+    let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let caller = CallerId::new("pipe-wide-window");
+    let dev = coord
+        .ingest_discovery_at(
+            0,
+            DiscoveryObservation {
+                route_kind: lan_route("10.20.0.1"),
+                route_caps: RouteCapabilities::default(),
+                display_name: None,
+                hardware_key: Some(HardwareKey::Serial("HW-WIDE-WIN".into())),
+                target_hint: None,
+                panel_hint: Some((296, 128)),
+                payload: DiscoveryPayload::None,
+            },
+        )
+        .unwrap();
+    coord.set_transfer_capabilities(
+        dev,
+        TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: false,
+            supports_partial: false,
+            is_1bpp: false,
+        },
+    );
+
+    let payload = vec![0x5A; 100];
+    let job = coord
+        .submit_job(
+            0,
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::UploadImage(upload_spec(payload, false)),
+        )
+        .unwrap();
+    let eff = coord.poll(0, &mut auth);
+    let (rid, g1) = find_connect(&eff);
+    let h1 = ConnectionHandle(9901);
+    let eff = coord.handle_event(
+        1,
+        CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: rid,
+            handle: h1,
+            generation: g1,
+        },
+        &mut auth,
+    );
+    let (w_start, start_frame) = eff
+        .iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Transmit {
+                write_id, frame, ..
+            } => Some((*write_id, frame.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(start_frame[1], wire::CMD_PIPE_WRITE_START as u8);
+    assert_eq!(
+        start_frame[4], 32,
+        "default CoordinatorConfig must request 32-frame Pipe window"
+    );
+    let _ = coord.handle_event(
+        2,
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            write_id: w_start,
+        },
+        &mut auth,
+    );
+
+    // Tag advertises max_window = 16, max_ack_every = 4, max_frame = 10 + PIPE_FRAME_OVERHEAD.
+    let max_frame = 10 + wire::PIPE_FRAME_OVERHEAD as u16;
+    let mut start_ack = vec![
+        wire::RESP_ACK as u8,
+        wire::CMD_PIPE_WRITE_START as u8,
+        1,  // version
+        16, // max_window
+        4,  // max_ack_every
+    ];
+    start_ack.extend_from_slice(&max_frame.to_le_bytes());
+    start_ack.push(wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8);
+
+    let mut eff = coord.handle_event(
+        3,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: start_ack,
+        },
+        &mut auth,
+    );
+
+    // Complete local writes in batches of 4 WITHOUT sending any SACKs:
+    // all 10 DATA frames (seq 0..=9, > 4 unacked!) must be emitted before any SACK arrives.
+    let mut sent_seqs = Vec::new();
+    let mut t = 4;
+    loop {
+        let batch: Vec<_> = eff
+            .iter()
+            .filter_map(|e| match e {
+                CoordinatorEffect::Transmit {
+                    write_id, frame, ..
+                } if frame.get(1) == Some(&(wire::CMD_PIPE_WRITE_DATA as u8)) => {
+                    Some((*write_id, frame[2]))
+                }
+                _ => None,
+            })
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        let mut next_eff = Vec::new();
+        for (wid, seq) in batch {
+            sent_seqs.push(seq);
+            next_eff.extend(coord.handle_event(
+                t,
+                CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: wid,
+                },
+                &mut auth,
+            ));
+            t += 1;
+        }
+        eff = next_eff;
+    }
+    assert_eq!(
+        sent_seqs,
+        (0..10).collect::<Vec<u8>>(),
+        "must send all 10 unacked packets (>4) within negotiated 16-packet window"
+    );
+
+    // Cumulative SACK(highest=9, mask=0x1ff) + automatic END ACK + REFRESH_SUCCESS completes upload.
+    let _ = coord.handle_event(
+        t,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: pipe_sack_le(9, 0x01ff),
+        },
+        &mut auth,
+    );
+    let _ = coord.handle_event(
+        t + 1,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: pipe_end_ack(),
+        },
+        &mut auth,
+    );
+    let _ = coord.handle_event(
+        t + 2,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: pipe_refresh_complete(),
+        },
+        &mut auth,
+    );
+    assert!(matches!(
+        coord.lookup_result(t + 2, &caller, job),
+        ResultLookup::Completed(TerminalOutcome::Completed(_))
+    ));
+}
