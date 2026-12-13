@@ -428,7 +428,9 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
     bad_pp_align[16] = 0x03; // x = 3 (misaligned)
     assert_eq!(
         CommandDecoder::decode(&bad_pp_align),
-        Err(CommandDecodeError::InvalidPartial)
+        Err(CommandDecodeError::InvalidPipePartial(
+            od_proto::pipe::PipeStartNack::RectInvalid
+        ))
     );
 
     // 3. Pipe DATA & END.

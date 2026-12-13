@@ -13060,3 +13060,238 @@ fn pipe_window_negotiates_more_than_four_unacked_packets_when_tag_supports_it() 
         ResultLookup::Completed(TerminalOutcome::Completed(_))
     ));
 }
+
+#[test]
+fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
+    let cfg = CoordinatorConfig {
+        pipe_req_window: 32,
+        pipe_req_ack_every: 1,
+        ..CoordinatorConfig::default()
+    };
+    let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let caller = CallerId::new("pipe-slot-reuse");
+    let dev = coord
+        .ingest_discovery_at(
+            0,
+            DiscoveryObservation {
+                route_kind: lan_route("10.20.0.2"),
+                route_caps: RouteCapabilities::default(),
+                display_name: None,
+                hardware_key: Some(HardwareKey::Serial("HW-SLOT-REUSE".into())),
+                target_hint: None,
+                panel_hint: Some((296, 128)),
+                payload: DiscoveryPayload::None,
+            },
+        )
+        .unwrap();
+    coord.set_transfer_capabilities(
+        dev,
+        TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: false,
+            supports_partial: false,
+            is_1bpp: false,
+        },
+    );
+
+    // 330 bytes at 10 bytes/frame = 33 frames (0..=32), so frame 32 reuses slot 0.
+    let payload = vec![0x3C; 330];
+    let job = coord
+        .submit_job(
+            0,
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::UploadImage(upload_spec(payload, false)),
+        )
+        .unwrap();
+    let eff = coord.poll(0, &mut auth);
+    let (rid, g1) = find_connect(&eff);
+    let h1 = ConnectionHandle(9902);
+    let eff = coord.handle_event(
+        1,
+        CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: rid,
+            handle: h1,
+            generation: g1,
+        },
+        &mut auth,
+    );
+    let w_start = eff
+        .iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Transmit { write_id, .. } => Some(*write_id),
+            _ => None,
+        })
+        .unwrap();
+    let _ = coord.handle_event(
+        2,
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            write_id: w_start,
+        },
+        &mut auth,
+    );
+
+    let max_frame = 10 + wire::PIPE_FRAME_OVERHEAD as u16;
+    let mut start_ack = vec![
+        wire::RESP_ACK as u8,
+        wire::CMD_PIPE_WRITE_START as u8,
+        1,
+        32,
+        1,
+    ];
+    start_ack.extend_from_slice(&max_frame.to_le_bytes());
+    start_ack.push(wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8);
+
+    let mut eff = coord.handle_event(
+        3,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: start_ack,
+        },
+        &mut auth,
+    );
+
+    // Hold frame 0's local write pending; complete frames 1..=31.
+    let mut held_w0 = None;
+    let mut emitted_count = 0usize;
+    let mut t = 4u64;
+    loop {
+        let batch: Vec<_> = eff
+            .iter()
+            .filter_map(|e| match e {
+                CoordinatorEffect::Transmit {
+                    write_id, frame, ..
+                } if frame.get(1) == Some(&(wire::CMD_PIPE_WRITE_DATA as u8)) => {
+                    Some((*write_id, frame[2]))
+                }
+                _ => None,
+            })
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        let mut next_eff = Vec::new();
+        for (wid, seq) in batch {
+            emitted_count += 1;
+            if seq == 0 && held_w0.is_none() {
+                held_w0 = Some(wid);
+                continue;
+            }
+            next_eff.extend(coord.handle_event(
+                t,
+                CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: wid,
+                },
+                &mut auth,
+            ));
+            t += 1;
+        }
+        eff = next_eff;
+    }
+    assert_eq!(emitted_count, 32);
+    let w0 = held_w0.unwrap();
+
+    // SACK(highest=31, mask=u32::MAX) retires 0..32 and emits frame 32 (reusing slot 0).
+    let eff = coord.handle_event(
+        t,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: pipe_sack_le(31, u32::MAX),
+        },
+        &mut auth,
+    );
+    let w32 = eff
+        .iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Transmit {
+                write_id, frame, ..
+            } if frame.get(1) == Some(&(wire::CMD_PIPE_WRITE_DATA as u8)) && frame[2] == 32 => {
+                Some(*write_id)
+            }
+            _ => None,
+        })
+        .expect("frame 32 must be emitted after SACK advances window_base to 32");
+
+    // Delayed completion of retired w0 arrives while w32 is pending in slot 0.
+    let _ = coord.handle_event(
+        t + 1,
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            write_id: w0,
+        },
+        &mut auth,
+    );
+
+    // Polling past ack_retry_timeout_ms (1_500) must NOT retransmit frame 32 because w32 is still pending.
+    let poll_eff = coord.poll(t + 2_000, &mut auth);
+    assert!(
+        !poll_eff.iter().any(|e| matches!(
+            e,
+            CoordinatorEffect::Transmit { frame, .. }
+                if frame.get(1) == Some(&(wire::CMD_PIPE_WRITE_DATA as u8))
+        )),
+        "delayed completion of retired w0 must not arm retry deadline for reused slot 0 (frame 32)"
+    );
+
+    // Completing w32 + final SACK + END ACK + REFRESH_SUCCESS completes cleanly.
+    let _ = coord.handle_event(
+        t + 2_001,
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            write_id: w32,
+        },
+        &mut auth,
+    );
+    let _ = coord.handle_event(
+        t + 2_002,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: pipe_sack_le(32, u32::MAX),
+        },
+        &mut auth,
+    );
+    let _ = coord.handle_event(
+        t + 2_003,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: pipe_end_ack(),
+        },
+        &mut auth,
+    );
+    let _ = coord.handle_event(
+        t + 2_004,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: pipe_refresh_complete(),
+        },
+        &mut auth,
+    );
+    assert!(matches!(
+        coord.lookup_result(t + 2_004, &caller, job),
+        ResultLookup::Completed(TerminalOutcome::Completed(_))
+    ));
+}

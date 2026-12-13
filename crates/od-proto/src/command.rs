@@ -6,7 +6,7 @@ use crate::direct::{
 };
 use crate::generated::wire_constants as wire;
 use crate::lifecycle::{decode_lifecycle_command, LifecycleCommand};
-use crate::pipe::{PipePartial, PipeRefreshMode, PipeStartConfig, PIPE_MIN_WINDOW};
+use crate::pipe::{PipePartial, PipeRefreshMode, PipeStartConfig, PipeStartNack, PIPE_MIN_WINDOW};
 use crate::wire::{BufferTooShort, WireReader};
 
 const PIPE_MAX_DATA_PAYLOAD: usize =
@@ -21,7 +21,7 @@ pub enum CommandDecodeError {
     TrailingBytes,
     UnknownOpcode,
     InvalidConfig,
-    InvalidPartial,
+    InvalidPipePartial(PipeStartNack),
     InvalidPartialStart(PartialNack),
     InvalidRefreshMode,
     InvalidPayload,
@@ -313,9 +313,8 @@ fn decode_pipe_start(reader: &mut WireReader<'_>) -> Result<Command<'static>, Co
             w: reader.u16_le()?,
             h: reader.u16_le()?,
         };
-        if !p.validate_for_panel(u16::MAX, u16::MAX, total_size) {
-            return Err(CommandDecodeError::InvalidPartial);
-        }
+        p.validate_for_panel_reason(u16::MAX, u16::MAX, total_size)
+            .map_err(CommandDecodeError::InvalidPipePartial)?;
         Some(p)
     } else {
         None

@@ -2,7 +2,7 @@
 
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
-use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow};
+use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow, MAX_SACK_WINDOW};
 use crate::wire::{WireReader, WireWriter};
 
 pub(crate) const PIPE_MIN_WINDOW: u8 = 1;
@@ -26,19 +26,36 @@ pub struct PipePartial {
 
 impl PipePartial {
     /// Check the rectangle against the physical panel and uncompressed Pipe size.
-    pub fn validate_for_panel(self, panel_width: u16, panel_height: u16, total_size: u32) -> bool {
-        if self.old_etag == 0
-            || self.w == 0
+    /// Validates partial update parameters against the panel dimensions and
+    /// expected uncompressed payload size, returning the specific wire NACK on failure.
+    pub fn validate_for_panel_reason(
+        self,
+        panel_width: u16,
+        panel_height: u16,
+        total_size: u32,
+    ) -> Result<(), PipeStartNack> {
+        if self.old_etag == 0 {
+            return Err(PipeStartNack::EtagMismatch);
+        }
+        if self.w == 0
             || self.h == 0
             || self.x & PARTIAL_ALIGNMENT_MASK != 0
             || self.w & PARTIAL_ALIGNMENT_MASK != 0
             || u32::from(self.x) + u32::from(self.w) > u32::from(panel_width)
             || u32::from(self.y) + u32::from(self.h) > u32::from(panel_height)
         {
-            return false;
+            return Err(PipeStartNack::RectInvalid);
         }
         let plane_bytes = u32::from(self.w / PARTIAL_PIXELS_PER_BYTE) * u32::from(self.h);
-        total_size == plane_bytes * PARTIAL_PLANE_COUNT
+        if total_size != plane_bytes * PARTIAL_PLANE_COUNT {
+            return Err(PipeStartNack::SizeMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn validate_for_panel(self, panel_width: u16, panel_height: u16, total_size: u32) -> bool {
+        self.validate_for_panel_reason(panel_width, panel_height, total_size)
+            .is_ok()
     }
 }
 
@@ -201,6 +218,8 @@ pub struct PipeTransfer {
     negotiated: Option<PipeNegotiated>,
     sack: Option<SackWindow>,
     in_flight: usize,
+    local_writes_pending: [u8; MAX_SACK_WINDOW],
+    data_writes_in_flight: usize,
     uncompressed_bytes_queued: u32,
     pending_etag: Option<u32>,
     committed_etag: Option<u32>,
@@ -214,6 +233,8 @@ impl PipeTransfer {
             negotiated: None,
             sack: None,
             in_flight: 0,
+            local_writes_pending: [0; MAX_SACK_WINDOW],
+            data_writes_in_flight: 0,
             uncompressed_bytes_queued: 0,
             pending_etag: None,
             committed_etag: None,
@@ -239,6 +260,59 @@ impl PipeTransfer {
 
     pub fn all_acked(&self) -> bool {
         self.in_flight == 0
+    }
+
+    pub fn window_base(&self) -> Option<FrameIndex> {
+        self.sack.as_ref().map(SackWindow::window_base)
+    }
+
+    pub const fn data_writes_in_flight(&self) -> usize {
+        self.data_writes_in_flight
+    }
+
+    /// Records that a local transport write for `idx` was submitted.
+    ///
+    /// Retransmit-eligibility policy: each slot tracks a pending-write refcount
+    /// for the live window `[window_base, window_base + MAX_SACK_WINDOW)`.
+    /// Retransmitting `window_base` while its original local write is still
+    /// pending increments the refcount so timeout retry stays suppressed until
+    /// all local writes for that slot complete.
+    pub fn mark_data_write_submitted(&mut self, idx: FrameIndex) {
+        self.data_writes_in_flight = self.data_writes_in_flight.saturating_add(1);
+        if self.window_base().is_some_and(|base| {
+            idx >= base && idx.logical() - base.logical() < MAX_SACK_WINDOW as u32
+        }) {
+            let slot = (idx.logical() as usize) % MAX_SACK_WINDOW;
+            self.local_writes_pending[slot] = self.local_writes_pending[slot].saturating_add(1);
+        }
+    }
+
+    /// Records that a local transport write for `idx` completed.
+    ///
+    /// Returns `true` only when `idx` is still in the live window and its last
+    /// pending local write just drained (meaning a retry deadline may now be
+    /// armed). Delayed completions for retired indices (`idx < window_base`)
+    /// decrement `data_writes_in_flight` and return `false` without mutating
+    /// a reused physical slot.
+    pub fn mark_data_write_completed(&mut self, idx: FrameIndex) -> bool {
+        self.data_writes_in_flight = self.data_writes_in_flight.saturating_sub(1);
+        if self.window_base().is_some_and(|base| {
+            idx >= base && idx.logical() - base.logical() < MAX_SACK_WINDOW as u32
+        }) {
+            let slot = (idx.logical() as usize) % MAX_SACK_WINDOW;
+            self.local_writes_pending[slot] = self.local_writes_pending[slot].saturating_sub(1);
+            self.local_writes_pending[slot] == 0
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when `window_base` has no pending local writes in flight
+    /// and is therefore eligible for timeout-driven retransmission.
+    pub fn is_base_retry_eligible(&self) -> bool {
+        self.window_base().is_some_and(|base| {
+            self.local_writes_pending[(base.logical() as usize) % MAX_SACK_WINDOW] == 0
+        })
     }
 
     pub(crate) fn accepts_automatic_end(&self) -> bool {
@@ -334,6 +408,8 @@ impl PipeTransfer {
         self.negotiated = None;
         self.sack = None;
         self.in_flight = 0;
+        self.local_writes_pending = [0; MAX_SACK_WINDOW];
+        self.data_writes_in_flight = 0;
         self.uncompressed_bytes_queued = 0;
         self.pending_etag = None;
         Ok(needed)
@@ -461,6 +537,7 @@ impl PipeTransfer {
             && frame == [wire::RESP_ACK as u8, wire::CMD_PIPE_WRITE_END as u8]
         {
             self.in_flight = 0;
+            self.local_writes_pending = [0; MAX_SACK_WINDOW];
             self.pending_etag = None;
             self.phase = Phase::WaitRefresh;
             return Ok(PipeEvent::EndAcked);
@@ -568,6 +645,7 @@ impl PipeTransfer {
         let selective_repeat =
             negotiated.resp_flags & wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8 != 0;
         let sack = self.sack.as_mut().ok_or(PipeError::WrongPhase)?;
+        let old_base = sack.window_base().logical();
         let update = match sack.apply_sack(highest, mask, selective_repeat) {
             Ok(update) => update,
             Err(error) => {
@@ -577,6 +655,9 @@ impl PipeTransfer {
                 return Err(error.into());
             }
         };
+        for l in old_base..update.window_base.logical() {
+            self.local_writes_pending[(l as usize) % MAX_SACK_WINDOW] = 0;
+        }
         self.in_flight = self
             .in_flight
             .saturating_sub(usize::from(update.newly_acked));

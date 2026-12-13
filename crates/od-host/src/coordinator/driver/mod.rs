@@ -25,7 +25,6 @@ use od_proto::direct::{DirectSecurity, TransferCapabilities};
 use od_proto::drive_modes::{PartialRect, PartialState};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::DeviceIdentity;
-use od_proto::pipe::{PIPE_PARTIAL_EXTENSION_LEN, PIPE_START_FRAME_LEN};
 use od_proto::response::SessionPhase;
 use od_proto::session::{
     OperationId, Outcome, PollResult, ReplyMode, Request, Session, SessionState, TransportEvent,
@@ -42,7 +41,6 @@ pub(super) const CONFIG_STAGING_CAP: usize = 8192;
 pub(super) const CONFIG_CHUNK_SLOTS: usize = 512;
 pub(super) const SESSION_TX_CAP: usize = 512;
 pub(super) const SESSION_REPLY_CAP: usize = 512;
-pub(super) const PIPE_START_SCRATCH_CAP: usize = PIPE_START_FRAME_LEN + PIPE_PARTIAL_EXTENSION_LEN;
 pub(super) const PIPE_END_FRAME_LEN: usize = 3;
 pub(super) const PIPE_END_ETAG_FRAME_LEN: usize = 7;
 /// Direct START wire header lengths (2-byte opcode + optional 4-byte size / 17-byte partial header).

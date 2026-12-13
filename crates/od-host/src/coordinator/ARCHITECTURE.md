@@ -33,7 +33,7 @@ The multiplexer is split into two layers:
 | `async_adapter.rs` | `AdapterCore`, `LocalCoordinatorDriver` / `LocalJobHandle` / `LocalProgressStream`, `NativeCoordinatorDriver` / `NativeJobHandle` / `NativeProgressStream`. |
 | `driver/mod.rs` | `DriverStep`, `SessionBuffers` (`control_epoch` + bounded early-frame queue), `UploadDeadlines`, and shared wire helpers. |
 | `driver/read.rs` | `ConfigReadDriver` (FlexTLV envelope parsing & `panel`/`drive_caps`/`transfer_caps` derivation) and `ReadIdentDriver`. |
-| `driver/pipe.rs` | `PipeUploadDriver` (pipelined `PipeData` writes, SACK hole recovery, `pipe_ack_retry_timeout_ms`, uncompressed full-frame auto-commit). |
+| `driver/pipe.rs` | `PipeUploadDriver` (drives `od_proto::pipe::PipeTransfer` directly for pipelined `PipeData` writes, unified per-slot local-write/retry tracking, SACK hole recovery, `pipe_ack_retry_timeout_ms`, and uncompressed full-frame auto-commit). |
 | `driver/direct.rs` | `DirectUploadDriver` (strict ACK-gated Direct/Partial1bpp upload, `CompressionRefused` epoch reset & uncompressed replay). |
 
 ## Architectural Diagrams
