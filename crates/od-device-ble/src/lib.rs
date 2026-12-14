@@ -47,6 +47,32 @@ const MSD_STATUS_BYTE_INDEX: usize = 13;
 const MSD_DEFAULT_BATTERY_LOW: u8 = 80;
 /// Minimum RSSI (dBm) required before requesting 2M PHY so marginal proxy links stay on 1M.
 const PHY_2M_MIN_RSSI_DBM: i8 = -75;
+/// Idle time without GATT command writes or an active upload before relaxing connection interval.
+const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
+/// Timeout for L2CAP connection parameter updates (must exceed 6x relaxed interval + Req/Rsp).
+const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn active_conn_params() -> RequestedConnParams {
+    RequestedConnParams {
+        min_connection_interval: Duration::from_micros(7500),
+        max_connection_interval: Duration::from_micros(11250),
+        max_latency: 0,
+        min_event_length: Duration::from_micros(7500),
+        max_event_length: Duration::from_micros(7500),
+        supervision_timeout: Duration::from_secs(4),
+    }
+}
+
+fn idle_conn_params() -> RequestedConnParams {
+    RequestedConnParams {
+        min_connection_interval: Duration::from_millis(30),
+        max_connection_interval: Duration::from_millis(50),
+        max_latency: 4,
+        min_event_length: Duration::from_millis(0),
+        max_event_length: Duration::from_millis(0),
+        supervision_timeout: Duration::from_secs(4),
+    }
+}
 
 /// Zero-allocation, RAM-only per-upload timing accumulators reported only after idle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +90,7 @@ pub struct TransferTimings {
     pub pkt_to_spi_count: u32,
     pub refresh_us: u64,
     pub idle_wait_us: u64,
+    pub start_conn_interval_us: u32,
     pub conn_interval_us: u32,
     pub rssi_dbm: i8,
     pub tx_phy: u8,
@@ -76,6 +103,87 @@ struct LinkInfo {
     rssi_dbm: i8,
     tx_phy: u8,
     rx_phy: u8,
+    last_active: Option<Instant>,
+    upload_active: bool,
+}
+
+struct LinkMonitor {
+    info: Cell<LinkInfo>,
+    waker: RefCell<Option<core::task::Waker>>,
+}
+
+impl LinkMonitor {
+    fn new(now: Instant) -> Self {
+        Self {
+            info: Cell::new(LinkInfo {
+                last_active: Some(now),
+                ..LinkInfo::default()
+            }),
+            waker: RefCell::new(None),
+        }
+    }
+
+    fn record_activity(&self, upload_active: bool) {
+        let mut info = self.info.get();
+        info.last_active = Some(Instant::now());
+        info.upload_active = upload_active;
+        self.info.set(info);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
+    fn record_rssi(&self, rssi_dbm: i8) {
+        let mut info = self.info.get();
+        info.rssi_dbm = rssi_dbm;
+        self.info.set(info);
+    }
+
+    fn record_phy(&self, tx: PhyKind, rx: PhyKind) {
+        let mut info = self.info.get();
+        info.tx_phy = phy_to_mbps(tx);
+        info.rx_phy = phy_to_mbps(rx);
+        self.info.set(info);
+    }
+
+    fn seed_phy_if_unset(&self, tx: PhyKind, rx: PhyKind) {
+        let mut info = self.info.get();
+        if info.tx_phy == 0 {
+            info.tx_phy = phy_to_mbps(tx);
+            info.rx_phy = phy_to_mbps(rx);
+            self.info.set(info);
+        }
+    }
+
+    fn snapshot(&self) -> LinkInfo {
+        self.info.get()
+    }
+
+    async fn wait_for_activity(&self) {
+        core::future::poll_fn(|cx| {
+            let info = self.info.get();
+            let last_active = info.last_active.unwrap_or_else(Instant::now);
+            if info.upload_active || last_active.elapsed() < CONN_IDLE_RELAX_DELAY {
+                core::task::Poll::Ready(())
+            } else {
+                *self.waker.borrow_mut() = Some(cx.waker().clone());
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    async fn wait_until_not_uploading(&self) {
+        core::future::poll_fn(|cx| {
+            if !self.info.get().upload_active {
+                core::task::Poll::Ready(())
+            } else {
+                *self.waker.borrow_mut() = Some(cx.waker().clone());
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+    }
 }
 
 fn phy_to_mbps(phy: PhyKind) -> u8 {
@@ -444,7 +552,7 @@ async fn run_with_sink_impl<
             };
             #[cfg(feature = "bonding")]
             let _ = connection.raw().set_bondable(true);
-            let link_info = Cell::new(LinkInfo::default());
+            let monitor = LinkMonitor::new(Instant::now());
             serve_client::<_, _, FRAME>(
                 &connection,
                 &server.display.command,
@@ -452,7 +560,7 @@ async fn run_with_sink_impl<
                 &device,
                 &mut sink,
                 &mut persistence,
-                &link_info,
+                &monitor,
             )
             .await;
         }
@@ -525,7 +633,7 @@ async fn run_with_sink_tuned<
             };
             #[cfg(feature = "bonding")]
             let _ = connection.raw().set_bondable(true);
-            let link_info = Cell::new(LinkInfo::default());
+            let monitor = LinkMonitor::new(Instant::now());
             let _ = select(
                 serve_client::<_, _, FRAME>(
                     &connection,
@@ -534,12 +642,9 @@ async fn run_with_sink_tuned<
                     &device,
                     &mut sink,
                     &mut persistence,
-                    &link_info,
+                    &monitor,
                 ),
-                async {
-                    tune_link(connection.raw(), &stack, &link_info).await;
-                    core::future::pending::<()>().await;
-                },
+                tune_link(connection.raw(), &stack, &monitor),
             )
             .await;
         }
@@ -550,19 +655,11 @@ async fn run_with_sink_tuned<
 async fn tune_link<C: LinkController>(
     conn: &trouble_host::connection::Connection<'_, DefaultPacketPool>,
     stack: &Stack<'_, C, DefaultPacketPool>,
-    link_info: &Cell<LinkInfo>,
+    monitor: &LinkMonitor,
 ) {
-    let conn_params = RequestedConnParams {
-        min_connection_interval: Duration::from_micros(7500),
-        max_connection_interval: Duration::from_micros(11250),
-        max_latency: 0,
-        min_event_length: Duration::from_micros(7500),
-        max_event_length: Duration::from_micros(7500),
-        supervision_timeout: Duration::from_secs(4),
-    };
     let _ = with_timeout(
-        Duration::from_millis(300),
-        conn.update_connection_params(stack, &conn_params),
+        CONN_PARAM_UPDATE_TIMEOUT,
+        conn.update_connection_params(stack, &active_conn_params()),
     )
     .await;
     let _ = with_timeout(
@@ -573,9 +670,7 @@ async fn tune_link<C: LinkController>(
     let mut rssi_dbm = 0i8;
     if let Ok(Ok(rssi)) = with_timeout(Duration::from_millis(200), conn.rssi(stack)).await {
         rssi_dbm = rssi;
-        let mut info = link_info.get();
-        info.rssi_dbm = rssi;
-        link_info.set(info);
+        monitor.record_rssi(rssi);
     }
     if rssi_dbm == 0 || rssi_dbm >= PHY_2M_MIN_RSSI_DBM {
         let _ = with_timeout(
@@ -585,16 +680,39 @@ async fn tune_link<C: LinkController>(
         .await;
     }
     Timer::after(Duration::from_millis(150)).await;
-    if link_info.get().tx_phy == 0 {
+    if monitor.snapshot().tx_phy == 0 {
         if let Ok(Ok((tx, rx))) =
             with_timeout(Duration::from_millis(200), conn.read_phy(stack)).await
         {
-            let mut info = link_info.get();
-            if info.tx_phy == 0 {
-                info.tx_phy = phy_to_mbps(tx);
-                info.rx_phy = phy_to_mbps(rx);
-                link_info.set(info);
+            monitor.seed_phy_if_unset(tx, rx);
+        }
+    }
+
+    let mut relaxed = false;
+    loop {
+        if !relaxed {
+            let info = monitor.snapshot();
+            let last_active = info.last_active.unwrap_or_else(Instant::now);
+            if !info.upload_active && last_active.elapsed() >= CONN_IDLE_RELAX_DELAY {
+                let _ = with_timeout(
+                    CONN_PARAM_UPDATE_TIMEOUT,
+                    conn.update_connection_params(stack, &idle_conn_params()),
+                )
+                .await;
+                relaxed = true;
+            } else if info.upload_active {
+                monitor.wait_until_not_uploading().await;
+            } else {
+                Timer::at(last_active + CONN_IDLE_RELAX_DELAY).await;
             }
+        } else {
+            monitor.wait_for_activity().await;
+            let _ = with_timeout(
+                Duration::from_millis(300),
+                conn.update_connection_params(stack, &active_conn_params()),
+            )
+            .await;
+            relaxed = false;
         }
     }
 }
@@ -608,7 +726,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     device: &RefCell<SharedDevice<FRAME>>,
     sink: &mut S,
     persistence: &mut P,
-    link_info: &Cell<LinkInfo>,
+    monitor: &LinkMonitor,
 ) where
     S: DisplaySink,
     P: ConfigPersistence,
@@ -754,6 +872,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         break;
                     }
                 }
+                monitor.record_activity(client.is_upload_active());
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
@@ -944,17 +1063,21 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         }
                         refresh_pending = result.refresh_pending;
                         abort_pending = result.abort_pending;
+                        monitor.record_activity(client.is_upload_active());
                         if result.is_ack() || response_len == 0 {
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                         }
                     }
                 }
                 if begin_frame_pending {
+                    timings.start_conn_interval_us =
+                        connection.raw().params().conn_interval.as_micros() as u32;
                     let bf_start = Instant::now();
                     let bf_res = sink.begin_frame(display).await;
                     timings.begin_frame_us = bf_start.elapsed().as_micros();
                     if bf_res.is_err() {
                         client.abort_upload();
+                        monitor.record_activity(false);
                         sink.abort().await;
                         response[0] = wire::RESP_NACK as u8;
                         response_len = 2;
@@ -964,6 +1087,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     }
                 }
                 if abort_pending {
+                    monitor.record_activity(false);
                     sink.abort().await;
                     if timings.has_activity() {
                         persistence.on_transfer_timings(&timings);
@@ -992,18 +1116,19 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     break;
                 }
                 if refresh_pending {
+                    timings.conn_interval_us =
+                        connection.raw().params().conn_interval.as_micros() as u32;
                     let ref_start = Instant::now();
                     let ok = sink.refresh().await.is_ok();
                     timings.refresh_us = ref_start.elapsed().as_micros();
                     timings.completed = ok;
-                    timings.conn_interval_us =
-                        connection.raw().params().conn_interval.as_micros() as u32;
-                    let info = link_info.get();
+                    let info = monitor.snapshot();
                     timings.rssi_dbm = info.rssi_dbm;
                     timings.tx_phy = info.tx_phy;
                     timings.rx_phy = info.rx_phy;
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
+                        monitor.record_activity(false);
                         let refresh =
                             command.notify_raw(connection, refresh_reply.response(), false);
                         if !matches!(
@@ -1038,10 +1163,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 }
             }
             GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
-                let mut info = link_info.get();
-                info.tx_phy = phy_to_mbps(tx_phy);
-                info.rx_phy = phy_to_mbps(rx_phy);
-                link_info.set(info);
+                monitor.record_phy(tx_phy, rx_phy);
             }
             #[cfg(feature = "bonding")]
             GattConnectionEvent::PairingComplete {

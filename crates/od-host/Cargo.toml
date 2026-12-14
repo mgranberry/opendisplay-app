@@ -15,3 +15,7 @@ zlib-rs = "=0.6.9"
 sha2 = "=0.10.9"
 btleplug = { version = "0.11", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"], optional = true }
+
+[[example]]
+name = "ble_idle_relax_bench"
+required-features = ["ble-btleplug"]
