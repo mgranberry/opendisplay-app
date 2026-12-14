@@ -47,18 +47,21 @@ pub mod storage {
     use esp_hal::Blocking;
     use od_device::storage::{NorFlashRegion, SECTOR_SIZE, STORE_SECTORS};
 
-    /// 3-sector (`12 KiB`) NOR flash region backed by `esp_hal::flash::Flash`.
+    /// 3-sector (`12 KiB`) config + 1-sector (`4 KiB`) bond NOR flash region backed by `esp_hal::flash::Flash`.
     pub struct EspFlashRegion<'d> {
         flash: Flash<'d, Blocking>,
         base_offset: u32,
     }
+
+    const BOND_SECTOR_INDEX: u32 = STORE_SECTORS;
+    const TOTAL_RESERVED_SECTORS: u32 = STORE_SECTORS + 1;
 
     impl<'d> EspFlashRegion<'d> {
         /// Create a region at `base_offset` (must be 4 KiB sector-aligned and outside `.text`/`.rodata`).
         pub fn new(flash: FLASH<'d>, base_offset: u32) -> Result<Self, FlashError> {
             let flash = Flash::new(flash, FlashConfig::default())
                 .map_err(|_| FlashError::NotAligned)?;
-            let region_bytes = STORE_SECTORS * (SECTOR_SIZE as u32);
+            let region_bytes = TOTAL_RESERVED_SECTORS * (SECTOR_SIZE as u32);
             if !base_offset.is_multiple_of(SECTOR_SIZE as u32)
                 || base_offset
                     .checked_add(region_bytes)
@@ -67,6 +70,46 @@ pub mod storage {
                 return Err(FlashError::OutOfBounds);
             }
             Ok(Self { flash, base_offset })
+        }
+
+        /// Read `out.len()` bytes from the dedicated bond sector (`STORE_SECTORS`).
+        pub fn read_bond(&mut self, out: &mut [u8]) -> Result<(), FlashError> {
+            if out.len() > SECTOR_SIZE {
+                return Err(FlashError::OutOfBounds);
+            }
+            let bond_base = self.base_offset + BOND_SECTOR_INDEX * (SECTOR_SIZE as u32);
+            let mut pos = 0usize;
+            while pos < out.len() {
+                let addr = bond_base + pos as u32;
+                let mut word = [0u32; 1];
+                self.flash.read(addr, &mut word)?;
+                let word_bytes = word[0].to_le_bytes();
+                let take = 4.min(out.len() - pos);
+                out[pos..pos + take].copy_from_slice(&word_bytes[..take]);
+                pos += take;
+            }
+            Ok(())
+        }
+
+        /// Erase and write `data` (4-byte padded) into the dedicated bond sector (`STORE_SECTORS`).
+        pub fn write_bond(&mut self, data: &[u8]) -> Result<(), FlashError> {
+            if data.len() > SECTOR_SIZE {
+                return Err(FlashError::OutOfBounds);
+            }
+            let bond_base = self.base_offset + BOND_SECTOR_INDEX * (SECTOR_SIZE as u32);
+            // SAFETY: `bond_base..bond_base + SECTOR_SIZE` is reserved outside `.text`/`.rodata`.
+            unsafe { self.flash.erase(bond_base, bond_base + (SECTOR_SIZE as u32))? };
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let mut word_bytes = [0xFFu8; 4];
+                let take = 4.min(data.len() - pos);
+                word_bytes[..take].copy_from_slice(&data[pos..pos + take]);
+                let word = [u32::from_le_bytes(word_bytes)];
+                // SAFETY: `bond_base + pos` is 4-byte aligned inside the erased bond sector.
+                unsafe { self.flash.write(bond_base + pos as u32, &word)? };
+                pos += 4;
+            }
+            Ok(())
         }
     }
 

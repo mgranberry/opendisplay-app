@@ -2,7 +2,7 @@
 
 //! Shared Trouble BLE application for the named device targets.
 
-use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetDataLength, LeSetPhy};
+use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use core::cell::RefCell;
 use embassy_futures::join::join;
@@ -19,7 +19,13 @@ use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, Identi
 use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
 use trouble_host::prelude::*;
 
+#[cfg(feature = "bonding")]
+pub use bt_hci::param::{AddrKind, BdAddr};
 pub use trouble_host::prelude::{Controller, DefaultPacketPool, ExternalController, PacketPool};
+#[cfg(feature = "bonding")]
+pub use trouble_host::{
+    prelude::SecurityLevel, Address, BondInformation, Identity, IdentityResolvingKey, LongTermKey,
+};
 
 const MAX_CONNECTIONS: usize = 1;
 const MAX_BONDS: usize = 2;
@@ -60,7 +66,23 @@ pub struct TransferTimings {
     pub idle_wait_us: u64,
     pub conn_interval_us: u32,
     pub rssi_dbm: i8,
+    pub tx_phy: u8,
+    pub rx_phy: u8,
     pub completed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LinkInfo {
+    rssi_dbm: i8,
+    tx_phy: u8,
+    rx_phy: u8,
+}
+
+fn phy_to_mbps(phy: PhyKind) -> u8 {
+    match phy {
+        PhyKind::Le2M => 2,
+        PhyKind::Le1M | PhyKind::LeCoded | PhyKind::LeCodedS2 => 1,
+    }
 }
 
 impl TransferTimings {
@@ -105,6 +127,12 @@ pub trait ConfigPersistence {
     fn clear_reboot_flag(&mut self);
     fn mark_healthy(&mut self);
     fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
+    #[cfg(feature = "bonding")]
+    fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
+        None
+    }
+    #[cfg(feature = "bonding")]
+    fn save_bond(&mut self, _bond: &trouble_host::BondInformation) {}
 }
 
 /// Read-only in-memory persistence stub for bring-up boards without flash storage.
@@ -261,6 +289,7 @@ pub trait LinkController:
     Controller
     + ControllerCmdSync<LeReadLocalSupportedFeatures>
     + ControllerCmdSync<LeSetDataLength>
+    + ControllerCmdSync<LeReadPhy>
     + ControllerCmdAsync<LeSetPhy>
 {
 }
@@ -269,6 +298,7 @@ impl<T> LinkController for T where
     T: Controller
         + ControllerCmdSync<LeReadLocalSupportedFeatures>
         + ControllerCmdSync<LeSetDataLength>
+        + ControllerCmdSync<LeReadPhy>
         + ControllerCmdAsync<LeSetPhy>
 {
 }
@@ -363,6 +393,10 @@ async fn run_with_sink_impl<
     let mut resources: HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS> =
         HostResources::new();
     let stack = trouble_host::new(controller, &mut resources).build();
+    #[cfg(feature = "bonding")]
+    if let Some(bond) = persistence.load_bond() {
+        let _ = stack.add_bond_information(bond);
+    }
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
     let Ok(server) = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
@@ -408,6 +442,8 @@ async fn run_with_sink_impl<
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
+            #[cfg(feature = "bonding")]
+            let _ = connection.raw().set_bondable(true);
             serve_client::<_, _, FRAME>(
                 connection,
                 &server.display.command,
@@ -415,7 +451,7 @@ async fn run_with_sink_impl<
                 &device,
                 &mut sink,
                 &mut persistence,
-                0,
+                LinkInfo::default(),
             )
             .await;
         }
@@ -437,6 +473,10 @@ async fn run_with_sink_tuned<
     let mut resources: HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS> =
         HostResources::new();
     let stack = trouble_host::new(controller, &mut resources).build();
+    #[cfg(feature = "bonding")]
+    if let Some(bond) = persistence.load_bond() {
+        let _ = stack.add_bond_information(bond);
+    }
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
     let Ok(server) = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
@@ -482,12 +522,14 @@ async fn run_with_sink_tuned<
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
+            #[cfg(feature = "bonding")]
+            let _ = connection.raw().set_bondable(true);
             let conn_params = RequestedConnParams {
                 min_connection_interval: Duration::from_micros(7500),
                 max_connection_interval: Duration::from_micros(11250),
                 max_latency: 0,
-                min_event_length: Duration::from_millis(0),
-                max_event_length: Duration::from_millis(0),
+                min_event_length: Duration::from_micros(7500),
+                max_event_length: Duration::from_micros(7500),
                 supervision_timeout: Duration::from_secs(4),
             };
             let _ = with_timeout(
@@ -502,18 +544,27 @@ async fn run_with_sink_tuned<
                 connection.raw().update_data_length(&stack, 251, 2120),
             )
             .await;
-            let mut rssi_dbm = 0i8;
+            let mut link_info = LinkInfo::default();
             if let Ok(Ok(rssi)) =
                 with_timeout(Duration::from_millis(200), connection.raw().rssi(&stack)).await
             {
-                rssi_dbm = rssi;
-                if rssi >= PHY_2M_MIN_RSSI_DBM {
-                    let _ = with_timeout(
-                        Duration::from_millis(300),
-                        connection.raw().set_phy(&stack, PhyKind::Le2M),
-                    )
-                    .await;
-                }
+                link_info.rssi_dbm = rssi;
+            }
+            if link_info.rssi_dbm == 0 || link_info.rssi_dbm >= PHY_2M_MIN_RSSI_DBM {
+                let _ = with_timeout(
+                    Duration::from_millis(300),
+                    connection.raw().set_phy(&stack, PhyKind::Le2M),
+                )
+                .await;
+            }
+            if let Ok(Ok((tx, rx))) = with_timeout(
+                Duration::from_millis(200),
+                connection.raw().read_phy(&stack),
+            )
+            .await
+            {
+                link_info.tx_phy = phy_to_mbps(tx);
+                link_info.rx_phy = phy_to_mbps(rx);
             }
             serve_client::<_, _, FRAME>(
                 connection,
@@ -522,7 +573,7 @@ async fn run_with_sink_tuned<
                 &device,
                 &mut sink,
                 &mut persistence,
-                rssi_dbm,
+                link_info,
             )
             .await;
         }
@@ -532,14 +583,14 @@ async fn run_with_sink_tuned<
 
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
-pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
+async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     connection: GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     config: ApplicationConfiguration<'_>,
     device: &RefCell<SharedDevice<FRAME>>,
     sink: &mut S,
     persistence: &mut P,
-    rssi_dbm: i8,
+    link_info: LinkInfo,
 ) where
     S: DisplaySink,
     P: ConfigPersistence,
@@ -929,7 +980,9 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     timings.completed = ok;
                     timings.conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
-                    timings.rssi_dbm = rssi_dbm;
+                    timings.rssi_dbm = link_info.rssi_dbm;
+                    timings.tx_phy = link_info.tx_phy;
+                    timings.rx_phy = link_info.rx_phy;
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
                         let refresh =
@@ -964,6 +1017,12 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         break;
                     }
                 }
+            }
+            #[cfg(feature = "bonding")]
+            GattConnectionEvent::PairingComplete {
+                bond: Some(bond), ..
+            } => {
+                persistence.save_bond(&bond);
             }
             _ => {}
         }

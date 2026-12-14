@@ -8,6 +8,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use esp_alloc as _;
 mod app;
 use esp_backtrace as _;
+use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
@@ -22,7 +23,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 #[esp_rtos::main]
 async fn main(_spawner: embassy_executor::Spawner) -> ! {
-    let peripherals = esp_hal::init(esp_hal::Config::default());
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     // Hold battery power latch HIGH immediately on boot and park microSD CS HIGH.
     let _pwr_latch = od_esp32::power::hold_power_latch(peripherals.GPIO13);
     let _sd_cs = od_esp32::power::park_pin_high(peripherals.GPIO12);
@@ -34,7 +35,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let spi = match Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
-            .with_frequency(Rate::from_mhz(10))
+            .with_frequency(Rate::from_mhz(20))
             .with_mode(SpiMode::_0),
     ) {
         Ok(spi) => spi

@@ -2,9 +2,11 @@ use od_device::storage::{
     BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN,
 };
 use od_device::{DisplayConfiguration, DisplaySink};
-use od_device_ble::{ConfigCommitError, ConfigPersistence, NoopConfigPersistence, TransferTimings};
+use od_device_ble::{
+    ConfigCommitError, ConfigPersistence, NoopConfigPersistence, TransferTimings,
+};
 use od_esp32::storage::EspFlashRegion;
-use od_proto::config::{encode_config, ConfigError};
+use od_proto::config::{config_crc, encode_config, ConfigError};
 use od_proto::generated::tlv_schema::{
     BinaryInputs, DisplayConfig, ManufacturerData, PowerOption, SystemConfig,
 };
@@ -32,6 +34,9 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     height: X4_HEIGHT,
     color_scheme: wire::ColorScheme::Mono as u8,
 };
+
+const BOND_RECORD_LEN: usize = 48;
+const BOND_MAGIC: [u8; 4] = *b"ODBN";
 
 struct X4ConfigPersistence<'d> {
     flash: EspFlashRegion<'d>,
@@ -74,6 +79,62 @@ impl<'d> X4ConfigPersistence<'d> {
     }
 }
 
+fn encode_bond_record(bond: &od_device_ble::BondInformation) -> [u8; BOND_RECORD_LEN] {
+    let mut buf = [0u8; BOND_RECORD_LEN];
+    buf[..4].copy_from_slice(&BOND_MAGIC);
+    buf[4..20].copy_from_slice(&bond.ltk.0.to_le_bytes());
+    buf[20] = bond.identity.addr.kind.as_raw();
+    buf[21..27].copy_from_slice(bond.identity.addr.addr.raw());
+    if let Some(irk) = bond.identity.irk {
+        buf[27] = 1;
+        buf[28..44].copy_from_slice(&irk.0.get().to_le_bytes());
+    }
+    buf[44] = match bond.security_level {
+        od_device_ble::SecurityLevel::NoEncryption => 0,
+        od_device_ble::SecurityLevel::Encrypted => 1,
+        od_device_ble::SecurityLevel::EncryptedAuthenticated => 2,
+    };
+    buf[45] = u8::from(bond.is_bonded);
+    let crc = config_crc(&buf[..46]).unwrap_or(0);
+    buf[46..48].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn decode_bond_record(buf: &[u8; BOND_RECORD_LEN]) -> Option<od_device_ble::BondInformation> {
+    if buf[..4] != BOND_MAGIC {
+        return None;
+    }
+    let expected = u16::from_le_bytes([buf[46], buf[47]]);
+    if config_crc(&buf[..46]).ok()? != expected {
+        return None;
+    }
+    let ltk = od_device_ble::LongTermKey(u128::from_le_bytes(buf[4..20].try_into().ok()?));
+    let kind = od_device_ble::AddrKind::new(buf[20]);
+    let mut raw = [0u8; 6];
+    raw.copy_from_slice(&buf[21..27]);
+    let irk = if buf[27] == 1 {
+        let val = core::num::NonZeroU128::new(u128::from_le_bytes(buf[28..44].try_into().ok()?))?;
+        Some(od_device_ble::IdentityResolvingKey(val))
+    } else {
+        None
+    };
+    let security_level = match buf[44] {
+        1 => od_device_ble::SecurityLevel::Encrypted,
+        2 => od_device_ble::SecurityLevel::EncryptedAuthenticated,
+        _ => od_device_ble::SecurityLevel::NoEncryption,
+    };
+    let is_bonded = buf[45] != 0;
+    Some(od_device_ble::BondInformation::new(
+        od_device_ble::Identity {
+            addr: od_device_ble::Address::new(kind, od_device_ble::BdAddr::new(raw)),
+            irk,
+        },
+        ltk,
+        security_level,
+        is_bonded,
+    ))
+}
+
 impl ConfigPersistence for X4ConfigPersistence<'_> {
     fn current_config(&self) -> &[u8] {
         &self.config_buf[..self.config_len]
@@ -111,9 +172,11 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
         esp_println::println!(
-            "xfer ok={} ci={}us rssi={}dBm frames={} rx_bytes={} sacks={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us refresh={}us idle={}us",
+            "xfer ok={} ci={}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} sacks={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us refresh={}us idle={}us",
             t.completed,
             t.conn_interval_us,
+            t.tx_phy,
+            t.rx_phy,
             t.rssi_dbm,
             t.frames_rx,
             t.bytes_rx,
@@ -128,6 +191,19 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             t.refresh_us,
             t.idle_wait_us,
         );
+    }
+
+    fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
+        let mut buf = [0u8; BOND_RECORD_LEN];
+        self.flash.read_bond(&mut buf).ok()?;
+        decode_bond_record(&buf)
+    }
+
+    fn save_bond(&mut self, bond: &od_device_ble::BondInformation) {
+        let record = encode_bond_record(bond);
+        if let Err(err) = self.flash.write_bond(&record) {
+            esp_println::println!("save_bond failed: {:?}", err);
+        }
     }
 }
 

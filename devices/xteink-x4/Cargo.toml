@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 od-device = { path = "../../crates/od-device", features = ["zlib-rs"] }
-od-device-ble = { path = "../../crates/od-device-ble" }
+od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding"] }
 od-esp32 = { path = "../od-esp32", features = ["esp32c3"] }
 od-proto = { path = "../../crates/od-proto" }
 embassy-embedded-hal = "0.6"
