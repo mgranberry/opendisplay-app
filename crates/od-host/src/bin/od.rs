@@ -957,7 +957,9 @@ fn run_upload(args: &[String]) -> u8 {
             let cfg = CoordinatorConfig {
                 refresh_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
                 upload_inactivity_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
-                pipe_req_ack_every: opts.pipe_ack_every.unwrap_or(1),
+                pipe_req_ack_every: opts
+                    .pipe_ack_every
+                    .unwrap_or(CoordinatorConfig::default().pipe_req_ack_every),
                 ..CoordinatorConfig::default()
             };
             let mut coord = Coordinator::new(cfg, MemoryStorage::default());
@@ -1961,7 +1963,9 @@ fn run_upload_ble(
         connect_timeout_ms: timeout_ms,
         refresh_timeout_ms: timeout_ms,
         upload_inactivity_timeout_ms: timeout_ms,
-        pipe_req_ack_every: opts.pipe_ack_every.unwrap_or(1),
+        pipe_req_ack_every: opts
+            .pipe_ack_every
+            .unwrap_or(CoordinatorConfig::default().pipe_req_ack_every),
         ..CoordinatorConfig::default()
     };
     let mut coord = Coordinator::new(cfg, MemoryStorage::default());

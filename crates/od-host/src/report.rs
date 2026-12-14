@@ -502,6 +502,12 @@ impl UploadAttemptReport {
             self.raw_bytes,
             self.encoded_bytes,
         );
+        if let Some(transfer) = self.durations_us.transfer_us {
+            let _ = write!(s, " transfer={}us", transfer);
+        }
+        if let Some(refresh) = self.durations_us.refresh_wait_us {
+            let _ = write!(s, " refresh={}us", refresh);
+        }
         if let Some(e2e) = self.durations_us.end_to_end_us {
             let _ = write!(s, " e2e={}us", e2e);
         }
@@ -639,6 +645,9 @@ mod tests {
             &Ok(outcome),
             &events,
             &TransportMetrics {
+                first_write_us: Some(1_000),
+                end_ack_us: Some(8_000),
+                refresh_us: Some(11_500),
                 image_writes: 10,
                 encoded_bytes: 50,
                 ..TransportMetrics::default()
@@ -648,5 +657,6 @@ mod tests {
         assert!(json.contains("\"image_writes\":10,\"retransmissions\":3,"));
         let summary = report.format_human_summary();
         assert!(summary.contains("writes=10 retx=3 "));
+        assert!(summary.contains("transfer=7000us refresh=3500us e2e=12000us"));
     }
 }

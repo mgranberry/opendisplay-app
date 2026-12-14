@@ -219,7 +219,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
         esp_println::println!(
-            "xfer ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} sacks={} ooo={} dup={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us refresh={}us idle={}us",
+            "xfer ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} sacks={} ooo={} dup={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us transfer={}us refresh={}us total={}us idle={}us",
             t.completed,
             t.start_conn_interval_us,
             t.conn_interval_us,
@@ -238,7 +238,9 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             t.pkt_to_spi_min_us,
             t.avg_pkt_to_spi_us(),
             t.pkt_to_spi_max_us,
+            t.transfer_us,
             t.refresh_us,
+            t.total_us,
             t.idle_wait_us,
         );
     }

@@ -59,7 +59,7 @@ impl CallerId {
 /// assert_eq!(cfg.max_compound_steps, 16);
 /// assert_eq!(cfg.max_concurrent_pipe_writes, 4);
 /// assert_eq!(cfg.pipe_req_window, 32);
-/// assert_eq!(cfg.pipe_req_ack_every, 1);
+/// assert_eq!(cfg.pipe_req_ack_every, 8);
 /// assert_eq!(cfg.max_pending_driver_effects, 256);
 /// assert_eq!(cfg.max_progress_subscriptions, 256);
 /// assert_eq!(cfg.max_metadata_string_bytes, 256);
@@ -122,7 +122,7 @@ impl Default for CoordinatorConfig {
             max_compound_steps: 16,
             max_concurrent_pipe_writes: 4,
             pipe_req_window: 32,
-            pipe_req_ack_every: 1,
+            pipe_req_ack_every: 8,
             max_pending_driver_effects: 256,
             max_progress_subscriptions: 256,
             max_metadata_string_bytes: 256,

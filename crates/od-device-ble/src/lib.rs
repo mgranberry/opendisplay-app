@@ -130,6 +130,8 @@ pub struct TransferTimings {
     pub pkt_to_spi_sum_us: u64,
     pub pkt_to_spi_count: u32,
     pub refresh_us: u64,
+    pub transfer_us: u64,
+    pub total_us: u64,
     pub idle_wait_us: u64,
     pub start_conn_interval_us: u32,
     pub conn_interval_us: u32,
@@ -929,6 +931,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     };
     let mut config_writer = ConfigWriteReassembler::new();
     let mut timings = TransferTimings::default();
+    let mut upload_start: Option<Instant> = None;
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
@@ -1297,6 +1300,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             partial_rect = result.partial_rect;
                             if begin_frame_pending {
                                 timings.reset();
+                                upload_start = None;
                             }
                             if client.is_upload_active() || result.refresh_pending {
                                 timings.frames_rx = timings.frames_rx.saturating_add(1);
@@ -1331,6 +1335,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     timings.start_conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
                     let bf_start = Instant::now();
+                    upload_start = Some(bf_start);
                     let bf_res = sink.begin_frame(display, partial_rect).await;
                     timings.begin_frame_us = bf_start.elapsed().as_micros();
                     if bf_res.is_err() {
@@ -1342,6 +1347,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         refresh_pending = false;
                         persistence.on_transfer_timings(&timings);
                         timings.reset();
+                        upload_start = None;
                     }
                 }
                 if abort_pending {
@@ -1350,6 +1356,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     if timings.has_activity() {
                         persistence.on_transfer_timings(&timings);
                         timings.reset();
+                        upload_start = None;
                     }
                 }
                 if has_command
@@ -1377,8 +1384,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     timings.conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
                     let ref_start = Instant::now();
+                    if let Some(started) = upload_start {
+                        timings.transfer_us =
+                            ref_start.saturating_duration_since(started).as_micros();
+                    }
                     let ok = sink.refresh(refresh_mode).await.is_ok();
                     timings.refresh_us = ref_start.elapsed().as_micros();
+                    if let Some(started) = upload_start {
+                        timings.total_us = started.elapsed().as_micros();
+                    }
                     timings.completed = ok;
                     let info = monitor.snapshot();
                     timings.rssi_dbm = info.rssi_dbm;
@@ -1404,6 +1418,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     }
                     persistence.on_transfer_timings(&timings);
                     timings.reset();
+                    upload_start = None;
                 }
             }
             GattConnectionEvent::Gatt { event } => {
