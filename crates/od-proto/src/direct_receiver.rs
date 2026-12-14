@@ -754,6 +754,165 @@ impl DirectReceiver {
         })
     }
 
+    /// Validates and begins a `CMD_DIRECT_WRITE_START` (`0x0070`) or
+    /// `CMD_PARTIAL_WRITE_START` (`0x0075`) session without streaming any inline
+    /// `initial_zlib` / `initial_stream` bytes yet, returning `(outcome, initial_offset)`.
+    /// Callers must call `begin_frame` on the display sink before feeding
+    /// `&frame[initial_offset..]` via [`Self::feed_initial_drive_data_async`].
+    pub fn begin_start_header<I: DirectInflater>(
+        &mut self,
+        frame: &[u8],
+        inflater: &mut I,
+        out: &mut [u8],
+    ) -> Result<(DirectReceiveOutcome, usize), DirectReceiveError> {
+        let (&prefix, rest) = frame
+            .split_first()
+            .ok_or(DirectReceiveError::InvalidFrame)?;
+        let (&op_byte, _) = rest.split_first().ok_or(DirectReceiveError::InvalidFrame)?;
+        if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Err(DirectReceiveError::InvalidFrame);
+        }
+        let op = CommandOpcode(u16::from(op_byte));
+        if self.phase != DirectReceivePhase::Idle {
+            return self
+                .reject_nack(op, out, DirectReceiveReject::WrongPhase)
+                .map(|o| (o, frame.len()));
+        }
+        let cmd = match CommandDecoder::decode_direct(frame) {
+            Ok(cmd) => cmd,
+            Err(_) => {
+                return self
+                    .reject_nack(op, out, DirectReceiveReject::InvalidCommand)
+                    .map(|o| (o, frame.len()));
+            }
+        };
+        match cmd {
+            Command::DirectWriteStart(DirectStart::Bare) => {
+                let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+                self.phase = DirectReceivePhase::Receiving;
+                self.mode = DirectReceiveMode::Uncompressed;
+                self.compressed = false;
+                self.active_partial_rect = None;
+                self.expected_bytes = self.expected_frame_bytes;
+                self.received_bytes = 0;
+                self.pending_etag = None;
+                Ok((
+                    DirectReceiveOutcome {
+                        reply_len,
+                        event: DirectReceiveEvent::Started {
+                            mode: DirectReceiveMode::Uncompressed,
+                            expected_bytes: self.expected_bytes,
+                        },
+                    },
+                    frame.len(),
+                ))
+            }
+            Command::DirectWriteStart(DirectStart::Compressed {
+                uncompressed_size,
+                initial_zlib,
+            }) => {
+                if !self.supports_compression
+                    || uncompressed_size != self.expected_frame_bytes
+                    || inflater.begin(uncompressed_size).is_err()
+                {
+                    inflater.reset();
+                    return self
+                        .reject_nack(op, out, DirectReceiveReject::CompressionRefused)
+                        .map(|o| (o, frame.len()));
+                }
+                let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+                self.phase = DirectReceivePhase::Receiving;
+                self.mode = DirectReceiveMode::Compressed;
+                self.compressed = true;
+                self.active_partial_rect = None;
+                self.expected_bytes = uncompressed_size;
+                self.received_bytes = 0;
+                self.pending_etag = None;
+                let initial_offset = frame.len().saturating_sub(initial_zlib.len());
+                Ok((
+                    DirectReceiveOutcome {
+                        reply_len,
+                        event: DirectReceiveEvent::Started {
+                            mode: DirectReceiveMode::Compressed,
+                            expected_bytes: uncompressed_size,
+                        },
+                    },
+                    initial_offset,
+                ))
+            }
+            Command::PartialWriteStart {
+                config: pcfg,
+                initial_stream,
+            } => {
+                if !self.supports_partial || !self.is_1bpp {
+                    return self
+                        .reject_partial(PartialNack::Unsupported, out)
+                        .map(|o| (o, frame.len()));
+                }
+                if self.committed_etag != Some(pcfg.old_etag) {
+                    return self
+                        .reject_partial(PartialNack::EtagMismatch, out)
+                        .map(|o| (o, frame.len()));
+                }
+                if u32::from(pcfg.x) + u32::from(pcfg.w) > u32::from(self.panel_width)
+                    || u32::from(pcfg.y) + u32::from(pcfg.h) > u32::from(self.panel_height)
+                {
+                    return self
+                        .reject_partial(PartialNack::RectOob, out)
+                        .map(|o| (o, frame.len()));
+                }
+                let plane_bytes = u32::from(pcfg.w / 8).saturating_mul(u32::from(pcfg.h));
+                let Some(expected) = plane_bytes
+                    .checked_mul(PARTIAL_PLANE_COUNT)
+                    .filter(|&n| n > 0)
+                else {
+                    return self
+                        .reject_partial(PartialNack::Stream, out)
+                        .map(|o| (o, frame.len()));
+                };
+                let compressed = (pcfg.flags & PARTIAL_FLAG_COMPRESSED) != 0;
+                if compressed && !self.supports_compression {
+                    return self
+                        .reject_partial(PartialNack::Flags, out)
+                        .map(|o| (o, frame.len()));
+                }
+                if compressed && inflater.begin(expected).is_err() {
+                    inflater.reset();
+                    return self
+                        .reject_partial(PartialNack::Flags, out)
+                        .map(|o| (o, frame.len()));
+                }
+                let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+                self.phase = DirectReceivePhase::Receiving;
+                self.mode = DirectReceiveMode::Partial1bpp;
+                self.compressed = compressed;
+                self.active_partial_rect = Some(PartialRect {
+                    x: pcfg.x,
+                    y: pcfg.y,
+                    w: pcfg.w,
+                    h: pcfg.h,
+                });
+                self.expected_bytes = expected;
+                self.received_bytes = 0;
+                self.pending_etag = Some(pcfg.new_etag);
+                let initial_offset = frame.len().saturating_sub(initial_stream.len());
+                Ok((
+                    DirectReceiveOutcome {
+                        reply_len,
+                        event: DirectReceiveEvent::Started {
+                            mode: DirectReceiveMode::Partial1bpp,
+                            expected_bytes: expected,
+                        },
+                    },
+                    initial_offset,
+                ))
+            }
+            _ => self
+                .reject_nack(op, out, DirectReceiveReject::UnsupportedCommand)
+                .map(|o| (o, frame.len())),
+        }
+    }
+
     /// Starts a `CMD_DRIVE_WRITE_START` (`0x0085`) session after the caller resolves
     /// `mode`, `passes`, `expected_bytes`, and `temp_c` from the device config.
     pub fn begin_drive_write<I: DirectInflater>(
@@ -845,8 +1004,8 @@ impl DirectReceiver {
             push_inflated_async(
                 inflater,
                 initial_data,
-                self.expected_bytes,
                 self.received_bytes,
+                self.expected_bytes,
                 &mut next_written,
                 chunk_buf,
                 &mut on_data,

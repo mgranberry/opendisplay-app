@@ -1268,6 +1268,100 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         response_len = 3;
                     } else if pkt_bytes.len() >= 2
                         && pkt_bytes[0] == 0x00
+                        && (pkt_bytes[1] == wire::CMD_DIRECT_WRITE_START as u8
+                            || pkt_bytes[1] == wire::CMD_PARTIAL_WRITE_START as u8)
+                    {
+                        let op_byte = pkt_bytes[1];
+                        let pkt_len = pkt_bytes.len() as u32;
+                        let pkt_start = Instant::now();
+                        if let Ok((result, initial_offset)) =
+                            client.handle_direct_or_partial_start(pkt_bytes)
+                        {
+                            let reply_bytes = result.response();
+                            response_len = reply_bytes.len();
+                            response[..response_len].copy_from_slice(reply_bytes);
+                            if result.begin_frame_pending {
+                                timings.reset();
+                                timings.start_conn_interval_us =
+                                    connection.raw().params().conn_interval.as_micros() as u32;
+                                let bf_start = Instant::now();
+                                upload_start = Some(bf_start);
+                                let bf_res = sink.begin_frame(display, result.partial_rect).await;
+                                timings.begin_frame_us = bf_start.elapsed().as_micros();
+                                if bf_res.is_err() {
+                                    client.abort_upload();
+                                    monitor.record_activity(false);
+                                    sink.abort().await;
+                                    response[0] = wire::RESP_NACK as u8;
+                                    response[1] = op_byte;
+                                    response_len = 2;
+                                    persistence.on_transfer_timings(&timings);
+                                    timings.reset();
+                                    upload_start = None;
+                                } else if initial_offset < pkt_bytes.len() {
+                                    let mut first_spi_chunk = true;
+                                    let mut pkt_spi_us = 0u64;
+                                    let feed_res = client
+                                        .feed_initial_drive_data_streaming(
+                                            &pkt_bytes[initial_offset..],
+                                            chunk_buf,
+                                            async |offset, packed| {
+                                                if first_spi_chunk {
+                                                    first_spi_chunk = false;
+                                                    timings.record_pkt_to_spi(
+                                                        pkt_start.elapsed().as_micros(),
+                                                    );
+                                                }
+                                                let spi_start = Instant::now();
+                                                let res = sink
+                                                    .write_chunk(offset as usize, packed)
+                                                    .await
+                                                    .map_err(|_| ());
+                                                pkt_spi_us = pkt_spi_us.saturating_add(
+                                                    spi_start.elapsed().as_micros(),
+                                                );
+                                                res
+                                            },
+                                        )
+                                        .await;
+                                    if feed_res.is_err() {
+                                        client.abort_upload();
+                                        monitor.record_activity(false);
+                                        sink.abort().await;
+                                        response[0] = wire::RESP_NACK as u8;
+                                        response[1] = op_byte;
+                                        if op_byte == wire::CMD_PARTIAL_WRITE_START as u8 {
+                                            response[2] = wire::OD_ERR_PARTIAL_STREAM as u8;
+                                            response_len = 3;
+                                        } else {
+                                            response_len = 2;
+                                        }
+                                        persistence.on_transfer_timings(&timings);
+                                        timings.reset();
+                                        upload_start = None;
+                                    } else {
+                                        timings.spi_write_us =
+                                            timings.spi_write_us.saturating_add(pkt_spi_us);
+                                    }
+                                }
+                            }
+                            if client.is_upload_active() {
+                                let dispatch_us = pkt_start.elapsed().as_micros();
+                                timings.frames_rx = timings.frames_rx.saturating_add(1);
+                                timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
+                                timings.ble_dispatch_us =
+                                    timings.ble_dispatch_us.saturating_add(dispatch_us);
+                                timings.inflate_and_proto_us =
+                                    timings.ble_dispatch_us.saturating_sub(timings.spi_write_us);
+                            }
+                            abort_pending = result.abort_pending;
+                            monitor.record_activity(client.is_upload_active());
+                            if result.is_ack() || response_len == 0 {
+                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            }
+                        }
+                    } else if pkt_bytes.len() >= 2
+                        && pkt_bytes[0] == 0x00
                         && pkt_bytes[1] == wire::CMD_DRIVE_WRITE_START as u8
                     {
                         let pkt_len = pkt_bytes.len() as u32;
@@ -1609,6 +1703,15 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
             .handle_drive_write_start(self.generation, request, config_blob)
     }
 
+    fn handle_direct_or_partial_start(
+        &self,
+        request: &[u8],
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        self.device
+            .borrow_mut()
+            .handle_direct_or_partial_start(self.generation, request)
+    }
+
     #[allow(clippy::await_holding_refcell_ref)]
     async fn feed_initial_drive_data_streaming(
         &self,
@@ -1861,5 +1964,91 @@ mod tests {
         assert!(!client.has_pending_sack());
         assert!(client.disconnect());
         assert!(!client.is_upload_active());
+    }
+
+    #[test]
+    fn partial_start_calls_begin_frame_before_streaming_initial_data() {
+        use core::future::Future;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            const VTABLE: RawWakerVTable =
+                RawWakerVTable::new(|d| RawWaker::new(d, &VTABLE), |_| {}, |_| {}, |_| {});
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(fut);
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+            }
+        }
+
+        let display = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: true,
+        };
+        let device = RefCell::new(SharedDevice::<64>::new(display).unwrap());
+        let client = Client::connect(&device).unwrap();
+
+        // Establish baseline etag = 1 via a bare 8-byte direct upload.
+        let r0 = client
+            .process_packet(&DevicePacket::copy_from(&[0x00, 0x70]).unwrap())
+            .unwrap();
+        assert!(r0.begin_frame_pending);
+        let mut data_pkt = [0u8; 10];
+        data_pkt[0] = 0x00;
+        data_pkt[1] = 0x71;
+        let _ = client
+            .process_packet(&DevicePacket::copy_from(&data_pkt).unwrap())
+            .unwrap();
+        let mut end_pkt = [0u8; 7];
+        end_pkt[0] = 0x00;
+        end_pkt[1] = 0x72;
+        end_pkt[2] = 0x00;
+        end_pkt[3..7].copy_from_slice(&1u32.to_be_bytes());
+        let r_end = client
+            .process_packet(&DevicePacket::copy_from(&end_pkt).unwrap())
+            .unwrap();
+        assert!(r_end.refresh_pending);
+        client.complete_refresh(true).unwrap();
+
+        // Now send 0x0075 PartialWriteStart with 4 bytes of inline initial_stream.
+        let mut pkt = [0u8; 23];
+        pkt[0] = 0x00;
+        pkt[1] = wire::CMD_PARTIAL_WRITE_START as u8;
+        pkt[2] = 0; // flags (uncompressed)
+        pkt[3..7].copy_from_slice(&1u32.to_be_bytes()); // old_etag
+        pkt[7..11].copy_from_slice(&2u32.to_be_bytes()); // new_etag
+        pkt[11..13].copy_from_slice(&0u16.to_be_bytes()); // x
+        pkt[13..15].copy_from_slice(&0u16.to_be_bytes()); // y
+        pkt[15..17].copy_from_slice(&8u16.to_be_bytes()); // w=8
+        pkt[17..19].copy_from_slice(&2u16.to_be_bytes()); // h=2 -> 2 planes * 2B = 4B
+        pkt[19..23].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let (reply, initial_offset) = client.handle_direct_or_partial_start(&pkt).unwrap();
+        assert!(reply.begin_frame_pending);
+        assert_eq!(initial_offset, 19);
+
+        let began = true;
+        let mut written = [0u8; 4];
+        let mut written_len = 0usize;
+        let mut chunk_buf = [0u8; 64];
+        block_on(client.feed_initial_drive_data_streaming(
+            &pkt[initial_offset..],
+            &mut chunk_buf,
+            async |offset, data| {
+                assert!(began, "write_chunk must not run before begin_frame");
+                let start = offset as usize;
+                written[start..start + data.len()].copy_from_slice(data);
+                written_len += data.len();
+                Ok(())
+            },
+        ))
+        .unwrap();
+        assert_eq!(written_len, 4);
+        assert_eq!(written, [0xAA, 0xBB, 0xCC, 0xDD]);
     }
 }

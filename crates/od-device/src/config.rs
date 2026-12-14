@@ -1,11 +1,35 @@
 //! Config-driven power, pin-latch, and input settings parsed from OpenDisplay TLVs.
 
 use od_proto::config::FlexEnvelope;
-use od_proto::generated::tlv_schema::{BinaryInputs, PowerOption, SystemConfig};
+use od_proto::generated::tlv_schema::{BinaryInputs, DataBus, PowerOption, SystemConfig};
 use od_proto::generated::wire_constants as wire;
 
 /// Sentinel pin number indicating an unused GPIO in OpenDisplay config TLVs.
 pub const PIN_UNUSED: u8 = 0xFF;
+
+/// Minimum allowed SPI bus frequency (Hz) when reading `DataBus` config.
+pub const MIN_SPI_SPEED_HZ: u32 = 1_000_000;
+/// Maximum allowed SPI bus frequency (Hz) when reading `DataBus` config.
+pub const MAX_SPI_SPEED_HZ: u32 = 40_000_000;
+
+/// Extracts the SPI bus frequency in Hz from a Flex `DataBus` (`0x21`) TLV,
+/// falling back to `default_hz` when missing or zero, clamped to
+/// `[MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ]`.
+pub fn spi_speed_hz_from_blob(blob: &[u8], default_hz: u32) -> u32 {
+    let fallback = default_hz.clamp(MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ);
+    let Ok(env) = FlexEnvelope::parse(blob) else {
+        return fallback;
+    };
+    let Ok(Some(bus)) = env.tlvs().get::<DataBus>() else {
+        return fallback;
+    };
+    let hz = bus.bus_speed_hz();
+    if hz == 0 {
+        fallback
+    } else {
+        hz.clamp(MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ)
+    }
+}
 
 /// Hardware-agnostic power, battery, USB-sense, and binary-input settings
 /// extracted from the active OpenDisplay Flex config blob.
@@ -244,5 +268,46 @@ mod tests {
         assert!(cfg.battery_sense_enable_inverted());
         assert_eq!(cfg.tx_power_dbm(), -5);
         assert_eq!(DevicePowerConfig::default().tx_power_dbm(), 8);
+    }
+
+    #[test]
+    fn spi_speed_hz_from_blob_handles_missing_zero_valid_and_clamping() {
+        use od_proto::config::encode_config;
+        assert_eq!(spi_speed_hz_from_blob(&[], 20_000_000), 20_000_000);
+        assert_eq!(spi_speed_hz_from_blob(&[], 500_000), MIN_SPI_SPEED_HZ);
+
+        let mut bus = DataBus::zeroed();
+        let mut pkts = [0u8; 64];
+        pkts[0] = 0;
+        pkts[1] = DataBus::<()>::ID;
+        pkts[2..2 + bus.as_bytes().len()].copy_from_slice(bus.as_bytes());
+        let mut out = [0u8; 128];
+
+        // Zero bus_speed_hz falls back to default.
+        let len0 = encode_config(&pkts[..2 + bus.as_bytes().len()], &mut out).unwrap();
+        assert_eq!(spi_speed_hz_from_blob(&out[..len0], 20_000_000), 20_000_000);
+
+        // Explicit 10 MHz.
+        bus.set_bus_speed_hz(10_000_000);
+        pkts[2..2 + bus.as_bytes().len()].copy_from_slice(bus.as_bytes());
+        let len1 = encode_config(&pkts[..2 + bus.as_bytes().len()], &mut out).unwrap();
+        assert_eq!(spi_speed_hz_from_blob(&out[..len1], 20_000_000), 10_000_000);
+
+        // Clamped above MAX_SPI_SPEED_HZ and below MIN_SPI_SPEED_HZ.
+        bus.set_bus_speed_hz(80_000_000);
+        pkts[2..2 + bus.as_bytes().len()].copy_from_slice(bus.as_bytes());
+        let len2 = encode_config(&pkts[..2 + bus.as_bytes().len()], &mut out).unwrap();
+        assert_eq!(
+            spi_speed_hz_from_blob(&out[..len2], 20_000_000),
+            MAX_SPI_SPEED_HZ
+        );
+
+        bus.set_bus_speed_hz(100_000);
+        pkts[2..2 + bus.as_bytes().len()].copy_from_slice(bus.as_bytes());
+        let len3 = encode_config(&pkts[..2 + bus.as_bytes().len()], &mut out).unwrap();
+        assert_eq!(
+            spi_speed_hz_from_blob(&out[..len3], 20_000_000),
+            MIN_SPI_SPEED_HZ
+        );
     }
 }

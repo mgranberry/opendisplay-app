@@ -868,6 +868,70 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         Ok((reply, initial_offset))
     }
 
+    /// Processes `CMD_DIRECT_WRITE_START` (`0x0070`) or `CMD_PARTIAL_WRITE_START` (`0x0075`)
+    /// without streaming any inline `initial_zlib` / `initial_stream` bytes yet, returning
+    /// `(reply, initial_offset)`. Callers must run `begin_frame` before calling
+    /// [`Self::feed_initial_drive_data_streaming`] on `&request[initial_offset..]`.
+    pub fn handle_direct_or_partial_start(
+        &mut self,
+        request: &[u8],
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&op_byte, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Err(DeviceError::InvalidRequest);
+        }
+
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        if self.active_protocol == ActiveProtocol::Pipe {
+            let len = ResponseEncoder::encode_nack(
+                CommandOpcode(u16::from(op_byte)),
+                &[],
+                &mut reply_buf,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                request.len(),
+            ));
+        }
+
+        let was_active = self.active_protocol == ActiveProtocol::Direct;
+        let (outcome, initial_offset) = self
+            .receiver
+            .begin_start_header(request, &mut self.inflater, &mut reply_buf)
+            .map_err(|err| match err {
+                DirectReceiveError::InvalidFrame
+                | DirectReceiveError::InvalidConfig
+                | DirectReceiveError::WrongPhase => DeviceError::InvalidRequest,
+                DirectReceiveError::BufferTooShort => DeviceError::FrameTooLarge,
+            })?;
+
+        let mut begin_frame_pending = false;
+        let mut partial_rect = None;
+        let mut abort_pending = false;
+        if let DirectReceiveEvent::Started { .. } = outcome.event {
+            self.active_protocol = ActiveProtocol::Direct;
+            begin_frame_pending = true;
+            partial_rect = self.receiver.active_partial_rect();
+        }
+        if self.receiver.phase() == DirectReceivePhase::Failed {
+            abort_pending = was_active;
+            self.reset();
+        }
+
+        let mut reply = DeviceReply::with_lifecycle(
+            &reply_buf[..outcome.reply_len],
+            begin_frame_pending,
+            false,
+            abort_pending,
+            false,
+            None,
+        )?;
+        reply.partial_rect = partial_rect;
+        Ok((reply, initial_offset))
+    }
+
     /// Streams optional inline `initial_data` from `CMD_DRIVE_WRITE_START` (`0x0085`)
     /// into `sink` after `begin_frame` has succeeded.
     pub async fn feed_initial_drive_data_streaming<E, F>(
@@ -1450,6 +1514,37 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             ));
         }
         let (reply, offset) = self.core.handle_drive_write_start(request, config_blob)?;
+        if self.owner == Some(generation) && !self.core.is_active() {
+            self.owner = None;
+        } else if self.owner.is_none() && self.core.is_active() {
+            self.owner = Some(generation);
+        }
+        Ok((reply, offset))
+    }
+
+    pub fn handle_direct_or_partial_start(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        if !self.connections.contains(&Some(generation)) {
+            return Err(DeviceError::RetiredConnection);
+        }
+        let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Err(DeviceError::InvalidRequest);
+        }
+        if self.owner.is_some_and(|owner| owner != generation) {
+            let mut nack = [0u8; 2];
+            ResponseEncoder::encode_nack(CommandOpcode(u16::from(command)), &[], &mut nack)
+                .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&nack, false, false, None)?,
+                request.len(),
+            ));
+        }
+        let (reply, offset) = self.core.handle_direct_or_partial_start(request)?;
         if self.owner == Some(generation) && !self.core.is_active() {
             self.owner = None;
         } else if self.owner.is_none() && self.core.is_active() {

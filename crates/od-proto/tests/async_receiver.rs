@@ -353,3 +353,108 @@ fn direct_async_uncompressed_and_sink_failure() {
         }
     ));
 }
+
+#[test]
+fn begin_start_header_defers_inline_initial_data_until_feed_for_0x0070_and_0x0075() {
+    // 1) Compressed 0x0070 with inline initial_zlib bytes:
+    let mut rx = DirectReceiver::new(DirectReceiverConfig {
+        panel_width: 16,
+        panel_height: 8,
+        expected_frame_bytes: 5,
+        supports_compression: true,
+        supports_partial: true,
+        is_1bpp: true,
+        initial_etag: Some(1),
+    })
+    .unwrap();
+    let mut inflater = PullRleInflater::new();
+    let mut out = [0u8; 32];
+    // [0x00, 0x70, uncompressed_size=5 (LE u32), initial_zlib=(2, 0x11, 2, 0x22)]
+    let mut frame = [0u8; 10];
+    frame[0] = 0x00;
+    frame[1] = wire::CMD_DIRECT_WRITE_START as u8;
+    frame[2..6].copy_from_slice(&5u32.to_le_bytes());
+    frame[6..10].copy_from_slice(&[2, 0x11, 2, 0x22]);
+
+    let (start_outcome, initial_offset) = rx
+        .begin_start_header(&frame, &mut inflater, &mut out)
+        .unwrap();
+    assert!(matches!(
+        start_outcome.event,
+        DirectReceiveEvent::Started {
+            expected_bytes: 5,
+            ..
+        }
+    ));
+    assert_eq!(initial_offset, 6);
+
+    let mut chunk_buf = [0u8; 2];
+    let mut received = [0u8; 5];
+    let mut first_offset = None;
+    block_on(rx.feed_initial_drive_data_async(
+        &frame[initial_offset..],
+        &mut inflater,
+        &mut chunk_buf,
+        async |offset, data| {
+            first_offset.get_or_insert(offset);
+            let start = offset as usize;
+            received[start..start + data.len()].copy_from_slice(data);
+            Ok::<(), ()>(())
+        },
+    ))
+    .unwrap();
+    assert_eq!(first_offset, Some(0));
+    assert_eq!(&received[..4], &[0x11, 0x11, 0x22, 0x22]);
+
+    // 2) Partial 0x0075 with inline uncompressed initial_stream bytes:
+    let mut prx = DirectReceiver::new(DirectReceiverConfig {
+        panel_width: 16,
+        panel_height: 8,
+        expected_frame_bytes: 16,
+        supports_compression: true,
+        supports_partial: true,
+        is_1bpp: true,
+        initial_etag: Some(7),
+    })
+    .unwrap();
+    let mut pframe = [0u8; 22];
+    pframe[0] = 0x00;
+    pframe[1] = wire::CMD_PARTIAL_WRITE_START as u8;
+    pframe[2] = 0; // flags (uncompressed)
+    pframe[3..7].copy_from_slice(&7u32.to_be_bytes()); // old_etag
+    pframe[7..11].copy_from_slice(&8u32.to_be_bytes()); // new_etag
+    pframe[11..13].copy_from_slice(&0u16.to_be_bytes()); // x
+    pframe[13..15].copy_from_slice(&0u16.to_be_bytes()); // y
+    pframe[15..17].copy_from_slice(&8u16.to_be_bytes()); // w=8
+    pframe[17..19].copy_from_slice(&2u16.to_be_bytes()); // h=2 -> 2 planes * 2B = 4B
+    pframe[19..22].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+    let (p_outcome, p_offset) = prx
+        .begin_start_header(&pframe, &mut NoInflater, &mut out)
+        .unwrap();
+    assert!(matches!(
+        p_outcome.event,
+        DirectReceiveEvent::Started {
+            expected_bytes: 4,
+            ..
+        }
+    ));
+    assert_eq!(p_offset, 19);
+
+    let mut preceived = [0u8; 4];
+    let mut p_first_offset = None;
+    block_on(prx.feed_initial_drive_data_async(
+        &pframe[p_offset..],
+        &mut NoInflater,
+        &mut chunk_buf,
+        async |offset, data| {
+            p_first_offset.get_or_insert(offset);
+            let start = offset as usize;
+            preceived[start..start + data.len()].copy_from_slice(data);
+            Ok::<(), ()>(())
+        },
+    ))
+    .unwrap();
+    assert_eq!(p_first_offset, Some(0));
+    assert_eq!(&preceived[..3], &[0xAA, 0xBB, 0xCC]);
+}

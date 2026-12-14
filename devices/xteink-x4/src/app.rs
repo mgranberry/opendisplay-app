@@ -363,21 +363,26 @@ pub fn build_default_power_config() -> DevicePowerConfig {
     }
 }
 
-pub async fn run<C, SPI, DC, RST, BUSY, P>(
-    controller: C,
-    spi: SPI,
-    dc: DC,
-    rst: RST,
-    busy: BUSY,
-    stage: &'static mut [u8],
-    flash: Option<EspFlashRegion<'_>>,
-) where
-    C: od_device_ble::LinkController,
-    SPI: embedded_hal_async::spi::SpiDevice,
-    DC: embedded_hal::digital::OutputPin<Error = P>,
-    RST: embedded_hal::digital::OutputPin<Error = P>,
-    BUSY: embedded_hal::digital::InputPin<Error = P> + embedded_hal_async::digital::Wait,
-{
+pub struct BootConfig<'d> {
+    persistence: Option<X4ConfigPersistence<'d>>,
+    default_buf: [u8; 1280],
+    default_len: usize,
+}
+
+impl<'d> BootConfig<'d> {
+    pub fn current_config(&self) -> &[u8] {
+        match &self.persistence {
+            Some(p) => p.current_config(),
+            None => &self.default_buf[..self.default_len],
+        }
+    }
+
+    pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
+        od_device::config::spi_speed_hz_from_blob(self.current_config(), default_hz)
+    }
+}
+
+pub fn boot_config<'d>(flash: Option<EspFlashRegion<'d>>) -> BootConfig<'d> {
     let mut default_buf = [0u8; 1280];
     let default_len = match build_x4_config(&mut default_buf) {
         Ok(len) => len,
@@ -386,7 +391,30 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
             0
         }
     };
-    let default_blob = &default_buf[..default_len];
+    let persistence = flash.map(|region| X4ConfigPersistence::boot(region, &default_buf[..default_len]));
+    BootConfig {
+        persistence,
+        default_buf,
+        default_len,
+    }
+}
+
+pub async fn run<C, SPI, DC, RST, BUSY, P>(
+    controller: C,
+    spi: SPI,
+    dc: DC,
+    rst: RST,
+    busy: BUSY,
+    stage: &'static mut [u8],
+    boot: BootConfig<'_>,
+) where
+    C: od_device_ble::LinkController,
+    SPI: embedded_hal_async::spi::SpiDevice,
+    DC: embedded_hal::digital::OutputPin<Error = P>,
+    RST: embedded_hal::digital::OutputPin<Error = P>,
+    BUSY: embedded_hal::digital::InputPin<Error = P> + embedded_hal_async::digital::Wait,
+{
+    let default_blob = &boot.default_buf[..boot.default_len];
     let mut app_cfg = od_device_ble::ApplicationConfiguration {
         name: "OD-X4",
         display: DISPLAY_CONFIG,
@@ -399,9 +427,8 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
     static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
     let active_storage = ACTIVE_FLEX_CONFIG.init([0u8; MAX_PERSISTED_CONFIG_LEN]);
 
-    match flash {
-        Some(region) => {
-            let persistence = X4ConfigPersistence::boot(region, default_blob);
+    match boot.persistence {
+        Some(persistence) => {
             let active_len = persistence.current_config().len();
             active_storage[..active_len].copy_from_slice(persistence.current_config());
             app_cfg.display =
@@ -409,7 +436,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
             esp_println::println!(
                 "flex config active_len={} default_len={} parse_ok={} color_scheme={}",
                 active_len,
-                default_len,
+                boot.default_len,
                 od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok(),
                 app_cfg.display.color_scheme
             );
@@ -430,16 +457,16 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
             .await;
         }
         None => {
-            active_storage[..default_len].copy_from_slice(default_blob);
+            active_storage[..boot.default_len].copy_from_slice(default_blob);
             app_cfg.display =
-                DisplayConfiguration::from_blob_or(&active_storage[..default_len], DISPLAY_CONFIG);
+                DisplayConfiguration::from_blob_or(&active_storage[..boot.default_len], DISPLAY_CONFIG);
             let sink = FlexDisplaySink::new(
                 spi,
                 dc,
                 rst,
                 busy,
                 stage,
-                &active_storage[..default_len],
+                &active_storage[..boot.default_len],
             );
             let persistence = NoopConfigPersistence::new(default_blob);
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(

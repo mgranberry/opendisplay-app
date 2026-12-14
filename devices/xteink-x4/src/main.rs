@@ -264,10 +264,49 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
     };
 
+const fn parse_spi_mhz_env() -> u32 {
+    let Some(s) = option_env!("X4_SPI_MHZ") else {
+        return 20;
+    };
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 20;
+    }
+    let mut val = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return 20;
+        }
+        val = val * 10 + (b - b'0') as u32;
+        i += 1;
+    }
+    if val < 1 {
+        1
+    } else if val > 40 {
+        40
+    } else {
+        val
+    }
+}
+
+const DEFAULT_SPI_SPEED_HZ: u32 = parse_spi_mhz_env() * 1_000_000;
+
+    let flash_region = match EspFlashRegion::new(peripherals.FLASH, CONFIG_FLASH_OFFSET) {
+        Ok(region) => Some(region),
+        Err(err) => {
+            esp_println::println!("Flash config region init failed: {:?}", err);
+            None
+        }
+    };
+    let boot_cfg = app::boot_config(flash_region);
+    let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
+
     let spi = match Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
-            .with_frequency(Rate::from_mhz(10))
+            .with_frequency(Rate::from_hz(spi_speed_hz))
             .with_mode(SpiMode::_0),
     ) {
         Ok(spi) => spi
@@ -295,14 +334,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     );
     static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
     let epd_stage = EPD_STAGE.init([0u8; WRITE_STAGE_LEN]);
-
-    let flash_region = match EspFlashRegion::new(peripherals.FLASH, CONFIG_FLASH_OFFSET) {
-        Ok(region) => Some(region),
-        Err(err) => {
-            esp_println::println!("Flash config region init failed: {:?}", err);
-            None
-        }
-    };
 
     let pwr_btn = Input::new(
         peripherals.GPIO3,
@@ -357,8 +388,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     ) {
         Ok(controller) => {
             esp_println::println!(
-                "OD-X4 boot ok cpu_pd={} modem_sleep=true heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",
+                "OD-X4 boot ok cpu_pd={} modem_sleep=true spi_hz={} heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",
                 cpu_pd,
+                spi_speed_hz,
                 esp_alloc::HEAP.free(),
                 initial_batt_mv,
                 initial_temp_half_c,
@@ -386,7 +418,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     }
                 }
             }
-            app::run(controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, flash_region).await;
+            app::run(controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg).await;
         }
         Err(err) => esp_println::println!("BLE controller init failed: {:?}", err),
     }
