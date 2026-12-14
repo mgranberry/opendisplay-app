@@ -521,7 +521,11 @@ enum ActiveProtocol {
     Pipe,
 }
 
-const PIPE_MAX_WINDOW: u8 = wire::PIPE_ACK_MASK_BITS as u8;
+/// Matches `trouble-host`'s `default-packet-pool-size-32` (`32 x 251 B` = ~8 KiB).
+const BLE_PACKET_POOL_SIZE: u8 = 32;
+/// Reserve 4 pool slots for TX SACK / GATT notifications and link-control PDUs.
+const PIPE_TX_HEADROOM: u8 = 4;
+const PIPE_MAX_WINDOW: u8 = BLE_PACKET_POOL_SIZE - PIPE_TX_HEADROOM;
 const PIPE_MAX_ACK_EVERY: u8 = 8;
 
 /// Direct and Pipe image receiver state shared by all platform applications.
