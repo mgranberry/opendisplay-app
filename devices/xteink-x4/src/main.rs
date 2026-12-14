@@ -95,6 +95,7 @@ struct BoardMonitorInputs {
     usb_sense: Input<'static>,
     pwr_btn: Input<'static>,
     pwr_latch: Output<'static>,
+    sd_cs: Output<'static>,
     lpwr: LPWR<'static>,
     tsens: Option<TemperatureSensor<'static>>,
 }
@@ -109,6 +110,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         usb_sense,
         pwr_btn,
         pwr_latch,
+        sd_cs,
         lpwr,
         mut tsens,
     } = inputs;
@@ -120,14 +122,18 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         ],
         POWER_SAMPLE_EVERY_TICKS,
     );
+    let mut idle_ms = 0u32;
+    let mut uptime_ms = 0u32;
 
     loop {
         Timer::after(BUTTON_POLL_INTERVAL).await;
+        uptime_ms = uptime_ms.saturating_add(BUTTON_POLL_MS);
 
         let l1_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
         let l2_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
         let pwr_inverted = app::TELEMETRY.input_inverted(0);
-        let usb_aux = if usb_sense.is_high() { 0x80 } else { 0 };
+        let usb_high = usb_sense.is_high();
+        let usb_aux = if usb_high { 0x80 } else { 0 };
         let outcome = poller.poll(
             pwr_btn.is_high(),
             pwr_inverted,
@@ -136,6 +142,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             BUTTON_POLL_MS,
         );
 
+        let shutdown_req = app::TELEMETRY.take_power_off_requested();
         match outcome.power_action {
             PowerButtonAction::ShortPress => esp_println::println!("btn=Power(short)"),
             PowerButtonAction::LongPressShutdown if app::TELEMETRY.has_pwr_latch() => {
@@ -147,6 +154,10 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 } {
                     Timer::after(BUTTON_POLL_INTERVAL).await;
                 }
+                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, lpwr);
+            }
+            _ if shutdown_req && app::TELEMETRY.has_pwr_latch() => {
+                esp_println::println!("cmd=CMD_POWER_OFF");
                 od_esp32::power::power_off_latch(pwr_latch, pwr_btn, lpwr);
             }
             _ => {}
@@ -163,10 +174,28 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
 
         if outcome.sample_power_now {
             if let Some(adc_mv) = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin) {
-                app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_sense.is_high());
+                app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_high);
             }
             if let Some(sensor) = tsens.as_mut() {
                 app::TELEMETRY.update_temperature_half_c(od_esp32::tsens::read_half_c(sensor));
+            }
+        }
+
+        if usb_high || outcome.pressed_edge || app::TELEMETRY.is_ble_connected() {
+            idle_ms = 0;
+        } else {
+            idle_ms = idle_ms.saturating_add(BUTTON_POLL_MS);
+            let timeout_ms = u32::from(app::TELEMETRY.sleep_timeout_ms());
+            let min_wake_ms = u32::from(app::TELEMETRY.min_wake_time_seconds()).saturating_mul(1000);
+            if timeout_ms > 0 && idle_ms >= timeout_ms && uptime_ms >= min_wake_ms {
+                esp_println::println!("entering deep sleep");
+                od_esp32::power::enter_timed_deep_sleep(
+                    pwr_latch,
+                    sd_cs,
+                    pwr_btn,
+                    lpwr,
+                    app::TELEMETRY.deep_sleep_time_seconds(),
+                );
             }
         }
     }
@@ -179,7 +208,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     // Hold battery power latch HIGH immediately on boot and park microSD CS HIGH.
     let pwr_latch = od_esp32::power::hold_power_latch(peripherals.GPIO13);
-    let _sd_cs = od_esp32::power::park_pin_high(peripherals.GPIO12);
+    let sd_cs = od_esp32::power::park_pin_high(peripherals.GPIO12);
 
     let timer = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timer.timer0);
@@ -318,6 +347,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     usb_sense,
                     pwr_btn,
                     pwr_latch,
+                    sd_cs,
                     lpwr: peripherals.LPWR,
                     tsens: tsens.take(),
                 }) {

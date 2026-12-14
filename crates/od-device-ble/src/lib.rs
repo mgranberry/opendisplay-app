@@ -234,6 +234,10 @@ pub trait ConfigPersistence {
     fn current_config(&self) -> &[u8];
     fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError>;
     fn reboot(&mut self) -> !;
+    fn power_off(&mut self) -> bool {
+        false
+    }
+    fn on_ble_connected(&mut self, _connected: bool) {}
     fn reboot_flag(&self) -> bool;
     fn clear_reboot_flag(&mut self);
     fn mark_healthy(&mut self);
@@ -318,6 +322,15 @@ pub fn build_msd_payload(reboot_flag: bool) -> [u8; MSD_PAYLOAD_LEN] {
         reboot_flag,
         ..Default::default()
     })
+}
+
+pub fn build_read_msd_reply(telemetry: MsdTelemetry) -> [u8; 4 + MSD_PAYLOAD_LEN] {
+    let mut reply = [0u8; 4 + MSD_PAYLOAD_LEN];
+    reply[0] = wire::RESP_ACK as u8;
+    reply[1] = wire::CMD_READ_MSD as u8;
+    reply[2..4].copy_from_slice(&od_proto::identity::MANUFACTURER_ID.to_le_bytes());
+    reply[4..].copy_from_slice(&build_msd_payload_from(telemetry));
+    reply
 }
 
 #[gatt_server]
@@ -704,6 +717,7 @@ async fn run_with_sink_tuned<
             };
             #[cfg(feature = "bonding")]
             let _ = connection.raw().set_bondable(true);
+            persistence.on_ble_connected(true);
             let monitor = LinkMonitor::new(Instant::now());
             let _ = select(
                 serve_client::<_, _, FRAME>(
@@ -719,6 +733,7 @@ async fn run_with_sink_tuned<
                 tune_link(connection.raw(), &stack, &monitor),
             )
             .await;
+            persistence.on_ble_connected(false);
         }
     })
     .await;
@@ -1085,6 +1100,40 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             if should_reboot {
                                 Timer::after(REBOOT_FLUSH_DELAY).await;
                                 persistence.reboot();
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
+                        if bytes.len() == 2 && cmd_lo == wire::CMD_READ_MSD {
+                            let reply = build_read_msd_reply(persistence.msd_telemetry());
+                            if !matches!(
+                                select(
+                                    command.notify_raw(connection, &reply, false),
+                                    Timer::at(deadline),
+                                )
+                                .await,
+                                Either::First(Ok(()))
+                            ) {
+                                if client.disconnect() {
+                                    sink.abort().await;
+                                }
+                                connection.raw().disconnect();
+                                break;
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
+                        if bytes.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
+                            let ack = [wire::RESP_ACK as u8, bytes[1]];
+                            let _ = select(
+                                command.notify_raw(connection, &ack, false),
+                                Timer::at(deadline),
+                            )
+                            .await;
+                            Timer::after(REBOOT_FLUSH_DELAY).await;
+                            if persistence.power_off() {
+                                connection.raw().disconnect();
+                                break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
@@ -1498,6 +1547,13 @@ mod tests {
             }
             _ => panic!("expected V1 MSD"),
         }
+
+        let read_msd = build_read_msd_reply(telemetry);
+        let decoded_gatt =
+            od_proto::identity::ManufacturerData::decode_read_msd(&read_msd).unwrap();
+        assert_eq!(decoded_gatt.battery_mv, 3850);
+        assert_eq!(decoded_gatt.temperature_half_c, 47);
+        assert_eq!(decoded_gatt.loop_counter, 9);
 
         let display = DisplayConfiguration {
             width: 16,

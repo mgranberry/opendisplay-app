@@ -47,6 +47,33 @@ pub mod power {
         lp.sleep_deep(RtcSleepConfig::deep());
     }
 
+    /// Hold `latch` (`pwr_pin_2`) and `sd_cs` HIGH across deep sleep, arm `wake_btn`
+    /// (`pwr_pin_3`) active-LOW wakeup (plus optional RTC timer wakeup when `sleep_secs > 0`),
+    /// and enter ESP32 deep sleep.
+    pub fn enter_timed_deep_sleep<'d>(
+        mut latch: Output<'d>,
+        mut sd_cs: Output<'d>,
+        mut wake_btn: Input<'d>,
+        lpwr: LPWR<'d>,
+        sleep_secs: u16,
+    ) -> ! {
+        latch.set_high();
+        latch.set_pad_hold(true);
+        sd_cs.set_high();
+        sd_cs.set_pad_hold(true);
+
+        wake_btn.listen(Event::LowLevel);
+        let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
+
+        let mut lp = LowPower::new(lpwr);
+        if sleep_secs > 0 {
+            let deadline =
+                esp_hal::time::Instant::now() + esp_hal::time::Duration::from_secs(u64::from(sleep_secs));
+            lp.set_wakeup_deadline(deadline);
+        }
+        lp.sleep_deep(RtcSleepConfig::deep());
+    }
+
     /// Trigger an immediate SoC software reset (used after `CMD_CONFIG_WRITE` / `CMD_REBOOT`).
     pub fn reboot() -> ! {
         esp_hal::system::software_reset();

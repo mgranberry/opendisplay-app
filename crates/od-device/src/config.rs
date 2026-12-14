@@ -17,6 +17,9 @@ pub struct DevicePowerConfig {
     pub pwr_pin_3: u8,
     pub power_mode: u8,
     pub sleep_timeout_ms: u16,
+    pub deep_sleep_time_seconds: u16,
+    pub min_wake_time_seconds: u16,
+    pub tx_power: u8,
     pub battery_sense_pin: u8,
     pub battery_sense_enable_pin: u8,
     pub voltage_scaling_factor: u16,
@@ -36,6 +39,9 @@ impl Default for DevicePowerConfig {
             pwr_pin_3: PIN_UNUSED,
             power_mode: wire::PowerMode::Battery as u8,
             sleep_timeout_ms: 0,
+            deep_sleep_time_seconds: 0,
+            min_wake_time_seconds: 0,
+            tx_power: 0,
             battery_sense_pin: PIN_UNUSED,
             battery_sense_enable_pin: PIN_UNUSED,
             voltage_scaling_factor: 1000,
@@ -68,6 +74,9 @@ impl DevicePowerConfig {
         if let Ok(Some(pwr)) = tlvs.get::<PowerOption<&[u8; 30]>>() {
             cfg.power_mode = pwr.power_mode();
             cfg.sleep_timeout_ms = pwr.sleep_timeout_ms();
+            cfg.deep_sleep_time_seconds = pwr.deep_sleep_time_seconds();
+            cfg.min_wake_time_seconds = pwr.min_wake_time_seconds();
+            cfg.tx_power = pwr.tx_power();
             cfg.battery_sense_pin = pwr.battery_sense_pin();
             cfg.battery_sense_enable_pin = pwr.battery_sense_enable_pin();
             cfg.voltage_scaling_factor = pwr.voltage_scaling_factor();

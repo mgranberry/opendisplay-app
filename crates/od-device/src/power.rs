@@ -16,6 +16,9 @@ pub const PWR_LATCH_DEBOUNCE_MS: u32 = 50;
 /// Default long-press duration (ms) for [`PowerLatchButton`] clean shutdown.
 pub const PWR_LATCH_SHUTDOWN_MS: u32 = 3000;
 
+/// Duration (ms) a momentary button press remains latched in MSD `button_data`.
+pub const BUTTON_PRESS_LATCH_MS: u32 = 2000;
+
 /// Sentinel button ID meaning no button is pressed on an ADC resistor ladder.
 pub const BUTTON_NONE: u8 = 0;
 
@@ -200,6 +203,11 @@ pub struct BoardTelemetry {
     voltage_scaling_factor: AtomicU16,
     device_flags: AtomicU8,
     input_invert: AtomicU8,
+    sleep_timeout_ms: AtomicU16,
+    deep_sleep_time_seconds: AtomicU16,
+    min_wake_time_seconds: AtomicU16,
+    power_off_requested: AtomicBool,
+    ble_connected: AtomicBool,
 }
 
 impl Default for BoardTelemetry {
@@ -219,6 +227,11 @@ impl BoardTelemetry {
             voltage_scaling_factor: AtomicU16::new(1000),
             device_flags: AtomicU8::new(0),
             input_invert: AtomicU8::new(0),
+            sleep_timeout_ms: AtomicU16::new(0),
+            deep_sleep_time_seconds: AtomicU16::new(0),
+            min_wake_time_seconds: AtomicU16::new(0),
+            power_off_requested: AtomicBool::new(false),
+            ble_connected: AtomicBool::new(false),
         }
     }
 
@@ -227,6 +240,44 @@ impl BoardTelemetry {
             .store(cfg.voltage_scaling_factor, Ordering::Relaxed);
         self.device_flags.store(cfg.device_flags, Ordering::Relaxed);
         self.input_invert.store(cfg.input_invert, Ordering::Relaxed);
+        self.sleep_timeout_ms
+            .store(cfg.sleep_timeout_ms, Ordering::Relaxed);
+        self.deep_sleep_time_seconds
+            .store(cfg.deep_sleep_time_seconds, Ordering::Relaxed);
+        self.min_wake_time_seconds
+            .store(cfg.min_wake_time_seconds, Ordering::Relaxed);
+    }
+
+    pub fn sleep_timeout_ms(&self) -> u16 {
+        self.sleep_timeout_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn deep_sleep_time_seconds(&self) -> u16 {
+        self.deep_sleep_time_seconds.load(Ordering::Relaxed)
+    }
+
+    pub fn min_wake_time_seconds(&self) -> u16 {
+        self.min_wake_time_seconds.load(Ordering::Relaxed)
+    }
+
+    pub fn request_power_off(&self) {
+        self.power_off_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_power_off_requested(&self) -> bool {
+        let val = self.power_off_requested.load(Ordering::Relaxed);
+        if val {
+            self.power_off_requested.store(false, Ordering::Relaxed);
+        }
+        val
+    }
+
+    pub fn set_ble_connected(&self, connected: bool) {
+        self.ble_connected.store(connected, Ordering::Relaxed);
+    }
+
+    pub fn is_ble_connected(&self) -> bool {
+        self.ble_connected.load(Ordering::Relaxed)
     }
 
     pub fn update_power_from_adc_mv(&self, adc_mv: u16, usb_powered: bool) -> u16 {
@@ -293,6 +344,8 @@ pub struct BoardInputPoller<const N: usize> {
     ladders: [AdcLadderDebouncer; N],
     power_sample_every_ticks: u32,
     ticks: u32,
+    latched_bits: u8,
+    latch_rem_ms: u32,
 }
 
 impl<const N: usize> BoardInputPoller<N> {
@@ -310,6 +363,8 @@ impl<const N: usize> BoardInputPoller<N> {
                 power_sample_every_ticks
             },
             ticks: 0,
+            latched_bits: 0,
+            latch_rem_ms: 0,
         }
     }
 
@@ -322,20 +377,35 @@ impl<const N: usize> BoardInputPoller<N> {
         dt_ms: u32,
     ) -> BoardPollOutcome<N> {
         self.ticks = self.ticks.wrapping_add(1);
+        if self.latch_rem_ms > 0 {
+            self.latch_rem_ms = self.latch_rem_ms.saturating_sub(dt_ms);
+            if self.latch_rem_ms == 0 {
+                self.latched_bits = 0;
+            }
+        }
         let pwr_pressed = if pwr_inverted {
             !pwr_pin_high
         } else {
             pwr_pin_high
         };
         let power_action = self.power_button.poll(pwr_pressed, dt_ms);
-        let mut pressed_edge = matches!(power_action, PowerButtonAction::ShortPress);
+        let mut pressed_edge = false;
+        if matches!(power_action, PowerButtonAction::ShortPress) {
+            pressed_edge = true;
+            self.latched_bits |= 1 << 0;
+            self.latch_rem_ms = BUTTON_PRESS_LATCH_MS;
+        }
         let mut button_mask = u8::from(self.power_button.is_pressed()) | aux_mask;
         let mut ladder_edges = [None; N];
 
         for i in 0..N {
             let edge = self.ladders[i].update(ladder_raws[i]);
-            if edge.is_some() {
+            if let Some(id) = edge {
                 pressed_edge = true;
+                if id < 8 {
+                    self.latched_bits |= 1 << id;
+                    self.latch_rem_ms = BUTTON_PRESS_LATCH_MS;
+                }
             }
             ladder_edges[i] = edge;
             let active = self.ladders[i].active();
@@ -343,6 +413,7 @@ impl<const N: usize> BoardInputPoller<N> {
                 button_mask |= 1 << active;
             }
         }
+        button_mask |= self.latched_bits;
 
         BoardPollOutcome {
             power_action,
@@ -638,5 +709,17 @@ mod tests {
             BoardInputPoller::new(PowerLatchButton::default(), [], 1);
         let od = digital_only.poll(true, true, [], 0, 50);
         assert!(od.sample_power_now);
+
+        // Momentary button tap stays latched in button_mask for 2000 ms, then clears.
+        let _ = digital_only.poll(false, true, [], 0, 50);
+        let tap = digital_only.poll(true, true, [], 0, 50);
+        assert_eq!(tap.power_action, PowerButtonAction::ShortPress);
+        assert_eq!(tap.button_mask, 0x01);
+        for _ in 0..39 {
+            let held = digital_only.poll(true, true, [], 0, 50);
+            assert_eq!(held.button_mask, 0x01);
+        }
+        let expired = digital_only.poll(true, true, [], 0, 50);
+        assert_eq!(expired.button_mask, 0x00);
     }
 }

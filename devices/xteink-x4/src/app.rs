@@ -174,6 +174,19 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         od_esp32::power::reboot();
     }
 
+    fn power_off(&mut self) -> bool {
+        if TELEMETRY.has_pwr_latch() {
+            TELEMETRY.request_power_off();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        TELEMETRY.set_ble_connected(connected);
+    }
+
     fn reboot_flag(&self) -> bool {
         self.reboot_flag
     }
