@@ -4,11 +4,12 @@
 
 use core::cell::RefCell;
 use embassy_futures::join::join;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_time::{Duration, Instant, Timer};
+use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use od_device::{
-    DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, SharedDevice,
-    MAX_DEVICE_REPLY_LEN,
+    DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink,
+    LoggingSink, SharedDevice, MAX_DEVICE_REPLY_LEN,
 };
 use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
 use od_proto::generated::wire_constants as wire;
@@ -29,6 +30,70 @@ const FW_VERSION_MINOR: u8 = 0;
 const FW_VERSION_SHA: &[u8] = b"rodie-0.1.0";
 /// Maximum interval without an accepted upload command or completed image.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Gratuitous Pipe SACK idle delay when `ack_every > 1` leaves unacknowledged frames.
+const PIPE_IDLE_SACK_DELAY: Duration = Duration::from_millis(75);
+/// Delay before resetting after `CMD_CONFIG_WRITE` or `CMD_REBOOT` so BLE ACK flushes.
+const REBOOT_FLUSH_DELAY: Duration = Duration::from_millis(150);
+const MSD_PAYLOAD_LEN: usize = 14;
+const MSD_STATUS_BYTE_INDEX: usize = 13;
+const MSD_DEFAULT_BATTERY_LOW: u8 = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigCommitError;
+
+/// Platform persistence hook for `CMD_CONFIG_READ`, `CMD_CONFIG_WRITE`, and `CMD_REBOOT`.
+pub trait ConfigPersistence {
+    fn current_config(&self) -> &[u8];
+    fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError>;
+    fn reboot(&mut self) -> !;
+    fn reboot_flag(&self) -> bool;
+    fn clear_reboot_flag(&mut self);
+    fn mark_healthy(&mut self);
+}
+
+/// Read-only in-memory persistence stub for bring-up boards without flash storage.
+pub struct NoopConfigPersistence<'a> {
+    config_blob: &'a [u8],
+}
+
+impl<'a> NoopConfigPersistence<'a> {
+    pub const fn new(config_blob: &'a [u8]) -> Self {
+        Self { config_blob }
+    }
+}
+
+impl ConfigPersistence for NoopConfigPersistence<'_> {
+    fn current_config(&self) -> &[u8] {
+        self.config_blob
+    }
+
+    fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
+        Err(ConfigCommitError)
+    }
+
+    fn reboot(&mut self) -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn reboot_flag(&self) -> bool {
+        false
+    }
+
+    fn clear_reboot_flag(&mut self) {}
+
+    fn mark_healthy(&mut self) {}
+}
+
+pub fn build_msd_payload(reboot_flag: bool) -> [u8; MSD_PAYLOAD_LEN] {
+    let mut payload = [0u8; MSD_PAYLOAD_LEN];
+    payload[11] = MSD_DEFAULT_BATTERY_LOW;
+    if reboot_flag {
+        payload[MSD_STATUS_BYTE_INDEX] |= wire::OD_MSD_STATUS_REBOOT_FLAG as u8;
+    }
+    payload
+}
 
 #[gatt_server]
 struct Server {
@@ -134,12 +199,29 @@ pub fn encode_config_chunk(
     )
 }
 
-/// Run the shared BLE peripheral application. Controller initialization,
-/// interrupt wiring, and image logging remain owned by the platform crate.
+/// Run the shared BLE peripheral application using a [`DeviceLogger`] and read-only config.
 pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
     controller: C,
     config: ApplicationConfiguration<'_>,
     logger: L,
+) {
+    let persistence = NoopConfigPersistence::new(config.config_blob);
+    run_with_sink::<FRAME, _, _, _>(controller, config, LoggingSink::new(logger), persistence)
+        .await;
+}
+
+/// Run the shared BLE peripheral application with a fallible async [`DisplaySink`]
+/// and persistent config/reboot handler.
+pub async fn run_with_sink<
+    const FRAME: usize,
+    C: Controller,
+    S: DisplaySink,
+    P: ConfigPersistence,
+>(
+    controller: C,
+    config: ApplicationConfiguration<'_>,
+    mut sink: S,
+    mut persistence: P,
 ) {
     let mut resources: HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS> =
         HostResources::new();
@@ -156,16 +238,18 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
     let Ok(shared_device) = SharedDevice::<FRAME>::new(config.display) else {
         return;
     };
+    persistence.mark_healthy();
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
+            let msd = build_msd_payload(persistence.reboot_flag());
             let mut advertisement = [0; 31];
             let adv_with_name = AdStructure::encode_slice(
                 &[
                     AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
                     AdStructure::ManufacturerSpecificData {
                         company_identifier: od_proto::identity::MANUFACTURER_ID,
-                        payload: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0],
+                        payload: &msd,
                     },
                     AdStructure::CompleteLocalName(config.name.as_bytes()),
                 ],
@@ -178,7 +262,7 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
                         AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
                         AdStructure::ManufacturerSpecificData {
                             company_identifier: od_proto::identity::MANUFACTURER_ID,
-                            payload: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0],
+                            payload: &msd,
                         },
                     ],
                     &mut advertisement,
@@ -214,12 +298,13 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
-            serve_client::<_, FRAME>(
+            serve_client::<_, _, FRAME>(
                 connection,
                 &server.display.command,
                 config,
                 &device,
-                logger.clone(),
+                &mut sink,
+                &mut persistence,
             )
             .await;
         }
@@ -229,36 +314,91 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
 
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
-pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
+pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     connection: GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     config: ApplicationConfiguration<'_>,
     device: &RefCell<SharedDevice<FRAME>>,
-    mut logger: L,
+    sink: &mut S,
+    persistence: &mut P,
 ) where
-    L: DeviceLogger,
+    S: DisplaySink,
+    P: ConfigPersistence,
 {
     let display = config.display;
     let command_handle = command.handle;
-    let Ok(client) = Client::connect(device) else {
+    let Ok(mut client) = Client::connect(device) else {
         connection.raw().disconnect();
         return;
     };
+    let mut config_writer = ConfigWriteReassembler::new();
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
+            if client.disconnect() {
+                sink.abort().await;
+            }
             connection.raw().disconnect();
             break;
         }
-        let event = match select(connection.next(), Timer::at(deadline)).await {
-            Either::First(event) => event,
-            Either::Second(()) => {
-                connection.raw().disconnect();
-                break;
+        let event = if client.has_pending_sack() {
+            match select3(
+                connection.next(),
+                Timer::after(PIPE_IDLE_SACK_DELAY),
+                Timer::at(deadline),
+            )
+            .await
+            {
+                Either3::First(event) => event,
+                Either3::Second(()) => {
+                    let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+                    if let Ok(len) = client.encode_idle_sack(&mut sack_buf) {
+                        if len > 0
+                            && !matches!(
+                                select(
+                                    command.notify_raw(&connection, &sack_buf[..len], false),
+                                    Timer::at(deadline),
+                                )
+                                .await,
+                                Either::First(Ok(()))
+                            )
+                        {
+                            if client.disconnect() {
+                                sink.abort().await;
+                            }
+                            connection.raw().disconnect();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Either3::Third(()) => {
+                    if client.disconnect() {
+                        sink.abort().await;
+                    }
+                    connection.raw().disconnect();
+                    break;
+                }
+            }
+        } else {
+            match select(connection.next(), Timer::at(deadline)).await {
+                Either::First(event) => event,
+                Either::Second(()) => {
+                    if client.disconnect() {
+                        sink.abort().await;
+                    }
+                    connection.raw().disconnect();
+                    break;
+                }
             }
         };
         match event {
-            GattConnectionEvent::Disconnected { .. } => break,
+            GattConnectionEvent::Disconnected { .. } => {
+                if client.disconnect() {
+                    sink.abort().await;
+                }
+                break;
+            }
             GattConnectionEvent::Gatt {
                 event: GattEvent::Write(event),
             } if event.handle() == command_handle => {
@@ -279,15 +419,18 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                         select(reply.send(), Timer::at(deadline)).await,
                         Either::Second(())
                     ) {
+                        if client.disconnect() {
+                            sink.abort().await;
+                        }
                         connection.raw().disconnect();
                         break;
                     }
                 }
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
-                    if bytes.len() == 2 && bytes[0] == 0 {
+                    if bytes.len() >= 2 && bytes[0] == 0 {
                         let cmd_lo = u32::from(bytes[1]);
-                        if cmd_lo == wire::CMD_READ_IDENT {
+                        if bytes.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
                             let mut probe_buf = [0u8; MAX_PROBE_REPLY_LEN];
                             let send_slice = match encode_ident_reply(&config, &mut probe_buf) {
                                 Ok(len) => &probe_buf[..len],
@@ -301,13 +444,16 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                                 .await,
                                 Either::First(Ok(()))
                             ) {
+                                if client.disconnect() {
+                                    sink.abort().await;
+                                }
                                 connection.raw().disconnect();
                                 break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
                         }
-                        if cmd_lo == wire::CMD_FIRMWARE_VERSION {
+                        if bytes.len() == 2 && cmd_lo == wire::CMD_FIRMWARE_VERSION {
                             let mut probe_buf = [0u8; MAX_PROBE_REPLY_LEN];
                             let send_slice = match encode_fw_version_reply(&mut probe_buf) {
                                 Ok(len) => &probe_buf[..len],
@@ -321,25 +467,26 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                                 .await,
                                 Either::First(Ok(()))
                             ) {
+                                if client.disconnect() {
+                                    sink.abort().await;
+                                }
                                 connection.raw().disconnect();
                                 break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
                         }
-                        if cmd_lo == wire::CMD_CONFIG_READ {
-                            let chunks = config_read_chunk_count(config.config_blob.len());
+                        if bytes.len() == 2 && cmd_lo == wire::CMD_CONFIG_READ {
+                            let blob = persistence.current_config();
+                            let chunks = config_read_chunk_count(blob.len());
                             let mut failed = false;
                             for chunk_index in 0..chunks {
                                 let mut chunk_buf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
-                                let send_slice = match encode_config_chunk(
-                                    config.config_blob,
-                                    chunk_index,
-                                    &mut chunk_buf,
-                                ) {
-                                    Ok(len) => &chunk_buf[..len],
-                                    Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
-                                };
+                                let send_slice =
+                                    match encode_config_chunk(blob, chunk_index, &mut chunk_buf) {
+                                        Ok(len) => &chunk_buf[..len],
+                                        Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
+                                    };
                                 if !matches!(
                                     select(
                                         command.notify_raw(&connection, send_slice, false),
@@ -353,31 +500,112 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                                 }
                             }
                             if failed {
+                                if client.disconnect() {
+                                    sink.abort().await;
+                                }
                                 connection.raw().disconnect();
                                 break;
+                            }
+                            persistence.clear_reboot_flag();
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
+                        if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
+                            let mut should_reboot = false;
+                            let send_slice: &[u8] = if client.is_upload_active() {
+                                &[
+                                    wire::RESP_NACK as u8,
+                                    bytes[1],
+                                    wire::OD_ERR_CONFIG_WRITE_BUSY as u8,
+                                ]
+                            } else {
+                                match config_writer.push(bytes) {
+                                    ConfigWriteStep::PendingAck => {
+                                        &[wire::RESP_ACK as u8, bytes[1]]
+                                    }
+                                    ConfigWriteStep::Complete(blob) => {
+                                        if persistence.commit_config(blob).is_ok() {
+                                            should_reboot = true;
+                                            &[wire::RESP_ACK as u8, bytes[1]]
+                                        } else {
+                                            &[
+                                                wire::RESP_NACK as u8,
+                                                bytes[1],
+                                                wire::OD_ERR_CONFIG_WRITE_FAILED as u8,
+                                            ]
+                                        }
+                                    }
+                                    ConfigWriteStep::Nack(code) => {
+                                        &[wire::RESP_NACK as u8, bytes[1], code]
+                                    }
+                                }
+                            };
+                            if !matches!(
+                                select(
+                                    command.notify_raw(&connection, send_slice, false),
+                                    Timer::at(deadline)
+                                )
+                                .await,
+                                Either::First(Ok(()))
+                            ) {
+                                if client.disconnect() {
+                                    sink.abort().await;
+                                }
+                                connection.raw().disconnect();
+                                break;
+                            }
+                            if should_reboot {
+                                Timer::after(REBOOT_FLUSH_DELAY).await;
+                                persistence.reboot();
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
                         }
+                        if bytes.len() == 2 && cmd_lo == wire::CMD_REBOOT {
+                            let ack = [wire::RESP_ACK as u8, bytes[1]];
+                            let _ = select(
+                                command.notify_raw(&connection, &ack, false),
+                                Timer::at(deadline),
+                            )
+                            .await;
+                            Timer::after(REBOOT_FLUSH_DELAY).await;
+                            persistence.reboot();
+                        }
                     }
                 }
+
+                let mut begin_frame_pending = false;
                 let mut refresh_pending = false;
+                let mut abort_pending = false;
                 if let Some(packet) = packet {
-                    if let Ok(result) =
-                        client.process_packet_with_sink(&packet, |offset, packed| {
-                            logger.image_chunk(offset as usize, packed, display);
+                    if let Ok(result) = client
+                        .process_packet_with_fallible_sink(&packet, |offset, packed| {
+                            sink.write_chunk(offset as usize, packed).map_err(|_| ())
                         })
                     {
                         let reply_bytes = result.response();
                         response_len = reply_bytes.len();
                         response[..response_len].copy_from_slice(reply_bytes);
+                        begin_frame_pending = result.begin_frame_pending;
                         refresh_pending = result.refresh_pending;
-                        if result.is_ack() {
+                        abort_pending = result.abort_pending;
+                        if result.is_ack() || response_len == 0 {
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                         }
                     }
                 }
+                if begin_frame_pending && sink.begin_frame(display).await.is_err() {
+                    client.abort_upload();
+                    sink.abort().await;
+                    response[0] = wire::RESP_NACK as u8;
+                    response_len = 2;
+                    refresh_pending = false;
+                }
+                if abort_pending {
+                    sink.abort().await;
+                }
                 if has_command
+                    && response_len > 0
                     && !matches!(
                         select(
                             command.notify_raw(&connection, &response[..response_len], false),
@@ -387,18 +615,25 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                         Either::First(Ok(()))
                     )
                 {
+                    if client.disconnect() {
+                        sink.abort().await;
+                    }
                     connection.raw().disconnect();
                     break;
                 }
                 if refresh_pending {
-                    logger.image_complete(display);
-                    if let Ok(refresh_reply) = client.complete_refresh(true) {
+                    let ok = sink.refresh().await.is_ok();
+                    deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                    if let Ok(refresh_reply) = client.complete_refresh(ok) {
                         let refresh =
                             command.notify_raw(&connection, refresh_reply.response(), false);
                         if !matches!(
                             select(refresh, Timer::at(deadline)).await,
                             Either::First(Ok(()))
                         ) {
+                            if client.disconnect() {
+                                sink.abort().await;
+                            }
                             connection.raw().disconnect();
                             break;
                         }
@@ -411,6 +646,9 @@ pub async fn serve_client<'stack, 'server, L, const FRAME: usize>(
                         select(reply.send(), Timer::at(deadline)).await,
                         Either::Second(())
                     ) {
+                        if client.disconnect() {
+                            sink.abort().await;
+                        }
                         connection.raw().disconnect();
                         break;
                     }
@@ -434,6 +672,20 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         Ok(Self { device, generation })
     }
 
+    fn has_pending_sack(&self) -> bool {
+        self.device.borrow().has_pending_sack(self.generation)
+    }
+
+    fn is_upload_active(&self) -> bool {
+        self.device.borrow().is_upload_active()
+    }
+
+    fn encode_idle_sack(&self, out: &mut [u8]) -> Result<usize, DeviceError> {
+        self.device
+            .borrow_mut()
+            .encode_idle_sack(self.generation, out)
+    }
+
     #[cfg(test)]
     fn process_packet(&self, packet: &DevicePacket) -> Result<DeviceReply, DeviceError> {
         self.device
@@ -441,20 +693,30 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
             .on_request(self.generation, packet.as_slice())
     }
 
-    fn process_packet_with_sink(
+    fn process_packet_with_fallible_sink(
         &self,
         packet: &DevicePacket,
-        sink: impl FnMut(u32, &[u8]),
+        sink: impl FnMut(u32, &[u8]) -> Result<(), ()>,
     ) -> Result<DeviceReply, DeviceError> {
-        self.device
-            .borrow_mut()
-            .on_request_with_sink(self.generation, packet.as_slice(), sink)
+        self.device.borrow_mut().on_request_with_fallible_sink(
+            self.generation,
+            packet.as_slice(),
+            sink,
+        )
+    }
+
+    fn abort_upload(&self) -> bool {
+        self.device.borrow_mut().abort_upload(self.generation)
     }
 
     fn complete_refresh(&self, success: bool) -> Result<DeviceReply, DeviceError> {
         self.device
             .borrow_mut()
             .complete_refresh(self.generation, success)
+    }
+
+    fn disconnect(&mut self) -> bool {
+        self.device.borrow_mut().disconnect(self.generation)
     }
 }
 
@@ -585,5 +847,60 @@ mod tests {
             }
         }
         assert_eq!(reader.completed(), Some(blob));
+    }
+
+    #[test]
+    fn msd_payload_sets_reboot_flag_and_client_tracks_idle_sack() {
+        assert_eq!(
+            build_msd_payload(false)[MSD_STATUS_BYTE_INDEX]
+                & (wire::OD_MSD_STATUS_REBOOT_FLAG as u8),
+            0
+        );
+        assert_ne!(
+            build_msd_payload(true)[MSD_STATUS_BYTE_INDEX]
+                & (wire::OD_MSD_STATUS_REBOOT_FLAG as u8),
+            0
+        );
+
+        let display = DisplayConfiguration {
+            width: 16,
+            height: 8,
+            color_scheme: wire::ColorScheme::Mono as u8,
+        };
+        let device = RefCell::new(SharedDevice::<16>::new(display).unwrap());
+        let mut client = Client::connect(&device).unwrap();
+        let mut pt = od_proto::pipe::PipeTransfer::new();
+        let mut frame = [0u8; 64];
+        let slen = pt
+            .start(
+                od_proto::pipe::PipeStartConfig {
+                    flags: 0,
+                    req_window: 8,
+                    req_ack_every: 8,
+                    client_max_frame: 16,
+                    total_size: 16,
+                    partial: None,
+                },
+                &mut frame,
+            )
+            .unwrap();
+        let sreply = client
+            .process_packet(&DevicePacket::copy_from(&frame[..slen]).unwrap())
+            .unwrap();
+        assert!(sreply.begin_frame_pending);
+        assert!(client.is_upload_active());
+        pt.handle_frame(sreply.response()).unwrap();
+        let (_, dlen) = pt.next_data_frame(&[0x33; 8], &mut frame).unwrap();
+        let dreply = client
+            .process_packet(&DevicePacket::copy_from(&frame[..dlen]).unwrap())
+            .unwrap();
+        assert!(dreply.response().is_empty());
+        assert!(client.has_pending_sack());
+        let mut sack = [0u8; MAX_DEVICE_REPLY_LEN];
+        let sack_len = client.encode_idle_sack(&mut sack).unwrap();
+        assert!(sack_len > 0);
+        assert!(!client.has_pending_sack());
+        assert!(client.disconnect());
+        assert!(!client.is_upload_active());
     }
 }

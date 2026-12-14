@@ -53,7 +53,7 @@ fn main() -> ExitCode {
                 "usage:\n  \
                  od scan [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--jsonl]\n  \
                  od info --device <ID> [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--jsonl]\n  \
-                 od upload --device <ID> <FIXTURE|pattern:checker|pattern:stripes|pattern:bars|pattern:solid> \
+                 od upload --device <ID> <FIXTURE|pattern:checker|pattern:stripes|pattern:bars|pattern:solid|pattern:orientation> \
                  [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] \
                  [--refresh-mode full|fast|partial] [--before <FIXTURE>] [--region x,y,w,h]... \
                  [--seed <FIXTURE>] [--establish-baseline] [--compression auto|prefer|none] \
@@ -1403,11 +1403,107 @@ fn is_pattern_spec(spec: &str) -> bool {
 
 fn validate_pattern_spec(spec: &str) -> Result<(), String> {
     match spec {
-        "pattern:checker" | "pattern:stripes" | "pattern:bars" | "pattern:solid" => Ok(()),
+        "pattern:checker"
+        | "pattern:stripes"
+        | "pattern:bars"
+        | "pattern:solid"
+        | "pattern:orientation" => Ok(()),
         other => Err(format!(
-            "unknown pattern '{other}' (expected pattern:checker, pattern:stripes, pattern:bars, or pattern:solid)"
+            "unknown pattern '{other}' (expected pattern:checker, pattern:stripes, pattern:bars, pattern:solid, or pattern:orientation)"
         )),
     }
+}
+
+fn draw_rect(pixels: &mut [u8], dims: (usize, usize), rect: [usize; 4], val: u8) {
+    let (w, h) = dims;
+    let [x0, y0, x1, y1] = rect;
+    for y in y0..y1.min(h) {
+        let row = y * w;
+        for x in x0..x1.min(w) {
+            pixels[row + x] = val;
+        }
+    }
+}
+
+fn draw_orientation_pattern(pixels: &mut [u8], w: usize, h: usize, fg: u8, bg: u8) {
+    pixels.fill(bg);
+    let border = (w.min(h) / 100).max(2);
+    draw_rect(pixels, (w, h), [0, 0, w, border], fg);
+    draw_rect(pixels, (w, h), [0, h.saturating_sub(border), w, h], fg);
+    draw_rect(pixels, (w, h), [0, 0, border, h], fg);
+    draw_rect(pixels, (w, h), [w.saturating_sub(border), 0, w, h], fg);
+
+    let scale = (w.min(h) / 60).max(1);
+    let glyph = |ch: char| -> [u8; 7] {
+        match ch {
+            'T' => [
+                0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+            ],
+            'L' => [
+                0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+            ],
+            'R' => [
+                0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+            ],
+            'B' => [
+                0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+            ],
+            'O' => [
+                0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+            ],
+            'D' => [
+                0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+            ],
+            _ => [0; 7],
+        }
+    };
+    let mut draw_text = |x: usize, y: usize, text: &str| {
+        for (ci, ch) in text.chars().enumerate() {
+            let gx = x + ci * 6 * scale;
+            for (ry, row_bits) in glyph(ch).into_iter().enumerate() {
+                for rx in 0..5 {
+                    if (row_bits >> (4 - rx)) & 1 != 0 {
+                        draw_rect(
+                            pixels,
+                            (w, h),
+                            [
+                                gx + rx * scale,
+                                y + ry * scale,
+                                gx + (rx + 1) * scale,
+                                y + (ry + 1) * scale,
+                            ],
+                            fg,
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    let pad = border * 3;
+    let label_w = 11 * scale;
+    let label_h = 7 * scale;
+    draw_text(pad, pad, "TL");
+    draw_text(w.saturating_sub(pad + label_w), pad, "TR");
+    draw_text(pad, h.saturating_sub(pad + label_h), "BL");
+    draw_text(
+        w.saturating_sub(pad + label_w),
+        h.saturating_sub(pad + label_h),
+        "BR",
+    );
+    draw_text(
+        w.saturating_sub(label_w) / 2,
+        h.saturating_sub(label_h) / 2,
+        "OD",
+    );
+    // Asymmetric solid black square near TL so orientation/mirroring is unmistakable.
+    let sq = 6 * scale;
+    draw_rect(
+        pixels,
+        (w, h),
+        [pad + label_w + pad, pad, pad + label_w + pad + sq, pad + sq],
+        fg,
+    );
 }
 
 fn synthesize_pattern(
@@ -1432,16 +1528,20 @@ fn synthesize_pattern(
     let w = width as usize;
     let h = height as usize;
     let mut pixels = vec![0u8; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let val = match spec {
-                "pattern:checker" => palette[((x / 8) + (y / 8)) % 2],
-                "pattern:stripes" => palette[(y / 8) % 2],
-                "pattern:bars" => palette[(x * palette.len() / w) % palette.len()],
-                "pattern:solid" => palette[1],
-                _ => palette[0],
-            };
-            pixels[y * w + x] = val;
+    if spec == "pattern:orientation" {
+        draw_orientation_pattern(&mut pixels, w, h, palette[0], palette[1]);
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let val = match spec {
+                    "pattern:checker" => palette[((x / 8) + (y / 8)) % 2],
+                    "pattern:stripes" => palette[(y / 8) % 2],
+                    "pattern:bars" => palette[(x * palette.len() / w) % palette.len()],
+                    "pattern:solid" => palette[1],
+                    _ => palette[0],
+                };
+                pixels[y * w + x] = val;
+            }
         }
     }
     Ok(IndexedFrame {

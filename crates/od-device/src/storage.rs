@@ -1,0 +1,725 @@
+//! Atomic flash config persistence, boot-loop recovery (`OD-97`), and
+//! `CMD_CONFIG_WRITE` / `CMD_CONFIG_CHUNK` reassembly.
+
+use od_proto::command::{Command, CommandDecoder, ConfigWritePayload};
+use od_proto::config::{config_crc, ConfigWriter, FlexEnvelope};
+use od_proto::generated::wire_constants as wire;
+
+/// NOR flash sector size in bytes (4 KiB).
+pub const SECTOR_SIZE: usize = 4096;
+/// Number of sectors reserved by [`PersistentConfigStore`]: Slot A, Slot B, BootLog.
+pub const STORE_SECTORS: u32 = 3;
+/// Size of the slot metadata header preceding the config payload.
+pub const SLOT_HEADER_LEN: usize = 16;
+/// Maximum persisted FlexTLV config payload size (`4096 - 16`).
+pub const MAX_PERSISTED_CONFIG_LEN: usize = SECTOR_SIZE - SLOT_HEADER_LEN;
+/// Consecutive unconfirmed boots before falling back to previous config or defaults.
+pub const BOOT_LOOP_THRESHOLD: u16 = 3;
+
+const SLOT_MAGIC: [u8; 4] = *b"ODCF";
+const BOOT_ENTRY_UNCONFIRMED: u8 = 0xFE;
+const BOOT_ENTRY_HEALTHY: u8 = 0x00;
+const BOOT_ENTRY_ERASED: u8 = 0xFF;
+
+const SECTOR_SLOT_A: u32 = 0;
+const SECTOR_SLOT_B: u32 = 1;
+const SECTOR_BOOT_LOG: u32 = 2;
+
+/// Platform-agnostic NOR flash region of 3 × 4 KiB sectors.
+///
+/// Offsets passed to `read` and `write` are relative to the start of the
+/// reserved 3-sector region (`0..3 * 4096`).
+pub trait NorFlashRegion {
+    type Error;
+
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error>;
+    fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error>;
+    fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError<E> {
+    InvalidConfig,
+    BufferTooShort,
+    Flash(E),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootRecovery {
+    /// Loaded the highest-generation valid persisted slot cleanly.
+    None,
+    /// Neither slot was valid; loaded the compiled-in default config.
+    DefaultInitial,
+    /// Boot-loop threshold reached; rolled back to the older valid slot.
+    RolledBackToPrevious,
+    /// Boot-loop threshold reached (or primary slot corrupt) with no valid fallback; loaded defaults.
+    FellBackToDefaults,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootLoadOutcome {
+    pub len: usize,
+    pub generation: u32,
+    pub recovery: BootRecovery,
+    pub unconfirmed_boots: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotMeta {
+    generation: u32,
+    payload_len: usize,
+    payload_crc: u16,
+}
+
+/// 3-sector atomic FlexTLV configuration store with boot-loop recovery.
+pub struct PersistentConfigStore {
+    active_slot: Option<u8>,
+    active_generation: u32,
+    current_boot_index: Option<usize>,
+}
+
+impl PersistentConfigStore {
+    pub const fn new() -> Self {
+        Self {
+            active_slot: None,
+            active_generation: 0,
+            current_boot_index: None,
+        }
+    }
+
+    /// Inspect the boot log, record this boot attempt as unconfirmed (`0xFE`),
+    /// and load the active (or recovered) validated FlexTLV config into `out`.
+    pub fn boot_and_load<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+        default_blob: &[u8],
+        out: &mut [u8],
+    ) -> Result<BootLoadOutcome, StorageError<F::Error>> {
+        if default_blob.len() > MAX_PERSISTED_CONFIG_LEN || out.len() < default_blob.len() {
+            return Err(StorageError::BufferTooShort);
+        }
+        FlexEnvelope::parse_validated(default_blob).map_err(|_| StorageError::InvalidConfig)?;
+
+        let (unconfirmed_boots, boot_index) = self.record_boot_attempt(flash)?;
+        self.current_boot_index = Some(boot_index);
+
+        let slot_a = read_valid_slot(flash, SECTOR_SLOT_A, out)?;
+        let slot_b = read_valid_slot(flash, SECTOR_SLOT_B, out)?;
+
+        let (chosen_slot, chosen_meta, recovery) = if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
+            match (slot_a, slot_b) {
+                (Some(a), Some(b)) => {
+                    if a.generation >= b.generation {
+                        (
+                            Some(SECTOR_SLOT_B as u8),
+                            Some(b),
+                            BootRecovery::RolledBackToPrevious,
+                        )
+                    } else {
+                        (
+                            Some(SECTOR_SLOT_A as u8),
+                            Some(a),
+                            BootRecovery::RolledBackToPrevious,
+                        )
+                    }
+                }
+                _ => (None, None, BootRecovery::FellBackToDefaults),
+            }
+        } else {
+            match (slot_a, slot_b) {
+                (Some(a), Some(b)) => {
+                    if a.generation >= b.generation {
+                        (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None)
+                    } else {
+                        (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None)
+                    }
+                }
+                (Some(a), None) => (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None),
+                (None, Some(b)) => (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None),
+                (None, None) => (None, None, BootRecovery::DefaultInitial),
+            }
+        };
+
+        if let (Some(slot), Some(meta)) = (chosen_slot, chosen_meta) {
+            if out.len() < meta.payload_len {
+                return Err(StorageError::BufferTooShort);
+            }
+            let payload_offset = u32::from(slot) * (SECTOR_SIZE as u32) + (SLOT_HEADER_LEN as u32);
+            flash
+                .read(payload_offset, &mut out[..meta.payload_len])
+                .map_err(StorageError::Flash)?;
+            self.active_slot = Some(slot);
+            self.active_generation = meta.generation;
+            Ok(BootLoadOutcome {
+                len: meta.payload_len,
+                generation: meta.generation,
+                recovery,
+                unconfirmed_boots,
+            })
+        } else {
+            out[..default_blob.len()].copy_from_slice(default_blob);
+            self.active_slot = None;
+            self.active_generation = 0;
+            Ok(BootLoadOutcome {
+                len: default_blob.len(),
+                generation: 0,
+                recovery,
+                unconfirmed_boots,
+            })
+        }
+    }
+
+    /// Clear the current boot's unconfirmed marker (`0xFE` -> `0x00`) once platform
+    /// services are healthy.
+    pub fn mark_boot_healthy<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), StorageError<F::Error>> {
+        let Some(index) = self.current_boot_index else {
+            return Ok(());
+        };
+        let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (index as u32);
+        flash
+            .write(offset, &[BOOT_ENTRY_HEALTHY])
+            .map_err(StorageError::Flash)?;
+        self.current_boot_index = None;
+        Ok(())
+    }
+
+    /// Validate `blob` as a FlexTLV envelope and atomically commit it to the
+    /// inactive flash slot, writing the header last.
+    pub fn commit<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+        blob: &[u8],
+    ) -> Result<u32, StorageError<F::Error>> {
+        if blob.len() > MAX_PERSISTED_CONFIG_LEN {
+            return Err(StorageError::BufferTooShort);
+        }
+        FlexEnvelope::parse_validated(blob).map_err(|_| StorageError::InvalidConfig)?;
+
+        let payload_crc = config_crc(blob).map_err(|_| StorageError::InvalidConfig)?;
+        let target_slot = match self.active_slot {
+            Some(0) => 1u8,
+            _ => 0u8,
+        };
+        let mut next_gen = self.active_generation.wrapping_add(1);
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+
+        let sector_index = u32::from(target_slot);
+        let base = sector_index * (SECTOR_SIZE as u32);
+
+        flash
+            .erase_sector(sector_index)
+            .map_err(StorageError::Flash)?;
+        flash
+            .write(base + (SLOT_HEADER_LEN as u32), blob)
+            .map_err(StorageError::Flash)?;
+
+        let header = encode_slot_header(next_gen, blob.len() as u16, payload_crc);
+        flash.write(base, &header).map_err(StorageError::Flash)?;
+
+        self.active_slot = Some(target_slot);
+        self.active_generation = next_gen;
+        Ok(next_gen)
+    }
+
+    fn record_boot_attempt<F: NorFlashRegion>(
+        &self,
+        flash: &mut F,
+    ) -> Result<(u16, usize), StorageError<F::Error>> {
+        let mut log = [BOOT_ENTRY_ERASED; SECTOR_SIZE];
+        flash
+            .read(SECTOR_BOOT_LOG * (SECTOR_SIZE as u32), &mut log)
+            .map_err(StorageError::Flash)?;
+
+        let first_erased = log
+            .iter()
+            .position(|&b| b == BOOT_ENTRY_ERASED)
+            .unwrap_or(SECTOR_SIZE);
+
+        let mut streak = 0u16;
+        for &byte in log[..first_erased].iter().rev() {
+            if byte == BOOT_ENTRY_UNCONFIRMED {
+                streak = streak.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+
+        let write_index = if first_erased >= SECTOR_SIZE {
+            flash
+                .erase_sector(SECTOR_BOOT_LOG)
+                .map_err(StorageError::Flash)?;
+            let carry = usize::from(streak.min(BOOT_LOOP_THRESHOLD));
+            if carry > 0 {
+                let carry_bytes = [BOOT_ENTRY_UNCONFIRMED; BOOT_LOOP_THRESHOLD as usize];
+                flash
+                    .write(
+                        SECTOR_BOOT_LOG * (SECTOR_SIZE as u32),
+                        &carry_bytes[..carry],
+                    )
+                    .map_err(StorageError::Flash)?;
+            }
+            carry
+        } else {
+            first_erased
+        };
+
+        let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (write_index as u32);
+        flash
+            .write(offset, &[BOOT_ENTRY_UNCONFIRMED])
+            .map_err(StorageError::Flash)?;
+
+        Ok((streak, write_index))
+    }
+}
+
+impl Default for PersistentConfigStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn encode_slot_header(
+    generation: u32,
+    payload_len: u16,
+    payload_crc: u16,
+) -> [u8; SLOT_HEADER_LEN] {
+    let mut header = [0u8; SLOT_HEADER_LEN];
+    header[..4].copy_from_slice(&SLOT_MAGIC);
+    header[4..8].copy_from_slice(&generation.to_le_bytes());
+    header[8..10].copy_from_slice(&payload_len.to_le_bytes());
+    header[10..12].copy_from_slice(&0u16.to_le_bytes());
+    header[12..14].copy_from_slice(&payload_crc.to_le_bytes());
+    let header_crc = config_crc(&header[..14]).unwrap_or(0);
+    header[14..16].copy_from_slice(&header_crc.to_le_bytes());
+    header
+}
+
+fn read_valid_slot<F: NorFlashRegion>(
+    flash: &mut F,
+    sector_index: u32,
+    scratch: &mut [u8],
+) -> Result<Option<SlotMeta>, StorageError<F::Error>> {
+    let base = sector_index * (SECTOR_SIZE as u32);
+    let mut header = [0u8; SLOT_HEADER_LEN];
+    flash.read(base, &mut header).map_err(StorageError::Flash)?;
+
+    if header[..4] != SLOT_MAGIC {
+        return Ok(None);
+    }
+    let expected_hcrc = u16::from_le_bytes([header[14], header[15]]);
+    let Ok(actual_hcrc) = config_crc(&header[..14]) else {
+        return Ok(None);
+    };
+    if expected_hcrc != actual_hcrc {
+        return Ok(None);
+    }
+
+    let generation = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let payload_len = usize::from(u16::from_le_bytes([header[8], header[9]]));
+    let payload_crc = u16::from_le_bytes([header[12], header[13]]);
+    if generation == 0 || payload_len == 0 || payload_len > MAX_PERSISTED_CONFIG_LEN {
+        return Ok(None);
+    }
+    if scratch.len() < payload_len {
+        return Err(StorageError::BufferTooShort);
+    }
+
+    let payload = &mut scratch[..payload_len];
+    flash
+        .read(base + (SLOT_HEADER_LEN as u32), payload)
+        .map_err(StorageError::Flash)?;
+    let Ok(actual_pcrc) = config_crc(payload) else {
+        return Ok(None);
+    };
+    if actual_pcrc != payload_crc {
+        return Ok(None);
+    }
+    if FlexEnvelope::parse_validated(payload).is_err() {
+        return Ok(None);
+    }
+
+    Ok(Some(SlotMeta {
+        generation,
+        payload_len,
+        payload_crc,
+    }))
+}
+
+/// Outcome of feeding one `CMD_CONFIG_WRITE` (`0x41`) or `CMD_CONFIG_CHUNK` (`0x42`) frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigWriteStep<'a> {
+    PendingAck,
+    Complete(&'a [u8]),
+    Nack(u8),
+}
+
+/// Bounded reassembler for `CMD_CONFIG_WRITE` + `CMD_CONFIG_CHUNK` frames.
+pub struct ConfigWriteReassembler {
+    buf: [u8; ConfigWriter::MAX_SIZE],
+    expected_len: usize,
+    received: usize,
+    active: bool,
+}
+
+impl ConfigWriteReassembler {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; ConfigWriter::MAX_SIZE],
+            expected_len: 0,
+            received: 0,
+            active: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.expected_len = 0;
+        self.received = 0;
+        self.active = false;
+    }
+
+    pub fn push(&mut self, frame: &[u8]) -> ConfigWriteStep<'_> {
+        let Ok(cmd) = CommandDecoder::decode(frame) else {
+            self.reset();
+            return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
+        };
+        match cmd {
+            Command::ConfigWrite(ConfigWritePayload::Single { data }) => {
+                self.reset();
+                if data.len() > MAX_PERSISTED_CONFIG_LEN
+                    || FlexEnvelope::parse_validated(data).is_err()
+                {
+                    return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
+                }
+                self.buf[..data.len()].copy_from_slice(data);
+                ConfigWriteStep::Complete(&self.buf[..data.len()])
+            }
+            Command::ConfigWrite(ConfigWritePayload::FirstChunk { total_len, data }) => {
+                let total = usize::from(total_len);
+                if total == 0
+                    || total > MAX_PERSISTED_CONFIG_LEN
+                    || data.len() > total
+                    || total > ConfigWriter::MAX_SIZE
+                {
+                    self.reset();
+                    return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
+                }
+                self.buf[..data.len()].copy_from_slice(data);
+                self.expected_len = total;
+                self.received = data.len();
+                self.active = true;
+                ConfigWriteStep::PendingAck
+            }
+            Command::ConfigChunk(data) => {
+                if !self.active {
+                    return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
+                }
+                let Some(next) = self.received.checked_add(data.len()) else {
+                    self.reset();
+                    return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
+                };
+                if next > self.expected_len {
+                    self.reset();
+                    return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
+                }
+                self.buf[self.received..next].copy_from_slice(data);
+                self.received = next;
+                if self.received == self.expected_len {
+                    self.active = false;
+                    let total = self.expected_len;
+                    self.expected_len = 0;
+                    self.received = 0;
+                    if FlexEnvelope::parse_validated(&self.buf[..total]).is_err() {
+                        return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
+                    }
+                    ConfigWriteStep::Complete(&self.buf[..total])
+                } else {
+                    ConfigWriteStep::PendingAck
+                }
+            }
+            _ => {
+                self.reset();
+                ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8)
+            }
+        }
+    }
+}
+
+impl Default for ConfigWriteReassembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use od_proto::config::encode_config;
+    use od_proto::generated::tlv_schema::SystemConfig;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FaultAction {
+        Erase(u32),
+        WriteAt(u32),
+    }
+
+    struct MockFlash {
+        data: [u8; (STORE_SECTORS as usize) * SECTOR_SIZE],
+        fail_on: Option<FaultAction>,
+        write_ops: usize,
+    }
+
+    impl MockFlash {
+        fn new() -> Self {
+            Self {
+                data: [0xFF; (STORE_SECTORS as usize) * SECTOR_SIZE],
+                fail_on: None,
+                write_ops: 0,
+            }
+        }
+    }
+
+    impl NorFlashRegion for MockFlash {
+        type Error = &'static str;
+
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error> {
+            let start = offset as usize;
+            let end = start + buf.len();
+            buf.copy_from_slice(&self.data[start..end]);
+            Ok(())
+        }
+
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error> {
+            if self.fail_on == Some(FaultAction::WriteAt(offset)) {
+                return Err("injected power loss during write");
+            }
+            self.write_ops += 1;
+            let start = offset as usize;
+            for (dst, &src) in self.data[start..start + data.len()].iter_mut().zip(data) {
+                *dst &= src;
+            }
+            Ok(())
+        }
+
+        fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error> {
+            if self.fail_on == Some(FaultAction::Erase(sector_index)) {
+                return Err("injected power loss during erase");
+            }
+            let start = (sector_index as usize) * SECTOR_SIZE;
+            self.data[start..start + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+    }
+
+    fn make_config(ic_type: u16, extra_bytes: usize) -> ([u8; 512], usize) {
+        let mut pkts = [0u8; 400];
+        let mut sys = SystemConfig::zeroed();
+        sys.set_ic_type(ic_type);
+        pkts[0] = 0;
+        pkts[1] = SystemConfig::<()>::ID;
+        pkts[2..2 + SystemConfig::<()>::HEAD_LEN].copy_from_slice(sys.as_bytes());
+        let mut pos = 2 + SystemConfig::<()>::HEAD_LEN;
+        if extra_bytes > 0 {
+            pkts[pos] = 1;
+            pkts[pos + 1] = wire::OD_PKT_DATA_EXTENDED as u8;
+            pos += 2 + extra_bytes;
+        }
+        let mut out = [0u8; 512];
+        let len = encode_config(&pkts[..pos], &mut out).unwrap();
+        (out, len)
+    }
+
+    #[test]
+    fn fault_injection_across_commit_stages_preserves_previous_config() {
+        let (def_cfg, def_len) = make_config(3, 0);
+        let (cfg1, len1) = make_config(4, 0);
+        let (cfg2, len2) = make_config(5, 0);
+
+        let mut flash = MockFlash::new();
+        let mut store = PersistentConfigStore::new();
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        let boot0 = store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(boot0.recovery, BootRecovery::DefaultInitial);
+        assert_eq!(&buf[..boot0.len], &def_cfg[..def_len]);
+        store.mark_boot_healthy(&mut flash).unwrap();
+
+        assert_eq!(store.commit(&mut flash, &cfg1[..len1]), Ok(1));
+
+        // Inject fault during erase of Slot B, payload write of Slot B, and header write of Slot B.
+        for action in [
+            FaultAction::Erase(1),
+            FaultAction::WriteAt(SECTOR_SIZE as u32 + SLOT_HEADER_LEN as u32),
+            FaultAction::WriteAt(SECTOR_SIZE as u32),
+        ] {
+            flash.fail_on = Some(action);
+            assert!(store.commit(&mut flash, &cfg2[..len2]).is_err());
+            flash.fail_on = None;
+
+            let mut rebooted = PersistentConfigStore::new();
+            let outcome = rebooted
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            assert_eq!(outcome.recovery, BootRecovery::None);
+            assert_eq!(outcome.generation, 1);
+            assert_eq!(&buf[..outcome.len], &cfg1[..len1]);
+            rebooted.mark_boot_healthy(&mut flash).unwrap();
+            store = rebooted;
+        }
+
+        // Complete commit of cfg2 succeeds and becomes active.
+        assert_eq!(store.commit(&mut flash, &cfg2[..len2]), Ok(2));
+        let mut rebooted = PersistentConfigStore::new();
+        let outcome = rebooted
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(outcome.generation, 2);
+        assert_eq!(&buf[..outcome.len], &cfg2[..len2]);
+    }
+
+    #[test]
+    fn invalid_config_rejected_and_boot_loop_recovers_previous_then_defaults() {
+        let (def_cfg, def_len) = make_config(3, 0);
+        let (cfg1, len1) = make_config(4, 0);
+        let (cfg2, len2) = make_config(5, 0);
+
+        let mut flash = MockFlash::new();
+        let mut store = PersistentConfigStore::new();
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+
+        // Corrupt config cannot replace persisted state.
+        let mut bad = cfg1;
+        bad[len1 - 1] ^= 0xff;
+        assert_eq!(
+            store.commit(&mut flash, &bad[..len1]),
+            Err(StorageError::InvalidConfig)
+        );
+
+        assert_eq!(store.commit(&mut flash, &cfg1[..len1]), Ok(1));
+        assert_eq!(store.commit(&mut flash, &cfg2[..len2]), Ok(2));
+
+        // Simulate 3 consecutive crashes without mark_boot_healthy().
+        for crash in 0..3 {
+            let mut s = PersistentConfigStore::new();
+            let outcome = s
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            assert_eq!(outcome.unconfirmed_boots, crash);
+            assert_eq!(outcome.recovery, BootRecovery::None);
+            assert_eq!(&buf[..outcome.len], &cfg2[..len2]);
+        }
+
+        // 4th boot sees 3 unconfirmed boots and rolls back to cfg1.
+        let mut recovered = PersistentConfigStore::new();
+        let outcome = recovered
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(outcome.recovery, BootRecovery::RolledBackToPrevious);
+        assert_eq!(&buf[..outcome.len], &cfg1[..len1]);
+        recovered.mark_boot_healthy(&mut flash).unwrap();
+
+        // Next boot after healthy mark loads cleanly again.
+        let mut clean = PersistentConfigStore::new();
+        let outcome = clean
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(outcome.recovery, BootRecovery::None);
+        assert_eq!(outcome.unconfirmed_boots, 0);
+    }
+
+    #[test]
+    fn boot_log_rolls_over_cleanly_and_config_write_reassembles() {
+        let (def_cfg, def_len) = make_config(3, 0);
+        let mut flash = MockFlash::new();
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        for _ in 0..(SECTOR_SIZE + 5) {
+            let mut s = PersistentConfigStore::new();
+            let outcome = s
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            assert_eq!(outcome.recovery, BootRecovery::DefaultInitial);
+            s.mark_boot_healthy(&mut flash).unwrap();
+        }
+
+        // Multi-chunk ConfigWriter -> ConfigWriteReassembler round-trip.
+        let (big_cfg, big_len) = make_config(3, 288);
+        assert!(big_len > ConfigWriter::CHUNK_SIZE);
+        let mut writer = ConfigWriter::new(&big_cfg[..big_len]).unwrap();
+        let mut reassembler = ConfigWriteReassembler::new();
+        let mut step_count = 0usize;
+        let mut fbuf = [0u8; 256];
+        while let Some(frame) = writer.next_frame(&mut fbuf).unwrap() {
+            step_count += 1;
+            let opcode = frame.opcode as u8;
+            match reassembler.push(frame.bytes) {
+                ConfigWriteStep::PendingAck => {
+                    let ack = [wire::RESP_ACK as u8, opcode];
+                    writer.accept_response(&ack).unwrap();
+                }
+                ConfigWriteStep::Complete(assembled) => {
+                    assert_eq!(assembled, &big_cfg[..big_len]);
+                    let ack = [wire::RESP_ACK as u8, opcode];
+                    writer.accept_response(&ack).unwrap();
+                }
+                ConfigWriteStep::Nack(code) => panic!("unexpected NACK: {code}"),
+            }
+        }
+        assert!(step_count >= 2);
+    }
+
+    #[test]
+    fn boot_log_preserves_crash_streak_across_sector_rollover() {
+        let (def_cfg, def_len) = make_config(3, 0);
+        let (cfg1, len1) = make_config(4, 0);
+        let mut flash = MockFlash::new();
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        let mut store = PersistentConfigStore::new();
+        store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+        store.commit(&mut flash, &cfg1[..len1]).unwrap();
+
+        // Advance BootLog to SECTOR_SIZE - 2 healthy entries, then 2 crashes.
+        for _ in 0..(SECTOR_SIZE - 3) {
+            let mut s = PersistentConfigStore::new();
+            s.boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            s.mark_boot_healthy(&mut flash).unwrap();
+        }
+        // Crash 1 (at index SECTOR_SIZE - 2) and Crash 2 (at index SECTOR_SIZE - 1).
+        for crash in 0..2 {
+            let mut s = PersistentConfigStore::new();
+            let o = s
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            assert_eq!(o.unconfirmed_boots, crash);
+            assert_eq!(o.recovery, BootRecovery::None);
+        }
+        // Crash 3 triggers sector rollover and must still carry streak=2 -> Crash 4 recovers.
+        let mut s3 = PersistentConfigStore::new();
+        let o3 = s3
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(o3.unconfirmed_boots, 2);
+        assert_eq!(o3.recovery, BootRecovery::None);
+
+        let mut s4 = PersistentConfigStore::new();
+        let o4 = s4
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(o4.unconfirmed_boots, 3);
+        assert_eq!(o4.recovery, BootRecovery::FellBackToDefaults);
+    }
+}

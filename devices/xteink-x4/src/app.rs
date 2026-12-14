@@ -1,4 +1,9 @@
-use od_device::{DeviceLogger, DisplayConfiguration};
+use od_device::storage::{
+    BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN,
+};
+use od_device::{DisplayConfiguration, DisplaySink};
+use od_device_ble::{ConfigCommitError, ConfigPersistence, NoopConfigPersistence};
+use od_esp32::storage::EspFlashRegion;
 use od_proto::config::{encode_config, ConfigError};
 use od_proto::generated::tlv_schema::{
     BinaryInputs, DisplayConfig, ManufacturerData, PowerOption, SystemConfig,
@@ -28,16 +33,80 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     color_scheme: wire::ColorScheme::Mono as u8,
 };
 
-#[derive(Clone, Copy)]
-struct Logger;
+struct X4ConfigPersistence<'d> {
+    flash: EspFlashRegion<'d>,
+    store: PersistentConfigStore,
+    config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
+    config_len: usize,
+    reboot_flag: bool,
+}
 
-impl DeviceLogger for Logger {
-    fn image_chunk(&mut self, offset: usize, packed: &[u8], _display: DisplayConfiguration) {
-        esp_println::println!("received offset {} len {}", offset, packed.len());
+impl<'d> X4ConfigPersistence<'d> {
+    fn boot(mut flash: EspFlashRegion<'d>, default_blob: &[u8]) -> Self {
+        let mut store = PersistentConfigStore::new();
+        let mut config_buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        let config_len = match store.boot_and_load(&mut flash, default_blob, &mut config_buf) {
+            Ok(outcome) => {
+                if !matches!(outcome.recovery, BootRecovery::None) {
+                    esp_println::println!(
+                        "config boot recovery={:?} gen={} unconfirmed={}",
+                        outcome.recovery,
+                        outcome.generation,
+                        outcome.unconfirmed_boots
+                    );
+                }
+                outcome.len
+            }
+            Err(err) => {
+                esp_println::println!("config boot_and_load failed: {:?}", err);
+                let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
+                config_buf[..len].copy_from_slice(&default_blob[..len]);
+                len
+            }
+        };
+        Self {
+            flash,
+            store,
+            config_buf,
+            config_len,
+            reboot_flag: true,
+        }
+    }
+}
+
+impl ConfigPersistence for X4ConfigPersistence<'_> {
+    fn current_config(&self) -> &[u8] {
+        &self.config_buf[..self.config_len]
     }
 
-    fn image_complete(&mut self, _display: DisplayConfiguration) {
-        esp_println::println!("image stream complete");
+    fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
+        if blob.len() > MAX_PERSISTED_CONFIG_LEN {
+            return Err(ConfigCommitError);
+        }
+        self.store
+            .commit(&mut self.flash, blob)
+            .map_err(|_| ConfigCommitError)?;
+        self.config_buf[..blob.len()].copy_from_slice(blob);
+        self.config_len = blob.len();
+        Ok(())
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_esp32::power::reboot();
+    }
+
+    fn reboot_flag(&self) -> bool {
+        self.reboot_flag
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.reboot_flag = false;
+    }
+
+    fn mark_healthy(&mut self) {
+        if let Err(err) = self.store.mark_boot_healthy(&mut self.flash) {
+            esp_println::println!("mark_boot_healthy failed: {:?}", err);
+        }
     }
 }
 
@@ -100,6 +169,7 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     disp.set_color_scheme(wire::ColorScheme::Mono as u8);
     disp.set_transmission_modes(
         (wire::OD_TRANSMISSION_MODE_DIRECT_WRITE
+            | wire::OD_TRANSMISSION_MODE_PIPE_WRITE
             | wire::OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION) as u8,
     );
     push_packet(&mut pkts, &mut pos, DisplayConfig::<()>::ID, disp.as_bytes());
@@ -123,22 +193,49 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     encode_config(&pkts[..pos], out)
 }
 
-pub async fn run<C: od_device_ble::Controller>(controller: C) {
-    let mut config_buf = [0u8; 256];
-    let config_len = match build_x4_config(&mut config_buf) {
+pub async fn run<C: od_device_ble::Controller, S: DisplaySink>(
+    controller: C,
+    sink: S,
+    flash: Option<EspFlashRegion<'_>>,
+) {
+    let mut default_buf = [0u8; 256];
+    let default_len = match build_x4_config(&mut default_buf) {
         Ok(len) => len,
         Err(err) => {
             esp_println::println!("config encode error: {:?}", err);
             0
         }
     };
-    let config = od_device_ble::ApplicationConfiguration {
+    let default_blob = &default_buf[..default_len];
+    let app_cfg = od_device_ble::ApplicationConfiguration {
         name: "OD-X4",
         display: DISPLAY_CONFIG,
         target: FirmwareTarget::Esp32,
         panel_ic_type: X4_PANEL_IC_TYPE,
         board: Some("x4"),
-        config_blob: &config_buf[..config_len],
+        config_blob: default_blob,
     };
-    od_device_ble::run::<FRAME_CAPACITY, _, _>(controller, config, Logger).await;
+
+    match flash {
+        Some(region) => {
+            let persistence = X4ConfigPersistence::boot(region, default_blob);
+            od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
+                controller,
+                app_cfg,
+                sink,
+                persistence,
+            )
+            .await;
+        }
+        None => {
+            let persistence = NoopConfigPersistence::new(default_blob);
+            od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
+                controller,
+                app_cfg,
+                sink,
+                persistence,
+            )
+            .await;
+        }
+    }
 }
