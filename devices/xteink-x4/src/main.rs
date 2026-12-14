@@ -14,8 +14,9 @@ use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-use od_device::epd::Ssd1677Sink;
+use od_device::epd::{Ssd1677Sink, WRITE_STAGE_LEN};
 use od_esp32::storage::EspFlashRegion;
+use static_cell::StaticCell;
 
 const CONFIG_FLASH_OFFSET: u32 = 0x003F_0000;
 
@@ -30,7 +31,8 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
 
     let timer = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timer.timer0);
-    esp_alloc::heap_allocator!(size: 128 * 1024);
+    // BLE controller + zlib-rs need ~95–105 KiB; 112 KiB preserves ~13+ KiB stack headroom.
+    esp_alloc::heap_allocator!(size: 112 * 1024);
 
     #[allow(clippy::manual_div_ceil)]
     let dma_rx_buf = match dma_rx_buffer!(512) {
@@ -82,7 +84,9 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         peripherals.GPIO6,
         InputConfig::default().with_pull(Pull::None),
     );
-    let epd_sink = Ssd1677Sink::new(epd_spi, epd_dc, epd_rst, epd_busy);
+    static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
+    let epd_stage = EPD_STAGE.init([0u8; WRITE_STAGE_LEN]);
+    let epd_sink = Ssd1677Sink::new(epd_spi, epd_dc, epd_rst, epd_busy, epd_stage);
 
     let flash_region = match EspFlashRegion::new(peripherals.FLASH, CONFIG_FLASH_OFFSET) {
         Ok(region) => Some(region),
@@ -93,7 +97,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     };
 
     match od_esp32::ble::init_ble_controller(peripherals.BT) {
-        Ok(controller) => app::run(controller, epd_sink, flash_region).await,
+        Ok(controller) => {
+            esp_println::println!("OD-X4 boot ok heap_free={}", esp_alloc::HEAP.free());
+            app::run(controller, epd_sink, flash_region).await;
+        }
         Err(err) => esp_println::println!("BLE controller init failed: {:?}", err),
     }
     loop {

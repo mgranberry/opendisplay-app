@@ -1655,6 +1655,7 @@ dependencies = [
  "od-device-ble",
  "od-esp32",
  "od-proto",
+ "static_cell",
 ]
 
 [[package]]

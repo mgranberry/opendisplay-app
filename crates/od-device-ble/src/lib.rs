@@ -17,6 +17,7 @@ use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, IdentityTail};
 use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
+use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
 #[cfg(feature = "bonding")]
@@ -33,7 +34,7 @@ const CHARACTERISTIC_CAPACITY: usize = 244;
 const OPENDISPLAY_BLE_SERVICE_UUID_16: u16 = 0x2446;
 const MAX_PROBE_REPLY_LEN: usize = 128;
 const MAX_CONFIG_CHUNK_FRAME_LEN: usize = 6 + NEXT_DATA_LEN;
-const ASYNC_INFLATE_CHUNK_LEN: usize = 2048;
+const ASYNC_INFLATE_CHUNK_LEN: usize = 2560;
 const FW_VERSION_MAJOR: u8 = 3;
 const FW_VERSION_MINOR: u8 = 0;
 const FW_VERSION_SHA: &[u8] = b"rodie-0.1.0";
@@ -499,9 +500,11 @@ async fn run_with_sink_impl<
     mut persistence: P,
     _tune_link: bool,
 ) {
-    let mut resources: HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS> =
-        HostResources::new();
-    let stack = trouble_host::new(controller, &mut resources).build();
+    static HOST_RESOURCES_PLAIN: StaticCell<
+        HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
+    > = StaticCell::new();
+    let resources = HOST_RESOURCES_PLAIN.init_with(HostResources::new);
+    let stack = trouble_host::new(controller, resources).build();
     #[cfg(feature = "bonding")]
     if let Some(bond) = persistence.load_bond() {
         let _ = stack.add_bond_information(bond);
@@ -519,6 +522,8 @@ async fn run_with_sink_impl<
         return;
     };
     persistence.mark_healthy();
+    static CHUNK_BUF_PLAIN: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
+    let chunk_buf = CHUNK_BUF_PLAIN.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
@@ -562,6 +567,7 @@ async fn run_with_sink_impl<
                 &mut sink,
                 &mut persistence,
                 &monitor,
+                chunk_buf,
             )
             .await;
         }
@@ -580,9 +586,11 @@ async fn run_with_sink_tuned<
     mut sink: S,
     mut persistence: P,
 ) {
-    let mut resources: HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS> =
-        HostResources::new();
-    let stack = trouble_host::new(controller, &mut resources).build();
+    static HOST_RESOURCES_TUNED: StaticCell<
+        HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
+    > = StaticCell::new();
+    let resources = HOST_RESOURCES_TUNED.init_with(HostResources::new);
+    let stack = trouble_host::new(controller, resources).build();
     #[cfg(feature = "bonding")]
     if let Some(bond) = persistence.load_bond() {
         let _ = stack.add_bond_information(bond);
@@ -600,6 +608,8 @@ async fn run_with_sink_tuned<
         return;
     };
     persistence.mark_healthy();
+    static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
+    let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
@@ -644,6 +654,7 @@ async fn run_with_sink_tuned<
                     &mut sink,
                     &mut persistence,
                     &monitor,
+                    chunk_buf,
                 ),
                 tune_link(connection.raw(), &stack, &monitor),
             )
@@ -727,6 +738,7 @@ async fn tune_link<C: LinkController>(
 
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
+#[allow(clippy::too_many_arguments)]
 async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
@@ -735,6 +747,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     sink: &mut S,
     persistence: &mut P,
     monitor: &LinkMonitor,
+    chunk_buf: &mut [u8],
 ) where
     S: DisplaySink,
     P: ConfigPersistence,
@@ -746,7 +759,6 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
         return;
     };
     let mut config_writer = ConfigWriteReassembler::new();
-    let mut chunk_buf = [0u8; ASYNC_INFLATE_CHUNK_LEN];
     let mut timings = TransferTimings::default();
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
@@ -1041,7 +1053,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     if let Ok(result) = client
                         .process_packet_with_async_sink(
                             &packet,
-                            &mut chunk_buf,
+                            chunk_buf,
                             async |offset, packed| {
                                 if first_spi_chunk {
                                     first_spi_chunk = false;
