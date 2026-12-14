@@ -49,8 +49,8 @@ const MSD_DEFAULT_BATTERY_LOW: u8 = 80;
 const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 /// Idle time without GATT command writes or an active upload before relaxing connection interval.
 const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
-/// Timeout for L2CAP connection parameter updates (must exceed 6x relaxed interval + Req/Rsp).
-const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
+const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(300);
 
 fn active_conn_params() -> RequestedConnParams {
     RequestedConnParams {
@@ -701,6 +701,13 @@ async fn tune_link<C: LinkController>(
                 .await;
                 relaxed = true;
             } else if info.upload_active {
+                if conn.params().conn_interval > active_conn_params().max_connection_interval {
+                    let _ = with_timeout(
+                        CONN_PARAM_UPDATE_TIMEOUT,
+                        conn.update_connection_params(stack, &active_conn_params()),
+                    )
+                    .await;
+                }
                 monitor.wait_until_not_uploading().await;
             } else {
                 Timer::at(last_active + CONN_IDLE_RELAX_DELAY).await;
@@ -708,7 +715,7 @@ async fn tune_link<C: LinkController>(
         } else {
             monitor.wait_for_activity().await;
             let _ = with_timeout(
-                Duration::from_millis(300),
+                CONN_PARAM_UPDATE_TIMEOUT,
                 conn.update_connection_params(stack, &active_conn_params()),
             )
             .await;
