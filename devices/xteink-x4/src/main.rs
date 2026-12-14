@@ -203,6 +203,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             poll_ms,
             stay_awake,
             app::TELEMETRY.sleep_timeout_ms(),
+            app::TELEMETRY.deep_sleep_time_seconds(),
             app::TELEMETRY.min_wake_time_seconds(),
         ) {
             esp_println::println!("entering deep sleep");

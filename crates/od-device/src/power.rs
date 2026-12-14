@@ -456,12 +456,14 @@ impl IdleSleepTracker {
     }
 
     /// Advance uptime by `elapsed_ms`, reset or accumulate idle time, and return `true`
-    /// when both `sleep_timeout_ms` and `min_wake_time_seconds` have been reached.
+    /// when `deep_sleep_time_seconds > 0`, `sleep_timeout_ms > 0`, and both idle and
+    /// `min_wake_time_seconds` thresholds have been reached.
     pub fn tick(
         &mut self,
         elapsed_ms: u32,
         stay_awake: bool,
         sleep_timeout_ms: u16,
+        deep_sleep_time_seconds: u16,
         min_wake_time_seconds: u16,
     ) -> bool {
         self.uptime_ms = self.uptime_ms.saturating_add(elapsed_ms);
@@ -472,7 +474,10 @@ impl IdleSleepTracker {
         self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
         let timeout_ms = u32::from(sleep_timeout_ms);
         let min_wake_ms = u32::from(min_wake_time_seconds).saturating_mul(1000);
-        timeout_ms > 0 && self.idle_ms >= timeout_ms && self.uptime_ms >= min_wake_ms
+        deep_sleep_time_seconds > 0
+            && timeout_ms > 0
+            && self.idle_ms >= timeout_ms
+            && self.uptime_ms >= min_wake_ms
     }
 }
 
@@ -807,16 +812,17 @@ mod tests {
     #[test]
     fn idle_sleep_tracker_enforces_timeout_min_wake_and_stay_awake() {
         let mut tracker = IdleSleepTracker::new();
-        // Disabled when sleep_timeout_ms == 0.
-        assert!(!tracker.tick(10_000, false, 0, 0));
+        // Disabled when sleep_timeout_ms == 0 or deep_sleep_time_seconds == 0.
+        assert!(!tracker.tick(10_000, false, 0, 60, 0));
+        assert!(!tracker.tick(10_000, false, 4_000, 0, 0));
 
         let mut tracker = IdleSleepTracker::new();
         // Gated by min_wake_time_seconds even after idle timeout is met.
-        assert!(!tracker.tick(5_000, false, 4_000, 10));
+        assert!(!tracker.tick(5_000, false, 4_000, 60, 10));
         // Activity resets idle_ms, so uptime >= min_wake_ms still waits for a fresh idle window.
-        assert!(!tracker.tick(6_000, true, 4_000, 10));
-        assert!(!tracker.tick(3_000, false, 4_000, 10));
-        assert!(tracker.tick(1_000, false, 4_000, 10));
+        assert!(!tracker.tick(6_000, true, 4_000, 60, 10));
+        assert!(!tracker.tick(3_000, false, 4_000, 60, 10));
+        assert!(tracker.tick(1_000, false, 4_000, 60, 10));
     }
 
     #[test]
