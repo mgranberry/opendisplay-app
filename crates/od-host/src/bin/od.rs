@@ -2016,7 +2016,7 @@ fn run_upload_ble(
             return EXIT_RUNTIME;
         }
     };
-    let frame = match resolve_upload_frame(fixture_name, named_frame, &snap) {
+    let frame = match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
         Ok(f) => f,
         Err(msg) => {
             transport.disconnect_blocking();
