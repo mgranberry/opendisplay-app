@@ -22,6 +22,26 @@ pub const BUTTON_PRESS_LATCH_MS: u32 = 2000;
 /// Sentinel button ID meaning no button is pressed on an ADC resistor ladder.
 pub const BUTTON_NONE: u8 = 0;
 
+/// Lower 3 bits of OpenDisplay MSD `button_data`: button ID (`0..=7`).
+pub const MSD_BUTTON_ID_MASK: u8 = 0x07;
+
+/// 4-bit per-button press counter mask in OpenDisplay MSD `button_data` (`0..=15`).
+pub const MSD_BUTTON_PRESS_COUNT_MASK: u8 = 0x0F;
+
+/// Bit shift for per-button press counter in OpenDisplay MSD `button_data` (bits `3..=6`).
+pub const MSD_BUTTON_PRESS_COUNT_SHIFT: u8 = 3;
+
+/// Bit shift for current pressed state in OpenDisplay MSD `button_data` (bit `7`: `1` = pressed, `0` = released).
+pub const MSD_BUTTON_STATE_SHIFT: u8 = 7;
+
+/// Encode an OpenDisplay BLE MSD `button_data` byte:
+/// `(button_id & 0x07) | ((press_count & 0x0F) << 3) | ((pressed as u8) << 7)`.
+pub const fn encode_msd_button_byte(button_id: u8, press_count: u8, pressed: bool) -> u8 {
+    (button_id & MSD_BUTTON_ID_MASK)
+        | ((press_count & MSD_BUTTON_PRESS_COUNT_MASK) << MSD_BUTTON_PRESS_COUNT_SHIFT)
+        | ((pressed as u8) << MSD_BUTTON_STATE_SHIFT)
+}
+
 /// Outcome of polling [`PowerLatchButton`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerButtonAction {
@@ -339,20 +359,25 @@ impl BoardTelemetry {
 pub struct BoardPollOutcome<const N: usize> {
     pub power_action: PowerButtonAction,
     pub ladder_edges: [Option<u8>; N],
-    pub button_mask: u8,
+    /// Raw bitmask of currently active inputs (bits 0..=6 = buttons, bit 7 = aux/USB).
+    pub active_mask: u8,
+    /// OpenDisplay packed MSD `button_data` byte (`id[2:0] | count[6:3] | state[7]`).
+    pub msd_button_byte: u8,
     pub pressed_edge: bool,
     pub sample_power_now: bool,
 }
 
 /// Shared poller combining [`PowerLatchButton`], `N` [`AdcLadderDebouncer`] channels,
-/// button bitmask assembly, and periodic power-sampling cadence.
+/// OpenDisplay MSD button event encoding, and periodic power-sampling cadence.
 pub struct BoardInputPoller<const N: usize> {
     power_button: PowerLatchButton,
     ladders: [AdcLadderDebouncer; N],
     power_sample_every_ticks: u32,
     ticks: u32,
-    latched_bits: u8,
-    latch_rem_ms: u32,
+    prev_active_mask: u8,
+    aux_initialized: bool,
+    press_counts: [u8; 8],
+    msd_button_byte: u8,
 }
 
 impl<const N: usize> BoardInputPoller<N> {
@@ -370,8 +395,10 @@ impl<const N: usize> BoardInputPoller<N> {
                 power_sample_every_ticks
             },
             ticks: 0,
-            latched_bits: 0,
-            latch_rem_ms: 0,
+            prev_active_mask: 0,
+            aux_initialized: false,
+            press_counts: [0; 8],
+            msd_button_byte: 0,
         }
     }
 
@@ -384,48 +411,55 @@ impl<const N: usize> BoardInputPoller<N> {
         dt_ms: u32,
     ) -> BoardPollOutcome<N> {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.latch_rem_ms > 0 {
-            self.latch_rem_ms = self.latch_rem_ms.saturating_sub(dt_ms);
-            if self.latch_rem_ms == 0 {
-                self.latched_bits = 0;
-            }
-        }
         let pwr_pressed = if pwr_inverted {
             !pwr_pin_high
         } else {
             pwr_pin_high
         };
         let power_action = self.power_button.poll(pwr_pressed, dt_ms);
-        let mut pressed_edge = false;
-        if matches!(power_action, PowerButtonAction::ShortPress) {
-            pressed_edge = true;
-            self.latched_bits |= 1 << 0;
-            self.latch_rem_ms = BUTTON_PRESS_LATCH_MS;
+
+        let mut active_mask = u8::from(self.power_button.is_pressed()) | (aux_mask & 0x80);
+        if !self.aux_initialized {
+            // Seed initial USB/aux state without emitting a spurious boot press edge.
+            self.prev_active_mask = (self.prev_active_mask & 0x7F) | (aux_mask & 0x80);
+            self.aux_initialized = true;
         }
-        let mut button_mask = u8::from(self.power_button.is_pressed()) | aux_mask;
         let mut ladder_edges = [None; N];
 
         for i in 0..N {
-            let edge = self.ladders[i].update(ladder_raws[i]);
-            if let Some(id) = edge {
-                pressed_edge = true;
-                if id < 8 {
-                    self.latched_bits |= 1 << id;
-                    self.latch_rem_ms = BUTTON_PRESS_LATCH_MS;
-                }
-            }
-            ladder_edges[i] = edge;
+            ladder_edges[i] = self.ladders[i].update(ladder_raws[i]);
             let active = self.ladders[i].active();
             if active != BUTTON_NONE && active < 8 {
-                button_mask |= 1 << active;
+                active_mask |= 1 << active;
             }
         }
-        button_mask |= self.latched_bits;
+
+        let mut pressed_edge = false;
+        let rising = active_mask & !self.prev_active_mask;
+        let falling = self.prev_active_mask & !active_mask;
+
+        for id in 0..8u8 {
+            let bit = 1u8 << id;
+            if (rising & bit) != 0 {
+                self.press_counts[id as usize] =
+                    self.press_counts[id as usize].wrapping_add(1) & MSD_BUTTON_PRESS_COUNT_MASK;
+                self.msd_button_byte =
+                    encode_msd_button_byte(id, self.press_counts[id as usize], true);
+                if id < 7 {
+                    pressed_edge = true;
+                }
+            } else if (falling & bit) != 0 {
+                self.msd_button_byte =
+                    encode_msd_button_byte(id, self.press_counts[id as usize], false);
+            }
+        }
+        self.prev_active_mask = active_mask;
 
         BoardPollOutcome {
             power_action,
             ladder_edges,
-            button_mask,
+            active_mask,
+            msd_button_byte: self.msd_button_byte,
             pressed_edge,
             sample_power_now: self.ticks.is_multiple_of(self.power_sample_every_ticks),
         }
@@ -769,44 +803,63 @@ mod tests {
         );
 
         // Tick 1: release power button (high when inverted), ladder 1 in band (1st sample).
+        // Steady USB aux_mask=0x80 at boot must not emit a spurious button_8 press edge.
         let o1 = poller.poll(true, true, [100, 4095], 0x80, 50);
         assert!(!o1.sample_power_now);
         assert!(!o1.pressed_edge);
-        assert_eq!(o1.button_mask, 0x80);
+        assert_eq!(o1.active_mask, 0x80);
+        assert_eq!(o1.msd_button_byte, 0x00);
         assert_eq!(o1.ladder_edges, [None, None]);
 
         // Tick 2: ladder 1 confirms (2nd sample), sample_power_now fires.
+        // Expected OpenDisplay MSD byte: button_id=1, press_count=1, pressed=true -> 0x89.
         let o2 = poller.poll(true, true, [100, 4095], 0x80, 50);
         assert!(o2.sample_power_now);
         assert_eq!(o2.ladder_edges, [Some(1), None]);
         assert!(o2.pressed_edge);
-        assert_eq!(o2.button_mask, 0x80 | (1 << 1));
-        tel.update_buttons(o2.button_mask, o2.pressed_edge);
+        assert_eq!(o2.active_mask, 0x80 | (1 << 1));
+        assert_eq!(o2.msd_button_byte, encode_msd_button_byte(1, 1, true));
+        tel.update_buttons(o2.msd_button_byte, o2.pressed_edge);
 
         let snap = tel.snapshot();
         assert_eq!(snap.battery_mv, 4200);
         assert_eq!(snap.temperature_half_c, 53);
         assert!(snap.usb_powered);
-        assert_eq!(snap.button_data, 0x80 | (1 << 1));
+        assert_eq!(snap.button_data, encode_msd_button_byte(1, 1, true));
         assert_eq!(snap.loop_counter, 1);
+
+        // Release ladder 1 -> pressed=false, press_count stays 1 -> 0x09.
+        let _ = poller.poll(true, true, [4095, 4095], 0x80, 50);
+        let rel = poller.poll(true, true, [4095, 4095], 0x80, 50);
+        assert!(!rel.pressed_edge);
+        assert_eq!(rel.msd_button_byte, encode_msd_button_byte(1, 1, false));
+
+        // Ladder 2 button 6 -> button_id=6, press_count=1, pressed=true -> 0x8E.
+        let _ = poller.poll(true, true, [4095, 2200], 0x80, 50);
+        let o6 = poller.poll(true, true, [4095, 2200], 0x80, 50);
+        assert_eq!(o6.ladder_edges, [None, Some(6)]);
+        assert_eq!(o6.msd_button_byte, encode_msd_button_byte(6, 1, true));
 
         // Digital-only board (N = 0) compiles and polls cleanly.
         let mut digital_only: BoardInputPoller<0> =
             BoardInputPoller::new(PowerLatchButton::default(), [], 1);
         let od = digital_only.poll(true, true, [], 0, 50);
         assert!(od.sample_power_now);
+        assert_eq!(od.msd_button_byte, 0x00);
 
-        // Momentary button tap stays latched in button_mask for 2000 ms, then clears.
-        let _ = digital_only.poll(false, true, [], 0, 50);
+        // Power button press & release emits button_id=0 press_start then press_end.
+        let press = digital_only.poll(false, true, [], 0, 50);
+        assert!(press.pressed_edge);
+        assert_eq!(press.msd_button_byte, encode_msd_button_byte(0, 1, true));
         let tap = digital_only.poll(true, true, [], 0, 50);
         assert_eq!(tap.power_action, PowerButtonAction::ShortPress);
-        assert_eq!(tap.button_mask, 0x01);
-        for _ in 0..39 {
-            let held = digital_only.poll(true, true, [], 0, 50);
-            assert_eq!(held.button_mask, 0x01);
-        }
-        let expired = digital_only.poll(true, true, [], 0, 50);
-        assert_eq!(expired.button_mask, 0x00);
+        assert_eq!(tap.msd_button_byte, encode_msd_button_byte(0, 1, false));
+
+        // Aux/USB plug/unplug emits button_id=7 (button_8) press and release.
+        let usb_in = digital_only.poll(true, true, [], 0x80, 50);
+        assert_eq!(usb_in.msd_button_byte, encode_msd_button_byte(7, 1, true));
+        let usb_out = digital_only.poll(true, true, [], 0x00, 50);
+        assert_eq!(usb_out.msd_button_byte, encode_msd_button_byte(7, 1, false));
     }
 
     #[test]

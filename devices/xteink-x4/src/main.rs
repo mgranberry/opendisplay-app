@@ -44,6 +44,7 @@ const BTN_BACK: u8 = 4;
 const BTN_DOWN: u8 = 5;
 const BTN_UP: u8 = 6;
 
+/// Measured Xteink X4 GPIO 1 ladder raw ADC counts: Right=3-4, Left=1476-1479, Confirm=2666, Back=3496-3497, Idle=4095.
 static LADDER1_BANDS: [AdcLadderBand; 4] = [
     AdcLadderBand {
         min_raw: 0,
@@ -67,6 +68,7 @@ static LADDER1_BANDS: [AdcLadderBand; 4] = [
     },
 ];
 
+/// Measured Xteink X4 GPIO 2 ladder raw ADC counts: Down=3-5, Up=2206-2211, Idle=4095.
 static LADDER2_BANDS: [AdcLadderBand; 2] = [
     AdcLadderBand {
         min_raw: 0,
@@ -181,7 +183,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         }
 
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
-        app::TELEMETRY.update_buttons(outcome.button_mask, outcome.pressed_edge);
+        app::TELEMETRY.update_buttons(outcome.msd_button_byte, outcome.pressed_edge);
 
         power_sample_ms = power_sample_ms.saturating_add(poll_ms);
         if power_sample_ms >= POWER_SAMPLE_INTERVAL_MS {
@@ -198,7 +200,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         }
 
         let stay_awake = usb_high || outcome.pressed_edge || app::TELEMETRY.is_ble_connected();
-        let active = stay_awake || (outcome.button_mask & 0x7F) != 0;
+        let active = stay_awake || (outcome.active_mask & 0x7F) != 0;
         if idle_sleep.tick(
             poll_ms,
             stay_awake,
@@ -336,7 +338,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
         };
     let initial_usb = usb_sense.is_high();
-    app::TELEMETRY.update_buttons(if initial_usb { 0x80 } else { 0 }, false);
+    app::TELEMETRY.update_buttons(0, false);
     let mut tsens = match TemperatureSensor::new(peripherals.TSENS, TsensConfig::default()) {
         Ok(mut sensor) => {
             let half_c = od_esp32::tsens::read_half_c(&mut sensor);
