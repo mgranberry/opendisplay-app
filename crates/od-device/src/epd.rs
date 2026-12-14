@@ -8,9 +8,9 @@ use embedded_hal_async::spi::SpiDevice;
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Coalesce small BLE chunks into ~2.5 KiB (10 x 241 B Pipe packets, 64 B aligned)
-/// bursts to amortize DMA descriptor + CS setup overhead on ESP32 and nRF52.
-pub const WRITE_STAGE_LEN: usize = 2560;
+/// Coalesce small BLE chunks into 4 KiB (`4096 B`) bursts to match `dma_tx_buf!(4096)` 1:1
+/// and amortize DMA descriptor + CS setup overhead on ESP32 and nRF52.
+pub const WRITE_STAGE_LEN: usize = 4096;
 /// Chunks at or above 1 KiB (e.g. streaming gunzip output) bypass staging zero-copy.
 const DIRECT_WRITE_MIN_LEN: usize = 1024;
 
@@ -333,17 +333,17 @@ mod tests {
         for _ in 0..200 {
             block_on(sink.write_chunk(0, &chunk)).unwrap();
         }
-        // 200 * 240 = 48,000 bytes; 10 chunks = 2,400 <= 2,560, so 19 flushes before refresh,
-        // plus 1 final flush in refresh().
-        assert_eq!(sink.spi.writes.len(), 19);
+        // 200 * 240 = 48,000 bytes; 17 chunks = 4,080 <= 4,096, so 11 flushes before refresh,
+        // plus 1 final flush (13 * 240 = 3,120 B) in refresh().
+        assert_eq!(sink.spi.writes.len(), 11);
         for w in &sink.spi.writes {
-            assert_eq!(w.len(), 2400);
+            assert_eq!(w.len(), 4080);
         }
 
         block_on(sink.refresh(RefreshMode::Full)).unwrap();
-        // refresh(Full) flushes the final 2,400 B chunk, then sends 0x22, 0xF7, 0x20, 0x10, 0x01.
-        assert_eq!(sink.spi.writes[19].len(), 2400);
-        let total_pixel_bytes: usize = sink.spi.writes[..20].iter().map(Vec::len).sum();
+        // refresh(Full) flushes the final 3,120 B chunk, then sends 0x22, 0xF7, 0x20, 0x10, 0x01.
+        assert_eq!(sink.spi.writes[11].len(), 3120);
+        let total_pixel_bytes: usize = sink.spi.writes[..12].iter().map(Vec::len).sum();
         assert_eq!(total_pixel_bytes, 48_000);
     }
 
