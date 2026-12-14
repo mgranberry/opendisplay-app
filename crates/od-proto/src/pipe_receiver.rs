@@ -588,8 +588,9 @@ impl PipeReceiver {
                 });
             }
 
-            let should_ack =
-                self.frames_since_ack >= self.effective_ack_every || self.buffered_mask != 0;
+            let should_ack = self.frames_since_ack >= self.effective_ack_every
+                || self.buffered_mask != 0
+                || (self.logical_base == 1 && self.frames_since_ack == 1);
             let reply_len = if should_ack {
                 self.frames_since_ack = 0;
                 self.encode_sack(out)?

@@ -2,8 +2,8 @@
 
 //! Shared Trouble BLE application for the named device targets.
 
-use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetDataLength};
-use bt_hci::controller::ControllerCmdSync;
+use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetDataLength, LeSetPhy};
+use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use core::cell::RefCell;
 use embassy_futures::join::join;
 use embassy_futures::select::{select, select3, Either, Either3};
@@ -39,6 +39,57 @@ const REBOOT_FLUSH_DELAY: Duration = Duration::from_millis(150);
 const MSD_PAYLOAD_LEN: usize = 14;
 const MSD_STATUS_BYTE_INDEX: usize = 13;
 const MSD_DEFAULT_BATTERY_LOW: u8 = 80;
+/// Minimum RSSI (dBm) required before requesting 2M PHY so marginal proxy links stay on 1M.
+const PHY_2M_MIN_RSSI_DBM: i8 = -75;
+
+/// Zero-allocation, RAM-only per-upload timing accumulators reported only after idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferTimings {
+    pub frames_rx: u32,
+    pub bytes_rx: u32,
+    pub sacks_tx: u32,
+    pub begin_frame_us: u64,
+    pub ble_dispatch_us: u64,
+    pub spi_write_us: u64,
+    pub inflate_and_proto_us: u64,
+    pub pkt_to_spi_min_us: u32,
+    pub pkt_to_spi_max_us: u32,
+    pub pkt_to_spi_sum_us: u64,
+    pub pkt_to_spi_count: u32,
+    pub refresh_us: u64,
+    pub idle_wait_us: u64,
+    pub completed: bool,
+}
+
+impl TransferTimings {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn avg_pkt_to_spi_us(&self) -> u32 {
+        if self.pkt_to_spi_count == 0 {
+            0
+        } else {
+            (self.pkt_to_spi_sum_us / u64::from(self.pkt_to_spi_count)) as u32
+        }
+    }
+
+    fn record_pkt_to_spi(&mut self, us: u64) {
+        let us32 = us.min(u64::from(u32::MAX)) as u32;
+        if self.pkt_to_spi_count == 0 || us32 < self.pkt_to_spi_min_us {
+            self.pkt_to_spi_min_us = us32;
+        }
+        if us32 > self.pkt_to_spi_max_us {
+            self.pkt_to_spi_max_us = us32;
+        }
+        self.pkt_to_spi_sum_us = self.pkt_to_spi_sum_us.saturating_add(u64::from(us32));
+        self.pkt_to_spi_count = self.pkt_to_spi_count.saturating_add(1);
+    }
+
+    fn has_activity(&self) -> bool {
+        self.frames_rx > 0 || self.begin_frame_us > 0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigCommitError;
@@ -51,6 +102,7 @@ pub trait ConfigPersistence {
     fn reboot_flag(&self) -> bool;
     fn clear_reboot_flag(&mut self);
     fn mark_healthy(&mut self);
+    fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
 }
 
 /// Read-only in-memory persistence stub for bring-up boards without flash storage.
@@ -201,9 +253,13 @@ pub fn encode_config_chunk(
     )
 }
 
-/// Controller capabilities required for link-speed tuning (`update_connection_params` + DLE).
+/// Controller capabilities required for link-speed tuning
+/// (`update_connection_params` + DLE + margin-aware 2M PHY).
 pub trait LinkController:
-    Controller + ControllerCmdSync<LeReadLocalSupportedFeatures> + ControllerCmdSync<LeSetDataLength>
+    Controller
+    + ControllerCmdSync<LeReadLocalSupportedFeatures>
+    + ControllerCmdSync<LeSetDataLength>
+    + ControllerCmdAsync<LeSetPhy>
 {
 }
 
@@ -211,7 +267,50 @@ impl<T> LinkController for T where
     T: Controller
         + ControllerCmdSync<LeReadLocalSupportedFeatures>
         + ControllerCmdSync<LeSetDataLength>
+        + ControllerCmdAsync<LeSetPhy>
 {
+}
+
+fn encode_advertising_data(
+    name: &str,
+    reboot_flag: bool,
+    adv_out: &mut [u8; 31],
+    scan_out: &mut [u8; 31],
+) -> (usize, usize) {
+    let msd = build_msd_payload(reboot_flag);
+    let adv_with_name = AdStructure::encode_slice(
+        &[
+            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::ManufacturerSpecificData {
+                company_identifier: od_proto::identity::MANUFACTURER_ID,
+                payload: &msd,
+            },
+            AdStructure::CompleteLocalName(name.as_bytes()),
+        ],
+        adv_out,
+    );
+    let adv_len = match adv_with_name {
+        Ok(len) => len,
+        Err(_) => AdStructure::encode_slice(
+            &[
+                AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+                AdStructure::ManufacturerSpecificData {
+                    company_identifier: od_proto::identity::MANUFACTURER_ID,
+                    payload: &msd,
+                },
+            ],
+            adv_out,
+        )
+        .unwrap_or(0),
+    };
+    let scan_len = AdStructure::encode_slice(
+        &[AdStructure::CompleteServiceUuids16(&[
+            OPENDISPLAY_BLE_SERVICE_UUID_16.to_le_bytes(),
+        ])],
+        scan_out,
+    )
+    .unwrap_or(0);
+    (adv_len, scan_len)
 }
 
 /// Run the shared BLE peripheral application using a [`DeviceLogger`] and read-only config.
@@ -278,41 +377,14 @@ async fn run_with_sink_impl<
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
-            let msd = build_msd_payload(persistence.reboot_flag());
             let mut advertisement = [0; 31];
-            let adv_with_name = AdStructure::encode_slice(
-                &[
-                    AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-                    AdStructure::ManufacturerSpecificData {
-                        company_identifier: od_proto::identity::MANUFACTURER_ID,
-                        payload: &msd,
-                    },
-                    AdStructure::CompleteLocalName(config.name.as_bytes()),
-                ],
-                &mut advertisement,
-            );
-            let advertisement_len = match adv_with_name {
-                Ok(len) => len,
-                Err(_) => AdStructure::encode_slice(
-                    &[
-                        AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-                        AdStructure::ManufacturerSpecificData {
-                            company_identifier: od_proto::identity::MANUFACTURER_ID,
-                            payload: &msd,
-                        },
-                    ],
-                    &mut advertisement,
-                )
-                .unwrap_or(0),
-            };
             let mut scan_data = [0; 31];
-            let scan_data_len = AdStructure::encode_slice(
-                &[AdStructure::CompleteServiceUuids16(&[
-                    OPENDISPLAY_BLE_SERVICE_UUID_16.to_le_bytes(),
-                ])],
+            let (advertisement_len, scan_data_len) = encode_advertising_data(
+                config.name,
+                persistence.reboot_flag(),
+                &mut advertisement,
                 &mut scan_data,
-            )
-            .unwrap_or(0);
+            );
             let Ok(advertiser) = peripheral
                 .advertise(
                     &Default::default(),
@@ -378,41 +450,14 @@ async fn run_with_sink_tuned<
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
-            let msd = build_msd_payload(persistence.reboot_flag());
             let mut advertisement = [0; 31];
-            let adv_with_name = AdStructure::encode_slice(
-                &[
-                    AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-                    AdStructure::ManufacturerSpecificData {
-                        company_identifier: od_proto::identity::MANUFACTURER_ID,
-                        payload: &msd,
-                    },
-                    AdStructure::CompleteLocalName(config.name.as_bytes()),
-                ],
-                &mut advertisement,
-            );
-            let advertisement_len = match adv_with_name {
-                Ok(len) => len,
-                Err(_) => AdStructure::encode_slice(
-                    &[
-                        AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-                        AdStructure::ManufacturerSpecificData {
-                            company_identifier: od_proto::identity::MANUFACTURER_ID,
-                            payload: &msd,
-                        },
-                    ],
-                    &mut advertisement,
-                )
-                .unwrap_or(0),
-            };
             let mut scan_data = [0; 31];
-            let scan_data_len = AdStructure::encode_slice(
-                &[AdStructure::CompleteServiceUuids16(&[
-                    OPENDISPLAY_BLE_SERVICE_UUID_16.to_le_bytes(),
-                ])],
+            let (advertisement_len, scan_data_len) = encode_advertising_data(
+                config.name,
+                persistence.reboot_flag(),
+                &mut advertisement,
                 &mut scan_data,
-            )
-            .unwrap_or(0);
+            );
             let Ok(advertiser) = peripheral
                 .advertise(
                     &Default::default(),
@@ -454,6 +499,17 @@ async fn run_with_sink_tuned<
                 connection.raw().update_data_length(&stack, 251, 2120),
             )
             .await;
+            if let Ok(Ok(rssi)) =
+                with_timeout(Duration::from_millis(200), connection.raw().rssi(&stack)).await
+            {
+                if rssi >= PHY_2M_MIN_RSSI_DBM {
+                    let _ = with_timeout(
+                        Duration::from_millis(300),
+                        connection.raw().set_phy(&stack, PhyKind::Le2M),
+                    )
+                    .await;
+                }
+            }
             serve_client::<_, _, FRAME>(
                 connection,
                 &server.display.command,
@@ -488,15 +544,21 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
         return;
     };
     let mut config_writer = ConfigWriteReassembler::new();
+    let mut timings = TransferTimings::default();
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
             if client.disconnect() {
                 sink.abort().await;
+                if timings.has_activity() {
+                    persistence.on_transfer_timings(&timings);
+                    timings.reset();
+                }
             }
             connection.raw().disconnect();
             break;
         }
+        let wait_start = Instant::now();
         let event = if client.has_pending_sack() {
             match select3(
                 connection.next(),
@@ -505,25 +567,40 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
             )
             .await
             {
-                Either3::First(event) => event,
+                Either3::First(event) => {
+                    if client.is_upload_active() {
+                        timings.idle_wait_us = timings
+                            .idle_wait_us
+                            .saturating_add(wait_start.elapsed().as_micros());
+                    }
+                    event
+                }
                 Either3::Second(()) => {
+                    timings.idle_wait_us = timings
+                        .idle_wait_us
+                        .saturating_add(wait_start.elapsed().as_micros());
                     let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
                     if let Ok(len) = client.encode_idle_sack(&mut sack_buf) {
-                        if len > 0
-                            && !matches!(
+                        if len > 0 {
+                            timings.sacks_tx = timings.sacks_tx.saturating_add(1);
+                            if !matches!(
                                 select(
                                     command.notify_raw(&connection, &sack_buf[..len], false),
                                     Timer::at(deadline),
                                 )
                                 .await,
                                 Either::First(Ok(()))
-                            )
-                        {
-                            if client.disconnect() {
-                                sink.abort().await;
+                            ) {
+                                if client.disconnect() {
+                                    sink.abort().await;
+                                    if timings.has_activity() {
+                                        persistence.on_transfer_timings(&timings);
+                                        timings.reset();
+                                    }
+                                }
+                                connection.raw().disconnect();
+                                break;
                             }
-                            connection.raw().disconnect();
-                            break;
                         }
                     }
                     continue;
@@ -531,6 +608,10 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 Either3::Third(()) => {
                     if client.disconnect() {
                         sink.abort().await;
+                        if timings.has_activity() {
+                            persistence.on_transfer_timings(&timings);
+                            timings.reset();
+                        }
                     }
                     connection.raw().disconnect();
                     break;
@@ -538,10 +619,21 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
             }
         } else {
             match select(connection.next(), Timer::at(deadline)).await {
-                Either::First(event) => event,
+                Either::First(event) => {
+                    if client.is_upload_active() {
+                        timings.idle_wait_us = timings
+                            .idle_wait_us
+                            .saturating_add(wait_start.elapsed().as_micros());
+                    }
+                    event
+                }
                 Either::Second(()) => {
                     if client.disconnect() {
                         sink.abort().await;
+                        if timings.has_activity() {
+                            persistence.on_transfer_timings(&timings);
+                            timings.reset();
+                        }
                     }
                     connection.raw().disconnect();
                     break;
@@ -552,6 +644,10 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
             GattConnectionEvent::Disconnected { .. } => {
                 if client.disconnect() {
                     sink.abort().await;
+                    if timings.has_activity() {
+                        persistence.on_transfer_timings(&timings);
+                        timings.reset();
+                    }
                 }
                 break;
             }
@@ -734,15 +830,42 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 let mut refresh_pending = false;
                 let mut abort_pending = false;
                 if let Some(packet) = packet {
-                    if let Ok(result) = client
-                        .process_packet_with_fallible_sink(&packet, |offset, packed| {
-                            sink.write_chunk(offset as usize, packed).map_err(|_| ())
+                    let pkt_len = packet.as_slice().len() as u32;
+                    let pkt_start = Instant::now();
+                    let mut first_spi_chunk = true;
+                    let mut pkt_spi_us = 0u64;
+                    if let Ok(result) =
+                        client.process_packet_with_fallible_sink(&packet, |offset, packed| {
+                            if first_spi_chunk {
+                                first_spi_chunk = false;
+                                timings.record_pkt_to_spi(pkt_start.elapsed().as_micros());
+                            }
+                            let spi_start = Instant::now();
+                            let res = sink.write_chunk(offset as usize, packed).map_err(|_| ());
+                            pkt_spi_us = pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
+                            res
                         })
                     {
+                        let dispatch_us = pkt_start.elapsed().as_micros();
                         let reply_bytes = result.response();
                         response_len = reply_bytes.len();
                         response[..response_len].copy_from_slice(reply_bytes);
                         begin_frame_pending = result.begin_frame_pending;
+                        if begin_frame_pending {
+                            timings.reset();
+                        }
+                        if client.is_upload_active() || result.refresh_pending {
+                            timings.frames_rx = timings.frames_rx.saturating_add(1);
+                            timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
+                            timings.ble_dispatch_us =
+                                timings.ble_dispatch_us.saturating_add(dispatch_us);
+                            timings.spi_write_us = timings.spi_write_us.saturating_add(pkt_spi_us);
+                            timings.inflate_and_proto_us =
+                                timings.ble_dispatch_us.saturating_sub(timings.spi_write_us);
+                            if response_len > 2 && result.is_ack() {
+                                timings.sacks_tx = timings.sacks_tx.saturating_add(1);
+                            }
+                        }
                         refresh_pending = result.refresh_pending;
                         abort_pending = result.abort_pending;
                         if result.is_ack() || response_len == 0 {
@@ -750,15 +873,26 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         }
                     }
                 }
-                if begin_frame_pending && sink.begin_frame(display).await.is_err() {
-                    client.abort_upload();
-                    sink.abort().await;
-                    response[0] = wire::RESP_NACK as u8;
-                    response_len = 2;
-                    refresh_pending = false;
+                if begin_frame_pending {
+                    let bf_start = Instant::now();
+                    let bf_res = sink.begin_frame(display).await;
+                    timings.begin_frame_us = bf_start.elapsed().as_micros();
+                    if bf_res.is_err() {
+                        client.abort_upload();
+                        sink.abort().await;
+                        response[0] = wire::RESP_NACK as u8;
+                        response_len = 2;
+                        refresh_pending = false;
+                        persistence.on_transfer_timings(&timings);
+                        timings.reset();
+                    }
                 }
                 if abort_pending {
                     sink.abort().await;
+                    if timings.has_activity() {
+                        persistence.on_transfer_timings(&timings);
+                        timings.reset();
+                    }
                 }
                 if has_command
                     && response_len > 0
@@ -773,12 +907,19 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 {
                     if client.disconnect() {
                         sink.abort().await;
+                        if timings.has_activity() {
+                            persistence.on_transfer_timings(&timings);
+                            timings.reset();
+                        }
                     }
                     connection.raw().disconnect();
                     break;
                 }
                 if refresh_pending {
+                    let ref_start = Instant::now();
                     let ok = sink.refresh().await.is_ok();
+                    timings.refresh_us = ref_start.elapsed().as_micros();
+                    timings.completed = ok;
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
                         let refresh =
@@ -790,10 +931,14 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             if client.disconnect() {
                                 sink.abort().await;
                             }
+                            persistence.on_transfer_timings(&timings);
+                            timings.reset();
                             connection.raw().disconnect();
                             break;
                         }
                     }
+                    persistence.on_transfer_timings(&timings);
+                    timings.reset();
                 }
             }
             GattConnectionEvent::Gatt { event } => {
@@ -1032,7 +1177,7 @@ mod tests {
                 od_proto::pipe::PipeStartConfig {
                     flags: 0,
                     req_window: 8,
-                    req_ack_every: 8,
+                    req_ack_every: 4,
                     client_max_frame: 16,
                     total_size: 16,
                     partial: None,
@@ -1046,11 +1191,20 @@ mod tests {
         assert!(sreply.begin_frame_pending);
         assert!(client.is_upload_active());
         pt.handle_frame(sreply.response()).unwrap();
-        let (_, dlen) = pt.next_data_frame(&[0x33; 8], &mut frame).unwrap();
-        let dreply = client
-            .process_packet(&DevicePacket::copy_from(&frame[..dlen]).unwrap())
+        let (idx0, dlen0) = pt.next_data_frame(&[0x33; 5], &mut frame).unwrap();
+        pt.mark_data_write_submitted(idx0);
+        let dreply0 = client
+            .process_packet(&DevicePacket::copy_from(&frame[..dlen0]).unwrap())
             .unwrap();
-        assert!(dreply.response().is_empty());
+        pt.mark_data_write_completed(idx0);
+        assert!(!dreply0.response().is_empty());
+        assert!(!client.has_pending_sack());
+        pt.handle_frame(dreply0.response()).unwrap();
+        let (_, dlen1) = pt.next_data_frame(&[0x44; 5], &mut frame).unwrap();
+        let dreply1 = client
+            .process_packet(&DevicePacket::copy_from(&frame[..dlen1]).unwrap())
+            .unwrap();
+        assert!(dreply1.response().is_empty());
         assert!(client.has_pending_sack());
         let mut sack = [0u8; MAX_DEVICE_REPLY_LEN];
         let sack_len = client.encode_idle_sack(&mut sack).unwrap();

@@ -1073,7 +1073,7 @@ mod tests {
                 PipeStartConfig {
                     flags: 0,
                     req_window: 8,
-                    req_ack_every: 8,
+                    req_ack_every: 4,
                     client_max_frame: 16,
                     total_size: 16,
                     partial: None,
@@ -1100,11 +1100,11 @@ mod tests {
             .unwrap()
             .is_ack());
 
-        // Send 1st chunk (8 of 16 bytes, < ack_every = 8): reply is empty, has_pending_sack() is true.
+        // Chunk 0 (5 of 16 bytes): emits an immediate SACK even with ack_every = 4.
         let payload = [0x5Au8; 16];
         let mut received = [0u8; 16];
         let mut rec_len = 0usize;
-        let (idx0, dlen0) = pt.next_data_frame(&payload[..8], &mut frame).unwrap();
+        let (idx0, dlen0) = pt.next_data_frame(&payload[..5], &mut frame).unwrap();
         pt.mark_data_write_submitted(idx0);
         let reply0 = device
             .on_request_with_sink(a, &frame[..dlen0], |off, bytes| {
@@ -1114,7 +1114,25 @@ mod tests {
             })
             .unwrap();
         pt.mark_data_write_completed(idx0);
-        assert!(reply0.response().is_empty());
+        assert!(!reply0.response().is_empty());
+        assert!(!device.has_pending_sack(a));
+        assert!(matches!(
+            pt.handle_frame(reply0.response()),
+            Ok(PipeEvent::Acked(_))
+        ));
+
+        // Chunk 1 (10 of 16 bytes, < ack_every = 4): reply is empty, has_pending_sack() is true.
+        let (idx1, dlen1) = pt.next_data_frame(&payload[5..10], &mut frame).unwrap();
+        pt.mark_data_write_submitted(idx1);
+        let reply1 = device
+            .on_request_with_sink(a, &frame[..dlen1], |off, bytes| {
+                let s = off as usize;
+                received[s..s + bytes.len()].copy_from_slice(bytes);
+                rec_len += bytes.len();
+            })
+            .unwrap();
+        pt.mark_data_write_completed(idx1);
+        assert!(reply1.response().is_empty());
         assert!(device.has_pending_sack(a));
         let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         let sack_len = device.encode_idle_sack(a, &mut sack_buf).unwrap();
@@ -1125,20 +1143,20 @@ mod tests {
             Ok(PipeEvent::Acked(_))
         ));
 
-        // Send 2nd chunk (completes 16/16 bytes -> PipeReceiver auto-commits refresh).
-        let (idx1, dlen1) = pt.next_data_frame(&payload[8..], &mut frame).unwrap();
-        pt.mark_data_write_submitted(idx1);
-        let reply1 = device
-            .on_request_with_sink(a, &frame[..dlen1], |off, bytes| {
+        // Chunk 2 (completes 16/16 bytes -> PipeReceiver auto-commits refresh).
+        let (idx2, dlen2) = pt.next_data_frame(&payload[10..], &mut frame).unwrap();
+        pt.mark_data_write_submitted(idx2);
+        let reply2 = device
+            .on_request_with_sink(a, &frame[..dlen2], |off, bytes| {
                 let s = off as usize;
                 received[s..s + bytes.len()].copy_from_slice(bytes);
                 rec_len += bytes.len();
             })
             .unwrap();
-        pt.mark_data_write_completed(idx1);
-        assert!(reply1.refresh_pending);
+        pt.mark_data_write_completed(idx2);
+        assert!(reply2.refresh_pending);
         assert_eq!(
-            reply1.response(),
+            reply2.response(),
             &[wire::RESP_ACK as u8, wire::CMD_PIPE_WRITE_END as u8]
         );
         let fin = device.complete_refresh(a, true).unwrap();

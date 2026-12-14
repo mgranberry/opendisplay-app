@@ -1607,17 +1607,30 @@ fn idle_sack_flushes_pending_tail_and_preserves_state_on_short_buffer() {
     assert_eq!(out_start.reply_len, 8);
     assert!(!rx.has_pending_sack());
 
-    // Two DATA frames (< ack_every=4) -> no SACK emitted yet, but pending flag is true
-    for seq in [0u8, 1u8] {
-        let frame = [0x00, 0x81, seq, 0x11];
-        let o = rx
-            .handle_frame(&frame, &mut inflater, &mut reorder, &mut reply, |_, _| {
-                Ok::<(), ()>(())
-            })
-            .unwrap();
-        assert_eq!(o.reply_len, 0);
-        assert!(rx.has_pending_sack());
-    }
+    // Frame 0 emits an immediate SACK; subsequent frames < ack_every=4 defer SACK.
+    let o0 = rx
+        .handle_frame(
+            &[0x00, 0x81, 0u8, 0x11],
+            &mut inflater,
+            &mut reorder,
+            &mut reply,
+            |_, _| Ok::<(), ()>(()),
+        )
+        .unwrap();
+    assert_eq!(o0.reply_len, 7);
+    assert!(!rx.has_pending_sack());
+
+    let o1 = rx
+        .handle_frame(
+            &[0x00, 0x81, 1u8, 0x11],
+            &mut inflater,
+            &mut reorder,
+            &mut reply,
+            |_, _| Ok::<(), ()>(()),
+        )
+        .unwrap();
+    assert_eq!(o1.reply_len, 0);
+    assert!(rx.has_pending_sack());
 
     // One-byte-short buffer (6 bytes) -> BufferTooShort, preserves sentinel and pending flag
     let mut short_buf = [0xBBu8; 6];

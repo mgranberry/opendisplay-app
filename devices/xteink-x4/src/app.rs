@@ -2,7 +2,7 @@ use od_device::storage::{
     BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN,
 };
 use od_device::{DisplayConfiguration, DisplaySink};
-use od_device_ble::{ConfigCommitError, ConfigPersistence, NoopConfigPersistence};
+use od_device_ble::{ConfigCommitError, ConfigPersistence, NoopConfigPersistence, TransferTimings};
 use od_esp32::storage::EspFlashRegion;
 use od_proto::config::{encode_config, ConfigError};
 use od_proto::generated::tlv_schema::{
@@ -107,6 +107,25 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         if let Err(err) = self.store.mark_boot_healthy(&mut self.flash) {
             esp_println::println!("mark_boot_healthy failed: {:?}", err);
         }
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        esp_println::println!(
+            "xfer ok={} frames={} rx_bytes={} sacks={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us refresh={}us idle={}us",
+            t.completed,
+            t.frames_rx,
+            t.bytes_rx,
+            t.sacks_tx,
+            t.begin_frame_us,
+            t.ble_dispatch_us,
+            t.inflate_and_proto_us,
+            t.spi_write_us,
+            t.pkt_to_spi_min_us,
+            t.avg_pkt_to_spi_us(),
+            t.pkt_to_spi_max_us,
+            t.refresh_us,
+            t.idle_wait_us,
+        );
     }
 }
 
