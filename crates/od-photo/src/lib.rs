@@ -10,7 +10,9 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+use epaper_dithering_core::dbs::DbsParams;
 use epaper_dithering_core::enums::DitherMode;
+use epaper_dithering_core::lab::{relative_to_d65, Lab, WhitePoint};
 use epaper_dithering_core::palette::Palette;
 use epaper_dithering_core::types::ImageBuffer;
 use epaper_dithering_core::{dither, DitherOptions};
@@ -26,6 +28,7 @@ const IDEAL_GRAY4_JSON: &str = include_str!("../palettes/ideal_grayscale4.json")
 const IDEAL_GRAY16_JSON: &str = include_str!("../palettes/ideal_grayscale16.json");
 const IDEAL_SEVEN_COLOR_JSON: &str = include_str!("../palettes/ideal_seven_color.json");
 const SPECTRA6_MEASURED_JSON: &str = include_str!("../palettes/spectra_7_3_6color.json");
+const SPECTRA6_CR30_JSON: &str = include_str!("../palettes/spectra_7_3_6color_cr30.json");
 const CARTA_4GRAY_JSON: &str = include_str!("../palettes/carta_4gray.json");
 
 /// Supported dithering algorithms mapped onto `epaper-dithering-core`.
@@ -285,6 +288,7 @@ pub struct RenderSettings {
     pub gamut: f64,
     pub anchor: bool,
     pub snap: bool,
+    pub refine_dithering: bool,
 }
 
 impl Default for RenderSettings {
@@ -303,6 +307,7 @@ impl Default for RenderSettings {
             gamut: core.gamut,
             anchor: core.anchor,
             snap: core.snap,
+            refine_dithering: false,
         }
     }
 }
@@ -340,7 +345,7 @@ impl RenderSettings {
             highlights: self.highlights,
             tone: self.tone,
             gamut: self.gamut,
-            dbs: None,
+            dbs: self.refine_dithering.then(DbsParams::default),
             anchor: self.anchor,
             snap: self.snap,
         }
@@ -448,7 +453,7 @@ impl DisplayPalette {
             ColorScheme::BwrDualPlane => ("ideal_bwr", IDEAL_BWR_JSON),
             ColorScheme::BwyDualPlane => ("ideal_bwy", IDEAL_BWY_JSON),
             ColorScheme::Bwry2Bpp => ("ideal_bwry", IDEAL_BWRY_JSON),
-            ColorScheme::Spectra6Nibble => ("spectra_7_3_6color", SPECTRA6_MEASURED_JSON),
+            ColorScheme::Spectra6Nibble => ("spectra_7_3_6color_cr30", SPECTRA6_CR30_JSON),
             ColorScheme::Gray4Bpp2 => ("carta_4gray", CARTA_4GRAY_JSON),
             ColorScheme::Gray16Bpp4 => ("ideal_grayscale16", IDEAL_GRAY16_JSON),
             ColorScheme::SevenColor => ("ideal_seven_color", IDEAL_SEVEN_COLOR_JSON),
@@ -469,20 +474,22 @@ impl DisplayPalette {
             "ideal_grayscale16" => (ColorScheme::Gray16Bpp4, IDEAL_GRAY16_JSON),
             "ideal_seven_color" => (ColorScheme::SevenColor, IDEAL_SEVEN_COLOR_JSON),
             "spectra_7_3_6color" => (ColorScheme::Spectra6Nibble, SPECTRA6_MEASURED_JSON),
+            "spectra_7_3_6color_cr30" => (ColorScheme::Spectra6Nibble, SPECTRA6_CR30_JSON),
             other => return Err(PhotoError::UnknownBuiltinPalette(other.to_owned())),
         };
         Self::from_json(name, scheme, json)
     }
 
     /// Build a measured [`DisplayPalette`] from device `DisplayCalibration` (`0xB0`)
-    /// CIE `L*, a*, b*` entries ordered by canonical logical index `0..scheme.palette_len()`.
+    /// D50 media-relative CIE `L*, a*, b*` entries, mapping panel codes to canonical
+    /// logical indices and Bradford-adapting D50 to D65.
     pub fn from_calibration(
         id: impl Into<String>,
         scheme: ColorScheme,
         measured: bool,
         entries: &[CalibrationEntry],
     ) -> Result<Self, PhotoError> {
-        let expected = usize::from(scheme.palette_len());
+        let expected = usize::from(expected_palette_inks(scheme));
         if entries.len() != expected {
             return Err(PhotoError::IncompatiblePalette {
                 scheme,
@@ -492,25 +499,51 @@ impl DisplayPalette {
                 ),
             });
         }
+        let mut seen = vec![false; expected];
         let mut json = format!(
             "{{\"format\":\"epaper-palette\",\"version\":1,\"measured\":{measured},\"source\":\"device-calibration-0xb0\",\"entries\":["
         );
         for (idx, entry) in entries.iter().enumerate() {
-            let (name, nominal) =
-                canonical_name_and_nominal(scheme, idx as u8).ok_or_else(|| {
+            let canonical =
+                canonical_index_for_panel_code(scheme, entry.code).ok_or_else(|| {
                     PhotoError::IncompatiblePalette {
                         scheme,
-                        reason: format!("no canonical ink name for index {idx}"),
+                        reason: format!(
+                            "unknown calibration panel code {} for {scheme:?}",
+                            entry.code
+                        ),
+                    }
+                })?;
+            let canonical_usize = usize::from(canonical);
+            if seen[canonical_usize] {
+                return Err(PhotoError::IncompatiblePalette {
+                    scheme,
+                    reason: format!(
+                        "duplicate calibration panel code {} ({canonical})",
+                        entry.code
+                    ),
+                });
+            }
+            seen[canonical_usize] = true;
+            let (name, nominal) =
+                canonical_name_and_nominal(scheme, canonical).ok_or_else(|| {
+                    PhotoError::IncompatiblePalette {
+                        scheme,
+                        reason: format!("no canonical ink name for index {canonical}"),
                     }
                 })?;
             if idx > 0 {
                 json.push(',');
             }
-            let l = f64::from(entry.l_x100) / 100.0;
-            let a = f64::from(entry.a_x100) / 100.0;
-            let b = f64::from(entry.b_x100) / 100.0;
+            let d50 = Lab {
+                l: f64::from(entry.l_x100) / 100.0,
+                a: f64::from(entry.a_x100) / 100.0,
+                b: f64::from(entry.b_x100) / 100.0,
+            };
+            let d65 = relative_to_d65(d50, WhitePoint::D50);
             json.push_str(&format!(
-                "{{\"appearance\":[{l},{a},{b}],\"name\":\"{name}\",\"nominal\":\"{nominal}\"}}"
+                "{{\"appearance\":[{},{},{}],\"name\":\"{name}\",\"nominal\":\"{nominal}\"}}",
+                d65.l, d65.a, d65.b
             ));
         }
         json.push_str("]}");
@@ -533,6 +566,37 @@ const fn expected_palette_inks(scheme: ColorScheme) -> u8 {
     match scheme {
         ColorScheme::BwrDualPlane | ColorScheme::BwyDualPlane => 3,
         _ => scheme.palette_len(),
+    }
+}
+
+/// Map a `DisplayCalibration` (`0xB0`) panel code back to OpenDisplay's canonical logical index.
+fn canonical_index_for_panel_code(scheme: ColorScheme, code: u16) -> Option<u8> {
+    match scheme {
+        ColorScheme::Spectra6Nibble => match code {
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
+            3 => Some(3),
+            5 => Some(4), // blue
+            6 => Some(5), // green
+            _ => None,
+        },
+        ColorScheme::Gray4Bpp2 => match code {
+            3 => Some(0), // black
+            1 => Some(1), // gray1
+            2 => Some(2), // gray2
+            0 => Some(3), // white
+            _ => None,
+        },
+        ColorScheme::BwrDualPlane | ColorScheme::BwyDualPlane => {
+            u8::try_from(code).ok().filter(|&c| c < 3)
+        }
+        ColorScheme::Mono1Bpp
+        | ColorScheme::Bwry2Bpp
+        | ColorScheme::Gray16Bpp4
+        | ColorScheme::SevenColor => u8::try_from(code)
+            .ok()
+            .filter(|&c| c < scheme.palette_len()),
     }
 }
 
@@ -848,6 +912,7 @@ fn compute_fingerprint(
         u8::from(settings.auto_contrast),
         u8::from(settings.anchor),
         u8::from(settings.snap),
+        u8::from(settings.refine_dithering),
     ]);
     hasher.update(canonical_pixels);
     hasher.finalize().into()
@@ -1808,5 +1873,64 @@ mod tests {
         .unwrap();
         assert_eq!(norm_jpg.rgb.len(), 9 * 3 * 3);
         assert_eq!(res_jpg.canonical_pixels.len(), 27);
+    }
+
+    #[test]
+    fn calibration_spectra6_maps_panel_codes_and_adapts_d50_to_d65() {
+        // Spectra 6 panel codes: 0=black, 1=white, 2=yellow, 3=red, 5=blue, 6=green.
+        // Deliberately pass green (6) and blue (5) out of canonical order to verify code mapping.
+        let entries = [
+            CalibrationEntry {
+                code: 0,
+                l_x100: 2500,
+                a_x100: 1500,
+                b_x100: -1300,
+            },
+            CalibrationEntry {
+                code: 1,
+                l_x100: 10000,
+                a_x100: 0,
+                b_x100: 0,
+            },
+            CalibrationEntry {
+                code: 2,
+                l_x100: 9700,
+                a_x100: -1200,
+                b_x100: 9500,
+            },
+            CalibrationEntry {
+                code: 3,
+                l_x100: 4200,
+                a_x100: 5300,
+                b_x100: 3800,
+            },
+            CalibrationEntry {
+                code: 6,
+                l_x100: 5200,
+                a_x100: -3100,
+                b_x100: 900,
+            },
+            CalibrationEntry {
+                code: 5,
+                l_x100: 5100,
+                a_x100: 600,
+                b_x100: -5200,
+            },
+        ];
+        let pal = DisplayPalette::from_calibration(
+            "test-spectra6-0xb0",
+            ColorScheme::Spectra6Nibble,
+            true,
+            &entries,
+        )
+        .unwrap();
+        let preview = pal.canonical_preview_srgb();
+        assert_eq!(preview.len(), 6);
+        // Canonical index 1 (white) remains pure white after D50 -> D65 Bradford adaptation.
+        assert_eq!(preview[1], [255, 255, 255]);
+        // Canonical index 4 (panel code 5 = blue) has B > R and B > G.
+        assert!(preview[4][2] > preview[4][0] && preview[4][2] > preview[4][1]);
+        // Canonical index 5 (panel code 6 = green) has G > R and G > B.
+        assert!(preview[5][1] > preview[5][0] && preview[5][1] > preview[5][2]);
     }
 }
