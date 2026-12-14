@@ -186,22 +186,72 @@ pub mod power {
     pub fn reboot() -> ! {
         esp_hal::system::software_reset();
     }
+
+    /// Drive an external peripheral/display power switch (`OD_DEVICE_FLAG_PWR_PIN`)
+    /// respecting `OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW`.
+    pub fn set_power_pin(pin: &mut Output<'_>, on: bool, active_low: bool) {
+        let level = if on ^ active_low {
+            Level::High
+        } else {
+            Level::Low
+        };
+        pin.set_level(level);
+    }
+
+    /// Clock a 74AHC1G79 D-flip-flop power latch (`OD_DEVICE_FLAG_PWR_LATCH_DFF`: `pwr_pin_2=D`, `pwr_pin_3=CP`)
+    /// with a 50 µs rising-edge pulse.
+    pub fn pulse_dff_latch(d_pin: &mut Output<'_>, cp_pin: &mut Output<'_>, high: bool) {
+        d_pin.set_level(if high { Level::High } else { Level::Low });
+        cp_pin.set_high();
+        esp_hal::delay::Delay::new().delay_micros(50);
+        cp_pin.set_low();
+    }
 }
 
 pub mod ble {
     use esp_hal::peripherals::BT;
     use esp_radio::ble::{
         controller::{BleConnector, BleInitError},
-        Config as BleConfig,
+        Config as BleConfig, TxPower,
     };
     use od_device_ble::ExternalController;
+
+    /// Map a signed dBm value to the nearest ESP32-C3 BLE `TxPower` preset.
+    pub const fn tx_power_from_dbm(dbm: i8) -> TxPower {
+        match dbm {
+            ..=-14 => TxPower::N15,
+            -13..=-11 => TxPower::N12,
+            -10..=-8 => TxPower::N9,
+            -7..=-5 => TxPower::N6,
+            -4..=-2 => TxPower::N3,
+            -1..=1 => TxPower::N0,
+            2..=4 => TxPower::P3,
+            5..=7 => TxPower::P6,
+            8..=10 => TxPower::P9,
+            11..=13 => TxPower::P12,
+            14..=16 => TxPower::P15,
+            17.. => TxPower::P18,
+        }
+    }
+
+    /// Initialize the shared `trouble-host` BLE controller for ESP32 with modem sleep
+    /// and a configured `default_tx_power`.
+    pub fn init_ble_controller_with_tx_power<'d>(
+        bt: BT<'d>,
+        tx_power_dbm: i8,
+    ) -> Result<ExternalController<BleConnector<'d>, 20>, BleInitError> {
+        let cfg = BleConfig::default()
+            .with_modem_sleep(true)
+            .with_default_tx_power(tx_power_from_dbm(tx_power_dbm));
+        let connector = BleConnector::new(bt, cfg)?;
+        Ok(ExternalController::new(connector))
+    }
 
     /// Initialize the shared `trouble-host` BLE controller for ESP32 with modem sleep enabled.
     pub fn init_ble_controller<'d>(
         bt: BT<'d>,
     ) -> Result<ExternalController<BleConnector<'d>, 20>, BleInitError> {
-        let connector = BleConnector::new(bt, BleConfig::default().with_modem_sleep(true))?;
-        Ok(ExternalController::new(connector))
+        init_ble_controller_with_tx_power(bt, 8)
     }
 }
 
@@ -376,6 +426,36 @@ pub mod adc {
             sum += u32::from(sample);
         }
         Some((sum / ADC_AVG_SAMPLES as u32) as u16)
+    }
+
+    /// Enable a switched battery divider (`battery_sense_enable_pin`), wait 2 ms for settling,
+    /// read [`read_averaged`], and disable the divider again to avoid quiescent bleed.
+    pub fn read_averaged_with_enable<'a, ADCX, PIN, CS>(
+        adc: &mut Adc<'a, ADCX, Blocking>,
+        pin: &mut AdcPin<PIN, ADCX, CS>,
+        enable_pin: &mut esp_hal::gpio::Output<'_>,
+        enable_inverted: bool,
+    ) -> Option<u16>
+    where
+        ADCX: esp_hal::analog::adc::RegisterAccess + 'a,
+        PIN: AdcChannel,
+        CS: AdcCalScheme<ADCX>,
+    {
+        let on = if enable_inverted {
+            esp_hal::gpio::Level::Low
+        } else {
+            esp_hal::gpio::Level::High
+        };
+        let off = if enable_inverted {
+            esp_hal::gpio::Level::High
+        } else {
+            esp_hal::gpio::Level::Low
+        };
+        enable_pin.set_level(on);
+        esp_hal::delay::Delay::new().delay_millis(2);
+        let reading = read_averaged(adc, pin);
+        enable_pin.set_level(off);
+        reading
     }
 }
 

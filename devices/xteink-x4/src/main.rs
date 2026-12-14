@@ -20,16 +20,18 @@ use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 use esp_rtos::sleep::DeepSleep;
 use od_device::epd::{Ssd1677Sink, WRITE_STAGE_LEN};
 use od_device::power::{
-    AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, IdleSleepTracker, PowerButtonAction,
-    PowerLatchButton,
+    AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, IdleSleepTracker,
+    PowerButtonAction, PowerLatchButton,
 };
 use od_esp32::storage::EspFlashRegion;
 use static_cell::StaticCell;
 
 const CONFIG_FLASH_OFFSET: u32 = 0x003F_0000;
 const BUTTON_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const BUTTON_POLL_MS: u32 = 50;
-const POWER_SAMPLE_EVERY_TICKS: u32 = 100; // 100 * 50ms = 5s
+const BUTTON_FAST_POLL_MS: u32 = 50;
+const BUTTON_SLOW_POLL_MS: u32 = 250;
+const BUTTON_BOOST_MS: u32 = 5_000;
+const POWER_SAMPLE_INTERVAL_MS: u32 = 5_000;
 const LADDER_HYSTERESIS: u16 = 100;
 const LADDER_DEBOUNCE_SAMPLES: u8 = 2;
 /// EPD DC (LOW), EPD RST (HIGH), and EPD CS (HIGH) held across deep sleep (`GPIO 12` SD CS and `GPIO 13` latch held via handles).
@@ -125,12 +127,16 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             AdcLadderDebouncer::new(&LADDER1_BANDS, LADDER_HYSTERESIS, LADDER_DEBOUNCE_SAMPLES),
             AdcLadderDebouncer::new(&LADDER2_BANDS, LADDER_HYSTERESIS, LADDER_DEBOUNCE_SAMPLES),
         ],
-        POWER_SAMPLE_EVERY_TICKS,
+        POWER_SAMPLE_INTERVAL_MS,
     );
     let mut idle_sleep = IdleSleepTracker::new();
+    let mut cadence =
+        AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
+    let mut poll_ms = BUTTON_FAST_POLL_MS;
+    let mut power_sample_ms = 0u32;
 
     loop {
-        Timer::after(BUTTON_POLL_INTERVAL).await;
+        Timer::after(Duration::from_millis(u64::from(poll_ms))).await;
 
         let l1_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
         let l2_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
@@ -143,7 +149,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             pwr_inverted,
             [l1_raw, l2_raw],
             usb_aux,
-            BUTTON_POLL_MS,
+            poll_ms,
         );
 
         let shutdown_req = app::TELEMETRY.take_power_off_requested();
@@ -174,9 +180,12 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             esp_println::println!("btn={} raw={}", ladder_btn_name(id), l2_raw);
         }
 
+        let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
         app::TELEMETRY.update_buttons(outcome.button_mask, outcome.pressed_edge);
 
-        if outcome.sample_power_now {
+        power_sample_ms = power_sample_ms.saturating_add(poll_ms);
+        if power_sample_ms >= POWER_SAMPLE_INTERVAL_MS {
+            power_sample_ms = 0;
             if let Some(adc_mv) = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin) {
                 app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_high);
             }
@@ -184,10 +193,14 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 app::TELEMETRY.update_temperature_half_c(od_esp32::tsens::read_half_c(sensor));
             }
         }
+        if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
+            od_device_ble::notify_msd_telemetry_changed();
+        }
 
         let stay_awake = usb_high || outcome.pressed_edge || app::TELEMETRY.is_ble_connected();
+        let active = stay_awake || (outcome.button_mask & 0x7F) != 0;
         if idle_sleep.tick(
-            BUTTON_POLL_MS,
+            poll_ms,
             stay_awake,
             app::TELEMETRY.sleep_timeout_ms(),
             app::TELEMETRY.min_wake_time_seconds(),
@@ -202,6 +215,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 app::TELEMETRY.deep_sleep_time_seconds(),
             );
         }
+        poll_ms = cadence.next_interval_ms(active, poll_ms);
     }
 }
 
@@ -300,7 +314,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         );
     let mut l1_pin = adc1_cfg.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
     let mut l2_pin = adc1_cfg.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
-    app::TELEMETRY.apply_config(&app::build_default_power_config());
+    let power_cfg = app::build_default_power_config();
+    app::TELEMETRY.apply_config(&power_cfg);
     let (mut adc1_opt, mut batt_pin, initial_batt_mv, l1_idle, l2_idle) =
         match (Adc::new(peripherals.ADC1, adc1_cfg), batt_pin) {
             (Ok(mut adc1), Ok(mut pin)) => {
@@ -334,7 +349,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     };
     let initial_temp_half_c = app::TELEMETRY.snapshot().temperature_half_c;
 
-    match od_esp32::ble::init_ble_controller(peripherals.BT) {
+    match od_esp32::ble::init_ble_controller_with_tx_power(
+        peripherals.BT,
+        power_cfg.tx_power_dbm(),
+    ) {
         Ok(controller) => {
             esp_println::println!(
                 "OD-X4 boot ok cpu_pd={} modem_sleep=true heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",

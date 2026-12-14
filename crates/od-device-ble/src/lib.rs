@@ -7,6 +7,8 @@ use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use core::cell::{Cell, RefCell};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use od_device::{
@@ -52,8 +54,42 @@ const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
 /// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
 const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(300);
-/// Poll cadence to refresh BLE advertising MSD when live telemetry (buttons/battery/temp) changes.
-const ADV_TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Fast BLE advertising interval (160 ms) during post-boot, post-disconnect, and button-press windows.
+const ADV_INTERVAL_FAST: Duration = Duration::from_millis(160);
+/// Idle BLE advertising interval (2 s) to minimize radio/XTAL duty cycle on battery.
+const ADV_INTERVAL_IDLE: Duration = Duration::from_secs(2);
+/// Duration of the fast advertising window before relaxing to `ADV_INTERVAL_IDLE`.
+const ADV_FAST_WINDOW: Duration = Duration::from_secs(10);
+
+static MSD_TELEMETRY_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Notify the BLE advertising loop that live MSD telemetry (buttons, battery, temperature) changed.
+pub fn notify_msd_telemetry_changed() {
+    MSD_TELEMETRY_CHANGED.signal(());
+}
+
+fn advertising_params(fast: bool) -> AdvertisementParameters {
+    let interval = if fast {
+        ADV_INTERVAL_FAST
+    } else {
+        ADV_INTERVAL_IDLE
+    };
+    AdvertisementParameters {
+        interval_min: interval,
+        interval_max: interval,
+        ..Default::default()
+    }
+}
+
+fn is_upload_start_opcode(cmd_lo: u8) -> bool {
+    matches!(
+        cmd_lo,
+        x if x == wire::CMD_DIRECT_WRITE_START as u8
+            || x == wire::CMD_PIPE_WRITE_START as u8
+            || x == wire::CMD_PARTIAL_WRITE_START as u8
+            || x == wire::CMD_DRIVE_WRITE_START as u8
+    )
+}
 
 fn active_conn_params() -> RequestedConnParams {
     RequestedConnParams {
@@ -238,6 +274,9 @@ pub trait ConfigPersistence {
         false
     }
     fn on_ble_connected(&mut self, _connected: bool) {}
+    fn allow_write(&self) -> bool {
+        true
+    }
     fn reboot_flag(&self) -> bool;
     fn clear_reboot_flag(&mut self);
     fn mark_healthy(&mut self);
@@ -458,11 +497,12 @@ impl<T> LinkController for T where
 }
 
 async fn wait_telemetry_changed<P: ConfigPersistence>(persistence: &P, initial: MsdTelemetry) {
+    let initial_payload = build_msd_payload_from(initial);
     loop {
-        Timer::after(ADV_TELEMETRY_POLL_INTERVAL).await;
-        if persistence.msd_telemetry() != initial {
+        if build_msd_payload_from(persistence.msd_telemetry()) != initial_payload {
             return;
         }
+        MSD_TELEMETRY_CHANGED.wait().await;
     }
 }
 
@@ -579,6 +619,7 @@ async fn run_with_sink_impl<
     let chunk_buf = CHUNK_BUF_PLAIN.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
+        let mut fast_adv = true;
         loop {
             let advertised_telemetry = persistence.msd_telemetry();
             let mut advertisement = [0; 31];
@@ -591,7 +632,7 @@ async fn run_with_sink_impl<
             );
             let Ok(advertiser) = peripheral
                 .advertise(
-                    &Default::default(),
+                    &advertising_params(fast_adv),
                     Advertisement::ConnectableScannableUndirected {
                         adv_data: &advertisement[..advertisement_len],
                         scan_data: &scan_data[..scan_data_len],
@@ -602,18 +643,42 @@ async fn run_with_sink_impl<
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
-            let pending_conn = match select(
-                advertiser.accept(),
-                wait_telemetry_changed(&persistence, advertised_telemetry),
-            )
-            .await
-            {
-                Either::First(Ok(conn)) => conn,
-                Either::First(Err(_)) => {
-                    Timer::after(Duration::from_millis(100)).await;
-                    continue;
+            let pending_conn = if fast_adv {
+                match select3(
+                    advertiser.accept(),
+                    wait_telemetry_changed(&persistence, advertised_telemetry),
+                    Timer::after(ADV_FAST_WINDOW),
+                )
+                .await
+                {
+                    Either3::First(Ok(conn)) => conn,
+                    Either3::First(Err(_)) => {
+                        Timer::after(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Either3::Second(()) => continue,
+                    Either3::Third(()) => {
+                        fast_adv = false;
+                        continue;
+                    }
                 }
-                Either::Second(()) => continue,
+            } else {
+                match select(
+                    advertiser.accept(),
+                    wait_telemetry_changed(&persistence, advertised_telemetry),
+                )
+                .await
+                {
+                    Either::First(Ok(conn)) => conn,
+                    Either::First(Err(_)) => {
+                        Timer::after(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Either::Second(()) => {
+                        fast_adv = true;
+                        continue;
+                    }
+                }
             };
             let Ok(connection) = pending_conn.with_attribute_server(&server) else {
                 Timer::after(Duration::from_millis(100)).await;
@@ -633,6 +698,7 @@ async fn run_with_sink_impl<
                 chunk_buf,
             )
             .await;
+            fast_adv = true;
         }
     })
     .await;
@@ -675,6 +741,7 @@ async fn run_with_sink_tuned<
     let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
+        let mut fast_adv = true;
         loop {
             let advertised_telemetry = persistence.msd_telemetry();
             let mut advertisement = [0; 31];
@@ -687,7 +754,7 @@ async fn run_with_sink_tuned<
             );
             let Ok(advertiser) = peripheral
                 .advertise(
-                    &Default::default(),
+                    &advertising_params(fast_adv),
                     Advertisement::ConnectableScannableUndirected {
                         adv_data: &advertisement[..advertisement_len],
                         scan_data: &scan_data[..scan_data_len],
@@ -698,18 +765,42 @@ async fn run_with_sink_tuned<
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
-            let pending_conn = match select(
-                advertiser.accept(),
-                wait_telemetry_changed(&persistence, advertised_telemetry),
-            )
-            .await
-            {
-                Either::First(Ok(conn)) => conn,
-                Either::First(Err(_)) => {
-                    Timer::after(Duration::from_millis(100)).await;
-                    continue;
+            let pending_conn = if fast_adv {
+                match select3(
+                    advertiser.accept(),
+                    wait_telemetry_changed(&persistence, advertised_telemetry),
+                    Timer::after(ADV_FAST_WINDOW),
+                )
+                .await
+                {
+                    Either3::First(Ok(conn)) => conn,
+                    Either3::First(Err(_)) => {
+                        Timer::after(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Either3::Second(()) => continue,
+                    Either3::Third(()) => {
+                        fast_adv = false;
+                        continue;
+                    }
                 }
-                Either::Second(()) => continue,
+            } else {
+                match select(
+                    advertiser.accept(),
+                    wait_telemetry_changed(&persistence, advertised_telemetry),
+                )
+                .await
+                {
+                    Either::First(Ok(conn)) => conn,
+                    Either::First(Err(_)) => {
+                        Timer::after(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Either::Second(()) => {
+                        fast_adv = true;
+                        continue;
+                    }
+                }
             };
             let Ok(connection) = pending_conn.with_attribute_server(&server) else {
                 Timer::after(Duration::from_millis(100)).await;
@@ -734,6 +825,7 @@ async fn run_with_sink_tuned<
             )
             .await;
             persistence.on_ble_connected(false);
+            fast_adv = true;
         }
     })
     .await;
@@ -1067,7 +1159,9 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                         &[wire::RESP_ACK as u8, bytes[1]]
                                     }
                                     ConfigWriteStep::Complete(blob) => {
-                                        if persistence.commit_config(blob).is_ok() {
+                                        if persistence.allow_write()
+                                            && persistence.commit_config(blob).is_ok()
+                                        {
                                             should_reboot = true;
                                             &[wire::RESP_ACK as u8, bytes[1]]
                                         } else {
@@ -1155,56 +1249,69 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 let mut refresh_pending = false;
                 let mut abort_pending = false;
                 if let Some(packet) = packet {
-                    let pkt_len = packet.as_slice().len() as u32;
-                    let pkt_start = Instant::now();
-                    let mut first_spi_chunk = true;
-                    let mut pkt_spi_us = 0u64;
-                    if let Ok(result) = client
-                        .process_packet_with_async_sink(
-                            &packet,
-                            chunk_buf,
-                            async |offset, packed| {
-                                if first_spi_chunk {
-                                    first_spi_chunk = false;
-                                    timings.record_pkt_to_spi(pkt_start.elapsed().as_micros());
-                                }
-                                let spi_start = Instant::now();
-                                let res = sink
-                                    .write_chunk(offset as usize, packed)
-                                    .await
-                                    .map_err(|_| ());
-                                pkt_spi_us =
-                                    pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
-                                res
-                            },
-                        )
-                        .await
+                    let pkt_bytes = packet.as_slice();
+                    if pkt_bytes.len() >= 2
+                        && pkt_bytes[0] == 0x00
+                        && is_upload_start_opcode(pkt_bytes[1])
+                        && !persistence.allow_write()
                     {
-                        let dispatch_us = pkt_start.elapsed().as_micros();
-                        let reply_bytes = result.response();
-                        response_len = reply_bytes.len();
-                        response[..response_len].copy_from_slice(reply_bytes);
-                        begin_frame_pending = result.begin_frame_pending;
-                        if begin_frame_pending {
-                            timings.reset();
-                        }
-                        if client.is_upload_active() || result.refresh_pending {
-                            timings.frames_rx = timings.frames_rx.saturating_add(1);
-                            timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
-                            timings.ble_dispatch_us =
-                                timings.ble_dispatch_us.saturating_add(dispatch_us);
-                            timings.spi_write_us = timings.spi_write_us.saturating_add(pkt_spi_us);
-                            timings.inflate_and_proto_us =
-                                timings.ble_dispatch_us.saturating_sub(timings.spi_write_us);
-                            if response_len > 2 && result.is_ack() {
-                                timings.sacks_tx = timings.sacks_tx.saturating_add(1);
+                        response[0] = wire::RESP_NACK as u8;
+                        response[1] = pkt_bytes[1];
+                        response[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
+                        response_len = 3;
+                    } else {
+                        let pkt_len = pkt_bytes.len() as u32;
+                        let pkt_start = Instant::now();
+                        let mut first_spi_chunk = true;
+                        let mut pkt_spi_us = 0u64;
+                        if let Ok(result) = client
+                            .process_packet_with_async_sink(
+                                &packet,
+                                chunk_buf,
+                                async |offset, packed| {
+                                    if first_spi_chunk {
+                                        first_spi_chunk = false;
+                                        timings.record_pkt_to_spi(pkt_start.elapsed().as_micros());
+                                    }
+                                    let spi_start = Instant::now();
+                                    let res = sink
+                                        .write_chunk(offset as usize, packed)
+                                        .await
+                                        .map_err(|_| ());
+                                    pkt_spi_us =
+                                        pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
+                                    res
+                                },
+                            )
+                            .await
+                        {
+                            let dispatch_us = pkt_start.elapsed().as_micros();
+                            let reply_bytes = result.response();
+                            response_len = reply_bytes.len();
+                            response[..response_len].copy_from_slice(reply_bytes);
+                            begin_frame_pending = result.begin_frame_pending;
+                            if begin_frame_pending {
+                                timings.reset();
                             }
-                        }
-                        refresh_pending = result.refresh_pending;
-                        abort_pending = result.abort_pending;
-                        monitor.record_activity(client.is_upload_active());
-                        if result.is_ack() || response_len == 0 {
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            if client.is_upload_active() || result.refresh_pending {
+                                timings.frames_rx = timings.frames_rx.saturating_add(1);
+                                timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
+                                timings.ble_dispatch_us =
+                                    timings.ble_dispatch_us.saturating_add(dispatch_us);
+                                timings.spi_write_us =
+                                    timings.spi_write_us.saturating_add(pkt_spi_us);
+                                timings.inflate_and_proto_us =
+                                    timings.ble_dispatch_us.saturating_sub(timings.spi_write_us);
+                                if response_len > 2 && result.is_ack() {
+                                    timings.sacks_tx = timings.sacks_tx.saturating_add(1);
+                                }
+                            }
+                            refresh_pending = result.refresh_pending;
+                            abort_pending = result.abort_pending;
+                            monitor.record_activity(client.is_upload_active());
+                            if result.is_ack() || response_len == 0 {
+                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            }
                         }
                     }
                 }

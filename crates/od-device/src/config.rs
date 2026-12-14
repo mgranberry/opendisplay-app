@@ -22,6 +22,7 @@ pub struct DevicePowerConfig {
     pub tx_power: u8,
     pub battery_sense_pin: u8,
     pub battery_sense_enable_pin: u8,
+    pub battery_sense_flags: u8,
     pub voltage_scaling_factor: u16,
     pub charge_state_pin: u8,
     pub input_pins: [u8; 8],
@@ -44,6 +45,7 @@ impl Default for DevicePowerConfig {
             tx_power: 0,
             battery_sense_pin: PIN_UNUSED,
             battery_sense_enable_pin: PIN_UNUSED,
+            battery_sense_flags: 0,
             voltage_scaling_factor: 1000,
             charge_state_pin: PIN_UNUSED,
             input_pins: [PIN_UNUSED; 8],
@@ -79,6 +81,7 @@ impl DevicePowerConfig {
             cfg.tx_power = pwr.tx_power();
             cfg.battery_sense_pin = pwr.battery_sense_pin();
             cfg.battery_sense_enable_pin = pwr.battery_sense_enable_pin();
+            cfg.battery_sense_flags = pwr.battery_sense_flags();
             cfg.voltage_scaling_factor = pwr.voltage_scaling_factor();
             cfg.charge_state_pin = pwr.charge_state_pin();
         }
@@ -105,6 +108,40 @@ impl DevicePowerConfig {
     /// Returns `true` when `OD_DEVICE_FLAG_PWR_LATCH` is enabled in `SystemConfig`.
     pub const fn has_pwr_latch(&self) -> bool {
         (self.device_flags & (wire::OD_DEVICE_FLAG_PWR_LATCH as u8)) != 0
+    }
+
+    /// Returns `true` when `OD_DEVICE_FLAG_PWR_PIN` is enabled in `SystemConfig`.
+    pub const fn has_pwr_pin(&self) -> bool {
+        (self.device_flags & (wire::OD_DEVICE_FLAG_PWR_PIN as u8)) != 0
+    }
+
+    /// Returns `true` when `OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW` is enabled in `SystemConfig`.
+    pub const fn pwr_pin_active_low(&self) -> bool {
+        (self.device_flags & (wire::OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW as u8)) != 0
+    }
+
+    /// Returns `true` when `OD_DEVICE_FLAG_PWR_LATCH_DFF` is enabled in `SystemConfig`.
+    pub const fn has_pwr_latch_dff(&self) -> bool {
+        (self.device_flags & (wire::OD_DEVICE_FLAG_PWR_LATCH_DFF as u8)) != 0
+    }
+
+    /// Returns `true` when `battery_sense_enable_pin` is configured.
+    pub const fn has_battery_sense_enable_pin(&self) -> bool {
+        self.battery_sense_enable_pin != PIN_UNUSED
+    }
+
+    /// Returns `true` when `OD_BATTERY_SENSE_FLAG_ENABLE_INVERTED` is set.
+    pub const fn battery_sense_enable_inverted(&self) -> bool {
+        (self.battery_sense_flags & (wire::OD_BATTERY_SENSE_FLAG_ENABLE_INVERTED as u8)) != 0
+    }
+
+    /// Configured TX power in dBm, defaulting to `8` when `tx_power == 0`.
+    pub const fn tx_power_dbm(&self) -> i8 {
+        if self.tx_power != 0 {
+            self.tx_power as i8
+        } else {
+            8
+        }
     }
 
     /// Scale a calibrated ADC pin reading (in mV) by `voltage_scaling_factor`
@@ -187,5 +224,25 @@ mod tests {
 
         cfg.voltage_scaling_factor = 60_000;
         assert_eq!(cfg.scale_battery_mv(2000), u16::MAX);
+    }
+
+    #[test]
+    fn non_x4_power_and_latch_helpers_decode_flags() {
+        let cfg = DevicePowerConfig {
+            device_flags: (wire::OD_DEVICE_FLAG_PWR_PIN
+                | wire::OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW
+                | wire::OD_DEVICE_FLAG_PWR_LATCH_DFF) as u8,
+            battery_sense_enable_pin: 7,
+            battery_sense_flags: wire::OD_BATTERY_SENSE_FLAG_ENABLE_INVERTED as u8,
+            tx_power: 0xFB, // -5 dBm signed
+            ..Default::default()
+        };
+        assert!(cfg.has_pwr_pin());
+        assert!(cfg.pwr_pin_active_low());
+        assert!(cfg.has_pwr_latch_dff());
+        assert!(cfg.has_battery_sense_enable_pin());
+        assert!(cfg.battery_sense_enable_inverted());
+        assert_eq!(cfg.tx_power_dbm(), -5);
+        assert_eq!(DevicePowerConfig::default().tx_power_dbm(), 8);
     }
 }

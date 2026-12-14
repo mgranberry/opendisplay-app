@@ -187,6 +187,10 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         TELEMETRY.set_ble_connected(connected);
     }
 
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
     fn reboot_flag(&self) -> bool {
         self.reboot_flag
     }

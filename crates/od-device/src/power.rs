@@ -325,6 +325,13 @@ impl BoardTelemetry {
             loop_counter: self.loop_counter.load(Ordering::Relaxed),
         }
     }
+
+    /// Returns `true` when battery voltage is safe for flash writes / EPD refreshes
+    /// (or when USB power is active / voltage is unmeasured).
+    pub fn is_safe_for_write(&self) -> bool {
+        let snap = self.snapshot();
+        is_battery_safe_for_write(snap.battery_mv, snap.usb_powered)
+    }
 }
 
 /// Result of one [`BoardInputPoller::poll`] tick.
@@ -466,6 +473,42 @@ impl IdleSleepTracker {
         let timeout_ms = u32::from(sleep_timeout_ms);
         let min_wake_ms = u32::from(min_wake_time_seconds).saturating_mul(1000);
         timeout_ms > 0 && self.idle_ms >= timeout_ms && self.uptime_ms >= min_wake_ms
+    }
+}
+
+/// Adaptive polling cadence that runs at `fast_ms` while `active` or within `boost_ms`
+/// of the last activity, then relaxes to `slow_ms` to cut idle light-sleep wakeups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptivePollCadence {
+    fast_ms: u32,
+    slow_ms: u32,
+    boost_ms: u32,
+    boost_rem_ms: u32,
+}
+
+impl AdaptivePollCadence {
+    /// Create a cadence controller with fast, slow, and post-activity boost durations in ms.
+    pub const fn new(fast_ms: u32, slow_ms: u32, boost_ms: u32) -> Self {
+        Self {
+            fast_ms,
+            slow_ms,
+            boost_ms,
+            boost_rem_ms: boost_ms,
+        }
+    }
+
+    /// Return the next sleep interval in ms after advancing the boost window by `elapsed_ms`.
+    pub fn next_interval_ms(&mut self, active: bool, elapsed_ms: u32) -> u32 {
+        if active {
+            self.boost_rem_ms = self.boost_ms;
+            return self.fast_ms;
+        }
+        self.boost_rem_ms = self.boost_rem_ms.saturating_sub(elapsed_ms);
+        if self.boost_rem_ms > 0 {
+            self.fast_ms
+        } else {
+            self.slow_ms
+        }
     }
 }
 
@@ -774,5 +817,25 @@ mod tests {
         assert!(!tracker.tick(6_000, true, 4_000, 10));
         assert!(!tracker.tick(3_000, false, 4_000, 10));
         assert!(tracker.tick(1_000, false, 4_000, 10));
+    }
+
+    #[test]
+    fn adaptive_poll_cadence_and_telemetry_write_guard() {
+        let mut cadence = AdaptivePollCadence::new(50, 250, 200);
+        assert_eq!(cadence.next_interval_ms(false, 100), 50);
+        assert_eq!(cadence.next_interval_ms(false, 100), 250);
+        assert_eq!(cadence.next_interval_ms(true, 250), 50);
+        assert_eq!(cadence.next_interval_ms(false, 50), 50);
+
+        let tel = BoardTelemetry::new();
+        assert!(tel.is_safe_for_write()); // unmeasured (0 mV)
+        tel.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 1000,
+            ..Default::default()
+        });
+        tel.update_power_from_adc_mv(3100, false);
+        assert!(!tel.is_safe_for_write());
+        tel.update_power_from_adc_mv(3100, true);
+        assert!(tel.is_safe_for_write());
     }
 }
