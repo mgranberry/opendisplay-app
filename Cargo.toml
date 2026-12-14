@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/od-proto", "crates/od-crypto-rust", "crates/od-ota", "crates/od-imaging", "crates/od-host", "crates/od-device", "crates/od-device-ble", "tools/od-specgen"]
+members = ["crates/od-proto", "crates/od-crypto-rust", "crates/od-ota", "crates/od-imaging", "crates/od-photo", "crates/od-host", "crates/od-device", "crates/od-device-ble", "tools/od-specgen"]
 
 [workspace.package]
 edition = "2021"

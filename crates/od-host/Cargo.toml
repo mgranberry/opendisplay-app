@@ -4,12 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
+default = ["photo-decode"]
+photo-decode = ["dep:od-photo", "od-photo/decode"]
 ble-btleplug = ["dep:btleplug", "dep:tokio"]
 
 [dependencies]
 od-proto = { path = "../od-proto" }
 od-imaging = { path = "../od-imaging" }
+od-photo = { path = "../od-photo", optional = true }
 zlib-rs = "=0.6.9"
 
 sha2 = "=0.10.9"

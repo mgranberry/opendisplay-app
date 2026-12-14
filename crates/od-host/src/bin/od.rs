@@ -53,11 +53,12 @@ fn main() -> ExitCode {
                 "usage:\n  \
                  od scan [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--jsonl]\n  \
                  od info --device <ID> [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--jsonl]\n  \
-                 od upload --device <ID> <FIXTURE|pattern:checker|pattern:stripes|pattern:bars|pattern:solid|pattern:orientation> \
-                 [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] \
-                 [--refresh-mode full|fast|partial] [--before <FIXTURE>] [--region x,y,w,h]... \
-                 [--seed <FIXTURE>] [--establish-baseline] [--compression auto|prefer|none] \
-                 [--pipe-ack-every <N>] [--timeout-ms <N>] [--jsonl]"
+                 od upload --device <ID> <FIXTURE|IMAGE_PATH|pattern:checker|pattern:stripes|pattern:bars|pattern:solid|pattern:orientation> \
+                  [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] \
+                  [--refresh-mode full|fast|partial] [--before <FIXTURE>] [--region x,y,w,h]... \
+                  [--seed <FIXTURE>] [--establish-baseline] [--compression auto|prefer|none] \
+                  [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] \
+                  [--pipe-ack-every <N>] [--timeout-ms <N>] [--jsonl]"
             );
             EXIT_USAGE
         }
@@ -476,6 +477,9 @@ struct UploadArgs {
     seed: Option<String>,
     establish_baseline: bool,
     compression: CompressionPolicy,
+    dither: String,
+    palette: Option<String>,
+    fit: String,
     pipe_ack_every: Option<u8>,
     timeout_ms: Option<u64>,
     jsonl: bool,
@@ -494,6 +498,9 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
         seed: None,
         establish_baseline: false,
         compression: CompressionPolicy::Auto,
+        dither: "burkes".to_string(),
+        palette: None,
+        fit: "cover".to_string(),
         pipe_ack_every: None,
         timeout_ms: None,
         jsonl: false,
@@ -574,6 +581,35 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
                     .get(i + 1)
                     .ok_or_else(|| (EXIT_USAGE, "--compression requires a value".into()))?;
                 parsed.compression = parse_compression(val).map_err(|e| (EXIT_USAGE, e))?;
+                i += 2;
+            }
+            "--dither" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--dither requires a value".into()))?;
+                validate_dither_arg(val).map_err(|e| (EXIT_USAGE, e))?;
+                parsed.dither = val.clone();
+                i += 2;
+            }
+            "--palette" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    (
+                        EXIT_USAGE,
+                        "--palette requires a path or builtin name".into(),
+                    )
+                })?;
+                parsed.palette = Some(val.clone());
+                i += 2;
+            }
+            "--fit" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    (
+                        EXIT_USAGE,
+                        "--fit requires a value (cover, contain, stretch)".into(),
+                    )
+                })?;
+                validate_fit_arg(val).map_err(|e| (EXIT_USAGE, e))?;
+                parsed.fit = val.clone();
                 i += 2;
             }
             "--pipe-ack-every" => {
@@ -712,6 +748,7 @@ fn run_upload(args: &[String]) -> u8 {
     };
 
     let is_pattern = is_pattern_spec(fixture_name);
+    let is_image_file = !is_pattern && std::path::Path::new(fixture_name).is_file();
     let named_frame: Option<IndexedFrame> = if is_pattern {
         if let Err(msg) = validate_pattern_spec(fixture_name) {
             eprintln!("error: {msg}");
@@ -730,6 +767,8 @@ fn run_upload(args: &[String]) -> u8 {
             }
             return EXIT_USAGE;
         }
+        None
+    } else if is_image_file {
         None
     } else {
         match load_named_fixture(fixture_name) {
@@ -824,6 +863,39 @@ fn run_upload(args: &[String]) -> u8 {
             };
             let frame = match named_frame {
                 Some(f) => f,
+                None if is_image_file => {
+                    let scheme = if profile.caps.is_1bpp {
+                        ColorScheme::Mono1Bpp
+                    } else {
+                        ColorScheme::BwrDualPlane
+                    };
+                    match build_image_file_frame(
+                        fixture_name,
+                        profile.width,
+                        profile.height,
+                        scheme,
+                        &opts,
+                    ) {
+                        Ok(f) => f,
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            if opts.jsonl {
+                                let r = UploadAttemptReport::from_pre_error(
+                                    "od-cli",
+                                    opts.transport,
+                                    ClockKind::Simulated,
+                                    device_id,
+                                    Some(fixture_name.to_string()),
+                                    opts.refresh_mode,
+                                    "image_decode_failed",
+                                    msg,
+                                );
+                                emit_report(&r, true);
+                            }
+                            return EXIT_USAGE;
+                        }
+                    }
+                }
                 None => synthesize_pattern(
                     fixture_name,
                     profile.width,
@@ -940,7 +1012,7 @@ fn run_upload(args: &[String]) -> u8 {
                     return EXIT_RUNTIME;
                 }
             };
-            let frame = match resolve_upload_frame(fixture_name, named_frame, &snap) {
+            let frame = match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
                 Ok(f) => f,
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -1557,6 +1629,7 @@ fn resolve_upload_frame(
     fixture_name: &str,
     named_frame: Option<IndexedFrame>,
     snap: &DeviceSnapshot,
+    opts: &UploadArgs,
 ) -> Result<IndexedFrame, String> {
     if let Some(f) = named_frame {
         return Ok(f);
@@ -1572,7 +1645,94 @@ fn resolve_upload_frame(
         } else {
             ColorScheme::BwrDualPlane
         });
-    synthesize_pattern(fixture_name, w, h, scheme)
+    if is_pattern_spec(fixture_name) {
+        synthesize_pattern(fixture_name, w, h, scheme)
+    } else {
+        build_image_file_frame(fixture_name, w, h, scheme, opts)
+    }
+}
+
+#[cfg(feature = "photo-decode")]
+fn validate_dither_arg(val: &str) -> Result<(), String> {
+    val.parse::<od_photo::DitherAlgorithm>()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "photo-decode"))]
+fn validate_dither_arg(_val: &str) -> Result<(), String> {
+    Err("image dithering requires od-host 'photo-decode' feature".to_string())
+}
+
+#[cfg(feature = "photo-decode")]
+fn validate_fit_arg(val: &str) -> Result<(), String> {
+    val.parse::<od_photo::FitMode>()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "photo-decode"))]
+fn validate_fit_arg(_val: &str) -> Result<(), String> {
+    Err("image fitting requires od-host 'photo-decode' feature".to_string())
+}
+
+#[cfg(feature = "photo-decode")]
+fn build_image_file_frame(
+    path_str: &str,
+    width: u16,
+    height: u16,
+    scheme: ColorScheme,
+    opts: &UploadArgs,
+) -> Result<IndexedFrame, String> {
+    use od_photo::{dither_image_file, DisplayPalette, DitherAlgorithm, FitMode, RenderSettings};
+
+    let algorithm = opts
+        .dither
+        .parse::<DitherAlgorithm>()
+        .map_err(|e| e.to_string())?;
+    let fit = opts.fit.parse::<FitMode>().map_err(|e| e.to_string())?;
+    let palette = match opts.palette.as_deref() {
+        Some(spec) if std::path::Path::new(spec).is_file() => {
+            let json = std::fs::read_to_string(spec)
+                .map_err(|e| format!("failed to read palette '{spec}': {e}"))?;
+            DisplayPalette::from_json(spec, scheme, &json).map_err(|e| e.to_string())?
+        }
+        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
+        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
+    };
+    let settings = RenderSettings {
+        algorithm,
+        ..Default::default()
+    };
+    let result = dither_image_file(
+        std::path::Path::new(path_str),
+        width,
+        height,
+        fit,
+        &palette,
+        &settings,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(IndexedFrame {
+        width,
+        height,
+        scheme,
+        layout: FrameLayout::default(),
+        pixels: result.canonical_pixels,
+    })
+}
+
+#[cfg(not(feature = "photo-decode"))]
+fn build_image_file_frame(
+    path_str: &str,
+    _width: u16,
+    _height: u16,
+    _scheme: ColorScheme,
+    _opts: &UploadArgs,
+) -> Result<IndexedFrame, String> {
+    Err(format!(
+        "cannot decode image file '{path_str}': od-host built without 'photo-decode' feature"
+    ))
 }
 
 #[cfg(feature = "ble-btleplug")]

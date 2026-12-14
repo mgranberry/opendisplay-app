@@ -1,0 +1,16 @@
+[package]
+name = "od-photo"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Host photo-dithering adapter over epaper-dithering-core for OpenDisplay"
+
+[features]
+default = []
+decode = ["dep:image"]
+
+[dependencies]
+od-imaging = { path = "../od-imaging" }
+epaper-dithering-core = { git = "https://github.com/OpenDisplay/epaper-dithering", rev = "d7eaca35673cfe65b8ad7245456741ae1943c7d7", package = "epaper-dithering-core" }
+sha2 = "=0.10.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"], optional = true }
