@@ -1094,7 +1094,7 @@ where
     }
     let mut cursor = start_offset;
     let mut remaining = compressed;
-    while !remaining.is_empty() {
+    loop {
         let step = match inflater.push_chunk(remaining, chunk_buf) {
             Ok(step) => step,
             Err(InflateError::OutputOverflow) => {
@@ -1129,14 +1129,17 @@ where
             }
             cursor = next;
         }
-        if step.consumed == 0 && step.produced == 0 {
-            break;
-        }
         let Some(rest) = remaining.get(step.consumed..) else {
             *written_out = cursor;
             return Err(DirectReceiveReject::InflateFailed);
         };
         remaining = rest;
+        if step.consumed == 0 && step.produced == 0 {
+            break;
+        }
+        if remaining.is_empty() && step.produced < chunk_buf.len() {
+            break;
+        }
     }
     *written_out = cursor;
     Ok(())

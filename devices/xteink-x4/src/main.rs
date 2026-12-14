@@ -31,8 +31,8 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
 
     let timer = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timer.timer0);
-    // BLE controller + zlib-rs need ~95–105 KiB; 112 KiB preserves ~13+ KiB stack headroom.
-    esp_alloc::heap_allocator!(size: 112 * 1024);
+    // BoundedZlibInflater is allocation-free (~1.9 KiB); 64 KiB heap covers esp-radio (~35 KiB) with generous stack headroom.
+    esp_alloc::heap_allocator!(size: 64 * 1024);
 
     #[allow(clippy::manual_div_ceil)]
     let dma_rx_buf = match dma_rx_buffer!(512) {

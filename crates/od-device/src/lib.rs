@@ -12,15 +12,19 @@ pub mod epd;
 pub mod power;
 pub mod storage;
 
-#[cfg(not(feature = "zlib-rs"))]
+#[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]
+use od_proto::direct_receiver::DirectInflater;
+#[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
 use od_proto::direct_receiver::NoInflater;
-#[cfg(feature = "zlib-rs")]
-use od_proto::direct_receiver::{DirectInflater, InflateChunkResult, InflateError};
 use od_proto::direct_receiver::{
     DirectReceiveError, DirectReceiveEvent, DirectReceivePhase, DirectReceiver,
     DirectReceiverConfig,
 };
+#[cfg(feature = "zlib-rs")]
+use od_proto::direct_receiver::{InflateChunkResult, InflateError};
 use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
+#[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+use od_proto::inflate::BoundedZlibInflater;
 use od_proto::pipe_receiver::{
     PipeReceiveError, PipeReceiveEvent, PipeReceivePhase, PipeReceiver, PipeReceiverConfig,
 };
@@ -335,6 +339,12 @@ impl DirectInflater for ZlibRsInflater {
                 Err(InflateError::CorruptStream)
             };
         }
+        if compressed.is_empty() {
+            return Ok(InflateChunkResult {
+                consumed: 0,
+                produced: 0,
+            });
+        }
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let status = inflater
@@ -475,7 +485,9 @@ pub struct DeviceCore<const CAPACITY: usize> {
     active_protocol: ActiveProtocol,
     #[cfg(feature = "zlib-rs")]
     inflater: ZlibRsInflater,
-    #[cfg(not(feature = "zlib-rs"))]
+    #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+    inflater: BoundedZlibInflater,
+    #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
     inflater: NoInflater,
 }
 
@@ -492,7 +504,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             panel_width: display.width,
             panel_height: display.height,
             expected_frame_bytes: expected_u32,
-            supports_compression: cfg!(feature = "zlib-rs"),
+            supports_compression: cfg!(any(feature = "bounded-inflate", feature = "zlib-rs")),
             supports_partial: false,
             is_1bpp: true,
             initial_etag: None,
@@ -506,7 +518,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             max_ack_every: PIPE_MAX_ACK_EVERY,
             max_frame: wire::PIPE_MAX_FRAME as u16,
             supports_selective_repeat: false,
-            supports_compression: cfg!(feature = "zlib-rs"),
+            supports_compression: cfg!(any(feature = "bounded-inflate", feature = "zlib-rs")),
             supports_partial: false,
             is_1bpp: true,
             initial_etag: None,
@@ -518,7 +530,9 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             active_protocol: ActiveProtocol::None,
             #[cfg(feature = "zlib-rs")]
             inflater: ZlibRsInflater::default(),
-            #[cfg(not(feature = "zlib-rs"))]
+            #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+            inflater: BoundedZlibInflater::new(),
+            #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
             inflater: NoInflater,
         })
     }
@@ -546,7 +560,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
     fn reset(&mut self) {
         self.receiver.reset();
         self.pipe_receiver.reset();
-        #[cfg(feature = "zlib-rs")]
+        #[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]
         self.inflater.reset();
         self.active_protocol = ActiveProtocol::None;
     }
@@ -1075,7 +1089,20 @@ mod tests {
             color_scheme: wire::ColorScheme::Mono as u8,
         };
         let mut device = SharedDevice::<38400>::new(display).unwrap();
+        #[cfg(not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))))]
         assert!(core::mem::size_of_val(&device) < 256);
+        #[cfg(all(
+            feature = "bounded-inflate",
+            feature = "inflate-compact",
+            not(feature = "zlib-rs")
+        ))]
+        assert!(core::mem::size_of_val(&device) <= 1600);
+        #[cfg(all(
+            feature = "bounded-inflate",
+            not(feature = "inflate-compact"),
+            not(feature = "zlib-rs")
+        ))]
+        assert!(core::mem::size_of_val(&device) <= 2560);
         let a = device.connect().unwrap();
         let b = device.connect().unwrap();
         let start = [0, wire::CMD_DIRECT_WRITE_START as u8];
@@ -1272,7 +1299,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "zlib-rs")]
+    #[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]
     #[test]
     fn compressed_direct_upload_inflates_via_zlib_rs() {
         let display = DisplayConfiguration {
@@ -1288,8 +1315,8 @@ mod tests {
         let zlib_stored = [
             0,
             wire::CMD_DIRECT_WRITE_DATA as u8,
-            0x78,
-            0x01,
+            0x18,
+            0x19,
             0x01,
             0x06,
             0x00,
@@ -1321,6 +1348,20 @@ mod tests {
         assert!(end_reply.refresh_pending);
         assert_eq!(written, 6);
         assert_eq!(out, [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+
+        #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+        {
+            device.disconnect(gen);
+            let gen2 = device.connect().unwrap();
+            assert!(device.on_request(gen2, &start).unwrap().is_ack());
+            let mut bad_cinfo = zlib_stored;
+            bad_cinfo[2] = 0x78;
+            bad_cinfo[3] = 0x01;
+            let nack = device
+                .on_request_with_sink(gen2, &bad_cinfo, |_, _| {})
+                .unwrap();
+            assert!(!nack.is_ack());
+        }
     }
 
     #[test]

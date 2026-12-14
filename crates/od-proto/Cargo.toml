@@ -3,6 +3,10 @@ name = "od-proto"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+inflate-compact = []
+
 [lints.rust]
 unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

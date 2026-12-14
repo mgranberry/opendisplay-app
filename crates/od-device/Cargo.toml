@@ -6,6 +6,8 @@ edition.workspace = true
 [features]
 default = []
 zlib-rs = ["dep:zlib-rs"]
+bounded-inflate = []
+inflate-compact = ["bounded-inflate", "od-proto/inflate-compact"]
 epd = ["dep:embedded-hal", "dep:embedded-hal-async", "dep:embassy-time"]
 
 [dependencies]

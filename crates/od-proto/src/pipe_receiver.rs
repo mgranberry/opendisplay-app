@@ -1178,7 +1178,7 @@ impl PipeReceiver {
             let mut cursor = self.written_bytes;
             let expected = self.expected_bytes;
             let mut remaining = chunk;
-            while !remaining.is_empty() {
+            loop {
                 let step = match inflater.push_chunk(remaining, chunk_buf) {
                     Ok(step) => step,
                     Err(InflateError::OutputOverflow) => {
@@ -1209,14 +1209,17 @@ impl PipeReceiver {
                     }
                     cursor = next;
                 }
-                if step.consumed == 0 && step.produced == 0 {
-                    break;
-                }
                 let Some(rest) = remaining.get(step.consumed..) else {
                     self.written_bytes = cursor;
                     return Err(PipeReceiveReject::InflateFailed);
                 };
                 remaining = rest;
+                if step.consumed == 0 && step.produced == 0 {
+                    break;
+                }
+                if remaining.is_empty() && step.produced < chunk_buf.len() {
+                    break;
+                }
             }
             self.written_bytes = cursor;
             return Ok(());
