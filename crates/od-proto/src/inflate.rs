@@ -3,11 +3,15 @@
 //! Designed for `#![no_std]` embedded targets (`CINFO <= 1`):
 //! - Zero heap allocations (`#![forbid(unsafe_code)]`).
 //! - Fixed Huffman tables and DEFLATE length/distance tables live in flash (`.rodata`).
-//! - Balanced default (~1.9 KiB) uses compact 8-bit lit/len + 6-bit dist fast LUTs;
-//!   `inflate-compact` (~1.25 KiB) disables the fast LUTs for constrained MCUs.
+//! - LUT modes (mutually exclusive; `inflate-wide-lut` takes precedence):
+//!   - Default (~1.9 KiB): 8-bit lit/len `u16` + 7-bit dist `u8` fast LUTs.
+//!   - `inflate-compact` (~1.25 KiB): disables fast LUTs for constrained MCUs.
+//!   - `inflate-wide-lut` (~6.6 KiB): 10-bit lit/len + 8-bit dist packed `u32` fast LUTs
+//!     with `LEN_BASE`/`LEN_EXTRA` and `DIST_BASE`/`DIST_EXTRA` pre-decoded.
+//! - `inflate-fastloop` (0 B extra RAM): register-resident tight inner decode loop.
 //! - Decodes directly into the caller's output slice (zero-copy for literals, stored
-//!   blocks, and in-buffer matches) and updates the 512-byte history ring + Adler-32
-//!   in bulk per step.
+//!   blocks, and in-buffer matches) with doubling overlapping match copies, 16x unrolled
+//!   Adler-32, and bulk 512-byte ring updates per step.
 
 use crate::direct_receiver::{DirectInflater, InflateChunkResult, InflateError};
 
@@ -31,14 +35,56 @@ const BTYPE_STORED: u8 = 0;
 const BTYPE_FIXED: u8 = 1;
 const BTYPE_DYNAMIC: u8 = 2;
 
-#[cfg(not(feature = "inflate-compact"))]
-const LITLEN_FAST_BITS: usize = 8;
-#[cfg(not(feature = "inflate-compact"))]
+#[cfg(feature = "inflate-wide-lut")]
+const LITLEN_FAST_BITS: usize = 10;
+#[cfg(feature = "inflate-wide-lut")]
 const LITLEN_FAST_SIZE: usize = 1 << LITLEN_FAST_BITS;
-#[cfg(not(feature = "inflate-compact"))]
-const DIST_FAST_BITS: usize = 6;
-#[cfg(not(feature = "inflate-compact"))]
+#[cfg(feature = "inflate-wide-lut")]
+const DIST_FAST_BITS: usize = 8;
+#[cfg(feature = "inflate-wide-lut")]
 const DIST_FAST_SIZE: usize = 1 << DIST_FAST_BITS;
+
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const LITLEN_FAST_BITS: usize = 8;
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const LITLEN_FAST_SIZE: usize = 1 << LITLEN_FAST_BITS;
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const DIST_FAST_BITS: usize = 7;
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const DIST_FAST_SIZE: usize = 1 << DIST_FAST_BITS;
+
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const DEFAULT_LITLEN_LEN_SHIFT: u16 = 12;
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const DEFAULT_LITLEN_SYM_MASK: u16 = 0x0FFF;
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const DEFAULT_DIST_LEN_SHIFT: u8 = 5;
+#[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+const DEFAULT_DIST_SYM_MASK: u8 = 0x1F;
+
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_BITS_MASK: u32 = 0x1F;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_KIND_SHIFT: u32 = 5;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_KIND_MASK: u32 = 0x07;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_KIND_LIT: u32 = 1;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_KIND_EOB: u32 = 2;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_KIND_LEN: u32 = 3;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_EXTRA_SHIFT: u32 = 8;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_EXTRA_MASK: u32 = 0xFF;
+#[cfg(feature = "inflate-wide-lut")]
+const FAST_VAL_SHIFT: u32 = 16;
+
+#[cfg(feature = "inflate-fastloop")]
+const FASTLOOP_MIN_INPUT: usize = 16;
+#[cfg(feature = "inflate-fastloop")]
+const FASTLOOP_MIN_OUTPUT: usize = 258;
 
 /// RFC 1951 §3.2.5 length base values for codes 257..=285.
 const LEN_BASE: [u16; 29] = [
@@ -72,16 +118,46 @@ const CL_ORDER: [usize; NUM_CL_SYMS] = [
 struct LitLenTable {
     counts: [u16; MAX_BITS + 1],
     symbols: [u16; NUM_LITLEN_SYMS],
-    #[cfg(not(feature = "inflate-compact"))]
+    #[cfg(feature = "inflate-wide-lut")]
+    fast: [u32; LITLEN_FAST_SIZE],
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
     fast: [u16; LITLEN_FAST_SIZE],
+}
+
+impl LitLenTable {
+    const fn empty() -> Self {
+        Self {
+            counts: [0u16; MAX_BITS + 1],
+            symbols: [0u16; NUM_LITLEN_SYMS],
+            #[cfg(feature = "inflate-wide-lut")]
+            fast: [0u32; LITLEN_FAST_SIZE],
+            #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+            fast: [0u16; LITLEN_FAST_SIZE],
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct DistTable {
     counts: [u16; MAX_BITS + 1],
     symbols: [u8; NUM_DIST_SYMS],
-    #[cfg(not(feature = "inflate-compact"))]
-    fast: [u16; DIST_FAST_SIZE],
+    #[cfg(feature = "inflate-wide-lut")]
+    fast: [u32; DIST_FAST_SIZE],
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+    fast: [u8; DIST_FAST_SIZE],
+}
+
+impl DistTable {
+    const fn empty() -> Self {
+        Self {
+            counts: [0u16; MAX_BITS + 1],
+            symbols: [0u8; NUM_DIST_SYMS],
+            #[cfg(feature = "inflate-wide-lut")]
+            fast: [0u32; DIST_FAST_SIZE],
+            #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+            fast: [0u8; DIST_FAST_SIZE],
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -90,7 +166,7 @@ struct ClTable {
     symbols: [u8; NUM_CL_SYMS],
 }
 
-#[cfg(not(feature = "inflate-compact"))]
+#[cfg(any(feature = "inflate-wide-lut", not(feature = "inflate-compact")))]
 const fn reverse_bits(code: u16, len: u8) -> usize {
     let mut rev = 0usize;
     let mut c = code as usize;
@@ -101,6 +177,39 @@ const fn reverse_bits(code: u16, len: u8) -> usize {
         i += 1;
     }
     rev
+}
+
+#[cfg(feature = "inflate-wide-lut")]
+const fn pack_litlen_fast(sym: u16, len: u8) -> u32 {
+    let bits = len as u32;
+    if sym < EOB_SYMBOL {
+        bits | (FAST_KIND_LIT << FAST_KIND_SHIFT) | ((sym as u32) << FAST_VAL_SHIFT)
+    } else if sym == EOB_SYMBOL {
+        bits | (FAST_KIND_EOB << FAST_KIND_SHIFT)
+    } else if sym <= 285 {
+        let idx = (sym - 257) as usize;
+        let base = LEN_BASE[idx] as u32;
+        let extra = LEN_EXTRA[idx] as u32;
+        bits | (FAST_KIND_LEN << FAST_KIND_SHIFT)
+            | (extra << FAST_EXTRA_SHIFT)
+            | (base << FAST_VAL_SHIFT)
+    } else {
+        // Invalid symbols 286..=287 in fixed table miss the fast LUT and hit CorruptStream.
+        0
+    }
+}
+
+#[cfg(feature = "inflate-wide-lut")]
+const fn pack_dist_fast(sym: u8, len: u8) -> u32 {
+    if (sym as usize) < DIST_BASE.len() {
+        let idx = sym as usize;
+        let base = DIST_BASE[idx] as u32;
+        let extra = DIST_EXTRA[idx] as u32;
+        (len as u32) | (extra << FAST_EXTRA_SHIFT) | (base << FAST_VAL_SHIFT)
+    } else {
+        // Invalid distance symbols 30..=31 miss the fast LUT and hit CorruptStream.
+        0
+    }
 }
 
 const fn build_fixed_litlen() -> LitLenTable {
@@ -149,7 +258,36 @@ const fn build_fixed_litlen() -> LitLenTable {
         sym += 1;
     }
 
-    #[cfg(not(feature = "inflate-compact"))]
+    #[cfg(feature = "inflate-wide-lut")]
+    let fast = {
+        let mut fast = [0u32; LITLEN_FAST_SIZE];
+        let mut code = 0u16;
+        let mut sym_idx = 0usize;
+        let mut len = 1u8;
+        while len as usize <= LITLEN_FAST_BITS {
+            let count = counts[len as usize] as usize;
+            let mut k = 0usize;
+            while k < count {
+                let s = symbols[sym_idx + k];
+                let packed = pack_litlen_fast(s, len);
+                let rev = reverse_bits(code, len);
+                let step = 1usize << len;
+                let mut slot = rev;
+                while slot < LITLEN_FAST_SIZE {
+                    fast[slot] = packed;
+                    slot += step;
+                }
+                code += 1;
+                k += 1;
+            }
+            sym_idx += count;
+            code <<= 1;
+            len += 1;
+        }
+        fast
+    };
+
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
     let fast = {
         let mut fast = [0u16; LITLEN_FAST_SIZE];
         let mut code = 0u16;
@@ -164,7 +302,7 @@ const fn build_fixed_litlen() -> LitLenTable {
                 let step = 1usize << len;
                 let mut slot = rev;
                 while slot < LITLEN_FAST_SIZE {
-                    fast[slot] = ((len as u16) << 12) | s;
+                    fast[slot] = ((len as u16) << DEFAULT_LITLEN_LEN_SHIFT) | s;
                     slot += step;
                 }
                 code += 1;
@@ -180,7 +318,7 @@ const fn build_fixed_litlen() -> LitLenTable {
     LitLenTable {
         counts,
         symbols,
-        #[cfg(not(feature = "inflate-compact"))]
+        #[cfg(any(feature = "inflate-wide-lut", not(feature = "inflate-compact")))]
         fast,
     }
 }
@@ -196,16 +334,33 @@ const fn build_fixed_dist() -> DistTable {
         i += 1;
     }
 
-    #[cfg(not(feature = "inflate-compact"))]
+    #[cfg(feature = "inflate-wide-lut")]
     let fast = {
-        let mut fast = [0u16; DIST_FAST_SIZE];
+        let mut fast = [0u32; DIST_FAST_SIZE];
         let mut code = 0u16;
         while (code as usize) < NUM_DIST_SYMS {
             let rev = reverse_bits(code, 5);
-            let s = code;
+            let packed = pack_dist_fast(code as u8, 5);
             let mut slot = rev;
             while slot < DIST_FAST_SIZE {
-                fast[slot] = (5u16 << 8) | s;
+                fast[slot] = packed;
+                slot += 32;
+            }
+            code += 1;
+        }
+        fast
+    };
+
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+    let fast = {
+        let mut fast = [0u8; DIST_FAST_SIZE];
+        let mut code = 0u16;
+        while (code as usize) < NUM_DIST_SYMS {
+            let rev = reverse_bits(code, 5);
+            let s = code as u8;
+            let mut slot = rev;
+            while slot < DIST_FAST_SIZE {
+                fast[slot] = (5u8 << DEFAULT_DIST_LEN_SHIFT) | s;
                 slot += 32;
             }
             code += 1;
@@ -216,7 +371,7 @@ const fn build_fixed_dist() -> DistTable {
     DistTable {
         counts,
         symbols,
-        #[cfg(not(feature = "inflate-compact"))]
+        #[cfg(any(feature = "inflate-wide-lut", not(feature = "inflate-compact")))]
         fast,
     }
 }
@@ -258,7 +413,7 @@ fn validate_tree_lengths(
             return Err(InflateError::CorruptStream);
         }
     }
-    if left > 0 && !(total_used == 1 && counts[1] == 1) {
+    if left > 0 && total_used != 1 {
         return Err(InflateError::CorruptStream);
     }
     Ok(total_used)
@@ -293,7 +448,31 @@ fn build_litlen_table(lengths: &[u8], out: &mut LitLenTable) -> Result<(), Infla
         }
     }
 
-    #[cfg(not(feature = "inflate-compact"))]
+    #[cfg(feature = "inflate-wide-lut")]
+    {
+        out.fast.fill(0);
+        let mut code = 0u16;
+        let mut sym_idx = 0usize;
+        for len in 1..=LITLEN_FAST_BITS {
+            let count = usize::from(out.counts[len]);
+            for k in 0..count {
+                let s = out.symbols[sym_idx + k];
+                let packed = pack_litlen_fast(s, len as u8);
+                let rev = reverse_bits(code, len as u8);
+                let step = 1usize << len;
+                let mut slot = rev;
+                while slot < LITLEN_FAST_SIZE {
+                    out.fast[slot] = packed;
+                    slot += step;
+                }
+                code += 1;
+            }
+            sym_idx += count;
+            code <<= 1;
+        }
+    }
+
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
     {
         out.fast.fill(0);
         let mut code = 0u16;
@@ -306,7 +485,7 @@ fn build_litlen_table(lengths: &[u8], out: &mut LitLenTable) -> Result<(), Infla
                 let step = 1usize << len;
                 let mut slot = rev;
                 while slot < LITLEN_FAST_SIZE {
-                    out.fast[slot] = ((len as u16) << 12) | s;
+                    out.fast[slot] = ((len as u16) << DEFAULT_LITLEN_LEN_SHIFT) | s;
                     slot += step;
                 }
                 code += 1;
@@ -323,7 +502,7 @@ fn build_dist_table(lengths: &[u8], out: &mut DistTable) -> Result<(), InflateEr
     let used = validate_tree_lengths(lengths, MAX_BITS, true)?;
     out.counts = [0u16; MAX_BITS + 1];
     if used == 0 {
-        #[cfg(not(feature = "inflate-compact"))]
+        #[cfg(any(feature = "inflate-wide-lut", not(feature = "inflate-compact")))]
         out.fast.fill(0);
         return Ok(());
     }
@@ -350,7 +529,7 @@ fn build_dist_table(lengths: &[u8], out: &mut DistTable) -> Result<(), InflateEr
         }
     }
 
-    #[cfg(not(feature = "inflate-compact"))]
+    #[cfg(feature = "inflate-wide-lut")]
     {
         out.fast.fill(0);
         let mut code = 0u16;
@@ -358,12 +537,36 @@ fn build_dist_table(lengths: &[u8], out: &mut DistTable) -> Result<(), InflateEr
         for len in 1..=DIST_FAST_BITS {
             let count = usize::from(out.counts[len]);
             for k in 0..count {
-                let s = u16::from(out.symbols[sym_idx + k]);
+                let s = out.symbols[sym_idx + k];
+                let packed = pack_dist_fast(s, len as u8);
                 let rev = reverse_bits(code, len as u8);
                 let step = 1usize << len;
                 let mut slot = rev;
                 while slot < DIST_FAST_SIZE {
-                    out.fast[slot] = ((len as u16) << 8) | s;
+                    out.fast[slot] = packed;
+                    slot += step;
+                }
+                code += 1;
+            }
+            sym_idx += count;
+            code <<= 1;
+        }
+    }
+
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+    {
+        out.fast.fill(0);
+        let mut code = 0u16;
+        let mut sym_idx = 0usize;
+        for len in 1..=DIST_FAST_BITS {
+            let count = usize::from(out.counts[len]);
+            for k in 0..count {
+                let s = out.symbols[sym_idx + k];
+                let rev = reverse_bits(code, len as u8);
+                let step = 1usize << len;
+                let mut slot = rev;
+                while slot < DIST_FAST_SIZE {
+                    out.fast[slot] = ((len as u8) << DEFAULT_DIST_LEN_SHIFT) | s;
                     slot += step;
                 }
                 code += 1;
@@ -445,20 +648,326 @@ enum Phase {
     Finished,
 }
 
+#[derive(Clone, Copy)]
+struct BitReader {
+    buf: u64,
+    count: u8,
+}
+
+impl BitReader {
+    const fn new() -> Self {
+        Self { buf: 0, count: 0 }
+    }
+
+    #[inline]
+    fn refill(&mut self, input: &mut &[u8]) {
+        while self.count <= 32 && input.len() >= 4 {
+            let word = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+            self.buf |= u64::from(word) << self.count;
+            self.count += 32;
+            *input = &input[4..];
+        }
+        while self.count <= 56 && !input.is_empty() {
+            self.buf |= u64::from(input[0]) << self.count;
+            self.count += 8;
+            *input = &input[1..];
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, n: u8, input: &mut &[u8]) -> bool {
+        if self.count >= n {
+            return true;
+        }
+        self.refill(input);
+        self.count >= n
+    }
+
+    #[inline]
+    fn peek(&self, n: u8) -> u16 {
+        (self.buf & ((1u64 << n) - 1)) as u16
+    }
+
+    #[inline]
+    fn consume(&mut self, n: u8) {
+        self.buf >>= n;
+        self.count -= n;
+    }
+
+    #[inline]
+    fn align_to_byte(&mut self) {
+        let drop = self.count & 7;
+        if drop > 0 {
+            self.consume(drop);
+        }
+    }
+
+    #[inline]
+    fn read_aligned_byte(&mut self, input: &mut &[u8]) -> Option<u8> {
+        if self.count >= 8 {
+            let b = (self.buf & 0xFF) as u8;
+            self.consume(8);
+            Some(b)
+        } else if !input.is_empty() {
+            let b = input[0];
+            *input = &input[1..];
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn decode_canonical_u16(
+        &mut self,
+        counts: &[u16; MAX_BITS + 1],
+        symbols: &[u16],
+        input: &mut &[u8],
+    ) -> Result<Option<u16>, InflateError> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=(MAX_BITS as u8) {
+            if !self.ensure(len, input) {
+                return Ok(None);
+            }
+            code |= ((self.buf >> (len - 1)) & 1) as i32;
+            let count = i32::from(counts[usize::from(len)]);
+            if code - count < first {
+                let sym = symbols[(index + (code - first)) as usize];
+                self.consume(len);
+                return Ok(Some(sym));
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err(InflateError::CorruptStream)
+    }
+
+    #[inline]
+    fn decode_canonical_u8(
+        &mut self,
+        counts: &[u16],
+        symbols: &[u8],
+        max_bits: u8,
+        input: &mut &[u8],
+    ) -> Result<Option<u8>, InflateError> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=max_bits {
+            if !self.ensure(len, input) {
+                return Ok(None);
+            }
+            code |= ((self.buf >> (len - 1)) & 1) as i32;
+            let count = i32::from(counts[usize::from(len)]);
+            if code - count < first {
+                let sym = symbols[(index + (code - first)) as usize];
+                self.consume(len);
+                return Ok(Some(sym));
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err(InflateError::CorruptStream)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LitLenToken {
+    Literal(u8),
+    Eob,
+    Length { base: u16, extra_bits: u8 },
+}
+
+#[derive(Clone, Copy)]
+struct DistToken {
+    base: u16,
+    extra_bits: u8,
+}
+
+#[inline]
+fn litlen_token_from_sym(sym: u16) -> Result<LitLenToken, InflateError> {
+    if sym < EOB_SYMBOL {
+        Ok(LitLenToken::Literal(sym as u8))
+    } else if sym == EOB_SYMBOL {
+        Ok(LitLenToken::Eob)
+    } else if sym <= 285 {
+        let idx = usize::from(sym - 257);
+        Ok(LitLenToken::Length {
+            base: LEN_BASE[idx],
+            extra_bits: LEN_EXTRA[idx],
+        })
+    } else {
+        Err(InflateError::CorruptStream)
+    }
+}
+
+#[inline]
+fn dist_token_from_sym(sym: u8) -> Result<DistToken, InflateError> {
+    let idx = usize::from(sym);
+    if idx >= DIST_BASE.len() {
+        return Err(InflateError::CorruptStream);
+    }
+    Ok(DistToken {
+        base: DIST_BASE[idx],
+        extra_bits: DIST_EXTRA[idx],
+    })
+}
+
+#[inline]
+fn decode_litlen_from_table(
+    table: &LitLenTable,
+    bits: &mut BitReader,
+    input: &mut &[u8],
+) -> Result<Option<LitLenToken>, InflateError> {
+    #[cfg(any(feature = "inflate-wide-lut", not(feature = "inflate-compact")))]
+    if bits.count < LITLEN_FAST_BITS as u8 {
+        bits.refill(input);
+    }
+
+    #[cfg(feature = "inflate-wide-lut")]
+    if bits.count > 0 {
+        let entry = table.fast[(bits.buf & ((LITLEN_FAST_SIZE as u64) - 1)) as usize];
+        if entry != 0 {
+            let len = (entry & FAST_BITS_MASK) as u8;
+            if bits.count >= len {
+                bits.consume(len);
+                let kind = (entry >> FAST_KIND_SHIFT) & FAST_KIND_MASK;
+                return match kind {
+                    FAST_KIND_LIT => {
+                        Ok(Some(LitLenToken::Literal((entry >> FAST_VAL_SHIFT) as u8)))
+                    }
+                    FAST_KIND_EOB => Ok(Some(LitLenToken::Eob)),
+                    FAST_KIND_LEN => Ok(Some(LitLenToken::Length {
+                        base: (entry >> FAST_VAL_SHIFT) as u16,
+                        extra_bits: ((entry >> FAST_EXTRA_SHIFT) & FAST_EXTRA_MASK) as u8,
+                    })),
+                    _ => Err(InflateError::CorruptStream),
+                };
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+    if bits.count > 0 {
+        let entry = table.fast[(bits.buf & ((LITLEN_FAST_SIZE as u64) - 1)) as usize];
+        if entry != 0 {
+            let len = (entry >> DEFAULT_LITLEN_LEN_SHIFT) as u8;
+            if bits.count >= len {
+                bits.consume(len);
+                return litlen_token_from_sym(entry & DEFAULT_LITLEN_SYM_MASK).map(Some);
+            }
+        }
+    }
+
+    match bits.decode_canonical_u16(&table.counts, &table.symbols, input)? {
+        Some(sym) => litlen_token_from_sym(sym).map(Some),
+        None => Ok(None),
+    }
+}
+
+#[inline]
+fn decode_dist_from_table(
+    table: &DistTable,
+    bits: &mut BitReader,
+    input: &mut &[u8],
+) -> Result<Option<DistToken>, InflateError> {
+    #[cfg(any(feature = "inflate-wide-lut", not(feature = "inflate-compact")))]
+    if bits.count < DIST_FAST_BITS as u8 {
+        bits.refill(input);
+    }
+
+    #[cfg(feature = "inflate-wide-lut")]
+    if bits.count > 0 {
+        let entry = table.fast[(bits.buf & ((DIST_FAST_SIZE as u64) - 1)) as usize];
+        if entry != 0 {
+            let len = (entry & FAST_BITS_MASK) as u8;
+            if bits.count >= len {
+                bits.consume(len);
+                return Ok(Some(DistToken {
+                    base: (entry >> FAST_VAL_SHIFT) as u16,
+                    extra_bits: ((entry >> FAST_EXTRA_SHIFT) & FAST_EXTRA_MASK) as u8,
+                }));
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "inflate-wide-lut"), not(feature = "inflate-compact")))]
+    if bits.count > 0 {
+        let entry = table.fast[(bits.buf & ((DIST_FAST_SIZE as u64) - 1)) as usize];
+        if entry != 0 {
+            let len = entry >> DEFAULT_DIST_LEN_SHIFT;
+            if bits.count >= len {
+                bits.consume(len);
+                return dist_token_from_sym(entry & DEFAULT_DIST_SYM_MASK).map(Some);
+            }
+        }
+    }
+
+    match bits.decode_canonical_u8(&table.counts, &table.symbols, MAX_BITS as u8, input)? {
+        Some(sym) => dist_token_from_sym(sym).map(Some),
+        None => Ok(None),
+    }
+}
+
+#[inline]
+fn copy_overlapping_in_out(out: &mut [u8], pos: usize, dist: usize, len: usize) {
+    let mut copied = dist.min(len);
+    out.copy_within(pos - dist..pos - dist + copied, pos);
+    while copied < len {
+        let step = copied.min(len - copied);
+        out.copy_within(pos..pos + step, pos + copied);
+        copied += step;
+    }
+}
+
+#[inline]
+fn copy_from_ring_buf(
+    ring: &[u8; WINDOW_SIZE],
+    ring_pos: u16,
+    dist_from_ring_end: usize,
+    dst: &mut [u8],
+) {
+    let len = dst.len();
+    let start = (usize::from(ring_pos) + WINDOW_SIZE - dist_from_ring_end) & WINDOW_MASK;
+    let first = (WINDOW_SIZE - start).min(len);
+    dst[..first].copy_from_slice(&ring[start..start + first]);
+    if len > first {
+        let rem = len - first;
+        dst[first..].copy_from_slice(&ring[..rem]);
+    }
+}
+
+#[inline]
+fn copy_in_out(out: &mut [u8], pos: usize, dist: usize, len: usize) {
+    if dist == 1 {
+        let fill_byte = out[pos - 1];
+        out[pos..pos + len].fill(fill_byte);
+    } else if dist >= len {
+        let src_start = pos - dist;
+        out.copy_within(src_start..src_start + len, pos);
+    } else {
+        copy_overlapping_in_out(out, pos, dist, len);
+    }
+}
+
 /// Bounded, allocation-free streaming 512-byte-window zlib inflater (`OD-103`).
 pub struct BoundedZlibInflater {
     phase: Phase,
     tables: BlockTables,
     ring: [u8; WINDOW_SIZE],
     ring_pos: u16,
-    bit_buf: u64,
-    bit_count: u8,
+    bits: BitReader,
     zlib_cmf: u8,
     max_window: u16,
     bfinal: bool,
     stored_rem: u16,
-    pending_len_sym: u8,
-    pending_dist_sym: u8,
+    pending_extra_bits: u8,
     pending_match_len: u16,
     pending_match_dist: u16,
     adler_s1: u16,
@@ -483,14 +992,12 @@ impl BoundedZlibInflater {
             tables: BlockTables::None,
             ring: [0u8; WINDOW_SIZE],
             ring_pos: 0,
-            bit_buf: 0,
-            bit_count: 0,
+            bits: BitReader::new(),
             zlib_cmf: 0,
             max_window: WINDOW_SIZE as u16,
             bfinal: false,
             stored_rem: 0,
-            pending_len_sym: 0,
-            pending_dist_sym: 0,
+            pending_extra_bits: 0,
             pending_match_len: 0,
             pending_match_dist: 0,
             adler_s1: 1,
@@ -503,181 +1010,37 @@ impl BoundedZlibInflater {
     }
 
     #[inline]
-    fn refill_bits(&mut self, input: &mut &[u8]) {
-        while self.bit_count <= 32 && input.len() >= 4 {
-            let word = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
-            self.bit_buf |= u64::from(word) << self.bit_count;
-            self.bit_count += 32;
-            *input = &input[4..];
-        }
-        while self.bit_count <= 56 && !input.is_empty() {
-            self.bit_buf |= u64::from(input[0]) << self.bit_count;
-            self.bit_count += 8;
-            *input = &input[1..];
-        }
-    }
-
-    #[inline]
-    fn ensure_bits(&mut self, n: u8, input: &mut &[u8]) -> bool {
-        if self.bit_count >= n {
-            return true;
-        }
-        self.refill_bits(input);
-        self.bit_count >= n
-    }
-
-    #[inline]
-    fn peek_bits(&self, n: u8) -> u16 {
-        (self.bit_buf & ((1u64 << n) - 1)) as u16
-    }
-
-    #[inline]
-    fn consume_bits(&mut self, n: u8) {
-        self.bit_buf >>= n;
-        self.bit_count -= n;
-    }
-
-    #[inline]
-    fn align_to_byte(&mut self) {
-        let drop = self.bit_count & 7;
-        if drop > 0 {
-            self.consume_bits(drop);
-        }
-    }
-
-    #[inline]
-    fn read_aligned_byte(&mut self, input: &mut &[u8]) -> Option<u8> {
-        if self.bit_count >= 8 {
-            let b = (self.bit_buf & 0xFF) as u8;
-            self.consume_bits(8);
-            Some(b)
-        } else if !input.is_empty() {
-            let b = input[0];
-            *input = &input[1..];
-            Some(b)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn decode_canonical_u16(
-        &mut self,
-        counts: &[u16; MAX_BITS + 1],
-        symbols: &[u16],
-        input: &mut &[u8],
-    ) -> Result<Option<u16>, InflateError> {
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut index = 0i32;
-        for len in 1..=(MAX_BITS as u8) {
-            if !self.ensure_bits(len, input) {
-                return Ok(None);
-            }
-            code |= ((self.bit_buf >> (len - 1)) & 1) as i32;
-            let count = i32::from(counts[usize::from(len)]);
-            if code - count < first {
-                let sym = symbols[(index + (code - first)) as usize];
-                self.consume_bits(len);
-                return Ok(Some(sym));
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        Err(InflateError::CorruptStream)
-    }
-
-    #[inline]
-    fn decode_canonical_u8(
-        &mut self,
-        counts: &[u16],
-        symbols: &[u8],
-        max_bits: u8,
-        input: &mut &[u8],
-    ) -> Result<Option<u8>, InflateError> {
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut index = 0i32;
-        for len in 1..=max_bits {
-            if !self.ensure_bits(len, input) {
-                return Ok(None);
-            }
-            code |= ((self.bit_buf >> (len - 1)) & 1) as i32;
-            let count = i32::from(counts[usize::from(len)]);
-            if code - count < first {
-                let sym = symbols[(index + (code - first)) as usize];
-                self.consume_bits(len);
-                return Ok(Some(sym));
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        Err(InflateError::CorruptStream)
-    }
-
-    #[inline]
-    fn decode_litlen(&mut self, input: &mut &[u8]) -> Result<Option<u16>, InflateError> {
-        #[cfg(not(feature = "inflate-compact"))]
-        if self.bit_count < LITLEN_FAST_BITS as u8 {
-            self.refill_bits(input);
-        }
+    fn decode_litlen(&mut self, input: &mut &[u8]) -> Result<Option<LitLenToken>, InflateError> {
         let table: &LitLenTable = match &self.tables {
             BlockTables::Fixed => &FIXED_LITLEN,
             BlockTables::Dynamic { litlen, .. } => litlen,
             _ => return Err(InflateError::CorruptStream),
         };
-        #[cfg(not(feature = "inflate-compact"))]
-        if self.bit_count > 0 {
-            let entry = table.fast[(self.bit_buf & ((LITLEN_FAST_SIZE as u64) - 1)) as usize];
-            if entry != 0 {
-                let len = (entry >> 12) as u8;
-                if self.bit_count >= len {
-                    self.consume_bits(len);
-                    return Ok(Some(entry & 0x0FFF));
-                }
-            }
-        }
-        let counts = table.counts;
-        let symbols = table.symbols;
-        self.decode_canonical_u16(&counts, &symbols, input)
+        decode_litlen_from_table(table, &mut self.bits, input)
     }
 
     #[inline]
-    fn decode_dist(&mut self, input: &mut &[u8]) -> Result<Option<u8>, InflateError> {
-        #[cfg(not(feature = "inflate-compact"))]
-        if self.bit_count < DIST_FAST_BITS as u8 {
-            self.refill_bits(input);
-        }
+    fn decode_dist(&mut self, input: &mut &[u8]) -> Result<Option<DistToken>, InflateError> {
         let table: &DistTable = match &self.tables {
             BlockTables::Fixed => &FIXED_DIST,
             BlockTables::Dynamic { dist, .. } => dist,
             _ => return Err(InflateError::CorruptStream),
         };
-        #[cfg(not(feature = "inflate-compact"))]
-        if self.bit_count > 0 {
-            let entry = table.fast[(self.bit_buf & ((DIST_FAST_SIZE as u64) - 1)) as usize];
-            if entry != 0 {
-                let len = (entry >> 8) as u8;
-                if self.bit_count >= len {
-                    self.consume_bits(len);
-                    return Ok(Some((entry & 0xFF) as u8));
-                }
-            }
-        }
-        let counts = table.counts;
-        let symbols = table.symbols;
-        self.decode_canonical_u8(&counts, &symbols, MAX_BITS as u8, input)
+        decode_dist_from_table(table, &mut self.bits, input)
     }
 
     fn update_adler(&mut self, data: &[u8]) {
         let mut s1 = u32::from(self.adler_s1);
         let mut s2 = u32::from(self.adler_s2);
         for chunk in data.chunks(ADLER_NMAX) {
-            for &b in chunk {
+            let (blocks, rem) = chunk.as_chunks::<16>();
+            for block in blocks {
+                for &b in block {
+                    s1 += u32::from(b);
+                    s2 += s1;
+                }
+            }
+            for &b in rem {
                 s1 += u32::from(b);
                 s2 += s1;
             }
@@ -709,14 +1072,7 @@ impl BoundedZlibInflater {
     }
 
     fn copy_from_ring(&self, dist_from_ring_end: usize, dst: &mut [u8]) {
-        let len = dst.len();
-        let start = (usize::from(self.ring_pos) + WINDOW_SIZE - dist_from_ring_end) & WINDOW_MASK;
-        let first = (WINDOW_SIZE - start).min(len);
-        dst[..first].copy_from_slice(&self.ring[start..start + first]);
-        if len > first {
-            let rem = len - first;
-            dst[first..].copy_from_slice(&self.ring[..rem]);
-        }
+        copy_from_ring_buf(&self.ring, self.ring_pos, dist_from_ring_end, dst);
     }
 
     fn copy_match(&mut self, out: &mut [u8], out_pos: &mut usize) -> bool {
@@ -738,26 +1094,115 @@ impl BoundedZlibInflater {
         }
 
         if left > 0 {
-            if dist == 1 {
-                let fill_byte = out[*out_pos - 1];
-                out[*out_pos..*out_pos + left].fill(fill_byte);
-                *out_pos += left;
-            } else if dist >= left {
-                let src_start = *out_pos - dist;
-                out.copy_within(src_start..src_start + left, *out_pos);
-                *out_pos += left;
-            } else {
-                let mut pos = *out_pos;
-                for _ in 0..left {
-                    out[pos] = out[pos - dist];
-                    pos += 1;
-                }
-                *out_pos = pos;
-            }
+            copy_in_out(out, *out_pos, dist, left);
+            *out_pos += left;
         }
 
         self.pending_match_len = (total - copy_len) as u16;
         self.pending_match_len == 0
+    }
+
+    #[cfg(feature = "inflate-fastloop")]
+    fn decode_fastloop(
+        &mut self,
+        input: &mut &[u8],
+        out: &mut [u8],
+        out_pos: &mut usize,
+    ) -> Result<(), InflateError> {
+        let rem_expected = self.expected.saturating_sub(self.emitted) as usize;
+        let out_limit = out.len().min(rem_expected);
+        if *out_pos + FASTLOOP_MIN_OUTPUT > out_limit {
+            return Ok(());
+        }
+
+        let (litlen_table, dist_table) = match &self.tables {
+            BlockTables::Fixed => (&FIXED_LITLEN, &FIXED_DIST),
+            BlockTables::Dynamic { litlen, dist } => (litlen, dist),
+            _ => return Err(InflateError::CorruptStream),
+        };
+
+        let mut bits = self.bits;
+        let mut pos = *out_pos;
+        let max_window = usize::from(self.max_window);
+        let emitted = self.emitted;
+        let ring = &self.ring;
+        let ring_pos = self.ring_pos;
+        let bfinal = self.bfinal;
+        let mut next_phase: Option<Phase> = None;
+
+        let res: Result<(), InflateError> = (|| {
+            while input.len() >= FASTLOOP_MIN_INPUT && pos + FASTLOOP_MIN_OUTPUT <= out_limit {
+                if bits.count < 32 {
+                    bits.refill(input);
+                }
+                let Some(token) = decode_litlen_from_table(litlen_table, &mut bits, input)? else {
+                    break;
+                };
+                match token {
+                    LitLenToken::Literal(b) => {
+                        out[pos] = b;
+                        pos += 1;
+                    }
+                    LitLenToken::Eob => {
+                        if bfinal {
+                            bits.align_to_byte();
+                            next_phase = Some(Phase::Trailer);
+                        } else {
+                            next_phase = Some(Phase::BlockHeader);
+                        }
+                        break;
+                    }
+                    LitLenToken::Length { base, extra_bits } => {
+                        let add = bits.peek(extra_bits);
+                        bits.consume(extra_bits);
+                        let match_len = usize::from(base) + usize::from(add);
+
+                        if bits.count < 32 {
+                            bits.refill(input);
+                        }
+                        let Some(d_tok) = decode_dist_from_table(dist_table, &mut bits, input)?
+                        else {
+                            return Err(InflateError::CorruptStream);
+                        };
+                        let d_add = bits.peek(d_tok.extra_bits);
+                        bits.consume(d_tok.extra_bits);
+                        let dist = usize::from(d_tok.base) + usize::from(d_add);
+                        if dist == 0 || dist > max_window {
+                            return Err(InflateError::CorruptStream);
+                        }
+                        if pos < max_window && (emitted + pos as u32) < dist as u32 {
+                            return Err(InflateError::CorruptStream);
+                        }
+
+                        if dist > pos {
+                            let ring_back = dist - pos;
+                            let from_ring = match_len.min(ring_back);
+                            copy_from_ring_buf(
+                                ring,
+                                ring_pos,
+                                ring_back,
+                                &mut out[pos..pos + from_ring],
+                            );
+                            let rem = match_len - from_ring;
+                            if rem > 0 {
+                                copy_in_out(out, pos + from_ring, dist, rem);
+                            }
+                        } else {
+                            copy_in_out(out, pos, dist, match_len);
+                        }
+                        pos += match_len;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        self.bits = bits;
+        *out_pos = pos;
+        if let Some(p) = next_phase {
+            self.phase = p;
+        }
+        res
     }
 
     fn commit_output(&mut self, written: &[u8]) {
@@ -777,7 +1222,7 @@ impl BoundedZlibInflater {
         if self.phase == Phase::Uninitialized {
             return Err(InflateError::CorruptStream);
         }
-        if out.is_empty() {
+        if out.is_empty() && self.emitted < self.expected {
             return Err(InflateError::OutputOverflow);
         }
 
@@ -789,7 +1234,7 @@ impl BoundedZlibInflater {
                 match self.phase {
                     Phase::Uninitialized => return Err(InflateError::CorruptStream),
                     Phase::ZlibCmf => {
-                        let Some(cmf) = self.read_aligned_byte(&mut input) else {
+                        let Some(cmf) = self.bits.read_aligned_byte(&mut input) else {
                             break;
                         };
                         let cm = cmf & 0x0F;
@@ -802,7 +1247,7 @@ impl BoundedZlibInflater {
                         self.phase = Phase::ZlibFlg;
                     }
                     Phase::ZlibFlg => {
-                        let Some(flg) = self.read_aligned_byte(&mut input) else {
+                        let Some(flg) = self.bits.read_aligned_byte(&mut input) else {
                             break;
                         };
                         if (flg & ZLIB_FDICT_MASK) != 0 {
@@ -815,16 +1260,16 @@ impl BoundedZlibInflater {
                         self.phase = Phase::BlockHeader;
                     }
                     Phase::BlockHeader => {
-                        if !self.ensure_bits(3, &mut input) {
+                        if !self.bits.ensure(3, &mut input) {
                             break;
                         }
-                        let hdr = self.peek_bits(3);
-                        self.consume_bits(3);
+                        let hdr = self.bits.peek(3);
+                        self.bits.consume(3);
                         self.bfinal = (hdr & 1) != 0;
                         let btype = ((hdr >> 1) & 3) as u8;
                         match btype {
                             BTYPE_STORED => {
-                                self.align_to_byte();
+                                self.bits.align_to_byte();
                                 self.phase = Phase::StoredHeader;
                             }
                             BTYPE_FIXED => {
@@ -838,18 +1283,13 @@ impl BoundedZlibInflater {
                         }
                     }
                     Phase::StoredHeader => {
-                        if self.bit_count < 32 {
-                            self.refill_bits(&mut input);
-                            if self.bit_count < 32 {
-                                break;
-                            }
+                        if !self.bits.ensure(32, &mut input) {
+                            break;
                         }
-                        let b0 = self.read_aligned_byte(&mut input).unwrap_or(0);
-                        let b1 = self.read_aligned_byte(&mut input).unwrap_or(0);
-                        let b2 = self.read_aligned_byte(&mut input).unwrap_or(0);
-                        let b3 = self.read_aligned_byte(&mut input).unwrap_or(0);
-                        let len = u16::from_le_bytes([b0, b1]);
-                        let nlen = u16::from_le_bytes([b2, b3]);
+                        let len = self.bits.peek(16);
+                        self.bits.consume(16);
+                        let nlen = self.bits.peek(16);
+                        self.bits.consume(16);
                         if len != !nlen {
                             return Err(InflateError::CorruptStream);
                         }
@@ -873,8 +1313,8 @@ impl BoundedZlibInflater {
                         }
                     }
                     Phase::StoredData => {
-                        while self.stored_rem > 0 && out_pos < out.len() && self.bit_count >= 8 {
-                            if let Some(b) = self.read_aligned_byte(&mut input) {
+                        while self.stored_rem > 0 && out_pos < out.len() && self.bits.count >= 8 {
+                            if let Some(b) = self.bits.read_aligned_byte(&mut input) {
                                 out[out_pos] = b;
                                 out_pos += 1;
                                 self.stored_rem -= 1;
@@ -899,16 +1339,17 @@ impl BoundedZlibInflater {
                         }
                     }
                     Phase::DynHeaderCounts => {
-                        if !self.ensure_bits(14, &mut input) {
+                        if !self.bits.ensure(14, &mut input) {
                             break;
                         }
-                        let hlit = self.peek_bits(5) + 257;
-                        self.consume_bits(5);
-                        let hdist = (self.peek_bits(5) + 1) as u8;
-                        self.consume_bits(5);
-                        let hclen = (self.peek_bits(4) + 4) as u8;
-                        self.consume_bits(4);
-                        if hlit > 286 || hdist > 32 {
+                        let hlit = self.bits.peek(5) + 257;
+                        self.bits.consume(5);
+                        let hdist = (self.bits.peek(5) + 1) as u8;
+                        self.bits.consume(5);
+                        let hclen = (self.bits.peek(4) + 4) as u8;
+                        self.bits.consume(4);
+                        if usize::from(hlit) > NUM_LITLEN_SYMS || usize::from(hdist) > NUM_DIST_SYMS
+                        {
                             return Err(InflateError::CorruptStream);
                         }
                         self.tables = BlockTables::DynamicHeader {
@@ -939,27 +1380,11 @@ impl BoundedZlibInflater {
                             return Err(InflateError::CorruptStream);
                         };
                         while *cl_idx < *hclen {
-                            if self.bit_count < 3 {
-                                while self.bit_count <= 32 && input.len() >= 4 {
-                                    let w = u32::from_le_bytes([
-                                        input[0], input[1], input[2], input[3],
-                                    ]);
-                                    self.bit_buf |= u64::from(w) << self.bit_count;
-                                    self.bit_count += 32;
-                                    input = &input[4..];
-                                }
-                                while self.bit_count <= 56 && !input.is_empty() {
-                                    self.bit_buf |= u64::from(input[0]) << self.bit_count;
-                                    self.bit_count += 8;
-                                    input = &input[1..];
-                                }
-                                if self.bit_count < 3 {
-                                    break;
-                                }
+                            if !self.bits.ensure(3, &mut input) {
+                                break;
                             }
-                            let val = (self.bit_buf & 7) as u8;
-                            self.bit_buf >>= 3;
-                            self.bit_count -= 3;
+                            let val = self.bits.peek(3) as u8;
+                            self.bits.consume(3);
                             cl_lengths[CL_ORDER[usize::from(*cl_idx)]] = val;
                             *cl_idx += 1;
                         }
@@ -989,7 +1414,7 @@ impl BoundedZlibInflater {
                             if len_idx >= total_lens {
                                 break;
                             }
-                            let Some(sym) = self.decode_canonical_u8(
+                            let Some(sym) = self.bits.decode_canonical_u8(
                                 &cl_table.counts,
                                 &cl_table.symbols,
                                 MAX_CL_BITS as u8,
@@ -1033,24 +1458,18 @@ impl BoundedZlibInflater {
                             } => (*hlit, *hdist, *lengths),
                             _ => return Err(InflateError::CorruptStream),
                         };
-                        let mut litlen = LitLenTable {
-                            counts: [0u16; MAX_BITS + 1],
-                            symbols: [0u16; NUM_LITLEN_SYMS],
-                            #[cfg(not(feature = "inflate-compact"))]
-                            fast: [0u16; LITLEN_FAST_SIZE],
+                        self.tables = BlockTables::Dynamic {
+                            litlen: LitLenTable::empty(),
+                            dist: DistTable::empty(),
                         };
-                        let mut dist = DistTable {
-                            counts: [0u16; MAX_BITS + 1],
-                            symbols: [0u8; NUM_DIST_SYMS],
-                            #[cfg(not(feature = "inflate-compact"))]
-                            fast: [0u16; DIST_FAST_SIZE],
+                        let BlockTables::Dynamic { litlen, dist } = &mut self.tables else {
+                            return Err(InflateError::CorruptStream);
                         };
-                        build_litlen_table(&lengths[..usize::from(hlit)], &mut litlen)?;
+                        build_litlen_table(&lengths[..usize::from(hlit)], litlen)?;
                         build_dist_table(
                             &lengths[usize::from(hlit)..usize::from(hlit) + usize::from(hdist)],
-                            &mut dist,
+                            dist,
                         )?;
-                        self.tables = BlockTables::Dynamic { litlen, dist };
                         self.phase = Phase::DecodeLitLen;
                     }
                     Phase::DynTreeRepeatExtra => {
@@ -1069,11 +1488,11 @@ impl BoundedZlibInflater {
                             18 => (7u8, 11u16),
                             _ => return Err(InflateError::CorruptStream),
                         };
-                        if !self.ensure_bits(extra_bits, &mut input) {
+                        if !self.bits.ensure(extra_bits, &mut input) {
                             break;
                         }
-                        let rep = base_rep + self.peek_bits(extra_bits);
-                        self.consume_bits(extra_bits);
+                        let rep = base_rep + self.bits.peek(extra_bits);
+                        self.bits.consume(extra_bits);
                         let total_lens = hlit + u16::from(hdist);
                         let BlockTables::DynamicHeader {
                             lengths, len_idx, ..
@@ -1098,77 +1517,89 @@ impl BoundedZlibInflater {
                         self.phase = Phase::DynTreeLengths;
                     }
                     Phase::DecodeLitLen => {
-                        if out_pos >= out.len() {
+                        #[cfg(feature = "inflate-fastloop")]
+                        if input.len() >= FASTLOOP_MIN_INPUT
+                            && out_pos + FASTLOOP_MIN_OUTPUT
+                                <= out
+                                    .len()
+                                    .min(self.expected.saturating_sub(self.emitted) as usize)
+                        {
+                            self.decode_fastloop(&mut input, out, &mut out_pos)?;
+                            continue;
+                        }
+                        if out_pos >= out.len()
+                            && self.emitted.saturating_add(out_pos as u32) < self.expected
+                        {
                             break;
                         }
-                        let Some(sym) = self.decode_litlen(&mut input)? else {
+                        let Some(token) = self.decode_litlen(&mut input)? else {
                             break;
                         };
-                        if sym < EOB_SYMBOL {
-                            let next_total = self
-                                .emitted
-                                .checked_add(out_pos as u32)
-                                .and_then(|v| v.checked_add(1))
-                                .ok_or(InflateError::OutputOverflow)?;
-                            if next_total > self.expected {
-                                return Err(InflateError::OutputOverflow);
+                        match token {
+                            LitLenToken::Literal(b) => {
+                                let next_total = self
+                                    .emitted
+                                    .checked_add(out_pos as u32)
+                                    .and_then(|v| v.checked_add(1))
+                                    .ok_or(InflateError::OutputOverflow)?;
+                                if next_total > self.expected {
+                                    return Err(InflateError::OutputOverflow);
+                                }
+                                out[out_pos] = b;
+                                out_pos += 1;
                             }
-                            out[out_pos] = sym as u8;
-                            out_pos += 1;
-                        } else if sym == EOB_SYMBOL {
-                            if self.bfinal {
-                                self.align_to_byte();
-                                self.phase = Phase::Trailer;
-                            } else {
-                                self.phase = Phase::BlockHeader;
+                            LitLenToken::Eob => {
+                                if self.bfinal {
+                                    self.bits.align_to_byte();
+                                    self.phase = Phase::Trailer;
+                                } else {
+                                    self.phase = Phase::BlockHeader;
+                                }
                             }
-                        } else if sym <= 285 {
-                            self.pending_len_sym = (sym - 257) as u8;
-                            self.phase = Phase::DecodeLenExtra;
-                        } else {
-                            return Err(InflateError::CorruptStream);
+                            LitLenToken::Length { base, extra_bits } => {
+                                self.pending_match_len = base;
+                                self.pending_extra_bits = extra_bits;
+                                self.phase = Phase::DecodeLenExtra;
+                            }
                         }
                     }
                     Phase::DecodeLenExtra => {
-                        let idx = usize::from(self.pending_len_sym);
-                        let extra = LEN_EXTRA[idx];
-                        if extra > 0 && !self.ensure_bits(extra, &mut input) {
+                        let extra = self.pending_extra_bits;
+                        if extra > 0 && !self.bits.ensure(extra, &mut input) {
                             break;
                         }
                         let add = if extra > 0 {
-                            let v = self.peek_bits(extra);
-                            self.consume_bits(extra);
+                            let v = self.bits.peek(extra);
+                            self.bits.consume(extra);
                             v
                         } else {
                             0
                         };
-                        self.pending_match_len = LEN_BASE[idx] + add;
+                        self.pending_match_len += add;
                         self.phase = Phase::DecodeDist;
                     }
                     Phase::DecodeDist => {
-                        let Some(dist_sym) = self.decode_dist(&mut input)? else {
+                        let Some(token) = self.decode_dist(&mut input)? else {
                             break;
                         };
-                        if usize::from(dist_sym) >= DIST_BASE.len() {
-                            return Err(InflateError::CorruptStream);
-                        }
-                        self.pending_dist_sym = dist_sym;
+                        self.pending_match_dist = token.base;
+                        self.pending_extra_bits = token.extra_bits;
                         self.phase = Phase::DecodeDistExtra;
                     }
                     Phase::DecodeDistExtra => {
-                        let idx = usize::from(self.pending_dist_sym);
-                        let extra = DIST_EXTRA[idx];
-                        if extra > 0 && !self.ensure_bits(extra, &mut input) {
+                        let extra = self.pending_extra_bits;
+                        if extra > 0 && !self.bits.ensure(extra, &mut input) {
                             break;
                         }
                         let add = if extra > 0 {
-                            let v = self.peek_bits(extra);
-                            self.consume_bits(extra);
+                            let v = self.bits.peek(extra);
+                            self.bits.consume(extra);
                             v
                         } else {
                             0
                         };
-                        let dist = DIST_BASE[idx]
+                        let dist = self
+                            .pending_match_dist
                             .checked_add(add)
                             .ok_or(InflateError::CorruptStream)?;
                         let produced_so_far = self
@@ -1197,7 +1628,7 @@ impl BoundedZlibInflater {
                     }
                     Phase::Trailer => {
                         while self.trailer_len < 4 {
-                            let Some(b) = self.read_aligned_byte(&mut input) else {
+                            let Some(b) = self.bits.read_aligned_byte(&mut input) else {
                                 break;
                             };
                             self.trailer_buf[usize::from(self.trailer_len)] = b;
@@ -1206,7 +1637,7 @@ impl BoundedZlibInflater {
                         if self.trailer_len < 4 {
                             break;
                         }
-                        if self.bit_count > 0 || !input.is_empty() {
+                        if self.bits.count > 0 || !input.is_empty() {
                             return Err(InflateError::CorruptStream);
                         }
                         // Commit any pending output produced in this call before verifying Adler-32.
@@ -1231,10 +1662,13 @@ impl BoundedZlibInflater {
             Ok(())
         })();
 
+        if step_result.is_err() {
+            self.phase = Phase::Uninitialized;
+            step_result?;
+        }
         if self.phase != Phase::Finished {
             self.commit_output(&out[..out_pos]);
         }
-        step_result?;
 
         let consumed = compressed.len() - input.len();
         Ok(InflateChunkResult {
@@ -1336,14 +1770,12 @@ impl DirectInflater for BoundedZlibInflater {
         self.phase = Phase::Uninitialized;
         self.tables = BlockTables::None;
         self.ring_pos = 0;
-        self.bit_buf = 0;
-        self.bit_count = 0;
+        self.bits = BitReader::new();
         self.zlib_cmf = 0;
         self.max_window = WINDOW_SIZE as u16;
         self.bfinal = false;
         self.stored_rem = 0;
-        self.pending_len_sym = 0;
-        self.pending_dist_sym = 0;
+        self.pending_extra_bits = 0;
         self.pending_match_len = 0;
         self.pending_match_dist = 0;
         self.adler_s1 = 1;

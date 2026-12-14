@@ -8,6 +8,8 @@ default = []
 zlib-rs = ["dep:zlib-rs"]
 bounded-inflate = []
 inflate-compact = ["bounded-inflate", "od-proto/inflate-compact"]
+inflate-fastloop = ["bounded-inflate", "od-proto/inflate-fastloop"]
+inflate-wide-lut = ["bounded-inflate", "od-proto/inflate-wide-lut"]
 epd = ["dep:embedded-hal", "dep:embedded-hal-async", "dep:embassy-time"]
 
 [dependencies]

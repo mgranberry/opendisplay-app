@@ -130,9 +130,11 @@ fn inflate_all_chunked(
 #[test]
 fn inflater_size_within_budget() {
     let sz = size_of::<BoundedZlibInflater>();
-    #[cfg(feature = "inflate-compact")]
+    #[cfg(feature = "inflate-wide-lut")]
+    assert!(sz <= 7168, "wide-lut size {sz} > 7168");
+    #[cfg(all(feature = "inflate-compact", not(feature = "inflate-wide-lut")))]
     assert!(sz <= 1600, "compact size {sz} > 1600");
-    #[cfg(not(feature = "inflate-compact"))]
+    #[cfg(all(not(feature = "inflate-compact"), not(feature = "inflate-wide-lut")))]
     assert!(sz <= 2560, "balanced size {sz} > 2560");
 }
 
@@ -420,4 +422,153 @@ fn negative_cases_bad_nlen_btype3_adler_trailing_overflow_and_abort_restart() {
     let step = inf.push_chunk(&clean, &mut out).unwrap();
     assert_eq!(&out[..step.produced], b"clean");
     assert_eq!(inf.finish_chunk(&mut out).unwrap(), 0);
+}
+
+#[test]
+fn single_symbol_len_gt_1_and_incomplete_two_symbol_rejected() {
+    // Single-symbol litlen tree with EOB=256 at code length 2 (code 00).
+    let mut w = BitWriter::new(0x18);
+    w.write_bits_lsb(1, 1); // bfinal
+    w.write_bits_lsb(2, 2); // dynamic
+    w.write_bits_lsb(0, 5); // HLIT = 257
+    w.write_bits_lsb(0, 5); // HDIST = 1
+    w.write_bits_lsb(15, 4); // HCLEN = 19
+
+    // CL lengths: sym 18 -> 1 (code 0), sym 0 -> 2 (code 10), sym 2 -> 2 (code 11).
+    let cl_lens = [2u8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    for &idx in &[
+        16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ] {
+        w.write_bits_lsb(u32::from(cl_lens[idx]), 3);
+    }
+    // 256 zeros: 138 + 118
+    w.write_bits_msb(0, 1);
+    w.write_bits_lsb(127, 7);
+    w.write_bits_msb(0, 1);
+    w.write_bits_lsb(107, 7);
+    // sym 256 len=2 (cl sym 2, code 11)
+    w.write_bits_msb(0b11, 2);
+    // dist 0 len=0 (cl sym 0, code 10)
+    w.write_bits_msb(0b10, 2);
+    // EOB (code 00, 2 bits)
+    w.write_bits_msb(0b00, 2);
+    let ok_stream = w.finish(&[]);
+    assert!(inflate_all_chunked(&ok_stream, 0, 1, 8).unwrap().is_empty());
+
+    // Incomplete 2-symbol litlen tree (sym 65 len=2, sym 256 len=2) must still be rejected.
+    let mut w_bad = BitWriter::new(0x18);
+    w_bad.write_bits_lsb(1, 1);
+    w_bad.write_bits_lsb(2, 2);
+    w_bad.write_bits_lsb(0, 5);
+    w_bad.write_bits_lsb(0, 5);
+    w_bad.write_bits_lsb(15, 4);
+    for &idx in &[
+        16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ] {
+        w_bad.write_bits_lsb(u32::from(cl_lens[idx]), 3);
+    }
+    // 65 zeros (sym 18 + 54), sym 65 len=2, 190 zeros (138 + 52), sym 256 len=2, dist 0 len=0
+    w_bad.write_bits_msb(0, 1);
+    w_bad.write_bits_lsb(54, 7);
+    w_bad.write_bits_msb(0b11, 2);
+    w_bad.write_bits_msb(0, 1);
+    w_bad.write_bits_lsb(127, 7);
+    w_bad.write_bits_msb(0, 1);
+    w_bad.write_bits_lsb(41, 7);
+    w_bad.write_bits_msb(0b11, 2);
+    w_bad.write_bits_msb(0b10, 2);
+    w_bad.write_bits_msb(0b01, 2); // EOB
+    let bad_stream = w_bad.finish(&[]);
+    assert_eq!(
+        inflate_all_chunked(&bad_stream, 0, 8, 8),
+        Err(InflateError::CorruptStream)
+    );
+}
+
+#[test]
+fn hlit_288_with_unused_dummy_lengths_and_illegal_286_emit() {
+    let mut w = BitWriter::new(0x18);
+    w.write_bits_lsb(1, 1); // bfinal
+    w.write_bits_lsb(2, 2); // dynamic
+    w.write_bits_lsb(31, 5); // HLIT = 257 + 31 = 288
+    w.write_bits_lsb(0, 5); // HDIST = 1
+    w.write_bits_lsb(15, 4); // HCLEN = 19
+
+    // CL lengths: 18->1 (0), 0->2 (10), 1->3 (110), 2->3 (111)
+    let mut cl_lens = [0u8; 19];
+    cl_lens[18] = 1;
+    cl_lens[0] = 2;
+    cl_lens[1] = 3;
+    cl_lens[2] = 3;
+    for &idx in &[
+        16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ] {
+        w.write_bits_lsb(u32::from(cl_lens[idx]), 3);
+    }
+    // 256 zeros (138 + 118)
+    w.write_bits_msb(0, 1);
+    w.write_bits_lsb(127, 7);
+    w.write_bits_msb(0, 1);
+    w.write_bits_lsb(107, 7);
+    // sym 256 len=1 (cl sym 1: 110)
+    w.write_bits_msb(0b110, 3);
+    // 29 zeros for 257..=285 (sym 18 + 18)
+    w.write_bits_msb(0, 1);
+    w.write_bits_lsb(18, 7);
+    // sym 286 len=2, sym 287 len=2 (cl sym 2: 111)
+    w.write_bits_msb(0b111, 3);
+    w.write_bits_msb(0b111, 3);
+    // dist 0 len=0 (cl sym 0: 10)
+    w.write_bits_msb(0b10, 2);
+    // EOB (sym 256, code 0, 1 bit)
+    w.write_bits_msb(0, 1);
+    let stream = w.finish(&[]);
+    assert!(inflate_all_chunked(&stream, 0, 4, 8).unwrap().is_empty());
+
+    // Fixed block actually emitting illegal symbol 286 must still fail.
+    let mut w_bad = BitWriter::new(0x18);
+    w_bad.write_bits_lsb(1, 1);
+    w_bad.write_bits_lsb(1, 2);
+    w_bad.write_fixed_literal(286);
+    w_bad.write_fixed_literal(256);
+    let bad = w_bad.finish(&[]);
+    assert_eq!(
+        inflate_all_chunked(&bad, 0, 8, 8),
+        Err(InflateError::CorruptStream)
+    );
+}
+
+#[test]
+fn empty_stream_with_zero_len_output_slice_and_fail_closed_after_error() {
+    // 0-byte fixed zlib stream with &mut [] output buffer.
+    let mut w = BitWriter::new(0x18);
+    w.write_bits_lsb(1, 1);
+    w.write_bits_lsb(1, 2);
+    w.write_fixed_literal(256);
+    let empty_stream = w.finish(&[]);
+
+    let mut inf = BoundedZlibInflater::new();
+    inf.begin(0).unwrap();
+    let step = inf.push_chunk(&empty_stream, &mut []).unwrap();
+    assert_eq!(step.consumed, empty_stream.len());
+    assert_eq!(step.produced, 0);
+    assert_eq!(inf.finish_chunk(&mut []).unwrap(), 0);
+
+    // After a CorruptStream error, further push_chunk/finish_chunk without begin/reset stay failed.
+    let mut bad = BitWriter::new(0x18);
+    bad.write_bits_lsb(1, 1);
+    bad.write_bits_lsb(3, 2);
+    let bad_stream = bad.finish(&[]);
+
+    let mut out = [0u8; 8];
+    inf.begin(0).unwrap();
+    assert_eq!(
+        inf.push_chunk(&bad_stream, &mut out),
+        Err(InflateError::CorruptStream)
+    );
+    assert_eq!(
+        inf.push_chunk(&[], &mut out),
+        Err(InflateError::CorruptStream)
+    );
+    assert_eq!(inf.finish_chunk(&mut out), Err(InflateError::CorruptStream));
 }

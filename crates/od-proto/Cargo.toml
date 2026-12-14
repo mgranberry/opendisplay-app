@@ -6,6 +6,8 @@ edition.workspace = true
 [features]
 default = []
 inflate-compact = []
+inflate-fastloop = []
+inflate-wide-lut = []
 
 [lints.rust]
 unsafe_code = "forbid"

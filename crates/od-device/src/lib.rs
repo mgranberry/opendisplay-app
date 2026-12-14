@@ -1176,13 +1176,21 @@ mod tests {
         assert!(core::mem::size_of_val(&device) < 256);
         #[cfg(all(
             feature = "bounded-inflate",
+            feature = "inflate-wide-lut",
+            not(feature = "zlib-rs")
+        ))]
+        assert!(core::mem::size_of_val(&device) <= 7168);
+        #[cfg(all(
+            feature = "bounded-inflate",
             feature = "inflate-compact",
+            not(feature = "inflate-wide-lut"),
             not(feature = "zlib-rs")
         ))]
         assert!(core::mem::size_of_val(&device) <= 1600);
         #[cfg(all(
             feature = "bounded-inflate",
             not(feature = "inflate-compact"),
+            not(feature = "inflate-wide-lut"),
             not(feature = "zlib-rs")
         ))]
         assert!(core::mem::size_of_val(&device) <= 2560);
