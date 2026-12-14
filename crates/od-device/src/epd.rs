@@ -15,6 +15,38 @@ pub const WRITE_STAGE_LEN: usize = 4096;
 const DIRECT_WRITE_MIN_LEN: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedWritePlan {
+    flush_staged_first: bool,
+    write_packed_direct: bool,
+}
+
+fn plan_staged_write(
+    stage_len: usize,
+    stage_cap: usize,
+    direct_min: usize,
+    packed_len: usize,
+) -> StagedWritePlan {
+    if packed_len == 0 {
+        return StagedWritePlan {
+            flush_staged_first: false,
+            write_packed_direct: false,
+        };
+    }
+    let direct_threshold = direct_min.min(stage_cap);
+    if stage_cap == 0 || packed_len >= direct_threshold {
+        return StagedWritePlan {
+            // Preserve strict FIFO byte order: flush any staged prefix before bypassing stage.
+            flush_staged_first: stage_len > 0,
+            write_packed_direct: true,
+        };
+    }
+    StagedWritePlan {
+        flush_staged_first: stage_len.saturating_add(packed_len) > stage_cap,
+        write_packed_direct: false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EpdError<S, P> {
     Spi(S),
     Pin(P),
@@ -172,18 +204,20 @@ where
     }
 
     async fn write_chunk(&mut self, _offset: usize, packed: &[u8]) -> Result<(), Self::Error> {
-        if packed.is_empty() {
-            return Ok(());
-        }
-        let cap = self.stage.len();
-        let direct_min = DIRECT_WRITE_MIN_LEN.min(cap);
-        if cap == 0 || packed.len() >= direct_min {
-            // Preserve strict FIFO byte order: flush any staged prefix before bypassing stage.
+        let plan = plan_staged_write(
+            self.stage_len,
+            self.stage.len(),
+            DIRECT_WRITE_MIN_LEN,
+            packed.len(),
+        );
+        if plan.flush_staged_first {
             self.flush_stage().await?;
+        }
+        if plan.write_packed_direct {
             return self.send_data(packed).await;
         }
-        if self.stage_len + packed.len() > cap {
-            self.flush_stage().await?;
+        if packed.is_empty() {
+            return Ok(());
         }
         let end = self.stage_len + packed.len();
         self.stage[self.stage_len..end].copy_from_slice(packed);
@@ -471,5 +505,90 @@ mod tests {
         expected.extend_from_slice(&[0x22; 1500]);
         expected.extend_from_slice(&[0x33; 300]);
         assert_eq!(got, expected);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn staged_write_inductive_fifo_and_bounds() {
+        let stage_cap: usize = kani::any();
+        kani::assume(stage_cap <= 8);
+        let direct_min: usize = kani::any();
+        kani::assume(direct_min <= 8);
+        let old_stage_len: usize = kani::any();
+        kani::assume(old_stage_len <= stage_cap);
+        let packed_len: usize = kani::any();
+        kani::assume(packed_len <= 8);
+
+        let old_stage: [u8; 8] = kani::any();
+        let packed: [u8; 8] = kani::any();
+
+        let mut stage = old_stage;
+        let mut stage_len = old_stage_len;
+        let mut emitted = [0u8; 16];
+        let mut emitted_len = 0usize;
+
+        let plan = plan_staged_write(stage_len, stage_cap, direct_min, packed_len);
+        if stage_len > 0 && packed_len > 0 && packed_len >= direct_min.min(stage_cap) {
+            assert!(plan.flush_staged_first);
+        }
+
+        if plan.flush_staged_first {
+            emitted[emitted_len..emitted_len + stage_len].copy_from_slice(&stage[..stage_len]);
+            emitted_len += stage_len;
+            stage_len = 0;
+        }
+        if plan.write_packed_direct {
+            emitted[emitted_len..emitted_len + packed_len].copy_from_slice(&packed[..packed_len]);
+            emitted_len += packed_len;
+        } else if packed_len > 0 {
+            let end = stage_len + packed_len;
+            assert!(end <= stage_cap);
+            stage[stage_len..end].copy_from_slice(&packed[..packed_len]);
+            stage_len = end;
+        }
+
+        assert!(stage_len <= stage_cap);
+        assert_eq!(emitted_len + stage_len, old_stage_len + packed_len);
+
+        // Verify emitted ++ stage == old_stage ++ packed byte-for-byte.
+        let mut combined = [0u8; 16];
+        combined[..emitted_len].copy_from_slice(&emitted[..emitted_len]);
+        combined[emitted_len..emitted_len + stage_len].copy_from_slice(&stage[..stage_len]);
+
+        let mut expected = [0u8; 16];
+        expected[..old_stage_len].copy_from_slice(&old_stage[..old_stage_len]);
+        expected[old_stage_len..old_stage_len + packed_len].copy_from_slice(&packed[..packed_len]);
+
+        let mut idx = 0usize;
+        while idx < old_stage_len + packed_len {
+            assert_eq!(combined[idx], expected[idx]);
+            idx += 1;
+        }
+    }
+
+    #[kani::proof]
+    fn staged_write_production_constants_no_overflow() {
+        let stage_len: usize = kani::any();
+        kani::assume(stage_len <= WRITE_STAGE_LEN);
+        let packed_len: usize = kani::any();
+        kani::assume(packed_len <= 8192);
+
+        let plan = plan_staged_write(stage_len, WRITE_STAGE_LEN, DIRECT_WRITE_MIN_LEN, packed_len);
+        if plan.write_packed_direct {
+            if stage_len > 0 {
+                assert!(plan.flush_staged_first);
+            }
+        } else if packed_len > 0 {
+            let base = if plan.flush_staged_first {
+                0
+            } else {
+                stage_len
+            };
+            assert!(base + packed_len <= WRITE_STAGE_LEN);
+        }
     }
 }

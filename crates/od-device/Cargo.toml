@@ -24,3 +24,6 @@ embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 
 [lib]
 path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
