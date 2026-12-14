@@ -89,6 +89,7 @@ void main() {
       ctrl.setDisplayTarget(width: 16, height: 8, colorSchemeWire: 0);
       await ctrl.initialize();
       await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(driver.clearCalls, 0);
       expect(ctrl.preview, isNotNull);
       expect(ctrl.preview!.width, 16);
       expect(ctrl.preview!.height, 8);
@@ -170,5 +171,17 @@ void main() {
     skip: libPath == null
         ? 'Run `cargo build -p od-bridge` to enable live OD-51 preview FFI test'
         : false,
+  );
+
+  test(
+    'OD-51 initialize clears leftover transient cache when no initial share exists',
+    () async {
+      final driver = _FakeIntakeDriver();
+      final ctrl = ImageIntakeController(driver: driver);
+      await ctrl.initialize();
+      expect(driver.clearCalls, 1);
+      ctrl.dispose();
+      await driver.dispose();
+    },
   );
 }

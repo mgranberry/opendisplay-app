@@ -252,6 +252,8 @@ class ImageIntakeController extends ChangeNotifier {
     final initial = await _driver.getInitialSharedBatch();
     if (!_disposed && initial != null) {
       await _applyBatch(initial);
+    } else if (!_disposed) {
+      await _driver.clearTransientIntakeCache();
     }
   }
 

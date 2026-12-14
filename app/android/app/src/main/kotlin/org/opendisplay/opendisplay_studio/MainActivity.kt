@@ -231,6 +231,8 @@ class MainActivity : FlutterActivity() {
             }
             if (!baseDir.exists()) {
                 baseDir.mkdirs()
+            } else if (retention != "playlist") {
+                baseDir.listFiles()?.forEach { it.deleteRecursively() }
             }
 
             val items = ArrayList<Map<String, Any?>>(uris.size)
