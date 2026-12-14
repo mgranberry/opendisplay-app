@@ -4,7 +4,7 @@
 
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_time::{with_timeout, Duration, Instant, Timer};
@@ -444,14 +444,15 @@ async fn run_with_sink_impl<
             };
             #[cfg(feature = "bonding")]
             let _ = connection.raw().set_bondable(true);
+            let link_info = Cell::new(LinkInfo::default());
             serve_client::<_, _, FRAME>(
-                connection,
+                &connection,
                 &server.display.command,
                 config,
                 &device,
                 &mut sink,
                 &mut persistence,
-                LinkInfo::default(),
+                &link_info,
             )
             .await;
         }
@@ -524,56 +525,21 @@ async fn run_with_sink_tuned<
             };
             #[cfg(feature = "bonding")]
             let _ = connection.raw().set_bondable(true);
-            let conn_params = RequestedConnParams {
-                min_connection_interval: Duration::from_micros(7500),
-                max_connection_interval: Duration::from_micros(11250),
-                max_latency: 0,
-                min_event_length: Duration::from_micros(7500),
-                max_event_length: Duration::from_micros(7500),
-                supervision_timeout: Duration::from_secs(4),
-            };
-            let _ = with_timeout(
-                Duration::from_millis(300),
-                connection
-                    .raw()
-                    .update_connection_params(&stack, &conn_params),
-            )
-            .await;
-            let _ = with_timeout(
-                Duration::from_millis(300),
-                connection.raw().update_data_length(&stack, 251, 2120),
-            )
-            .await;
-            let mut link_info = LinkInfo::default();
-            if let Ok(Ok(rssi)) =
-                with_timeout(Duration::from_millis(200), connection.raw().rssi(&stack)).await
-            {
-                link_info.rssi_dbm = rssi;
-            }
-            if link_info.rssi_dbm == 0 || link_info.rssi_dbm >= PHY_2M_MIN_RSSI_DBM {
-                let _ = with_timeout(
-                    Duration::from_millis(300),
-                    connection.raw().set_phy(&stack, PhyKind::Le2M),
-                )
-                .await;
-            }
-            if let Ok(Ok((tx, rx))) = with_timeout(
-                Duration::from_millis(200),
-                connection.raw().read_phy(&stack),
-            )
-            .await
-            {
-                link_info.tx_phy = phy_to_mbps(tx);
-                link_info.rx_phy = phy_to_mbps(rx);
-            }
-            serve_client::<_, _, FRAME>(
-                connection,
-                &server.display.command,
-                config,
-                &device,
-                &mut sink,
-                &mut persistence,
-                link_info,
+            let link_info = Cell::new(LinkInfo::default());
+            let _ = select(
+                serve_client::<_, _, FRAME>(
+                    &connection,
+                    &server.display.command,
+                    config,
+                    &device,
+                    &mut sink,
+                    &mut persistence,
+                    &link_info,
+                ),
+                async {
+                    tune_link(connection.raw(), &stack, &link_info).await;
+                    core::future::pending::<()>().await;
+                },
             )
             .await;
         }
@@ -581,16 +547,68 @@ async fn run_with_sink_tuned<
     .await;
 }
 
+async fn tune_link<C: LinkController>(
+    conn: &trouble_host::connection::Connection<'_, DefaultPacketPool>,
+    stack: &Stack<'_, C, DefaultPacketPool>,
+    link_info: &Cell<LinkInfo>,
+) {
+    let conn_params = RequestedConnParams {
+        min_connection_interval: Duration::from_micros(7500),
+        max_connection_interval: Duration::from_micros(11250),
+        max_latency: 0,
+        min_event_length: Duration::from_micros(7500),
+        max_event_length: Duration::from_micros(7500),
+        supervision_timeout: Duration::from_secs(4),
+    };
+    let _ = with_timeout(
+        Duration::from_millis(300),
+        conn.update_connection_params(stack, &conn_params),
+    )
+    .await;
+    let _ = with_timeout(
+        Duration::from_millis(300),
+        conn.update_data_length(stack, 251, 2120),
+    )
+    .await;
+    let mut rssi_dbm = 0i8;
+    if let Ok(Ok(rssi)) = with_timeout(Duration::from_millis(200), conn.rssi(stack)).await {
+        rssi_dbm = rssi;
+        let mut info = link_info.get();
+        info.rssi_dbm = rssi;
+        link_info.set(info);
+    }
+    if rssi_dbm == 0 || rssi_dbm >= PHY_2M_MIN_RSSI_DBM {
+        let _ = with_timeout(
+            Duration::from_millis(300),
+            conn.set_phy(stack, PhyKind::Le2M),
+        )
+        .await;
+    }
+    Timer::after(Duration::from_millis(150)).await;
+    if link_info.get().tx_phy == 0 {
+        if let Ok(Ok((tx, rx))) =
+            with_timeout(Duration::from_millis(200), conn.read_phy(stack)).await
+        {
+            let mut info = link_info.get();
+            if info.tx_phy == 0 {
+                info.tx_phy = phy_to_mbps(tx);
+                info.rx_phy = phy_to_mbps(rx);
+                link_info.set(info);
+            }
+        }
+    }
+}
+
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
 async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
-    connection: GattConnection<'stack, 'server, DefaultPacketPool>,
+    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     config: ApplicationConfiguration<'_>,
     device: &RefCell<SharedDevice<FRAME>>,
     sink: &mut S,
     persistence: &mut P,
-    link_info: LinkInfo,
+    link_info: &Cell<LinkInfo>,
 ) where
     S: DisplaySink,
     P: ConfigPersistence,
@@ -643,7 +661,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             timings.sacks_tx = timings.sacks_tx.saturating_add(1);
                             if !matches!(
                                 select(
-                                    command.notify_raw(&connection, &sack_buf[..len], false),
+                                    command.notify_raw(connection, &sack_buf[..len], false),
                                     Timer::at(deadline),
                                 )
                                 .await,
@@ -748,7 +766,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             };
                             if !matches!(
                                 select(
-                                    command.notify_raw(&connection, send_slice, false),
+                                    command.notify_raw(connection, send_slice, false),
                                     Timer::at(deadline)
                                 )
                                 .await,
@@ -771,7 +789,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             };
                             if !matches!(
                                 select(
-                                    command.notify_raw(&connection, send_slice, false),
+                                    command.notify_raw(connection, send_slice, false),
                                     Timer::at(deadline)
                                 )
                                 .await,
@@ -799,7 +817,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                     };
                                 if !matches!(
                                     select(
-                                        command.notify_raw(&connection, send_slice, false),
+                                        command.notify_raw(connection, send_slice, false),
                                         Timer::at(deadline)
                                     )
                                     .await,
@@ -852,7 +870,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             };
                             if !matches!(
                                 select(
-                                    command.notify_raw(&connection, send_slice, false),
+                                    command.notify_raw(connection, send_slice, false),
                                     Timer::at(deadline)
                                 )
                                 .await,
@@ -874,7 +892,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         if bytes.len() == 2 && cmd_lo == wire::CMD_REBOOT {
                             let ack = [wire::RESP_ACK as u8, bytes[1]];
                             let _ = select(
-                                command.notify_raw(&connection, &ack, false),
+                                command.notify_raw(connection, &ack, false),
                                 Timer::at(deadline),
                             )
                             .await;
@@ -956,7 +974,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     && response_len > 0
                     && !matches!(
                         select(
-                            command.notify_raw(&connection, &response[..response_len], false),
+                            command.notify_raw(connection, &response[..response_len], false),
                             Timer::at(deadline)
                         )
                         .await,
@@ -980,13 +998,14 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     timings.completed = ok;
                     timings.conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
-                    timings.rssi_dbm = link_info.rssi_dbm;
-                    timings.tx_phy = link_info.tx_phy;
-                    timings.rx_phy = link_info.rx_phy;
+                    let info = link_info.get();
+                    timings.rssi_dbm = info.rssi_dbm;
+                    timings.tx_phy = info.tx_phy;
+                    timings.rx_phy = info.rx_phy;
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
                         let refresh =
-                            command.notify_raw(&connection, refresh_reply.response(), false);
+                            command.notify_raw(connection, refresh_reply.response(), false);
                         if !matches!(
                             select(refresh, Timer::at(deadline)).await,
                             Either::First(Ok(()))
@@ -1017,6 +1036,12 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         break;
                     }
                 }
+            }
+            GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
+                let mut info = link_info.get();
+                info.tx_phy = phy_to_mbps(tx_phy);
+                info.rx_phy = phy_to_mbps(rx_phy);
+                link_info.set(info);
             }
             #[cfg(feature = "bonding")]
             GattConnectionEvent::PairingComplete {
