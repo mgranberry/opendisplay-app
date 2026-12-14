@@ -1,11 +1,14 @@
+// ignore_for_file: deprecated_member_use
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/widgets/transfer_progress_card.dart';
 
 String? _locateDebugBridgeLib() {
   final candidates = [
@@ -265,4 +268,57 @@ void main() {
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
         : false,
   );
+
+  testWidgets('TransferProgressCard stays at 100% when completed report lands', (
+    tester,
+  ) async {
+    final report = frb_ble.BleSessionReport(
+      jobId: BigInt.from(7),
+      connectionId: BigInt.from(1),
+      deviceKey: 'AA:BB:CC:DD:EE:01',
+      simulated: false,
+      attMtu: 247,
+      maxWriteValue: 244,
+      maxWriteNrValue: 244,
+      configReadOk: true,
+      panelWidth: 800,
+      panelHeight: 480,
+      colorSchemeWire: 4,
+      compressedUpload: true,
+      outcome: 'completed',
+      writes: BigInt.from(120),
+      retransmissions: BigInt.zero,
+      rawBytes: BigInt.from(192000),
+      encodedBytes: BigInt.from(64000),
+      transferUs: BigInt.from(3000000),
+      refreshUs: BigInt.from(25000000),
+      e2EUs: BigInt.from(28000000),
+      error: null,
+    );
+    final staleRefreshing = frb_ble.BleProgressEvent(
+      jobId: BigInt.from(7),
+      stage: 'refreshing',
+      fraction: 0.92,
+      bytesSent: BigInt.from(64000),
+      totalBytes: BigInt.from(192000),
+      writes: BigInt.from(120),
+      elapsedMs: BigInt.from(28000),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TransferProgressCard(
+            progress: staleRefreshing,
+            isUploading: false,
+            report: report,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('100%'), findsOneWidget);
+    expect(find.text('Frame committed'), findsOneWidget);
+  });
 }

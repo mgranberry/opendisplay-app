@@ -22,9 +22,10 @@ use od_host::ble::contract::{
 use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
 use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
 use od_host::coordinator::types::{
-    CallerId, CallerPermissions, ConnectFailureKind, ConnectionGeneration, ConnectionHandle,
-    CoordinatorConfig, CoordinatorEffect, CoordinatorEvent, DeviceId, FailureReason, JobSpec,
-    RouteCapabilities, RouteId, RouteKind, RouteSelection, TerminalOutcome, TimeoutPhase, WriteId,
+    CalibrationSummary, CallerId, CallerPermissions, ConnectFailureKind, ConnectionGeneration,
+    ConnectionHandle, CoordinatorConfig, CoordinatorEffect, CoordinatorEvent, DeviceId,
+    FailureReason, JobSpec, RouteCapabilities, RouteId, RouteKind, RouteSelection, TerminalOutcome,
+    TimeoutPhase, WriteId,
 };
 use od_host::coordinator::Coordinator;
 use od_host::report::{opcode_label, CommandTimingEvent, TransportMetrics};
@@ -34,8 +35,8 @@ use od_host::update::{
 };
 use od_imaging::{ColorScheme, FrameLayout};
 use od_photo::{
-    dither_image_bytes, dither_rgba, DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode,
-    RenderSettings, Rotation, SourceTransform,
+    dither_image_bytes, dither_rgba, CalibrationEntry, DecodeLimits, DisplayPalette,
+    DitherAlgorithm, FitMode, Rotation, SourceTransform,
 };
 use od_proto::generated::wire_constants as wire;
 
@@ -290,8 +291,10 @@ struct BridgeHub {
     active_job_id: u64,
     expected_total_bytes: u64,
     last_progress_emit_ms: u64,
+    last_progress_fraction: f64,
     actually_compressed: bool,
     known_panels: HashMap<String, (u16, u16, ColorScheme)>,
+    known_palettes: HashMap<(String, u8), DisplayPalette>,
     connections: HashMap<u64, ActiveConnection>,
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
@@ -318,12 +321,14 @@ impl BridgeHub {
 
     fn emit_progress(&mut self, stage: &str, fraction: f64, bytes_sent: u64, total_bytes: u64) {
         let elapsed_ms = self.elapsed_us() / 1_000;
+        let clamped = fraction.clamp(0.0, 1.0);
         self.last_progress_emit_ms = elapsed_ms;
+        self.last_progress_fraction = clamped;
         if let Some(sink) = &self.progress_sink {
             sink(BleProgressEvent {
                 job_id: self.active_job_id,
                 stage: stage.to_owned(),
-                fraction: fraction.clamp(0.0, 1.0),
+                fraction: clamped,
                 bytes_sent,
                 total_bytes,
                 writes: self.metrics.image_writes as u64,
@@ -1066,12 +1071,22 @@ struct DitherTask {
     panel_w: u16,
     panel_h: u16,
     scheme: ColorScheme,
+    palette_sha256: [u8; 32],
     shared: DitherShared,
 }
 
 impl DitherTask {
-    fn matches(&self, panel_w: u16, panel_h: u16, scheme: ColorScheme) -> bool {
-        self.panel_w == panel_w && self.panel_h == panel_h && self.scheme == scheme
+    fn matches(
+        &self,
+        panel_w: u16,
+        panel_h: u16,
+        scheme: ColorScheme,
+        palette_sha256: [u8; 32],
+    ) -> bool {
+        self.panel_w == panel_w
+            && self.panel_h == panel_h
+            && self.scheme == scheme
+            && self.palette_sha256 == palette_sha256
     }
 
     fn is_finished(&self) -> bool {
@@ -1107,12 +1122,49 @@ struct DitherInput {
     algorithm: String,
 }
 
+fn resolve_device_palette(
+    device_key: &str,
+    scheme: ColorScheme,
+    drive_mode: Option<u8>,
+    calibrations: &[CalibrationSummary],
+) -> Result<DisplayPalette, String> {
+    let target_mode = drive_mode.unwrap_or(0);
+    let best = calibrations
+        .iter()
+        .filter(|c| c.mode_index == target_mode || (drive_mode.is_none() && c.mode_index == 0xff))
+        .max_by_key(|c| (u8::from(c.mode_index == target_mode), u8::from(c.measured)));
+
+    if let Some(cal) = best {
+        let entries: Vec<CalibrationEntry> = cal
+            .entries
+            .iter()
+            .map(|e| CalibrationEntry {
+                code: e.code,
+                l_x100: e.lab_x100[0],
+                a_x100: e.lab_x100[1],
+                b_x100: e.lab_x100[2],
+            })
+            .collect();
+        if let Ok(pal) = DisplayPalette::from_calibration(
+            format!("device-0xb0:{device_key}"),
+            scheme,
+            cal.measured,
+            &entries,
+        ) {
+            return Ok(pal);
+        }
+    }
+    DisplayPalette::builtin(scheme).map_err(|e| e.to_string())
+}
+
 fn spawn_dither_task(
     panel_w: u16,
     panel_h: u16,
     scheme: ColorScheme,
+    palette: DisplayPalette,
     input: DitherInput,
 ) -> DitherTask {
+    let palette_sha256 = palette.provenance().sha256;
     let shared: DitherShared = Arc::new(Mutex::new((None, None)));
     let bg = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -1121,18 +1173,19 @@ fn spawn_dither_task(
                 .algorithm
                 .parse::<DitherAlgorithm>()
                 .unwrap_or(DitherAlgorithm::Burkes);
-            let palette = DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?;
             let contrast = if input.contrast.is_finite() && input.contrast > 0.0 {
                 input.contrast
             } else {
                 1.0
             };
-            let settings = RenderSettings {
+            let settings = crate::api::resolve_render_settings(
+                scheme,
                 algorithm,
                 contrast,
-                auto_contrast: input.auto_contrast,
-                ..RenderSettings::default()
-            };
+                1.0,
+                1.0,
+                input.auto_contrast,
+            );
             let rendered = if !input.encoded_image.is_empty() {
                 let user_rotation = match input.rotation_deg % 360 {
                     90 => Rotation::Deg90,
@@ -1186,6 +1239,7 @@ fn spawn_dither_task(
         panel_w,
         panel_h,
         scheme,
+        palette_sha256,
         shared,
     }
 }
@@ -1223,12 +1277,13 @@ pub async fn ble_run_upload_session(
         }
         hub.active_job_id = req.job_id;
         hub.expected_total_bytes = 0;
+        hub.last_progress_fraction = 0.0;
         hub.actually_compressed = false;
         hub.metrics = TransportMetrics::default();
         hub.start_instant = Some(Instant::now());
         hub.emit_progress("connecting", 0.05, 0, 0);
         let spec = if req.fixture_name.is_none() {
-            if req.width > 0 && req.height > 0 {
+            let dims = if req.width > 0 && req.height > 0 {
                 let cached = hub.known_panels.get(&req.device_key).copied();
                 let scheme = if req.color_scheme_wire == 0xFF {
                     cached.map(|c| c.2).unwrap_or(ColorScheme::Mono1Bpp)
@@ -1239,7 +1294,15 @@ pub async fn ble_run_upload_session(
                 Some((req.width, req.height, scheme))
             } else {
                 hub.known_panels.get(&req.device_key).copied()
-            }
+            };
+            dims.and_then(|(w, h, scheme)| {
+                let pal = hub
+                    .known_palettes
+                    .get(&(req.device_key.clone(), scheme as u8))
+                    .cloned()
+                    .or_else(|| DisplayPalette::builtin(scheme).ok())?;
+                Some((w, h, scheme, pal))
+            })
         } else {
             None
         };
@@ -1247,11 +1310,12 @@ pub async fn ble_run_upload_session(
     };
     let mut session_guard = BleSessionGuard::new(session_id, Arc::clone(&transport.active_conn_id));
     // Overlap photo dithering on a worker thread while BLE connect + ReadConfig run.
-    let mut speculative_task = spec_dither.map(|(w, h, scheme)| {
+    let mut speculative_task = spec_dither.map(|(w, h, scheme, palette)| {
         spawn_dither_task(
             w,
             h,
             scheme,
+            palette,
             DitherInput {
                 rgba: req.rgba.clone(),
                 encoded_image: req.encoded_image.clone(),
@@ -1267,7 +1331,7 @@ pub async fn ble_run_upload_session(
 
     let cfg = CoordinatorConfig {
         connect_timeout_ms: 15_000,
-        refresh_timeout_ms: 30_000,
+        refresh_timeout_ms: 60_000,
         upload_inactivity_timeout_ms: 15_000,
         ..CoordinatorConfig::default()
     };
@@ -1420,13 +1484,22 @@ pub async fn ble_run_upload_session(
         if panel_w == 0 || panel_h == 0 {
             return Err("panel dimensions unknown after ReadConfig".to_owned());
         }
+        let palette = resolve_device_palette(
+            &req.device_key,
+            scheme,
+            resolved_drive_mode,
+            &snap.calibrations,
+        )?;
+        let palette_sha256 = palette.provenance().sha256;
         {
             let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
             hub.known_panels
                 .insert(req.device_key.clone(), (panel_w, panel_h, scheme));
+            hub.known_palettes
+                .insert((req.device_key.clone(), scheme as u8), palette.clone());
         }
         let task = match speculative_task.take() {
-            Some(t) if t.matches(panel_w, panel_h, scheme) => {
+            Some(t) if t.matches(panel_w, panel_h, scheme, palette_sha256) => {
                 if !t.is_finished() {
                     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
                     hub.emit_progress("dithering", 0.22, 0, 0);
@@ -1442,6 +1515,7 @@ pub async fn ble_run_upload_session(
                     panel_w,
                     panel_h,
                     scheme,
+                    palette,
                     DitherInput {
                         rgba: req.rgba.clone(),
                         encoded_image: req.encoded_image.clone(),
@@ -1594,7 +1668,8 @@ pub async fn ble_run_upload_session(
         Err(UpdateError::Cancelled) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_progress("cancelled", 0.0, metrics.encoded_bytes as u64, raw_bytes);
+                let frac = hub.last_progress_fraction;
+                hub.emit_progress("cancelled", frac, metrics.encoded_bytes as u64, raw_bytes);
             }
             Ok(cancelled_ble_report(
                 &req,
@@ -1609,7 +1684,8 @@ pub async fn ble_run_upload_session(
         Err(err) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_progress("error", 0.0, metrics.encoded_bytes as u64, raw_bytes);
+                let frac = hub.last_progress_fraction;
+                hub.emit_progress("error", frac, metrics.encoded_bytes as u64, raw_bytes);
             }
             Ok(BleSessionReport {
                 job_id: req.job_id,

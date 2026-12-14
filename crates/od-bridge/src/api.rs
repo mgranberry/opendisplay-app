@@ -203,6 +203,49 @@ pub fn list_scripted_devices() -> Vec<BridgeDeviceInfo> {
         .collect()
 }
 
+/// Resolve per-scheme rendering settings: color panels use measured palette +
+/// DBS refinement (`refine_dithering: true`) without mono/grayscale contrast stretch
+/// or black-point lift (`tone: 0.0, gamut: 0.0`), matching Home Assistant defaults.
+pub(crate) fn resolve_render_settings(
+    scheme: ColorScheme,
+    algorithm: DitherAlgorithm,
+    contrast: f64,
+    exposure: f64,
+    saturation: f64,
+    auto_contrast: bool,
+) -> RenderSettings {
+    let is_color = matches!(
+        scheme,
+        ColorScheme::Spectra6Nibble
+            | ColorScheme::SevenColor
+            | ColorScheme::Bwry2Bpp
+            | ColorScheme::BwrDualPlane
+            | ColorScheme::BwyDualPlane
+    );
+    if is_color {
+        RenderSettings {
+            algorithm,
+            contrast: 1.0,
+            exposure,
+            saturation,
+            auto_contrast: false,
+            tone: 0.0,
+            gamut: 0.0,
+            refine_dithering: true,
+            ..RenderSettings::default()
+        }
+    } else {
+        RenderSettings {
+            algorithm,
+            contrast,
+            exposure,
+            saturation,
+            auto_contrast,
+            ..RenderSettings::default()
+        }
+    }
+}
+
 /// Dither an RGBA8888 buffer in Rust (`od-photo`) and return both the preview RGBA
 /// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
 pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, String> {
@@ -216,14 +259,14 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
         None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
     };
-    let settings = RenderSettings {
+    let settings = resolve_render_settings(
+        scheme,
         algorithm,
-        contrast: req.contrast,
-        exposure: req.exposure,
-        saturation: req.saturation,
-        auto_contrast: req.auto_contrast,
-        ..RenderSettings::default()
-    };
+        req.contrast,
+        req.exposure,
+        req.saturation,
+        req.auto_contrast,
+    );
     let rendered = dither_rgba(req.width, req.height, &req.rgba, &palette, &settings)
         .map_err(|e| e.to_string())?;
     let preview_rgba = rendered.preview_rgba();
@@ -274,14 +317,14 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         fit,
         background_rgb: [255, 255, 255],
     };
-    let settings = RenderSettings {
+    let settings = resolve_render_settings(
+        scheme,
         algorithm,
-        contrast: req.contrast,
-        exposure: req.exposure,
-        saturation: req.saturation,
-        auto_contrast: req.auto_contrast,
-        ..RenderSettings::default()
-    };
+        req.contrast,
+        req.exposure,
+        req.saturation,
+        req.auto_contrast,
+    );
     let (_norm, rendered) = dither_image_bytes(
         &req.bytes,
         req.width,
@@ -647,5 +690,36 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s3.outcome, "completed");
+    }
+
+    #[test]
+    fn resolve_render_settings_uses_dbs_for_color_and_contrast_for_mono() {
+        let color = resolve_render_settings(
+            ColorScheme::Spectra6Nibble,
+            DitherAlgorithm::Dizzy,
+            1.15,
+            1.0,
+            1.0,
+            true,
+        );
+        assert!(!color.auto_contrast);
+        assert_eq!(color.contrast, 1.0);
+        assert_eq!(color.tone, 0.0);
+        assert_eq!(color.gamut, 0.0);
+        assert!(color.refine_dithering);
+
+        let mono = resolve_render_settings(
+            ColorScheme::Mono1Bpp,
+            DitherAlgorithm::Dizzy,
+            1.15,
+            1.0,
+            1.0,
+            true,
+        );
+        assert!(mono.auto_contrast);
+        assert_eq!(mono.contrast, 1.15);
+        assert_eq!(mono.tone, 0.0);
+        assert_eq!(mono.gamut, 0.0);
+        assert!(!mono.refine_dithering);
     }
 }

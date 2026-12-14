@@ -105,15 +105,19 @@ class _TransferProgressCardState extends State<TransferProgressCard>
     duration: const Duration(milliseconds: 1200),
   );
 
+  bool get _completedReport =>
+      !widget.isUploading && widget.report?.outcome == 'completed';
+
   bool get _isActive =>
-      widget.isUploading ||
-      const {
-        'connecting',
-        'probing',
-        'dithering',
-        'uploading',
-        'refreshing',
-      }.contains(widget.progress?.stage);
+      !_completedReport &&
+      (widget.isUploading ||
+          const {
+            'connecting',
+            'probing',
+            'dithering',
+            'uploading',
+            'refreshing',
+          }.contains(widget.progress?.stage));
 
   @override
   void initState() {
@@ -155,10 +159,15 @@ class _TransferProgressCardState extends State<TransferProgressCard>
   Widget build(BuildContext context) {
     final prog = widget.progress;
     final report = widget.report;
-    final stage = prog?.stage ?? (widget.isUploading ? 'connecting' : 'idle');
+    final completedReport =
+        !widget.isUploading && report != null && report.outcome == 'completed';
+    final stage = completedReport
+        ? 'completed'
+        : (prog?.stage ?? (widget.isUploading ? 'connecting' : 'idle'));
     final activeIdx = _activeStageIndex(stage);
-    final targetFraction = (prog?.fraction ?? (widget.isUploading ? 0.05 : 0.0))
-        .clamp(0.0, 1.0);
+    final targetFraction = completedReport
+        ? 1.0
+        : (prog?.fraction ?? (widget.isUploading ? 0.05 : 0.0)).clamp(0.0, 1.0);
     final isRefreshing = stage == 'refreshing';
 
     final bytesSent = prog?.bytesSent.toInt() ?? 0;
