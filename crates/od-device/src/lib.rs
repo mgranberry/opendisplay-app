@@ -668,7 +668,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         request: &[u8],
         config_blob: &[u8],
     ) -> Result<(DeviceReply, usize), DeviceError> {
-        let was_active = self.active_protocol == ActiveProtocol::Direct;
+        let was_active = self.active_protocol != ActiveProtocol::None;
         let cmd = od_proto::command::CommandDecoder::decode_direct(request)
             .map_err(|_| DeviceError::InvalidRequest)?;
         let od_proto::command::Command::DriveWriteStart {
@@ -756,6 +756,65 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
                 request.len(),
             ));
+        }
+
+        if config.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) != 0 {
+            if !initial_data.is_empty() || config.rect.is_some() {
+                let len = ResponseEncoder::encode_drive_start_nack(
+                    wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+                    config.mode,
+                    &mut reply_buf,
+                )
+                .map_err(|_| DeviceError::InvalidRequest)?;
+                return Ok((
+                    DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                    request.len(),
+                ));
+            }
+            let outcome =
+                self.pipe_receiver
+                    .begin_drive_pipelined(
+                        config,
+                        mode_meta.passes(),
+                        expected_u32,
+                        0x7f,
+                        &mut self.inflater,
+                        &mut reply_buf,
+                    )
+                    .map_err(|err| match err {
+                        PipeReceiveError::InvalidFrame
+                        | PipeReceiveError::InvalidConfig
+                        | PipeReceiveError::WrongPhase => DeviceError::InvalidRequest,
+                        PipeReceiveError::BufferTooShort
+                        | PipeReceiveError::ReorderBufferTooShort => DeviceError::FrameTooLarge,
+                    })?;
+
+            let mut begin_frame_pending = false;
+            let mut abort_pending = false;
+            let mut drive_mode = None;
+            let mut active_display = None;
+            if let PipeReceiveEvent::Started { .. } = outcome.event {
+                self.active_protocol = ActiveProtocol::Pipe;
+                begin_frame_pending = true;
+                drive_mode = Some(config.mode);
+                active_display = Some(effective_display);
+            }
+            if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
+                abort_pending = was_active;
+                self.reset();
+            }
+
+            let mut reply = DeviceReply::with_lifecycle(
+                &reply_buf[..outcome.reply_len],
+                begin_frame_pending,
+                false,
+                abort_pending,
+                false,
+                None,
+            )?;
+            reply.drive_mode = drive_mode;
+            reply.active_display = active_display;
+            return Ok((reply, request.len()));
         }
 
         let outcome = self
@@ -876,7 +935,9 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         let is_pipe = matches!(
             u32::from(op_byte),
             wire::CMD_PIPE_WRITE_START | wire::CMD_PIPE_WRITE_DATA | wire::CMD_PIPE_WRITE_END
-        );
+        ) || (u32::from(op_byte) == wire::CMD_DIRECT_WRITE_END
+            && self.active_protocol == ActiveProtocol::Pipe
+            && self.pipe_receiver.is_drive_pipelined());
 
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         if is_pipe {
@@ -1036,7 +1097,9 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         let is_pipe = matches!(
             u32::from(op_byte),
             wire::CMD_PIPE_WRITE_START | wire::CMD_PIPE_WRITE_DATA | wire::CMD_PIPE_WRITE_END
-        );
+        ) || (u32::from(op_byte) == wire::CMD_DIRECT_WRITE_END
+            && self.active_protocol == ActiveProtocol::Pipe
+            && self.pipe_receiver.is_drive_pipelined());
 
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         if is_pipe {
@@ -2168,6 +2231,110 @@ mod tests {
                 1,
                 0x7f
             ]
+        );
+    }
+
+    #[test]
+    fn device_core_handles_pipelined_drive_write_start_data_and_end_for_gray4_on_1bpp_default() {
+        use od_proto::config::encode_config;
+        use od_proto::direct::{DirectRefreshMode, DriveStartConfig};
+        use od_proto::generated::tlv_schema::DisplayConfig;
+        use od_proto::pipe::{PipeEvent, PipeRefreshMode, PipeTransfer};
+
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_pixel_width(800);
+        disp.set_pixel_height(480);
+        disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+        disp.set_partial_update_support(1);
+
+        let mut pkts = [0u8; 1024];
+        let mut pos = 0usize;
+        pkts[pos] = 0;
+        pkts[pos + 1] = DisplayConfig::<()>::ID;
+        pos += 2;
+        pkts[pos..pos + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+        pos += disp.as_bytes().len();
+        for pkt in crate::generated::drive_presets::EP426_800X480.packets {
+            pkts[pos] = pkt.number;
+            pkts[pos + 1] = pkt.id;
+            pkts[pos + 2..pos + 4].copy_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pos += 4;
+            pkts[pos..pos + pkt.body.len()].copy_from_slice(pkt.body);
+            pos += pkt.body.len();
+        }
+        let mut config_blob = [0u8; 1280];
+        let cfg_len = encode_config(&pkts[..pos], &mut config_blob).unwrap();
+
+        let mono_display = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let mut core = DeviceCore::<96_000>::new(mono_display).unwrap();
+
+        let mut tx = PipeTransfer::new();
+        let mut req = [0u8; 256];
+        let total_size = 96_000u32;
+        let start_len = tx
+            .start_drive_pipelined(
+                DriveStartConfig {
+                    mode: 2,
+                    refresh: DirectRefreshMode::Full,
+                    flags: wire::DRIVE_WRITE_FLAG_PIPELINED as u8,
+                    reserved: 0,
+                    old_etag: None,
+                    rect: None,
+                    uncompressed_size: None,
+                },
+                total_size,
+                wire::PIPE_MAX_FRAME as u16,
+                &mut req,
+            )
+            .unwrap();
+
+        let (start_reply, offset) = core
+            .handle_drive_write_start(&req[..start_len], &config_blob[..cfg_len])
+            .unwrap();
+        assert_eq!(offset, start_len);
+        assert!(start_reply.begin_frame_pending);
+        assert_eq!(start_reply.drive_mode, Some(2));
+        assert_eq!(
+            start_reply.active_display.map(|d| d.color_scheme),
+            Some(wire::ColorScheme::Gray4 as u8)
+        );
+        let ev = tx.handle_frame(start_reply.response()).unwrap();
+        assert!(matches!(ev, PipeEvent::Negotiated(_)));
+
+        let mut received = 0usize;
+        let chunk_payload = [0xA5u8; 240];
+        let mut sent = 0usize;
+        while sent < total_size as usize {
+            let n = (total_size as usize - sent).min(chunk_payload.len());
+            let (_idx, frame_len) = tx.next_data_frame(&chunk_payload[..n], &mut req).unwrap();
+            let reply = core
+                .on_request_with_sink(&req[..frame_len], |_, data| {
+                    received += data.len();
+                })
+                .unwrap();
+            if !reply.response().is_empty() {
+                let ev = tx.handle_frame(reply.response()).unwrap();
+                assert!(matches!(ev, PipeEvent::Acked(_)));
+            }
+            sent += n;
+        }
+        assert_eq!(received, total_size as usize);
+
+        let end_len = tx
+            .encode_end(PipeRefreshMode::Full, None, &mut req)
+            .unwrap();
+        let end_reply = core
+            .on_request_with_sink(&req[..end_len], |_, _| {})
+            .unwrap();
+        assert!(end_reply.refresh_pending);
+        assert_eq!(
+            tx.handle_frame(end_reply.response()),
+            Ok(PipeEvent::EndAcked)
         );
     }
 }

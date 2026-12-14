@@ -1,11 +1,17 @@
 //! Pipe transfer state machine for START, DATA, and END commands.
 
+use crate::direct::DriveStartConfig;
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow, MAX_SACK_WINDOW};
 use crate::wire::{WireReader, WireWriter};
 
 pub(crate) const PIPE_MIN_WINDOW: u8 = 1;
+/// Default Pipe window used for `CMD_DRIVE_WRITE_START` (`0x0085`) `DRIVE_WRITE_FLAG_PIPELINED`
+/// (`0x02`), which has no window/ACK-cadence negotiation fields in the wire spec.
+pub const DRIVE_PIPELINED_DEFAULT_WINDOW: u8 = 16;
+/// Default Pipe ACK cadence used for `CMD_DRIVE_WRITE_START` (`0x0085`) `DRIVE_WRITE_FLAG_PIPELINED`.
+pub const DRIVE_PIPELINED_DEFAULT_ACK_EVERY: u8 = 4;
 // CMD_PIPE_WRITE_START has a 10-byte body and an optional 12-byte partial extension.
 pub const PIPE_START_FRAME_LEN: usize = 12;
 pub const PIPE_PARTIAL_EXTENSION_LEN: usize = 12;
@@ -220,6 +226,7 @@ enum Phase {
 /// Stateful Pipe transfer driver from START through DATA, END, and refresh result.
 pub struct PipeTransfer {
     phase: Phase,
+    is_drive_pipelined: bool,
     requested: Option<PipeStartConfig>,
     negotiated: Option<PipeNegotiated>,
     sack: Option<SackWindow>,
@@ -235,6 +242,7 @@ impl PipeTransfer {
     pub const fn new() -> Self {
         Self {
             phase: Phase::Idle,
+            is_drive_pipelined: false,
             requested: None,
             negotiated: None,
             sack: None,
@@ -410,7 +418,71 @@ impl PipeTransfer {
             w.u16_le(p.h).map_err(|_| PipeError::BufferTooShort)?;
         }
         self.phase = Phase::WaitStart;
+        self.is_drive_pipelined = false;
         self.requested = Some(config);
+        self.negotiated = None;
+        self.sack = None;
+        self.in_flight = 0;
+        self.local_writes_pending = [0; MAX_SACK_WINDOW];
+        self.data_writes_in_flight = 0;
+        self.uncompressed_bytes_queued = 0;
+        self.pending_etag = None;
+        Ok(needed)
+    }
+
+    /// Validates `cfg` and writes a `CMD_DRIVE_WRITE_START` (`0x0085`) frame with
+    /// `DRIVE_WRITE_FLAG_PIPELINED` (`0x02`) into `out`.
+    pub fn start_drive_pipelined(
+        &mut self,
+        cfg: DriveStartConfig,
+        total_size: u32,
+        client_max_frame: u16,
+        out: &mut [u8],
+    ) -> Result<usize, PipeError> {
+        if !cfg.is_valid()
+            || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0
+            || cfg.rect.is_some()
+            || total_size == 0
+            || client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
+            || client_max_frame > wire::PIPE_MAX_FRAME as u16
+        {
+            return Err(PipeError::InvalidConfig);
+        }
+        let needed = 2usize
+            .checked_add(cfg.header_len())
+            .ok_or(PipeError::BufferTooShort)?;
+        let slot = out.get_mut(..needed).ok_or(PipeError::BufferTooShort)?;
+        let mut w = WireWriter::new(slot);
+        w.u16_be(wire::CMD_DRIVE_WRITE_START as u16)
+            .map_err(|_| PipeError::BufferTooShort)?;
+        w.u8(cfg.mode).map_err(|_| PipeError::BufferTooShort)?;
+        w.u8(cfg.refresh as u8)
+            .map_err(|_| PipeError::BufferTooShort)?;
+        w.u8(cfg.flags).map_err(|_| PipeError::BufferTooShort)?;
+        w.u16_le(cfg.reserved)
+            .map_err(|_| PipeError::BufferTooShort)?;
+        if let Some(old_etag) = cfg.old_etag {
+            w.u32_be(old_etag).map_err(|_| PipeError::BufferTooShort)?;
+        }
+        if let Some(size) = cfg.uncompressed_size {
+            w.u32_le(size).map_err(|_| PipeError::BufferTooShort)?;
+        }
+
+        let pipe_flags = if (cfg.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0 {
+            wire::PIPE_FLAG_COMPRESSED as u8
+        } else {
+            0
+        };
+        self.phase = Phase::WaitStart;
+        self.is_drive_pipelined = true;
+        self.requested = Some(PipeStartConfig {
+            flags: pipe_flags,
+            req_window: DRIVE_PIPELINED_DEFAULT_WINDOW,
+            req_ack_every: DRIVE_PIPELINED_DEFAULT_ACK_EVERY,
+            client_max_frame,
+            total_size,
+            partial: None,
+        });
         self.negotiated = None;
         self.sack = None;
         self.in_flight = 0;
@@ -524,7 +596,12 @@ impl PipeTransfer {
         let needed = if new_etag.is_some() { 7 } else { 3 };
         let slot = out.get_mut(..needed).ok_or(PipeError::BufferTooShort)?;
         let mut w = WireWriter::new(slot);
-        w.u16_be(wire::CMD_PIPE_WRITE_END as u16)
+        let end_opcode = if self.is_drive_pipelined {
+            wire::CMD_DIRECT_WRITE_END as u16
+        } else {
+            wire::CMD_PIPE_WRITE_END as u16
+        };
+        w.u16_be(end_opcode)
             .map_err(|_| PipeError::BufferTooShort)?;
         w.u8(refresh as u8).map_err(|_| PipeError::BufferTooShort)?;
         if let Some(etag) = new_etag {
@@ -558,6 +635,70 @@ impl PipeTransfer {
     }
 
     fn handle_start_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
+        if self.is_drive_pipelined {
+            let resp = ResponseDecoder::decode(
+                wire::CommandOpcode(wire::CMD_DRIVE_WRITE_START as u16),
+                SessionPhase::Reply,
+                frame,
+            )?;
+            return match resp {
+                Response::Ack { data, .. } => {
+                    if data.len() < 3 {
+                        self.phase = Phase::Failed;
+                        return Err(PipeError::UnexpectedResponse);
+                    }
+                    let req = self.requested.ok_or(PipeError::WrongPhase)?;
+                    let effective_window = DRIVE_PIPELINED_DEFAULT_WINDOW;
+                    let effective_ack_every = DRIVE_PIPELINED_DEFAULT_ACK_EVERY;
+                    let effective_max_frame = req.client_max_frame;
+                    let effective_payload_cap = usize::from(
+                        effective_max_frame.saturating_sub(wire::PIPE_FRAME_OVERHEAD as u16),
+                    );
+                    let neg = PipeNegotiated {
+                        version: wire::PIPE_VERSION as u8,
+                        max_window: effective_window,
+                        max_ack_every: effective_ack_every,
+                        max_frame: effective_max_frame,
+                        resp_flags: wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
+                        effective_window,
+                        effective_ack_every,
+                        effective_max_frame,
+                        effective_payload_cap,
+                    };
+                    let retry_budget = crate::sack::recommended_retry_budget(
+                        req.total_size.div_ceil(effective_payload_cap as u32),
+                        effective_window,
+                    )
+                    .unwrap_or(64);
+                    self.sack = Some(SackWindow::new(effective_window, retry_budget)?);
+                    self.negotiated = Some(neg);
+                    self.phase = Phase::Sending;
+                    Ok(PipeEvent::Negotiated(neg))
+                }
+                Response::Nack { data, .. } => {
+                    self.phase = Phase::Failed;
+                    let code = data.first().copied().unwrap_or(0);
+                    let disp = if u32::from(code) == wire::OD_ERR_DRIVE_UNSUPPORTED {
+                        PipeDisposition::Replan
+                    } else {
+                        PipeDisposition::Terminal
+                    };
+                    Err(PipeError::StartRejected(PipeStartNack::Other(code), disp))
+                }
+                Response::AuthRequired { .. } => {
+                    self.phase = Phase::Failed;
+                    Err(PipeError::AuthRequired)
+                }
+                Response::IntegrityFailure { .. } => {
+                    self.phase = Phase::Failed;
+                    Err(PipeError::IntegrityFailure)
+                }
+                _ => {
+                    self.phase = Phase::Failed;
+                    Err(PipeError::UnexpectedResponse)
+                }
+            };
+        }
         let resp = ResponseDecoder::decode(
             wire::CommandOpcode(wire::CMD_PIPE_WRITE_START as u16),
             SessionPhase::Reply,
@@ -697,8 +838,13 @@ impl PipeTransfer {
 
     fn handle_end_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
         // A tail-flush DATA SACK can arrive before the END ACK.
+        let end_opcode = if self.is_drive_pipelined {
+            wire::CMD_DIRECT_WRITE_END as u16
+        } else {
+            wire::CMD_PIPE_WRITE_END as u16
+        };
         let resp = ResponseDecoder::decode(
-            wire::CommandOpcode(wire::CMD_PIPE_WRITE_END as u16),
+            wire::CommandOpcode(end_opcode),
             SessionPhase::PipeEnd,
             frame,
         )?;
@@ -793,5 +939,93 @@ mod proofs {
                 && partial.old_etag == 1
                 && size == 8
         );
+    }
+
+    #[kani::proof]
+    fn proof_drive_pipelined_start_and_nack_disposition() {
+        use super::{PipeDisposition, PipeError, PipeStartNack, PipeTransfer};
+        use crate::direct::{DirectRefreshMode, DriveStartConfig};
+
+        let mode: u8 = kani::any();
+        let compressed: bool = kani::any();
+        let nack_err: u8 = kani::any();
+
+        let cfg = DriveStartConfig {
+            mode,
+            refresh: DirectRefreshMode::Full,
+            flags: 0x02 | if compressed { 0x01 } else { 0x00 },
+            reserved: 0,
+            old_etag: None,
+            rect: None,
+            uncompressed_size: if compressed { Some(4) } else { None },
+        };
+
+        let mut tx = PipeTransfer::new();
+        let mut out = [0u8; 16];
+        let start_len = tx.start_drive_pipelined(cfg, 4, 64, &mut out).unwrap();
+        assert_eq!(out[0], 0x00);
+        assert_eq!(out[1], 0x85);
+        assert_eq!(out[2], mode);
+        assert_eq!(out[4] & 0x02, 0x02);
+        assert_eq!(start_len, if compressed { 11 } else { 7 });
+
+        let err = tx.handle_frame(&[0xFF, 0x85, nack_err, mode]).unwrap_err();
+        let expected_disp = if nack_err == 0x05 {
+            PipeDisposition::Replan
+        } else {
+            PipeDisposition::Terminal
+        };
+        assert_eq!(
+            err,
+            PipeError::StartRejected(PipeStartNack::Other(nack_err), expected_disp)
+        );
+        kani::cover!(compressed);
+        kani::cover!(nack_err == 0x05);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_drive_pipelined_accept_and_end_0x0072() {
+        use super::{
+            PipeEvent, PipeRefreshMode, PipeTransfer, DRIVE_PIPELINED_DEFAULT_ACK_EVERY,
+            DRIVE_PIPELINED_DEFAULT_WINDOW,
+        };
+        use crate::direct::{DirectRefreshMode, DriveStartConfig};
+
+        let mode: u8 = kani::any();
+        let cfg = DriveStartConfig {
+            mode,
+            refresh: DirectRefreshMode::Full,
+            flags: 0x02,
+            reserved: 0,
+            old_etag: None,
+            rect: None,
+            uncompressed_size: None,
+        };
+
+        let mut tx = PipeTransfer::new();
+        let mut out = [0u8; 16];
+        let start_len = tx.start_drive_pipelined(cfg, 4, 64, &mut out).unwrap();
+        assert_eq!(start_len, 7);
+
+        let ev = tx.handle_frame(&[0x00, 0x85, mode, 1, 20]).unwrap();
+        let PipeEvent::Negotiated(neg) = ev else {
+            panic!("expected negotiated");
+        };
+        assert_eq!(neg.effective_window, DRIVE_PIPELINED_DEFAULT_WINDOW);
+        assert_eq!(neg.effective_ack_every, DRIVE_PIPELINED_DEFAULT_ACK_EVERY);
+        assert!(tx.can_send_new());
+
+        let (idx, data_len) = tx.next_data_frame(&[1, 2, 3, 4], &mut out).unwrap();
+        assert_eq!(idx.sequence(), 0);
+        assert_eq!(data_len, 7);
+        tx.handle_frame(&[0x00, 0x81, 0, 1, 0, 0, 0]).unwrap();
+
+        let end_len = tx
+            .encode_end(PipeRefreshMode::Full, None, &mut out)
+            .unwrap();
+        assert_eq!(end_len, 3);
+        assert_eq!(&out[..3], &[0x00, 0x72, 0x00]);
+        assert_eq!(tx.handle_frame(&[0x00, 0x72]), Ok(PipeEvent::EndAcked));
     }
 }

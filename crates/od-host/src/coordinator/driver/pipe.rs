@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use od_proto::direct::{TransferCapabilities, TransferRoute};
+use od_proto::direct::{DirectRefreshMode, DriveStartConfig, TransferCapabilities, TransferRoute};
 use od_proto::drive_modes::PartialState;
 use od_proto::generated::wire_constants as wire;
 use od_proto::pipe::{
@@ -148,9 +148,49 @@ impl PipeUploadDriver {
 
         let mut transfer = PipeTransfer::new();
         let mut start_buf = [0u8; PIPE_START_FRAME_LEN + PIPE_PARTIAL_EXTENSION_LEN];
-        let written = transfer
-            .start(config, &mut start_buf)
-            .map_err(|e| FailureReason::Protocol(format!("pipe start: {e:?}")))?;
+        let written = if let Some(drive_mode) = spec.drive_mode {
+            if spec.want_partial {
+                return Err(FailureReason::Protocol(
+                    "partial pipelined drive upload is unsupported".into(),
+                ));
+            }
+            let client_max_frame = u16::try_from(pipe_max_frame)
+                .map_err(|_| FailureReason::Protocol("pipe max frame exceeds u16".into()))?;
+            let drive_refresh = match spec.refresh_mode {
+                UploadRefreshMode::Full => DirectRefreshMode::Full,
+                UploadRefreshMode::Fast => DirectRefreshMode::Fast,
+                UploadRefreshMode::Partial => DirectRefreshMode::Partial,
+            };
+            let drive_flags = u8::try_from(wire::DRIVE_WRITE_FLAG_PIPELINED)
+                .map_err(|_| FailureReason::Protocol("drive pipelined flag out of range".into()))?
+                | if use_compression {
+                    u8::try_from(wire::DRIVE_WRITE_FLAG_COMPRESSED).map_err(|_| {
+                        FailureReason::Protocol("drive compressed flag out of range".into())
+                    })?
+                } else {
+                    0
+                };
+            let drive_cfg = DriveStartConfig {
+                mode: drive_mode,
+                refresh: drive_refresh,
+                flags: drive_flags,
+                reserved: 0,
+                old_etag: None,
+                rect: None,
+                uncompressed_size: if use_compression {
+                    Some(total_size)
+                } else {
+                    None
+                },
+            };
+            transfer
+                .start_drive_pipelined(drive_cfg, total_size, client_max_frame, &mut start_buf)
+                .map_err(|e| FailureReason::Protocol(format!("drive pipe start: {e:?}")))?
+        } else {
+            transfer
+                .start(config, &mut start_buf)
+                .map_err(|e| FailureReason::Protocol(format!("pipe start: {e:?}")))?
+        };
 
         let compressed = if use_compression {
             let c = compress_all(&spec.frame_bytes)?;
@@ -183,7 +223,9 @@ impl PipeUploadDriver {
             max_pending_notifications,
             phase: PipePhase::Negotiating,
             is_partial: spec.want_partial,
-            uncompressed_full_frame: !use_compression && !spec.want_partial,
+            uncompressed_full_frame: spec.drive_mode.is_none()
+                && !use_compression
+                && !spec.want_partial,
             pending_completion: None,
             retries: 0,
             refresh_mode,
@@ -616,5 +658,84 @@ fn classify_pipe_error(err: PipeError) -> FailureReason {
         PipeError::StartRejected(PipeStartNack::EtagMismatch, _) => FailureReason::StaleEtag,
         PipeError::Sack(SackError::RetryBudgetExceeded) => FailureReason::RetryBudgetExceeded,
         other => FailureReason::Protocol(format!("pipe error: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_upload_driver_drive_mode_emits_pipelined_0x0085_and_ends_with_0x0072() {
+        let mut spec = UploadImageSpec {
+            width: 800,
+            height: 480,
+            frame_bytes: vec![0xA5; 1024],
+            prefer_compression: false,
+            want_partial: false,
+            partial_rect: None,
+            new_etag: None,
+            refresh_mode: UploadRefreshMode::Full,
+            require_auth: false,
+            security: od_proto::direct::DirectSecurity::Plaintext,
+            drive_mode: Some(2),
+        };
+        let caps = TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: true,
+            supports_partial: true,
+            is_1bpp: true,
+        };
+        let partial_state = PartialState::default();
+        let mut driver = PipeUploadDriver::start(
+            0,
+            5_000,
+            5_000,
+            500,
+            500,
+            8,
+            16,
+            4,
+            244,
+            caps,
+            &partial_state,
+            &mut spec,
+        )
+        .expect("pipe drive start");
+
+        let cmd_drive_start = u8::try_from(wire::CMD_DRIVE_WRITE_START).expect("u8");
+        let flag_pipelined = u8::try_from(wire::DRIVE_WRITE_FLAG_PIPELINED).expect("u8");
+        let cmd_pipe_data = u8::try_from(wire::CMD_PIPE_WRITE_DATA).expect("u8");
+        let cmd_direct_end = u8::try_from(wire::CMD_DIRECT_WRITE_END).expect("u8");
+
+        let p0 = driver.poll(0, 16);
+        assert_eq!(p0.transmits.len(), 1);
+        let w = &p0.transmits[0];
+        assert_eq!(w.frame[0], 0x00);
+        assert_eq!(w.frame[1], cmd_drive_start);
+        assert_eq!(w.frame[2], 2);
+        assert_eq!(w.frame[4] & flag_pipelined, 0x02);
+        assert!(!driver.uncompressed_full_frame);
+        driver.on_write_completed(1, w.kind);
+
+        let p = driver.on_notification(2, &[0x00, cmd_drive_start, 2, 1, 0x7f]);
+        assert!(!matches!(p, DriverProgress::Failed { .. }));
+
+        let p1 = driver.poll(3, 16);
+        assert!(!p1.transmits.is_empty());
+        let mut last_seq = 0u8;
+        for dw in &p1.transmits {
+            assert_eq!(dw.frame[0], 0x00);
+            assert_eq!(dw.frame[1], cmd_pipe_data);
+            last_seq = dw.frame[2];
+            driver.on_write_completed(4, dw.kind);
+        }
+        let ack = [0x00, cmd_pipe_data, last_seq, 0xFF, 0xFF, 0xFF, 0xFF];
+        let _ = driver.on_notification(5, &ack);
+
+        let p2 = driver.poll(6, 16);
+        assert_eq!(p2.transmits.len(), 1);
+        assert_eq!(&p2.transmits[0].frame[..3], &[0x00, cmd_direct_end, 0x00]);
     }
 }

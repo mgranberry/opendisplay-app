@@ -608,7 +608,14 @@ where
         } else {
             display.frame_len().ok_or(FlexEpdError::InvalidSequence)?
         };
-        self.plane_bytes = frame_bytes / image_count;
+        self.plane_bytes = if partial_rect.is_some()
+            && display.color_scheme == wire::ColorScheme::Mono as u8
+            && image_count == 2
+        {
+            frame_bytes
+        } else {
+            frame_bytes / image_count
+        };
         self.plane_remaining = self.plane_bytes;
 
         self.rst.set_low().map_err(EpdError::Pin)?;
@@ -894,6 +901,65 @@ mod tests {
             supports_partial: true,
         };
         block_on_ready(sink.begin_frame(gray4_disp, None)).unwrap();
+    }
+
+    #[test]
+    fn flex_sink_1bpp_partial_uses_full_plane_bytes_per_image_escape() {
+        let mut pkts = Vec::new();
+        for pkt in crate::generated::drive_presets::EP426_800X480.packets {
+            pkts.push(pkt.number);
+            pkts.push(pkt.id);
+            pkts.extend_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pkts.extend_from_slice(pkt.body);
+        }
+        let mut out = [0u8; 1024];
+        let len = encode_config(&pkts, &mut out).unwrap();
+        let blob = &out[..len];
+
+        let mut stage = [0u8; crate::epd::WRITE_STAGE_LEN];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            blob,
+        );
+        let mono_disp = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let rect = PartialRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 8,
+        };
+        block_on_ready(sink.begin_frame(mono_disp, Some(rect))).unwrap();
+        let old_plane = [0xAAu8; 16];
+        let new_plane = [0x55u8; 16];
+        block_on_ready(sink.write_chunk(0, &old_plane)).unwrap();
+        block_on_ready(sink.write_chunk(16, &new_plane)).unwrap();
+        block_on_ready(sink.refresh(RefreshMode::Partial)).unwrap();
+
+        let writes = &sink.spi.writes;
+        let cmd26 = writes
+            .iter()
+            .rposition(|w| w == &[0x26])
+            .expect("0x26 old plane");
+        let cmd24 = writes
+            .iter()
+            .rposition(|w| w == &[0x24])
+            .expect("0x24 new plane");
+        let cmd22 = writes
+            .iter()
+            .rposition(|w| w == &[0x22])
+            .expect("0x22 update ctrl");
+        assert!(cmd26 < cmd24 && cmd24 < cmd22);
+        assert_eq!(writes[cmd26 + 1], std::vec![0xAAu8; 16]);
+        assert_eq!(writes[cmd24 + 1], std::vec![0x55u8; 16]);
     }
 }
 

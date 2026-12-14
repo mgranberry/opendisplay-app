@@ -1684,7 +1684,11 @@ impl<S: Storage> Coordinator<S> {
                             spec.prefer_compression = plan.encoding
                                 == od_proto::upload_policy::UploadEncoding::Compressed;
                             let path = if spec.drive_mode.is_some() {
-                                UploadPath::Direct
+                                if transfer_caps.supports_pipe && !spec.want_partial {
+                                    UploadPath::Pipe
+                                } else {
+                                    UploadPath::Direct
+                                }
                             } else {
                                 plan.path
                             };

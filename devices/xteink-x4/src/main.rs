@@ -267,7 +267,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let spi = match Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
-            .with_frequency(Rate::from_mhz(20))
+            .with_frequency(Rate::from_mhz(10))
             .with_mode(SpiMode::_0),
     ) {
         Ok(spi) => spi
