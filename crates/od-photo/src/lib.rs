@@ -26,6 +26,7 @@ const IDEAL_GRAY4_JSON: &str = include_str!("../palettes/ideal_grayscale4.json")
 const IDEAL_GRAY16_JSON: &str = include_str!("../palettes/ideal_grayscale16.json");
 const IDEAL_SEVEN_COLOR_JSON: &str = include_str!("../palettes/ideal_seven_color.json");
 const SPECTRA6_MEASURED_JSON: &str = include_str!("../palettes/spectra_7_3_6color.json");
+const CARTA_4GRAY_JSON: &str = include_str!("../palettes/carta_4gray.json");
 
 /// Supported dithering algorithms mapped onto `epaper-dithering-core`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -158,12 +159,125 @@ impl FromStr for FitMode {
     }
 }
 
+/// Clockwise 90-degree source rotation applied before aspect-ratio fitting.
+///
+/// Separate from panel wire-layout transforms (`od_imaging::FrameLayout`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum Rotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub const fn degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+
+    /// Compose two clockwise rotations modulo 360 degrees (e.g. device + user rotation).
+    pub const fn combine(self, other: Self) -> Self {
+        let total = (self.degrees() + other.degrees()) % 360;
+        match total {
+            0 => Self::Deg0,
+            90 => Self::Deg90,
+            180 => Self::Deg180,
+            _ => Self::Deg270,
+        }
+    }
+}
+
+impl fmt::Display for Rotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.degrees())
+    }
+}
+
+impl FromStr for Rotation {
+    type Err = PhotoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "0" => Ok(Self::Deg0),
+            "90" => Ok(Self::Deg90),
+            "180" => Ok(Self::Deg180),
+            "270" => Ok(Self::Deg270),
+            other => Err(PhotoError::UnknownRotation(other.to_owned())),
+        }
+    }
+}
+
+/// Source-image normalization and framing transform applied before dithering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SourceTransform {
+    pub device_rotation: Rotation,
+    pub user_rotation: Rotation,
+    pub fit: FitMode,
+    /// Opaque RGB background color used when compositing source alpha and letterbox margins.
+    pub background_rgb: [u8; 3],
+}
+
+impl Default for SourceTransform {
+    fn default() -> Self {
+        Self {
+            device_rotation: Rotation::Deg0,
+            user_rotation: Rotation::Deg0,
+            fit: FitMode::Cover,
+            background_rgb: [255, 255, 255],
+        }
+    }
+}
+
+/// Explicit decoder bounds protecting host/mobile callers against decompression bombs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct DecodeLimits {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_alloc_bytes: u64,
+}
+
+impl Default for DecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_width: 16_384,
+            max_height: 16_384,
+            max_alloc_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+/// Normalized, rotated, and fitted RGB24 source frame ready for dithering.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NormalizedImage {
+    pub width: u16,
+    pub height: u16,
+    pub rgb: Vec<u8>,
+    pub sha256: [u8; 32],
+}
+
+/// One measured CIE L*a*b* entry from a device `DisplayCalibration` (`0xB0`) packet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CalibrationEntry {
+    pub code: u16,
+    pub l_x100: i16,
+    pub a_x100: i16,
+    pub b_x100: i16,
+}
+
 /// Stable host rendering settings exposed to CLI and Flutter callers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderSettings {
     pub algorithm: DitherAlgorithm,
     pub serpentine: bool,
     pub exposure: f64,
+    pub contrast: f64,
+    pub auto_contrast: bool,
     pub saturation: f64,
     pub shadows: f64,
     pub highlights: f64,
@@ -180,6 +294,8 @@ impl Default for RenderSettings {
             algorithm: DitherAlgorithm::Burkes,
             serpentine: core.serpentine,
             exposure: core.exposure,
+            contrast: 1.0,
+            auto_contrast: false,
             saturation: core.saturation,
             shadows: core.shadows,
             highlights: core.highlights,
@@ -196,6 +312,7 @@ impl RenderSettings {
     pub fn validate(&self) -> Result<(), PhotoError> {
         let checks = [
             ("exposure", self.exposure),
+            ("contrast", self.contrast),
             ("saturation", self.saturation),
             ("shadows", self.shadows),
             ("highlights", self.highlights),
@@ -332,14 +449,14 @@ impl DisplayPalette {
             ColorScheme::BwyDualPlane => ("ideal_bwy", IDEAL_BWY_JSON),
             ColorScheme::Bwry2Bpp => ("ideal_bwry", IDEAL_BWRY_JSON),
             ColorScheme::Spectra6Nibble => ("spectra_7_3_6color", SPECTRA6_MEASURED_JSON),
-            ColorScheme::Gray4Bpp2 => ("ideal_grayscale4", IDEAL_GRAY4_JSON),
+            ColorScheme::Gray4Bpp2 => ("carta_4gray", CARTA_4GRAY_JSON),
             ColorScheme::Gray16Bpp4 => ("ideal_grayscale16", IDEAL_GRAY16_JSON),
             ColorScheme::SevenColor => ("ideal_seven_color", IDEAL_SEVEN_COLOR_JSON),
         };
         Self::from_json(id, scheme, json)
     }
 
-    /// Load a pinned built-in palette by name (e.g. `"spectra_7_3_6color"`, `"ideal_bwr"`).
+    /// Load a pinned built-in palette by name (e.g. `"spectra_7_3_6color"`, `"carta_4gray"`).
     pub fn builtin_by_name(name: &str) -> Result<Self, PhotoError> {
         let (scheme, json) = match name {
             "ideal_mono" => (ColorScheme::Mono1Bpp, IDEAL_MONO_JSON),
@@ -348,12 +465,56 @@ impl DisplayPalette {
             "ideal_bwry" => (ColorScheme::Bwry2Bpp, IDEAL_BWRY_JSON),
             "ideal_bwgbry" => (ColorScheme::Spectra6Nibble, IDEAL_BWGBRY_JSON),
             "ideal_grayscale4" => (ColorScheme::Gray4Bpp2, IDEAL_GRAY4_JSON),
+            "carta_4gray" => (ColorScheme::Gray4Bpp2, CARTA_4GRAY_JSON),
             "ideal_grayscale16" => (ColorScheme::Gray16Bpp4, IDEAL_GRAY16_JSON),
             "ideal_seven_color" => (ColorScheme::SevenColor, IDEAL_SEVEN_COLOR_JSON),
             "spectra_7_3_6color" => (ColorScheme::Spectra6Nibble, SPECTRA6_MEASURED_JSON),
             other => return Err(PhotoError::UnknownBuiltinPalette(other.to_owned())),
         };
         Self::from_json(name, scheme, json)
+    }
+
+    /// Build a measured [`DisplayPalette`] from device `DisplayCalibration` (`0xB0`)
+    /// CIE `L*, a*, b*` entries ordered by canonical logical index `0..scheme.palette_len()`.
+    pub fn from_calibration(
+        id: impl Into<String>,
+        scheme: ColorScheme,
+        measured: bool,
+        entries: &[CalibrationEntry],
+    ) -> Result<Self, PhotoError> {
+        let expected = usize::from(scheme.palette_len());
+        if entries.len() != expected {
+            return Err(PhotoError::IncompatiblePalette {
+                scheme,
+                reason: format!(
+                    "calibration has {} entries, expected {expected}",
+                    entries.len()
+                ),
+            });
+        }
+        let mut json = format!(
+            "{{\"format\":\"epaper-palette\",\"version\":1,\"measured\":{measured},\"source\":\"device-calibration-0xb0\",\"entries\":["
+        );
+        for (idx, entry) in entries.iter().enumerate() {
+            let (name, nominal) =
+                canonical_name_and_nominal(scheme, idx as u8).ok_or_else(|| {
+                    PhotoError::IncompatiblePalette {
+                        scheme,
+                        reason: format!("no canonical ink name for index {idx}"),
+                    }
+                })?;
+            if idx > 0 {
+                json.push(',');
+            }
+            let l = f64::from(entry.l_x100) / 100.0;
+            let a = f64::from(entry.a_x100) / 100.0;
+            let b = f64::from(entry.b_x100) / 100.0;
+            json.push_str(&format!(
+                "{{\"appearance\":[{l},{a},{b}],\"name\":\"{name}\",\"nominal\":\"{nominal}\"}}"
+            ));
+        }
+        json.push_str("]}");
+        Self::from_json(id, scheme, &json)
     }
 
     /// Palette provenance metadata (ID, scheme, measured flag, source, SHA-256).
@@ -439,6 +600,85 @@ fn canonical_index_for_ink(scheme: ColorScheme, name: &str) -> Option<u8> {
     }
 }
 
+fn canonical_name_and_nominal(
+    scheme: ColorScheme,
+    index: u8,
+) -> Option<(&'static str, &'static str)> {
+    match scheme {
+        ColorScheme::Mono1Bpp => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("white", "#ffffff")),
+            _ => None,
+        },
+        ColorScheme::BwrDualPlane => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("white", "#ffffff")),
+            2 => Some(("red", "#ff0000")),
+            3 => Some(("yellow", "#ffff00")),
+            _ => None,
+        },
+        ColorScheme::BwyDualPlane => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("white", "#ffffff")),
+            2 => Some(("yellow", "#ffff00")),
+            3 => Some(("red", "#ff0000")),
+            _ => None,
+        },
+        ColorScheme::Bwry2Bpp => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("white", "#ffffff")),
+            2 => Some(("yellow", "#ffff00")),
+            3 => Some(("red", "#ff0000")),
+            _ => None,
+        },
+        ColorScheme::Spectra6Nibble => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("white", "#ffffff")),
+            2 => Some(("yellow", "#ffff00")),
+            3 => Some(("red", "#ff0000")),
+            4 => Some(("blue", "#0000ff")),
+            5 => Some(("green", "#00ff00")),
+            _ => None,
+        },
+        ColorScheme::SevenColor => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("white", "#ffffff")),
+            2 => Some(("yellow", "#ffff00")),
+            3 => Some(("red", "#ff0000")),
+            4 => Some(("blue", "#0000ff")),
+            5 => Some(("green", "#00ff00")),
+            6 => Some(("orange", "#ff8000")),
+            _ => None,
+        },
+        ColorScheme::Gray4Bpp2 => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("gray1", "#555555")),
+            2 => Some(("gray2", "#aaaaaa")),
+            3 => Some(("white", "#ffffff")),
+            _ => None,
+        },
+        ColorScheme::Gray16Bpp4 => match index {
+            0 => Some(("black", "#000000")),
+            1 => Some(("gray1", "#111111")),
+            2 => Some(("gray2", "#222222")),
+            3 => Some(("gray3", "#333333")),
+            4 => Some(("gray4", "#444444")),
+            5 => Some(("gray5", "#555555")),
+            6 => Some(("gray6", "#666666")),
+            7 => Some(("gray7", "#777777")),
+            8 => Some(("gray8", "#888888")),
+            9 => Some(("gray9", "#999999")),
+            10 => Some(("gray10", "#aaaaaa")),
+            11 => Some(("gray11", "#bbbbbb")),
+            12 => Some(("gray12", "#cccccc")),
+            13 => Some(("gray13", "#dddddd")),
+            14 => Some(("gray14", "#eeeeee")),
+            15 => Some(("white", "#ffffff")),
+            _ => None,
+        },
+    }
+}
+
 /// Output of dithering one image against a [`DisplayPalette`].
 ///
 /// Preview RGB and wire packing are both derived from [`Self::canonical_pixels`]
@@ -507,7 +747,14 @@ pub fn dither_rgb(
         });
     }
 
-    let img = ImageBuffer::new(rgb, usize::from(width))
+    let adjusted_buf;
+    let dither_input = if settings.auto_contrast || (settings.contrast - 1.0).abs() > f64::EPSILON {
+        adjusted_buf = apply_tone_adjustments(rgb, settings);
+        adjusted_buf.as_slice()
+    } else {
+        rgb
+    };
+    let img = ImageBuffer::new(dither_input, usize::from(width))
         .map_err(|e| PhotoError::DitherFailed(e.to_string()))?;
     let raw_indices = dither(&img, &palette.inner, &settings.to_core());
     let expected_pixels = usize::from(width) * usize::from(height);
@@ -588,6 +835,7 @@ fn compute_fingerprint(
     ]);
     for val in [
         settings.exposure,
+        settings.contrast,
         settings.saturation,
         settings.shadows,
         settings.highlights,
@@ -596,9 +844,63 @@ fn compute_fingerprint(
     ] {
         hasher.update(canonical_f64_bits(val).to_le_bytes());
     }
-    hasher.update([u8::from(settings.anchor), u8::from(settings.snap)]);
+    hasher.update([
+        u8::from(settings.auto_contrast),
+        u8::from(settings.anchor),
+        u8::from(settings.snap),
+    ]);
     hasher.update(canonical_pixels);
     hasher.finalize().into()
+}
+
+/// Apply optional percentile black/white-point stretch (`auto_contrast`, 2%–98%)
+/// and sRGB midtone `contrast` scaling before OKLab dithering.
+fn apply_tone_adjustments(rgb: &[u8], settings: &RenderSettings) -> Vec<u8> {
+    let mut lo = 0.0f64;
+    let mut hi = 255.0f64;
+    if settings.auto_contrast && rgb.len() >= 3 {
+        let mut hist = [0u64; 256];
+        let mut total = 0u64;
+        for px in rgb.as_chunks::<3>().0 {
+            let luma =
+                (u32::from(px[0]) * 77 + u32::from(px[1]) * 150 + u32::from(px[2]) * 29) >> 8;
+            hist[luma as usize] += 1;
+            total += 1;
+        }
+        let cut = total / 50; // 2% tail clip on each end
+        let mut acc = 0u64;
+        let mut low_bin = 0usize;
+        for (i, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc > cut {
+                low_bin = i;
+                break;
+            }
+        }
+        acc = 0;
+        let mut high_bin = 255usize;
+        for (i, &c) in hist.iter().enumerate().rev() {
+            acc += c;
+            if acc > cut {
+                high_bin = i;
+                break;
+            }
+        }
+        if high_bin > low_bin {
+            lo = low_bin as f64;
+            hi = high_bin as f64;
+        }
+    }
+    let scale = 255.0 / (hi - lo);
+    let contrast = settings.contrast;
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let stretched = ((i as f64 - lo) * scale).clamp(0.0, 255.0);
+        let norm = stretched / 255.0;
+        let contrasted = ((norm - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+        *slot = (contrasted * 255.0 + 0.5) as u8;
+    }
+    rgb.iter().map(|&b| lut[usize::from(b)]).collect()
 }
 
 /// Dither a flat row-major RGBA8888 buffer (compositing alpha over white)
@@ -642,6 +944,155 @@ pub fn dither_rgba(
     dither_rgb(width, height, &rgb, palette, settings)
 }
 
+#[cfg(feature = "decode")]
+fn composite_rgba_over_background(rgba: &image::RgbaImage, bg: [u8; 3]) -> image::RgbImage {
+    let (w, h) = rgba.dimensions();
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in rgba.as_raw().as_chunks::<4>().0 {
+        let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+        if a == 255 {
+            out.extend_from_slice(&[r, g, b]);
+        } else if a == 0 {
+            out.extend_from_slice(&bg);
+        } else {
+            let alpha = u16::from(a);
+            let inv = 255 - alpha;
+            let blend = |c: u8, bg_c: u8| -> u8 {
+                ((u16::from(c) * alpha + u16::from(bg_c) * inv + 127) / 255) as u8
+            };
+            out.extend_from_slice(&[blend(r, bg[0]), blend(g, bg[1]), blend(b, bg[2])]);
+        }
+    }
+    image::RgbImage::from_raw(w, h, out).unwrap_or_else(|| image::RgbImage::new(w, h))
+}
+
+#[cfg(feature = "decode")]
+fn normalize_and_fit_dynamic(
+    dyn_img: image::DynamicImage,
+    width: u16,
+    height: u16,
+    transform: SourceTransform,
+) -> Result<NormalizedImage, PhotoError> {
+    use image::imageops::{resize, rotate180, rotate270, rotate90, FilterType};
+    use image::{Rgb, RgbImage};
+
+    if width == 0 || height == 0 {
+        return Err(PhotoError::ZeroDimension);
+    }
+    let rgba = dyn_img.to_rgba8();
+    let rgb = composite_rgba_over_background(&rgba, transform.background_rgb);
+    let rgb = match transform.device_rotation.combine(transform.user_rotation) {
+        Rotation::Deg0 => rgb,
+        Rotation::Deg90 => rotate90(&rgb),
+        Rotation::Deg180 => rotate180(&rgb),
+        Rotation::Deg270 => rotate270(&rgb),
+    };
+    let (src_w, src_h) = rgb.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Err(PhotoError::ZeroDimension);
+    }
+
+    let dst_w = u32::from(width);
+    let dst_h = u32::from(height);
+    let fitted = if src_w == dst_w && src_h == dst_h {
+        rgb.into_raw()
+    } else {
+        let out = match transform.fit {
+            FitMode::Stretch => resize(&rgb, dst_w, dst_h, FilterType::Lanczos3),
+            FitMode::Cover => {
+                let scale = (dst_w as f64 / src_w as f64).max(dst_h as f64 / src_h as f64);
+                let scaled_w = ((src_w as f64 * scale).round() as u32).max(dst_w);
+                let scaled_h = ((src_h as f64 * scale).round() as u32).max(dst_h);
+                let resized = resize(&rgb, scaled_w, scaled_h, FilterType::Lanczos3);
+                let crop_x = (scaled_w - dst_w) / 2;
+                let crop_y = (scaled_h - dst_h) / 2;
+                image::imageops::crop_imm(&resized, crop_x, crop_y, dst_w, dst_h).to_image()
+            }
+            FitMode::Contain => {
+                let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+                let scaled_w = ((src_w as f64 * scale).round() as u32).clamp(1, dst_w);
+                let scaled_h = ((src_h as f64 * scale).round() as u32).clamp(1, dst_h);
+                let resized = resize(&rgb, scaled_w, scaled_h, FilterType::Lanczos3);
+                let mut canvas = RgbImage::from_pixel(dst_w, dst_h, Rgb(transform.background_rgb));
+                let offset_x = i64::from((dst_w - scaled_w) / 2);
+                let offset_y = i64::from((dst_h - scaled_h) / 2);
+                image::imageops::overlay(&mut canvas, &resized, offset_x, offset_y);
+                canvas
+            }
+        };
+        out.into_raw()
+    };
+
+    let sha256 = Sha256::digest(&fitted).into();
+    Ok(NormalizedImage {
+        width,
+        height,
+        rgb: fitted,
+        sha256,
+    })
+}
+
+#[cfg(feature = "decode")]
+fn build_image_limits(limits: DecodeLimits) -> image::Limits {
+    let mut lim = image::Limits::default();
+    lim.max_image_width = Some(limits.max_width);
+    lim.max_image_height = Some(limits.max_height);
+    lim.max_alloc = Some(limits.max_alloc_bytes);
+    lim
+}
+
+/// Decode encoded image bytes (`PNG`, `JPEG`, `BMP`, `WebP`) under explicit dimension
+/// and allocation bounds, composite alpha over `transform.background_rgb`, rotate, and fit.
+#[cfg(feature = "decode")]
+pub fn decode_and_fit_bytes(
+    bytes: &[u8],
+    width: u16,
+    height: u16,
+    transform: SourceTransform,
+    limits: DecodeLimits,
+) -> Result<NormalizedImage, PhotoError> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| PhotoError::ImageDecode {
+            path: "<memory>".to_owned(),
+            reason: e.to_string(),
+        })?;
+    reader.limits(build_image_limits(limits));
+    let dyn_img = reader.decode().map_err(|e| PhotoError::ImageDecode {
+        path: "<memory>".to_owned(),
+        reason: e.to_string(),
+    })?;
+    normalize_and_fit_dynamic(dyn_img, width, height, transform)
+}
+
+/// Decode an image file under explicit dimension/allocation bounds, composite alpha,
+/// apply device + user rotation, and fit to `width × height` RGB24.
+#[cfg(feature = "decode")]
+pub fn decode_and_fit_image_with(
+    path: &Path,
+    width: u16,
+    height: u16,
+    transform: SourceTransform,
+    limits: DecodeLimits,
+) -> Result<NormalizedImage, PhotoError> {
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| PhotoError::ImageDecode {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?
+        .with_guessed_format()
+        .map_err(|e| PhotoError::ImageDecode {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    reader.limits(build_image_limits(limits));
+    let dyn_img = reader.decode().map_err(|e| PhotoError::ImageDecode {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    normalize_and_fit_dynamic(dyn_img, width, height, transform)
+}
+
 /// Decode an image file (`PNG`, `JPEG`, `BMP`, `WebP`) and fit it to `width × height` RGB24.
 #[cfg(feature = "decode")]
 pub fn decode_and_fit_image(
@@ -650,54 +1101,45 @@ pub fn decode_and_fit_image(
     height: u16,
     fit: FitMode,
 ) -> Result<Vec<u8>, PhotoError> {
-    use image::imageops::{resize, FilterType};
-    use image::{Rgb, RgbImage};
-
-    if width == 0 || height == 0 {
-        return Err(PhotoError::ZeroDimension);
-    }
-
-    let dyn_img = image::open(path).map_err(|e| PhotoError::ImageDecode {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    let rgb = dyn_img.to_rgb8();
-    let (src_w, src_h) = rgb.dimensions();
-    if src_w == 0 || src_h == 0 {
-        return Err(PhotoError::ZeroDimension);
-    }
-
-    let dst_w = u32::from(width);
-    let dst_h = u32::from(height);
-    if src_w == dst_w && src_h == dst_h {
-        return Ok(rgb.into_raw());
-    }
-
-    let out = match fit {
-        FitMode::Stretch => resize(&rgb, dst_w, dst_h, FilterType::Lanczos3),
-        FitMode::Cover => {
-            let scale = (dst_w as f64 / src_w as f64).max(dst_h as f64 / src_h as f64);
-            let scaled_w = ((src_w as f64 * scale).round() as u32).max(dst_w);
-            let scaled_h = ((src_h as f64 * scale).round() as u32).max(dst_h);
-            let resized = resize(&rgb, scaled_w, scaled_h, FilterType::Lanczos3);
-            let crop_x = (scaled_w - dst_w) / 2;
-            let crop_y = (scaled_h - dst_h) / 2;
-            image::imageops::crop_imm(&resized, crop_x, crop_y, dst_w, dst_h).to_image()
-        }
-        FitMode::Contain => {
-            let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
-            let scaled_w = ((src_w as f64 * scale).round() as u32).clamp(1, dst_w);
-            let scaled_h = ((src_h as f64 * scale).round() as u32).clamp(1, dst_h);
-            let resized = resize(&rgb, scaled_w, scaled_h, FilterType::Lanczos3);
-            let mut canvas = RgbImage::from_pixel(dst_w, dst_h, Rgb([255, 255, 255]));
-            let offset_x = i64::from((dst_w - scaled_w) / 2);
-            let offset_y = i64::from((dst_h - scaled_h) / 2);
-            image::imageops::overlay(&mut canvas, &resized, offset_x, offset_y);
-            canvas
-        }
+    let transform = SourceTransform {
+        fit,
+        ..SourceTransform::default()
     };
+    decode_and_fit_image_with(path, width, height, transform, DecodeLimits::default())
+        .map(|img| img.rgb)
+}
 
-    Ok(out.into_raw())
+/// Decode encoded image bytes under bounded limits, normalize/rotate/fit, and dither.
+#[cfg(feature = "decode")]
+pub fn dither_image_bytes(
+    bytes: &[u8],
+    width: u16,
+    height: u16,
+    transform: SourceTransform,
+    limits: DecodeLimits,
+    palette: &DisplayPalette,
+    settings: &RenderSettings,
+) -> Result<(NormalizedImage, RenderResult), PhotoError> {
+    let norm = decode_and_fit_bytes(bytes, width, height, transform, limits)?;
+    let rendered = dither_rgb(width, height, &norm.rgb, palette, settings)?;
+    Ok((norm, rendered))
+}
+
+/// Decode an image file with full transform/limits, returning both the normalized source
+/// (including its SHA-256) and the dithered result.
+#[cfg(feature = "decode")]
+pub fn dither_image_file_with(
+    path: &Path,
+    width: u16,
+    height: u16,
+    transform: SourceTransform,
+    limits: DecodeLimits,
+    palette: &DisplayPalette,
+    settings: &RenderSettings,
+) -> Result<(NormalizedImage, RenderResult), PhotoError> {
+    let norm = decode_and_fit_image_with(path, width, height, transform, limits)?;
+    let rendered = dither_rgb(width, height, &norm.rgb, palette, settings)?;
+    Ok((norm, rendered))
 }
 
 /// Decode an image file, fit it to `width × height`, and dither it against `palette`.
@@ -735,6 +1177,7 @@ pub enum PhotoError {
     UnknownBuiltinPalette(String),
     UnknownAlgorithm(String),
     UnknownFitMode(String),
+    UnknownRotation(String),
     DitherFailed(String),
     Framebuffer(FramebufferError),
     FrameLayout(FrameLayoutError),
@@ -777,6 +1220,9 @@ impl fmt::Display for PhotoError {
             Self::UnknownBuiltinPalette(name) => write!(f, "unknown built-in palette '{name}'"),
             Self::UnknownAlgorithm(name) => write!(f, "unknown dither algorithm '{name}'"),
             Self::UnknownFitMode(name) => write!(f, "unknown fit mode '{name}'"),
+            Self::UnknownRotation(name) => {
+                write!(f, "unknown rotation '{name}' (expected 0, 90, 180, or 270)")
+            }
             Self::DitherFailed(msg) => write!(f, "dithering failed: {msg}"),
             Self::Framebuffer(err) => write!(f, "framebuffer packing failed: {err:?}"),
             Self::FrameLayout(err) => write!(f, "frame layout packing failed: {err:?}"),
@@ -1034,5 +1480,201 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn golden_matrix_covers_every_palette_and_every_algorithm() {
+        let rgb = sample_asymmetric_5x3_rgb();
+        let palettes = [
+            DisplayPalette::builtin(ColorScheme::Mono1Bpp).unwrap(),
+            DisplayPalette::builtin(ColorScheme::BwrDualPlane).unwrap(),
+            DisplayPalette::builtin(ColorScheme::BwyDualPlane).unwrap(),
+            DisplayPalette::builtin(ColorScheme::Bwry2Bpp).unwrap(),
+            DisplayPalette::builtin(ColorScheme::Spectra6Nibble).unwrap(),
+            DisplayPalette::builtin(ColorScheme::Gray4Bpp2).unwrap(),
+            DisplayPalette::builtin_by_name("ideal_grayscale4").unwrap(),
+            DisplayPalette::builtin(ColorScheme::Gray16Bpp4).unwrap(),
+            DisplayPalette::builtin(ColorScheme::SevenColor).unwrap(),
+        ];
+        let algorithms = [
+            DitherAlgorithm::None,
+            DitherAlgorithm::Burkes,
+            DitherAlgorithm::Ordered,
+            DitherAlgorithm::FloydSteinberg,
+            DitherAlgorithm::Atkinson,
+            DitherAlgorithm::Stucki,
+            DitherAlgorithm::Sierra,
+            DitherAlgorithm::SierraLite,
+            DitherAlgorithm::JarvisJudiceNinke,
+            DitherAlgorithm::Dizzy,
+        ];
+        for pal in &palettes {
+            let max_idx = pal.provenance().scheme.palette_len();
+            for &algo in &algorithms {
+                let settings = RenderSettings {
+                    algorithm: algo,
+                    ..Default::default()
+                };
+                let res = dither_rgb(5, 3, &rgb, pal, &settings).unwrap();
+                assert_eq!(res.canonical_pixels.len(), 15);
+                assert_eq!(res.preview_rgb.len(), 45);
+                assert!(
+                    res.canonical_pixels.iter().all(|&px| px < max_idx),
+                    "out-of-range canonical index for {} / {algo}",
+                    pal.provenance().id
+                );
+                let packed = res.pack_with_layout(FrameLayout::default()).unwrap();
+                assert_eq!(
+                    packed.len(),
+                    pal.provenance().scheme.required_len(5, 3).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_palette_and_auto_contrast_stretch_midtones() {
+        let entries = [
+            CalibrationEntry {
+                code: 3,
+                l_x100: 1800,
+                a_x100: 0,
+                b_x100: 0,
+            },
+            CalibrationEntry {
+                code: 1,
+                l_x100: 5200,
+                a_x100: 0,
+                b_x100: 0,
+            },
+            CalibrationEntry {
+                code: 2,
+                l_x100: 7600,
+                a_x100: 0,
+                b_x100: 0,
+            },
+            CalibrationEntry {
+                code: 0,
+                l_x100: 10000,
+                a_x100: 0,
+                b_x100: 0,
+            },
+        ];
+        let cal = DisplayPalette::from_calibration(
+            "x4_cal_gray4",
+            ColorScheme::Gray4Bpp2,
+            true,
+            &entries,
+        )
+        .unwrap();
+        assert!(cal.provenance().measured);
+
+        // Low-contrast 8x2 gradient spanning only [80..=170].
+        let mut rgb = Vec::with_capacity(16 * 3);
+        for i in 0..16u8 {
+            let v = 80 + i * 6;
+            rgb.extend_from_slice(&[v, v, v]);
+        }
+        let plain = dither_rgb(
+            8,
+            2,
+            &rgb,
+            &cal,
+            &RenderSettings {
+                algorithm: DitherAlgorithm::None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stretched = dither_rgb(
+            8,
+            2,
+            &rgb,
+            &cal,
+            &RenderSettings {
+                algorithm: DitherAlgorithm::None,
+                auto_contrast: true,
+                contrast: 1.2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(plain.fingerprint, stretched.fingerprint);
+        // Auto-contrast pulls dark end (80) down to canonical black (0) and bright end (170) to white (3).
+        assert_eq!(stretched.canonical_pixels[0], 0);
+        assert_eq!(*stretched.canonical_pixels.last().unwrap(), 3);
+    }
+
+    #[cfg(feature = "decode")]
+    #[test]
+    fn bounded_decode_normalizes_alpha_rotates_and_enforces_limits() {
+        // 4x2 RGBA PNG: top-left opaque red, top-right transparent (must composite over bg).
+        let mut rgba = image::RgbaImage::new(4, 2);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = if x == 0 && y == 0 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            };
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+
+        // Enforce max_width = 2 rejects 4x2 PNG cleanly.
+        let tight = DecodeLimits {
+            max_width: 2,
+            max_height: 2,
+            max_alloc_bytes: 1024 * 1024,
+        };
+        assert!(matches!(
+            decode_and_fit_bytes(&png_bytes, 2, 4, SourceTransform::default(), tight),
+            Err(PhotoError::ImageDecode { .. })
+        ));
+
+        // Rotate 90 deg CW: 4x2 becomes 2x4; (0,0) black moves to top-right (1,0), transparent -> white.
+        let transform = SourceTransform {
+            device_rotation: Rotation::Deg0,
+            user_rotation: Rotation::Deg90,
+            fit: FitMode::Stretch,
+            background_rgb: [255, 255, 255],
+        };
+        let norm =
+            decode_and_fit_bytes(&png_bytes, 2, 4, transform, DecodeLimits::default()).unwrap();
+        assert_eq!(&norm.rgb[0..3], &[255, 255, 255]); // (0,0) white
+        assert_eq!(&norm.rgb[3..6], &[0, 0, 0]); // (1,0) rotated black
+
+        // Also verify real JPEG decode path.
+        let mut jpg_bytes = Vec::new();
+        let jpg_src = image::RgbImage::from_pixel(6, 4, image::Rgb([120, 120, 120]));
+        image::DynamicImage::ImageRgb8(jpg_src)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpg_bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode jpeg");
+        let mono = DisplayPalette::builtin(ColorScheme::Mono1Bpp).unwrap();
+        let (norm_jpg, res_jpg) = dither_image_bytes(
+            &jpg_bytes,
+            9,
+            3,
+            SourceTransform {
+                fit: FitMode::Contain,
+                ..SourceTransform::default()
+            },
+            DecodeLimits::default(),
+            &mono,
+            &RenderSettings {
+                algorithm: DitherAlgorithm::Ordered,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(norm_jpg.rgb.len(), 9 * 3 * 3);
+        assert_eq!(res_jpg.canonical_pixels.len(), 27);
     }
 }

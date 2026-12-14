@@ -1,0 +1,44 @@
+{
+  "format": "epaper-palette",
+  "version": 1,
+  "measured": true,
+  "source": "4-level Carta grayscale e-paper (EP426_800x480 SSD1677 4-gray LUT), white-normalized CIE L*a*b* appearance calibrated against glass bar verification",
+  "entries": [
+    {
+      "appearance": [
+        18.0,
+        0.0,
+        0.0
+      ],
+      "name": "black",
+      "nominal": "#000000"
+    },
+    {
+      "appearance": [
+        52.0,
+        0.0,
+        0.0
+      ],
+      "name": "gray1",
+      "nominal": "#555555"
+    },
+    {
+      "appearance": [
+        76.0,
+        0.0,
+        0.0
+      ],
+      "name": "gray2",
+      "nominal": "#aaaaaa"
+    },
+    {
+      "appearance": [
+        100.0,
+        0.0,
+        0.0
+      ],
+      "name": "white",
+      "nominal": "#ffffff"
+    }
+  ]
+}

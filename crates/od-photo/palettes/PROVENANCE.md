@@ -17,3 +17,4 @@ All palette JSON files in this directory are copied verbatim from:
 | `ideal_grayscale16.json` | `Gray16Bpp4` | Synthetic | `55774cb7d0d933da8f74fe3dcf7ff80635332914952577f647a08673fe05d988` |
 | `ideal_seven_color.json` | `SevenColor` | Synthetic | `b0aa41f99fad26698d214af0eac2c0f99c145bac3cdb55d655c53c8ee38d2b2e` |
 | `spectra_7_3_6color.json` | `Spectra6Nibble` | Measured | `7661323de8984b0a4c967756ef644ebe4a5770a4d19ae8c00d2e0ff428b0559c` |
+| `carta_4gray.json` | `Gray4Bpp2` | Measured (X4 glass) | `78ecf10be948c27801a93998253d8aa34935b12f0395609bc78940ff34d951a0` |

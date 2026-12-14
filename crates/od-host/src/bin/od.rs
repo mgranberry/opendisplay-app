@@ -480,6 +480,12 @@ struct UploadArgs {
     dither: String,
     palette: Option<String>,
     fit: String,
+    rotate: String,
+    contrast: Option<f64>,
+    exposure: Option<f64>,
+    saturation: Option<f64>,
+    tone: Option<f64>,
+    auto_contrast: bool,
     drive_mode: Option<String>,
     pipe_ack_every: Option<u8>,
     timeout_ms: Option<u64>,
@@ -502,6 +508,12 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
         dither: "burkes".to_string(),
         palette: None,
         fit: "cover".to_string(),
+        rotate: "0".to_string(),
+        contrast: None,
+        exposure: None,
+        saturation: None,
+        tone: None,
+        auto_contrast: false,
         drive_mode: None,
         pipe_ack_every: None,
         timeout_ms: None,
@@ -613,6 +625,53 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
                 validate_fit_arg(val).map_err(|e| (EXIT_USAGE, e))?;
                 parsed.fit = val.clone();
                 i += 2;
+            }
+            "--rotate" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    (
+                        EXIT_USAGE,
+                        "--rotate requires a value (0, 90, 180, 270)".into(),
+                    )
+                })?;
+                validate_rotate_arg(val).map_err(|e| (EXIT_USAGE, e))?;
+                parsed.rotate = val.clone();
+                i += 2;
+            }
+            "--contrast" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--contrast requires a number".into()))?;
+                let n = parse_non_negative_f64("--contrast", val)?;
+                parsed.contrast = Some(n);
+                i += 2;
+            }
+            "--exposure" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--exposure requires a number".into()))?;
+                let n = parse_non_negative_f64("--exposure", val)?;
+                parsed.exposure = Some(n);
+                i += 2;
+            }
+            "--saturation" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--saturation requires a number".into()))?;
+                let n = parse_non_negative_f64("--saturation", val)?;
+                parsed.saturation = Some(n);
+                i += 2;
+            }
+            "--tone" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--tone requires a number".into()))?;
+                let n = parse_non_negative_f64("--tone", val)?;
+                parsed.tone = Some(n);
+                i += 2;
+            }
+            "--auto-contrast" => {
+                parsed.auto_contrast = true;
+                i += 1;
             }
             "--drive-mode" => {
                 let val = args
@@ -1740,6 +1799,28 @@ fn validate_fit_arg(_val: &str) -> Result<(), String> {
 }
 
 #[cfg(feature = "photo-decode")]
+fn validate_rotate_arg(val: &str) -> Result<(), String> {
+    val.parse::<od_photo::Rotation>()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "photo-decode"))]
+fn validate_rotate_arg(_val: &str) -> Result<(), String> {
+    Err("image rotation requires od-host 'photo-decode' feature".to_string())
+}
+
+fn parse_non_negative_f64(flag: &str, val: &str) -> Result<f64, (u8, String)> {
+    let n = val
+        .parse::<f64>()
+        .map_err(|e| (EXIT_USAGE, format!("invalid {flag} '{val}': {e}")))?;
+    if !n.is_finite() || n < 0.0 {
+        return Err((EXIT_USAGE, format!("{flag} must be finite and >= 0")));
+    }
+    Ok(n)
+}
+
+#[cfg(feature = "photo-decode")]
 fn build_image_file_frame(
     path_str: &str,
     width: u16,
@@ -1747,13 +1828,17 @@ fn build_image_file_frame(
     scheme: ColorScheme,
     opts: &UploadArgs,
 ) -> Result<IndexedFrame, String> {
-    use od_photo::{dither_image_file, DisplayPalette, DitherAlgorithm, FitMode, RenderSettings};
+    use od_photo::{
+        dither_image_file_with, DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode,
+        RenderSettings, Rotation, SourceTransform,
+    };
 
     let algorithm = opts
         .dither
         .parse::<DitherAlgorithm>()
         .map_err(|e| e.to_string())?;
     let fit = opts.fit.parse::<FitMode>().map_err(|e| e.to_string())?;
+    let user_rotation = opts.rotate.parse::<Rotation>().map_err(|e| e.to_string())?;
     let palette = match opts.palette.as_deref() {
         Some(spec) if std::path::Path::new(spec).is_file() => {
             let json = std::fs::read_to_string(spec)
@@ -1763,15 +1848,34 @@ fn build_image_file_frame(
         Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
         None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
     };
-    let settings = RenderSettings {
+    let mut settings = RenderSettings {
         algorithm,
+        auto_contrast: opts.auto_contrast,
         ..Default::default()
     };
-    let result = dither_image_file(
+    if let Some(c) = opts.contrast {
+        settings.contrast = c;
+    }
+    if let Some(e) = opts.exposure {
+        settings.exposure = e;
+    }
+    if let Some(s) = opts.saturation {
+        settings.saturation = s;
+    }
+    if let Some(t) = opts.tone {
+        settings.tone = t;
+    }
+    let transform = SourceTransform {
+        user_rotation,
+        fit,
+        ..SourceTransform::default()
+    };
+    let (_norm, result) = dither_image_file_with(
         std::path::Path::new(path_str),
         width,
         height,
-        fit,
+        transform,
+        DecodeLimits::default(),
         &palette,
         &settings,
     )
