@@ -177,14 +177,13 @@ where
         }
         let cap = self.stage.len();
         let direct_min = DIRECT_WRITE_MIN_LEN.min(cap);
-        if self.stage_len == 0 && (cap == 0 || packed.len() >= direct_min) {
+        if cap == 0 || packed.len() >= direct_min {
+            // Preserve strict FIFO byte order: flush any staged prefix before bypassing stage.
+            self.flush_stage().await?;
             return self.send_data(packed).await;
         }
         if self.stage_len + packed.len() > cap {
             self.flush_stage().await?;
-        }
-        if cap == 0 || packed.len() >= direct_min {
-            return self.send_data(packed).await;
         }
         let end = self.stage_len + packed.len();
         self.stage[self.stage_len..end].copy_from_slice(packed);
@@ -439,5 +438,38 @@ mod tests {
                 std::vec![0x01],
             ]
         );
+    }
+
+    #[test]
+    fn write_chunk_preserves_fifo_order_when_large_chunk_follows_staged_prefix() {
+        let mut stage = [0u8; WRITE_STAGE_LEN];
+        let mut sink = Ssd1677Sink::new(MockSpi::default(), MockPin, MockPin, MockPin, &mut stage);
+        let disp = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+        block_on(sink.begin_frame(disp, None)).unwrap();
+        sink.spi.writes.clear();
+
+        // Stage a < DIRECT_WRITE_MIN_LEN prefix, then send a >= DIRECT_WRITE_MIN_LEN chunk
+        // where 400 + 1500 <= WRITE_STAGE_LEN, followed by another small tail chunk.
+        block_on(sink.write_chunk(0, &[0x11; 400])).unwrap();
+        block_on(sink.write_chunk(400, &[0x22; 1500])).unwrap();
+        block_on(sink.write_chunk(1900, &[0x33; 300])).unwrap();
+        block_on(sink.refresh(RefreshMode::Full)).unwrap();
+
+        // Pixel writes occur before the refresh command sequence (0x22, 0xF7, 0x20, 0x10, 0x01).
+        let pixel_writes = &sink.spi.writes[..sink.spi.writes.len() - 5];
+        let mut got = Vec::new();
+        for w in pixel_writes {
+            got.extend_from_slice(w);
+        }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x11; 400]);
+        expected.extend_from_slice(&[0x22; 1500]);
+        expected.extend_from_slice(&[0x33; 300]);
+        assert_eq!(got, expected);
     }
 }
