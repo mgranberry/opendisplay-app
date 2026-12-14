@@ -305,7 +305,8 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     bin.set_inputpin6(PIN_NONE);
     bin.set_inputpin7(PIN_NONE);
     bin.set_inputpin8(PIN_NONE);
-    bin.set_isused(0x01);
+    // Bits 0..6: Power (GPIO 3) + 6 ADC-ladder buttons (Right/Left/Confirm/Back/Down/Up).
+    bin.set_isused(0x7F);
     bin.set_invert(0x01);
     bin.set_pullups(0x01);
     push_packet(&mut pkts, &mut pos, BinaryInputs::<()>::ID, bin.as_bytes());
