@@ -1135,6 +1135,20 @@ pub async fn ble_run_upload_session(
     transport.reset_attempt_metrics();
     let spec_dither = {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.events.clear();
+        let stale_ids: Vec<u64> = hub
+            .connections
+            .iter()
+            .filter(|(_, c)| c.device_key == req.device_key)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale_ids {
+            if let Some(mut conn) = hub.connections.remove(&id) {
+                if let Some(mut sess) = conn.session.take() {
+                    let _ = sess.retire("superseded_by_new_session");
+                }
+            }
+        }
         hub.active_job_id = req.job_id;
         hub.expected_total_bytes = 0;
         hub.emit_progress("connecting", 0.05, 0, 0);
@@ -1705,6 +1719,10 @@ mod tests {
                         *conn_ref.lock().unwrap() = cmd.connection_id;
                         assert!(ble_on_connected(cmd.connection_id));
                     }
+                    "disconnect" => {
+                        rx.lock().unwrap().reset();
+                        pipe_rx.lock().unwrap().reset();
+                    }
                     "discover_and_subscribe" => {
                         *sub_ref.lock().unwrap() = cmd.subscription_id;
                         let limits = ble_on_gatt_ready(
@@ -1874,6 +1892,30 @@ mod tests {
             let old_sub = *active_sub.lock().unwrap();
             assert!(!ble_on_notification(old_conn, old_sub, vec![0x00, 0x01]));
             assert!(!ble_on_write_complete(old_conn, 999, None));
+
+            // Back-to-back second session on the same device_key must not wedge.
+            let report2 = ble_run_upload_session(
+                BleUploadSessionRequest {
+                    job_id: 2,
+                    device_key: "sim-x4".to_owned(),
+                    simulated: true,
+                    fixture_name: Some("mono_odd".to_owned()),
+                    width: 9,
+                    height: 3,
+                    color_scheme_wire: 0,
+                    rgba: Vec::new(),
+                    algorithm: "ordered".to_owned(),
+                    refresh_mode: "full".to_owned(),
+                },
+                Arc::clone(&cancel),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                report2.outcome, "completed",
+                "second session error={:?}",
+                report2.error
+            );
         });
     }
 

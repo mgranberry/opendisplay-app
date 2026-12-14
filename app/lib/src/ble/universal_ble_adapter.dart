@@ -298,6 +298,7 @@ class BleBridgeController extends ChangeNotifier {
   StreamSubscription<BlePlatformAdv>? _scanSub;
   StreamSubscription<frb_ble.BleBridgeCommand>? _cmdSub;
   StreamSubscription<frb_ble.BleProgressEvent>? _progressSub;
+  Future<void> _cmdQueue = Future<void>.value();
   final Map<BigInt, _ActiveGattBinding> _bindings = {};
 
   BleAdapterStatus get status => _status;
@@ -332,7 +333,10 @@ class BleBridgeController extends ChangeNotifier {
 
     _cmdSub = frb.bleOpenCommandChannel().listen((cmd) {
       if (_disposed) return;
-      unawaited(_handleRustCommand(cmd));
+      _cmdQueue = _cmdQueue.then((_) {
+        if (_disposed) return Future<void>.value();
+        return _handleRustCommand(cmd);
+      });
     });
 
     _progressSub = frb.bleOpenProgressChannel().listen((ev) {
@@ -432,6 +436,7 @@ class BleBridgeController extends ChangeNotifier {
     if (_disposed || tag == null || _uploading) return null;
     await bind();
     await stopScan();
+    await _cmdQueue;
 
     final jobId = frb.allocateJobId();
     _activeJobId = jobId;
@@ -468,6 +473,10 @@ class BleBridgeController extends ChangeNotifier {
       }
       return null;
     } finally {
+      // Allow any final Rust disconnect command to enqueue and finish on Android
+      // before re-enabling Send so back-to-back taps cannot race disconnect vs connect.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await _cmdQueue;
       _uploading = false;
       _activeJobId = null;
       _safeNotify();
