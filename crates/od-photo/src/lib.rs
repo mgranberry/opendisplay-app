@@ -28,6 +28,7 @@ const IDEAL_GRAY4_JSON: &str = include_str!("../palettes/ideal_grayscale4.json")
 const IDEAL_GRAY16_JSON: &str = include_str!("../palettes/ideal_grayscale16.json");
 const IDEAL_SEVEN_COLOR_JSON: &str = include_str!("../palettes/ideal_seven_color.json");
 const SPECTRA6_MEASURED_JSON: &str = include_str!("../palettes/spectra_7_3_6color.json");
+const SPECTRA6_V2_JSON: &str = include_str!("../palettes/spectra_7_3_6color_v2.json");
 const SPECTRA6_CR30_JSON: &str = include_str!("../palettes/spectra_7_3_6color_cr30.json");
 const CARTA_4GRAY_JSON: &str = include_str!("../palettes/carta_4gray.json");
 
@@ -453,7 +454,7 @@ impl DisplayPalette {
             ColorScheme::BwrDualPlane => ("ideal_bwr", IDEAL_BWR_JSON),
             ColorScheme::BwyDualPlane => ("ideal_bwy", IDEAL_BWY_JSON),
             ColorScheme::Bwry2Bpp => ("ideal_bwry", IDEAL_BWRY_JSON),
-            ColorScheme::Spectra6Nibble => ("spectra_7_3_6color_cr30", SPECTRA6_CR30_JSON),
+            ColorScheme::Spectra6Nibble => ("spectra_7_3_6color_v2", SPECTRA6_V2_JSON),
             ColorScheme::Gray4Bpp2 => ("carta_4gray", CARTA_4GRAY_JSON),
             ColorScheme::Gray16Bpp4 => ("ideal_grayscale16", IDEAL_GRAY16_JSON),
             ColorScheme::SevenColor => ("ideal_seven_color", IDEAL_SEVEN_COLOR_JSON),
@@ -474,6 +475,7 @@ impl DisplayPalette {
             "ideal_grayscale16" => (ColorScheme::Gray16Bpp4, IDEAL_GRAY16_JSON),
             "ideal_seven_color" => (ColorScheme::SevenColor, IDEAL_SEVEN_COLOR_JSON),
             "spectra_7_3_6color" => (ColorScheme::Spectra6Nibble, SPECTRA6_MEASURED_JSON),
+            "spectra_7_3_6color_v2" => (ColorScheme::Spectra6Nibble, SPECTRA6_V2_JSON),
             "spectra_7_3_6color_cr30" => (ColorScheme::Spectra6Nibble, SPECTRA6_CR30_JSON),
             other => return Err(PhotoError::UnknownBuiltinPalette(other.to_owned())),
         };

@@ -57,7 +57,7 @@ fn main() -> ExitCode {
                   [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] \
                   [--refresh-mode full|fast|partial] [--before <FIXTURE>] [--region x,y,w,h]... \
                   [--seed <FIXTURE>] [--establish-baseline] [--compression auto|prefer|none] \
-                  [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] \
+                  [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] [--refine] \
                   [--pipe-ack-every <N>] [--timeout-ms <N>] [--jsonl]"
             );
             EXIT_USAGE
@@ -486,6 +486,7 @@ struct UploadArgs {
     saturation: Option<f64>,
     tone: Option<f64>,
     auto_contrast: bool,
+    refine: bool,
     drive_mode: Option<String>,
     pipe_ack_every: Option<u8>,
     timeout_ms: Option<u64>,
@@ -514,6 +515,7 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
         saturation: None,
         tone: None,
         auto_contrast: false,
+        refine: false,
         drive_mode: None,
         pipe_ack_every: None,
         timeout_ms: None,
@@ -671,6 +673,10 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
             }
             "--auto-contrast" => {
                 parsed.auto_contrast = true;
+                i += 1;
+            }
+            "--refine" | "--dbs" => {
+                parsed.refine = true;
                 i += 1;
             }
             "--drive-mode" => {
@@ -1851,6 +1857,7 @@ fn build_image_file_frame(
     let mut settings = RenderSettings {
         algorithm,
         auto_contrast: opts.auto_contrast,
+        refine_dithering: opts.refine,
         ..Default::default()
     };
     if let Some(c) = opts.contrast {
