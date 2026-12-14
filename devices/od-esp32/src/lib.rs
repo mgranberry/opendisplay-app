@@ -181,3 +181,36 @@ pub mod storage {
 }
 
 pub use od_device::epd;
+
+pub mod adc {
+    use esp_hal::analog::adc::{Adc, AdcCalScheme, AdcChannel, AdcPin};
+    use esp_hal::Blocking;
+
+    /// Number of oneshot ADC samples averaged per reading.
+    pub const ADC_AVG_SAMPLES: usize = 8;
+
+    /// Read [`ADC_AVG_SAMPLES`] oneshot samples from `pin` and return their integer average.
+    /// When `pin` was configured with `enable_pin_with_cal`, the returned value is in mV.
+    pub fn read_averaged<'a, ADCX, PIN, CS>(
+        adc: &mut Adc<'a, ADCX, Blocking>,
+        pin: &mut AdcPin<PIN, ADCX, CS>,
+    ) -> Option<u16>
+    where
+        ADCX: esp_hal::analog::adc::RegisterAccess + 'a,
+        PIN: AdcChannel,
+        CS: AdcCalScheme<ADCX>,
+    {
+        let mut sum = 0u32;
+        for _ in 0..ADC_AVG_SAMPLES {
+            let sample = loop {
+                match adc.read_oneshot(pin) {
+                    Ok(v) => break v,
+                    Err(nb::Error::WouldBlock) => core::hint::spin_loop(),
+                    Err(_) => return None,
+                }
+            };
+            sum += u32::from(sample);
+        }
+        Some((sum / ADC_AVG_SAMPLES as u32) as u16)
+    }
+}

@@ -4,6 +4,15 @@ use core::cell::{Cell, RefCell};
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
 
+/// Minimum battery voltage (mV) allowed for risky flash writes or panel refreshes.
+pub const LOW_BATTERY_GUARD_MV: u16 = 3300;
+
+/// Returns `true` if flash writes / EPD refreshes are safe under current power conditions.
+/// Always allows when USB-powered or when battery voltage has not been measured yet (`0`).
+pub const fn is_battery_safe_for_write(battery_mv: u16, usb_powered: bool) -> bool {
+    usb_powered || battery_mv == 0 || battery_mv >= LOW_BATTERY_GUARD_MV
+}
+
 /// Sleep depth inhibited by a [`SleepGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepLevel {
@@ -142,5 +151,14 @@ mod tests {
         drop(g_deep);
         assert!(lock.can_light_sleep());
         assert!(lock.can_deep_sleep());
+    }
+
+    #[test]
+    fn battery_write_guard_checks_usb_and_threshold() {
+        assert!(is_battery_safe_for_write(0, false));
+        assert!(is_battery_safe_for_write(2900, true));
+        assert!(!is_battery_safe_for_write(3299, false));
+        assert!(is_battery_safe_for_write(3300, false));
+        assert!(is_battery_safe_for_write(4150, false));
     }
 }

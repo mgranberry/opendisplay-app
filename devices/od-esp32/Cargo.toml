@@ -17,3 +17,4 @@ embedded-hal-async = "1.0"
 esp-hal = { version = "=1.3.0", features = ["unstable"] }
 esp-rtos = { version = "=0.5.0", features = ["embassy", "esp-radio", "esp-alloc"] }
 esp-radio = { version = "=1.0.0-rc.0", features = ["ble", "unstable"] }
+nb = "1"

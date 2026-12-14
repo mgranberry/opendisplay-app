@@ -1,9 +1,11 @@
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use od_device::config::DevicePowerConfig;
 use od_device::storage::{
     BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN,
 };
 use od_device::{DisplayConfiguration, DisplaySink};
 use od_device_ble::{
-    ConfigCommitError, ConfigPersistence, NoopConfigPersistence, TransferTimings,
+    ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
 };
 use od_esp32::storage::EspFlashRegion;
 use od_proto::config::{config_crc, encode_config, ConfigError};
@@ -27,7 +29,37 @@ const PIN_EPD_BUSY: u8 = 6;
 const PIN_SPI_CLK: u8 = 8;
 const PIN_SPI_MOSI: u8 = 10;
 const PIN_PWR_LATCH: u8 = 13;
+const PIN_USB_DETECT: u8 = 20;
 const PIN_EPD_CS: u8 = 21;
+
+static BATTERY_MV: AtomicU16 = AtomicU16::new(0);
+static USB_POWERED: AtomicBool = AtomicBool::new(false);
+static BUTTON_DATA: AtomicU8 = AtomicU8::new(0);
+static LOOP_COUNTER: AtomicU8 = AtomicU8::new(0);
+static VOLTAGE_SCALING_FACTOR: AtomicU16 = AtomicU16::new(2000);
+
+pub fn update_power_telemetry(battery_mv: u16, usb_powered: bool) {
+    BATTERY_MV.store(battery_mv, Ordering::Relaxed);
+    USB_POWERED.store(usb_powered, Ordering::Relaxed);
+}
+
+pub fn scale_battery_mv(adc_mv: u16) -> u16 {
+    let cfg = DevicePowerConfig {
+        voltage_scaling_factor: VOLTAGE_SCALING_FACTOR.load(Ordering::Relaxed),
+        ..Default::default()
+    };
+    cfg.scale_battery_mv(adc_mv)
+}
+
+pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
+    MsdTelemetry {
+        battery_mv: BATTERY_MV.load(Ordering::Relaxed),
+        temperature_half_c: 0,
+        button_data: BUTTON_DATA.load(Ordering::Relaxed),
+        loop_counter: LOOP_COUNTER.load(Ordering::Relaxed),
+        reboot_flag,
+    }
+}
 
 const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     width: X4_WIDTH,
@@ -69,6 +101,8 @@ impl<'d> X4ConfigPersistence<'d> {
                 len
             }
         };
+        let power_cfg = DevicePowerConfig::from_blob(&config_buf[..config_len]);
+        VOLTAGE_SCALING_FACTOR.store(power_cfg.voltage_scaling_factor, Ordering::Relaxed);
         Self {
             flash,
             store,
@@ -149,6 +183,8 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             .map_err(|_| ConfigCommitError)?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
+        let power_cfg = DevicePowerConfig::from_blob(blob);
+        VOLTAGE_SCALING_FACTOR.store(power_cfg.voltage_scaling_factor, Ordering::Relaxed);
         Ok(())
     }
 
@@ -168,6 +204,10 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         if let Err(err) = self.store.mark_boot_healthy(&mut self.flash) {
             esp_println::println!("mark_boot_healthy failed: {:?}", err);
         }
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        current_msd_telemetry(self.reboot_flag)
     }
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
@@ -247,7 +287,7 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     pwr.set_capacity_estimator(wire::CapacityEstimator::LiIon as u8);
     pwr.set_voltage_scaling_factor(2000);
     pwr.set_charge_enable_pin(PIN_NONE);
-    pwr.set_charge_state_pin(PIN_NONE);
+    pwr.set_charge_state_pin(PIN_USB_DETECT);
     push_packet(&mut pkts, &mut pos, PowerOption::<()>::ID, pwr.as_bytes());
 
     let mut disp = DisplayConfig::zeroed();

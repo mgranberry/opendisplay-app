@@ -46,7 +46,6 @@ const PIPE_IDLE_SACK_DELAY: Duration = Duration::from_millis(75);
 const REBOOT_FLUSH_DELAY: Duration = Duration::from_millis(150);
 const MSD_PAYLOAD_LEN: usize = 14;
 const MSD_STATUS_BYTE_INDEX: usize = 13;
-const MSD_DEFAULT_BATTERY_LOW: u8 = 80;
 /// Minimum RSSI (dBm) required before requesting 2M PHY so marginal proxy links stay on 1M.
 const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 /// Idle time without GATT command writes or an active upload before relaxing connection interval.
@@ -236,6 +235,12 @@ pub trait ConfigPersistence {
     fn reboot_flag(&self) -> bool;
     fn clear_reboot_flag(&mut self);
     fn mark_healthy(&mut self);
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        MsdTelemetry {
+            reboot_flag: self.reboot_flag(),
+            ..Default::default()
+        }
+    }
     fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
@@ -280,13 +285,37 @@ impl ConfigPersistence for NoopConfigPersistence<'_> {
     fn mark_healthy(&mut self) {}
 }
 
-pub fn build_msd_payload(reboot_flag: bool) -> [u8; MSD_PAYLOAD_LEN] {
+/// Live telemetry encoded into OpenDisplay v1 Manufacturer Specific Data (MSD).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MsdTelemetry {
+    pub battery_mv: u16,
+    /// Signed temperature in 0.5 °C units (`0` = 0.0 °C).
+    pub temperature_half_c: i16,
+    pub button_data: u8,
+    pub loop_counter: u8,
+    pub reboot_flag: bool,
+}
+
+pub fn build_msd_payload_from(telemetry: MsdTelemetry) -> [u8; MSD_PAYLOAD_LEN] {
     let mut payload = [0u8; MSD_PAYLOAD_LEN];
-    payload[11] = MSD_DEFAULT_BATTERY_LOW;
-    if reboot_flag {
-        payload[MSD_STATUS_BYTE_INDEX] |= wire::OD_MSD_STATUS_REBOOT_FLAG as u8;
+    payload[0] = telemetry.button_data;
+    payload[11] = (telemetry.temperature_half_c + 80).clamp(0, 255) as u8;
+    let batt_10mv = (telemetry.battery_mv / 10).min(0x1FF);
+    payload[12] = (batt_10mv & 0xFF) as u8;
+    let mut status = ((batt_10mv >> 8) & 1) as u8;
+    if telemetry.reboot_flag {
+        status |= wire::OD_MSD_STATUS_REBOOT_FLAG as u8;
     }
+    status |= (telemetry.loop_counter & 0x0F) << 4;
+    payload[MSD_STATUS_BYTE_INDEX] = status;
     payload
+}
+
+pub fn build_msd_payload(reboot_flag: bool) -> [u8; MSD_PAYLOAD_LEN] {
+    build_msd_payload_from(MsdTelemetry {
+        reboot_flag,
+        ..Default::default()
+    })
 }
 
 #[gatt_server]
@@ -415,11 +444,11 @@ impl<T> LinkController for T where
 
 fn encode_advertising_data(
     name: &str,
-    reboot_flag: bool,
+    telemetry: MsdTelemetry,
     adv_out: &mut [u8; 31],
     scan_out: &mut [u8; 31],
 ) -> (usize, usize) {
-    let msd = build_msd_payload(reboot_flag);
+    let msd = build_msd_payload_from(telemetry);
     let adv_with_name = AdStructure::encode_slice(
         &[
             AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
@@ -531,7 +560,7 @@ async fn run_with_sink_impl<
             let mut scan_data = [0; 31];
             let (advertisement_len, scan_data_len) = encode_advertising_data(
                 config.name,
-                persistence.reboot_flag(),
+                persistence.msd_telemetry(),
                 &mut advertisement,
                 &mut scan_data,
             );
@@ -617,7 +646,7 @@ async fn run_with_sink_tuned<
             let mut scan_data = [0; 31];
             let (advertisement_len, scan_data_len) = encode_advertising_data(
                 config.name,
-                persistence.reboot_flag(),
+                persistence.msd_telemetry(),
                 &mut advertisement,
                 &mut scan_data,
             );
@@ -1411,6 +1440,33 @@ mod tests {
                 & (wire::OD_MSD_STATUS_REBOOT_FLAG as u8),
             0
         );
+
+        let telemetry = MsdTelemetry {
+            battery_mv: 3850,
+            temperature_half_c: 47,
+            button_data: 0x05,
+            loop_counter: 9,
+            reboot_flag: true,
+        };
+        let payload = build_msd_payload_from(telemetry);
+        let decoded = od_proto::identity::ManufacturerData::decode(
+            od_proto::identity::MANUFACTURER_ID,
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(decoded.battery_mv, 3850);
+        assert_eq!(decoded.temperature_half_c, 47);
+        assert_eq!(decoded.loop_counter, 9);
+        match decoded.format {
+            od_proto::identity::MsdFormat::V1 {
+                dynamic_data,
+                flags,
+            } => {
+                assert_eq!(dynamic_data[0], 0x05);
+                assert!(flags.reboot_flag());
+            }
+            _ => panic!("expected V1 MSD"),
+        }
 
         let display = DisplayConfiguration {
             width: 16,

@@ -7,6 +7,7 @@
 #[cfg(feature = "zlib-rs")]
 extern crate alloc;
 
+pub mod config;
 #[cfg(feature = "epd")]
 pub mod epd;
 pub mod power;
