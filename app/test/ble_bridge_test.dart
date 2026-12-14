@@ -65,11 +65,16 @@ class _FakeBlePlatformDriver implements BlePlatformDriver {
   @override
   Future<void> connect(String deviceKey) async {
     connectCount += 1;
+    // Emit a stale/premature `false` before connect completes; must be ignored.
+    _connCtrls[deviceKey]?.add(false);
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    _connCtrls[deviceKey]?.add(true);
   }
 
   @override
   Future<void> disconnect(String deviceKey) async {
     disconnectCount += 1;
+    _connCtrls[deviceKey]?.add(false);
   }
 
   @override
@@ -213,6 +218,46 @@ void main() {
         data: Uint8List.fromList([0x00, 0x46]),
       ), isFalse);
 
+      controller.dispose();
+      await driver.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  test(
+    'OD-104 ignores premature disconnect and blocks double-tap re-entry',
+    () async {
+      final driver = _FakeBlePlatformDriver();
+      final controller = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath!),
+      );
+      driver.nextStatus = BleAdapterStatus.ready;
+      await controller.startScan();
+      driver.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:09',
+          localName: 'OpenDisplay-Race',
+          serviceUuids16: [0x2446],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.selectedTag?.deviceKey, 'AA:BB:CC:DD:EE:09');
+
+      // Double-tap sendTestPattern synchronously: second call must return null immediately.
+      final f1 = controller.sendTestPattern();
+      final f2 = controller.sendTestPattern();
+      expect(await f2, isNull);
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      // Premature false during connect() must NOT have aborted the connection.
+      expect(driver.connectCount, 1);
+      expect(driver.listenerInstalledBeforeSubscribe, isTrue);
+
+      await controller.cancelUpload();
+      await f1;
       controller.dispose();
       await driver.dispose();
     },

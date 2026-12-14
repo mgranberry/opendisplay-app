@@ -46,6 +46,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
   late final StudioUploadController _controller;
   late final BleBridgeController _ble;
   late final bool _ownsBle;
+  String _bleAlgorithm = 'ordered';
   ui.Image? _decodedPreview;
   BigInt? _decodedGeneration;
 
@@ -278,10 +279,27 @@ class _StudioShellPageState extends State<StudioShellPage> {
                   spacing: 8,
                   runSpacing: 8,
                   children: [
+                    for (final alg in const ['ordered', 'burkes', 'dizzy', 'none'])
+                      ChoiceChip(
+                        label: Text(alg),
+                        selected: _bleAlgorithm == alg,
+                        onSelected: _ble.isUploading
+                            ? null
+                            : (_) => setState(() => _bleAlgorithm = alg),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
                     FilledButton(
                       onPressed: selected == null || _ble.isUploading
                           ? null
-                          : () => unawaited(_ble.sendTestPattern()),
+                          : () => unawaited(
+                              _ble.sendTestPattern(algorithm: _bleAlgorithm),
+                            ),
                       child: const Text('Send Test Pattern'),
                     ),
                     OutlinedButton(
@@ -293,7 +311,9 @@ class _StudioShellPageState extends State<StudioShellPage> {
                     OutlinedButton(
                       onPressed: selected == null || _ble.isUploading
                           ? null
-                          : () => unawaited(_ble.sendTestPattern()),
+                          : () => unawaited(
+                              _ble.sendTestPattern(algorithm: _bleAlgorithm),
+                            ),
                       child: const Text('Reconnect & Resend'),
                     ),
                   ],

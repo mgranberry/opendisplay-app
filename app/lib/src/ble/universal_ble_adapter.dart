@@ -245,10 +245,13 @@ class _ActiveGattBinding {
   _ActiveGattBinding({
     required this.connectionId,
     required this.deviceKey,
+    required this.epoch,
   });
 
   final BigInt connectionId;
   final String deviceKey;
+  final int epoch;
+  bool established = false;
   BigInt subscriptionId = BigInt.zero;
   String? serviceUuid;
   String? charUuid;
@@ -284,6 +287,7 @@ class BleBridgeController extends ChangeNotifier {
 
   bool _disposed = false;
   bool _bound = false;
+  int _lifecycleEpoch = 0;
   BleAdapterStatus _status = BleAdapterStatus.ready;
   BigInt? _scanGeneration;
   List<frb_ble.BleDiscoveredTag> _tags = const [];
@@ -333,9 +337,16 @@ class BleBridgeController extends ChangeNotifier {
 
     _cmdSub = frb.bleOpenCommandChannel().listen((cmd) {
       if (_disposed) return;
-      _cmdQueue = _cmdQueue.then((_) {
-        if (_disposed) return Future<void>.value();
-        return _handleRustCommand(cmd);
+      _cmdQueue = _cmdQueue.then((_) async {
+        if (_disposed) return;
+        try {
+          await _handleRustCommand(cmd);
+        } catch (err) {
+          if (!_disposed) {
+            _lastError = err.toString();
+            _safeNotify();
+          }
+        }
       });
     });
 
@@ -434,21 +445,24 @@ class BleBridgeController extends ChangeNotifier {
   }) async {
     final tag = _selectedTag;
     if (_disposed || tag == null || _uploading) return null;
-    await bind();
-    await stopScan();
-    await _cmdQueue;
-
-    final jobId = frb.allocateJobId();
-    _activeJobId = jobId;
+    // Set _uploading synchronously before the first await so double-taps cannot re-enter.
     _uploading = true;
     _latestProgress = null;
     _lastError = null;
     _safeNotify();
 
-    final knownSameTag = _lastReport != null &&
-        _lastReport!.deviceKey == tag.deviceKey &&
-        _lastReport!.panelWidth > 0;
     try {
+      await bind();
+      await stopScan();
+      await _cmdQueue;
+      if (_disposed) return null;
+
+      final jobId = frb.allocateJobId();
+      _activeJobId = jobId;
+
+      final knownSameTag = _lastReport != null &&
+          _lastReport!.deviceKey == tag.deviceKey &&
+          _lastReport!.panelWidth > 0;
       final report = await frb.bleRunUploadSession(
         req: frb_ble.BleUploadSessionRequest(
           jobId: jobId,
@@ -495,6 +509,7 @@ class BleBridgeController extends ChangeNotifier {
     String reason, {
     BleAdapterStatus newStatus = BleAdapterStatus.ready,
   }) async {
+    _lifecycleEpoch += 1;
     await stopScan();
     final active = _bindings.values.toList(growable: false);
     _bindings.clear();
@@ -514,18 +529,26 @@ class BleBridgeController extends ChangeNotifier {
   }
 
   Future<void> _handleRustCommand(frb_ble.BleBridgeCommand cmd) async {
+    final epoch = _lifecycleEpoch;
     switch (cmd.kind) {
       case 'connect':
         final binding = _ActiveGattBinding(
           connectionId: cmd.connectionId,
           deviceKey: cmd.deviceKey,
+          epoch: epoch,
         );
         _bindings[cmd.connectionId] = binding;
         binding.connSub = _driver.connectionStream(cmd.deviceKey).listen((
           connected,
         ) {
-          if (_disposed || _bindings[cmd.connectionId] != binding) return;
-          if (!connected) {
+          if (_disposed ||
+              epoch != _lifecycleEpoch ||
+              _bindings[cmd.connectionId] != binding) {
+            return;
+          }
+          if (connected) {
+            binding.established = true;
+          } else if (binding.established) {
             unawaited(_cleanupBinding(cmd.connectionId));
             frb.bleOnDisconnected(
               connectionId: cmd.connectionId,
@@ -535,26 +558,37 @@ class BleBridgeController extends ChangeNotifier {
         });
         try {
           await _driver.connect(cmd.deviceKey);
-          if (_disposed || _bindings[cmd.connectionId] != binding) return;
+          if (_disposed ||
+              epoch != _lifecycleEpoch ||
+              _bindings[cmd.connectionId] != binding) {
+            return;
+          }
+          binding.established = true;
           frb.bleOnConnected(connectionId: cmd.connectionId);
         } catch (err) {
           await _cleanupBinding(cmd.connectionId);
-          frb.bleOnGattError(
-            connectionId: cmd.connectionId,
-            reason: err.toString(),
-          );
+          if (!_disposed && epoch == _lifecycleEpoch) {
+            frb.bleOnGattError(
+              connectionId: cmd.connectionId,
+              reason: err.toString(),
+            );
+          }
         }
         break;
 
       case 'discover_and_subscribe':
         final binding = _bindings[cmd.connectionId];
-        if (binding == null) return;
+        if (binding == null || binding.epoch != epoch) return;
         binding.subscriptionId = cmd.subscriptionId;
         try {
           final charInfo = await _driver.discoverOpenDisplayChar(
             cmd.deviceKey,
           );
-          if (_disposed || _bindings[cmd.connectionId] != binding) return;
+          if (_disposed ||
+              epoch != _lifecycleEpoch ||
+              _bindings[cmd.connectionId] != binding) {
+            return;
+          }
           binding.serviceUuid = charInfo.serviceUuid;
           binding.charUuid = charInfo.characteristicUuid;
 
@@ -564,6 +598,7 @@ class BleBridgeController extends ChangeNotifier {
               .notificationStream(cmd.deviceKey, charInfo.characteristicUuid)
               .listen((data) {
                 if (_disposed ||
+                    epoch != _lifecycleEpoch ||
                     _bindings[cmd.connectionId] != binding ||
                     binding.subscriptionId != subId) {
                   return;
@@ -579,12 +614,21 @@ class BleBridgeController extends ChangeNotifier {
             cmd.deviceKey,
             cmd.requestedMtu,
           );
+          if (_disposed ||
+              epoch != _lifecycleEpoch ||
+              _bindings[cmd.connectionId] != binding) {
+            return;
+          }
           await _driver.subscribeNotifications(
             cmd.deviceKey,
             charInfo.serviceUuid,
             charInfo.characteristicUuid,
           );
-          if (_disposed || _bindings[cmd.connectionId] != binding) return;
+          if (_disposed ||
+              epoch != _lifecycleEpoch ||
+              _bindings[cmd.connectionId] != binding) {
+            return;
+          }
 
           frb.bleOnGattReady(
             connectionId: cmd.connectionId,
@@ -596,23 +640,28 @@ class BleBridgeController extends ChangeNotifier {
           );
         } catch (err) {
           await _cleanupBinding(cmd.connectionId);
-          frb.bleOnGattError(
-            connectionId: cmd.connectionId,
-            reason: err.toString(),
-          );
+          if (!_disposed && epoch == _lifecycleEpoch) {
+            frb.bleOnGattError(
+              connectionId: cmd.connectionId,
+              reason: err.toString(),
+            );
+          }
         }
         break;
 
       case 'write':
         final binding = _bindings[cmd.connectionId];
         if (binding == null ||
+            binding.epoch != epoch ||
             binding.serviceUuid == null ||
             binding.charUuid == null) {
-          frb.bleOnWriteComplete(
-            connectionId: cmd.connectionId,
-            writeToken: cmd.writeToken,
-            error: 'gatt_not_ready',
-          );
+          if (!_disposed && epoch == _lifecycleEpoch) {
+            frb.bleOnWriteComplete(
+              connectionId: cmd.connectionId,
+              writeToken: cmd.writeToken,
+              error: 'gatt_not_ready',
+            );
+          }
           return;
         }
         try {
@@ -623,13 +672,13 @@ class BleBridgeController extends ChangeNotifier {
             cmd.data,
             withResponse: cmd.withResponse,
           );
-          if (_disposed) return;
+          if (_disposed || epoch != _lifecycleEpoch) return;
           frb.bleOnWriteComplete(
             connectionId: cmd.connectionId,
             writeToken: cmd.writeToken,
           );
         } catch (err) {
-          if (_disposed) return;
+          if (_disposed || epoch != _lifecycleEpoch) return;
           frb.bleOnWriteComplete(
             connectionId: cmd.connectionId,
             writeToken: cmd.writeToken,
@@ -642,6 +691,10 @@ class BleBridgeController extends ChangeNotifier {
         await _cleanupBinding(cmd.connectionId);
         try {
           await _driver.disconnect(cmd.deviceKey);
+          await _driver
+              .connectionStream(cmd.deviceKey)
+              .firstWhere((connected) => !connected)
+              .timeout(const Duration(milliseconds: 400));
         } catch (_) {}
         break;
     }

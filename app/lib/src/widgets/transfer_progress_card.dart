@@ -302,6 +302,7 @@ class _TransferProgressCardState extends State<TransferProgressCard>
                         ),
                         child: Text(
                           '${report.simulated ? "Simulated" : "Physical"} • ${report.outcome.toUpperCase()} '
+                          '• ${report.compressedUpload ? "zlib" : "raw"} '
                           '(${report.panelWidth}×${report.panelHeight}, MTU ${report.attMtu ?? "?"})\n'
                           'writes: ${report.writes}  raw: ${report.rawBytes}B  encoded: ${report.encodedBytes}B  '
                           'e2e: ${(report.e2EUs.toInt() / 1000.0).toStringAsFixed(0)} ms',
