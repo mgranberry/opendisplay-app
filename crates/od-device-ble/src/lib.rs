@@ -53,7 +53,7 @@ const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 /// Idle time without GATT command writes or an active upload before relaxing connection interval.
 const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
 /// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
-const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(300);
+const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(600);
 /// Fast BLE advertising interval (160 ms) during post-boot, post-disconnect, and button-press windows.
 const ADV_INTERVAL_FAST: Duration = Duration::from_millis(160);
 /// Idle BLE advertising interval (2 s) to minimize radio/XTAL duty cycle on battery.
