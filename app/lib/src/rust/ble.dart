@@ -221,6 +221,49 @@ class BleMsdEntry {
           payload == other.payload;
 }
 
+class BleProgressEvent {
+  final BigInt jobId;
+  final String stage;
+  final double fraction;
+  final BigInt bytesSent;
+  final BigInt totalBytes;
+  final BigInt writes;
+  final BigInt elapsedMs;
+
+  const BleProgressEvent({
+    required this.jobId,
+    required this.stage,
+    required this.fraction,
+    required this.bytesSent,
+    required this.totalBytes,
+    required this.writes,
+    required this.elapsedMs,
+  });
+
+  @override
+  int get hashCode =>
+      jobId.hashCode ^
+      stage.hashCode ^
+      fraction.hashCode ^
+      bytesSent.hashCode ^
+      totalBytes.hashCode ^
+      writes.hashCode ^
+      elapsedMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BleProgressEvent &&
+          runtimeType == other.runtimeType &&
+          jobId == other.jobId &&
+          stage == other.stage &&
+          fraction == other.fraction &&
+          bytesSent == other.bytesSent &&
+          totalBytes == other.totalBytes &&
+          writes == other.writes &&
+          elapsedMs == other.elapsedMs;
+}
+
 class BleSessionReport {
   final BigInt jobId;
   final BigInt connectionId;

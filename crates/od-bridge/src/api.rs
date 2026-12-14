@@ -16,7 +16,7 @@ use crate::frb_generated::StreamSink;
 
 pub use crate::ble::{
     BleAdvInput, BleBridgeCommand, BleDiscoveredTag, BleEffectiveLimits, BleIngestResult,
-    BleMsdEntry, BleSessionReport, BleUploadSessionRequest,
+    BleMsdEntry, BleProgressEvent, BleSessionReport, BleUploadSessionRequest,
 };
 
 /// Device summary returned by Rust discovery (`OD-42`).
@@ -391,6 +391,11 @@ pub fn ble_list_discovered_tags() -> Vec<BleDiscoveredTag> {
 /// Open the Rust -> Flutter BLE GATT command stream.
 pub fn ble_open_command_channel(sink: StreamSink<BleBridgeCommand>) {
     crate::ble::ble_open_command_channel(sink);
+}
+
+/// Open the Rust -> Flutter live BLE upload progress stream.
+pub fn ble_open_progress_channel(sink: StreamSink<BleProgressEvent>) {
+    crate::ble::ble_open_progress_channel(sink);
 }
 
 /// Notify Rust that the platform BLE link connected for `connection_id`.

@@ -31,6 +31,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<BleProgressEvent> dco_decode_StreamSink_ble_progress_event_Sse(
+    dynamic raw,
+  );
+
+  @protected
   RustStreamSink<UploadProgressEvent>
   dco_decode_StreamSink_upload_progress_event_Sse(dynamic raw);
 
@@ -54,6 +59,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BleMsdEntry dco_decode_ble_msd_entry(dynamic raw);
+
+  @protected
+  BleProgressEvent dco_decode_ble_progress_event(dynamic raw);
 
   @protected
   BleSessionReport dco_decode_ble_session_report(dynamic raw);
@@ -185,6 +193,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<BleProgressEvent> sse_decode_StreamSink_ble_progress_event_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<UploadProgressEvent>
   sse_decode_StreamSink_upload_progress_event_Sse(SseDeserializer deserializer);
 
@@ -210,6 +223,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BleMsdEntry sse_decode_ble_msd_entry(SseDeserializer deserializer);
+
+  @protected
+  BleProgressEvent sse_decode_ble_progress_event(SseDeserializer deserializer);
 
   @protected
   BleSessionReport sse_decode_ble_session_report(SseDeserializer deserializer);
@@ -366,6 +382,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_ble_progress_event_Sse(
+    RustStreamSink<BleProgressEvent> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_upload_progress_event_Sse(
     RustStreamSink<UploadProgressEvent> self,
     SseSerializer serializer,
@@ -403,6 +425,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ble_msd_entry(BleMsdEntry self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ble_progress_event(
+    BleProgressEvent self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_ble_session_report(

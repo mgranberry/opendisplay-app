@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/main.dart';
 import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
+import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/widgets/transfer_progress_card.dart';
 
 class _FakeStudioBridge implements StudioBridge {
   int _nextJob = 1;
@@ -212,6 +214,84 @@ void main() {
     expect(bridge.uploadOnceCalls, 2);
 
     // Unmount widget cleanly without post-dispose errors.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets('TransferProgressCard animates stages and disposes cleanly', (
+    WidgetTester tester,
+  ) async {
+    Future<void> pumpStage(
+      String stage,
+      double fraction, {
+      bool uploading = true,
+      frb_ble.BleSessionReport? report,
+    }) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TransferProgressCard(
+              isUploading: uploading,
+              report: report,
+              progress: frb_ble.BleProgressEvent(
+                jobId: BigInt.one,
+                stage: stage,
+                fraction: fraction,
+                bytesSent: BigInt.from(2400),
+                totalBytes: BigInt.from(4800),
+                writes: BigInt.from(12),
+                elapsedMs: BigInt.from(500),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+
+    await pumpStage('connecting', 0.05);
+    expect(find.text('Connecting over BLE...'), findsOneWidget);
+
+    await pumpStage('uploading', 0.55);
+    expect(find.text('Streaming image data...'), findsOneWidget);
+    expect(find.text('55%'), findsOneWidget);
+
+    await pumpStage('refreshing', 0.92);
+    expect(find.text('Refreshing e-paper panel...'), findsOneWidget);
+
+    await pumpStage(
+      'completed',
+      1.0,
+      uploading: false,
+      report: frb_ble.BleSessionReport(
+        jobId: BigInt.one,
+        connectionId: BigInt.one,
+        deviceKey: 'X4',
+        simulated: false,
+        attMtu: 247,
+        maxWriteValue: 244,
+        maxWriteNrValue: 244,
+        configReadOk: true,
+        panelWidth: 800,
+        panelHeight: 480,
+        colorSchemeWire: 0,
+        compressedUpload: true,
+        outcome: 'completed',
+        writes: BigInt.from(20),
+        retransmissions: BigInt.zero,
+        rawBytes: BigInt.from(48000),
+        encodedBytes: BigInt.from(4800),
+        transferUs: BigInt.from(1200000),
+        refreshUs: BigInt.from(800000),
+        e2EUs: BigInt.from(2000000),
+        error: null,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Frame committed'), findsOneWidget);
+    expect(find.textContaining('Physical • COMPLETED'), findsOneWidget);
+
+    // Dispose cleanly with zero active ticker leaks.
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });

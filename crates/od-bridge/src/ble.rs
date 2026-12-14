@@ -134,6 +134,17 @@ pub struct BleSessionReport {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BleProgressEvent {
+    pub job_id: u64,
+    pub stage: String,
+    pub fraction: f64,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub writes: u64,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Default)]
 struct ScanRegistry {
     tracker: BleScanTracker,
@@ -265,6 +276,11 @@ struct BridgeHub {
     next_conn_id: u64,
     next_sub_id: u64,
     command_sink: Option<Box<dyn Fn(BleBridgeCommand) + Send + Sync>>,
+    progress_sink: Option<Box<dyn Fn(BleProgressEvent) + Send + Sync>>,
+    active_job_id: u64,
+    expected_total_bytes: u64,
+    last_progress_emit_ms: u64,
+    known_panels: HashMap<String, (u16, u16, ColorScheme)>,
     connections: HashMap<u64, ActiveConnection>,
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
@@ -286,6 +302,22 @@ impl BridgeHub {
     fn emit_command(&self, cmd: BleBridgeCommand) {
         if let Some(sink) = &self.command_sink {
             sink(cmd);
+        }
+    }
+
+    fn emit_progress(&mut self, stage: &str, fraction: f64, bytes_sent: u64, total_bytes: u64) {
+        let elapsed_ms = self.elapsed_us() / 1_000;
+        self.last_progress_emit_ms = elapsed_ms;
+        if let Some(sink) = &self.progress_sink {
+            sink(BleProgressEvent {
+                job_id: self.active_job_id,
+                stage: stage.to_owned(),
+                fraction: fraction.clamp(0.0, 1.0),
+                bytes_sent,
+                total_bytes,
+                writes: self.metrics.image_writes as u64,
+                elapsed_ms,
+            });
         }
     }
 
@@ -312,6 +344,13 @@ pub fn ble_open_command_channel(sink: StreamSink<BleBridgeCommand>) {
     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
     hub.command_sink = Some(Box::new(move |cmd| {
         let _ = sink.add(cmd);
+    }));
+}
+
+pub fn ble_open_progress_channel(sink: StreamSink<BleProgressEvent>) {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    hub.progress_sink = Some(Box::new(move |ev| {
+        let _ = sink.add(ev);
     }));
 }
 
@@ -388,6 +427,7 @@ pub fn ble_on_gatt_ready(
     };
     conn.session = Some(sess);
     hub.push_event(ev);
+    hub.emit_progress("probing", 0.15, 0, 0);
 
     Ok(BleEffectiveLimits {
         connection_id,
@@ -509,6 +549,9 @@ pub fn ble_on_notification(connection_id: u64, subscription_id: u64, data: Vec<u
         let label = opcode_label("rx", &frame);
         if matches!(label, "DIRECT_END_ACK" | "PIPE_END_ACK") {
             hub.metrics.end_ack_us = Some(elapsed_us);
+            let total = hub.expected_total_bytes;
+            let sent = (hub.metrics.encoded_bytes as u64).max(total);
+            hub.emit_progress("refreshing", 0.92, sent, total);
         } else if label == "REFRESH_COMPLETE" {
             hub.metrics.refresh_us = Some(elapsed_us);
         }
@@ -747,6 +790,15 @@ impl AsyncTransport for BridgedBleTransport {
                         hub.metrics.image_writes += 1;
                         hub.metrics.encoded_bytes += frame.len();
                         hub.metrics.last_data_submit_us = Some(elapsed_us);
+                        let now_ms = elapsed_us / 1_000;
+                        if hub.metrics.image_writes % 4 == 1
+                            || now_ms.saturating_sub(hub.last_progress_emit_ms) >= 60
+                        {
+                            let total = hub.expected_total_bytes.max(1);
+                            let sent = hub.metrics.encoded_bytes as u64;
+                            let ratio = (sent as f64 / total as f64).clamp(0.0, 1.0);
+                            hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total);
+                        }
                     }
                     hub.metrics.command_trace.push(CommandTimingEvent {
                         offset_us: elapsed_us,
@@ -924,6 +976,153 @@ async fn select2<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(
     }
 }
 
+struct BleConnDropGuard {
+    active_conn_id: Arc<Mutex<Option<u64>>>,
+    armed: bool,
+}
+
+impl BleConnDropGuard {
+    fn new(active_conn_id: Arc<Mutex<Option<u64>>>) -> Self {
+        Self {
+            active_conn_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BleConnDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let cid = self
+            .active_conn_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(conn_id) = cid else {
+            return;
+        };
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut conn) = hub.connections.remove(&conn_id) {
+            if let Some(mut sess) = conn.session.take() {
+                let _ = sess.retire("session_dropped");
+            }
+            hub.emit_command(BleBridgeCommand {
+                kind: "disconnect".to_owned(),
+                connection_id: conn_id,
+                device_key: conn.device_key,
+                subscription_id: conn.subscription_id,
+                write_token: 0,
+                with_response: true,
+                requested_mtu: 0,
+                data: Vec::new(),
+                reason: Some("session_dropped".to_owned()),
+            });
+            hub.push_event(CoordinatorEvent::Disconnected {
+                device_id: conn.device_id,
+                handle: conn.handle,
+                generation: conn.generation,
+            });
+        }
+    }
+}
+
+type DitherShared = Arc<Mutex<(Option<Result<IndexedFrame, String>>, Option<Waker>)>>;
+
+struct DitherTask {
+    panel_w: u16,
+    panel_h: u16,
+    scheme: ColorScheme,
+    shared: DitherShared,
+}
+
+impl DitherTask {
+    fn matches(&self, panel_w: u16, panel_h: u16, scheme: ColorScheme) -> bool {
+        self.panel_w == panel_w && self.panel_h == panel_h && self.scheme == scheme
+    }
+
+    fn is_finished(&self) -> bool {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .is_some()
+    }
+
+    async fn wait(self) -> Result<IndexedFrame, String> {
+        let shared = self.shared;
+        std::future::poll_fn(|cx| {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(res) = guard.0.take() {
+                Poll::Ready(res)
+            } else {
+                guard.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+fn spawn_dither_task(
+    panel_w: u16,
+    panel_h: u16,
+    scheme: ColorScheme,
+    rgba_input: Vec<u8>,
+    algorithm_name: String,
+) -> DitherTask {
+    let shared: DitherShared = Arc::new(Mutex::new((None, None)));
+    let bg = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let res = (|| -> Result<IndexedFrame, String> {
+            let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
+            let rgba = if rgba_input.len() == expected_rgba {
+                rgba_input
+            } else {
+                synthetic_panel_rgba(panel_w, panel_h)
+            };
+            let algorithm = algorithm_name
+                .parse::<DitherAlgorithm>()
+                .unwrap_or(DitherAlgorithm::Burkes);
+            let palette = DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?;
+            let rendered = dither_rgba(
+                panel_w,
+                panel_h,
+                &rgba,
+                &palette,
+                &RenderSettings {
+                    algorithm,
+                    ..RenderSettings::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(IndexedFrame {
+                width: rendered.width,
+                height: rendered.height,
+                scheme: rendered.scheme,
+                layout: FrameLayout::default(),
+                pixels: rendered.canonical_pixels,
+            })
+        })();
+        let mut guard = bg.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = Some(res);
+        if let Some(w) = guard.1.take() {
+            w.wake();
+        }
+    });
+    DitherTask {
+        panel_w,
+        panel_h,
+        scheme,
+        shared,
+    }
+}
+
 /// Runs a full `OD-31` + `OD-104` BLE session over [`BridgedBleTransport`]:
 /// `ReadIdent` + `ReadConfig`, panel/capability resolution, dithering or fixture load,
 /// compressed/pipelined upload, refresh confirmation, and clean disconnect.
@@ -932,7 +1131,29 @@ pub async fn ble_run_upload_session(
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<BleSessionReport, String> {
     let mut transport = BridgedBleTransport::new(req.device_key.clone());
+    let mut drop_guard = BleConnDropGuard::new(Arc::clone(&transport.active_conn_id));
     transport.reset_attempt_metrics();
+    let spec_dither = {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.active_job_id = req.job_id;
+        hub.expected_total_bytes = 0;
+        hub.emit_progress("connecting", 0.05, 0, 0);
+        if req.fixture_name.is_none() {
+            if req.width > 0 && req.height > 0 {
+                let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
+                    .unwrap_or(ColorScheme::Mono1Bpp);
+                Some((req.width, req.height, scheme))
+            } else {
+                hub.known_panels.get(&req.device_key).copied()
+            }
+        } else {
+            None
+        }
+    };
+    // Overlap photo dithering on a worker thread while BLE connect + ReadConfig run.
+    let mut speculative_task = spec_dither.map(|(w, h, scheme)| {
+        spawn_dither_task(w, h, scheme, req.rgba.clone(), req.algorithm.clone())
+    });
     let mut clock = WallAsyncClock::new();
 
     let cfg = CoordinatorConfig {
@@ -1070,34 +1291,34 @@ pub async fn ble_run_upload_session(
         if panel_w == 0 || panel_h == 0 {
             return Err("panel dimensions unknown after ReadConfig".to_owned());
         }
-        let rgba = if req.rgba.len() == usize::from(panel_w) * usize::from(panel_h) * 4 {
-            req.rgba.clone()
-        } else {
-            synthetic_panel_rgba(panel_w, panel_h)
-        };
-        let algorithm = req
-            .algorithm
-            .parse::<DitherAlgorithm>()
-            .unwrap_or(DitherAlgorithm::Burkes);
-        let palette = DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?;
-        let rendered = dither_rgba(
-            panel_w,
-            panel_h,
-            &rgba,
-            &palette,
-            &RenderSettings {
-                algorithm,
-                ..RenderSettings::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        IndexedFrame {
-            width: rendered.width,
-            height: rendered.height,
-            scheme: rendered.scheme,
-            layout: FrameLayout::default(),
-            pixels: rendered.canonical_pixels,
+        {
+            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+            hub.known_panels
+                .insert(req.device_key.clone(), (panel_w, panel_h, scheme));
         }
+        let task = match speculative_task.take() {
+            Some(t) if t.matches(panel_w, panel_h, scheme) => {
+                if !t.is_finished() {
+                    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                    hub.emit_progress("dithering", 0.22, 0, 0);
+                }
+                t
+            }
+            _ => {
+                {
+                    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                    hub.emit_progress("dithering", 0.22, 0, 0);
+                }
+                spawn_dither_task(
+                    panel_w,
+                    panel_h,
+                    scheme,
+                    req.rgba.clone(),
+                    req.algorithm.clone(),
+                )
+            }
+        };
+        task.wait().await?
     };
 
     let raw_bytes = frame
@@ -1111,6 +1332,12 @@ pub async fn ble_run_upload_session(
     };
 
     transport.reset_attempt_metrics();
+    {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.active_job_id = req.job_id;
+        hub.expected_total_bytes = raw_bytes;
+        hub.emit_progress("uploading", 0.25, 0, raw_bytes);
+    }
     let (display, driver) = Display::new(
         dev,
         caller,
@@ -1150,6 +1377,7 @@ pub async fn ble_run_upload_session(
     };
 
     // Cleanly disconnect the physical/bridged link after the session completes.
+    drop_guard.disarm();
     let conn_info = {
         bridge_hub()
             .lock()
@@ -1185,61 +1413,79 @@ pub async fn ble_run_upload_session(
     let e2e_us = metrics.refresh_us.or(metrics.end_ack_us).unwrap_or(0);
 
     match update_res {
-        Ok(out) => Ok(BleSessionReport {
-            job_id: req.job_id,
-            connection_id: conn_id,
-            device_key: req.device_key,
-            simulated: req.simulated,
-            att_mtu,
-            max_write_value,
-            max_write_nr_value,
-            config_read_ok,
-            panel_width: frame.width,
-            panel_height: frame.height,
-            color_scheme_wire: frame.scheme as u8,
-            compressed_upload: snap.transfer_capabilities.supports_compression,
-            outcome: "completed".to_owned(),
-            writes: metrics.image_writes as u64,
-            retransmissions: u64::from(out.retransmissions),
-            raw_bytes,
-            encoded_bytes: metrics.encoded_bytes as u64,
-            transfer_us,
-            refresh_us,
-            e2e_us,
-            error: None,
-        }),
-        Err(UpdateError::Cancelled) => Ok(cancelled_ble_report(
-            &req,
-            &transport,
-            config_read_ok,
-            frame.width,
-            frame.height,
-            frame.scheme as u8,
-            raw_bytes,
-        )),
-        Err(err) => Ok(BleSessionReport {
-            job_id: req.job_id,
-            connection_id: conn_id,
-            device_key: req.device_key,
-            simulated: req.simulated,
-            att_mtu,
-            max_write_value,
-            max_write_nr_value,
-            config_read_ok,
-            panel_width: frame.width,
-            panel_height: frame.height,
-            color_scheme_wire: frame.scheme as u8,
-            compressed_upload: snap.transfer_capabilities.supports_compression,
-            outcome: "error".to_owned(),
-            writes: metrics.image_writes as u64,
-            retransmissions: 0,
-            raw_bytes,
-            encoded_bytes: metrics.encoded_bytes as u64,
-            transfer_us,
-            refresh_us,
-            e2e_us,
-            error: Some(format!("{err:?}")),
-        }),
+        Ok(out) => {
+            {
+                let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                hub.emit_progress("completed", 1.0, metrics.encoded_bytes as u64, raw_bytes);
+            }
+            Ok(BleSessionReport {
+                job_id: req.job_id,
+                connection_id: conn_id,
+                device_key: req.device_key,
+                simulated: req.simulated,
+                att_mtu,
+                max_write_value,
+                max_write_nr_value,
+                config_read_ok,
+                panel_width: frame.width,
+                panel_height: frame.height,
+                color_scheme_wire: frame.scheme as u8,
+                compressed_upload: snap.transfer_capabilities.supports_compression,
+                outcome: "completed".to_owned(),
+                writes: metrics.image_writes as u64,
+                retransmissions: u64::from(out.retransmissions),
+                raw_bytes,
+                encoded_bytes: metrics.encoded_bytes as u64,
+                transfer_us,
+                refresh_us,
+                e2e_us,
+                error: None,
+            })
+        }
+        Err(UpdateError::Cancelled) => {
+            {
+                let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                hub.emit_progress("cancelled", 0.0, metrics.encoded_bytes as u64, raw_bytes);
+            }
+            Ok(cancelled_ble_report(
+                &req,
+                &transport,
+                config_read_ok,
+                frame.width,
+                frame.height,
+                frame.scheme as u8,
+                raw_bytes,
+            ))
+        }
+        Err(err) => {
+            {
+                let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                hub.emit_progress("error", 0.0, metrics.encoded_bytes as u64, raw_bytes);
+            }
+            Ok(BleSessionReport {
+                job_id: req.job_id,
+                connection_id: conn_id,
+                device_key: req.device_key,
+                simulated: req.simulated,
+                att_mtu,
+                max_write_value,
+                max_write_nr_value,
+                config_read_ok,
+                panel_width: frame.width,
+                panel_height: frame.height,
+                color_scheme_wire: frame.scheme as u8,
+                compressed_upload: snap.transfer_capabilities.supports_compression,
+                outcome: "error".to_owned(),
+                writes: metrics.image_writes as u64,
+                retransmissions: 0,
+                raw_bytes,
+                encoded_bytes: metrics.encoded_bytes as u64,
+                transfer_us,
+                refresh_us,
+                e2e_us,
+                error: Some(format!("{err:?}")),
+            })
+        }
     }
 }
 
@@ -1401,8 +1647,11 @@ mod tests {
         assert_eq!(r3.status, "stale_generation");
     }
 
+    static TEST_HUB_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn bridged_ble_session_replays_od31_fixture_notify_before_write_and_reconnect() {
+        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         futures::executor::block_on(async {
             let rx = Arc::new(Mutex::new(
                 DirectReceiver::new(DirectReceiverConfig {
@@ -1626,5 +1875,42 @@ mod tests {
             assert!(!ble_on_notification(old_conn, old_sub, vec![0x00, 0x01]));
             assert!(!ble_on_write_complete(old_conn, 999, None));
         });
+    }
+
+    #[test]
+    fn ble_conn_drop_guard_disconnects_on_early_drop() {
+        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let emitted_clone = Arc::clone(&emitted);
+        set_test_command_handler(move |cmd| {
+            emitted_clone.lock().unwrap().push(cmd);
+        });
+
+        let active = Arc::new(Mutex::new(Some(777u64)));
+        {
+            let mut hub = bridge_hub().lock().unwrap();
+            hub.connections.insert(
+                777,
+                ActiveConnection {
+                    device_id: DeviceId(1),
+                    route_id: RouteId(1),
+                    device_key: "drop-test-x4".to_owned(),
+                    handle: ConnectionHandle(777),
+                    generation: ConnectionGeneration(1),
+                    subscription_id: 1,
+                    session: None,
+                    pending_writes: HashMap::new(),
+                },
+            );
+        }
+        {
+            let _guard = BleConnDropGuard::new(Arc::clone(&active));
+            // Guard dropped without disarm() -> must remove connection and emit disconnect.
+        }
+        assert!(!bridge_hub().lock().unwrap().connections.contains_key(&777));
+        let cmds = emitted.lock().unwrap();
+        assert!(cmds
+            .iter()
+            .any(|c| c.kind == "disconnect" && c.connection_id == 777));
     }
 }

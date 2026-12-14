@@ -58,6 +58,10 @@ List<BleDiscoveredTag> bleListDiscoveredTags() =>
 Stream<BleBridgeCommand> bleOpenCommandChannel() =>
     RustLib.instance.api.crateApiBleOpenCommandChannel();
 
+/// Open the Rust -> Flutter live BLE upload progress stream.
+Stream<BleProgressEvent> bleOpenProgressChannel() =>
+    RustLib.instance.api.crateApiBleOpenProgressChannel();
+
 /// Notify Rust that the platform BLE link connected for `connection_id`.
 bool bleOnConnected({required BigInt connectionId}) =>
     RustLib.instance.api.crateApiBleOnConnected(connectionId: connectionId);

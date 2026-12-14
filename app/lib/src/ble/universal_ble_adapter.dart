@@ -291,11 +291,13 @@ class BleBridgeController extends ChangeNotifier {
   BigInt? _activeJobId;
   bool _uploading = false;
   frb_ble.BleSessionReport? _lastReport;
+  frb_ble.BleProgressEvent? _latestProgress;
   String? _lastError;
 
   StreamSubscription<BleAdapterStatus>? _availSub;
   StreamSubscription<BlePlatformAdv>? _scanSub;
   StreamSubscription<frb_ble.BleBridgeCommand>? _cmdSub;
+  StreamSubscription<frb_ble.BleProgressEvent>? _progressSub;
   final Map<BigInt, _ActiveGattBinding> _bindings = {};
 
   BleAdapterStatus get status => _status;
@@ -304,6 +306,7 @@ class BleBridgeController extends ChangeNotifier {
   bool get isScanning => _status == BleAdapterStatus.scanning;
   bool get isUploading => _uploading;
   frb_ble.BleSessionReport? get lastReport => _lastReport;
+  frb_ble.BleProgressEvent? get latestProgress => _latestProgress;
   String? get lastError => _lastError;
 
   /// Binds the Rust GATT command stream and adapter availability listener once.
@@ -330,6 +333,13 @@ class BleBridgeController extends ChangeNotifier {
     _cmdSub = frb.bleOpenCommandChannel().listen((cmd) {
       if (_disposed) return;
       unawaited(_handleRustCommand(cmd));
+    });
+
+    _progressSub = frb.bleOpenProgressChannel().listen((ev) {
+      if (_disposed) return;
+      if (_activeJobId != null && ev.jobId != _activeJobId) return;
+      _latestProgress = ev;
+      _safeNotify();
     });
   }
 
@@ -426,9 +436,13 @@ class BleBridgeController extends ChangeNotifier {
     final jobId = frb.allocateJobId();
     _activeJobId = jobId;
     _uploading = true;
+    _latestProgress = null;
     _lastError = null;
     _safeNotify();
 
+    final knownSameTag = _lastReport != null &&
+        _lastReport!.deviceKey == tag.deviceKey &&
+        _lastReport!.panelWidth > 0;
     try {
       final report = await frb.bleRunUploadSession(
         req: frb_ble.BleUploadSessionRequest(
@@ -436,9 +450,9 @@ class BleBridgeController extends ChangeNotifier {
           deviceKey: tag.deviceKey,
           simulated: simulated,
           fixtureName: null,
-          width: 0,
-          height: 0,
-          colorSchemeWire: 0,
+          width: knownSameTag ? _lastReport!.panelWidth : 0,
+          height: knownSameTag ? _lastReport!.panelHeight : 0,
+          colorSchemeWire: knownSameTag ? _lastReport!.colorSchemeWire : 0,
           rgba: Uint8List(0),
           algorithm: algorithm,
           refreshMode: refreshMode,
@@ -644,6 +658,8 @@ class BleBridgeController extends ChangeNotifier {
     _availSub = null;
     unawaited(_cmdSub?.cancel());
     _cmdSub = null;
+    unawaited(_progressSub?.cancel());
+    _progressSub = null;
     unawaited(retireAll('controller_disposed'));
     super.dispose();
   }

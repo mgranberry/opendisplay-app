@@ -9,6 +9,7 @@ import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/rust/api.dart' as frb;
 import 'src/theme/studio_theme.dart';
+import 'src/widgets/transfer_progress_card.dart';
 
 void main() {
   runApp(const OpenDisplayStudioApp());
@@ -193,9 +194,15 @@ class _StudioShellPageState extends State<StudioShellPage> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      'BLE Adapter: ${_ble.status.name}',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    Row(
+                      children: [
+                        ScanningPulseIndicator(active: _ble.isScanning),
+                        if (_ble.isScanning) const SizedBox(width: 8),
+                        Text(
+                          'BLE Adapter: ${_ble.status.name}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ],
                     ),
                     Row(
                       children: [
@@ -291,30 +298,15 @@ class _StudioShellPageState extends State<StudioShellPage> {
                     ),
                   ],
                 ),
-                if (report != null) ...[
-                  const Divider(height: 24),
-                  Text(
-                    'mode: ${report.simulated ? "simulated" : "physical"}  '
-                    'outcome: ${report.outcome}\n'
-                    'panel: ${report.panelWidth}x${report.panelHeight}  '
-                    'configRead: ${report.configReadOk}  '
-                    'compressed: ${report.compressedUpload}\n'
-                    'mtu: ${report.attMtu ?? "?"}  '
-                    'write: ${report.maxWriteValue}B  '
-                    'writeNR: ${report.maxWriteNrValue}B\n'
-                    'writes: ${report.writes}  '
-                    'raw: ${report.rawBytes}B  '
-                    'encoded: ${report.encodedBytes}B  '
-                    'e2e: ${report.e2EUs} µs',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: StudioColors.mutedInk,
-                    ),
-                  ),
-                ],
               ],
             ),
           ),
+        ),
+        const SizedBox(height: 12),
+        TransferProgressCard(
+          progress: _ble.latestProgress,
+          isUploading: _ble.isUploading,
+          report: report,
         ),
       ],
     );
