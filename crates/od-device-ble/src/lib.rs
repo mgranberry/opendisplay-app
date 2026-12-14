@@ -52,6 +52,8 @@ const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
 /// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
 const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Poll cadence to refresh BLE advertising MSD when live telemetry (buttons/battery/temp) changes.
+const ADV_TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 fn active_conn_params() -> RequestedConnParams {
     RequestedConnParams {
@@ -442,6 +444,15 @@ impl<T> LinkController for T where
 {
 }
 
+async fn wait_telemetry_changed<P: ConfigPersistence>(persistence: &P, initial: MsdTelemetry) {
+    loop {
+        Timer::after(ADV_TELEMETRY_POLL_INTERVAL).await;
+        if persistence.msd_telemetry() != initial {
+            return;
+        }
+    }
+}
+
 fn encode_advertising_data(
     name: &str,
     telemetry: MsdTelemetry,
@@ -556,11 +567,12 @@ async fn run_with_sink_impl<
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
+            let advertised_telemetry = persistence.msd_telemetry();
             let mut advertisement = [0; 31];
             let mut scan_data = [0; 31];
             let (advertisement_len, scan_data_len) = encode_advertising_data(
                 config.name,
-                persistence.msd_telemetry(),
+                advertised_telemetry,
                 &mut advertisement,
                 &mut scan_data,
             );
@@ -577,9 +589,18 @@ async fn run_with_sink_impl<
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
-            let Ok(pending_conn) = advertiser.accept().await else {
-                Timer::after(Duration::from_millis(100)).await;
-                continue;
+            let pending_conn = match select(
+                advertiser.accept(),
+                wait_telemetry_changed(&persistence, advertised_telemetry),
+            )
+            .await
+            {
+                Either::First(Ok(conn)) => conn,
+                Either::First(Err(_)) => {
+                    Timer::after(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Either::Second(()) => continue,
             };
             let Ok(connection) = pending_conn.with_attribute_server(&server) else {
                 Timer::after(Duration::from_millis(100)).await;
@@ -642,11 +663,12 @@ async fn run_with_sink_tuned<
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
+            let advertised_telemetry = persistence.msd_telemetry();
             let mut advertisement = [0; 31];
             let mut scan_data = [0; 31];
             let (advertisement_len, scan_data_len) = encode_advertising_data(
                 config.name,
-                persistence.msd_telemetry(),
+                advertised_telemetry,
                 &mut advertisement,
                 &mut scan_data,
             );
@@ -663,9 +685,18 @@ async fn run_with_sink_tuned<
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
-            let Ok(pending_conn) = advertiser.accept().await else {
-                Timer::after(Duration::from_millis(100)).await;
-                continue;
+            let pending_conn = match select(
+                advertiser.accept(),
+                wait_telemetry_changed(&persistence, advertised_telemetry),
+            )
+            .await
+            {
+                Either::First(Ok(conn)) => conn,
+                Either::First(Err(_)) => {
+                    Timer::after(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Either::Second(()) => continue,
             };
             let Ok(connection) = pending_conn.with_attribute_server(&server) else {
                 Timer::after(Duration::from_millis(100)).await;

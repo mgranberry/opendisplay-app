@@ -16,6 +16,7 @@ use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
+use esp_hal::tsens::{Config as TsensConfig, TemperatureSensor};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 use od_device::epd::{Ssd1677Sink, WRITE_STAGE_LEN};
 use od_device::power::{
@@ -95,6 +96,7 @@ struct BoardMonitorInputs {
     pwr_btn: Input<'static>,
     pwr_latch: Output<'static>,
     lpwr: LPWR<'static>,
+    tsens: Option<TemperatureSensor<'static>>,
 }
 
 #[embassy_executor::task]
@@ -108,6 +110,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         pwr_btn,
         pwr_latch,
         lpwr,
+        mut tsens,
     } = inputs;
     let mut poller = BoardInputPoller::new(
         PowerLatchButton::default(),
@@ -161,6 +164,9 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         if outcome.sample_power_now {
             if let Some(adc_mv) = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin) {
                 app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_sense.is_high());
+            }
+            if let Some(sensor) = tsens.as_mut() {
+                app::TELEMETRY.update_temperature_half_c(od_esp32::tsens::read_half_c(sensor));
             }
         }
     }
@@ -279,13 +285,26 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         };
     let initial_usb = usb_sense.is_high();
     app::TELEMETRY.update_buttons(if initial_usb { 0x80 } else { 0 }, false);
+    let mut tsens = match TemperatureSensor::new(peripherals.TSENS, TsensConfig::default()) {
+        Ok(mut sensor) => {
+            let half_c = od_esp32::tsens::read_half_c(&mut sensor);
+            app::TELEMETRY.update_temperature_half_c(half_c);
+            Some(sensor)
+        }
+        Err(err) => {
+            esp_println::println!("TSENS init failed: {:?}", err);
+            None
+        }
+    };
+    let initial_temp_half_c = app::TELEMETRY.snapshot().temperature_half_c;
 
     match od_esp32::ble::init_ble_controller(peripherals.BT) {
         Ok(controller) => {
             esp_println::println!(
-                "OD-X4 boot ok heap_free={} batt={}mV usb={} l1={} l2={}",
+                "OD-X4 boot ok heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",
                 esp_alloc::HEAP.free(),
                 initial_batt_mv,
+                initial_temp_half_c,
                 initial_usb,
                 l1_idle,
                 l2_idle
@@ -300,6 +319,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     pwr_btn,
                     pwr_latch,
                     lpwr: peripherals.LPWR,
+                    tsens: tsens.take(),
                 }) {
                     Ok(token) => spawner.spawn(token),
                     Err(err) => {

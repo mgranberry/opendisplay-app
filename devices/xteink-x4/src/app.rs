@@ -38,7 +38,7 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
     let snap = TELEMETRY.snapshot();
     MsdTelemetry {
         battery_mv: snap.battery_mv,
-        temperature_half_c: 0,
+        temperature_half_c: snap.temperature_half_c,
         button_data: snap.button_data,
         loop_counter: snap.loop_counter,
         reboot_flag,

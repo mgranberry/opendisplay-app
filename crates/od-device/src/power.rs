@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::future::poll_fn;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU8, Ordering};
 use core::task::{Poll, Waker};
 
 use crate::config::DevicePowerConfig;
@@ -183,6 +183,7 @@ impl AdcLadderDebouncer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoardTelemetrySnapshot {
     pub battery_mv: u16,
+    pub temperature_half_c: i16,
     pub usb_powered: bool,
     pub button_data: u8,
     pub loop_counter: u8,
@@ -192,6 +193,7 @@ pub struct BoardTelemetrySnapshot {
 /// Uses only atomic `load`/`store` so it works on `riscv32imc` without `A` extension.
 pub struct BoardTelemetry {
     battery_mv: AtomicU16,
+    temperature_half_c: AtomicI16,
     usb_powered: AtomicBool,
     button_data: AtomicU8,
     loop_counter: AtomicU8,
@@ -210,6 +212,7 @@ impl BoardTelemetry {
     pub const fn new() -> Self {
         Self {
             battery_mv: AtomicU16::new(0),
+            temperature_half_c: AtomicI16::new(0),
             usb_powered: AtomicBool::new(false),
             button_data: AtomicU8::new(0),
             loop_counter: AtomicU8::new(0),
@@ -237,6 +240,11 @@ impl BoardTelemetry {
         scaled
     }
 
+    pub fn update_temperature_half_c(&self, temp_half_c: i16) {
+        self.temperature_half_c
+            .store(temp_half_c, Ordering::Relaxed);
+    }
+
     pub fn update_buttons(&self, button_mask: u8, pressed_edge: bool) {
         self.button_data.store(button_mask, Ordering::Relaxed);
         if pressed_edge {
@@ -260,6 +268,7 @@ impl BoardTelemetry {
     pub fn snapshot(&self) -> BoardTelemetrySnapshot {
         BoardTelemetrySnapshot {
             battery_mv: self.battery_mv.load(Ordering::Relaxed),
+            temperature_half_c: self.temperature_half_c.load(Ordering::Relaxed),
             usb_powered: self.usb_powered.load(Ordering::Relaxed),
             button_data: self.button_data.load(Ordering::Relaxed),
             loop_counter: self.loop_counter.load(Ordering::Relaxed),
@@ -581,6 +590,7 @@ mod tests {
         assert!(tel.input_inverted(0));
         assert!(!tel.input_inverted(1));
         assert_eq!(tel.update_power_from_adc_mv(2100, true), 4200);
+        tel.update_temperature_half_c(53);
 
         static B1: [AdcLadderBand; 1] = [AdcLadderBand {
             min_raw: 0,
@@ -618,6 +628,7 @@ mod tests {
 
         let snap = tel.snapshot();
         assert_eq!(snap.battery_mv, 4200);
+        assert_eq!(snap.temperature_half_c, 53);
         assert!(snap.usb_powered);
         assert_eq!(snap.button_data, 0x80 | (1 << 1));
         assert_eq!(snap.loop_counter, 1);
