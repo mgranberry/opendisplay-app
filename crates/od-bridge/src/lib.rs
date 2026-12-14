@@ -5,6 +5,7 @@
 //! terminal timing reports.
 
 pub mod api;
+pub mod ble;
 #[allow(
     clippy::all,
     clippy::pedantic,

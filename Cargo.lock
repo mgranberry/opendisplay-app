@@ -1325,9 +1325,13 @@ name = "od-bridge"
 version = "0.1.0"
 dependencies = [
  "flutter_rust_bridge",
+ "futures",
  "od-host",
  "od-imaging",
  "od-photo",
+ "od-proto",
+ "tokio",
+ "zlib-rs",
 ]
 
 [[package]]

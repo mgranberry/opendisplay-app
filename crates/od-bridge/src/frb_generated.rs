@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1034152141;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -251596689;
 
 // Section: executor
 
@@ -71,6 +71,444 @@ fn wire__crate__api__allocate_job_id_impl(
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
                 let output_ok = Ok::<_, ()>(crate::api::allocate_job_id())?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_ingest_advertisement_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_ingest_advertisement",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_input = <crate::ble::BleAdvInput>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_ingest_advertisement(api_input))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_list_discovered_tags_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_list_discovered_tags",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_list_discovered_tags())?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_on_connected_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_on_connected",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_connection_id = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_on_connected(api_connection_id))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_on_disconnected_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_on_disconnected",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_connection_id = <u64>::sse_decode(&mut deserializer);
+            let api_reason = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_on_disconnected(
+                    api_connection_id,
+                    api_reason,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_on_gatt_error_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_on_gatt_error",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_connection_id = <u64>::sse_decode(&mut deserializer);
+            let api_reason = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok =
+                    Ok::<_, ()>(crate::api::ble_on_gatt_error(api_connection_id, api_reason))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_on_gatt_ready_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_on_gatt_ready",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_connection_id = <u64>::sse_decode(&mut deserializer);
+            let api_subscription_id = <u64>::sse_decode(&mut deserializer);
+            let api_write = <bool>::sse_decode(&mut deserializer);
+            let api_write_without_response = <bool>::sse_decode(&mut deserializer);
+            let api_notify = <bool>::sse_decode(&mut deserializer);
+            let api_att_mtu = <Option<u32>>::sse_decode(&mut deserializer);
+            let api_max_write_override = <Option<u32>>::sse_decode(&mut deserializer);
+            let api_max_write_nr_override = <Option<u32>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, String>((move || {
+                let output_ok = crate::api::ble_on_gatt_ready(
+                    api_connection_id,
+                    api_subscription_id,
+                    api_write,
+                    api_write_without_response,
+                    api_notify,
+                    api_att_mtu,
+                    api_max_write_override,
+                    api_max_write_nr_override,
+                )?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_on_notification_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_on_notification",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_connection_id = <u64>::sse_decode(&mut deserializer);
+            let api_subscription_id = <u64>::sse_decode(&mut deserializer);
+            let api_data = <Vec<u8>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_on_notification(
+                    api_connection_id,
+                    api_subscription_id,
+                    api_data,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_on_write_complete_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_on_write_complete",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_connection_id = <u64>::sse_decode(&mut deserializer);
+            let api_write_token = <u64>::sse_decode(&mut deserializer);
+            let api_error = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_on_write_complete(
+                    api_connection_id,
+                    api_write_token,
+                    api_error,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_open_command_channel_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_open_command_channel",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink = <StreamSink<
+                crate::ble::BleBridgeCommand,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::ble_open_command_channel(api_sink);
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__ble_retire_all_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_retire_all",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_reason = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_retire_all(api_reason))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_run_upload_session_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_run_upload_session",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_req = <crate::ble::BleUploadSessionRequest>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::ble_run_upload_session(api_req).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__ble_scan_start_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_scan_start",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_scan_start())?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_scan_stop_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_scan_stop",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_scan_gen = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>({
+                    crate::api::ble_scan_stop(api_scan_gen);
+                })?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -250,6 +688,16 @@ impl SseDecode for flutter_rust_bridge::for_generated::anyhow::Error {
 }
 
 impl SseDecode
+    for StreamSink<crate::ble::BleBridgeCommand, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
+impl SseDecode
     for StreamSink<crate::api::UploadProgressEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -264,6 +712,198 @@ impl SseDecode for String {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut inner = <Vec<u8>>::sse_decode(deserializer);
         return String::from_utf8(inner).unwrap();
+    }
+}
+
+impl SseDecode for crate::ble::BleAdvInput {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_scanGeneration = <u64>::sse_decode(deserializer);
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_localName = <Option<String>>::sse_decode(deserializer);
+        let mut var_serviceUuids16 = <Vec<u16>>::sse_decode(deserializer);
+        let mut var_manufacturerEntries = <Vec<crate::ble::BleMsdEntry>>::sse_decode(deserializer);
+        let mut var_macHint = <Option<Vec<u8>>>::sse_decode(deserializer);
+        let mut var_rssi = <Option<i16>>::sse_decode(deserializer);
+        return crate::ble::BleAdvInput {
+            scan_generation: var_scanGeneration,
+            device_key: var_deviceKey,
+            local_name: var_localName,
+            service_uuids_16: var_serviceUuids16,
+            manufacturer_entries: var_manufacturerEntries,
+            mac_hint: var_macHint,
+            rssi: var_rssi,
+        };
+    }
+}
+
+impl SseDecode for crate::ble::BleBridgeCommand {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind = <String>::sse_decode(deserializer);
+        let mut var_connectionId = <u64>::sse_decode(deserializer);
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_subscriptionId = <u64>::sse_decode(deserializer);
+        let mut var_writeToken = <u64>::sse_decode(deserializer);
+        let mut var_withResponse = <bool>::sse_decode(deserializer);
+        let mut var_requestedMtu = <u32>::sse_decode(deserializer);
+        let mut var_data = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_reason = <Option<String>>::sse_decode(deserializer);
+        return crate::ble::BleBridgeCommand {
+            kind: var_kind,
+            connection_id: var_connectionId,
+            device_key: var_deviceKey,
+            subscription_id: var_subscriptionId,
+            write_token: var_writeToken,
+            with_response: var_withResponse,
+            requested_mtu: var_requestedMtu,
+            data: var_data,
+            reason: var_reason,
+        };
+    }
+}
+
+impl SseDecode for crate::ble::BleDiscoveredTag {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_scanGeneration = <u64>::sse_decode(deserializer);
+        let mut var_localName = <Option<String>>::sse_decode(deserializer);
+        let mut var_rssi = <Option<i16>>::sse_decode(deserializer);
+        let mut var_hasMsd = <bool>::sse_decode(deserializer);
+        let mut var_batteryMv = <Option<u16>>::sse_decode(deserializer);
+        let mut var_temperatureC = <Option<i8>>::sse_decode(deserializer);
+        let mut var_msdError = <Option<String>>::sse_decode(deserializer);
+        return crate::ble::BleDiscoveredTag {
+            device_key: var_deviceKey,
+            scan_generation: var_scanGeneration,
+            local_name: var_localName,
+            rssi: var_rssi,
+            has_msd: var_hasMsd,
+            battery_mv: var_batteryMv,
+            temperature_c: var_temperatureC,
+            msd_error: var_msdError,
+        };
+    }
+}
+
+impl SseDecode for crate::ble::BleEffectiveLimits {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_connectionId = <u64>::sse_decode(deserializer);
+        let mut var_attMtu = <Option<u32>>::sse_decode(deserializer);
+        let mut var_maxWriteValue = <u32>::sse_decode(deserializer);
+        let mut var_maxWriteNrValue = <u32>::sse_decode(deserializer);
+        return crate::ble::BleEffectiveLimits {
+            connection_id: var_connectionId,
+            att_mtu: var_attMtu,
+            max_write_value: var_maxWriteValue,
+            max_write_nr_value: var_maxWriteNrValue,
+        };
+    }
+}
+
+impl SseDecode for crate::ble::BleIngestResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_accepted = <bool>::sse_decode(deserializer);
+        let mut var_status = <String>::sse_decode(deserializer);
+        let mut var_tag = <Option<crate::ble::BleDiscoveredTag>>::sse_decode(deserializer);
+        return crate::ble::BleIngestResult {
+            accepted: var_accepted,
+            status: var_status,
+            tag: var_tag,
+        };
+    }
+}
+
+impl SseDecode for crate::ble::BleMsdEntry {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_companyId = <u16>::sse_decode(deserializer);
+        let mut var_payload = <Vec<u8>>::sse_decode(deserializer);
+        return crate::ble::BleMsdEntry {
+            company_id: var_companyId,
+            payload: var_payload,
+        };
+    }
+}
+
+impl SseDecode for crate::ble::BleSessionReport {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_jobId = <u64>::sse_decode(deserializer);
+        let mut var_connectionId = <u64>::sse_decode(deserializer);
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_simulated = <bool>::sse_decode(deserializer);
+        let mut var_attMtu = <Option<u32>>::sse_decode(deserializer);
+        let mut var_maxWriteValue = <u32>::sse_decode(deserializer);
+        let mut var_maxWriteNrValue = <u32>::sse_decode(deserializer);
+        let mut var_configReadOk = <bool>::sse_decode(deserializer);
+        let mut var_panelWidth = <u16>::sse_decode(deserializer);
+        let mut var_panelHeight = <u16>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
+        let mut var_compressedUpload = <bool>::sse_decode(deserializer);
+        let mut var_outcome = <String>::sse_decode(deserializer);
+        let mut var_writes = <u64>::sse_decode(deserializer);
+        let mut var_retransmissions = <u64>::sse_decode(deserializer);
+        let mut var_rawBytes = <u64>::sse_decode(deserializer);
+        let mut var_encodedBytes = <u64>::sse_decode(deserializer);
+        let mut var_transferUs = <u64>::sse_decode(deserializer);
+        let mut var_refreshUs = <u64>::sse_decode(deserializer);
+        let mut var_e2EUs = <u64>::sse_decode(deserializer);
+        let mut var_error = <Option<String>>::sse_decode(deserializer);
+        return crate::ble::BleSessionReport {
+            job_id: var_jobId,
+            connection_id: var_connectionId,
+            device_key: var_deviceKey,
+            simulated: var_simulated,
+            att_mtu: var_attMtu,
+            max_write_value: var_maxWriteValue,
+            max_write_nr_value: var_maxWriteNrValue,
+            config_read_ok: var_configReadOk,
+            panel_width: var_panelWidth,
+            panel_height: var_panelHeight,
+            color_scheme_wire: var_colorSchemeWire,
+            compressed_upload: var_compressedUpload,
+            outcome: var_outcome,
+            writes: var_writes,
+            retransmissions: var_retransmissions,
+            raw_bytes: var_rawBytes,
+            encoded_bytes: var_encodedBytes,
+            transfer_us: var_transferUs,
+            refresh_us: var_refreshUs,
+            e2e_us: var_e2EUs,
+            error: var_error,
+        };
+    }
+}
+
+impl SseDecode for crate::ble::BleUploadSessionRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_jobId = <u64>::sse_decode(deserializer);
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_simulated = <bool>::sse_decode(deserializer);
+        let mut var_fixtureName = <Option<String>>::sse_decode(deserializer);
+        let mut var_width = <u16>::sse_decode(deserializer);
+        let mut var_height = <u16>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
+        let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_algorithm = <String>::sse_decode(deserializer);
+        let mut var_refreshMode = <String>::sse_decode(deserializer);
+        return crate::ble::BleUploadSessionRequest {
+            job_id: var_jobId,
+            device_key: var_deviceKey,
+            simulated: var_simulated,
+            fixture_name: var_fixtureName,
+            width: var_width,
+            height: var_height,
+            color_scheme_wire: var_colorSchemeWire,
+            rgba: var_rgba,
+            algorithm: var_algorithm,
+            refresh_mode: var_refreshMode,
+        };
     }
 }
 
@@ -307,6 +947,44 @@ impl SseDecode for f64 {
     }
 }
 
+impl SseDecode for i16 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_i16::<NativeEndian>().unwrap()
+    }
+}
+
+impl SseDecode for i8 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_i8().unwrap()
+    }
+}
+
+impl SseDecode for Vec<crate::ble::BleDiscoveredTag> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::ble::BleDiscoveredTag>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::ble::BleMsdEntry> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::ble::BleMsdEntry>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::BridgeDeviceInfo> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -314,6 +992,18 @@ impl SseDecode for Vec<crate::api::BridgeDeviceInfo> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::BridgeDeviceInfo>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<u16>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -336,6 +1026,72 @@ impl SseDecode for Option<String> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<String>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::ble::BleDiscoveredTag> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::ble::BleDiscoveredTag>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<i16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<i16>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<i8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<i8>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u16>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<Vec<u8>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<Vec<u8>>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -427,6 +1183,13 @@ impl SseDecode for u16 {
     }
 }
 
+impl SseDecode for u32 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_u32::<NativeEndian>().unwrap()
+    }
+}
+
 impl SseDecode for u64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -510,9 +1273,11 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        4 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__ble_open_command_channel_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__ble_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -526,14 +1291,219 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         1 => wire__crate__api__allocate_job_id_impl(ptr, rust_vec_len, data_len),
-        2 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        2 => wire__crate__api__ble_ingest_advertisement_impl(ptr, rust_vec_len, data_len),
+        3 => wire__crate__api__ble_list_discovered_tags_impl(ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__ble_on_connected_impl(ptr, rust_vec_len, data_len),
+        5 => wire__crate__api__ble_on_disconnected_impl(ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__ble_on_gatt_error_impl(ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__ble_on_gatt_ready_impl(ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__ble_on_notification_impl(ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__ble_on_write_complete_impl(ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__ble_retire_all_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
 
 // Section: rust2dart
 
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleAdvInput {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.scan_generation.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.local_name.into_into_dart().into_dart(),
+            self.service_uuids_16.into_into_dart().into_dart(),
+            self.manufacturer_entries.into_into_dart().into_dart(),
+            self.mac_hint.into_into_dart().into_dart(),
+            self.rssi.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleAdvInput {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleAdvInput> for crate::ble::BleAdvInput {
+    fn into_into_dart(self) -> crate::ble::BleAdvInput {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleBridgeCommand {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.connection_id.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.subscription_id.into_into_dart().into_dart(),
+            self.write_token.into_into_dart().into_dart(),
+            self.with_response.into_into_dart().into_dart(),
+            self.requested_mtu.into_into_dart().into_dart(),
+            self.data.into_into_dart().into_dart(),
+            self.reason.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleBridgeCommand {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleBridgeCommand>
+    for crate::ble::BleBridgeCommand
+{
+    fn into_into_dart(self) -> crate::ble::BleBridgeCommand {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleDiscoveredTag {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.device_key.into_into_dart().into_dart(),
+            self.scan_generation.into_into_dart().into_dart(),
+            self.local_name.into_into_dart().into_dart(),
+            self.rssi.into_into_dart().into_dart(),
+            self.has_msd.into_into_dart().into_dart(),
+            self.battery_mv.into_into_dart().into_dart(),
+            self.temperature_c.into_into_dart().into_dart(),
+            self.msd_error.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleDiscoveredTag {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleDiscoveredTag>
+    for crate::ble::BleDiscoveredTag
+{
+    fn into_into_dart(self) -> crate::ble::BleDiscoveredTag {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleEffectiveLimits {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.connection_id.into_into_dart().into_dart(),
+            self.att_mtu.into_into_dart().into_dart(),
+            self.max_write_value.into_into_dart().into_dart(),
+            self.max_write_nr_value.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::ble::BleEffectiveLimits
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleEffectiveLimits>
+    for crate::ble::BleEffectiveLimits
+{
+    fn into_into_dart(self) -> crate::ble::BleEffectiveLimits {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleIngestResult {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.accepted.into_into_dart().into_dart(),
+            self.status.into_into_dart().into_dart(),
+            self.tag.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleIngestResult {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleIngestResult>
+    for crate::ble::BleIngestResult
+{
+    fn into_into_dart(self) -> crate::ble::BleIngestResult {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleMsdEntry {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.company_id.into_into_dart().into_dart(),
+            self.payload.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleMsdEntry {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleMsdEntry> for crate::ble::BleMsdEntry {
+    fn into_into_dart(self) -> crate::ble::BleMsdEntry {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleSessionReport {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.job_id.into_into_dart().into_dart(),
+            self.connection_id.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.simulated.into_into_dart().into_dart(),
+            self.att_mtu.into_into_dart().into_dart(),
+            self.max_write_value.into_into_dart().into_dart(),
+            self.max_write_nr_value.into_into_dart().into_dart(),
+            self.config_read_ok.into_into_dart().into_dart(),
+            self.panel_width.into_into_dart().into_dart(),
+            self.panel_height.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
+            self.compressed_upload.into_into_dart().into_dart(),
+            self.outcome.into_into_dart().into_dart(),
+            self.writes.into_into_dart().into_dart(),
+            self.retransmissions.into_into_dart().into_dart(),
+            self.raw_bytes.into_into_dart().into_dart(),
+            self.encoded_bytes.into_into_dart().into_dart(),
+            self.transfer_us.into_into_dart().into_dart(),
+            self.refresh_us.into_into_dart().into_dart(),
+            self.e2e_us.into_into_dart().into_dart(),
+            self.error.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleSessionReport {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleSessionReport>
+    for crate::ble::BleSessionReport
+{
+    fn into_into_dart(self) -> crate::ble::BleSessionReport {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleUploadSessionRequest {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.job_id.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.simulated.into_into_dart().into_dart(),
+            self.fixture_name.into_into_dart().into_dart(),
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
+            self.rgba.into_into_dart().into_dart(),
+            self.algorithm.into_into_dart().into_dart(),
+            self.refresh_mode.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::ble::BleUploadSessionRequest
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleUploadSessionRequest>
+    for crate::ble::BleUploadSessionRequest
+{
+    fn into_into_dart(self) -> crate::ble::BleUploadSessionRequest {
+        self
+    }
+}
 // Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::BridgeDeviceInfo {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
@@ -693,6 +1663,15 @@ impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
 }
 
 impl SseEncode
+    for StreamSink<crate::ble::BleBridgeCommand, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
     for StreamSink<crate::api::UploadProgressEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -705,6 +1684,118 @@ impl SseEncode for String {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Vec<u8>>::sse_encode(self.into_bytes(), serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleAdvInput {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.scan_generation, serializer);
+        <String>::sse_encode(self.device_key, serializer);
+        <Option<String>>::sse_encode(self.local_name, serializer);
+        <Vec<u16>>::sse_encode(self.service_uuids_16, serializer);
+        <Vec<crate::ble::BleMsdEntry>>::sse_encode(self.manufacturer_entries, serializer);
+        <Option<Vec<u8>>>::sse_encode(self.mac_hint, serializer);
+        <Option<i16>>::sse_encode(self.rssi, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleBridgeCommand {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.kind, serializer);
+        <u64>::sse_encode(self.connection_id, serializer);
+        <String>::sse_encode(self.device_key, serializer);
+        <u64>::sse_encode(self.subscription_id, serializer);
+        <u64>::sse_encode(self.write_token, serializer);
+        <bool>::sse_encode(self.with_response, serializer);
+        <u32>::sse_encode(self.requested_mtu, serializer);
+        <Vec<u8>>::sse_encode(self.data, serializer);
+        <Option<String>>::sse_encode(self.reason, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleDiscoveredTag {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.device_key, serializer);
+        <u64>::sse_encode(self.scan_generation, serializer);
+        <Option<String>>::sse_encode(self.local_name, serializer);
+        <Option<i16>>::sse_encode(self.rssi, serializer);
+        <bool>::sse_encode(self.has_msd, serializer);
+        <Option<u16>>::sse_encode(self.battery_mv, serializer);
+        <Option<i8>>::sse_encode(self.temperature_c, serializer);
+        <Option<String>>::sse_encode(self.msd_error, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleEffectiveLimits {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.connection_id, serializer);
+        <Option<u32>>::sse_encode(self.att_mtu, serializer);
+        <u32>::sse_encode(self.max_write_value, serializer);
+        <u32>::sse_encode(self.max_write_nr_value, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleIngestResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.accepted, serializer);
+        <String>::sse_encode(self.status, serializer);
+        <Option<crate::ble::BleDiscoveredTag>>::sse_encode(self.tag, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleMsdEntry {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u16>::sse_encode(self.company_id, serializer);
+        <Vec<u8>>::sse_encode(self.payload, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleSessionReport {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.job_id, serializer);
+        <u64>::sse_encode(self.connection_id, serializer);
+        <String>::sse_encode(self.device_key, serializer);
+        <bool>::sse_encode(self.simulated, serializer);
+        <Option<u32>>::sse_encode(self.att_mtu, serializer);
+        <u32>::sse_encode(self.max_write_value, serializer);
+        <u32>::sse_encode(self.max_write_nr_value, serializer);
+        <bool>::sse_encode(self.config_read_ok, serializer);
+        <u16>::sse_encode(self.panel_width, serializer);
+        <u16>::sse_encode(self.panel_height, serializer);
+        <u8>::sse_encode(self.color_scheme_wire, serializer);
+        <bool>::sse_encode(self.compressed_upload, serializer);
+        <String>::sse_encode(self.outcome, serializer);
+        <u64>::sse_encode(self.writes, serializer);
+        <u64>::sse_encode(self.retransmissions, serializer);
+        <u64>::sse_encode(self.raw_bytes, serializer);
+        <u64>::sse_encode(self.encoded_bytes, serializer);
+        <u64>::sse_encode(self.transfer_us, serializer);
+        <u64>::sse_encode(self.refresh_us, serializer);
+        <u64>::sse_encode(self.e2e_us, serializer);
+        <Option<String>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleUploadSessionRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.job_id, serializer);
+        <String>::sse_encode(self.device_key, serializer);
+        <bool>::sse_encode(self.simulated, serializer);
+        <Option<String>>::sse_encode(self.fixture_name, serializer);
+        <u16>::sse_encode(self.width, serializer);
+        <u16>::sse_encode(self.height, serializer);
+        <u8>::sse_encode(self.color_scheme_wire, serializer);
+        <Vec<u8>>::sse_encode(self.rgba, serializer);
+        <String>::sse_encode(self.algorithm, serializer);
+        <String>::sse_encode(self.refresh_mode, serializer);
     }
 }
 
@@ -737,12 +1828,56 @@ impl SseEncode for f64 {
     }
 }
 
+impl SseEncode for i16 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_i16::<NativeEndian>(self).unwrap();
+    }
+}
+
+impl SseEncode for i8 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_i8(self).unwrap();
+    }
+}
+
+impl SseEncode for Vec<crate::ble::BleDiscoveredTag> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::ble::BleDiscoveredTag>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::ble::BleMsdEntry> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::ble::BleMsdEntry>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::BridgeDeviceInfo> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::BridgeDeviceInfo>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <u16>::sse_encode(item, serializer);
         }
     }
 }
@@ -763,6 +1898,66 @@ impl SseEncode for Option<String> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <String>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::ble::BleDiscoveredTag> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::ble::BleDiscoveredTag>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<i16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <i16>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<i8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <i8>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u16>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<Vec<u8>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <Vec<u8>>::sse_encode(value, serializer);
         }
     }
 }
@@ -816,6 +2011,13 @@ impl SseEncode for u16 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         serializer.cursor.write_u16::<NativeEndian>(self).unwrap();
+    }
+}
+
+impl SseEncode for u32 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_u32::<NativeEndian>(self).unwrap();
     }
 }
 

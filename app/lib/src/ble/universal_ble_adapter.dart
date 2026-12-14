@@ -1,0 +1,650 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'package:universal_ble/universal_ble.dart' as uble;
+
+import '../rust/api.dart' as frb;
+import '../rust/ble.dart' as frb_ble;
+import '../rust/frb_generated.dart';
+
+/// Typed adapter states returned to `OD-43` and Studio UI callers.
+enum BleAdapterStatus {
+  ready,
+  poweredOff,
+  permissionDenied,
+  unsupported,
+  scanning,
+  error,
+}
+
+/// Platform-normalized GATT characteristic metadata passed from `BlePlatformDriver`
+/// into Rust `bleOnGattReady`.
+class BleDiscoveredCharInfo {
+  const BleDiscoveredCharInfo({
+    required this.serviceUuid,
+    required this.characteristicUuid,
+    required this.write,
+    required this.writeWithoutResponse,
+    required this.notify,
+  });
+
+  final String serviceUuid;
+  final String characteristicUuid;
+  final bool write;
+  final bool writeWithoutResponse;
+  final bool notify;
+}
+
+/// Raw advertisement normalized once from the platform scanner (`universal_ble` or test fake).
+class BlePlatformAdv {
+  const BlePlatformAdv({
+    required this.deviceKey,
+    this.localName,
+    this.serviceUuids16 = const [],
+    this.manufacturerEntries = const [],
+    this.rssi,
+  });
+
+  final String deviceKey;
+  final String? localName;
+  final List<int> serviceUuids16;
+  final List<frb_ble.BleMsdEntry> manufacturerEntries;
+  final int? rssi;
+}
+
+/// Abstract platform BLE driver so `OD-31` traces can be replayed in tests
+/// without a physical radio while production uses `UniversalBlePlatformDriver`.
+abstract class BlePlatformDriver {
+  Stream<BleAdapterStatus> get availabilityStream;
+  Stream<BlePlatformAdv> get scanStream;
+  Stream<bool> connectionStream(String deviceKey);
+  Stream<Uint8List> notificationStream(String deviceKey, String charUuid);
+
+  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true});
+  Future<void> startScan();
+  Future<void> stopScan();
+  Future<void> connect(String deviceKey);
+  Future<void> disconnect(String deviceKey);
+  Future<BleDiscoveredCharInfo> discoverOpenDisplayChar(String deviceKey);
+  Future<int?> requestMtu(String deviceKey, int mtu);
+  Future<void> subscribeNotifications(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+  );
+  Future<void> unsubscribe(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+  );
+  Future<void> write(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+    Uint8List data, {
+    required bool withResponse,
+  });
+}
+
+/// Live `universal_ble` implementation of [`BlePlatformDriver`].
+///
+/// Buffer lifetime & copy contract:
+/// - Outbound `write` receives a `Uint8List` from `frb.BleBridgeCommand.data`
+///   copied once across the FRB boundary from Rust; it is valid for the duration
+///   of the platform GATT write call and not retained afterwards.
+/// - Inbound `notificationStream` `Uint8List` chunks are forwarded synchronously
+///   into `frb.bleOnNotification` and copied once into Rust's `BleAdapterSession`
+///   FIFO receive queue.
+class UniversalBlePlatformDriver implements BlePlatformDriver {
+  static final String _odServiceUuid = uble.BleUuidParser.string('2446');
+  static final String _odCharUuid = uble.BleUuidParser.string('2446');
+
+  @override
+  Stream<BleAdapterStatus> get availabilityStream =>
+      uble.UniversalBle.availabilityStream.map(_mapAvailability);
+
+  @override
+  Stream<BlePlatformAdv> get scanStream => uble.UniversalBle.scanStream.map(
+    (d) => BlePlatformAdv(
+      deviceKey: d.deviceId,
+      localName: d.name ?? d.rawName,
+      serviceUuids16: _extract16BitServices(d.services),
+      manufacturerEntries: d.manufacturerDataList
+          .map((m) => frb_ble.BleMsdEntry(companyId: m.companyId, payload: m.payload))
+          .toList(growable: false),
+      rssi: d.rssi,
+    ),
+  );
+
+  @override
+  Stream<bool> connectionStream(String deviceKey) =>
+      uble.UniversalBle.connectionStream(deviceKey);
+
+  @override
+  Stream<Uint8List> notificationStream(String deviceKey, String charUuid) =>
+      uble.UniversalBle.characteristicValueStream(deviceKey, charUuid);
+
+  @override
+  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async {
+    final avail = await uble.UniversalBle.getBluetoothAvailabilityState();
+    final mapped = _mapAvailability(avail);
+    if (mapped != BleAdapterStatus.ready) {
+      return mapped;
+    }
+    var granted = await uble.UniversalBle.hasPermissions();
+    if (!granted && requestPermissions) {
+      try {
+        await uble.UniversalBle.requestPermissions();
+      } catch (_) {
+        // Check hasPermissions() below regardless of platform exception shape.
+      }
+      granted = await uble.UniversalBle.hasPermissions();
+    }
+    return granted ? BleAdapterStatus.ready : BleAdapterStatus.permissionDenied;
+  }
+
+  @override
+  Future<void> startScan() => uble.UniversalBle.startScan();
+
+  @override
+  Future<void> stopScan() => uble.UniversalBle.stopScan();
+
+  @override
+  Future<void> connect(String deviceKey) =>
+      uble.UniversalBle.connect(deviceKey);
+
+  @override
+  Future<void> disconnect(String deviceKey) =>
+      uble.UniversalBle.disconnect(deviceKey);
+
+  @override
+  Future<BleDiscoveredCharInfo> discoverOpenDisplayChar(
+    String deviceKey,
+  ) async {
+    final services = await uble.UniversalBle.discoverServices(deviceKey);
+    for (final svc in services) {
+      if (svc.uuid.toLowerCase() != _odServiceUuid) continue;
+      for (final ch in svc.characteristics) {
+        if (ch.uuid.toLowerCase() != _odCharUuid) continue;
+        return BleDiscoveredCharInfo(
+          serviceUuid: svc.uuid,
+          characteristicUuid: ch.uuid,
+          write: ch.properties.contains(uble.CharacteristicProperty.write),
+          writeWithoutResponse: ch.properties.contains(
+            uble.CharacteristicProperty.writeWithoutResponse,
+          ),
+          notify: ch.properties.contains(uble.CharacteristicProperty.notify),
+        );
+      }
+    }
+    throw StateError('OpenDisplay GATT characteristic 0x2446 not found');
+  }
+
+  @override
+  Future<int?> requestMtu(String deviceKey, int mtu) async {
+    try {
+      return await uble.UniversalBle.requestMtu(deviceKey, mtu);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> subscribeNotifications(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+  ) => uble.UniversalBle.subscribeNotifications(deviceKey, serviceUuid, charUuid);
+
+  @override
+  Future<void> unsubscribe(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+  ) => uble.UniversalBle.unsubscribe(deviceKey, serviceUuid, charUuid);
+
+  @override
+  Future<void> write(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+    Uint8List data, {
+    required bool withResponse,
+  }) => uble.UniversalBle.write(
+    deviceKey,
+    serviceUuid,
+    charUuid,
+    data,
+    withoutResponse: !withResponse,
+  );
+
+  static BleAdapterStatus _mapAvailability(uble.AvailabilityState state) {
+    return switch (state) {
+      uble.AvailabilityState.poweredOn => BleAdapterStatus.ready,
+      uble.AvailabilityState.poweredOff => BleAdapterStatus.poweredOff,
+      uble.AvailabilityState.unauthorized => BleAdapterStatus.permissionDenied,
+      uble.AvailabilityState.unsupported => BleAdapterStatus.unsupported,
+      _ => BleAdapterStatus.error,
+    };
+  }
+
+  static List<int> _extract16BitServices(List<String> uuids) {
+    final out = <int>[];
+    for (final u in uuids) {
+      final lower = u.toLowerCase();
+      if (lower == '2446' || lower == _odServiceUuid) {
+        out.add(0x2446);
+      }
+    }
+    return out;
+  }
+}
+
+class _ActiveGattBinding {
+  _ActiveGattBinding({
+    required this.connectionId,
+    required this.deviceKey,
+  });
+
+  final BigInt connectionId;
+  final String deviceKey;
+  BigInt subscriptionId = BigInt.zero;
+  String? serviceUuid;
+  String? charUuid;
+  StreamSubscription<bool>? connSub;
+  StreamSubscription<Uint8List>? notifySub;
+
+  Future<void> close(BlePlatformDriver driver) async {
+    await notifySub?.cancel();
+    notifySub = null;
+    await connSub?.cancel();
+    connSub = null;
+    if (serviceUuid != null && charUuid != null) {
+      try {
+        await driver.unsubscribe(deviceKey, serviceUuid!, charUuid!);
+      } catch (_) {}
+    }
+  }
+}
+
+/// Bridges `universal_ble` (or a test `BlePlatformDriver`) to Rust `od-bridge`
+/// (`OD-104`), keeping protocol state, retries, timeouts, and encoding in Rust.
+class BleBridgeController extends ChangeNotifier {
+  BleBridgeController({
+    required BlePlatformDriver driver,
+    this.simulated = false,
+    this.externalLibrary,
+    // ignore: prefer_initializing_formals
+  }) : _driver = driver;
+
+  final BlePlatformDriver _driver;
+  final bool simulated;
+  final ExternalLibrary? externalLibrary;
+
+  bool _disposed = false;
+  bool _bound = false;
+  BleAdapterStatus _status = BleAdapterStatus.ready;
+  BigInt? _scanGeneration;
+  List<frb_ble.BleDiscoveredTag> _tags = const [];
+  frb_ble.BleDiscoveredTag? _selectedTag;
+  BigInt? _activeJobId;
+  bool _uploading = false;
+  frb_ble.BleSessionReport? _lastReport;
+  String? _lastError;
+
+  StreamSubscription<BleAdapterStatus>? _availSub;
+  StreamSubscription<BlePlatformAdv>? _scanSub;
+  StreamSubscription<frb_ble.BleBridgeCommand>? _cmdSub;
+  final Map<BigInt, _ActiveGattBinding> _bindings = {};
+
+  BleAdapterStatus get status => _status;
+  List<frb_ble.BleDiscoveredTag> get tags => _tags;
+  frb_ble.BleDiscoveredTag? get selectedTag => _selectedTag;
+  bool get isScanning => _status == BleAdapterStatus.scanning;
+  bool get isUploading => _uploading;
+  frb_ble.BleSessionReport? get lastReport => _lastReport;
+  String? get lastError => _lastError;
+
+  /// Binds the Rust GATT command stream and adapter availability listener once.
+  /// Safe to call repeatedly without creating duplicate listeners.
+  Future<void> bind() async {
+    if (_disposed || _bound) return;
+    if (!RustLib.instance.initialized) {
+      await RustLib.init(externalLibrary: externalLibrary);
+    }
+    if (_disposed || _bound) return;
+    _bound = true;
+
+    _availSub = _driver.availabilityStream.listen((next) {
+      if (_disposed) return;
+      if (next == BleAdapterStatus.poweredOff ||
+          next == BleAdapterStatus.permissionDenied) {
+        unawaited(retireAll('adapter_${next.name}', newStatus: next));
+      } else {
+        _status = next;
+        _safeNotify();
+      }
+    });
+
+    _cmdSub = frb.bleOpenCommandChannel().listen((cmd) {
+      if (_disposed) return;
+      unawaited(_handleRustCommand(cmd));
+    });
+  }
+
+  Future<BleAdapterStatus> startScan({bool requestPermissions = true}) async {
+    await bind();
+    if (_disposed) return BleAdapterStatus.error;
+
+    final ready = await _driver.ensureReady(
+      requestPermissions: requestPermissions,
+    );
+    if (_disposed) return BleAdapterStatus.error;
+    if (ready != BleAdapterStatus.ready) {
+      _status = ready;
+      _lastError = 'BLE unavailable: ${ready.name}';
+      _safeNotify();
+      return ready;
+    }
+
+    await stopScan();
+    if (_disposed) return BleAdapterStatus.error;
+
+    final scanGen = frb.bleScanStart();
+    _scanGeneration = scanGen;
+    _tags = const [];
+    _status = BleAdapterStatus.scanning;
+    _lastError = null;
+    _safeNotify();
+
+    // Capture scanGen when binding the callback so late results after stopScan are dropped.
+    _scanSub = _driver.scanStream.listen((adv) {
+      if (_disposed || _scanGeneration != scanGen) return;
+      final res = frb.bleIngestAdvertisement(
+        input: frb_ble.BleAdvInput(
+          scanGeneration: scanGen,
+          deviceKey: adv.deviceKey,
+          localName: adv.localName,
+          serviceUuids16: Uint16List.fromList(adv.serviceUuids16),
+          manufacturerEntries: adv.manufacturerEntries,
+          rssi: adv.rssi,
+        ),
+      );
+      if (res.accepted) {
+        _tags = List.unmodifiable(frb.bleListDiscoveredTags());
+        if (_selectedTag == null && _tags.isNotEmpty) {
+          _selectedTag = _tags.first;
+        }
+        _safeNotify();
+      }
+    });
+
+    try {
+      await _driver.startScan();
+    } catch (err) {
+      await stopScan();
+      _status = BleAdapterStatus.error;
+      _lastError = err.toString();
+      _safeNotify();
+    }
+    return _status;
+  }
+
+  Future<void> stopScan() async {
+    final gen = _scanGeneration;
+    _scanGeneration = null;
+    if (gen != null && _bound) {
+      frb.bleScanStop(scanGen: gen);
+    }
+    await _scanSub?.cancel();
+    _scanSub = null;
+    try {
+      await _driver.stopScan();
+    } catch (_) {}
+    if (_status == BleAdapterStatus.scanning) {
+      _status = BleAdapterStatus.ready;
+      _safeNotify();
+    }
+  }
+
+  void selectTag(frb_ble.BleDiscoveredTag tag) {
+    if (_disposed) return;
+    _selectedTag = tag;
+    _safeNotify();
+  }
+
+  Future<frb_ble.BleSessionReport?> sendTestPattern({
+    String refreshMode = 'full',
+    String algorithm = 'burkes',
+  }) async {
+    final tag = _selectedTag;
+    if (_disposed || tag == null || _uploading) return null;
+    await bind();
+    await stopScan();
+
+    final jobId = frb.allocateJobId();
+    _activeJobId = jobId;
+    _uploading = true;
+    _lastError = null;
+    _safeNotify();
+
+    try {
+      final report = await frb.bleRunUploadSession(
+        req: frb_ble.BleUploadSessionRequest(
+          jobId: jobId,
+          deviceKey: tag.deviceKey,
+          simulated: simulated,
+          fixtureName: null,
+          width: 0,
+          height: 0,
+          colorSchemeWire: 0,
+          rgba: Uint8List(0),
+          algorithm: algorithm,
+          refreshMode: refreshMode,
+        ),
+      );
+      if (_disposed) return null;
+      _lastReport = report;
+      _lastError = report.error;
+      return report;
+    } catch (err) {
+      if (!_disposed) {
+        _lastError = err.toString();
+      }
+      return null;
+    } finally {
+      _uploading = false;
+      _activeJobId = null;
+      _safeNotify();
+    }
+  }
+
+  Future<void> cancelUpload() async {
+    final jobId = _activeJobId;
+    if (jobId != null) {
+      frb.cancelUpload(jobId: jobId);
+    }
+    await retireAll('user_cancelled', newStatus: BleAdapterStatus.ready);
+  }
+
+  Future<void> retireAll(
+    String reason, {
+    BleAdapterStatus newStatus = BleAdapterStatus.ready,
+  }) async {
+    await stopScan();
+    final active = _bindings.values.toList(growable: false);
+    _bindings.clear();
+    for (final b in active) {
+      await b.close(_driver);
+      try {
+        await _driver.disconnect(b.deviceKey);
+      } catch (_) {}
+    }
+    if (_bound) {
+      frb.bleRetireAll(reason: reason);
+    }
+    if (!_disposed) {
+      _status = newStatus;
+      _safeNotify();
+    }
+  }
+
+  Future<void> _handleRustCommand(frb_ble.BleBridgeCommand cmd) async {
+    switch (cmd.kind) {
+      case 'connect':
+        final binding = _ActiveGattBinding(
+          connectionId: cmd.connectionId,
+          deviceKey: cmd.deviceKey,
+        );
+        _bindings[cmd.connectionId] = binding;
+        binding.connSub = _driver.connectionStream(cmd.deviceKey).listen((
+          connected,
+        ) {
+          if (_disposed || _bindings[cmd.connectionId] != binding) return;
+          if (!connected) {
+            unawaited(_cleanupBinding(cmd.connectionId));
+            frb.bleOnDisconnected(
+              connectionId: cmd.connectionId,
+              reason: 'platform_disconnected',
+            );
+          }
+        });
+        try {
+          await _driver.connect(cmd.deviceKey);
+          if (_disposed || _bindings[cmd.connectionId] != binding) return;
+          frb.bleOnConnected(connectionId: cmd.connectionId);
+        } catch (err) {
+          await _cleanupBinding(cmd.connectionId);
+          frb.bleOnGattError(
+            connectionId: cmd.connectionId,
+            reason: err.toString(),
+          );
+        }
+        break;
+
+      case 'discover_and_subscribe':
+        final binding = _bindings[cmd.connectionId];
+        if (binding == null) return;
+        binding.subscriptionId = cmd.subscriptionId;
+        try {
+          final charInfo = await _driver.discoverOpenDisplayChar(
+            cmd.deviceKey,
+          );
+          if (_disposed || _bindings[cmd.connectionId] != binding) return;
+          binding.serviceUuid = charInfo.serviceUuid;
+          binding.charUuid = charInfo.characteristicUuid;
+
+          // Strictly register listener BEFORE enabling GATT notifications.
+          final subId = cmd.subscriptionId;
+          binding.notifySub = _driver
+              .notificationStream(cmd.deviceKey, charInfo.characteristicUuid)
+              .listen((data) {
+                if (_disposed ||
+                    _bindings[cmd.connectionId] != binding ||
+                    binding.subscriptionId != subId) {
+                  return;
+                }
+                frb.bleOnNotification(
+                  connectionId: cmd.connectionId,
+                  subscriptionId: subId,
+                  data: data,
+                );
+              });
+
+          final attMtu = await _driver.requestMtu(
+            cmd.deviceKey,
+            cmd.requestedMtu,
+          );
+          await _driver.subscribeNotifications(
+            cmd.deviceKey,
+            charInfo.serviceUuid,
+            charInfo.characteristicUuid,
+          );
+          if (_disposed || _bindings[cmd.connectionId] != binding) return;
+
+          frb.bleOnGattReady(
+            connectionId: cmd.connectionId,
+            subscriptionId: subId,
+            write: charInfo.write,
+            writeWithoutResponse: charInfo.writeWithoutResponse,
+            notify: charInfo.notify,
+            attMtu: attMtu,
+          );
+        } catch (err) {
+          await _cleanupBinding(cmd.connectionId);
+          frb.bleOnGattError(
+            connectionId: cmd.connectionId,
+            reason: err.toString(),
+          );
+        }
+        break;
+
+      case 'write':
+        final binding = _bindings[cmd.connectionId];
+        if (binding == null ||
+            binding.serviceUuid == null ||
+            binding.charUuid == null) {
+          frb.bleOnWriteComplete(
+            connectionId: cmd.connectionId,
+            writeToken: cmd.writeToken,
+            error: 'gatt_not_ready',
+          );
+          return;
+        }
+        try {
+          await _driver.write(
+            cmd.deviceKey,
+            binding.serviceUuid!,
+            binding.charUuid!,
+            cmd.data,
+            withResponse: cmd.withResponse,
+          );
+          if (_disposed) return;
+          frb.bleOnWriteComplete(
+            connectionId: cmd.connectionId,
+            writeToken: cmd.writeToken,
+          );
+        } catch (err) {
+          if (_disposed) return;
+          frb.bleOnWriteComplete(
+            connectionId: cmd.connectionId,
+            writeToken: cmd.writeToken,
+            error: err.toString(),
+          );
+        }
+        break;
+
+      case 'disconnect':
+        await _cleanupBinding(cmd.connectionId);
+        try {
+          await _driver.disconnect(cmd.deviceKey);
+        } catch (_) {}
+        break;
+    }
+  }
+
+  Future<void> _cleanupBinding(BigInt connectionId) async {
+    final binding = _bindings.remove(connectionId);
+    if (binding != null) {
+      await binding.close(_driver);
+    }
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    unawaited(_availSub?.cancel());
+    _availSub = null;
+    unawaited(_cmdSub?.cancel());
+    _cmdSub = null;
+    unawaited(retireAll('controller_disposed'));
+    super.dispose();
+  }
+}

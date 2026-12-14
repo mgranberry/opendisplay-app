@@ -13,6 +13,14 @@ flutter_rust_bridge = "=2.13.0"
 od-host = { path = "../od-host", default-features = false }
 od-imaging = { path = "../od-imaging" }
 od-photo = { path = "../od-photo", default-features = false }
+od-proto = { path = "../od-proto" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+futures = "0.3"
+zlib-rs = "=0.6.9"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

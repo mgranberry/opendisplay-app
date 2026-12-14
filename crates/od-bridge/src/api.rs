@@ -14,6 +14,11 @@ use od_photo::{dither_rgba, DisplayPalette, DitherAlgorithm, RenderSettings};
 
 use crate::frb_generated::StreamSink;
 
+pub use crate::ble::{
+    BleAdvInput, BleBridgeCommand, BleDiscoveredTag, BleEffectiveLimits, BleIngestResult,
+    BleMsdEntry, BleSessionReport, BleUploadSessionRequest,
+};
+
 /// Device summary returned by Rust discovery (`OD-42`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BridgeDeviceInfo {
@@ -357,6 +362,106 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[usize::from(b & 0x0F)] as char);
     }
     out
+}
+
+/// Start a new BLE scan generation in Rust (`OD-104`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_scan_start() -> u64 {
+    crate::ble::ble_scan_start()
+}
+
+/// Retire an active BLE scan generation so late advertisements are ignored.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_scan_stop(scan_gen: u64) {
+    crate::ble::ble_scan_stop(scan_gen);
+}
+
+/// Normalize and ingest one BLE advertisement (`OD-31` / `OD-104`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
+    crate::ble::ble_ingest_advertisement(input)
+}
+
+/// List deduplicated OpenDisplay BLE tags for the current scan generation.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_list_discovered_tags() -> Vec<BleDiscoveredTag> {
+    crate::ble::ble_list_discovered_tags()
+}
+
+/// Open the Rust -> Flutter BLE GATT command stream.
+pub fn ble_open_command_channel(sink: StreamSink<BleBridgeCommand>) {
+    crate::ble::ble_open_command_channel(sink);
+}
+
+/// Notify Rust that the platform BLE link connected for `connection_id`.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_on_connected(connection_id: u64) -> bool {
+    crate::ble::ble_on_connected(connection_id)
+}
+
+/// Notify Rust that GATT service/characteristic discovery and notification
+/// subscription succeeded (listener must already be registered).
+#[flutter_rust_bridge::frb(sync)]
+#[allow(clippy::too_many_arguments)]
+pub fn ble_on_gatt_ready(
+    connection_id: u64,
+    subscription_id: u64,
+    write: bool,
+    write_without_response: bool,
+    notify: bool,
+    att_mtu: Option<u32>,
+    max_write_override: Option<u32>,
+    max_write_nr_override: Option<u32>,
+) -> Result<BleEffectiveLimits, String> {
+    crate::ble::ble_on_gatt_ready(
+        connection_id,
+        subscription_id,
+        write,
+        write_without_response,
+        notify,
+        att_mtu,
+        max_write_override,
+        max_write_nr_override,
+    )
+}
+
+/// Notify Rust of a GATT connect/discovery/subscribe failure.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_on_gatt_error(connection_id: u64, reason: String) -> bool {
+    crate::ble::ble_on_gatt_error(connection_id, reason)
+}
+
+/// Notify Rust that a GATT write completed or failed locally.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_on_write_complete(connection_id: u64, write_token: u64, error: Option<String>) -> bool {
+    crate::ble::ble_on_write_complete(connection_id, write_token, error)
+}
+
+/// Forward an incoming GATT notification to Rust (`OD-104` FIFO ordering).
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_on_notification(connection_id: u64, subscription_id: u64, data: Vec<u8>) -> bool {
+    crate::ble::ble_on_notification(connection_id, subscription_id, data)
+}
+
+/// Notify Rust that a BLE connection dropped.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_on_disconnected(connection_id: u64, reason: String) -> bool {
+    crate::ble::ble_on_disconnected(connection_id, reason)
+}
+
+/// Stop scanning and retire all active BLE connections/subscriptions.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_retire_all(reason: String) -> u32 {
+    crate::ble::ble_retire_all(reason)
+}
+
+/// Run a full `OD-31` + `OD-104` BLE session (`ReadIdent`, `ReadConfig`,
+/// dither/encode, upload, refresh confirmation) over the bridged GATT channel.
+pub async fn ble_run_upload_session(
+    req: BleUploadSessionRequest,
+) -> Result<BleSessionReport, String> {
+    let guard = JobGuard::register(req.job_id);
+    crate::ble::ble_run_upload_session(req, Arc::clone(&guard.cancelled)).await
 }
 
 #[cfg(test)]

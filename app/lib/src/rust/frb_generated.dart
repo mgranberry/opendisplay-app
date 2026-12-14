@@ -4,6 +4,7 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
+import 'ble.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -67,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1034152141;
+  int get rustContentHash => -251596689;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -80,6 +81,57 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
 
 abstract class RustLibApi extends BaseApi {
   BigInt crateApiAllocateJobId();
+
+  BleIngestResult crateApiBleIngestAdvertisement({required BleAdvInput input});
+
+  List<BleDiscoveredTag> crateApiBleListDiscoveredTags();
+
+  bool crateApiBleOnConnected({required BigInt connectionId});
+
+  bool crateApiBleOnDisconnected({
+    required BigInt connectionId,
+    required String reason,
+  });
+
+  bool crateApiBleOnGattError({
+    required BigInt connectionId,
+    required String reason,
+  });
+
+  BleEffectiveLimits crateApiBleOnGattReady({
+    required BigInt connectionId,
+    required BigInt subscriptionId,
+    required bool write,
+    required bool writeWithoutResponse,
+    required bool notify,
+    int? attMtu,
+    int? maxWriteOverride,
+    int? maxWriteNrOverride,
+  });
+
+  bool crateApiBleOnNotification({
+    required BigInt connectionId,
+    required BigInt subscriptionId,
+    required List<int> data,
+  });
+
+  bool crateApiBleOnWriteComplete({
+    required BigInt connectionId,
+    required BigInt writeToken,
+    String? error,
+  });
+
+  Stream<BleBridgeCommand> crateApiBleOpenCommandChannel();
+
+  int crateApiBleRetireAll({required String reason});
+
+  Future<BleSessionReport> crateApiBleRunUploadSession({
+    required BleUploadSessionRequest req,
+  });
+
+  BigInt crateApiBleScanStart();
+
+  void crateApiBleScanStop({required BigInt scanGen});
 
   bool crateApiCancelUpload({required BigInt jobId});
 
@@ -129,13 +181,401 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "allocate_job_id", argNames: []);
 
   @override
+  BleIngestResult crateApiBleIngestAdvertisement({required BleAdvInput input}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_ble_adv_input(input, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_ingest_result,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleIngestAdvertisementConstMeta,
+        argValues: [input],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleIngestAdvertisementConstMeta =>
+      const TaskConstMeta(
+        debugName: "ble_ingest_advertisement",
+        argNames: ["input"],
+      );
+
+  @override
+  List<BleDiscoveredTag> crateApiBleListDiscoveredTags() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_ble_discovered_tag,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleListDiscoveredTagsConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleListDiscoveredTagsConstMeta =>
+      const TaskConstMeta(debugName: "ble_list_discovered_tags", argNames: []);
+
+  @override
+  bool crateApiBleOnConnected({required BigInt connectionId}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(connectionId, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleOnConnectedConstMeta,
+        argValues: [connectionId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleOnConnectedConstMeta => const TaskConstMeta(
+    debugName: "ble_on_connected",
+    argNames: ["connectionId"],
+  );
+
+  @override
+  bool crateApiBleOnDisconnected({
+    required BigInt connectionId,
+    required String reason,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(connectionId, serializer);
+          sse_encode_String(reason, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 5)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleOnDisconnectedConstMeta,
+        argValues: [connectionId, reason],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleOnDisconnectedConstMeta => const TaskConstMeta(
+    debugName: "ble_on_disconnected",
+    argNames: ["connectionId", "reason"],
+  );
+
+  @override
+  bool crateApiBleOnGattError({
+    required BigInt connectionId,
+    required String reason,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(connectionId, serializer);
+          sse_encode_String(reason, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleOnGattErrorConstMeta,
+        argValues: [connectionId, reason],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleOnGattErrorConstMeta => const TaskConstMeta(
+    debugName: "ble_on_gatt_error",
+    argNames: ["connectionId", "reason"],
+  );
+
+  @override
+  BleEffectiveLimits crateApiBleOnGattReady({
+    required BigInt connectionId,
+    required BigInt subscriptionId,
+    required bool write,
+    required bool writeWithoutResponse,
+    required bool notify,
+    int? attMtu,
+    int? maxWriteOverride,
+    int? maxWriteNrOverride,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(connectionId, serializer);
+          sse_encode_u_64(subscriptionId, serializer);
+          sse_encode_bool(write, serializer);
+          sse_encode_bool(writeWithoutResponse, serializer);
+          sse_encode_bool(notify, serializer);
+          sse_encode_opt_box_autoadd_u_32(attMtu, serializer);
+          sse_encode_opt_box_autoadd_u_32(maxWriteOverride, serializer);
+          sse_encode_opt_box_autoadd_u_32(maxWriteNrOverride, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_effective_limits,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBleOnGattReadyConstMeta,
+        argValues: [
+          connectionId,
+          subscriptionId,
+          write,
+          writeWithoutResponse,
+          notify,
+          attMtu,
+          maxWriteOverride,
+          maxWriteNrOverride,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleOnGattReadyConstMeta => const TaskConstMeta(
+    debugName: "ble_on_gatt_ready",
+    argNames: [
+      "connectionId",
+      "subscriptionId",
+      "write",
+      "writeWithoutResponse",
+      "notify",
+      "attMtu",
+      "maxWriteOverride",
+      "maxWriteNrOverride",
+    ],
+  );
+
+  @override
+  bool crateApiBleOnNotification({
+    required BigInt connectionId,
+    required BigInt subscriptionId,
+    required List<int> data,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(connectionId, serializer);
+          sse_encode_u_64(subscriptionId, serializer);
+          sse_encode_list_prim_u_8_loose(data, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 8)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleOnNotificationConstMeta,
+        argValues: [connectionId, subscriptionId, data],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleOnNotificationConstMeta => const TaskConstMeta(
+    debugName: "ble_on_notification",
+    argNames: ["connectionId", "subscriptionId", "data"],
+  );
+
+  @override
+  bool crateApiBleOnWriteComplete({
+    required BigInt connectionId,
+    required BigInt writeToken,
+    String? error,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(connectionId, serializer);
+          sse_encode_u_64(writeToken, serializer);
+          sse_encode_opt_String(error, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleOnWriteCompleteConstMeta,
+        argValues: [connectionId, writeToken, error],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleOnWriteCompleteConstMeta => const TaskConstMeta(
+    debugName: "ble_on_write_complete",
+    argNames: ["connectionId", "writeToken", "error"],
+  );
+
+  @override
+  Stream<BleBridgeCommand> crateApiBleOpenCommandChannel() {
+    final sink = RustStreamSink<BleBridgeCommand>();
+    unawaited(
+      handler.executeNormal(
+        NormalTask(
+          callFfi: (port_) {
+            final serializer = SseSerializer(generalizedFrbRustBinding);
+            sse_encode_StreamSink_ble_bridge_command_Sse(sink, serializer);
+            pdeCallFfi(
+              generalizedFrbRustBinding,
+              serializer,
+              funcId: 10,
+              port: port_,
+            );
+          },
+          codec: SseCodec(
+            decodeSuccessData: sse_decode_unit,
+            decodeErrorData: null,
+          ),
+          constMeta: kCrateApiBleOpenCommandChannelConstMeta,
+          argValues: [sink],
+          apiImpl: this,
+        ),
+      ),
+    );
+    return sink.stream;
+  }
+
+  TaskConstMeta get kCrateApiBleOpenCommandChannelConstMeta =>
+      const TaskConstMeta(
+        debugName: "ble_open_command_channel",
+        argNames: ["sink"],
+      );
+
+  @override
+  int crateApiBleRetireAll({required String reason}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(reason, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_32,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleRetireAllConstMeta,
+        argValues: [reason],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleRetireAllConstMeta =>
+      const TaskConstMeta(debugName: "ble_retire_all", argNames: ["reason"]);
+
+  @override
+  Future<BleSessionReport> crateApiBleRunUploadSession({
+    required BleUploadSessionRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_ble_upload_session_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 12,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_session_report,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBleRunUploadSessionConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleRunUploadSessionConstMeta =>
+      const TaskConstMeta(
+        debugName: "ble_run_upload_session",
+        argNames: ["req"],
+      );
+
+  @override
+  BigInt crateApiBleScanStart() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_64,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleScanStartConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleScanStartConstMeta =>
+      const TaskConstMeta(debugName: "ble_scan_start", argNames: []);
+
+  @override
+  void crateApiBleScanStop({required BigInt scanGen}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(scanGen, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleScanStopConstMeta,
+        argValues: [scanGen],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleScanStopConstMeta =>
+      const TaskConstMeta(debugName: "ble_scan_stop", argNames: ["scanGen"]);
+
+  @override
   bool crateApiCancelUpload({required BigInt jobId}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -157,7 +597,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_bridge_device_info,
@@ -185,7 +625,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 4,
+            funcId: 17,
             port: port_,
           );
         },
@@ -218,7 +658,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 5,
+              funcId: 18,
               port: port_,
             );
           },
@@ -252,7 +692,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 6,
+            funcId: 19,
             port: port_,
           );
         },
@@ -280,6 +720,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  RustStreamSink<BleBridgeCommand> dco_decode_StreamSink_ble_bridge_command_Sse(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    throw UnimplementedError();
+  }
+
+  @protected
   RustStreamSink<UploadProgressEvent>
   dco_decode_StreamSink_upload_progress_event_Sse(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
@@ -293,9 +741,185 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BleAdvInput dco_decode_ble_adv_input(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    return BleAdvInput(
+      scanGeneration: dco_decode_u_64(arr[0]),
+      deviceKey: dco_decode_String(arr[1]),
+      localName: dco_decode_opt_String(arr[2]),
+      serviceUuids16: dco_decode_list_prim_u_16_strict(arr[3]),
+      manufacturerEntries: dco_decode_list_ble_msd_entry(arr[4]),
+      macHint: dco_decode_opt_list_prim_u_8_strict(arr[5]),
+      rssi: dco_decode_opt_box_autoadd_i_16(arr[6]),
+    );
+  }
+
+  @protected
+  BleBridgeCommand dco_decode_ble_bridge_command(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    return BleBridgeCommand(
+      kind: dco_decode_String(arr[0]),
+      connectionId: dco_decode_u_64(arr[1]),
+      deviceKey: dco_decode_String(arr[2]),
+      subscriptionId: dco_decode_u_64(arr[3]),
+      writeToken: dco_decode_u_64(arr[4]),
+      withResponse: dco_decode_bool(arr[5]),
+      requestedMtu: dco_decode_u_32(arr[6]),
+      data: dco_decode_list_prim_u_8_strict(arr[7]),
+      reason: dco_decode_opt_String(arr[8]),
+    );
+  }
+
+  @protected
+  BleDiscoveredTag dco_decode_ble_discovered_tag(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    return BleDiscoveredTag(
+      deviceKey: dco_decode_String(arr[0]),
+      scanGeneration: dco_decode_u_64(arr[1]),
+      localName: dco_decode_opt_String(arr[2]),
+      rssi: dco_decode_opt_box_autoadd_i_16(arr[3]),
+      hasMsd: dco_decode_bool(arr[4]),
+      batteryMv: dco_decode_opt_box_autoadd_u_16(arr[5]),
+      temperatureC: dco_decode_opt_box_autoadd_i_8(arr[6]),
+      msdError: dco_decode_opt_String(arr[7]),
+    );
+  }
+
+  @protected
+  BleEffectiveLimits dco_decode_ble_effective_limits(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return BleEffectiveLimits(
+      connectionId: dco_decode_u_64(arr[0]),
+      attMtu: dco_decode_opt_box_autoadd_u_32(arr[1]),
+      maxWriteValue: dco_decode_u_32(arr[2]),
+      maxWriteNrValue: dco_decode_u_32(arr[3]),
+    );
+  }
+
+  @protected
+  BleIngestResult dco_decode_ble_ingest_result(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return BleIngestResult(
+      accepted: dco_decode_bool(arr[0]),
+      status: dco_decode_String(arr[1]),
+      tag: dco_decode_opt_box_autoadd_ble_discovered_tag(arr[2]),
+    );
+  }
+
+  @protected
+  BleMsdEntry dco_decode_ble_msd_entry(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return BleMsdEntry(
+      companyId: dco_decode_u_16(arr[0]),
+      payload: dco_decode_list_prim_u_8_strict(arr[1]),
+    );
+  }
+
+  @protected
+  BleSessionReport dco_decode_ble_session_report(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 21)
+      throw Exception('unexpected arr length: expect 21 but see ${arr.length}');
+    return BleSessionReport(
+      jobId: dco_decode_u_64(arr[0]),
+      connectionId: dco_decode_u_64(arr[1]),
+      deviceKey: dco_decode_String(arr[2]),
+      simulated: dco_decode_bool(arr[3]),
+      attMtu: dco_decode_opt_box_autoadd_u_32(arr[4]),
+      maxWriteValue: dco_decode_u_32(arr[5]),
+      maxWriteNrValue: dco_decode_u_32(arr[6]),
+      configReadOk: dco_decode_bool(arr[7]),
+      panelWidth: dco_decode_u_16(arr[8]),
+      panelHeight: dco_decode_u_16(arr[9]),
+      colorSchemeWire: dco_decode_u_8(arr[10]),
+      compressedUpload: dco_decode_bool(arr[11]),
+      outcome: dco_decode_String(arr[12]),
+      writes: dco_decode_u_64(arr[13]),
+      retransmissions: dco_decode_u_64(arr[14]),
+      rawBytes: dco_decode_u_64(arr[15]),
+      encodedBytes: dco_decode_u_64(arr[16]),
+      transferUs: dco_decode_u_64(arr[17]),
+      refreshUs: dco_decode_u_64(arr[18]),
+      e2EUs: dco_decode_u_64(arr[19]),
+      error: dco_decode_opt_String(arr[20]),
+    );
+  }
+
+  @protected
+  BleUploadSessionRequest dco_decode_ble_upload_session_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    return BleUploadSessionRequest(
+      jobId: dco_decode_u_64(arr[0]),
+      deviceKey: dco_decode_String(arr[1]),
+      simulated: dco_decode_bool(arr[2]),
+      fixtureName: dco_decode_opt_String(arr[3]),
+      width: dco_decode_u_16(arr[4]),
+      height: dco_decode_u_16(arr[5]),
+      colorSchemeWire: dco_decode_u_8(arr[6]),
+      rgba: dco_decode_list_prim_u_8_strict(arr[7]),
+      algorithm: dco_decode_String(arr[8]),
+      refreshMode: dco_decode_String(arr[9]),
+    );
+  }
+
+  @protected
   bool dco_decode_bool(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as bool;
+  }
+
+  @protected
+  BleAdvInput dco_decode_box_autoadd_ble_adv_input(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_ble_adv_input(raw);
+  }
+
+  @protected
+  BleDiscoveredTag dco_decode_box_autoadd_ble_discovered_tag(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_ble_discovered_tag(raw);
+  }
+
+  @protected
+  BleUploadSessionRequest dco_decode_box_autoadd_ble_upload_session_request(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_ble_upload_session_request(raw);
+  }
+
+  @protected
+  int dco_decode_box_autoadd_i_16(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
+  int dco_decode_box_autoadd_i_8(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
   }
 
   @protected
@@ -310,6 +934,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_scripted_upload_request(raw);
+  }
+
+  @protected
+  int dco_decode_box_autoadd_u_16(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
   }
 
   @protected
@@ -338,9 +974,45 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  int dco_decode_i_16(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
+  int dco_decode_i_8(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
+  List<BleDiscoveredTag> dco_decode_list_ble_discovered_tag(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_ble_discovered_tag).toList();
+  }
+
+  @protected
+  List<BleMsdEntry> dco_decode_list_ble_msd_entry(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_ble_msd_entry).toList();
+  }
+
+  @protected
   List<BridgeDeviceInfo> dco_decode_list_bridge_device_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_bridge_device_info).toList();
+  }
+
+  @protected
+  Uint16List dco_decode_list_prim_u_16_strict(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as Uint16List;
+  }
+
+  @protected
+  List<int> dco_decode_list_prim_u_8_loose(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as List<int>;
   }
 
   @protected
@@ -353,6 +1025,42 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   String? dco_decode_opt_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_String(raw);
+  }
+
+  @protected
+  BleDiscoveredTag? dco_decode_opt_box_autoadd_ble_discovered_tag(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_ble_discovered_tag(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_i_16(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_i_16(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_i_8(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_i_8(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_16(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_u_16(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_u_32(raw);
+  }
+
+  @protected
+  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_list_prim_u_8_strict(raw);
   }
 
   @protected
@@ -419,6 +1127,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  int dco_decode_u_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
   BigInt dco_decode_u_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dcoDecodeU64(raw);
@@ -480,6 +1194,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  RustStreamSink<BleBridgeCommand> sse_decode_StreamSink_ble_bridge_command_Sse(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    throw UnimplementedError('Unreachable ()');
+  }
+
+  @protected
   RustStreamSink<UploadProgressEvent>
   sse_decode_StreamSink_upload_progress_event_Sse(
     SseDeserializer deserializer,
@@ -496,9 +1218,230 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BleAdvInput sse_decode_ble_adv_input(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_scanGeneration = sse_decode_u_64(deserializer);
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_localName = sse_decode_opt_String(deserializer);
+    var var_serviceUuids16 = sse_decode_list_prim_u_16_strict(deserializer);
+    var var_manufacturerEntries = sse_decode_list_ble_msd_entry(deserializer);
+    var var_macHint = sse_decode_opt_list_prim_u_8_strict(deserializer);
+    var var_rssi = sse_decode_opt_box_autoadd_i_16(deserializer);
+    return BleAdvInput(
+      scanGeneration: var_scanGeneration,
+      deviceKey: var_deviceKey,
+      localName: var_localName,
+      serviceUuids16: var_serviceUuids16,
+      manufacturerEntries: var_manufacturerEntries,
+      macHint: var_macHint,
+      rssi: var_rssi,
+    );
+  }
+
+  @protected
+  BleBridgeCommand sse_decode_ble_bridge_command(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_kind = sse_decode_String(deserializer);
+    var var_connectionId = sse_decode_u_64(deserializer);
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_subscriptionId = sse_decode_u_64(deserializer);
+    var var_writeToken = sse_decode_u_64(deserializer);
+    var var_withResponse = sse_decode_bool(deserializer);
+    var var_requestedMtu = sse_decode_u_32(deserializer);
+    var var_data = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_reason = sse_decode_opt_String(deserializer);
+    return BleBridgeCommand(
+      kind: var_kind,
+      connectionId: var_connectionId,
+      deviceKey: var_deviceKey,
+      subscriptionId: var_subscriptionId,
+      writeToken: var_writeToken,
+      withResponse: var_withResponse,
+      requestedMtu: var_requestedMtu,
+      data: var_data,
+      reason: var_reason,
+    );
+  }
+
+  @protected
+  BleDiscoveredTag sse_decode_ble_discovered_tag(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_scanGeneration = sse_decode_u_64(deserializer);
+    var var_localName = sse_decode_opt_String(deserializer);
+    var var_rssi = sse_decode_opt_box_autoadd_i_16(deserializer);
+    var var_hasMsd = sse_decode_bool(deserializer);
+    var var_batteryMv = sse_decode_opt_box_autoadd_u_16(deserializer);
+    var var_temperatureC = sse_decode_opt_box_autoadd_i_8(deserializer);
+    var var_msdError = sse_decode_opt_String(deserializer);
+    return BleDiscoveredTag(
+      deviceKey: var_deviceKey,
+      scanGeneration: var_scanGeneration,
+      localName: var_localName,
+      rssi: var_rssi,
+      hasMsd: var_hasMsd,
+      batteryMv: var_batteryMv,
+      temperatureC: var_temperatureC,
+      msdError: var_msdError,
+    );
+  }
+
+  @protected
+  BleEffectiveLimits sse_decode_ble_effective_limits(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_connectionId = sse_decode_u_64(deserializer);
+    var var_attMtu = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_maxWriteValue = sse_decode_u_32(deserializer);
+    var var_maxWriteNrValue = sse_decode_u_32(deserializer);
+    return BleEffectiveLimits(
+      connectionId: var_connectionId,
+      attMtu: var_attMtu,
+      maxWriteValue: var_maxWriteValue,
+      maxWriteNrValue: var_maxWriteNrValue,
+    );
+  }
+
+  @protected
+  BleIngestResult sse_decode_ble_ingest_result(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_accepted = sse_decode_bool(deserializer);
+    var var_status = sse_decode_String(deserializer);
+    var var_tag = sse_decode_opt_box_autoadd_ble_discovered_tag(deserializer);
+    return BleIngestResult(
+      accepted: var_accepted,
+      status: var_status,
+      tag: var_tag,
+    );
+  }
+
+  @protected
+  BleMsdEntry sse_decode_ble_msd_entry(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_companyId = sse_decode_u_16(deserializer);
+    var var_payload = sse_decode_list_prim_u_8_strict(deserializer);
+    return BleMsdEntry(companyId: var_companyId, payload: var_payload);
+  }
+
+  @protected
+  BleSessionReport sse_decode_ble_session_report(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_jobId = sse_decode_u_64(deserializer);
+    var var_connectionId = sse_decode_u_64(deserializer);
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_simulated = sse_decode_bool(deserializer);
+    var var_attMtu = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_maxWriteValue = sse_decode_u_32(deserializer);
+    var var_maxWriteNrValue = sse_decode_u_32(deserializer);
+    var var_configReadOk = sse_decode_bool(deserializer);
+    var var_panelWidth = sse_decode_u_16(deserializer);
+    var var_panelHeight = sse_decode_u_16(deserializer);
+    var var_colorSchemeWire = sse_decode_u_8(deserializer);
+    var var_compressedUpload = sse_decode_bool(deserializer);
+    var var_outcome = sse_decode_String(deserializer);
+    var var_writes = sse_decode_u_64(deserializer);
+    var var_retransmissions = sse_decode_u_64(deserializer);
+    var var_rawBytes = sse_decode_u_64(deserializer);
+    var var_encodedBytes = sse_decode_u_64(deserializer);
+    var var_transferUs = sse_decode_u_64(deserializer);
+    var var_refreshUs = sse_decode_u_64(deserializer);
+    var var_e2EUs = sse_decode_u_64(deserializer);
+    var var_error = sse_decode_opt_String(deserializer);
+    return BleSessionReport(
+      jobId: var_jobId,
+      connectionId: var_connectionId,
+      deviceKey: var_deviceKey,
+      simulated: var_simulated,
+      attMtu: var_attMtu,
+      maxWriteValue: var_maxWriteValue,
+      maxWriteNrValue: var_maxWriteNrValue,
+      configReadOk: var_configReadOk,
+      panelWidth: var_panelWidth,
+      panelHeight: var_panelHeight,
+      colorSchemeWire: var_colorSchemeWire,
+      compressedUpload: var_compressedUpload,
+      outcome: var_outcome,
+      writes: var_writes,
+      retransmissions: var_retransmissions,
+      rawBytes: var_rawBytes,
+      encodedBytes: var_encodedBytes,
+      transferUs: var_transferUs,
+      refreshUs: var_refreshUs,
+      e2EUs: var_e2EUs,
+      error: var_error,
+    );
+  }
+
+  @protected
+  BleUploadSessionRequest sse_decode_ble_upload_session_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_jobId = sse_decode_u_64(deserializer);
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_simulated = sse_decode_bool(deserializer);
+    var var_fixtureName = sse_decode_opt_String(deserializer);
+    var var_width = sse_decode_u_16(deserializer);
+    var var_height = sse_decode_u_16(deserializer);
+    var var_colorSchemeWire = sse_decode_u_8(deserializer);
+    var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_algorithm = sse_decode_String(deserializer);
+    var var_refreshMode = sse_decode_String(deserializer);
+    return BleUploadSessionRequest(
+      jobId: var_jobId,
+      deviceKey: var_deviceKey,
+      simulated: var_simulated,
+      fixtureName: var_fixtureName,
+      width: var_width,
+      height: var_height,
+      colorSchemeWire: var_colorSchemeWire,
+      rgba: var_rgba,
+      algorithm: var_algorithm,
+      refreshMode: var_refreshMode,
+    );
+  }
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getUint8() != 0;
+  }
+
+  @protected
+  BleAdvInput sse_decode_box_autoadd_ble_adv_input(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_ble_adv_input(deserializer));
+  }
+
+  @protected
+  BleDiscoveredTag sse_decode_box_autoadd_ble_discovered_tag(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_ble_discovered_tag(deserializer));
+  }
+
+  @protected
+  BleUploadSessionRequest sse_decode_box_autoadd_ble_upload_session_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_ble_upload_session_request(deserializer));
+  }
+
+  @protected
+  int sse_decode_box_autoadd_i_16(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_i_16(deserializer));
+  }
+
+  @protected
+  int sse_decode_box_autoadd_i_8(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_i_8(deserializer));
   }
 
   @protected
@@ -515,6 +1458,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_scripted_upload_request(deserializer));
+  }
+
+  @protected
+  int sse_decode_box_autoadd_u_16(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_u_16(deserializer));
+  }
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_u_32(deserializer));
   }
 
   @protected
@@ -549,6 +1504,46 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  int sse_decode_i_16(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getInt16();
+  }
+
+  @protected
+  int sse_decode_i_8(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getInt8();
+  }
+
+  @protected
+  List<BleDiscoveredTag> sse_decode_list_ble_discovered_tag(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <BleDiscoveredTag>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_ble_discovered_tag(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<BleMsdEntry> sse_decode_list_ble_msd_entry(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <BleMsdEntry>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_ble_msd_entry(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<BridgeDeviceInfo> sse_decode_list_bridge_device_info(
     SseDeserializer deserializer,
   ) {
@@ -560,6 +1555,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       ans_.add(sse_decode_bridge_device_info(deserializer));
     }
     return ans_;
+  }
+
+  @protected
+  Uint16List sse_decode_list_prim_u_16_strict(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var len_ = sse_decode_i_32(deserializer);
+    return deserializer.buffer.getUint16List(len_);
+  }
+
+  @protected
+  List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var len_ = sse_decode_i_32(deserializer);
+    return deserializer.buffer.getUint8List(len_);
   }
 
   @protected
@@ -575,6 +1584,74 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_String(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  BleDiscoveredTag? sse_decode_opt_box_autoadd_ble_discovered_tag(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_ble_discovered_tag(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_i_16(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_i_16(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_i_8(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_i_8(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_u_16(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_u_32(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_list_prim_u_8_strict(deserializer));
     } else {
       return null;
     }
@@ -664,6 +1741,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  int sse_decode_u_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getUint32();
+  }
+
+  @protected
   BigInt sse_decode_u_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getBigUint64();
@@ -744,6 +1827,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_StreamSink_ble_bridge_command_Sse(
+    RustStreamSink<BleBridgeCommand> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(
+      self.setupAndSerialize(
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_bridge_command,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+      ),
+      serializer,
+    );
+  }
+
+  @protected
   void sse_encode_StreamSink_upload_progress_event_Sse(
     RustStreamSink<UploadProgressEvent> self,
     SseSerializer serializer,
@@ -767,9 +1867,170 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_ble_adv_input(BleAdvInput self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.scanGeneration, serializer);
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_opt_String(self.localName, serializer);
+    sse_encode_list_prim_u_16_strict(self.serviceUuids16, serializer);
+    sse_encode_list_ble_msd_entry(self.manufacturerEntries, serializer);
+    sse_encode_opt_list_prim_u_8_strict(self.macHint, serializer);
+    sse_encode_opt_box_autoadd_i_16(self.rssi, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_bridge_command(
+    BleBridgeCommand self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.kind, serializer);
+    sse_encode_u_64(self.connectionId, serializer);
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_u_64(self.subscriptionId, serializer);
+    sse_encode_u_64(self.writeToken, serializer);
+    sse_encode_bool(self.withResponse, serializer);
+    sse_encode_u_32(self.requestedMtu, serializer);
+    sse_encode_list_prim_u_8_strict(self.data, serializer);
+    sse_encode_opt_String(self.reason, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_discovered_tag(
+    BleDiscoveredTag self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_u_64(self.scanGeneration, serializer);
+    sse_encode_opt_String(self.localName, serializer);
+    sse_encode_opt_box_autoadd_i_16(self.rssi, serializer);
+    sse_encode_bool(self.hasMsd, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.batteryMv, serializer);
+    sse_encode_opt_box_autoadd_i_8(self.temperatureC, serializer);
+    sse_encode_opt_String(self.msdError, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_effective_limits(
+    BleEffectiveLimits self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.connectionId, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.attMtu, serializer);
+    sse_encode_u_32(self.maxWriteValue, serializer);
+    sse_encode_u_32(self.maxWriteNrValue, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_ingest_result(
+    BleIngestResult self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self.accepted, serializer);
+    sse_encode_String(self.status, serializer);
+    sse_encode_opt_box_autoadd_ble_discovered_tag(self.tag, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_msd_entry(BleMsdEntry self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_16(self.companyId, serializer);
+    sse_encode_list_prim_u_8_strict(self.payload, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_session_report(
+    BleSessionReport self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.jobId, serializer);
+    sse_encode_u_64(self.connectionId, serializer);
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_bool(self.simulated, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.attMtu, serializer);
+    sse_encode_u_32(self.maxWriteValue, serializer);
+    sse_encode_u_32(self.maxWriteNrValue, serializer);
+    sse_encode_bool(self.configReadOk, serializer);
+    sse_encode_u_16(self.panelWidth, serializer);
+    sse_encode_u_16(self.panelHeight, serializer);
+    sse_encode_u_8(self.colorSchemeWire, serializer);
+    sse_encode_bool(self.compressedUpload, serializer);
+    sse_encode_String(self.outcome, serializer);
+    sse_encode_u_64(self.writes, serializer);
+    sse_encode_u_64(self.retransmissions, serializer);
+    sse_encode_u_64(self.rawBytes, serializer);
+    sse_encode_u_64(self.encodedBytes, serializer);
+    sse_encode_u_64(self.transferUs, serializer);
+    sse_encode_u_64(self.refreshUs, serializer);
+    sse_encode_u_64(self.e2EUs, serializer);
+    sse_encode_opt_String(self.error, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_upload_session_request(
+    BleUploadSessionRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.jobId, serializer);
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_bool(self.simulated, serializer);
+    sse_encode_opt_String(self.fixtureName, serializer);
+    sse_encode_u_16(self.width, serializer);
+    sse_encode_u_16(self.height, serializer);
+    sse_encode_u_8(self.colorSchemeWire, serializer);
+    sse_encode_list_prim_u_8_strict(self.rgba, serializer);
+    sse_encode_String(self.algorithm, serializer);
+    sse_encode_String(self.refreshMode, serializer);
+  }
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putUint8(self ? 1 : 0);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_ble_adv_input(
+    BleAdvInput self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_ble_adv_input(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_ble_discovered_tag(
+    BleDiscoveredTag self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_ble_discovered_tag(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_ble_upload_session_request(
+    BleUploadSessionRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_ble_upload_session_request(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_i_16(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_16(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_i_8(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_8(self, serializer);
   }
 
   @protected
@@ -788,6 +2049,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_scripted_upload_request(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_16(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self, serializer);
   }
 
   @protected
@@ -814,6 +2087,42 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_i_16(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putInt16(self);
+  }
+
+  @protected
+  void sse_encode_i_8(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putInt8(self);
+  }
+
+  @protected
+  void sse_encode_list_ble_discovered_tag(
+    List<BleDiscoveredTag> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_ble_discovered_tag(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_ble_msd_entry(
+    List<BleMsdEntry> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_ble_msd_entry(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_bridge_device_info(
     List<BridgeDeviceInfo> self,
     SseSerializer serializer,
@@ -823,6 +2132,28 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     for (final item in self) {
       sse_encode_bridge_device_info(item, serializer);
     }
+  }
+
+  @protected
+  void sse_encode_list_prim_u_16_strict(
+    Uint16List self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    serializer.buffer.putUint16List(self);
+  }
+
+  @protected
+  void sse_encode_list_prim_u_8_loose(
+    List<int> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    serializer.buffer.putUint8List(
+      self is Uint8List ? self : Uint8List.fromList(self),
+    );
   }
 
   @protected
@@ -842,6 +2173,72 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_String(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_ble_discovered_tag(
+    BleDiscoveredTag? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_ble_discovered_tag(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_16(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_i_16(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_8(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_i_8(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_u_16(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_u_32(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_list_prim_u_8_strict(
+    Uint8List? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_list_prim_u_8_strict(self, serializer);
     }
   }
 
@@ -900,6 +2297,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_u_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putUint16(self);
+  }
+
+  @protected
+  void sse_encode_u_32(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putUint32(self);
   }
 
   @protected

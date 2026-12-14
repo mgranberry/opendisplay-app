@@ -1,0 +1,1630 @@
+//! OD-104: Bridged BLE GATT adapter (`universal_ble` <-> `od_host::ble::contract`).
+//!
+//! Keeps queueing, retries, timeouts, protocol framing, and image encoding in Rust.
+//! Flutter/Android only executes opaque platform GATT commands emitted on
+//! [`BleBridgeCommand`] and forwards raw callbacks tagged with explicit IDs.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use od_host::ble::contract::{
+    discover_opendisplay_characteristic, BleAdapterSession, BleAdvertisementInput,
+    BleCharacteristicCandidate, BleCharacteristicProps, BleConnectionId, BleDeviceKey,
+    BleManufacturerPayload, BleMtuLimits, BleScanTracker, BleSessionEvent, BleWriteMode,
+    BleWriteToken, ScanGeneration, BLE_MAX_REQUESTED_MTU, OPENDISPLAY_CHAR_UUID_16,
+    OPENDISPLAY_SERVICE_UUID_16,
+};
+use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
+use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+use od_host::coordinator::types::{
+    CallerId, CallerPermissions, ConnectFailureKind, ConnectionGeneration, ConnectionHandle,
+    CoordinatorConfig, CoordinatorEffect, CoordinatorEvent, DeviceId, FailureReason, JobSpec,
+    RouteCapabilities, RouteId, RouteKind, RouteSelection, TerminalOutcome, TimeoutPhase, WriteId,
+};
+use od_host::coordinator::Coordinator;
+use od_host::report::{opcode_label, CommandTimingEvent, TransportMetrics};
+use od_host::scripted::load_named_fixture;
+use od_host::update::{
+    AsyncClock, AsyncTransport, Display, IndexedFrame, UpdateError, UpdateKind, UpdateOptions,
+};
+use od_imaging::{ColorScheme, FrameLayout};
+use od_photo::{dither_rgba, DisplayPalette, DitherAlgorithm, RenderSettings};
+use od_proto::generated::wire_constants as wire;
+
+use crate::frb_generated::StreamSink;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleMsdEntry {
+    pub company_id: u16,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleAdvInput {
+    pub scan_generation: u64,
+    pub device_key: String,
+    pub local_name: Option<String>,
+    pub service_uuids_16: Vec<u16>,
+    pub manufacturer_entries: Vec<BleMsdEntry>,
+    pub mac_hint: Option<Vec<u8>>,
+    pub rssi: Option<i16>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleDiscoveredTag {
+    pub device_key: String,
+    pub scan_generation: u64,
+    pub local_name: Option<String>,
+    pub rssi: Option<i16>,
+    pub has_msd: bool,
+    pub battery_mv: Option<u16>,
+    pub temperature_c: Option<i8>,
+    pub msd_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleIngestResult {
+    pub accepted: bool,
+    pub status: String,
+    pub tag: Option<BleDiscoveredTag>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleBridgeCommand {
+    pub kind: String,
+    pub connection_id: u64,
+    pub device_key: String,
+    pub subscription_id: u64,
+    pub write_token: u64,
+    pub with_response: bool,
+    pub requested_mtu: u32,
+    pub data: Vec<u8>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleEffectiveLimits {
+    pub connection_id: u64,
+    pub att_mtu: Option<u32>,
+    pub max_write_value: u32,
+    pub max_write_nr_value: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BleUploadSessionRequest {
+    pub job_id: u64,
+    pub device_key: String,
+    pub simulated: bool,
+    pub fixture_name: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    pub color_scheme_wire: u8,
+    pub rgba: Vec<u8>,
+    pub algorithm: String,
+    pub refresh_mode: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleSessionReport {
+    pub job_id: u64,
+    pub connection_id: u64,
+    pub device_key: String,
+    pub simulated: bool,
+    pub att_mtu: Option<u32>,
+    pub max_write_value: u32,
+    pub max_write_nr_value: u32,
+    pub config_read_ok: bool,
+    pub panel_width: u16,
+    pub panel_height: u16,
+    pub color_scheme_wire: u8,
+    pub compressed_upload: bool,
+    pub outcome: String,
+    pub writes: u64,
+    pub retransmissions: u64,
+    pub raw_bytes: u64,
+    pub encoded_bytes: u64,
+    pub transfer_us: u64,
+    pub refresh_us: u64,
+    pub e2e_us: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct ScanRegistry {
+    tracker: BleScanTracker,
+    active: bool,
+}
+
+fn scan_registry() -> &'static Mutex<ScanRegistry> {
+    static REG: OnceLock<Mutex<ScanRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(ScanRegistry::default()))
+}
+
+pub fn ble_scan_start() -> u64 {
+    let mut reg = scan_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.active = true;
+    reg.tracker.start_scan().0
+}
+
+pub fn ble_scan_stop(scan_gen: u64) {
+    let mut reg = scan_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if reg.tracker.current_generation().0 == scan_gen {
+        reg.active = false;
+    }
+}
+
+pub fn ble_list_discovered_tags() -> Vec<BleDiscoveredTag> {
+    let reg = scan_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.tracker
+        .devices()
+        .map(|d| BleDiscoveredTag {
+            device_key: d.device_key.0.clone(),
+            scan_generation: d.scan_generation.0,
+            local_name: d.local_name.clone(),
+            rssi: d.rssi,
+            has_msd: d.msd.is_some(),
+            battery_mv: d.msd.map(|m| m.battery_mv),
+            temperature_c: d
+                .msd
+                .map(|m| i8::try_from(m.temperature_half_c / 2).unwrap_or(i8::MAX)),
+            msd_error: d.msd_error.map(|e| format!("{e:?}")),
+        })
+        .collect()
+}
+
+pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
+    let mut reg = scan_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if !reg.active || reg.tracker.current_generation().0 != input.scan_generation {
+        return BleIngestResult {
+            accepted: false,
+            status: "stale_generation".to_owned(),
+            tag: None,
+        };
+    }
+
+    let mac_hint = input.mac_hint.as_ref().and_then(|bytes| {
+        if bytes.len() == 6 {
+            Some([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
+        } else {
+            None
+        }
+    });
+    let msd_entries: Vec<BleManufacturerPayload<'_>> = input
+        .manufacturer_entries
+        .iter()
+        .map(|e| BleManufacturerPayload::Separated {
+            company_id: e.company_id,
+            payload: e.payload.as_slice(),
+        })
+        .collect();
+    let adv_input = BleAdvertisementInput {
+        device_key: BleDeviceKey(input.device_key.clone()),
+        scan_generation: ScanGeneration(input.scan_generation),
+        local_name: input.local_name.clone(),
+        service_uuids_16: &input.service_uuids_16,
+        manufacturer_data: &msd_entries,
+        mac_hint,
+        rssi: input.rssi,
+    };
+
+    match reg.tracker.ingest(&adv_input) {
+        Ok(true) => {
+            let tag = reg
+                .tracker
+                .devices()
+                .find(|d| d.device_key.0 == input.device_key)
+                .map(|d| BleDiscoveredTag {
+                    device_key: d.device_key.0.clone(),
+                    scan_generation: d.scan_generation.0,
+                    local_name: d.local_name.clone(),
+                    rssi: d.rssi,
+                    has_msd: d.msd.is_some(),
+                    battery_mv: d.msd.map(|m| m.battery_mv),
+                    temperature_c: d
+                        .msd
+                        .map(|m| i8::try_from(m.temperature_half_c / 2).unwrap_or(i8::MAX)),
+                    msd_error: d.msd_error.map(|e| format!("{e:?}")),
+                });
+            BleIngestResult {
+                accepted: true,
+                status: "ok".to_owned(),
+                tag,
+            }
+        }
+        Ok(false) => BleIngestResult {
+            accepted: false,
+            status: "stale_generation".to_owned(),
+            tag: None,
+        },
+        Err(err) => BleIngestResult {
+            accepted: false,
+            status: format!("{err:?}"),
+            tag: None,
+        },
+    }
+}
+
+struct ActiveConnection {
+    device_id: DeviceId,
+    route_id: RouteId,
+    device_key: String,
+    handle: ConnectionHandle,
+    generation: ConnectionGeneration,
+    subscription_id: u64,
+    session: Option<BleAdapterSession>,
+    pending_writes: HashMap<u64, WriteId>, // BleWriteToken.0 -> Coordinator WriteId
+}
+
+#[derive(Default)]
+struct BridgeHub {
+    next_conn_id: u64,
+    next_sub_id: u64,
+    command_sink: Option<Box<dyn Fn(BleBridgeCommand) + Send + Sync>>,
+    connections: HashMap<u64, ActiveConnection>,
+    events: VecDeque<CoordinatorEvent>,
+    waker: Option<Waker>,
+    metrics: TransportMetrics,
+    start_instant: Option<Instant>,
+}
+
+impl BridgeHub {
+    fn alloc_conn_id(&mut self) -> u64 {
+        self.next_conn_id += 1;
+        self.next_conn_id
+    }
+
+    fn alloc_sub_id(&mut self) -> u64 {
+        self.next_sub_id += 1;
+        self.next_sub_id
+    }
+
+    fn emit_command(&self, cmd: BleBridgeCommand) {
+        if let Some(sink) = &self.command_sink {
+            sink(cmd);
+        }
+    }
+
+    fn push_event(&mut self, ev: CoordinatorEvent) {
+        self.events.push_back(ev);
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        self.start_instant
+            .map(|t| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+}
+
+fn bridge_hub() -> &'static Mutex<BridgeHub> {
+    static HUB: OnceLock<Mutex<BridgeHub>> = OnceLock::new();
+    HUB.get_or_init(|| Mutex::new(BridgeHub::default()))
+}
+
+pub fn ble_open_command_channel(sink: StreamSink<BleBridgeCommand>) {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    hub.command_sink = Some(Box::new(move |cmd| {
+        let _ = sink.add(cmd);
+    }));
+}
+
+#[cfg(test)]
+fn set_test_command_handler(handler: impl Fn(BleBridgeCommand) + Send + Sync + 'static) {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    hub.command_sink = Some(Box::new(handler));
+}
+
+pub fn ble_on_connected(connection_id: u64) -> bool {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let sub_id = hub.alloc_sub_id();
+    let Some(conn) = hub.connections.get_mut(&connection_id) else {
+        return false;
+    };
+    conn.subscription_id = sub_id;
+    let device_key = conn.device_key.clone();
+    hub.emit_command(BleBridgeCommand {
+        kind: "discover_and_subscribe".to_owned(),
+        connection_id,
+        device_key,
+        subscription_id: sub_id,
+        write_token: 0,
+        with_response: true,
+        requested_mtu: u32::try_from(BLE_MAX_REQUESTED_MTU).unwrap_or(512),
+        data: Vec::new(),
+        reason: None,
+    });
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ble_on_gatt_ready(
+    connection_id: u64,
+    subscription_id: u64,
+    write: bool,
+    write_without_response: bool,
+    notify: bool,
+    att_mtu: Option<u32>,
+    max_write_override: Option<u32>,
+    max_write_nr_override: Option<u32>,
+) -> Result<BleEffectiveLimits, String> {
+    let candidates = [BleCharacteristicCandidate {
+        service_uuid_16: OPENDISPLAY_SERVICE_UUID_16,
+        char_uuid_16: OPENDISPLAY_CHAR_UUID_16,
+        props: BleCharacteristicProps {
+            write,
+            write_without_response,
+            notify,
+        },
+    }];
+    let disc = discover_opendisplay_characteristic(&candidates).map_err(|e| e.to_string())?;
+    let limits = BleMtuLimits::from_att_mtu(
+        att_mtu.map(|m| m as usize),
+        max_write_override.map(|v| v as usize),
+        max_write_nr_override.map(|v| v as usize),
+    );
+
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(conn) = hub.connections.get_mut(&connection_id) else {
+        return Err("stale connection_id".to_owned());
+    };
+    if conn.subscription_id != subscription_id {
+        return Err("stale subscription_id".to_owned());
+    }
+    let mut sess = BleAdapterSession::new(BleConnectionId(connection_id), disc, limits, false, 4);
+    sess.install_listener().map_err(|e| e.to_string())?;
+    sess.finish_subscribe(Ok(())).map_err(|e| e.to_string())?;
+    let ev = CoordinatorEvent::Connected {
+        device_id: conn.device_id,
+        route_id: conn.route_id,
+        handle: conn.handle,
+        generation: conn.generation,
+    };
+    conn.session = Some(sess);
+    hub.push_event(ev);
+
+    Ok(BleEffectiveLimits {
+        connection_id,
+        att_mtu,
+        max_write_value: u32::try_from(limits.max_write_value).unwrap_or(u32::MAX),
+        max_write_nr_value: u32::try_from(limits.max_write_nr_value).unwrap_or(u32::MAX),
+    })
+}
+
+pub fn ble_on_gatt_error(connection_id: u64, reason: String) -> bool {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut conn) = hub.connections.remove(&connection_id) else {
+        return false;
+    };
+    if let Some(mut sess) = conn.session.take() {
+        let _ = sess.retire(&reason);
+    }
+    hub.push_event(CoordinatorEvent::ConnectFailed {
+        device_id: conn.device_id,
+        route_id: conn.route_id,
+        generation: conn.generation,
+        kind: ConnectFailureKind::Transport,
+        reason,
+    });
+    true
+}
+
+pub fn ble_on_write_complete(connection_id: u64, write_token: u64, error: Option<String>) -> bool {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let elapsed_us = hub.elapsed_us();
+    let Some(conn) = hub.connections.get_mut(&connection_id) else {
+        return false;
+    };
+    let Some(sess) = conn.session.as_mut() else {
+        return false;
+    };
+    let token = BleWriteToken(write_token);
+    let device_id = conn.device_id;
+    let handle = conn.handle;
+    let generation = conn.generation;
+    let coord_write_id = conn.pending_writes.remove(&write_token);
+
+    let accepted = match error {
+        None => sess
+            .on_write_completed(BleConnectionId(connection_id), token)
+            .unwrap_or(false),
+        Some(_) => sess.on_write_failed(BleConnectionId(connection_id), token),
+    };
+    if !accepted {
+        return false;
+    }
+
+    if let Some(write_id) = coord_write_id {
+        if let Some(err) = error {
+            hub.push_event(CoordinatorEvent::WriteFailed {
+                device_id,
+                handle,
+                generation,
+                write_id,
+                reason: err,
+            });
+        } else {
+            // Drain the WriteCompleted from BleAdapterSession rx_queue.
+            let mut frames = Vec::new();
+            while let Some(ev) = sess.pop_event() {
+                if let BleSessionEvent::Notification { frame, .. } = ev {
+                    frames.push(frame);
+                }
+            }
+            for frame in frames {
+                hub.push_event(CoordinatorEvent::Notification {
+                    device_id,
+                    handle,
+                    generation,
+                    frame,
+                });
+            }
+            hub.metrics.last_local_complete_us = Some(elapsed_us);
+            hub.push_event(CoordinatorEvent::WriteCompleted {
+                device_id,
+                handle,
+                generation,
+                write_id,
+            });
+        }
+    }
+    true
+}
+
+pub fn ble_on_notification(connection_id: u64, subscription_id: u64, data: Vec<u8>) -> bool {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let elapsed_us = hub.elapsed_us();
+    let Some(conn) = hub.connections.get_mut(&connection_id) else {
+        return false;
+    };
+    if conn.subscription_id != subscription_id {
+        return false;
+    }
+    let Some(sess) = conn.session.as_mut() else {
+        return false;
+    };
+    let device_id = conn.device_id;
+    let handle = conn.handle;
+    let generation = conn.generation;
+    let ok = sess
+        .on_notification(BleConnectionId(connection_id), data)
+        .unwrap_or(false);
+    if !ok {
+        return false;
+    }
+
+    let mut frames = Vec::new();
+    while let Some(ev) = sess.pop_event() {
+        if let BleSessionEvent::Notification { frame, .. } = ev {
+            frames.push(frame);
+        }
+    }
+    for frame in frames {
+        let label = opcode_label("rx", &frame);
+        if matches!(label, "DIRECT_END_ACK" | "PIPE_END_ACK") {
+            hub.metrics.end_ack_us = Some(elapsed_us);
+        } else if label == "REFRESH_COMPLETE" {
+            hub.metrics.refresh_us = Some(elapsed_us);
+        }
+        hub.metrics.command_trace.push(CommandTimingEvent {
+            offset_us: elapsed_us,
+            dir: "rx",
+            label,
+            bytes: frame.len(),
+        });
+        hub.push_event(CoordinatorEvent::Notification {
+            device_id,
+            handle,
+            generation,
+            frame,
+        });
+    }
+    true
+}
+
+pub fn ble_on_disconnected(connection_id: u64, reason: String) -> bool {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut conn) = hub.connections.remove(&connection_id) else {
+        return false;
+    };
+    if let Some(mut sess) = conn.session.take() {
+        let _ = sess.retire(&reason);
+    }
+    hub.push_event(CoordinatorEvent::Disconnected {
+        device_id: conn.device_id,
+        handle: conn.handle,
+        generation: conn.generation,
+    });
+    true
+}
+
+pub fn ble_retire_all(reason: String) -> u32 {
+    {
+        let mut reg = scan_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.active = false;
+    }
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let ids: Vec<u64> = hub.connections.keys().copied().collect();
+    let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+    for id in ids {
+        if let Some(mut conn) = hub.connections.remove(&id) {
+            if let Some(mut sess) = conn.session.take() {
+                let _ = sess.retire(&reason);
+            }
+            hub.emit_command(BleBridgeCommand {
+                kind: "disconnect".to_owned(),
+                connection_id: id,
+                device_key: conn.device_key.clone(),
+                subscription_id: conn.subscription_id,
+                write_token: 0,
+                with_response: true,
+                requested_mtu: 0,
+                data: Vec::new(),
+                reason: Some(reason.clone()),
+            });
+            hub.push_event(CoordinatorEvent::Disconnected {
+                device_id: conn.device_id,
+                handle: conn.handle,
+                generation: conn.generation,
+            });
+        }
+    }
+    count
+}
+
+#[derive(Clone, Default)]
+struct BridgedBleTransport {
+    device_key: String,
+    active_conn_id: Arc<Mutex<Option<u64>>>,
+}
+
+impl BridgedBleTransport {
+    fn new(device_key: impl Into<String>) -> Self {
+        Self {
+            device_key: device_key.into(),
+            active_conn_id: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn metrics_snapshot(&self) -> TransportMetrics {
+        bridge_hub()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metrics
+            .clone()
+    }
+
+    fn reset_attempt_metrics(&self) {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.metrics = TransportMetrics::default();
+        hub.start_instant = Some(Instant::now());
+    }
+
+    fn current_conn_limits(&self) -> (u64, Option<u32>, u32, u32) {
+        let cid = self
+            .active_conn_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = *cid {
+            if let Some(conn) = hub.connections.get(&id) {
+                if let Some(sess) = conn.session.as_ref() {
+                    let lim = sess.limits();
+                    return (
+                        id,
+                        lim.negotiated_att_mtu.map(|m| m as u32),
+                        lim.max_write_value as u32,
+                        lim.max_write_nr_value as u32,
+                    );
+                }
+            }
+        }
+        (0, None, 20, 20)
+    }
+}
+
+impl AsyncTransport for BridgedBleTransport {
+    async fn dispatch(&mut self, effects: Vec<CoordinatorEffect>, _now_ms: u64) {
+        for eff in effects {
+            match eff {
+                CoordinatorEffect::Connect {
+                    device_id,
+                    route_id,
+                    generation,
+                    ..
+                } => {
+                    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                    let conn_id = hub.alloc_conn_id();
+                    let handle = ConnectionHandle(conn_id);
+                    hub.connections.insert(
+                        conn_id,
+                        ActiveConnection {
+                            device_id,
+                            route_id,
+                            device_key: self.device_key.clone(),
+                            handle,
+                            generation,
+                            subscription_id: 0,
+                            session: None,
+                            pending_writes: HashMap::new(),
+                        },
+                    );
+                    *self
+                        .active_conn_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(conn_id);
+                    hub.emit_command(BleBridgeCommand {
+                        kind: "connect".to_owned(),
+                        connection_id: conn_id,
+                        device_key: self.device_key.clone(),
+                        subscription_id: 0,
+                        write_token: 0,
+                        with_response: true,
+                        requested_mtu: u32::try_from(BLE_MAX_REQUESTED_MTU).unwrap_or(512),
+                        data: Vec::new(),
+                        reason: None,
+                    });
+                }
+                CoordinatorEffect::Disconnect {
+                    device_id,
+                    handle,
+                    generation,
+                } => {
+                    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                    let conn_id = handle.0;
+                    if let Some(mut conn) = hub.connections.remove(&conn_id) {
+                        if let Some(mut sess) = conn.session.take() {
+                            let _ = sess.retire("disconnected");
+                        }
+                        hub.emit_command(BleBridgeCommand {
+                            kind: "disconnect".to_owned(),
+                            connection_id: conn_id,
+                            device_key: conn.device_key,
+                            subscription_id: conn.subscription_id,
+                            write_token: 0,
+                            with_response: true,
+                            requested_mtu: 0,
+                            data: Vec::new(),
+                            reason: Some("coordinator_disconnect".to_owned()),
+                        });
+                    }
+                    hub.push_event(CoordinatorEvent::Disconnected {
+                        device_id,
+                        handle,
+                        generation,
+                    });
+                }
+                CoordinatorEffect::CancelConnect { .. } => {
+                    let cid = self
+                        .active_conn_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(conn_id) = cid {
+                        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(mut conn) = hub.connections.remove(&conn_id) {
+                            if let Some(mut sess) = conn.session.take() {
+                                let _ = sess.retire("connect_cancelled");
+                            }
+                            hub.emit_command(BleBridgeCommand {
+                                kind: "disconnect".to_owned(),
+                                connection_id: conn_id,
+                                device_key: conn.device_key,
+                                subscription_id: conn.subscription_id,
+                                write_token: 0,
+                                with_response: true,
+                                requested_mtu: 0,
+                                data: Vec::new(),
+                                reason: Some("connect_cancelled".to_owned()),
+                            });
+                        }
+                    }
+                }
+                CoordinatorEffect::Transmit {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                    frame,
+                    ..
+                } => {
+                    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                    let elapsed_us = hub.elapsed_us();
+                    let conn_id = handle.0;
+                    let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
+                    let is_image_data =
+                        matches!(op, wire::CMD_DIRECT_WRITE_DATA | wire::CMD_PIPE_WRITE_DATA);
+                    if hub.metrics.first_write_us.is_none() && is_image_data {
+                        hub.metrics.first_write_us = Some(elapsed_us);
+                    }
+                    if is_image_data {
+                        hub.metrics.image_writes += 1;
+                        hub.metrics.encoded_bytes += frame.len();
+                        hub.metrics.last_data_submit_us = Some(elapsed_us);
+                    }
+                    hub.metrics.command_trace.push(CommandTimingEvent {
+                        offset_us: elapsed_us,
+                        dir: "tx",
+                        label: opcode_label("tx", &frame),
+                        bytes: frame.len(),
+                    });
+
+                    let write_res = {
+                        let Some(conn) = hub.connections.get_mut(&conn_id) else {
+                            hub.push_event(CoordinatorEvent::WriteFailed {
+                                device_id,
+                                handle,
+                                generation,
+                                write_id,
+                                reason: "missing connection".to_owned(),
+                            });
+                            continue;
+                        };
+                        let Some(sess) = conn.session.as_mut() else {
+                            hub.push_event(CoordinatorEvent::WriteFailed {
+                                device_id,
+                                handle,
+                                generation,
+                                write_id,
+                                reason: "gatt not ready".to_owned(),
+                            });
+                            continue;
+                        };
+                        let mode = if is_image_data && sess.props().write_without_response {
+                            BleWriteMode::WithoutResponse
+                        } else if sess.props().write {
+                            BleWriteMode::WithResponse
+                        } else {
+                            BleWriteMode::WithoutResponse
+                        };
+                        sess.begin_write(mode, &frame)
+                            .map(|tok| (tok, mode, conn.device_key.clone(), conn.subscription_id))
+                    };
+
+                    match write_res {
+                        Ok((tok, mode, device_key, sub_id)) => {
+                            if let Some(conn) = hub.connections.get_mut(&conn_id) {
+                                conn.pending_writes.insert(tok.0, write_id);
+                            }
+                            hub.emit_command(BleBridgeCommand {
+                                kind: "write".to_owned(),
+                                connection_id: conn_id,
+                                device_key,
+                                subscription_id: sub_id,
+                                write_token: tok.0,
+                                with_response: mode == BleWriteMode::WithResponse,
+                                requested_mtu: 0,
+                                data: frame,
+                                reason: None,
+                            });
+                        }
+                        Err(err) => {
+                            hub.push_event(CoordinatorEvent::WriteFailed {
+                                device_id,
+                                handle,
+                                generation,
+                                write_id,
+                                reason: err.to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn next_event(&mut self) -> Option<CoordinatorEvent> {
+        struct NextEv;
+        impl Future for NextEv {
+            type Output = Option<CoordinatorEvent>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ev) = hub.events.pop_front() {
+                    Poll::Ready(Some(ev))
+                } else {
+                    hub.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+        NextEv.await
+    }
+}
+
+#[derive(Clone)]
+struct WallAsyncClock {
+    origin: Instant,
+}
+
+impl WallAsyncClock {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl AsyncClock for WallAsyncClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    async fn sleep_until(&mut self, deadline_ms: u64) {
+        let now = self.now_ms();
+        if deadline_ms > now {
+            let dur = Duration::from_millis(deadline_ms - now);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::time::sleep(dur).await;
+                    return;
+                }
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+            let done_bg = Arc::clone(&done);
+            let waker_bg = Arc::clone(&waker_slot);
+            std::thread::spawn(move || {
+                std::thread::sleep(dur);
+                done_bg.store(true, Ordering::SeqCst);
+                if let Some(w) = waker_bg.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    w.wake();
+                }
+            });
+            std::future::poll_fn(|cx| {
+                if done.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    *waker_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(cx.waker().clone());
+                    if done.load(Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            })
+            .await;
+        }
+    }
+}
+
+enum Select2<A, B> {
+    First(A),
+    Second(B),
+}
+
+async fn select2<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(
+    fa: FA,
+    fb: Option<FB>,
+) -> Select2<A, B> {
+    let mut pa = Box::pin(fa);
+    match fb {
+        None => Select2::First(pa.await),
+        Some(fb) => {
+            let mut pb = Box::pin(fb);
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(a) = pa.as_mut().poll(cx) {
+                    return Poll::Ready(Select2::First(a));
+                }
+                if let Poll::Ready(b) = pb.as_mut().poll(cx) {
+                    return Poll::Ready(Select2::Second(b));
+                }
+                Poll::Pending
+            })
+            .await
+        }
+    }
+}
+
+/// Runs a full `OD-31` + `OD-104` BLE session over [`BridgedBleTransport`]:
+/// `ReadIdent` + `ReadConfig`, panel/capability resolution, dithering or fixture load,
+/// compressed/pipelined upload, refresh confirmation, and clean disconnect.
+pub async fn ble_run_upload_session(
+    req: BleUploadSessionRequest,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<BleSessionReport, String> {
+    let mut transport = BridgedBleTransport::new(req.device_key.clone());
+    transport.reset_attempt_metrics();
+    let mut clock = WallAsyncClock::new();
+
+    let cfg = CoordinatorConfig {
+        connect_timeout_ms: 15_000,
+        refresh_timeout_ms: 30_000,
+        upload_inactivity_timeout_ms: 15_000,
+        ..CoordinatorConfig::default()
+    };
+    let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+    let dev = coord
+        .ingest_discovery_at(
+            clock.now_ms(),
+            DiscoveryObservation {
+                route_kind: RouteKind::Ble {
+                    peripheral_id: req.device_key.clone(),
+                    address: None,
+                },
+                route_caps: RouteCapabilities {
+                    max_payload: 244,
+                    supports_encryption: true,
+                    ..RouteCapabilities::default()
+                },
+                display_name: Some(req.device_key.clone()),
+                hardware_key: Some(HardwareKey::Serial(req.device_key.clone())),
+                target_hint: None,
+                panel_hint: (req.width > 0 && req.height > 0).then_some((req.width, req.height)),
+                payload: DiscoveryPayload::None,
+            },
+        )
+        .map_err(|e| format!("ble discovery failed: {e:?}"))?;
+
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let caller = CallerId::new("od-bridge-ble");
+    let ident_job = coord
+        .submit_job(
+            clock.now_ms(),
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::ReadIdent,
+        )
+        .map_err(|e| format!("ReadIdent submit failed: {e:?}"))?;
+    let cfg_job = coord
+        .submit_job(
+            clock.now_ms(),
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::ReadConfig,
+        )
+        .map_err(|e| format!("ReadConfig submit failed: {e:?}"))?;
+
+    let mut ident_done: Option<TerminalOutcome> = None;
+    let mut cfg_done: Option<TerminalOutcome> = None;
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = ble_retire_all("cancelled_during_probe".to_owned());
+            return Ok(cancelled_ble_report(&req, &transport, false, 0, 0, 0, 0));
+        }
+        let now_ms = clock.now_ms();
+        let eff = coord.poll(now_ms, &mut auth);
+        if !eff.is_empty() {
+            transport.dispatch(eff, now_ms).await;
+        }
+        if ident_done.is_none() {
+            if let od_host::coordinator::types::ResultLookup::Completed(out) =
+                coord.lookup_result(now_ms, &caller, ident_job)
+            {
+                let connect_failed = matches!(
+                    out,
+                    TerminalOutcome::TimedOut {
+                        phase: TimeoutPhase::Connect,
+                        ..
+                    } | TerminalOutcome::Failed {
+                        reason: FailureReason::Transport(_),
+                        ..
+                    }
+                );
+                if connect_failed {
+                    let _ = coord.cancel_job(now_ms, &caller, cfg_job);
+                    return Err(format!("BLE connect failed: {out:?}"));
+                }
+                ident_done = Some(out);
+            }
+        }
+        if cfg_done.is_none() {
+            if let od_host::coordinator::types::ResultLookup::Completed(out) =
+                coord.lookup_result(now_ms, &caller, cfg_job)
+            {
+                cfg_done = Some(out);
+            }
+        }
+        if let (Some(_), Some(_)) = (&ident_done, &cfg_done) {
+            break;
+        }
+        let deadline = coord.next_deadline();
+        match select2(
+            transport.next_event(),
+            deadline.map(|d| clock.sleep_until(d)),
+        )
+        .await
+        {
+            Select2::First(Some(ev)) => {
+                let ev_ms = clock.now_ms();
+                let more = coord.handle_event(ev_ms, ev, &mut auth);
+                if !more.is_empty() {
+                    transport.dispatch(more, ev_ms).await;
+                }
+            }
+            Select2::First(None) => return Err("BLE transport closed during probe".to_owned()),
+            Select2::Second(()) => {}
+        }
+    }
+
+    let snap = coord
+        .snapshot()
+        .devices
+        .into_iter()
+        .find(|d| d.device_id == dev)
+        .ok_or_else(|| "probed device missing from coordinator".to_string())?;
+    let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
+    let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
+    let scheme = if snap.transfer_capabilities.is_1bpp {
+        ColorScheme::Mono1Bpp
+    } else {
+        ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(ColorScheme::Mono1Bpp)
+    };
+    let (conn_id, att_mtu, max_write_value, max_write_nr_value) = transport.current_conn_limits();
+
+    let frame = if let Some(name) = req.fixture_name.as_deref() {
+        load_named_fixture(name)?
+    } else {
+        if panel_w == 0 || panel_h == 0 {
+            return Err("panel dimensions unknown after ReadConfig".to_owned());
+        }
+        let rgba = if req.rgba.len() == usize::from(panel_w) * usize::from(panel_h) * 4 {
+            req.rgba.clone()
+        } else {
+            synthetic_panel_rgba(panel_w, panel_h)
+        };
+        let algorithm = req
+            .algorithm
+            .parse::<DitherAlgorithm>()
+            .unwrap_or(DitherAlgorithm::Burkes);
+        let palette = DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?;
+        let rendered = dither_rgba(
+            panel_w,
+            panel_h,
+            &rgba,
+            &palette,
+            &RenderSettings {
+                algorithm,
+                ..RenderSettings::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        IndexedFrame {
+            width: rendered.width,
+            height: rendered.height,
+            scheme: rendered.scheme,
+            layout: FrameLayout::default(),
+            pixels: rendered.canonical_pixels,
+        }
+    };
+
+    let raw_bytes = frame
+        .scheme
+        .required_len(frame.width, frame.height)
+        .map_err(|e| format!("invalid frame dimensions: {e:?}"))? as u64;
+    let kind = match req.refresh_mode.as_str() {
+        "fast" => UpdateKind::Fast,
+        "partial" => UpdateKind::Partial,
+        _ => UpdateKind::Full,
+    };
+
+    transport.reset_attempt_metrics();
+    let (display, driver) = Display::new(
+        dev,
+        caller,
+        coord,
+        FakeAuthenticator::always_succeed(None),
+        transport.clone(),
+        clock,
+    );
+
+    let update_res = match select2(
+        driver.run(),
+        Some(async {
+            let job = display
+                .submit(kind, &frame, UpdateOptions::default())
+                .await?;
+            loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    let _ = display.cancel(job).await;
+                    return Err(UpdateError::Cancelled);
+                }
+                match select2(
+                    display.wait_outcome(job),
+                    Some(WallAsyncClock::new().sleep_until(20)),
+                )
+                .await
+                {
+                    Select2::First(out) => return out,
+                    Select2::Second(()) => {}
+                }
+            }
+        }),
+    )
+    .await
+    {
+        Select2::First(()) => Err(UpdateError::Transport("driver exited".to_owned())),
+        Select2::Second(res) => res,
+    };
+
+    // Cleanly disconnect the physical/bridged link after the session completes.
+    let conn_info = {
+        bridge_hub()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .get(&conn_id)
+            .map(|c| (c.device_id, c.handle, c.generation))
+    };
+    if let Some(conn) = conn_info {
+        transport
+            .dispatch(
+                vec![CoordinatorEffect::Disconnect {
+                    device_id: conn.0,
+                    handle: conn.1,
+                    generation: conn.2,
+                }],
+                0,
+            )
+            .await;
+    }
+
+    let metrics = transport.metrics_snapshot();
+    let transfer_us = metrics
+        .first_write_us
+        .zip(metrics.end_ack_us)
+        .and_then(|(a, b)| b.checked_sub(a))
+        .unwrap_or(0);
+    let refresh_us = metrics
+        .end_ack_us
+        .zip(metrics.refresh_us)
+        .and_then(|(a, b)| b.checked_sub(a))
+        .unwrap_or(0);
+    let e2e_us = metrics.refresh_us.or(metrics.end_ack_us).unwrap_or(0);
+
+    match update_res {
+        Ok(out) => Ok(BleSessionReport {
+            job_id: req.job_id,
+            connection_id: conn_id,
+            device_key: req.device_key,
+            simulated: req.simulated,
+            att_mtu,
+            max_write_value,
+            max_write_nr_value,
+            config_read_ok,
+            panel_width: frame.width,
+            panel_height: frame.height,
+            color_scheme_wire: frame.scheme as u8,
+            compressed_upload: snap.transfer_capabilities.supports_compression,
+            outcome: "completed".to_owned(),
+            writes: metrics.image_writes as u64,
+            retransmissions: u64::from(out.retransmissions),
+            raw_bytes,
+            encoded_bytes: metrics.encoded_bytes as u64,
+            transfer_us,
+            refresh_us,
+            e2e_us,
+            error: None,
+        }),
+        Err(UpdateError::Cancelled) => Ok(cancelled_ble_report(
+            &req,
+            &transport,
+            config_read_ok,
+            frame.width,
+            frame.height,
+            frame.scheme as u8,
+            raw_bytes,
+        )),
+        Err(err) => Ok(BleSessionReport {
+            job_id: req.job_id,
+            connection_id: conn_id,
+            device_key: req.device_key,
+            simulated: req.simulated,
+            att_mtu,
+            max_write_value,
+            max_write_nr_value,
+            config_read_ok,
+            panel_width: frame.width,
+            panel_height: frame.height,
+            color_scheme_wire: frame.scheme as u8,
+            compressed_upload: snap.transfer_capabilities.supports_compression,
+            outcome: "error".to_owned(),
+            writes: metrics.image_writes as u64,
+            retransmissions: 0,
+            raw_bytes,
+            encoded_bytes: metrics.encoded_bytes as u64,
+            transfer_us,
+            refresh_us,
+            e2e_us,
+            error: Some(format!("{err:?}")),
+        }),
+    }
+}
+
+fn cancelled_ble_report(
+    req: &BleUploadSessionRequest,
+    transport: &BridgedBleTransport,
+    config_read_ok: bool,
+    panel_width: u16,
+    panel_height: u16,
+    color_scheme_wire: u8,
+    raw_bytes: u64,
+) -> BleSessionReport {
+    let (connection_id, att_mtu, max_write_value, max_write_nr_value) =
+        transport.current_conn_limits();
+    let metrics = transport.metrics_snapshot();
+    BleSessionReport {
+        job_id: req.job_id,
+        connection_id,
+        device_key: req.device_key.clone(),
+        simulated: req.simulated,
+        att_mtu,
+        max_write_value,
+        max_write_nr_value,
+        config_read_ok,
+        panel_width,
+        panel_height,
+        color_scheme_wire,
+        compressed_upload: false,
+        outcome: "cancelled".to_owned(),
+        writes: metrics.image_writes as u64,
+        retransmissions: 0,
+        raw_bytes,
+        encoded_bytes: metrics.encoded_bytes as u64,
+        transfer_us: 0,
+        refresh_us: 0,
+        e2e_us: 0,
+        error: None,
+    }
+}
+
+fn synthetic_panel_rgba(width: u16, height: u16) -> Vec<u8> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let luma = if w > 1 {
+                ((x * 255) / (w - 1)) as u8
+            } else {
+                128
+            };
+            let stripe = if (x + y) % 16 < 4 { 24u8 } else { 0u8 };
+            out.extend_from_slice(&[
+                luma.saturating_sub(stripe),
+                luma.saturating_sub(stripe / 2),
+                luma,
+                255,
+            ]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use od_proto::direct_receiver::{
+        DirectInflater, DirectReceiveEvent, DirectReceiver, DirectReceiverConfig, InflateError,
+    };
+    use od_proto::pipe_receiver::{PipeReceiveEvent, PipeReceiver, PipeReceiverConfig};
+
+    #[derive(Default)]
+    struct TestZlibInflater {
+        expected: usize,
+        buf: Vec<u8>,
+    }
+
+    impl DirectInflater for TestZlibInflater {
+        fn begin(&mut self, expected_uncompressed: u32) -> Result<(), InflateError> {
+            self.expected = expected_uncompressed as usize;
+            self.buf.clear();
+            Ok(())
+        }
+
+        fn push(
+            &mut self,
+            compressed: &[u8],
+            _on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), InflateError>,
+        ) -> Result<u32, InflateError> {
+            self.buf.extend_from_slice(compressed);
+            Ok(0)
+        }
+
+        fn finish(
+            &mut self,
+            on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), InflateError>,
+        ) -> Result<u32, InflateError> {
+            let mut out = vec![0u8; self.expected.max(64)];
+            let (decompressed, err) =
+                zlib_rs::decompress_slice(&mut out, &self.buf, zlib_rs::InflateConfig::default());
+            if err != zlib_rs::ReturnCode::Ok {
+                return Err(InflateError::Refused);
+            }
+            on_chunk(decompressed)?;
+            Ok(decompressed.len() as u32)
+        }
+
+        fn reset(&mut self) {
+            self.buf.clear();
+        }
+    }
+    use od_proto::identity::MANUFACTURER_ID;
+
+    #[test]
+    fn ble_advertisement_normalization_handles_missing_uuid_duplicates_and_stale_gen() {
+        let g1 = ble_scan_start();
+        // Missing 0x2446 service UUID, but has 0x2446 manufacturer data.
+        let r1 = ble_ingest_advertisement(BleAdvInput {
+            scan_generation: g1,
+            device_key: "AA:BB:CC:DD:EE:01".to_owned(),
+            local_name: Some("OpenDisplay".to_owned()),
+            service_uuids_16: vec![],
+            manufacturer_entries: vec![BleMsdEntry {
+                company_id: MANUFACTURER_ID,
+                payload: vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+            }],
+            mac_hint: None,
+            rssi: Some(-55),
+        });
+        assert!(r1.accepted);
+        assert_eq!(r1.status, "ok");
+
+        // Duplicate observation on same device_key updates without creating a second entry.
+        let r2 = ble_ingest_advertisement(BleAdvInput {
+            scan_generation: g1,
+            device_key: "AA:BB:CC:DD:EE:01".to_owned(),
+            local_name: Some("OpenDisplay-X4".to_owned()),
+            service_uuids_16: vec![OPENDISPLAY_SERVICE_UUID_16],
+            manufacturer_entries: vec![],
+            mac_hint: None,
+            rssi: Some(-48),
+        });
+        assert!(r2.accepted);
+        assert_eq!(ble_list_discovered_tags().len(), 1);
+        assert_eq!(ble_list_discovered_tags()[0].rssi, Some(-48));
+
+        // Stop scan -> stale generation is rejected.
+        ble_scan_stop(g1);
+        let r3 = ble_ingest_advertisement(BleAdvInput {
+            scan_generation: g1,
+            device_key: "AA:BB:CC:DD:EE:02".to_owned(),
+            local_name: None,
+            service_uuids_16: vec![OPENDISPLAY_SERVICE_UUID_16],
+            manufacturer_entries: vec![],
+            mac_hint: None,
+            rssi: None,
+        });
+        assert!(!r3.accepted);
+        assert_eq!(r3.status, "stale_generation");
+    }
+
+    #[test]
+    fn bridged_ble_session_replays_od31_fixture_notify_before_write_and_reconnect() {
+        futures::executor::block_on(async {
+            let rx = Arc::new(Mutex::new(
+                DirectReceiver::new(DirectReceiverConfig {
+                    panel_width: 9,
+                    panel_height: 3,
+                    expected_frame_bytes: 6,
+                    supports_compression: true,
+                    supports_partial: false,
+                    is_1bpp: true,
+                    initial_etag: None,
+                })
+                .unwrap(),
+            ));
+            let pipe_rx = Arc::new(Mutex::new(
+                PipeReceiver::new(PipeReceiverConfig {
+                    panel_width: 9,
+                    panel_height: 3,
+                    expected_frame_bytes: 6,
+                    max_window: 8,
+                    max_ack_every: 1,
+                    max_frame: 244,
+                    supports_selective_repeat: true,
+                    supports_compression: true,
+                    supports_partial: false,
+                    is_1bpp: true,
+                    initial_etag: None,
+                })
+                .unwrap(),
+            ));
+            let pipe_reorder = Arc::new(Mutex::new(vec![0u8; 8 * 512]));
+            let test_inflater = Arc::new(Mutex::new(TestZlibInflater::default()));
+            let active_sub = Arc::new(Mutex::new(0u64));
+            let active_conn = Arc::new(Mutex::new(0u64));
+            let rx_clone = Arc::clone(&rx);
+            let pipe_clone = Arc::clone(&pipe_rx);
+            let reorder_clone = Arc::clone(&pipe_reorder);
+            let inflater_clone = Arc::clone(&test_inflater);
+            let sub_clone = Arc::clone(&active_sub);
+            let conn_clone = Arc::clone(&active_conn);
+
+            // Simulated peripheral driving BridgedBleTransport callbacks on a background thread.
+            set_test_command_handler(move |cmd| {
+                let rx = Arc::clone(&rx_clone);
+                let pipe_rx = Arc::clone(&pipe_clone);
+                let reorder_buf = Arc::clone(&reorder_clone);
+                let inflater_ref = Arc::clone(&inflater_clone);
+                let sub_ref = Arc::clone(&sub_clone);
+                let conn_ref = Arc::clone(&conn_clone);
+                std::thread::spawn(move || match cmd.kind.as_str() {
+                    "connect" => {
+                        *conn_ref.lock().unwrap() = cmd.connection_id;
+                        assert!(ble_on_connected(cmd.connection_id));
+                    }
+                    "discover_and_subscribe" => {
+                        *sub_ref.lock().unwrap() = cmd.subscription_id;
+                        let limits = ble_on_gatt_ready(
+                            cmd.connection_id,
+                            cmd.subscription_id,
+                            true,
+                            true,
+                            true,
+                            Some(247),
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                        assert_eq!(limits.max_write_value, 244);
+                    }
+                    "write" => {
+                        let sub_id = *sub_ref.lock().unwrap();
+                        let op = cmd.data.get(1).copied().map(u32::from).unwrap_or(0);
+                        if op == wire::CMD_READ_IDENT {
+                            let ident = vec![
+                                wire::RESP_ACK as u8,
+                                wire::CMD_READ_IDENT as u8,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ];
+                            assert!(ble_on_notification(cmd.connection_id, sub_id, ident));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_CONFIG_READ {
+                            // Build valid config response: [0x00, 0x40, len_lo, len_hi, version=1, pkt_num=0, pkt_id=0x20, DisplayConfig(46), crc_lo, crc_hi]
+                            let mut disp = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+                            disp.set_pixel_width(9);
+                            disp.set_pixel_height(3);
+                            disp.set_color_scheme(0);
+                            disp.set_transmission_modes(0);
+                            let mut body = vec![0u8, 0u8, 1u8, 0u8, 0x20u8];
+                            body.extend_from_slice(disp.as_bytes());
+                            let total_len = (body.len() + 2) as u16;
+                            body[0..2].copy_from_slice(&total_len.to_le_bytes());
+                            let crc = od_proto::config::config_crc(&body).unwrap();
+                            body.extend_from_slice(&crc.to_le_bytes());
+                            let mut cfg =
+                                vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
+                            cfg.extend_from_slice(&total_len.to_le_bytes());
+                            cfg.extend_from_slice(&body);
+                            assert!(ble_on_notification(cmd.connection_id, sub_id, cfg));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        let mut reply = [0u8; 16];
+                        if matches!(
+                            op,
+                            wire::CMD_PIPE_WRITE_START
+                                | wire::CMD_PIPE_WRITE_DATA
+                                | wire::CMD_PIPE_WRITE_END
+                        ) {
+                            let mut pipe_guard = pipe_rx.lock().unwrap();
+                            let mut reorder = reorder_buf.lock().unwrap();
+                            let mut inflater = inflater_ref.lock().unwrap();
+                            if let Ok(res) = pipe_guard.handle_frame(
+                                &cmd.data,
+                                &mut *inflater,
+                                &mut reorder,
+                                &mut reply,
+                                |_, _| Ok::<(), ()>(()),
+                            ) {
+                                if res.reply_len > 0 {
+                                    assert!(ble_on_notification(
+                                        cmd.connection_id,
+                                        sub_id,
+                                        reply[..res.reply_len].to_vec(),
+                                    ));
+                                }
+                                if matches!(
+                                    res.event,
+                                    PipeReceiveEvent::AutoCommitRefreshRequested
+                                        | PipeReceiveEvent::RefreshRequested { .. }
+                                ) {
+                                    if let Ok(fin) = pipe_guard.complete_refresh(true, &mut reply) {
+                                        assert!(ble_on_notification(
+                                            cmd.connection_id,
+                                            sub_id,
+                                            reply[..fin.reply_len].to_vec(),
+                                        ));
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut guard = rx.lock().unwrap();
+                            let mut inflater = inflater_ref.lock().unwrap();
+                            if let Ok(res) =
+                                guard.handle_frame(&cmd.data, &mut *inflater, &mut reply, |_, _| {
+                                    Ok::<(), ()>(())
+                                })
+                            {
+                                if res.reply_len > 0 {
+                                    // Intentionally emit notification BEFORE write completion!
+                                    assert!(ble_on_notification(
+                                        cmd.connection_id,
+                                        sub_id,
+                                        reply[..res.reply_len].to_vec(),
+                                    ));
+                                }
+                                if matches!(res.event, DirectReceiveEvent::RefreshRequested { .. })
+                                {
+                                    if let Ok(fin) = guard.complete_refresh(true, &mut reply) {
+                                        assert!(ble_on_notification(
+                                            cmd.connection_id,
+                                            sub_id,
+                                            reply[..fin.reply_len].to_vec(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        assert!(ble_on_write_complete(
+                            cmd.connection_id,
+                            cmd.write_token,
+                            None
+                        ));
+                    }
+                    _ => {}
+                });
+            });
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let report = ble_run_upload_session(
+                BleUploadSessionRequest {
+                    job_id: 1,
+                    device_key: "sim-x4".to_owned(),
+                    simulated: true,
+                    fixture_name: Some("mono_odd".to_owned()),
+                    width: 9,
+                    height: 3,
+                    color_scheme_wire: 0,
+                    rgba: Vec::new(),
+                    algorithm: "ordered".to_owned(),
+                    refresh_mode: "full".to_owned(),
+                },
+                Arc::clone(&cancel),
+            )
+            .await
+            .unwrap();
+
+            assert!(report.simulated);
+            assert_eq!(report.outcome, "completed", "ble error={:?}", report.error);
+            assert!(report.config_read_ok);
+            assert_eq!(report.panel_width, 9);
+            assert_eq!(report.panel_height, 3);
+            assert!(report.writes > 0);
+
+            // Stale callbacks from old connection/subscription must be rejected cleanly.
+            let old_conn = *active_conn.lock().unwrap();
+            let old_sub = *active_sub.lock().unwrap();
+            assert!(!ble_on_notification(old_conn, old_sub, vec![0x00, 0x01]));
+            assert!(!ble_on_write_complete(old_conn, 999, None));
+        });
+    }
+}

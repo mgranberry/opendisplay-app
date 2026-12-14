@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/rust/api.dart' as frb;
 import 'src/theme/studio_theme.dart';
@@ -14,9 +15,10 @@ void main() {
 }
 
 class OpenDisplayStudioApp extends StatelessWidget {
-  const OpenDisplayStudioApp({super.key, this.bridge});
+  const OpenDisplayStudioApp({super.key, this.bridge, this.bleController});
 
   final StudioBridge? bridge;
+  final BleBridgeController? bleController;
 
   @override
   Widget build(BuildContext context) {
@@ -24,15 +26,16 @@ class OpenDisplayStudioApp extends StatelessWidget {
       title: 'OpenDisplay Studio',
       debugShowCheckedModeBanner: false,
       theme: buildStudioTheme(),
-      home: StudioShellPage(bridge: bridge),
+      home: StudioShellPage(bridge: bridge, bleController: bleController),
     );
   }
 }
 
 class StudioShellPage extends StatefulWidget {
-  const StudioShellPage({super.key, this.bridge});
+  const StudioShellPage({super.key, this.bridge, this.bleController});
 
   final StudioBridge? bridge;
+  final BleBridgeController? bleController;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -40,6 +43,8 @@ class StudioShellPage extends StatefulWidget {
 
 class _StudioShellPageState extends State<StudioShellPage> {
   late final StudioUploadController _controller;
+  late final BleBridgeController _ble;
+  late final bool _ownsBle;
   ui.Image? _decodedPreview;
   BigInt? _decodedGeneration;
 
@@ -49,7 +54,16 @@ class _StudioShellPageState extends State<StudioShellPage> {
     _controller = StudioUploadController(
       bridge: widget.bridge ?? RustStudioBridge(),
     )..addListener(_onControllerChanged);
+    _ownsBle = widget.bleController == null;
+    _ble =
+        widget.bleController ??
+        BleBridgeController(driver: UniversalBlePlatformDriver());
+    _ble.addListener(_onBleChanged);
     unawaited(_controller.initialize());
+  }
+
+  void _onBleChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onControllerChanged() {
@@ -93,6 +107,10 @@ class _StudioShellPageState extends State<StudioShellPage> {
   void dispose() {
     _controller.removeListener(_onControllerChanged);
     _controller.dispose();
+    _ble.removeListener(_onBleChanged);
+    if (_ownsBle) {
+      _ble.dispose();
+    }
     _decodedPreview?.dispose();
     _decodedPreview = null;
     super.dispose();
@@ -101,46 +119,204 @@ class _StudioShellPageState extends State<StudioShellPage> {
   @override
   Widget build(BuildContext context) {
     final wide = MediaQuery.sizeOf(context).width >= 860;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Row(
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Row(
+            children: [
+              Icon(Icons.wallpaper_outlined, color: StudioColors.terracotta),
+              SizedBox(width: 10),
+              Text(
+                'OpenDisplay Studio',
+                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
+              ),
+            ],
+          ),
+          bottom: const TabBar(
+            labelColor: StudioColors.terracotta,
+            unselectedLabelColor: StudioColors.mutedInk,
+            indicatorColor: StudioColors.terracotta,
+            tabs: [
+              Tab(text: 'Scripted (OD-42)'),
+              Tab(text: 'BLE Tag (OD-104)'),
+            ],
+          ),
+        ),
+        body: TabBarView(
           children: [
-            Icon(Icons.wallpaper_outlined, color: StudioColors.terracotta),
-            SizedBox(width: 10),
-            Text(
-              'OpenDisplay Studio',
-              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: wide
+                  ? Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(width: 260, child: _buildDeviceListCard()),
+                        const SizedBox(width: 16),
+                        Expanded(child: _buildPreviewCard()),
+                        const SizedBox(width: 16),
+                        SizedBox(width: 300, child: _buildTransferCard()),
+                      ],
+                    )
+                  : ListView(
+                      children: [
+                        _buildDeviceListCard(),
+                        const SizedBox(height: 12),
+                        _buildPreviewCard(),
+                        const SizedBox(height: 12),
+                        _buildTransferCard(),
+                      ],
+                    ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: _buildBleTab(),
             ),
           ],
         ),
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(1),
-          child: Divider(),
+      ),
+    );
+  }
+
+  Widget _buildBleTab() {
+    final tags = _ble.tags;
+    final selected = _ble.selectedTag;
+    final report = _ble.lastReport;
+    return ListView(
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'BLE Adapter: ${_ble.status.name}',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    Row(
+                      children: [
+                        FilledButton(
+                          onPressed: _ble.isScanning
+                              ? () => unawaited(_ble.stopScan())
+                              : () => unawaited(_ble.startScan()),
+                          child: Text(_ble.isScanning ? 'Stop Scan' : 'Scan BLE'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                if (_ble.lastError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _ble.lastError!,
+                    style: const TextStyle(fontSize: 12, color: Colors.redAccent),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                if (tags.isEmpty)
+                  const Text(
+                    'No OpenDisplay tags discovered yet.',
+                    style: TextStyle(color: StudioColors.mutedInk),
+                  )
+                else
+                  for (final tag in tags)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => _ble.selectTag(tag),
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: selected?.deviceKey == tag.deviceKey
+                                ? StudioColors.terracottaSoft
+                                : StudioColors.canvas,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: selected?.deviceKey == tag.deviceKey
+                                  ? StudioColors.terracotta
+                                  : StudioColors.hairline,
+                            ),
+                          ),
+                          child: Text(
+                            '${tag.localName ?? "OpenDisplay"} (${tag.deviceKey})'
+                            '  RSSI: ${tag.rssi ?? "?"}',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ),
+                    ),
+              ],
+            ),
+          ),
         ),
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: wide
-            ? Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SizedBox(width: 260, child: _buildDeviceListCard()),
-                  const SizedBox(width: 16),
-                  Expanded(child: _buildPreviewCard()),
-                  const SizedBox(width: 16),
-                  SizedBox(width: 300, child: _buildTransferCard()),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'GATT Session (OD-104)',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton(
+                      onPressed: selected == null || _ble.isUploading
+                          ? null
+                          : () => unawaited(_ble.sendTestPattern()),
+                      child: const Text('Send Test Pattern'),
+                    ),
+                    OutlinedButton(
+                      onPressed: _ble.isUploading
+                          ? () => unawaited(_ble.cancelUpload())
+                          : null,
+                      child: const Text('Cancel BLE'),
+                    ),
+                    OutlinedButton(
+                      onPressed: selected == null || _ble.isUploading
+                          ? null
+                          : () => unawaited(_ble.sendTestPattern()),
+                      child: const Text('Reconnect & Resend'),
+                    ),
+                  ],
+                ),
+                if (report != null) ...[
+                  const Divider(height: 24),
+                  Text(
+                    'mode: ${report.simulated ? "simulated" : "physical"}  '
+                    'outcome: ${report.outcome}\n'
+                    'panel: ${report.panelWidth}x${report.panelHeight}  '
+                    'configRead: ${report.configReadOk}  '
+                    'compressed: ${report.compressedUpload}\n'
+                    'mtu: ${report.attMtu ?? "?"}  '
+                    'write: ${report.maxWriteValue}B  '
+                    'writeNR: ${report.maxWriteNrValue}B\n'
+                    'writes: ${report.writes}  '
+                    'raw: ${report.rawBytes}B  '
+                    'encoded: ${report.encodedBytes}B  '
+                    'e2e: ${report.e2EUs} µs',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: StudioColors.mutedInk,
+                    ),
+                  ),
                 ],
-              )
-            : ListView(
-                children: [
-                  _buildDeviceListCard(),
-                  const SizedBox(height: 12),
-                  _buildPreviewCard(),
-                  const SizedBox(height: 12),
-                  _buildTransferCard(),
-                ],
-              ),
-      ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
