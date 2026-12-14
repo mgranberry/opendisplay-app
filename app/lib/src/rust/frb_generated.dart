@@ -68,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1824111314;
+  int get rustContentHash => 1275604223;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -138,6 +138,10 @@ abstract class RustLibApi extends BaseApi {
   bool crateApiCancelUpload({required BigInt jobId});
 
   List<BridgeDeviceInfo> crateApiListScriptedDevices();
+
+  Future<PreviewResponse> crateApiRenderPreviewEncoded({
+    required EncodedPreviewRequest req,
+  });
 
   Future<PreviewResponse> crateApiRenderPreviewRgba({
     required PreviewRequest req,
@@ -651,6 +655,39 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "list_scripted_devices", argNames: []);
 
   @override
+  Future<PreviewResponse> crateApiRenderPreviewEncoded({
+    required EncodedPreviewRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_encoded_preview_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 18,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_preview_response,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiRenderPreviewEncodedConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRenderPreviewEncodedConstMeta =>
+      const TaskConstMeta(
+        debugName: "render_preview_encoded",
+        argNames: ["req"],
+      );
+
+  @override
   Future<PreviewResponse> crateApiRenderPreviewRgba({
     required PreviewRequest req,
   }) {
@@ -662,7 +699,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 19,
             port: port_,
           );
         },
@@ -695,7 +732,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 19,
+              funcId: 20,
               port: port_,
             );
           },
@@ -729,7 +766,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 21,
             port: port_,
           );
         },
@@ -930,8 +967,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BleUploadSessionRequest dco_decode_ble_upload_session_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return BleUploadSessionRequest(
       jobId: dco_decode_u_64(arr[0]),
       deviceKey: dco_decode_String(arr[1]),
@@ -941,8 +978,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       height: dco_decode_u_16(arr[5]),
       colorSchemeWire: dco_decode_u_8(arr[6]),
       rgba: dco_decode_list_prim_u_8_strict(arr[7]),
-      algorithm: dco_decode_String(arr[8]),
-      refreshMode: dco_decode_String(arr[9]),
+      encodedImage: dco_decode_list_prim_u_8_strict(arr[8]),
+      rotationDeg: dco_decode_u_16(arr[9]),
+      fitMode: dco_decode_String(arr[10]),
+      contrast: dco_decode_f_64(arr[11]),
+      autoContrast: dco_decode_bool(arr[12]),
+      algorithm: dco_decode_String(arr[13]),
+      refreshMode: dco_decode_String(arr[14]),
     );
   }
 
@@ -970,6 +1012,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_ble_upload_session_request(raw);
+  }
+
+  @protected
+  EncodedPreviewRequest dco_decode_box_autoadd_encoded_preview_request(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_encoded_preview_request(raw);
   }
 
   @protected
@@ -1026,6 +1076,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       supportsCompression: dco_decode_bool(arr[6]),
       supportsPartial: dco_decode_bool(arr[7]),
       supportsFastRefresh: dco_decode_bool(arr[8]),
+    );
+  }
+
+  @protected
+  EncodedPreviewRequest dco_decode_encoded_preview_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 13)
+      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    return EncodedPreviewRequest(
+      generation: dco_decode_u_64(arr[0]),
+      width: dco_decode_u_16(arr[1]),
+      height: dco_decode_u_16(arr[2]),
+      bytes: dco_decode_list_prim_u_8_strict(arr[3]),
+      colorSchemeWire: dco_decode_u_8(arr[4]),
+      paletteName: dco_decode_opt_String(arr[5]),
+      algorithm: dco_decode_String(arr[6]),
+      rotationDeg: dco_decode_u_16(arr[7]),
+      fitMode: dco_decode_String(arr[8]),
+      contrast: dco_decode_f_64(arr[9]),
+      exposure: dco_decode_f_64(arr[10]),
+      saturation: dco_decode_f_64(arr[11]),
+      autoContrast: dco_decode_bool(arr[12]),
     );
   }
 
@@ -1477,6 +1550,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_height = sse_decode_u_16(deserializer);
     var var_colorSchemeWire = sse_decode_u_8(deserializer);
     var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_encodedImage = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_rotationDeg = sse_decode_u_16(deserializer);
+    var var_fitMode = sse_decode_String(deserializer);
+    var var_contrast = sse_decode_f_64(deserializer);
+    var var_autoContrast = sse_decode_bool(deserializer);
     var var_algorithm = sse_decode_String(deserializer);
     var var_refreshMode = sse_decode_String(deserializer);
     return BleUploadSessionRequest(
@@ -1488,6 +1566,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       height: var_height,
       colorSchemeWire: var_colorSchemeWire,
       rgba: var_rgba,
+      encodedImage: var_encodedImage,
+      rotationDeg: var_rotationDeg,
+      fitMode: var_fitMode,
+      contrast: var_contrast,
+      autoContrast: var_autoContrast,
       algorithm: var_algorithm,
       refreshMode: var_refreshMode,
     );
@@ -1521,6 +1604,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_ble_upload_session_request(deserializer));
+  }
+
+  @protected
+  EncodedPreviewRequest sse_decode_box_autoadd_encoded_preview_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_encoded_preview_request(deserializer));
   }
 
   @protected
@@ -1585,6 +1676,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       supportsCompression: var_supportsCompression,
       supportsPartial: var_supportsPartial,
       supportsFastRefresh: var_supportsFastRefresh,
+    );
+  }
+
+  @protected
+  EncodedPreviewRequest sse_decode_encoded_preview_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_generation = sse_decode_u_64(deserializer);
+    var var_width = sse_decode_u_16(deserializer);
+    var var_height = sse_decode_u_16(deserializer);
+    var var_bytes = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_colorSchemeWire = sse_decode_u_8(deserializer);
+    var var_paletteName = sse_decode_opt_String(deserializer);
+    var var_algorithm = sse_decode_String(deserializer);
+    var var_rotationDeg = sse_decode_u_16(deserializer);
+    var var_fitMode = sse_decode_String(deserializer);
+    var var_contrast = sse_decode_f_64(deserializer);
+    var var_exposure = sse_decode_f_64(deserializer);
+    var var_saturation = sse_decode_f_64(deserializer);
+    var var_autoContrast = sse_decode_bool(deserializer);
+    return EncodedPreviewRequest(
+      generation: var_generation,
+      width: var_width,
+      height: var_height,
+      bytes: var_bytes,
+      colorSchemeWire: var_colorSchemeWire,
+      paletteName: var_paletteName,
+      algorithm: var_algorithm,
+      rotationDeg: var_rotationDeg,
+      fitMode: var_fitMode,
+      contrast: var_contrast,
+      exposure: var_exposure,
+      saturation: var_saturation,
+      autoContrast: var_autoContrast,
     );
   }
 
@@ -2107,6 +2233,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_16(self.height, serializer);
     sse_encode_u_8(self.colorSchemeWire, serializer);
     sse_encode_list_prim_u_8_strict(self.rgba, serializer);
+    sse_encode_list_prim_u_8_strict(self.encodedImage, serializer);
+    sse_encode_u_16(self.rotationDeg, serializer);
+    sse_encode_String(self.fitMode, serializer);
+    sse_encode_f_64(self.contrast, serializer);
+    sse_encode_bool(self.autoContrast, serializer);
     sse_encode_String(self.algorithm, serializer);
     sse_encode_String(self.refreshMode, serializer);
   }
@@ -2142,6 +2273,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_ble_upload_session_request(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_encoded_preview_request(
+    EncodedPreviewRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_encoded_preview_request(self, serializer);
   }
 
   @protected
@@ -2201,6 +2341,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.supportsCompression, serializer);
     sse_encode_bool(self.supportsPartial, serializer);
     sse_encode_bool(self.supportsFastRefresh, serializer);
+  }
+
+  @protected
+  void sse_encode_encoded_preview_request(
+    EncodedPreviewRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.generation, serializer);
+    sse_encode_u_16(self.width, serializer);
+    sse_encode_u_16(self.height, serializer);
+    sse_encode_list_prim_u_8_strict(self.bytes, serializer);
+    sse_encode_u_8(self.colorSchemeWire, serializer);
+    sse_encode_opt_String(self.paletteName, serializer);
+    sse_encode_String(self.algorithm, serializer);
+    sse_encode_u_16(self.rotationDeg, serializer);
+    sse_encode_String(self.fitMode, serializer);
+    sse_encode_f_64(self.contrast, serializer);
+    sse_encode_f_64(self.exposure, serializer);
+    sse_encode_f_64(self.saturation, serializer);
+    sse_encode_bool(self.autoContrast, serializer);
   }
 
   @protected

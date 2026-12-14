@@ -84,6 +84,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  EncodedPreviewRequest dco_decode_box_autoadd_encoded_preview_request(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_box_autoadd_i_16(dynamic raw);
 
   @protected
@@ -105,6 +110,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BridgeDeviceInfo dco_decode_bridge_device_info(dynamic raw);
+
+  @protected
+  EncodedPreviewRequest dco_decode_encoded_preview_request(dynamic raw);
 
   @protected
   double dco_decode_f_64(dynamic raw);
@@ -254,6 +262,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  EncodedPreviewRequest sse_decode_box_autoadd_encoded_preview_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_i_16(SseDeserializer deserializer);
 
   @protected
@@ -277,6 +290,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BridgeDeviceInfo sse_decode_bridge_device_info(SseDeserializer deserializer);
+
+  @protected
+  EncodedPreviewRequest sse_decode_encoded_preview_request(
+    SseDeserializer deserializer,
+  );
 
   @protected
   double sse_decode_f_64(SseDeserializer deserializer);
@@ -466,6 +484,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_encoded_preview_request(
+    EncodedPreviewRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_16(int self, SseSerializer serializer);
 
   @protected
@@ -492,6 +516,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_bridge_device_info(
     BridgeDeviceInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_encoded_preview_request(
+    EncodedPreviewRequest self,
     SseSerializer serializer,
   );
 

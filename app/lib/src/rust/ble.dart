@@ -372,6 +372,11 @@ class BleUploadSessionRequest {
   final int height;
   final int colorSchemeWire;
   final Uint8List rgba;
+  final Uint8List encodedImage;
+  final int rotationDeg;
+  final String fitMode;
+  final double contrast;
+  final bool autoContrast;
   final String algorithm;
   final String refreshMode;
 
@@ -384,6 +389,11 @@ class BleUploadSessionRequest {
     required this.height,
     required this.colorSchemeWire,
     required this.rgba,
+    required this.encodedImage,
+    required this.rotationDeg,
+    required this.fitMode,
+    required this.contrast,
+    required this.autoContrast,
     required this.algorithm,
     required this.refreshMode,
   });
@@ -398,6 +408,11 @@ class BleUploadSessionRequest {
       height.hashCode ^
       colorSchemeWire.hashCode ^
       rgba.hashCode ^
+      encodedImage.hashCode ^
+      rotationDeg.hashCode ^
+      fitMode.hashCode ^
+      contrast.hashCode ^
+      autoContrast.hashCode ^
       algorithm.hashCode ^
       refreshMode.hashCode;
 
@@ -414,6 +429,11 @@ class BleUploadSessionRequest {
           height == other.height &&
           colorSchemeWire == other.colorSchemeWire &&
           rgba == other.rgba &&
+          encodedImage == other.encodedImage &&
+          rotationDeg == other.rotationDeg &&
+          fitMode == other.fitMode &&
+          contrast == other.contrast &&
+          autoContrast == other.autoContrast &&
           algorithm == other.algorithm &&
           refreshMode == other.refreshMode;
 }

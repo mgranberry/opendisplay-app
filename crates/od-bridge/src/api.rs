@@ -10,7 +10,10 @@ use od_host::scripted::{
 };
 use od_host::update::{AsyncClock, IndexedFrame, UpdateKind};
 use od_imaging::{ColorScheme, FrameLayout};
-use od_photo::{dither_rgba, DisplayPalette, DitherAlgorithm, RenderSettings};
+use od_photo::{
+    dither_image_bytes, dither_rgba, DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode,
+    RenderSettings, Rotation, SourceTransform,
+};
 
 use crate::frb_generated::StreamSink;
 
@@ -44,6 +47,25 @@ pub struct PreviewRequest {
     pub color_scheme_wire: u8,
     pub palette_name: Option<String>,
     pub algorithm: String,
+    pub contrast: f64,
+    pub exposure: f64,
+    pub saturation: f64,
+    pub auto_contrast: bool,
+}
+
+/// Request to decode and dither encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`)
+/// in Rust under explicit dimension and allocation bounds (`OD-51`).
+#[derive(Clone, Debug)]
+pub struct EncodedPreviewRequest {
+    pub generation: u64,
+    pub width: u16,
+    pub height: u16,
+    pub bytes: Vec<u8>,
+    pub color_scheme_wire: u8,
+    pub palette_name: Option<String>,
+    pub algorithm: String,
+    pub rotation_deg: u16,
+    pub fit_mode: String,
     pub contrast: f64,
     pub exposure: f64,
     pub saturation: f64,
@@ -204,6 +226,72 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
     };
     let rendered = dither_rgba(req.width, req.height, &req.rgba, &palette, &settings)
         .map_err(|e| e.to_string())?;
+    let preview_rgba = rendered.preview_rgba();
+    let fingerprint_hex = hex_encode(&rendered.fingerprint);
+
+    Ok(PreviewResponse {
+        generation: req.generation,
+        width: rendered.width,
+        height: rendered.height,
+        color_scheme_wire: rendered.scheme as u8,
+        palette_id: rendered.palette_id,
+        preview_rgba,
+        canonical_pixels: rendered.canonical_pixels,
+        fingerprint_hex,
+    })
+}
+
+/// Decode encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`) under bounded limits,
+/// apply rotation + framing + OKLab tone adjustments, and dither in Rust (`OD-51`).
+pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewResponse, String> {
+    let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
+        .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
+    let algorithm = req
+        .algorithm
+        .parse::<DitherAlgorithm>()
+        .map_err(|e| e.to_string())?;
+    let user_rotation = match req.rotation_deg % 360 {
+        0 => Rotation::Deg0,
+        90 => Rotation::Deg90,
+        180 => Rotation::Deg180,
+        270 => Rotation::Deg270,
+        other => return Err(format!("unsupported rotation_deg {other}")),
+    };
+    let fit = if req.fit_mode.is_empty() {
+        FitMode::Cover
+    } else {
+        req.fit_mode
+            .parse::<FitMode>()
+            .map_err(|e| format!("{e:?}"))?
+    };
+    let palette = match req.palette_name.as_deref() {
+        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
+        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
+    };
+    let transform = SourceTransform {
+        device_rotation: Rotation::Deg0,
+        user_rotation,
+        fit,
+        background_rgb: [255, 255, 255],
+    };
+    let settings = RenderSettings {
+        algorithm,
+        contrast: req.contrast,
+        exposure: req.exposure,
+        saturation: req.saturation,
+        auto_contrast: req.auto_contrast,
+        ..RenderSettings::default()
+    };
+    let (_norm, rendered) = dither_image_bytes(
+        &req.bytes,
+        req.width,
+        req.height,
+        transform,
+        DecodeLimits::default(),
+        &palette,
+        &settings,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let preview_rgba = rendered.preview_rgba();
     let fingerprint_hex = hex_encode(&rendered.fingerprint);
 

@@ -1,5 +1,379 @@
 package org.opendisplay.opendisplay_studio
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.Executors
 
-class MainActivity : FlutterActivity()
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val INTAKE_METHOD_CHANNEL = "org.opendisplay.studio/image_intake"
+        private const val INTAKE_EVENT_CHANNEL = "org.opendisplay.studio/image_intake_events"
+        private const val REQ_PICK_SINGLE = 4101
+        private const val REQ_PICK_MULTIPLE = 4102
+        private const val MAX_IMAGE_BYTES = 32L * 1024L * 1024L
+    }
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var eventSink: EventChannel.EventSink? = null
+    private var pendingPickerResult: MethodChannel.Result? = null
+    private var pendingPickerSource: String = "localPicker"
+    private var pendingPickerRetention: String = "transient"
+    private var pendingInitialBatch: Map<String, Any?>? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        extractSharedUris(intent)?.let { (source, uris) ->
+            pendingInitialBatch = mapOf(
+                "source" to source,
+                "retention" to "transient",
+                "uris" to uris,
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractSharedUris(intent)?.let { (source, uris) ->
+            materializeBatchAsync(source, "transient", uris) { batch ->
+                eventSink?.success(batch)
+            }
+        }
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, INTAKE_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    eventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    eventSink = null
+                }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, INTAKE_METHOD_CHANNEL)
+            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    "pickVisualMedia" -> {
+                        val allowMultiple = call.argument<Boolean>("allowMultiple") ?: false
+                        val maxItems = call.argument<Int>("maxItems") ?: 10
+                        val retention = call.argument<String>("retention") ?: "transient"
+                        launchPhotoPicker(allowMultiple, maxItems, retention, result)
+                    }
+
+                    "getInitialSharedBatch" -> {
+                        val initial = pendingInitialBatch
+                        pendingInitialBatch = null
+                        if (initial == null) {
+                            result.success(null)
+                        } else {
+                            @Suppress("UNCHECKED_CAST")
+                            val uris = initial["uris"] as? List<Uri> ?: emptyList()
+                            val source = initial["source"] as? String ?: "singleShare"
+                            val retention = initial["retention"] as? String ?: "transient"
+                            materializeBatchAsync(source, retention, uris) { batch ->
+                                result.success(batch)
+                            }
+                        }
+                    }
+
+                    "clearTransientIntakeCache" -> {
+                        ioExecutor.execute {
+                            File(cacheDir, "od_intake").deleteRecursively()
+                            mainHandler.post { result.success(null) }
+                        }
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun launchPhotoPicker(
+        allowMultiple: Boolean,
+        maxItems: Int,
+        retention: String,
+        result: MethodChannel.Result,
+    ) {
+        if (pendingPickerResult != null) {
+            result.error("picker_busy", "Another photo picker request is active", null)
+            return
+        }
+        pendingPickerResult = result
+        pendingPickerSource = "cloudPicker"
+        pendingPickerRetention = retention
+
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                type = "image/*"
+                if (allowMultiple) {
+                    putExtra(
+                        MediaStore.EXTRA_PICK_IMAGES_MAX,
+                        maxItems.coerceIn(2, MediaStore.getPickImagesMaxLimit()),
+                    )
+                }
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+            }
+        }
+
+        val reqCode = if (allowMultiple) REQ_PICK_MULTIPLE else REQ_PICK_SINGLE
+        try {
+            startActivityForResult(intent, reqCode)
+        } catch (err: Exception) {
+            pendingPickerResult = null
+            result.error("picker_launch_failed", err.message, null)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_PICK_SINGLE || requestCode == REQ_PICK_MULTIPLE) {
+            val callback = pendingPickerResult
+            pendingPickerResult = null
+            if (callback == null) return
+
+            if (resultCode != Activity.RESULT_OK || data == null) {
+                callback.success(null)
+                return
+            }
+
+            val uris = collectUrisFromIntent(data)
+            val retention = pendingPickerRetention
+            val source = pendingPickerSource
+            if (retention == "playlist") {
+                val flags = data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
+                if ((data.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0 && flags != 0) {
+                    for (uri in uris) {
+                        try {
+                            contentResolver.takePersistableUriPermission(uri, flags)
+                        } catch (_: SecurityException) {
+                            // Local cached copy in filesDir/od_playlists still succeeds.
+                        }
+                    }
+                }
+            }
+
+            materializeBatchAsync(source, retention, uris) { batch ->
+                callback.success(batch)
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun extractSharedUris(intent: Intent?): Pair<String, List<Uri>>? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = getParcelableExtraCompat(intent, Intent.EXTRA_STREAM) ?: return null
+                "singleShare" to listOf(uri)
+            }
+
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = getParcelableArrayListCompat(intent, Intent.EXTRA_STREAM) ?: return null
+                if (uris.isEmpty()) null else "multipleShare" to uris
+            }
+
+            else -> null
+        }
+    }
+
+    private fun collectUrisFromIntent(data: Intent): List<Uri> {
+        val out = ArrayList<Uri>()
+        val clip = data.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { out.add(it) }
+            }
+        }
+        if (out.isEmpty()) {
+            data.data?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun materializeBatchAsync(
+        source: String,
+        retention: String,
+        uris: List<Uri>,
+        onDone: (Map<String, Any?>) -> Unit,
+    ) {
+        ioExecutor.execute {
+            val baseDir = if (retention == "playlist") {
+                File(filesDir, "od_playlists")
+            } else {
+                File(cacheDir, "od_intake")
+            }
+            if (!baseDir.exists()) {
+                baseDir.mkdirs()
+            }
+
+            val items = ArrayList<Map<String, Any?>>(uris.size)
+            for ((index, uri) in uris.withIndex()) {
+                items.add(materializeOne(uri, index, source, retention, baseDir))
+            }
+            val payload = mapOf(
+                "source" to source,
+                "retention" to retention,
+                "items" to items,
+            )
+            mainHandler.post { onDone(payload) }
+        }
+    }
+
+    private fun materializeOne(
+        uri: Uri,
+        orderIndex: Int,
+        source: String,
+        retention: String,
+        baseDir: File,
+    ): Map<String, Any?> {
+        val id = UUID.randomUUID().toString()
+        val mime = try {
+            contentResolver.getType(uri)
+        } catch (_: SecurityException) {
+            null
+        }
+        if (mime != null && !mime.startsWith("image/")) {
+            return errorItem(id, orderIndex, source, retention, mime, "unsupported_mime", "Unsupported MIME type: $mime")
+        }
+
+        val outFile = File(baseDir, "$id.img")
+        return try {
+            val stream = contentResolver.openInputStream(uri)
+                ?: return errorItem(id, orderIndex, source, retention, mime, "materialization_failed", "Content stream unavailable")
+
+            var totalBytes = 0L
+            stream.use { input ->
+                outFile.outputStream().use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        totalBytes += read
+                        if (totalBytes > MAX_IMAGE_BYTES) {
+                            output.close()
+                            outFile.delete()
+                            return errorItem(
+                                id,
+                                orderIndex,
+                                source,
+                                retention,
+                                mime,
+                                "too_large",
+                                "Image exceeds 32 MiB limit",
+                            )
+                        }
+                        output.write(buf, 0, read)
+                    }
+                }
+            }
+            if (totalBytes == 0L) {
+                outFile.delete()
+                return errorItem(id, orderIndex, source, retention, mime, "empty_image", "Image file is empty")
+            }
+
+            mapOf(
+                "id" to id,
+                "orderIndex" to orderIndex,
+                "source" to source,
+                "retention" to retention,
+                "mimeType" to (mime ?: "image/*"),
+                "cachedPath" to outFile.absolutePath,
+                "byteLength" to totalBytes,
+                "errorCode" to null,
+                "errorMessage" to null,
+            )
+        } catch (sec: SecurityException) {
+            outFile.delete()
+            errorItem(
+                id,
+                orderIndex,
+                source,
+                retention,
+                mime,
+                "permission_expired",
+                sec.message ?: "Content URI permission expired",
+            )
+        } catch (io: IOException) {
+            outFile.delete()
+            errorItem(
+                id,
+                orderIndex,
+                source,
+                retention,
+                mime,
+                "materialization_failed",
+                io.message ?: "Failed to read shared content",
+            )
+        }
+    }
+
+    private fun errorItem(
+        id: String,
+        orderIndex: Int,
+        source: String,
+        retention: String,
+        mime: String?,
+        code: String,
+        message: String,
+    ): Map<String, Any?> = mapOf(
+        "id" to id,
+        "orderIndex" to orderIndex,
+        "source" to source,
+        "retention" to retention,
+        "mimeType" to mime,
+        "cachedPath" to null,
+        "byteLength" to 0L,
+        "errorCode" to code,
+        "errorMessage" to message,
+    )
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableExtraCompat(intent: Intent, key: String): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(key, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(key)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableArrayListCompat(intent: Intent, key: String): ArrayList<Uri>? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(key, Uri::class.java)
+        } else {
+            intent.getParcelableArrayListExtra(key)
+        }
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
+}

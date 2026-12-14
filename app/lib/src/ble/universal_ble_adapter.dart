@@ -442,6 +442,11 @@ class BleBridgeController extends ChangeNotifier {
   Future<frb_ble.BleSessionReport?> sendTestPattern({
     String refreshMode = 'full',
     String algorithm = 'burkes',
+    Uint8List? encodedImage,
+    int rotationDeg = 0,
+    String fitMode = 'cover',
+    double contrast = 1.0,
+    bool autoContrast = false,
   }) async {
     final tag = _selectedTag;
     if (_disposed || tag == null || _uploading) return null;
@@ -473,6 +478,11 @@ class BleBridgeController extends ChangeNotifier {
           height: knownSameTag ? _lastReport!.panelHeight : 0,
           colorSchemeWire: knownSameTag ? _lastReport!.colorSchemeWire : 0,
           rgba: Uint8List(0),
+          encodedImage: encodedImage ?? Uint8List(0),
+          rotationDeg: rotationDeg,
+          fitMode: fitMode,
+          contrast: contrast,
+          autoContrast: autoContrast,
           algorithm: algorithm,
           refreshMode: refreshMode,
         ),

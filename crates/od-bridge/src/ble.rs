@@ -33,7 +33,10 @@ use od_host::update::{
     AsyncClock, AsyncTransport, Display, IndexedFrame, UpdateError, UpdateKind, UpdateOptions,
 };
 use od_imaging::{ColorScheme, FrameLayout};
-use od_photo::{dither_rgba, DisplayPalette, DitherAlgorithm, RenderSettings};
+use od_photo::{
+    dither_image_bytes, dither_rgba, DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode,
+    RenderSettings, Rotation, SourceTransform,
+};
 use od_proto::generated::wire_constants as wire;
 
 use crate::frb_generated::StreamSink;
@@ -105,6 +108,11 @@ pub struct BleUploadSessionRequest {
     pub height: u16,
     pub color_scheme_wire: u8,
     pub rgba: Vec<u8>,
+    pub encoded_image: Vec<u8>,
+    pub rotation_deg: u16,
+    pub fit_mode: String,
+    pub contrast: f64,
+    pub auto_contrast: bool,
     pub algorithm: String,
     pub refresh_mode: String,
 }
@@ -1089,38 +1097,77 @@ impl DitherTask {
     }
 }
 
+struct DitherInput {
+    rgba: Vec<u8>,
+    encoded_image: Vec<u8>,
+    rotation_deg: u16,
+    fit_mode: String,
+    contrast: f64,
+    auto_contrast: bool,
+    algorithm: String,
+}
+
 fn spawn_dither_task(
     panel_w: u16,
     panel_h: u16,
     scheme: ColorScheme,
-    rgba_input: Vec<u8>,
-    algorithm_name: String,
+    input: DitherInput,
 ) -> DitherTask {
     let shared: DitherShared = Arc::new(Mutex::new((None, None)));
     let bg = Arc::clone(&shared);
     std::thread::spawn(move || {
         let res = (|| -> Result<IndexedFrame, String> {
-            let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
-            let rgba = if rgba_input.len() == expected_rgba {
-                rgba_input
-            } else {
-                synthetic_panel_rgba(panel_w, panel_h)
-            };
-            let algorithm = algorithm_name
+            let algorithm = input
+                .algorithm
                 .parse::<DitherAlgorithm>()
                 .unwrap_or(DitherAlgorithm::Burkes);
             let palette = DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?;
-            let rendered = dither_rgba(
-                panel_w,
-                panel_h,
-                &rgba,
-                &palette,
-                &RenderSettings {
-                    algorithm,
-                    ..RenderSettings::default()
-                },
-            )
-            .map_err(|e| e.to_string())?;
+            let contrast = if input.contrast.is_finite() && input.contrast > 0.0 {
+                input.contrast
+            } else {
+                1.0
+            };
+            let settings = RenderSettings {
+                algorithm,
+                contrast,
+                auto_contrast: input.auto_contrast,
+                ..RenderSettings::default()
+            };
+            let rendered = if !input.encoded_image.is_empty() {
+                let user_rotation = match input.rotation_deg % 360 {
+                    90 => Rotation::Deg90,
+                    180 => Rotation::Deg180,
+                    270 => Rotation::Deg270,
+                    _ => Rotation::Deg0,
+                };
+                let fit = input.fit_mode.parse::<FitMode>().unwrap_or(FitMode::Cover);
+                let transform = SourceTransform {
+                    device_rotation: Rotation::Deg0,
+                    user_rotation,
+                    fit,
+                    background_rgb: [255, 255, 255],
+                };
+                let (_norm, res) = dither_image_bytes(
+                    &input.encoded_image,
+                    panel_w,
+                    panel_h,
+                    transform,
+                    DecodeLimits::default(),
+                    &palette,
+                    &settings,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                res
+            } else {
+                let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
+                let rgba = if input.rgba.len() == expected_rgba {
+                    input.rgba
+                } else {
+                    synthetic_panel_rgba(panel_w, panel_h)
+                };
+                dither_rgba(panel_w, panel_h, &rgba, &palette, &settings)
+                    .map_err(|e| e.to_string())?
+            };
             Ok(IndexedFrame {
                 width: rendered.width,
                 height: rendered.height,
@@ -1196,7 +1243,20 @@ pub async fn ble_run_upload_session(
     let mut session_guard = BleSessionGuard::new(session_id, Arc::clone(&transport.active_conn_id));
     // Overlap photo dithering on a worker thread while BLE connect + ReadConfig run.
     let mut speculative_task = spec_dither.map(|(w, h, scheme)| {
-        spawn_dither_task(w, h, scheme, req.rgba.clone(), req.algorithm.clone())
+        spawn_dither_task(
+            w,
+            h,
+            scheme,
+            DitherInput {
+                rgba: req.rgba.clone(),
+                encoded_image: req.encoded_image.clone(),
+                rotation_deg: req.rotation_deg,
+                fit_mode: req.fit_mode.clone(),
+                contrast: req.contrast,
+                auto_contrast: req.auto_contrast,
+                algorithm: req.algorithm.clone(),
+            },
+        )
     });
     let mut clock = WallAsyncClock::new();
 
@@ -1357,8 +1417,15 @@ pub async fn ble_run_upload_session(
                     panel_w,
                     panel_h,
                     scheme,
-                    req.rgba.clone(),
-                    req.algorithm.clone(),
+                    DitherInput {
+                        rgba: req.rgba.clone(),
+                        encoded_image: req.encoded_image.clone(),
+                        rotation_deg: req.rotation_deg,
+                        fit_mode: req.fit_mode.clone(),
+                        contrast: req.contrast,
+                        auto_contrast: req.auto_contrast,
+                        algorithm: req.algorithm.clone(),
+                    },
                 )
             }
         };
@@ -1914,6 +1981,11 @@ mod tests {
                     height: 3,
                     color_scheme_wire: 0,
                     rgba: Vec::new(),
+                    encoded_image: Vec::new(),
+                    rotation_deg: 0,
+                    fit_mode: "cover".to_owned(),
+                    contrast: 1.0,
+                    auto_contrast: false,
                     algorithm: "ordered".to_owned(),
                     refresh_mode: "full".to_owned(),
                 },
@@ -1946,6 +2018,11 @@ mod tests {
                     height: 3,
                     color_scheme_wire: 0,
                     rgba: Vec::new(),
+                    encoded_image: Vec::new(),
+                    rotation_deg: 0,
+                    fit_mode: "cover".to_owned(),
+                    contrast: 1.0,
+                    auto_contrast: false,
                     algorithm: "ordered".to_owned(),
                     refresh_mode: "full".to_owned(),
                 },
@@ -2005,6 +2082,11 @@ mod tests {
                     height: 3,
                     color_scheme_wire: 0,
                     rgba: Vec::new(),
+                    encoded_image: Vec::new(),
+                    rotation_deg: 0,
+                    fit_mode: "cover".to_owned(),
+                    contrast: 1.0,
+                    auto_contrast: false,
                     algorithm: "ordered".to_owned(),
                     refresh_mode: "full".to_owned(),
                 },

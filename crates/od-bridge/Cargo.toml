@@ -12,7 +12,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 flutter_rust_bridge = "=2.13.0"
 od-host = { path = "../od-host", default-features = false }
 od-imaging = { path = "../od-imaging" }
-od-photo = { path = "../od-photo", default-features = false }
+od-photo = { path = "../od-photo", features = ["decode"] }
 od-proto = { path = "../od-proto" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

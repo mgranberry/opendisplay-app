@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
+import 'src/intake/image_intake.dart';
 import 'src/rust/api.dart' as frb;
 import 'src/theme/studio_theme.dart';
 import 'src/widgets/transfer_progress_card.dart';
@@ -16,10 +17,16 @@ void main() {
 }
 
 class OpenDisplayStudioApp extends StatelessWidget {
-  const OpenDisplayStudioApp({super.key, this.bridge, this.bleController});
+  const OpenDisplayStudioApp({
+    super.key,
+    this.bridge,
+    this.bleController,
+    this.intakeController,
+  });
 
   final StudioBridge? bridge;
   final BleBridgeController? bleController;
+  final ImageIntakeController? intakeController;
 
   @override
   Widget build(BuildContext context) {
@@ -27,16 +34,26 @@ class OpenDisplayStudioApp extends StatelessWidget {
       title: 'OpenDisplay Studio',
       debugShowCheckedModeBanner: false,
       theme: buildStudioTheme(),
-      home: StudioShellPage(bridge: bridge, bleController: bleController),
+      home: StudioShellPage(
+        bridge: bridge,
+        bleController: bleController,
+        intakeController: intakeController,
+      ),
     );
   }
 }
 
 class StudioShellPage extends StatefulWidget {
-  const StudioShellPage({super.key, this.bridge, this.bleController});
+  const StudioShellPage({
+    super.key,
+    this.bridge,
+    this.bleController,
+    this.intakeController,
+  });
 
   final StudioBridge? bridge;
   final BleBridgeController? bleController;
+  final ImageIntakeController? intakeController;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -46,9 +63,13 @@ class _StudioShellPageState extends State<StudioShellPage> {
   late final StudioUploadController _controller;
   late final BleBridgeController _ble;
   late final bool _ownsBle;
+  late final ImageIntakeController _intake;
+  late final bool _ownsIntake;
   String _bleAlgorithm = 'ordered';
   ui.Image? _decodedPreview;
   BigInt? _decodedGeneration;
+  ui.Image? _decodedBlePreview;
+  BigInt? _decodedBleGeneration;
 
   @override
   void initState() {
@@ -61,11 +82,57 @@ class _StudioShellPageState extends State<StudioShellPage> {
         widget.bleController ??
         BleBridgeController(driver: UniversalBlePlatformDriver());
     _ble.addListener(_onBleChanged);
+    _ownsIntake = widget.intakeController == null;
+    _intake =
+        widget.intakeController ??
+        ImageIntakeController(driver: AndroidImageIntakeDriver());
+    _intake.addListener(_onIntakeChanged);
     unawaited(_controller.initialize());
+    unawaited(_intake.initialize());
   }
 
   void _onBleChanged() {
+    final report = _ble.lastReport;
+    if (report != null && report.panelWidth > 0 && report.panelHeight > 0) {
+      _intake.setDisplayTarget(
+        width: report.panelWidth,
+        height: report.panelHeight,
+        colorSchemeWire: report.colorSchemeWire,
+      );
+    }
     if (mounted) setState(() {});
+  }
+
+  void _onIntakeChanged() {
+    if (!mounted) return;
+    final p = _intake.preview;
+    if (p != null) {
+      if (_decodedBleGeneration != p.generation) {
+        final gen = p.generation;
+        ui.decodeImageFromPixels(
+          p.previewRgba,
+          p.width,
+          p.height,
+          ui.PixelFormat.rgba8888,
+          (img) {
+            if (!mounted || gen != _intake.previewGeneration) {
+              img.dispose();
+              return;
+            }
+            _decodedBlePreview?.dispose();
+            setState(() {
+              _decodedBlePreview = img;
+              _decodedBleGeneration = gen;
+            });
+          },
+        );
+      }
+    } else if (_decodedBlePreview != null) {
+      _decodedBlePreview?.dispose();
+      _decodedBlePreview = null;
+      _decodedBleGeneration = null;
+    }
+    setState(() {});
   }
 
   void _onControllerChanged() {
@@ -113,8 +180,14 @@ class _StudioShellPageState extends State<StudioShellPage> {
     if (_ownsBle) {
       _ble.dispose();
     }
+    _intake.removeListener(_onIntakeChanged);
+    if (_ownsIntake) {
+      _intake.dispose();
+    }
     _decodedPreview?.dispose();
     _decodedPreview = null;
+    _decodedBlePreview?.dispose();
+    _decodedBlePreview = null;
     super.dispose();
   }
 
@@ -264,6 +337,8 @@ class _StudioShellPageState extends State<StudioShellPage> {
           ),
         ),
         const SizedBox(height: 12),
+        _buildIntakeCard(),
+        const SizedBox(height: 12),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -275,20 +350,21 @@ class _StudioShellPageState extends State<StudioShellPage> {
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
                 ),
                 const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final alg in const ['ordered', 'burkes', 'dizzy', 'none'])
-                      ChoiceChip(
-                        label: Text(alg),
-                        selected: _bleAlgorithm == alg,
-                        onSelected: _ble.isUploading
-                            ? null
-                            : (_) => setState(() => _bleAlgorithm = alg),
-                      ),
-                  ],
-                ),
+                if (_intake.selectedBytes == null)
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final alg in const ['ordered', 'burkes', 'dizzy', 'none'])
+                        ChoiceChip(
+                          label: Text(alg),
+                          selected: _bleAlgorithm == alg,
+                          onSelected: _ble.isUploading
+                              ? null
+                              : (_) => setState(() => _bleAlgorithm = alg),
+                        ),
+                    ],
+                  ),
                 const SizedBox(height: 10),
                 Wrap(
                   spacing: 8,
@@ -297,10 +373,12 @@ class _StudioShellPageState extends State<StudioShellPage> {
                     FilledButton(
                       onPressed: selected == null || _ble.isUploading
                           ? null
-                          : () => unawaited(
-                              _ble.sendTestPattern(algorithm: _bleAlgorithm),
-                            ),
-                      child: const Text('Send Test Pattern'),
+                          : () => _sendToSelectedTag(),
+                      child: Text(
+                        _intake.selectedBytes != null
+                            ? 'Send Photo'
+                            : 'Send Test Pattern',
+                      ),
                     ),
                     OutlinedButton(
                       onPressed: _ble.isUploading
@@ -311,9 +389,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
                     OutlinedButton(
                       onPressed: selected == null || _ble.isUploading
                           ? null
-                          : () => unawaited(
-                              _ble.sendTestPattern(algorithm: _bleAlgorithm),
-                            ),
+                          : () => _sendToSelectedTag(),
                       child: const Text('Reconnect & Resend'),
                     ),
                   ],
@@ -329,6 +405,163 @@ class _StudioShellPageState extends State<StudioShellPage> {
           report: report,
         ),
       ],
+    );
+  }
+
+  void _sendToSelectedTag() {
+    final photo = _intake.selectedBytes;
+    if (photo != null) {
+      unawaited(
+        _ble.sendTestPattern(
+          algorithm: _intake.algorithm,
+          encodedImage: photo,
+          rotationDeg: _intake.rotationDeg,
+          fitMode: _intake.fitMode,
+          contrast: _intake.contrast,
+          autoContrast: _intake.autoContrast,
+        ),
+      );
+    } else {
+      unawaited(_ble.sendTestPattern(algorithm: _bleAlgorithm));
+    }
+  }
+
+  Widget _buildIntakeCard() {
+    final items = _intake.items;
+    final selected = _intake.selectedItem;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Photo Input (OD-51)',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                ),
+                if (items.isNotEmpty)
+                  TextButton(
+                    onPressed: () => unawaited(_intake.clear()),
+                    child: const Text('Clear'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => unawaited(_intake.pickSingle()),
+                  icon: const Icon(Icons.photo_library_outlined, size: 18),
+                  label: const Text('Pick Photo'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => unawaited(_intake.pickMultiple()),
+                  icon: const Icon(Icons.collections_outlined, size: 18),
+                  label: const Text('Pick Multiple'),
+                ),
+              ],
+            ),
+            if (_intake.intakeError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _intake.intakeError!,
+                style: const TextStyle(fontSize: 12, color: Colors.redAccent),
+              ),
+            ],
+            if (items.length > 1) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  IconButton(
+                    onPressed: _intake.selectedIndex > 0
+                        ? () => unawaited(
+                            _intake.selectIndex(_intake.selectedIndex - 1),
+                          )
+                        : null,
+                    icon: const Icon(Icons.chevron_left),
+                  ),
+                  Text(
+                    'Photo ${_intake.selectedIndex + 1} / ${items.length}'
+                    ' (${selected?.source.name ?? ""})',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  IconButton(
+                    onPressed: _intake.selectedIndex + 1 < items.length
+                        ? () => unawaited(
+                            _intake.selectIndex(_intake.selectedIndex + 1),
+                          )
+                        : null,
+                    icon: const Icon(Icons.chevron_right),
+                  ),
+                ],
+              ),
+            ],
+            if (_intake.selectedBytes != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                height: 180,
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: StudioColors.epaperSubstrate,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: StudioColors.hairline),
+                ),
+                alignment: Alignment.center,
+                child: _decodedBlePreview != null
+                    ? RawImage(
+                        image: _decodedBlePreview,
+                        fit: BoxFit.contain,
+                        filterQuality: FilterQuality.none,
+                      )
+                    : Text(
+                        _intake.previewError ??
+                            (_intake.previewBusy
+                                ? 'Decoding & dithering in Rust...'
+                                : 'Preparing preview...'),
+                        style: const TextStyle(color: StudioColors.mutedInk),
+                      ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ActionChip(
+                    avatar: const Icon(Icons.rotate_right, size: 16),
+                    label: Text('${_intake.rotationDeg}°'),
+                    onPressed: () => unawaited(_intake.rotateClockwise()),
+                  ),
+                  ChoiceChip(
+                    label: Text(_intake.fitMode),
+                    selected: true,
+                    onSelected: (_) => unawaited(
+                      _intake.setFitMode(
+                        _intake.fitMode == 'cover' ? 'contain' : 'cover',
+                      ),
+                    ),
+                  ),
+                  FilterChip(
+                    label: const Text('Auto contrast'),
+                    selected: _intake.autoContrast,
+                    onSelected: (v) => unawaited(_intake.setAutoContrast(v)),
+                  ),
+                  for (final alg in const ['dizzy', 'burkes', 'ordered', 'none'])
+                    ChoiceChip(
+                      label: Text(alg),
+                      selected: _intake.algorithm == alg,
+                      onSelected: (_) => unawaited(_intake.setAlgorithm(alg)),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 

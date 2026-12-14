@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `cancel_registry`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `JobGuard`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Allocate a fresh monotonic job identifier for Flutter upload requests.
 BigInt allocateJobId() => RustLib.instance.api.crateApiAllocateJobId();
@@ -27,6 +27,12 @@ List<BridgeDeviceInfo> listScriptedDevices() =>
 /// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
 Future<PreviewResponse> renderPreviewRgba({required PreviewRequest req}) =>
     RustLib.instance.api.crateApiRenderPreviewRgba(req: req);
+
+/// Decode encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`) under bounded limits,
+/// apply rotation + framing + OKLab tone adjustments, and dither in Rust (`OD-51`).
+Future<PreviewResponse> renderPreviewEncoded({
+  required EncodedPreviewRequest req,
+}) => RustLib.instance.api.crateApiRenderPreviewEncoded(req: req);
 
 /// Execute an upload against a scripted Rust device, streaming progress events and
 /// returning a terminal [`UploadSummary`]. Respects [`cancel_upload`].
@@ -186,6 +192,75 @@ class BridgeDeviceInfo {
           supportsCompression == other.supportsCompression &&
           supportsPartial == other.supportsPartial &&
           supportsFastRefresh == other.supportsFastRefresh;
+}
+
+/// Request to decode and dither encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`)
+/// in Rust under explicit dimension and allocation bounds (`OD-51`).
+class EncodedPreviewRequest {
+  final BigInt generation;
+  final int width;
+  final int height;
+  final Uint8List bytes;
+  final int colorSchemeWire;
+  final String? paletteName;
+  final String algorithm;
+  final int rotationDeg;
+  final String fitMode;
+  final double contrast;
+  final double exposure;
+  final double saturation;
+  final bool autoContrast;
+
+  const EncodedPreviewRequest({
+    required this.generation,
+    required this.width,
+    required this.height,
+    required this.bytes,
+    required this.colorSchemeWire,
+    this.paletteName,
+    required this.algorithm,
+    required this.rotationDeg,
+    required this.fitMode,
+    required this.contrast,
+    required this.exposure,
+    required this.saturation,
+    required this.autoContrast,
+  });
+
+  @override
+  int get hashCode =>
+      generation.hashCode ^
+      width.hashCode ^
+      height.hashCode ^
+      bytes.hashCode ^
+      colorSchemeWire.hashCode ^
+      paletteName.hashCode ^
+      algorithm.hashCode ^
+      rotationDeg.hashCode ^
+      fitMode.hashCode ^
+      contrast.hashCode ^
+      exposure.hashCode ^
+      saturation.hashCode ^
+      autoContrast.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EncodedPreviewRequest &&
+          runtimeType == other.runtimeType &&
+          generation == other.generation &&
+          width == other.width &&
+          height == other.height &&
+          bytes == other.bytes &&
+          colorSchemeWire == other.colorSchemeWire &&
+          paletteName == other.paletteName &&
+          algorithm == other.algorithm &&
+          rotationDeg == other.rotationDeg &&
+          fitMode == other.fitMode &&
+          contrast == other.contrast &&
+          exposure == other.exposure &&
+          saturation == other.saturation &&
+          autoContrast == other.autoContrast;
 }
 
 /// Request to render a live e-paper preview from an RGBA8888 buffer decoded by Flutter.
