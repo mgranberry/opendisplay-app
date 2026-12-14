@@ -162,19 +162,35 @@ fn short_chunks_and_session_handoff() {
 }
 
 #[test]
-fn valid_crc_does_not_hide_invalid_tlv() {
+fn valid_crc_preserves_future_reserved_bits_on_decode() {
     let mut data = blob(50);
-    data[7] = 0x80; // SystemConfig communication_modes has reserved high bits.
+    data[7] = 0x80; // SystemConfig communication_modes with future reserved bit.
     let crc = config_crc(&data[..data.len() - 2]).unwrap();
     let end = data.len();
     data[end - 2..].copy_from_slice(&crc.to_le_bytes());
     let (mut staging, mut slots) = ([0; 50], [ChunkSlot::default(); 1]);
     let mut reader = ConfigReader::new(&mut staging, &mut slots);
+    assert_eq!(reader.push(&chunk(&data, 0)), Ok(ReadProgress::Complete));
+    assert_eq!(reader.completed(), Some(data.as_slice()));
+}
+
+#[test]
+fn valid_crc_does_not_hide_invalid_tlv() {
+    const TOTAL: usize = 20;
+    let mut data = [0u8; TOTAL];
+    data[..3].copy_from_slice(&[TOTAL as u8, 0, 1]);
+    data[3..5].copy_from_slice(&[0, 0xb1]); // DisplayPanel: 13-byte head + tail.
+    data[5 + 12] = 1; // sleep_sequence_length = 1 with 0-byte tail.
+    let crc = config_crc(&data[..TOTAL - 2]).unwrap();
+    data[TOTAL - 2..].copy_from_slice(&crc.to_le_bytes());
+
+    let (mut staging, mut slots) = ([0; TOTAL], [ChunkSlot::default(); 1]);
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
     assert_eq!(
         reader.push(&chunk(&data, 0)),
-        Err(ReadError::Config(ConfigError::ReservedBits))
+        Err(ReadError::Config(ConfigError::InvalidBody))
     );
-    assert!(reader.completed().is_none());
+    assert_eq!(reader.completed(), None);
 }
 
 #[test]

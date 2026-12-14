@@ -33,3 +33,6 @@
 ## Task hygiene
 
 - Read task description fully.  The checkboxes may not cover everything.  When starting work on the task, not necessarily when reviewing, read the references listed in the task, understand the context, and take a moment to think and plan.  Validate that everything in the task has been accomplished.  Have any reviewers do the same.
+- **Fix classes, not symptoms**: grep and inspect every sibling parser, validator, encoder, and round-trip path for the same assumption before calling a fix or audit done.
+- **Never weaken a negative test or proof**: if a behavior change makes an old negative test or proof input valid, keep or replace that negative check with a genuinely invalid input so the rejection invariant stays proved, and add a separate positive check for the newly accepted case.
+- **Verify every edited proof and checkbox**: run every modified Kani harness and report its timing, and resolve every unchecked requirement or caveat in a task card before presenting it as complete.

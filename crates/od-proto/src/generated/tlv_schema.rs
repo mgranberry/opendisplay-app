@@ -47,7 +47,6 @@ impl<'a> SystemConfig<&'a [u8; 22]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 22] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -81,12 +80,16 @@ impl<B: Borrow<[u8; 22]>> SystemConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn ic_type(&self) -> u16 {
@@ -218,7 +221,6 @@ impl<'a> ManufacturerData<&'a [u8; 22]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 22] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -252,12 +254,16 @@ impl<B: Borrow<[u8; 22]>> ManufacturerData<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn manufacturer_id(&self) -> u16 {
@@ -421,7 +427,6 @@ impl<'a> PowerOption<&'a [u8; 30]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 30] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -457,12 +462,16 @@ impl<B: Borrow<[u8; 30]>> PowerOption<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn power_mode(&self) -> u8 {
@@ -720,7 +729,6 @@ impl<'a> DisplayConfig<&'a [u8; 46]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 46] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -756,12 +764,16 @@ impl<B: Borrow<[u8; 46]>> DisplayConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -1092,7 +1104,6 @@ impl<'a> LedConfig<&'a [u8; 22]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 22] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -1126,12 +1137,16 @@ impl<B: Borrow<[u8; 22]>> LedConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -1265,7 +1280,6 @@ impl<'a> SensorData<&'a [u8; 30]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 30] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -1295,12 +1309,16 @@ impl<B: Borrow<[u8; 30]>> SensorData<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -1433,7 +1451,6 @@ impl<'a> DataBus<&'a [u8; 30]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 30] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -1469,12 +1486,16 @@ impl<B: Borrow<[u8; 30]>> DataBus<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -1670,7 +1691,6 @@ impl<'a> BinaryInputs<&'a [u8; 30]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 30] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -1700,12 +1720,16 @@ impl<B: Borrow<[u8; 30]>> BinaryInputs<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -1925,7 +1949,6 @@ impl<'a> WifiConfig<&'a [u8; 160]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 160] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -1955,12 +1978,16 @@ impl<B: Borrow<[u8; 160]>> WifiConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn ssid(&self) -> &[u8; 32] {
@@ -2064,7 +2091,6 @@ impl<'a> SecurityConfig<&'a [u8; 64]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 64] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -2098,12 +2124,16 @@ impl<B: Borrow<[u8; 64]>> SecurityConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn encryption_enabled(&self) -> u8 {
@@ -2230,7 +2260,6 @@ impl<'a> TouchController<&'a [u8; 32]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 32] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -2264,12 +2293,16 @@ impl<B: Borrow<[u8; 32]>> TouchController<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -2438,7 +2471,6 @@ impl<'a> PassiveBuzzer<&'a [u8; 32]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 32] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -2472,12 +2504,16 @@ impl<B: Borrow<[u8; 32]>> PassiveBuzzer<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -2608,7 +2644,6 @@ impl<'a> NfcConfig<&'a [u8; 32]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 32] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -2642,12 +2677,16 @@ impl<B: Borrow<[u8; 32]>> NfcConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -2857,7 +2896,6 @@ impl<'a> FlashConfig<&'a [u8; 32]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 32] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -2891,12 +2929,16 @@ impl<B: Borrow<[u8; 32]>> FlashConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn instance_number(&self) -> u8 {
@@ -3097,7 +3139,6 @@ impl<'a> DataExtended<&'a [u8; 288]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 288] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -3127,12 +3168,16 @@ impl<B: Borrow<[u8; 288]>> DataExtended<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn manufacturer_name(&self) -> &[u8; 32] {
@@ -3284,7 +3329,6 @@ impl<'a> FindMyConfig<&'a [u8; 128]> {
     pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {
         let head: &'a [u8; 128] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;
         let packet = Self { head };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -3318,12 +3362,16 @@ impl<B: Borrow<[u8; 128]>> FindMyConfig<B> {
     }
 
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
-        self.validate_reserved_bits()?;
         let size = Self::HEAD_LEN;
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
         writer.write(self.as_bytes())?;
         Ok(size)
+    }
+
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+        self.validate_reserved_bits()?;
+        self.encode(output)
     }
 
     pub fn flags(&self) -> u8 {
@@ -3459,7 +3507,6 @@ impl<'a> DisplayMode<'a> {
         let head: &'a [u8; 37] = head.try_into().map_err(|_| ConfigError::InvalidBody)?;
         validate_tail(Self::ID, head, tail)?;
         let packet = Self { head, tail };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -3467,8 +3514,12 @@ impl<'a> DisplayMode<'a> {
         Ok(())
     }
 
-    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         self.validate_reserved_bits()?;
+        self.encode(output)
+    }
+
+    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         let size = Self::HEAD_LEN + self.tail.len();
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
@@ -3573,7 +3624,6 @@ impl<'a> DisplayLut<'a> {
         let head: &'a [u8; 4] = head.try_into().map_err(|_| ConfigError::InvalidBody)?;
         validate_tail(Self::ID, head, tail)?;
         let packet = Self { head, tail };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -3585,8 +3635,12 @@ impl<'a> DisplayLut<'a> {
         Ok(())
     }
 
-    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         self.validate_reserved_bits()?;
+        self.encode(output)
+    }
+
+    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         let size = Self::HEAD_LEN + self.tail.len();
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
@@ -3660,7 +3714,6 @@ impl<'a> DisplayCalibration<'a> {
         let head: &'a [u8; 4] = head.try_into().map_err(|_| ConfigError::InvalidBody)?;
         validate_tail(Self::ID, head, tail)?;
         let packet = Self { head, tail };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -3672,8 +3725,12 @@ impl<'a> DisplayCalibration<'a> {
         Ok(())
     }
 
-    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         self.validate_reserved_bits()?;
+        self.encode(output)
+    }
+
+    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         let size = Self::HEAD_LEN + self.tail.len();
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
@@ -3754,7 +3811,6 @@ impl<'a> DisplayPanel<'a> {
         let head: &'a [u8; 13] = head.try_into().map_err(|_| ConfigError::InvalidBody)?;
         validate_tail(Self::ID, head, tail)?;
         let packet = Self { head, tail };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -3766,8 +3822,12 @@ impl<'a> DisplayPanel<'a> {
         Ok(())
     }
 
-    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         self.validate_reserved_bits()?;
+        self.encode(output)
+    }
+
+    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         let size = Self::HEAD_LEN + self.tail.len();
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);
@@ -3853,7 +3913,6 @@ impl<'a> ActionTable<'a> {
         let tail = body;
         validate_tail(Self::ID, &[], tail)?;
         let packet = Self { tail };
-        packet.validate_reserved_bits()?;
         Ok(packet)
     }
 
@@ -3861,8 +3920,12 @@ impl<'a> ActionTable<'a> {
         Ok(())
     }
 
-    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
+    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         self.validate_reserved_bits()?;
+        self.encode(output)
+    }
+
+    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {
         let size = Self::HEAD_LEN + self.tail.len();
         let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;
         let mut writer = WireWriter::new(output);

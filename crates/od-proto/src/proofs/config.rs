@@ -69,11 +69,17 @@ fn proof_tlv_unused_bits_zero_and_roundtrip() {
     assert!((bytes[2]) == (flags & 0x07));
     assert!((SystemConfig::decode(&bytes)) == (Ok(packet)));
     bytes[2] |= 0x80;
-    assert!((SystemConfig::decode(&bytes)) == (Err(ConfigError::ReservedBits)));
+    let tolerated = SystemConfig::decode(&bytes).unwrap();
+    assert!((tolerated.as_bytes()[2]) == (bytes[2]));
+    assert!((tolerated.validate_reserved_bits()) == (Err(ConfigError::ReservedBits)));
+    let expected_byte = bytes[2];
+    assert!((tolerated.encode(&mut bytes)) == (Ok(SystemConfig::<()>::HEAD_LEN)));
+    assert!((bytes[2]) == (expected_byte));
+    assert!((tolerated.encode_strict(&mut bytes)) == (Err(ConfigError::ReservedBits)));
 }
 
 /// Prove a generated setter masks its field against an independently pinned
-/// wire mask, and its decoder rejects one independently selected reserved bit.
+/// wire mask, decode preserves reserved bits, and encode rejects them.
 macro_rules! packed_field_mask {
     ($proof:ident, $packet:ident, $setter:ident, $offset:literal, $mask:literal, $reserved:literal) => {
         #[kani::proof]
@@ -89,7 +95,13 @@ macro_rules! packed_field_mask {
             assert!(bytes[FIELD_OFFSET] == value & VALID_MASK);
             assert!(($packet::decode(&bytes)) == (Ok(packet)));
             bytes[FIELD_OFFSET] |= RESERVED_BIT;
-            assert!(($packet::decode(&bytes)) == (Err(ConfigError::ReservedBits)));
+            let tolerated = $packet::decode(&bytes).unwrap();
+            assert!(tolerated.as_bytes()[FIELD_OFFSET] == bytes[FIELD_OFFSET]);
+            assert!((tolerated.validate_reserved_bits()) == (Err(ConfigError::ReservedBits)));
+            let expected_byte = bytes[FIELD_OFFSET];
+            assert!((tolerated.encode(&mut bytes)) == (Ok($packet::<()>::HEAD_LEN)));
+            assert!(bytes[FIELD_OFFSET] == expected_byte);
+            assert!((tolerated.encode_strict(&mut bytes)) == (Err(ConfigError::ReservedBits)));
         }
     };
 }
@@ -220,17 +232,26 @@ fn proof_mask_display_lut_slot() {
     body[SLOT_OFFSET] = slot;
     body[2] = 0xff;
     body[3] = 0xff; // CRC-16/CCITT-FALSE of an empty LUT tail.
-    let decoded = DisplayLut::decode(&body);
+    let decoded = DisplayLut::decode(&body).unwrap();
+    let mut encoded = [0; DisplayLut::HEAD_LEN];
     if slot & !SLOT_MASK != 0 {
-        assert!(matches!(decoded, Err(ConfigError::ReservedBits)));
+        assert!(matches!(
+            decoded.validate_reserved_bits(),
+            Err(ConfigError::ReservedBits)
+        ));
+        assert!(decoded.encode(&mut encoded) == Ok(DisplayLut::HEAD_LEN));
+        assert!(encoded[SLOT_OFFSET] == slot);
+        assert!(matches!(
+            decoded.encode_strict(&mut encoded),
+            Err(ConfigError::ReservedBits)
+        ));
     } else {
-        let packet = decoded.unwrap();
-        let mut encoded = [0; DisplayLut::HEAD_LEN];
-        assert!(packet.encode(&mut encoded) == Ok(DisplayLut::HEAD_LEN));
+        assert!(decoded.encode(&mut encoded) == Ok(DisplayLut::HEAD_LEN));
         assert!(encoded[SLOT_OFFSET] == slot);
         body[SLOT_OFFSET] |= RESERVED_SLOT_BIT;
+        let tolerated = DisplayLut::decode(&body).unwrap();
         assert!(matches!(
-            DisplayLut::decode(&body),
+            tolerated.validate_reserved_bits(),
             Err(ConfigError::ReservedBits)
         ));
     }
@@ -254,17 +275,26 @@ fn proof_mask_display_calibration_flags() {
         0
     };
     let body_length = BASE_BODY_LEN + tail_length;
-    let decoded = DisplayCalibration::decode(&body[..body_length]);
+    let decoded = DisplayCalibration::decode(&body[..body_length]).unwrap();
+    let mut encoded = [0; DisplayCalibration::HEAD_LEN + 14];
     if flags & !FLAGS_MASK != 0 {
-        assert!(matches!(decoded, Err(ConfigError::ReservedBits)));
+        assert!(matches!(
+            decoded.validate_reserved_bits(),
+            Err(ConfigError::ReservedBits)
+        ));
+        assert!(decoded.encode(&mut encoded) == Ok(body_length));
+        assert!(encoded[FLAGS_OFFSET] == flags);
+        assert!(matches!(
+            decoded.encode_strict(&mut encoded),
+            Err(ConfigError::ReservedBits)
+        ));
     } else {
-        let packet = decoded.unwrap();
-        let mut encoded = [0; DisplayCalibration::HEAD_LEN + 14];
-        assert!(packet.encode(&mut encoded) == Ok(body_length));
+        assert!(decoded.encode(&mut encoded) == Ok(body_length));
         assert!(encoded[FLAGS_OFFSET] == flags);
         body[FLAGS_OFFSET] |= RESERVED_FLAG_BIT;
+        let tolerated = DisplayCalibration::decode(&body[..body_length]).unwrap();
         assert!(matches!(
-            DisplayCalibration::decode(&body[..body_length]),
+            tolerated.validate_reserved_bits(),
             Err(ConfigError::ReservedBits)
         ));
     }
@@ -280,17 +310,26 @@ fn proof_mask_display_panel_flags() {
     let mut body = [0; DisplayPanel::HEAD_LEN];
     body[FLAGS_OFFSET] = flags;
     body[SLEEP_SEQUENCE_LENGTH_OFFSET] = 0;
-    let decoded = DisplayPanel::decode(&body);
+    let decoded = DisplayPanel::decode(&body).unwrap();
+    let mut encoded = [0; DisplayPanel::HEAD_LEN];
     if flags & !FLAGS_MASK != 0 {
-        assert!(matches!(decoded, Err(ConfigError::ReservedBits)));
+        assert!(matches!(
+            decoded.validate_reserved_bits(),
+            Err(ConfigError::ReservedBits)
+        ));
+        assert!(decoded.encode(&mut encoded) == Ok(DisplayPanel::HEAD_LEN));
+        assert!(encoded[FLAGS_OFFSET] == flags);
+        assert!(matches!(
+            decoded.encode_strict(&mut encoded),
+            Err(ConfigError::ReservedBits)
+        ));
     } else {
-        let packet = decoded.unwrap();
-        let mut encoded = [0; DisplayPanel::HEAD_LEN];
-        assert!(packet.encode(&mut encoded) == Ok(DisplayPanel::HEAD_LEN));
+        assert!(decoded.encode(&mut encoded) == Ok(DisplayPanel::HEAD_LEN));
         assert!(encoded[FLAGS_OFFSET] == flags);
         body[FLAGS_OFFSET] |= RESERVED_FLAG_BIT;
+        let tolerated = DisplayPanel::decode(&body).unwrap();
         assert!(matches!(
-            DisplayPanel::decode(&body),
+            tolerated.validate_reserved_bits(),
             Err(ConfigError::ReservedBits)
         ));
     }

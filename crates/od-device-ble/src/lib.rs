@@ -146,17 +146,21 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
     let stack = trouble_host::new(controller, &mut resources).build();
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
-    let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+    let Ok(server) = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: config.name,
         appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
-    }))
-    .unwrap();
+    })) else {
+        return;
+    };
 
-    let device = RefCell::new(SharedDevice::<FRAME>::new(config.display).unwrap());
+    let Ok(shared_device) = SharedDevice::<FRAME>::new(config.display) else {
+        return;
+    };
+    let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         loop {
             let mut advertisement = [0; 31];
-            let advertisement_len = AdStructure::encode_slice(
+            let adv_with_name = AdStructure::encode_slice(
                 &[
                     AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
                     AdStructure::ManufacturerSpecificData {
@@ -166,8 +170,21 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
                     AdStructure::CompleteLocalName(config.name.as_bytes()),
                 ],
                 &mut advertisement,
-            )
-            .unwrap();
+            );
+            let advertisement_len = match adv_with_name {
+                Ok(len) => len,
+                Err(_) => AdStructure::encode_slice(
+                    &[
+                        AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+                        AdStructure::ManufacturerSpecificData {
+                            company_identifier: od_proto::identity::MANUFACTURER_ID,
+                            payload: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0],
+                        },
+                    ],
+                    &mut advertisement,
+                )
+                .unwrap_or(0),
+            };
             let mut scan_data = [0; 31];
             let scan_data_len = AdStructure::encode_slice(
                 &[AdStructure::CompleteServiceUuids16(&[
@@ -175,8 +192,8 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
                 ])],
                 &mut scan_data,
             )
-            .unwrap();
-            let advertiser = peripheral
+            .unwrap_or(0);
+            let Ok(advertiser) = peripheral
                 .advertise(
                     &Default::default(),
                     Advertisement::ConnectableScannableUndirected {
@@ -185,13 +202,18 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
                     },
                 )
                 .await
-                .unwrap();
-            let connection = advertiser
-                .accept()
-                .await
-                .unwrap()
-                .with_attribute_server(&server)
-                .unwrap();
+            else {
+                Timer::after(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok(pending_conn) = advertiser.accept().await else {
+                Timer::after(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok(connection) = pending_conn.with_attribute_server(&server) else {
+                Timer::after(Duration::from_millis(100)).await;
+                continue;
+            };
             serve_client::<_, FRAME>(
                 connection,
                 &server.display.command,

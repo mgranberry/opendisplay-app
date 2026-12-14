@@ -1636,7 +1636,7 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(32)]
-    fn proof_config_reader_invalid_known_tlv_no_publish() {
+    fn proof_config_reader_tolerates_future_reserved_bits() {
         const TOTAL: usize = 29;
         const FIRST_DATA_LEN: usize = TOTAL - 1;
         let mut config = [0; TOTAL];
@@ -1658,10 +1658,38 @@ mod proofs {
         let mut slots = [ChunkSlot::default(); 2];
         let mut reader = ConfigReader::new(&mut staging, &mut slots);
         assert!(reader.push(&first) == Ok(ReadProgress::Pending));
+        assert!(reader.push(&last) == Ok(ReadProgress::Complete));
+        assert!(reader.completed() == Some(&config[..]));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(32)]
+    fn proof_config_reader_invalid_known_tlv_no_publish() {
+        const TOTAL: usize = 20;
+        const FIRST_DATA_LEN: usize = TOTAL - 1;
+        let mut config = [0; TOTAL];
+        config[0] = TOTAL as u8;
+        config[2] = 1;
+        config[4] = 0xB1; // DisplayPanel has a 13-byte head plus variable sleep sequence.
+        config[5 + 12] = 1; // sleep_sequence_length = 1 with 0 tail bytes is genuinely invalid.
+        let crc = crate::config::config_crc(&config[..TOTAL - 2]).unwrap();
+        config[TOTAL - 2..].copy_from_slice(&crc.to_le_bytes());
+
+        let mut first = [0; 2 + 4 + FIRST_DATA_LEN];
+        first[0] = ACK;
+        first[1] = CONFIG_READ;
+        first[4] = TOTAL as u8;
+        first[6..].copy_from_slice(&config[..FIRST_DATA_LEN]);
+        let last = [ACK, CONFIG_READ, 1, 0, config[TOTAL - 1]];
+
+        let mut staging = [0; TOTAL];
+        let mut slots = [ChunkSlot::default(); 2];
+        let mut reader = ConfigReader::new(&mut staging, &mut slots);
+        assert!(reader.push(&first) == Ok(ReadProgress::Pending));
         assert!(
             reader.push(&last)
                 == Err(super::ReadError::Config(
-                    crate::config::ConfigError::ReservedBits
+                    crate::config::ConfigError::InvalidBody
                 ))
         );
         assert!(reader.completed().is_none());

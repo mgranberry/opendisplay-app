@@ -486,17 +486,7 @@ pub(crate) const fn display_mode_sequence_is_compressed(sequence_length: u16) ->
 }
 
 fn display_mode_tail_is_valid(sequence_length: u16, tail: &[u8]) -> bool {
-    const EXTENSION_VERSION: u8 = 1;
-    const RESERVED_MODE_FLAGS: u8 = 0xf8;
-
-    let Some(extension) = display_mode_extension(sequence_length, tail) else {
-        return false;
-    };
-    // Only version 1 defines a flags byte that this parser understands.
-    match extension {
-        [EXTENSION_VERSION, flags, ..] => flags & RESERVED_MODE_FLAGS == 0,
-        _ => true,
-    }
+    display_mode_extension(sequence_length, tail).is_some()
 }
 
 fn calibration_tail_is_valid(flags: u8, entry_count: u8, tail_len: usize) -> bool {
@@ -508,23 +498,21 @@ fn calibration_tail_is_valid(flags: u8, entry_count: u8, tail_len: usize) -> boo
         0
     };
     (1..=MAX_ENTRIES).contains(&entry_count)
-        && tail_len == usize::from(entry_count) * CALIBRATION_ENTRY_LEN + extra_len
+        && tail_len >= usize::from(entry_count) * CALIBRATION_ENTRY_LEN + extra_len
 }
 
 fn action_entries_are_valid(mut remaining: &[u8]) -> bool {
     const ENTRY_HEADER_LEN: usize = 6;
     const STEP_LEN: usize = 4;
     const MAX_STEPS: usize = 8;
-    const RESERVED_ENTRY_FLAGS: u8 = 0xfe;
 
     // Firmware ignores a trailing fragment shorter than an entry header.
-    while let [length, _, _, _, flags, steps, ..] = remaining {
+    while let [length, _, _, _, _flags, steps, ..] = remaining {
         let length = usize::from(*length);
         let steps = usize::from(*steps);
         if steps > MAX_STEPS
-            || length != ENTRY_HEADER_LEN + STEP_LEN * steps
+            || length < ENTRY_HEADER_LEN + STEP_LEN * steps
             || length > remaining.len()
-            || flags & RESERVED_ENTRY_FLAGS != 0
         {
             return false;
         }

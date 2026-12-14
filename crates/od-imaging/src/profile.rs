@@ -960,8 +960,9 @@ mod tests {
         reserved_flag_bytes[1] = 1;
         reserved_flag_bytes[2] = 0x10;
         reserved_flag_bytes[3] = 1;
+        let decoded_reserved = DisplayCalibration::decode(&reserved_flag_bytes).unwrap();
         assert_eq!(
-            DisplayCalibration::decode(&reserved_flag_bytes),
+            decoded_reserved.validate_reserved_bits(),
             Err(ConfigError::ReservedBits)
         );
 

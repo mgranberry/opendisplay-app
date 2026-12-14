@@ -13,6 +13,8 @@ pub const PIPE_PARTIAL_EXTENSION_LEN: usize = 12;
 const PARTIAL_PIXELS_PER_BYTE: u16 = 8;
 const PARTIAL_ALIGNMENT_MASK: u16 = PARTIAL_PIXELS_PER_BYTE - 1;
 const PARTIAL_PLANE_COUNT: u32 = 2;
+/// SEC2 claim-mode gate refusal (`opendisplay_protocol.h` SECTION 10: `[0xFF][cmd_lo][0xFD]`).
+const GATE_CLAIM_MODE_NACK: u8 = 0xFD;
 
 /// Partial-update rectangle and base ETag for `CMD_PIPE_WRITE_START`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub enum PipeStartNack {
     RectInvalid,
     NeedsMigration,
     PanelBusy,
+    ClaimMode,
     Other(u8),
 }
 
@@ -126,6 +129,7 @@ impl PipeStartNack {
             wire::OD_ERR_PIPE_START_RECT_INVALID => Self::RectInvalid,
             wire::OD_ERR_NEEDS_MIGRATION => Self::NeedsMigration,
             wire::OD_ERR_PANEL_BUSY => Self::PanelBusy,
+            other if other == GATE_CLAIM_MODE_NACK as u32 => Self::ClaimMode,
             other => Self::Other(other as u8),
         }
     }
@@ -140,6 +144,7 @@ impl PipeStartNack {
             Self::RectInvalid => wire::OD_ERR_PIPE_START_RECT_INVALID as u8,
             Self::NeedsMigration => wire::OD_ERR_NEEDS_MIGRATION as u8,
             Self::PanelBusy => wire::OD_ERR_PANEL_BUSY as u8,
+            Self::ClaimMode => GATE_CLAIM_MODE_NACK,
             Self::Other(code) => code,
         }
     }
@@ -154,6 +159,7 @@ impl PipeStartNack {
             | Self::UnknownFlag
             | Self::SizeMismatch
             | Self::RectInvalid
+            | Self::ClaimMode
             | Self::Other(_) => PipeDisposition::Terminal,
         }
     }

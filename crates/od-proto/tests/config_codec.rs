@@ -282,24 +282,114 @@ fn packed_bits_and_reserved_bytes() {
     assert_eq!(out[5], 0x97);
     assert_eq!(&out[..3], &[0x34, 0x12, 0b101]);
     bytes[2] |= 0x80;
-    assert_eq!(SystemConfig::decode(&bytes), Err(ConfigError::ReservedBits));
+    let decoded = SystemConfig::decode(&bytes).unwrap();
+    assert_eq!(decoded.as_bytes()[2], bytes[2]);
+    assert_eq!(
+        decoded.validate_reserved_bits(),
+        Err(ConfigError::ReservedBits)
+    );
+    assert_eq!(decoded.encode(&mut out), Ok(SystemConfig::<()>::HEAD_LEN));
+    assert_eq!(out[2], bytes[2]);
+    assert_eq!(
+        decoded.encode_strict(&mut out),
+        Err(ConfigError::ReservedBits)
+    );
+}
+
+#[test]
+fn forward_compatible_decode_preserves_future_reserved_bits_and_fields() {
+    use od_proto::config::{config_crc, FlexEnvelope};
+    use od_proto::generated::tlv_schema::PowerOption;
+
+    // SystemConfig with post-2.11 sleep_hold_pins=[5, 12] and sleep_hold_high=0x03
+    // in bytes 5..20, plus PowerOption with sleep_flags=0x01.
+    let mut sys_body = [0u8; SystemConfig::<()>::HEAD_LEN];
+    sys_body[0] = 3; // ESP32-C3
+    sys_body[2] = 1; // BLE
+    sys_body[5] = 5;
+    sys_body[6] = 12;
+    sys_body[13] = 0x03;
+
+    let mut pwr_body = [0u8; PowerOption::<()>::HEAD_LEN];
+    pwr_body[0] = 1;
+    pwr_body[7] = 0x01; // OD_SLEEP_FLAG_BUTTON_WAKE_DISABLE
+
+    let total = 3 + (2 + sys_body.len()) + (2 + pwr_body.len()) + 2;
+    let mut raw = [0u8; 64];
+    raw[2] = 1;
+    let mut pos = 3;
+    raw[pos] = 0;
+    raw[pos + 1] = SystemConfig::<()>::ID;
+    raw[pos + 2..pos + 2 + sys_body.len()].copy_from_slice(&sys_body);
+    pos += 2 + sys_body.len();
+    raw[pos] = 1;
+    raw[pos + 1] = PowerOption::<()>::ID;
+    raw[pos + 2..pos + 2 + pwr_body.len()].copy_from_slice(&pwr_body);
+    pos += 2 + pwr_body.len();
+    let crc = config_crc(&raw[..pos]).unwrap();
+    raw[pos..total].copy_from_slice(&crc.to_le_bytes());
+    raw[..2].copy_from_slice(&(total as u16).to_le_bytes());
+
+    let env = FlexEnvelope::parse_validated(&raw[..total]).unwrap();
+    let sys_decoded = env.tlvs().get::<SystemConfig>().unwrap().unwrap();
+    assert_eq!(sys_decoded.as_bytes()[5], 5);
+    assert_eq!(sys_decoded.as_bytes()[6], 12);
+    assert_eq!(sys_decoded.as_bytes()[13], 0x03);
+    let pwr_decoded = env.tlvs().get::<PowerOption>().unwrap().unwrap();
+    assert_eq!(pwr_decoded.as_bytes()[7], 0x01);
 }
 
 #[test]
 fn extended_reserved_bits_are_checked() {
-    use od_proto::generated::tlv_schema::{ActionTable, DisplayMode};
+    use od_proto::generated::tlv_schema::{ActionTable, DisplayCalibration, DisplayMode};
     let mut mode = [0u8; 39];
     mode[37] = 1;
     mode[38] = 0x80;
-    assert_eq!(DisplayMode::decode(&mode), Err(ConfigError::InvalidBody));
-    mode[37] = 2;
     assert!(DisplayMode::decode(&mode).is_ok());
     assert_eq!(
-        ActionTable::decode(&[6, 0, 0, 0, 2, 0]),
+        DisplayMode::decode(&mode[..36]),
         Err(ConfigError::InvalidBody)
     );
+    let mut truncated_seq = [0u8; 39];
+    truncated_seq[35] = 5;
+    assert_eq!(
+        DisplayMode::decode(&truncated_seq),
+        Err(ConfigError::InvalidBody)
+    );
+    mode[37] = 2;
+    assert!(DisplayMode::decode(&mode).is_ok());
+    assert!(ActionTable::decode(&[6, 0, 0, 0, 2, 0]).is_ok());
     assert!(ActionTable::decode(&[6, 0, 0, 0, 1, 0]).is_ok());
     assert!(ActionTable::decode(&[6, 0, 0, 0, 1, 0, 0xaa]).is_ok());
+    assert_eq!(
+        ActionTable::decode(&[6, 0, 0, 0, 0, 1]),
+        Err(ConfigError::InvalidBody)
+    );
+    assert_eq!(
+        ActionTable::decode(&[10, 0, 0, 0, 0, 1]),
+        Err(ConfigError::InvalidBody)
+    );
+
+    let mut cal = [0u8; 13];
+    cal[3] = 1; // 1 entry = 8 tail bytes + 1 trailing future byte.
+    assert!(DisplayCalibration::decode(&cal).is_ok());
+    cal[2] = 0x10; // Future calibration flag bit outside 0x0f.
+    let decoded_cal = DisplayCalibration::decode(&cal).unwrap();
+    assert_eq!(
+        decoded_cal.validate_reserved_bits(),
+        Err(ConfigError::ReservedBits)
+    );
+    let mut cal_out = [0u8; 13];
+    assert_eq!(decoded_cal.encode(&mut cal_out), Ok(13));
+    assert_eq!(cal_out[2], 0x10);
+    assert_eq!(
+        decoded_cal.encode_strict(&mut cal_out),
+        Err(ConfigError::ReservedBits)
+    );
+    assert_eq!(
+        DisplayCalibration::decode(&cal[..11]),
+        Err(ConfigError::InvalidBody)
+    );
 }
 
 // --- Flex builder, envelope and TLV view -------------------------------------
@@ -543,4 +633,14 @@ fn flex_builder_rejects_overflowing_encoded_length_before_writing() {
     }
     assert_eq!(storage, [0xa5; 64]);
     assert_eq!(MINIMUM_ENVELOPE_LEN + REMAINING_STORAGE_LEN, storage.len());
+}
+
+#[test]
+fn pipe_start_nack_claim_mode_roundtrips() {
+    use od_proto::pipe::{PipeDisposition, PipeStartNack};
+
+    let decoded = PipeStartNack::from_wire(0xFD);
+    assert_eq!(decoded, PipeStartNack::ClaimMode);
+    assert_eq!(decoded.to_wire(), 0xFD);
+    assert_eq!(decoded.disposition(), PipeDisposition::Terminal);
 }

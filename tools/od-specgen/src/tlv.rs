@@ -150,7 +150,6 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                      \x20   pub fn decode_ref(body: &'a [u8]) -> Result<Self, ConfigError> {{\n\
                      \x20       let head: &'a [u8; {offset}] = body.try_into().map_err(|_| ConfigError::InvalidBody)?;\n\
                      \x20       let packet = Self {{ head }};\n\
-                     \x20       packet.validate_reserved_bits()?;\n\
                      \x20       Ok(packet)\n\
                      \x20   }}\n\n\
                      \x20   pub const fn as_array(self) -> &'a [u8; {offset}] {{\n\
@@ -185,12 +184,15 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 writeln!(
                     out,
                     "\n    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {{\n\
-                     \x20       self.validate_reserved_bits()?;\n\
                      \x20       let size = {layout}::HEAD_LEN;\n\
                      \x20       let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;\n\
                      \x20       let mut writer = WireWriter::new(output);\n\
                      \x20       writer.write(self.as_bytes())?;\n\
                      \x20       Ok(size)\n\
+                     \x20   }}\n\
+                     \n    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {{\n\
+                     \x20       self.validate_reserved_bits()?;\n\
+                     \x20       self.encode(output)\n\
                      \x20   }}"
                 )?;
                 for (field, _, width, _, kind) in &members {
@@ -295,15 +297,20 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 }
                 writeln!(
                     out,
-                    "        packet.validate_reserved_bits()?;\n\
-                     \x20       Ok(packet)\n\
+                    "        Ok(packet)\n\
                      \x20   }}\n"
                 )?;
                 emit_validate_reserved(&mut out, "self.head", &layout, &masked_members)?;
                 writeln!(
                     out,
-                    "\n    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {{\n\
+                    "\n    pub fn encode_strict(&self, output: &mut [u8]) -> Result<usize, ConfigError> {{\n\
                      \x20       self.validate_reserved_bits()?;\n\
+                     \x20       self.encode(output)\n\
+                     \x20   }}"
+                )?;
+                writeln!(
+                    out,
+                    "\n    pub fn encode(&self, output: &mut [u8]) -> Result<usize, ConfigError> {{\n\
                      \x20       let size = Self::HEAD_LEN + self.tail.len();\n\
                      \x20       let output = output.get_mut(..size).ok_or(ConfigError::BufferTooShort)?;\n\
                      \x20       let mut writer = WireWriter::new(output);"

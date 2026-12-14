@@ -13462,3 +13462,234 @@ fn pipe_compressed_tail_probes_at_tail_flush_timeout_not_full_pto() {
         ResultLookup::Pending
     ));
 }
+
+#[test]
+fn coordinator_forward_compatible_config_and_ident_decode() {
+    use od_host::coordinator::types::JobResult;
+    use od_proto::config::encode_config;
+    use od_proto::generated::tlv_schema::{DisplayConfig, PowerOption, SystemConfig};
+
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+    let caller = CallerId::new("test-fwd");
+    let dev = coord
+        .ingest_discovery(DiscoveryObservation {
+            route_kind: ble_route("fwd-ble"),
+            route_caps: RouteCapabilities {
+                max_payload: 244,
+                write_mode: WriteMode::WithResponse,
+                supports_ordered_drain: true,
+                supports_encryption: false,
+                browser_caps: None,
+            },
+            display_name: None,
+            hardware_key: Some(HardwareKey::Serial("FWD-1".into())),
+            target_hint: None,
+            panel_hint: None,
+            payload: DiscoveryPayload::None,
+        })
+        .unwrap();
+
+    // 1. Build a config with post-2.11 SystemConfig sleep_hold_pins, PowerOption sleep_flags,
+    //    DisplayConfig with future reserved transmission_modes bits, and an unknown 0xFE extended TLV.
+    let mut pkts = [0u8; 160];
+    let mut pos = 0usize;
+
+    let mut sys = [0u8; SystemConfig::<()>::HEAD_LEN];
+    sys[0] = 3;
+    sys[2] = 1;
+    sys[5] = 5;
+    sys[6] = 12;
+    sys[13] = 0x03;
+    pkts[pos] = 0;
+    pkts[pos + 1] = SystemConfig::<()>::ID;
+    pkts[pos + 2..pos + 2 + sys.len()].copy_from_slice(&sys);
+    pos += 2 + sys.len();
+
+    let mut pwr = [0u8; PowerOption::<()>::HEAD_LEN];
+    pwr[0] = 1;
+    pwr[7] = 0x01;
+    pkts[pos] = 1;
+    pkts[pos + 1] = PowerOption::<()>::ID;
+    pkts[pos + 2..pos + 2 + pwr.len()].copy_from_slice(&pwr);
+    pos += 2 + pwr.len();
+
+    let mut disp = [0u8; DisplayConfig::<()>::HEAD_LEN];
+    disp[3..5].copy_from_slice(&800u16.to_le_bytes());
+    disp[5..7].copy_from_slice(&480u16.to_le_bytes());
+    disp[24] = 2;
+    disp[25] = 0;
+    disp[26] = 0x69; // future reserved bits 5..6 + Direct | StreamingDecompression
+    pkts[pos] = 2;
+    pkts[pos + 1] = DisplayConfig::<()>::ID;
+    pkts[pos + 2..pos + 2 + disp.len()].copy_from_slice(&disp);
+    pos += 2 + disp.len();
+
+    // Unknown extended TLV (0xFE, length 4)
+    pkts[pos] = 3;
+    pkts[pos + 1] = 0xFE;
+    pkts[pos + 2..pos + 4].copy_from_slice(&4u16.to_le_bytes());
+    pkts[pos + 4..pos + 8].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    pos += 8;
+
+    let mut flex = [0u8; 200];
+    let flex_len = encode_config(&pkts[..pos], &mut flex).unwrap();
+    let expected_raw = &flex[..flex_len];
+    assert!(flex_len > 94);
+
+    let j_cfg = coord
+        .submit_job(
+            1,
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::ReadConfig,
+        )
+        .unwrap();
+    let effects = coord.poll(1, &mut auth);
+    let (route_id, gen) = find_connect(&effects);
+    let handle = ConnectionHandle(1);
+    let wid = coord
+        .handle_event(
+            2,
+            CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                generation: gen,
+                handle,
+            },
+            &mut auth,
+        )
+        .into_iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Transmit { write_id, .. } => Some(write_id),
+            _ => None,
+        })
+        .expect("expected ReadConfig Transmit");
+    let _ = coord.handle_event(
+        3,
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle,
+            generation: gen,
+            write_id: wid,
+        },
+        &mut auth,
+    );
+
+    let mut chunk0 = vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
+    chunk0.extend_from_slice(&(flex_len as u16).to_le_bytes());
+    chunk0.extend_from_slice(&expected_raw[..94]);
+    let _ = coord.handle_event(
+        4,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen,
+            frame: chunk0,
+        },
+        &mut auth,
+    );
+    let mut chunk1 = vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 1, 0];
+    chunk1.extend_from_slice(&expected_raw[94..]);
+    let eff = coord.handle_event(
+        5,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen,
+            frame: chunk1,
+        },
+        &mut auth,
+    );
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        CoordinatorEffect::JobTerminal {
+            job_id,
+            outcome: TerminalOutcome::Completed(JobResult { steps, .. })
+        } if *job_id == j_cfg && steps.iter().any(|s| matches!(
+            s,
+            StepResult::ConfigRead { raw_config, .. } if raw_config.as_slice() == expected_raw
+        ))
+    )));
+
+    // 2. READ_IDENT with unknown target, future tail flags, and trailing extra bytes.
+    let j_id = coord
+        .submit_job(
+            6,
+            caller,
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::ReadIdent,
+        )
+        .unwrap();
+    let eff_id = coord.poll(6, &mut auth);
+    let wid_id = eff_id
+        .iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Transmit { write_id, .. } => Some(*write_id),
+            _ => None,
+        })
+        .expect("expected ReadIdent Transmit");
+    let _ = coord.handle_event(
+        7,
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle,
+            generation: gen,
+            write_id: wid_id,
+        },
+        &mut auth,
+    );
+    let ident_frame = vec![
+        wire::RESP_ACK as u8,
+        wire::CMD_READ_IDENT as u8,
+        15,   // newer protocol_minor
+        0x77, // unknown FirmwareTarget
+        1,    // 1 display
+        0x27,
+        0x00, // panel_ic_type
+        0x20,
+        0x03, // 800
+        0xe0,
+        0x01, // 480
+        0,    // mono
+        0xF8, // future tail flags
+        0x00,
+        0x10, // max_config = 4096
+        0x00,
+        0x00, // max_seq_steps
+        0x00, // escapes
+        2,
+        b'x',
+        b'4',
+        0xAA,
+        0xBB, // trailing extra bytes from newer firmware
+    ];
+    let eff_done = coord.handle_event(
+        8,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen,
+            frame: ident_frame,
+        },
+        &mut auth,
+    );
+    assert!(eff_done.iter().any(|e| matches!(
+        e,
+        CoordinatorEffect::JobTerminal {
+            job_id,
+            outcome: TerminalOutcome::Completed(JobResult { steps, .. })
+        } if *job_id == j_id && steps.iter().any(|s| matches!(
+            s,
+            StepResult::IdentRead {
+                target: FirmwareTarget::Unknown(0x77),
+                panel: Some((800, 480)),
+                ..
+            }
+        ))
+    )));
+}

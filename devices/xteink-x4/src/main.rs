@@ -19,8 +19,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let timer = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timer.timer0);
     esp_alloc::heap_allocator!(size: 128 * 1024);
-    let controller = od_esp32::ble::init_ble_controller(peripherals.BT).unwrap();
-    app::run(controller).await;
+    match od_esp32::ble::init_ble_controller(peripherals.BT) {
+        Ok(controller) => app::run(controller).await,
+        Err(err) => esp_println::println!("BLE controller init failed: {:?}", err),
+    }
     loop {
         core::hint::spin_loop();
     }
