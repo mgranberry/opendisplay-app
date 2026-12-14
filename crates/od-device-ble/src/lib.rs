@@ -2,10 +2,12 @@
 
 //! Shared Trouble BLE application for the named device targets.
 
+use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetDataLength};
+use bt_hci::controller::ControllerCmdSync;
 use core::cell::RefCell;
 use embassy_futures::join::join;
 use embassy_futures::select::{select, select3, Either, Either3};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{with_timeout, Duration, Instant, Timer};
 use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use od_device::{
     DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink,
@@ -199,6 +201,19 @@ pub fn encode_config_chunk(
     )
 }
 
+/// Controller capabilities required for link-speed tuning (`update_connection_params` + DLE).
+pub trait LinkController:
+    Controller + ControllerCmdSync<LeReadLocalSupportedFeatures> + ControllerCmdSync<LeSetDataLength>
+{
+}
+
+impl<T> LinkController for T where
+    T: Controller
+        + ControllerCmdSync<LeReadLocalSupportedFeatures>
+        + ControllerCmdSync<LeSetDataLength>
+{
+}
+
 /// Run the shared BLE peripheral application using a [`DeviceLogger`] and read-only config.
 pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
     controller: C,
@@ -206,15 +221,136 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
     logger: L,
 ) {
     let persistence = NoopConfigPersistence::new(config.config_blob);
-    run_with_sink::<FRAME, _, _, _>(controller, config, LoggingSink::new(logger), persistence)
-        .await;
+    run_with_sink_impl::<FRAME, _, _, _>(
+        controller,
+        config,
+        LoggingSink::new(logger),
+        persistence,
+        false,
+    )
+    .await;
 }
 
-/// Run the shared BLE peripheral application with a fallible async [`DisplaySink`]
-/// and persistent config/reboot handler.
+/// Run the shared BLE peripheral application with a fallible async [`DisplaySink`],
+/// persistent config/reboot handler, and fast BLE link tuning (7.5–15 ms interval + DLE).
 pub async fn run_with_sink<
     const FRAME: usize,
+    C: LinkController,
+    S: DisplaySink,
+    P: ConfigPersistence,
+>(
+    controller: C,
+    config: ApplicationConfiguration<'_>,
+    sink: S,
+    persistence: P,
+) {
+    run_with_sink_tuned::<FRAME, _, _, _>(controller, config, sink, persistence).await;
+}
+
+async fn run_with_sink_impl<
+    const FRAME: usize,
     C: Controller,
+    S: DisplaySink,
+    P: ConfigPersistence,
+>(
+    controller: C,
+    config: ApplicationConfiguration<'_>,
+    mut sink: S,
+    mut persistence: P,
+    _tune_link: bool,
+) {
+    let mut resources: HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS> =
+        HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources).build();
+    let mut runner = stack.runner();
+    let mut peripheral = stack.peripheral();
+    let Ok(server) = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+        name: config.name,
+        appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
+    })) else {
+        return;
+    };
+
+    let Ok(shared_device) = SharedDevice::<FRAME>::new(config.display) else {
+        return;
+    };
+    persistence.mark_healthy();
+    let device = RefCell::new(shared_device);
+    let _ = join(runner.run(), async {
+        loop {
+            let msd = build_msd_payload(persistence.reboot_flag());
+            let mut advertisement = [0; 31];
+            let adv_with_name = AdStructure::encode_slice(
+                &[
+                    AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+                    AdStructure::ManufacturerSpecificData {
+                        company_identifier: od_proto::identity::MANUFACTURER_ID,
+                        payload: &msd,
+                    },
+                    AdStructure::CompleteLocalName(config.name.as_bytes()),
+                ],
+                &mut advertisement,
+            );
+            let advertisement_len = match adv_with_name {
+                Ok(len) => len,
+                Err(_) => AdStructure::encode_slice(
+                    &[
+                        AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+                        AdStructure::ManufacturerSpecificData {
+                            company_identifier: od_proto::identity::MANUFACTURER_ID,
+                            payload: &msd,
+                        },
+                    ],
+                    &mut advertisement,
+                )
+                .unwrap_or(0),
+            };
+            let mut scan_data = [0; 31];
+            let scan_data_len = AdStructure::encode_slice(
+                &[AdStructure::CompleteServiceUuids16(&[
+                    OPENDISPLAY_BLE_SERVICE_UUID_16.to_le_bytes(),
+                ])],
+                &mut scan_data,
+            )
+            .unwrap_or(0);
+            let Ok(advertiser) = peripheral
+                .advertise(
+                    &Default::default(),
+                    Advertisement::ConnectableScannableUndirected {
+                        adv_data: &advertisement[..advertisement_len],
+                        scan_data: &scan_data[..scan_data_len],
+                    },
+                )
+                .await
+            else {
+                Timer::after(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok(pending_conn) = advertiser.accept().await else {
+                Timer::after(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok(connection) = pending_conn.with_attribute_server(&server) else {
+                Timer::after(Duration::from_millis(100)).await;
+                continue;
+            };
+            serve_client::<_, _, FRAME>(
+                connection,
+                &server.display.command,
+                config,
+                &device,
+                &mut sink,
+                &mut persistence,
+            )
+            .await;
+        }
+    })
+    .await;
+}
+
+async fn run_with_sink_tuned<
+    const FRAME: usize,
+    C: LinkController,
     S: DisplaySink,
     P: ConfigPersistence,
 >(
@@ -298,6 +434,26 @@ pub async fn run_with_sink<
                 Timer::after(Duration::from_millis(100)).await;
                 continue;
             };
+            let conn_params = RequestedConnParams {
+                min_connection_interval: Duration::from_micros(7500),
+                max_connection_interval: Duration::from_millis(15),
+                max_latency: 0,
+                min_event_length: Duration::from_millis(0),
+                max_event_length: Duration::from_millis(0),
+                supervision_timeout: Duration::from_secs(4),
+            };
+            let _ = with_timeout(
+                Duration::from_millis(300),
+                connection
+                    .raw()
+                    .update_connection_params(&stack, &conn_params),
+            )
+            .await;
+            let _ = with_timeout(
+                Duration::from_millis(300),
+                connection.raw().update_data_length(&stack, 251, 2120),
+            )
+            .await;
             serve_client::<_, _, FRAME>(
                 connection,
                 &server.display.command,

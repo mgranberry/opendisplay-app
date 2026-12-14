@@ -373,8 +373,8 @@ enum ActiveProtocol {
     Pipe,
 }
 
-const PIPE_MAX_WINDOW: u8 = 8;
-const PIPE_MAX_ACK_EVERY: u8 = 8;
+const PIPE_MAX_WINDOW: u8 = 16;
+const PIPE_MAX_ACK_EVERY: u8 = 4;
 
 /// Direct and Pipe image receiver state shared by all platform applications.
 pub struct DeviceCore<const CAPACITY: usize> {

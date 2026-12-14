@@ -5,10 +5,11 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+bt-hci = "0.10.1"
 od-device = { path = "../od-device" }
 od-proto = { path = "../od-proto" }
 embassy-futures = "0.1"
 embassy-time = "0.5"
 heapless = "0.9"
 static_cell = "2"
-trouble-host = { version = "=0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"] }
+trouble-host = { version = "=0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "connection-params-update"] }

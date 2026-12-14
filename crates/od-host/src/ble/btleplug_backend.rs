@@ -476,16 +476,7 @@ impl AsyncTransport for BtleplugTransport {
                                     })?
                                     .map_err(|e| format!("ble connect: {e}"))?;
                             }
-                            tokio::time::timeout(op_timeout, p.discover_services())
-                                .await
-                                .map_err(|_| {
-                                    format!(
-                                        "ble discover_services timed out after {lookup_timeout_ms}ms"
-                                    )
-                                })?
-                                .map_err(|e| format!("ble discover_services: {e}"))?;
-                            let chars = p.characteristics();
-                            let candidates: Vec<(Characteristic, BleCharacteristicCandidate)> =
+                            let extract_candidates = |chars: std::collections::BTreeSet<Characteristic>| -> Vec<(Characteristic, BleCharacteristicCandidate)> {
                                 chars
                                     .into_iter()
                                     .filter_map(|c| {
@@ -510,9 +501,23 @@ impl AsyncTransport for BtleplugTransport {
                                             },
                                         ))
                                     })
-                                    .collect();
-                            let cand_refs: Vec<BleCharacteristicCandidate> =
+                                    .collect()
+                            };
+                            let mut candidates = extract_candidates(p.characteristics());
+                            let mut cand_refs: Vec<BleCharacteristicCandidate> =
                                 candidates.iter().map(|(_, c)| *c).collect();
+                            if discover_opendisplay_characteristic(&cand_refs).is_err() {
+                                tokio::time::timeout(op_timeout, p.discover_services())
+                                    .await
+                                    .map_err(|_| {
+                                        format!(
+                                            "ble discover_services timed out after {lookup_timeout_ms}ms"
+                                        )
+                                    })?
+                                    .map_err(|e| format!("ble discover_services: {e}"))?;
+                                candidates = extract_candidates(p.characteristics());
+                                cand_refs = candidates.iter().map(|(_, c)| *c).collect();
+                            }
                             let disc = discover_opendisplay_characteristic(&cand_refs)
                                 .map_err(|e| e.to_string())?;
                             let target_char = candidates

@@ -193,7 +193,7 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     encode_config(&pkts[..pos], out)
 }
 
-pub async fn run<C: od_device_ble::Controller, S: DisplaySink>(
+pub async fn run<C: od_device_ble::LinkController, S: DisplaySink>(
     controller: C,
     sink: S,
     flash: Option<EspFlashRegion<'_>>,

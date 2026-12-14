@@ -798,6 +798,7 @@ dependencies = [
 name = "od-device-ble"
 version = "0.1.0"
 dependencies = [
+ "bt-hci",
  "embassy-futures",
  "embassy-time",
  "heapless",
