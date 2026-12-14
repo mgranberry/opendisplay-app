@@ -442,6 +442,7 @@ class BleBridgeController extends ChangeNotifier {
   Future<frb_ble.BleSessionReport?> sendTestPattern({
     String refreshMode = 'full',
     String algorithm = 'burkes',
+    int colorSchemeWire = 0xFF,
     Uint8List? encodedImage,
     int rotationDeg = 0,
     String fitMode = 'cover',
@@ -476,7 +477,9 @@ class BleBridgeController extends ChangeNotifier {
           fixtureName: null,
           width: knownSameTag ? _lastReport!.panelWidth : 0,
           height: knownSameTag ? _lastReport!.panelHeight : 0,
-          colorSchemeWire: knownSameTag ? _lastReport!.colorSchemeWire : 0,
+          colorSchemeWire: colorSchemeWire != 0xFF
+              ? colorSchemeWire
+              : (knownSameTag ? _lastReport!.colorSchemeWire : 0xFF),
           rgba: Uint8List(0),
           encodedImage: encodedImage ?? Uint8List(0),
           rotationDeg: rotationDeg,

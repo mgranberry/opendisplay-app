@@ -66,6 +66,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
   late final ImageIntakeController _intake;
   late final bool _ownsIntake;
   String _bleAlgorithm = 'ordered';
+  int _colorModeWire = 0xFF;
   ui.Image? _decodedPreview;
   BigInt? _decodedGeneration;
   ui.Image? _decodedBlePreview;
@@ -97,7 +98,9 @@ class _StudioShellPageState extends State<StudioShellPage> {
       _intake.setDisplayTarget(
         width: report.panelWidth,
         height: report.panelHeight,
-        colorSchemeWire: report.colorSchemeWire,
+        colorSchemeWire: _colorModeWire == 0xFF
+            ? report.colorSchemeWire
+            : _colorModeWire,
       );
     }
     if (mounted) setState(() {});
@@ -350,6 +353,36 @@ class _StudioShellPageState extends State<StudioShellPage> {
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
                 ),
                 const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final mode in const [
+                      (0xFF, 'Auto'),
+                      (0, 'Mono'),
+                      (5, 'Gray4'),
+                      (4, 'Spectra 6'),
+                    ])
+                      ChoiceChip(
+                        label: Text(mode.$2),
+                        selected: _colorModeWire == mode.$1,
+                        onSelected: _ble.isUploading
+                            ? null
+                            : (_) {
+                                setState(() => _colorModeWire = mode.$1);
+                                final report = _ble.lastReport;
+                                _intake.setDisplayTarget(
+                                  width: report?.panelWidth ?? 800,
+                                  height: report?.panelHeight ?? 480,
+                                  colorSchemeWire: mode.$1 == 0xFF
+                                      ? (report?.colorSchemeWire ?? 0)
+                                      : mode.$1,
+                                );
+                              },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
                 if (_intake.selectedBytes == null)
                   Wrap(
                     spacing: 8,
@@ -414,6 +447,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
       unawaited(
         _ble.sendTestPattern(
           algorithm: _intake.algorithm,
+          colorSchemeWire: _colorModeWire,
           encodedImage: photo,
           rotationDeg: _intake.rotationDeg,
           fitMode: _intake.fitMode,
@@ -422,7 +456,12 @@ class _StudioShellPageState extends State<StudioShellPage> {
         ),
       );
     } else {
-      unawaited(_ble.sendTestPattern(algorithm: _bleAlgorithm));
+      unawaited(
+        _ble.sendTestPattern(
+          algorithm: _bleAlgorithm,
+          colorSchemeWire: _colorModeWire,
+        ),
+      );
     }
   }
 

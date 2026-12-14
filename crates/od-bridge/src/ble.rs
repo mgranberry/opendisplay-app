@@ -1229,8 +1229,13 @@ pub async fn ble_run_upload_session(
         hub.emit_progress("connecting", 0.05, 0, 0);
         let spec = if req.fixture_name.is_none() {
             if req.width > 0 && req.height > 0 {
-                let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
-                    .unwrap_or(ColorScheme::Mono1Bpp);
+                let cached = hub.known_panels.get(&req.device_key).copied();
+                let scheme = if req.color_scheme_wire == 0xFF {
+                    cached.map(|c| c.2).unwrap_or(ColorScheme::Mono1Bpp)
+                } else {
+                    ColorScheme::from_display_config(req.color_scheme_wire)
+                        .unwrap_or(ColorScheme::Mono1Bpp)
+                };
                 Some((req.width, req.height, scheme))
             } else {
                 hub.known_panels.get(&req.device_key).copied()
@@ -1382,10 +1387,30 @@ pub async fn ble_run_upload_session(
         .ok_or_else(|| "probed device missing from coordinator".to_string())?;
     let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
     let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
-    let scheme = if snap.transfer_capabilities.is_1bpp {
-        ColorScheme::Mono1Bpp
+    let probed_scheme = snap
+        .drive_capabilities
+        .as_ref()
+        .and_then(|d| ColorScheme::from_display_config(d.color_scheme()))
+        .unwrap_or_else(|| {
+            if snap.transfer_capabilities.is_1bpp {
+                ColorScheme::Mono1Bpp
+            } else {
+                ColorScheme::from_display_config(req.color_scheme_wire)
+                    .unwrap_or(ColorScheme::Mono1Bpp)
+            }
+        });
+    let scheme = if req.color_scheme_wire == 0xFF {
+        probed_scheme
     } else {
-        ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(ColorScheme::Mono1Bpp)
+        ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme)
+    };
+    let resolved_drive_mode = if scheme != probed_scheme {
+        snap.drive_modes
+            .iter()
+            .find(|m| m.color_scheme == scheme as u8)
+            .map(|m| m.mode_index)
+    } else {
+        None
     };
     let (conn_id, att_mtu, max_write_value, max_write_nr_value) = transport.current_conn_limits();
 
@@ -1462,7 +1487,14 @@ pub async fn ble_run_upload_session(
         driver.run(),
         Some(async {
             let job = display
-                .submit(kind, &frame, UpdateOptions::default())
+                .submit(
+                    kind,
+                    &frame,
+                    UpdateOptions {
+                        drive_mode: resolved_drive_mode,
+                        ..UpdateOptions::default()
+                    },
+                )
                 .await?;
             loop {
                 if cancel_flag.load(Ordering::SeqCst) {
