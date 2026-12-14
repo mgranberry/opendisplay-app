@@ -1,3 +1,4 @@
+mod drive_presets;
 mod protocol_header;
 mod protocol_structs;
 mod tlv;
@@ -110,7 +111,15 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     let tlv_path = root.join(required_path(&paths, "tlv_schema_output")?);
     let schema_input = root.join(required_path(&paths, "tlv_schema_input")?);
     let tlv = tlv::generate(&fs::read_to_string(schema_input)?)?;
-    for (path, generated) in [(rust_path, rust), (quint_path, quint), (tlv_path, tlv)] {
+    let drive_presets_path = root.join(required_path(&paths, "drive_presets_output")?);
+    let drive_presets_input = root.join(required_path(&paths, "drive_presets_input")?);
+    let drive_presets = drive_presets::generate(&fs::read_to_string(drive_presets_input)?)?;
+    for (path, generated) in [
+        (rust_path, rust),
+        (quint_path, quint),
+        (tlv_path, tlv),
+        (drive_presets_path, drive_presets),
+    ] {
         write_or_check_artifact(&path, generated.as_bytes(), check)?;
     }
     Ok(())
@@ -259,6 +268,7 @@ fn check_input_hashes(
         required_path(paths, "protocol_header")?,
         required_path(paths, "protocol_structs_input")?,
         required_path(paths, "tlv_schema_input")?,
+        required_path(paths, "drive_presets_input")?,
     ];
     let mut entries = BTreeMap::new();
     for (line_number, line) in manifest.lines().enumerate() {

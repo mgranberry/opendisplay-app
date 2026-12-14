@@ -333,6 +333,7 @@ impl PipeUploadDriver {
                     route: TransferRoute::Pipe,
                     etag: new_etag,
                     is_partial: self.is_partial,
+                    retries: self.retries,
                 };
                 if self.transfer.data_writes_in_flight() > 0 {
                     self.pending_completion = Some(step_res);

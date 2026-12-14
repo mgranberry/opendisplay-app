@@ -119,6 +119,8 @@ pub struct TransferTimings {
     pub frames_rx: u32,
     pub bytes_rx: u32,
     pub sacks_tx: u32,
+    pub ooo_frames: u32,
+    pub dup_frames: u32,
     pub begin_frame_us: u64,
     pub ble_dispatch_us: u64,
     pub spi_write_us: u64,
@@ -1307,6 +1309,12 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                     timings.ble_dispatch_us.saturating_sub(timings.spi_write_us);
                                 if response_len > 2 && result.is_ack() {
                                     timings.sacks_tx = timings.sacks_tx.saturating_add(1);
+                                }
+                                if result.pipe_ooo {
+                                    timings.ooo_frames = timings.ooo_frames.saturating_add(1);
+                                }
+                                if result.pipe_dup {
+                                    timings.dup_frames = timings.dup_frames.saturating_add(1);
                                 }
                             }
                             refresh_pending = result.refresh_pending;

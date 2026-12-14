@@ -1053,6 +1053,7 @@ where
                 affected_bounds: None,
                 committed_etag: None,
                 unchanged: true,
+                retransmissions: 0,
             };
             self.push_event(UpdateEvent {
                 run_id,
@@ -1221,16 +1222,24 @@ where
             }
             ResultLookup::Completed(term) => match term {
                 TerminalOutcome::Completed(job_res) => {
-                    let committed_etag = job_res.steps.iter().rev().find_map(|step| match step {
-                        StepResult::ImageUploaded { etag, .. } => *etag,
-                        _ => None,
-                    });
+                    let (committed_etag, retransmissions) = job_res
+                        .steps
+                        .iter()
+                        .rev()
+                        .find_map(|step| match step {
+                            StepResult::ImageUploaded { etag, retries, .. } => {
+                                Some((*etag, *retries))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or((None, 0));
                     let outcome = UpdateOutcome {
                         run_id,
                         confirmed_kind: meta.kind,
                         affected_bounds: meta.affected_bounds,
                         committed_etag,
                         unchanged: false,
+                        retransmissions,
                     };
                     if outcome.committed_etag.is_some() {
                         if meta.kind == UpdateKind::Partial {

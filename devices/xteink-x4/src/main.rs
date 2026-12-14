@@ -18,7 +18,7 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_hal::tsens::{Config as TsensConfig, TemperatureSensor};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 use esp_rtos::sleep::DeepSleep;
-use od_device::epd::{Ssd1677Sink, WRITE_STAGE_LEN};
+use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{
     AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, IdleSleepTracker,
     PowerButtonAction, PowerLatchButton,
@@ -295,7 +295,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     );
     static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
     let epd_stage = EPD_STAGE.init([0u8; WRITE_STAGE_LEN]);
-    let epd_sink = Ssd1677Sink::new(epd_spi, epd_dc, epd_rst, epd_busy, epd_stage);
 
     let flash_region = match EspFlashRegion::new(peripherals.FLASH, CONFIG_FLASH_OFFSET) {
         Ok(region) => Some(region),
@@ -387,7 +386,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     }
                 }
             }
-            app::run(controller, epd_sink, flash_region).await;
+            app::run(controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, flash_region).await;
         }
         Err(err) => esp_println::println!("BLE controller init failed: {:?}", err),
     }

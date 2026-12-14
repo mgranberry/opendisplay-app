@@ -79,6 +79,7 @@ pub struct UpdateOutcome {
     pub affected_bounds: Option<PartialRect>,
     pub committed_etag: Option<u32>,
     pub unchanged: bool,
+    pub retransmissions: u32,
 }
 
 /// Lifecycle and progress event recorded for an update run.

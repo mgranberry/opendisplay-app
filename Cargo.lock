@@ -1125,9 +1125,14 @@ name = "od-host"
 version = "0.1.0"
 dependencies = [
  "btleplug",
+ "embassy-time",
+ "embedded-hal 1.0.0",
+ "embedded-hal-async",
+ "od-device",
  "od-imaging",
  "od-photo",
  "od-proto",
+ "serde_json",
  "sha2",
  "tokio",
  "zlib-rs",
@@ -1163,6 +1168,7 @@ version = "0.1.0"
 name = "od-specgen"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "serde_yaml",
  "sha2",
 ]

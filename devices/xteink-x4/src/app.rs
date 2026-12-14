@@ -1,9 +1,11 @@
 use od_device::config::DevicePowerConfig;
+use od_device::flex_epd::FlexDisplaySink;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{
     BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN,
 };
-use od_device::{DisplayConfiguration, DisplaySink};
+use od_device::DisplayConfiguration;
+use static_cell::StaticCell;
 use od_device_ble::{
     ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
 };
@@ -18,7 +20,12 @@ use od_proto::identity::FirmwareTarget;
 const X4_PANEL_IC_TYPE: u16 = 0x0027;
 const X4_WIDTH: u16 = 800;
 const X4_HEIGHT: u16 = 480;
-const FRAME_CAPACITY: usize = 48_000;
+const FRAME_CAPACITY: usize = 96_000;
+const X4_COLOR_SCHEME: u8 = if cfg!(feature = "gray4") {
+    wire::ColorScheme::Gray4 as u8
+} else {
+    wire::ColorScheme::Mono as u8
+};
 
 const PIN_NONE: u8 = 0xFF;
 const PIN_BATTERY_ADC: u8 = 0;
@@ -48,7 +55,7 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
 const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     width: X4_WIDTH,
     height: X4_HEIGHT,
-    color_scheme: wire::ColorScheme::Mono as u8,
+    color_scheme: X4_COLOR_SCHEME,
     supports_partial: true,
 };
 
@@ -212,7 +219,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
         esp_println::println!(
-            "xfer ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} sacks={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us refresh={}us idle={}us",
+            "xfer ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} sacks={} ooo={} dup={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us refresh={}us idle={}us",
             t.completed,
             t.start_conn_interval_us,
             t.conn_interval_us,
@@ -222,6 +229,8 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             t.frames_rx,
             t.bytes_rx,
             t.sacks_tx,
+            t.ooo_frames,
+            t.dup_frames,
             t.begin_frame_us,
             t.ble_dispatch_us,
             t.inflate_and_proto_us,
@@ -255,8 +264,16 @@ fn push_packet(buf: &mut [u8], pos: &mut usize, id: u8, body: &[u8]) {
     *pos += 2 + body.len();
 }
 
-fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
-    let mut pkts = [0u8; 200];
+fn push_extended_packet(buf: &mut [u8], pos: &mut usize, num: u8, id: u8, body: &[u8]) {
+    buf[*pos] = num;
+    buf[*pos + 1] = id;
+    buf[*pos + 2..*pos + 4].copy_from_slice(&(body.len() as u16).to_le_bytes());
+    buf[*pos + 4..*pos + 4 + body.len()].copy_from_slice(body);
+    *pos += 4 + body.len();
+}
+
+fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
+    let mut pkts = [0u8; 1100];
     let mut pos = 0usize;
 
     let mut sys = SystemConfig::zeroed();
@@ -304,7 +321,7 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     disp.set_data_pin(PIN_SPI_MOSI);
     disp.set_clk_pin(PIN_SPI_CLK);
     disp.set_partial_update_support(wire::PartialUpdateSupport::Supported as u8);
-    disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+    disp.set_color_scheme(X4_COLOR_SCHEME);
     disp.set_transmission_modes(
         (wire::OD_TRANSMISSION_MODE_DIRECT_WRITE
             | wire::OD_TRANSMISSION_MODE_PIPE_WRITE
@@ -329,23 +346,37 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     bin.set_pullups(0x01);
     push_packet(&mut pkts, &mut pos, BinaryInputs::<()>::ID, bin.as_bytes());
 
+    for pkt in od_device::generated::drive_presets::EP426_800X480.packets {
+        push_extended_packet(&mut pkts, &mut pos, pkt.number, pkt.id, pkt.body);
+    }
+
     encode_config(&pkts[..pos], out)
 }
 
 pub fn build_default_power_config() -> DevicePowerConfig {
-    let mut default_buf = [0u8; 256];
+    let mut default_buf = [0u8; 1280];
     match build_x4_config(&mut default_buf) {
         Ok(len) => DevicePowerConfig::from_blob(&default_buf[..len]),
         Err(_) => DevicePowerConfig::default(),
     }
 }
 
-pub async fn run<C: od_device_ble::LinkController, S: DisplaySink>(
+pub async fn run<C, SPI, DC, RST, BUSY, P>(
     controller: C,
-    sink: S,
+    spi: SPI,
+    dc: DC,
+    rst: RST,
+    busy: BUSY,
+    stage: &'static mut [u8],
     flash: Option<EspFlashRegion<'_>>,
-) {
-    let mut default_buf = [0u8; 256];
+) where
+    C: od_device_ble::LinkController,
+    SPI: embedded_hal_async::spi::SpiDevice,
+    DC: embedded_hal::digital::OutputPin<Error = P>,
+    RST: embedded_hal::digital::OutputPin<Error = P>,
+    BUSY: embedded_hal::digital::InputPin<Error = P> + embedded_hal_async::digital::Wait,
+{
+    let mut default_buf = [0u8; 1280];
     let default_len = match build_x4_config(&mut default_buf) {
         Ok(len) => len,
         Err(err) => {
@@ -363,9 +394,28 @@ pub async fn run<C: od_device_ble::LinkController, S: DisplaySink>(
         config_blob: default_blob,
     };
 
+    static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
+    let active_storage = ACTIVE_FLEX_CONFIG.init([0u8; MAX_PERSISTED_CONFIG_LEN]);
+
     match flash {
         Some(region) => {
             let persistence = X4ConfigPersistence::boot(region, default_blob);
+            let active_len = persistence.current_config().len();
+            active_storage[..active_len].copy_from_slice(persistence.current_config());
+            esp_println::println!(
+                "flex config active_len={} default_len={} parse_ok={}",
+                active_len,
+                default_len,
+                od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok()
+            );
+            let sink = FlexDisplaySink::new(
+                spi,
+                dc,
+                rst,
+                busy,
+                stage,
+                &active_storage[..active_len],
+            );
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,
                 app_cfg,
@@ -375,6 +425,15 @@ pub async fn run<C: od_device_ble::LinkController, S: DisplaySink>(
             .await;
         }
         None => {
+            active_storage[..default_len].copy_from_slice(default_blob);
+            let sink = FlexDisplaySink::new(
+                spi,
+                dc,
+                rst,
+                busy,
+                stage,
+                &active_storage[..default_len],
+            );
             let persistence = NoopConfigPersistence::new(default_blob);
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,

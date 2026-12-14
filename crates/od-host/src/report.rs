@@ -208,6 +208,7 @@ pub struct UploadAttemptReport {
     pub raw_bytes: usize,
     pub encoded_bytes: usize,
     pub image_writes: usize,
+    pub retransmissions: u32,
     pub output_sha256: Option<String>,
     pub offsets_us: TimingOffsetsUs,
     pub durations_us: DerivedDurationsUs,
@@ -274,6 +275,7 @@ impl UploadAttemptReport {
             unchanged,
             affected_bounds,
             committed_etag,
+            retransmissions,
             error_code,
             error_message,
         ) = match result {
@@ -287,6 +289,7 @@ impl UploadAttemptReport {
                 out.unchanged,
                 out.affected_bounds,
                 out.committed_etag,
+                out.retransmissions,
                 None,
                 None,
             ),
@@ -298,6 +301,7 @@ impl UploadAttemptReport {
                     false,
                     None,
                     None,
+                    0,
                     Some(code.to_string()),
                     Some(err.to_string()),
                 )
@@ -327,6 +331,7 @@ impl UploadAttemptReport {
             raw_bytes,
             encoded_bytes: metrics.encoded_bytes,
             image_writes: metrics.image_writes,
+            retransmissions,
             output_sha256,
             offsets_us,
             durations_us,
@@ -371,6 +376,7 @@ impl UploadAttemptReport {
             raw_bytes: 0,
             encoded_bytes: 0,
             image_writes: 0,
+            retransmissions: 0,
             output_sha256: None,
             offsets_us,
             durations_us: offsets_us.derive_durations(),
@@ -419,6 +425,7 @@ impl UploadAttemptReport {
         let _ = write!(out, "\"raw_bytes\":{},", self.raw_bytes);
         let _ = write!(out, "\"encoded_bytes\":{},", self.encoded_bytes);
         let _ = write!(out, "\"image_writes\":{},", self.image_writes);
+        let _ = write!(out, "\"retransmissions\":{},", self.retransmissions);
         push_opt_str(&mut out, "output_sha256", self.output_sha256.as_deref());
         out.push(',');
         out.push_str("\"offsets_us\":{");
@@ -484,13 +491,14 @@ impl UploadAttemptReport {
     /// Formats a concise human-readable summary line for interactive CLI output.
     pub fn format_human_summary(&self) -> String {
         let mut s = format!(
-            "run={} device={} fixture={} mode={} outcome={} writes={} raw={}B encoded={}B",
+            "run={} device={} fixture={} mode={} outcome={} writes={} retx={} raw={}B encoded={}B",
             self.run_id,
             self.device_id,
             self.fixture_id.as_deref().unwrap_or("-"),
             kind_str(self.requested_kind),
             self.outcome.as_str(),
             self.image_writes,
+            self.retransmissions,
             self.raw_bytes,
             self.encoded_bytes,
         );
@@ -595,5 +603,50 @@ fn push_opt_rect(out: &mut String, key: &str, rect: Option<PartialRect>) {
         None => {
             let _ = write!(out, "\"{key}\":null");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::UpdateRunId;
+
+    #[test]
+    fn report_includes_retransmissions_in_json_and_summary() {
+        let outcome = UpdateOutcome {
+            run_id: UpdateRunId(1),
+            confirmed_kind: UpdateKind::Full,
+            affected_bounds: None,
+            committed_etag: Some(0xdeadbeef),
+            unchanged: false,
+            retransmissions: 3,
+        };
+        let events = [UpdateEvent {
+            run_id: UpdateRunId(1),
+            offset_us: 12_000,
+            fixture_id: Some("gray4".into()),
+            kind: UpdateEventKind::Completed(outcome),
+        }];
+        let report = UploadAttemptReport::from_update_result(
+            "od-cli",
+            TransportBackend::Ble,
+            ClockKind::Hardware,
+            "dev-1",
+            Some("gray4".into()),
+            None,
+            UpdateKind::Full,
+            100,
+            &Ok(outcome),
+            &events,
+            &TransportMetrics {
+                image_writes: 10,
+                encoded_bytes: 50,
+                ..TransportMetrics::default()
+            },
+        );
+        let json = report.to_json_line();
+        assert!(json.contains("\"image_writes\":10,\"retransmissions\":3,"));
+        let summary = report.format_human_summary();
+        assert!(summary.contains("writes=10 retx=3 "));
     }
 }

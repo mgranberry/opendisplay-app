@@ -184,6 +184,7 @@ impl DirectCore {
                             route,
                             etag: new_etag,
                             is_partial: core.is_partial,
+                            retries: 0,
                         }),
                         true,
                     )

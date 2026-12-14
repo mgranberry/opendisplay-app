@@ -473,6 +473,7 @@ pub enum StepResult {
         route: TransferRoute,
         etag: Option<u32>,
         is_partial: bool,
+        retries: u32,
     },
     Reconciled {
         capabilities: Option<DriveModeCapabilities>,

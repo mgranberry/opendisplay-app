@@ -10,6 +10,9 @@ extern crate alloc;
 pub mod config;
 #[cfg(feature = "epd")]
 pub mod epd;
+#[cfg(feature = "epd")]
+pub mod flex_epd;
+pub mod generated;
 pub mod power;
 pub mod storage;
 
@@ -78,12 +81,28 @@ impl From<PipeRefreshMode> for RefreshMode {
 }
 
 impl DisplayConfiguration {
-    fn mono_frame_len(self) -> Option<usize> {
-        if self.width == 0 || self.height == 0 || self.color_scheme != wire::ColorScheme::Mono as u8
-        {
+    /// Expected packed frame length in bytes for the configured `width`, `height`, and `color_scheme`.
+    pub fn frame_len(self) -> Option<usize> {
+        if self.width == 0 || self.height == 0 {
             return None;
         }
-        usize::from(self.width.div_ceil(8)).checked_mul(usize::from(self.height))
+        let scheme = wire::ColorScheme::from_wire(u32::from(self.color_scheme))?;
+        let (bits_per_cell, planes): (usize, usize) = match scheme {
+            wire::ColorScheme::Mono => (1, 1),
+            wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4 => (1, 2),
+            wire::ColorScheme::Bwry => (2, 1),
+            wire::ColorScheme::Bwgbry
+            | wire::ColorScheme::Gray16
+            | wire::ColorScheme::SevenColor => (4, 1),
+            _ => return None,
+        };
+        let row_bytes = usize::from(self.width)
+            .checked_mul(bits_per_cell)?
+            .checked_add(7)?
+            / 8;
+        row_bytes
+            .checked_mul(usize::from(self.height))?
+            .checked_mul(planes)
     }
 }
 
@@ -114,6 +133,8 @@ pub struct DeviceReply {
     pub image_complete: bool,
     /// Offset of accepted DATA within the packed frame.
     pub data_offset: Option<usize>,
+    pub pipe_ooo: bool,
+    pub pipe_dup: bool,
 }
 
 impl DeviceReply {
@@ -156,6 +177,8 @@ impl DeviceReply {
             abort_pending,
             image_complete,
             data_offset,
+            pipe_ooo: false,
+            pipe_dup: false,
         })
     }
 
@@ -543,12 +566,11 @@ pub struct DeviceCore<const CAPACITY: usize> {
 
 impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
     pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
-        let expected = display
-            .mono_frame_len()
-            .ok_or(DeviceError::UnsupportedDisplay)?;
+        let expected = display.frame_len().ok_or(DeviceError::UnsupportedDisplay)?;
         if expected > CAPACITY {
             return Err(DeviceError::FrameTooLarge);
         }
+        let is_1bpp = display.color_scheme == wire::ColorScheme::Mono as u8;
         let expected_u32 = u32::try_from(expected).map_err(|_| DeviceError::FrameTooLarge)?;
         let receiver = DirectReceiver::new(DirectReceiverConfig {
             panel_width: display.width,
@@ -556,7 +578,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             expected_frame_bytes: expected_u32,
             supports_compression: cfg!(any(feature = "bounded-inflate", feature = "zlib-rs")),
             supports_partial: display.supports_partial,
-            is_1bpp: true,
+            is_1bpp,
             initial_etag: None,
         })
         .map_err(|_| DeviceError::UnsupportedDisplay)?;
@@ -570,7 +592,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             supports_selective_repeat: false,
             supports_compression: cfg!(any(feature = "bounded-inflate", feature = "zlib-rs")),
             supports_partial: display.supports_partial,
-            is_1bpp: true,
+            is_1bpp,
             initial_etag: None,
         })
         .map_err(|_| DeviceError::UnsupportedDisplay)?;
@@ -682,6 +704,8 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             let mut partial_rect = None;
             let mut abort_pending = false;
             let mut data_offset = None;
+            let mut pipe_ooo = false;
+            let mut pipe_dup = false;
             match outcome.event {
                 PipeReceiveEvent::Started { .. } => {
                     self.active_protocol = ActiveProtocol::Pipe;
@@ -689,9 +713,16 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                     partial_rect = self.pipe_receiver.active_partial_rect();
                 }
                 PipeReceiveEvent::DataAccepted {
-                    delivered_bytes, ..
-                } if delivered_bytes > 0 => {
-                    data_offset = usize::try_from(delivered_bytes).ok();
+                    delivered_bytes,
+                    buffered_ooo,
+                    duplicate_or_stale,
+                    ..
+                } => {
+                    if delivered_bytes > 0 {
+                        data_offset = usize::try_from(delivered_bytes).ok();
+                    }
+                    pipe_ooo = buffered_ooo;
+                    pipe_dup = duplicate_or_stale;
                 }
                 PipeReceiveEvent::AutoCommitRefreshRequested => {
                     refresh_pending = true;
@@ -717,6 +748,8 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             )?;
             reply.partial_rect = partial_rect;
             reply.refresh_mode = refresh_mode;
+            reply.pipe_ooo = pipe_ooo;
+            reply.pipe_dup = pipe_dup;
             return Ok(reply);
         }
 
@@ -839,6 +872,8 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             let mut partial_rect = None;
             let mut abort_pending = false;
             let mut data_offset = None;
+            let mut pipe_ooo = false;
+            let mut pipe_dup = false;
             match outcome.event {
                 PipeReceiveEvent::Started { .. } => {
                     self.active_protocol = ActiveProtocol::Pipe;
@@ -846,9 +881,16 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                     partial_rect = self.pipe_receiver.active_partial_rect();
                 }
                 PipeReceiveEvent::DataAccepted {
-                    delivered_bytes, ..
-                } if delivered_bytes > 0 => {
-                    data_offset = usize::try_from(delivered_bytes).ok();
+                    delivered_bytes,
+                    buffered_ooo,
+                    duplicate_or_stale,
+                    ..
+                } => {
+                    if delivered_bytes > 0 {
+                        data_offset = usize::try_from(delivered_bytes).ok();
+                    }
+                    pipe_ooo = buffered_ooo;
+                    pipe_dup = duplicate_or_stale;
                 }
                 PipeReceiveEvent::AutoCommitRefreshRequested => {
                     refresh_pending = true;
@@ -874,6 +916,8 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             )?;
             reply.partial_rect = partial_rect;
             reply.refresh_mode = refresh_mode;
+            reply.pipe_ooo = pipe_ooo;
+            reply.pipe_dup = pipe_dup;
             return Ok(reply);
         }
 
@@ -1691,5 +1735,26 @@ mod tests {
         let p_end_reply = device.on_request(conn, &p_end).unwrap();
         assert!(p_end_reply.refresh_pending);
         assert_eq!(p_end_reply.refresh_mode, RefreshMode::Partial);
+    }
+
+    #[test]
+    fn display_configuration_frame_len_supports_mono_gray4_and_spectra6() {
+        let base = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        assert_eq!(base.frame_len(), Some(48_000));
+        let gray4 = DisplayConfiguration {
+            color_scheme: wire::ColorScheme::Gray4 as u8,
+            ..base
+        };
+        assert_eq!(gray4.frame_len(), Some(96_000));
+        let spectra6 = DisplayConfiguration {
+            color_scheme: wire::ColorScheme::Bwgbry as u8,
+            ..base
+        };
+        assert_eq!(spectra6.frame_len(), Some(192_000));
     }
 }

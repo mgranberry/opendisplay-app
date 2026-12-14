@@ -12,15 +12,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// and amortize DMA descriptor + CS setup overhead on ESP32 and nRF52.
 pub const WRITE_STAGE_LEN: usize = 4096;
 /// Chunks at or above 1 KiB (e.g. streaming gunzip output) bypass staging zero-copy.
-const DIRECT_WRITE_MIN_LEN: usize = 1024;
+pub(crate) const DIRECT_WRITE_MIN_LEN: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StagedWritePlan {
-    flush_staged_first: bool,
-    write_packed_direct: bool,
+pub(crate) struct StagedWritePlan {
+    pub(crate) flush_staged_first: bool,
+    pub(crate) write_packed_direct: bool,
 }
 
-fn plan_staged_write(
+pub(crate) fn plan_staged_write(
     stage_len: usize,
     stage_cap: usize,
     direct_min: usize,

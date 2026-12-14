@@ -1628,6 +1628,7 @@ version = "0.1.0"
 dependencies = [
  "bt-hci 0.10.1",
  "embassy-futures",
+ "embassy-sync 0.8.0",
  "embassy-time",
  "heapless",
  "od-device",
@@ -1644,6 +1645,8 @@ dependencies = [
  "embassy-executor",
  "embassy-sync 0.8.0",
  "embassy-time",
+ "embedded-hal 1.0.0",
+ "embedded-hal-async",
  "esp-alloc",
  "esp-backtrace",
  "esp-bootloader-esp-idf",
