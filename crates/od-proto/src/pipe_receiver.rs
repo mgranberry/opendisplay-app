@@ -198,6 +198,26 @@ impl PipeReceiver {
         self.written_bytes
     }
 
+    /// Returns `true` when frames have been accepted since the last SACK was emitted.
+    pub const fn has_pending_sack(&self) -> bool {
+        matches!(self.phase, PipeReceivePhase::Receiving) && self.frames_since_ack > 0
+    }
+
+    /// Emits a gratuitous SACK for unacknowledged accepted frames (e.g., on an idle
+    /// firmware timer when `ack_every > 1` leaves a short tail).
+    ///
+    /// Returns `Ok(0)` without mutating `out` if no frames are awaiting acknowledgement.
+    /// On `Err(PipeReceiveError::BufferTooShort)`, both `out` and `has_pending_sack()`
+    /// remain unchanged.
+    pub fn encode_idle_sack(&mut self, out: &mut [u8]) -> Result<usize, PipeReceiveError> {
+        if !self.has_pending_sack() {
+            return Ok(0);
+        }
+        let n = self.encode_sack(out)?;
+        self.frames_since_ack = 0;
+        Ok(n)
+    }
+
     pub const fn expected_bytes(&self) -> u32 {
         self.expected_bytes
     }

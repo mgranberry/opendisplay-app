@@ -3,9 +3,15 @@ name = "od-host"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+ble-btleplug = ["dep:btleplug", "dep:tokio"]
+
 [dependencies]
 od-proto = { path = "../od-proto" }
 od-imaging = { path = "../od-imaging" }
 zlib-rs = "=0.6.9"
 
 sha2 = "=0.10.9"
+btleplug = { version = "0.11", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"], optional = true }

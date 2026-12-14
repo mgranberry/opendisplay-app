@@ -1,8 +1,12 @@
 //! Workspace crate; implementation will follow the architecture roadmap.
 #![forbid(unsafe_code)]
 
+pub mod ble;
 pub mod coordinator;
+pub mod lan;
 pub mod raw_deflate;
+pub mod report;
+pub mod scripted;
 pub mod shadow;
 pub mod update;
 pub mod zlib;

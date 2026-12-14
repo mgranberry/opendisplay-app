@@ -52,6 +52,7 @@ pub(crate) struct PipeUploadDriver {
     new_etag: Option<u32>,
     deadlines: UploadDeadlines,
     ack_retry_timeout_ms: u64,
+    tail_flush_timeout_ms: u64,
     ack_retry_deadline_ms: Option<u64>,
 }
 
@@ -62,6 +63,7 @@ impl PipeUploadDriver {
         inactivity_timeout_ms: u64,
         refresh_timeout_ms: u64,
         ack_retry_timeout_ms: u64,
+        tail_flush_timeout_ms: u64,
         max_pending_notifications: usize,
         req_window: u8,
         req_ack_every: u8,
@@ -188,6 +190,7 @@ impl PipeUploadDriver {
             new_etag: spec.new_etag,
             deadlines: UploadDeadlines::new(now_ms, inactivity_timeout_ms, refresh_timeout_ms),
             ack_retry_timeout_ms,
+            tail_flush_timeout_ms,
             ack_retry_deadline_ms: None,
         })
     }
@@ -548,9 +551,24 @@ impl PipeUploadDriver {
 
     pub(crate) fn on_write_completed(&mut self, now_ms: u64, kind: WriteKind) -> DriverProgress {
         if let WriteKind::PipeData(index) = kind {
+            let tail_flush = !self.uncompressed_full_frame
+                && self
+                    .transfer
+                    .tail_probe_needed(self.offset >= self.compressed.len());
+            let retry_ms = if tail_flush {
+                self.tail_flush_timeout_ms
+            } else {
+                self.ack_retry_timeout_ms
+            };
+            let target_deadline = now_ms.saturating_add(retry_ms);
             if self.transfer.mark_data_write_completed(index) {
                 self.retry_eligible_at[(index.logical() as usize) % MAX_SACK_WINDOW] =
-                    Some(now_ms.saturating_add(self.ack_retry_timeout_ms));
+                    Some(target_deadline);
+            }
+            if tail_flush {
+                for d in self.retry_eligible_at.iter_mut().flatten() {
+                    *d = (*d).min(target_deadline);
+                }
             }
             self.recompute_ack_retry_deadline();
             if self.transfer.data_writes_in_flight() == 0 {

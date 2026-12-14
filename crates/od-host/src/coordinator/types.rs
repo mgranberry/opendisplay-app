@@ -83,6 +83,8 @@ pub struct CoordinatorConfig {
     pub recovery_timeout_ms: u64,
     pub cleanup_timeout_ms: u64,
     pub pipe_ack_retry_timeout_ms: u64,
+    /// Shorter PTO used for an explicit-END tail smaller than `effective_ack_every`.
+    pub pipe_tail_flush_timeout_ms: u64,
     pub max_pending_early_notifications: usize,
     pub max_compound_steps: usize,
     pub max_concurrent_pipe_writes: usize,
@@ -115,6 +117,7 @@ impl Default for CoordinatorConfig {
             recovery_timeout_ms: 30_000,
             cleanup_timeout_ms: 5_000,
             pipe_ack_retry_timeout_ms: 1_500,
+            pipe_tail_flush_timeout_ms: 250,
             max_pending_early_notifications: 16,
             max_compound_steps: 16,
             max_concurrent_pipe_writes: 4,

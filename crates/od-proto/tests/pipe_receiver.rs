@@ -1570,3 +1570,70 @@ fn partial_pipe_start_emits_specific_wire_nacks() {
     );
     assert_eq!(rx.phase(), PipeReceivePhase::Idle);
 }
+
+#[test]
+fn idle_sack_flushes_pending_tail_and_preserves_state_on_short_buffer() {
+    let mut rx = PipeReceiver::new(PipeReceiverConfig {
+        panel_width: 16,
+        panel_height: 8,
+        expected_frame_bytes: 16,
+        max_window: 8,
+        max_ack_every: 4,
+        max_frame: 244,
+        supports_selective_repeat: true,
+        supports_compression: true,
+        supports_partial: false,
+        is_1bpp: true,
+        initial_etag: None,
+    })
+    .unwrap();
+    let mut inflater = NoInflater;
+    let mut reorder = vec![0u8; 8 * 244];
+    let mut reply = [0u8; 16];
+
+    // Idle before START -> Ok(0), no mutation
+    let mut sentinel = [0xAAu8; 8];
+    assert!(!rx.has_pending_sack());
+    assert_eq!(rx.encode_idle_sack(&mut sentinel), Ok(0));
+    assert_eq!(sentinel, [0xAAu8; 8]);
+
+    // START uncompressed (proto=1, flags=0, window=8, ack_every=4, max_frame=244, total_size=16)
+    let start = [0x00, 0x80, 0x01, 0x00, 0x08, 0x04, 244, 0, 16, 0, 0, 0];
+    let out_start = rx
+        .handle_frame(&start, &mut inflater, &mut reorder, &mut reply, |_, _| {
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    assert_eq!(out_start.reply_len, 8);
+    assert!(!rx.has_pending_sack());
+
+    // Two DATA frames (< ack_every=4) -> no SACK emitted yet, but pending flag is true
+    for seq in [0u8, 1u8] {
+        let frame = [0x00, 0x81, seq, 0x11];
+        let o = rx
+            .handle_frame(&frame, &mut inflater, &mut reorder, &mut reply, |_, _| {
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(o.reply_len, 0);
+        assert!(rx.has_pending_sack());
+    }
+
+    // One-byte-short buffer (6 bytes) -> BufferTooShort, preserves sentinel and pending flag
+    let mut short_buf = [0xBBu8; 6];
+    assert_eq!(
+        rx.encode_idle_sack(&mut short_buf),
+        Err(od_proto::pipe_receiver::PipeReceiveError::BufferTooShort)
+    );
+    assert_eq!(short_buf, [0xBBu8; 6]);
+    assert!(rx.has_pending_sack());
+
+    // Exact 7-byte buffer -> emits SACK for highest=1, mask=0b01, clears pending flag
+    let mut exact_buf = [0u8; 7];
+    assert_eq!(rx.encode_idle_sack(&mut exact_buf), Ok(7));
+    assert_eq!(exact_buf, [0x00, 0x81, 0x01, 0x01, 0x00, 0x00, 0x00]);
+    assert!(!rx.has_pending_sack());
+
+    // Subsequent call returns Ok(0)
+    assert_eq!(rx.encode_idle_sack(&mut exact_buf), Ok(0));
+}

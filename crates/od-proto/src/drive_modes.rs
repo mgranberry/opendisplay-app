@@ -67,6 +67,7 @@ pub struct DriveModeCapabilities {
     supports_hold_code: bool,
     supports_partial_update: bool,
     is_1bpp: bool,
+    color_scheme: u8,
     width: u16,
     height: u16,
     /// Panel reports partial updates that still require a full-frame stream.
@@ -186,6 +187,9 @@ impl DriveModeCapabilities {
     pub const fn is_1bpp(&self) -> bool {
         self.is_1bpp
     }
+    pub const fn color_scheme(&self) -> u8 {
+        self.color_scheme
+    }
     pub const fn width(&self) -> u16 {
         self.width
     }
@@ -216,6 +220,7 @@ impl DriveModeCapabilities {
             supports_partial_update: partial_support != wire::PartialUpdateSupport::None,
             is_1bpp: wire::ColorScheme::try_from(u32::from(display.color_scheme())).ok()
                 == Some(wire::ColorScheme::Mono),
+            color_scheme: display.color_scheme(),
             width: display.pixel_width(),
             height: display.pixel_height(),
             partial_requires_full_frame: partial_support == wire::PartialUpdateSupport::FullFrame,

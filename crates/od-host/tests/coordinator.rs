@@ -13307,3 +13307,158 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
         ResultLookup::Completed(TerminalOutcome::Completed(_))
     ));
 }
+
+#[test]
+fn pipe_compressed_tail_probes_at_tail_flush_timeout_not_full_pto() {
+    let cfg = CoordinatorConfig {
+        pipe_req_window: 8,
+        pipe_req_ack_every: 4,
+        pipe_ack_retry_timeout_ms: 1_500,
+        pipe_tail_flush_timeout_ms: 250,
+        ..CoordinatorConfig::default()
+    };
+    let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let caller = CallerId::new("pipe-tail-flush");
+    let dev = coord
+        .ingest_discovery_at(
+            0,
+            DiscoveryObservation {
+                route_kind: lan_route("10.20.0.3"),
+                route_caps: RouteCapabilities::default(),
+                display_name: None,
+                hardware_key: Some(HardwareKey::Serial("HW-TAIL-FLUSH".into())),
+                target_hint: None,
+                panel_hint: Some((296, 128)),
+                payload: DiscoveryPayload::None,
+            },
+        )
+        .unwrap();
+    coord.set_transfer_capabilities(
+        dev,
+        TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: true,
+            supports_partial: false,
+            is_1bpp: true,
+        },
+    );
+
+    // Random-ish 256B payload compresses to > 20B so at max_frame=24 (20B payload) it spans >= 2 frames (< ack_every=4).
+    let payload: Vec<u8> = (0u8..=255)
+        .map(|i| i.wrapping_mul(73).wrapping_add(19))
+        .collect();
+    let job = coord
+        .submit_job(
+            0,
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::UploadImage(upload_spec(payload, true)),
+        )
+        .unwrap();
+    let eff = coord.poll(0, &mut auth);
+    let (rid, g1) = find_connect(&eff);
+    let h1 = ConnectionHandle(9903);
+    let eff = coord.handle_event(
+        1,
+        CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: rid,
+            handle: h1,
+            generation: g1,
+        },
+        &mut auth,
+    );
+    let w_start = eff
+        .iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Transmit { write_id, .. } => Some(*write_id),
+            _ => None,
+        })
+        .unwrap();
+    let _ = coord.handle_event(
+        2,
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            write_id: w_start,
+        },
+        &mut auth,
+    );
+
+    // Peer accepts window=8, ack_every=4, max_frame=200 (compressed ~260B -> 2 DATA frames, < ack_every=4).
+    let max_frame = 200u16;
+    let mut start_ack = vec![
+        wire::RESP_ACK as u8,
+        wire::CMD_PIPE_WRITE_START as u8,
+        0x01,
+        8,
+        4,
+    ];
+    start_ack.extend_from_slice(&max_frame.to_le_bytes());
+    start_ack.push(0x00);
+    let eff = coord.handle_event(
+        10,
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: g1,
+            frame: start_ack,
+        },
+        &mut auth,
+    );
+    let data_writes: Vec<_> = eff
+        .iter()
+        .filter_map(|e| match e {
+            CoordinatorEffect::Transmit {
+                write_id, frame, ..
+            } if frame.get(1) == Some(&(wire::CMD_PIPE_WRITE_DATA as u8)) => Some(*write_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        data_writes.len(),
+        2,
+        "expected 2 compressed DATA tail chunks"
+    );
+
+    for wid in data_writes {
+        let _ = coord.handle_event(
+            20,
+            CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: wid,
+            },
+            &mut auth,
+        );
+    }
+
+    // At 269ms (before 20 + 250 = 270ms), no tail probe yet.
+    let eff_early = coord.poll_timers(269);
+    assert!(
+        !eff_early
+            .iter()
+            .any(|e| matches!(e, CoordinatorEffect::Transmit { .. })),
+        "should not probe before tail_flush_timeout_ms"
+    );
+
+    // At 270ms (well before 20 + 1500 = 1520ms), tail probe fires!
+    let eff_tail = coord.poll_timers(270);
+    assert!(
+        eff_tail.iter().any(|e| matches!(
+            e,
+            CoordinatorEffect::Transmit { frame, .. }
+                if frame.get(1) == Some(&(wire::CMD_PIPE_WRITE_DATA as u8))
+        )),
+        "expected tail dup-probe at 250ms tail_flush_timeout_ms"
+    );
+    assert!(matches!(
+        coord.lookup_result(270, &caller, job),
+        ResultLookup::Pending
+    ));
+}
