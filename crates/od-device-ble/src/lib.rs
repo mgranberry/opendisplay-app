@@ -58,6 +58,8 @@ pub struct TransferTimings {
     pub pkt_to_spi_count: u32,
     pub refresh_us: u64,
     pub idle_wait_us: u64,
+    pub conn_interval_us: u32,
+    pub rssi_dbm: i8,
     pub completed: bool,
 }
 
@@ -413,6 +415,7 @@ async fn run_with_sink_impl<
                 &device,
                 &mut sink,
                 &mut persistence,
+                0,
             )
             .await;
         }
@@ -481,7 +484,7 @@ async fn run_with_sink_tuned<
             };
             let conn_params = RequestedConnParams {
                 min_connection_interval: Duration::from_micros(7500),
-                max_connection_interval: Duration::from_millis(15),
+                max_connection_interval: Duration::from_micros(11250),
                 max_latency: 0,
                 min_event_length: Duration::from_millis(0),
                 max_event_length: Duration::from_millis(0),
@@ -499,9 +502,11 @@ async fn run_with_sink_tuned<
                 connection.raw().update_data_length(&stack, 251, 2120),
             )
             .await;
+            let mut rssi_dbm = 0i8;
             if let Ok(Ok(rssi)) =
                 with_timeout(Duration::from_millis(200), connection.raw().rssi(&stack)).await
             {
+                rssi_dbm = rssi;
                 if rssi >= PHY_2M_MIN_RSSI_DBM {
                     let _ = with_timeout(
                         Duration::from_millis(300),
@@ -517,6 +522,7 @@ async fn run_with_sink_tuned<
                 &device,
                 &mut sink,
                 &mut persistence,
+                rssi_dbm,
             )
             .await;
         }
@@ -533,6 +539,7 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     device: &RefCell<SharedDevice<FRAME>>,
     sink: &mut S,
     persistence: &mut P,
+    rssi_dbm: i8,
 ) where
     S: DisplaySink,
     P: ConfigPersistence,
@@ -920,6 +927,9 @@ pub async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     let ok = sink.refresh().await.is_ok();
                     timings.refresh_us = ref_start.elapsed().as_micros();
                     timings.completed = ok;
+                    timings.conn_interval_us =
+                        connection.raw().params().conn_interval.as_micros() as u32;
+                    timings.rssi_dbm = rssi_dbm;
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
                         let refresh =
