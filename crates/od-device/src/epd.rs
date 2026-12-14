@@ -5,7 +5,7 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 
-use crate::{DisplayConfiguration, DisplaySink};
+use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Coalesce small BLE chunks into ~2.5 KiB (10 x 241 B Pipe packets, 64 B aligned)
@@ -80,9 +80,34 @@ where
     }
 
     async fn enter_deep_sleep(&mut self) {
-        let _ = self.send_cmd_data(0x10, &[0x03]).await;
+        // Deep Sleep Mode 1 (0x01) retains SSD1677 internal RAM across sleeps for fast/partial updates.
+        let _ = self.send_cmd_data(0x10, &[0x01]).await;
         // Keep RST HIGH so SSD1677 does not wake in deep sleep.
         let _ = self.rst.set_high();
+    }
+
+    async fn set_window_and_cursor(
+        &mut self,
+        panel_width: u16,
+        rect: PartialRect,
+    ) -> Result<(), EpdError<SPI::Error, P>> {
+        let max_x = panel_width.saturating_sub(1);
+        let x_start = max_x.saturating_sub(rect.x);
+        let x_end = max_x.saturating_sub(rect.x.saturating_add(rect.w).saturating_sub(1));
+        let y_start = rect.y;
+        let y_end = rect.y.saturating_add(rect.h).saturating_sub(1);
+
+        let xs = x_start.to_le_bytes();
+        let xe = x_end.to_le_bytes();
+        let ys = y_start.to_le_bytes();
+        let ye = y_end.to_le_bytes();
+
+        self.send_cmd_data(0x44, &[xs[0], xs[1], xe[0], xe[1]])
+            .await?;
+        self.send_cmd_data(0x4E, &xs).await?;
+        self.send_cmd_data(0x45, &[ys[0], ys[1], ye[0], ye[1]])
+            .await?;
+        self.send_cmd_data(0x4F, &ys).await
     }
 
     async fn flush_stage(&mut self) -> Result<(), EpdError<SPI::Error, P>> {
@@ -107,7 +132,11 @@ where
 {
     type Error = EpdError<SPI::Error, P>;
 
-    async fn begin_frame(&mut self, _display: DisplayConfiguration) -> Result<(), Self::Error> {
+    async fn begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+    ) -> Result<(), Self::Error> {
         self.stage_len = 0;
         self.rst.set_low().map_err(EpdError::Pin)?;
         Timer::after(Duration::from_millis(10)).await;
@@ -121,13 +150,19 @@ where
         self.send_cmd_data(0x18, &[0x80]).await?;
         self.send_cmd_data(0x0C, &[0xAE, 0xC7, 0xC3, 0xC0, 0x80])
             .await?;
-        self.send_cmd_data(0x01, &[0xDF, 0x01, 0x02]).await?;
-        self.send_cmd_data(0x3C, &[0x01]).await?;
+        let gate_end = display.height.saturating_sub(1).to_le_bytes();
+        self.send_cmd_data(0x01, &[gate_end[0], gate_end[1], 0x02])
+            .await?;
+        let border = if partial_rect.is_some() { 0x80 } else { 0x01 };
+        self.send_cmd_data(0x3C, &[border]).await?;
         self.send_cmd_data(0x11, &[0x02]).await?;
-        self.send_cmd_data(0x44, &[0x1F, 0x03, 0x00, 0x00]).await?;
-        self.send_cmd_data(0x4E, &[0x1F, 0x03]).await?;
-        self.send_cmd_data(0x45, &[0x00, 0x00, 0xDF, 0x01]).await?;
-        self.send_cmd_data(0x4F, &[0x00, 0x00]).await?;
+        let rect = partial_rect.unwrap_or(PartialRect {
+            x: 0,
+            y: 0,
+            w: display.width,
+            h: display.height,
+        });
+        self.set_window_and_cursor(display.width, rect).await?;
         self.wait_busy_low().await?;
 
         // Enter BW RAM write mode (0x24) and leave DC HIGH for chunk streaming.
@@ -157,10 +192,26 @@ where
         Ok(())
     }
 
-    async fn refresh(&mut self) -> Result<(), Self::Error> {
+    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
         self.flush_stage().await?;
-        self.send_cmd_data(0x22, &[0xF7]).await?;
-        self.send_command(0x20).await?;
+        match mode {
+            RefreshMode::Full => {
+                self.send_cmd_data(0x22, &[0xF7]).await?;
+                self.send_command(0x20).await?;
+            }
+            RefreshMode::Fast => {
+                self.send_cmd_data(0x1A, &[0x5A, 0x00]).await?;
+                self.send_cmd_data(0x22, &[0x91]).await?;
+                self.send_command(0x20).await?;
+                self.wait_busy_low().await?;
+                self.send_cmd_data(0x22, &[0xC7]).await?;
+                self.send_command(0x20).await?;
+            }
+            RefreshMode::Partial => {
+                self.send_cmd_data(0x22, &[0xFF]).await?;
+                self.send_command(0x20).await?;
+            }
+        }
         let res = self.wait_busy_low().await;
         self.enter_deep_sleep().await;
         res
@@ -273,8 +324,9 @@ mod tests {
             width: 800,
             height: 480,
             color_scheme: 0,
+            supports_partial: false,
         };
-        block_on(sink.begin_frame(disp)).unwrap();
+        block_on(sink.begin_frame(disp, None)).unwrap();
         sink.spi.writes.clear();
 
         let chunk = [0x5Au8; 240];
@@ -288,8 +340,8 @@ mod tests {
             assert_eq!(w.len(), 2400);
         }
 
-        block_on(sink.refresh()).unwrap();
-        // refresh() flushes the final 2,400 B chunk, then sends 0x22, 0xF7, 0x20, 0x10, 0x03.
+        block_on(sink.refresh(RefreshMode::Full)).unwrap();
+        // refresh(Full) flushes the final 2,400 B chunk, then sends 0x22, 0xF7, 0x20, 0x10, 0x01.
         assert_eq!(sink.spi.writes[19].len(), 2400);
         let total_pixel_bytes: usize = sink.spi.writes[..20].iter().map(Vec::len).sum();
         assert_eq!(total_pixel_bytes, 48_000);
@@ -303,8 +355,9 @@ mod tests {
             width: 800,
             height: 480,
             color_scheme: 0,
+            supports_partial: false,
         };
-        block_on(sink.begin_frame(disp)).unwrap();
+        block_on(sink.begin_frame(disp, None)).unwrap();
         sink.spi.writes.clear();
 
         let big = [0xA5u8; 2560];
@@ -316,5 +369,75 @@ mod tests {
         assert_eq!(sink.stage_len, 100);
         block_on(sink.abort());
         assert_eq!(sink.stage_len, 0);
+    }
+
+    #[test]
+    fn fast_and_partial_refresh_emit_expected_ssd1677_sequences() {
+        let mut stage = [0u8; WRITE_STAGE_LEN];
+        let mut sink = Ssd1677Sink::new(MockSpi::default(), MockPin, MockPin, MockPin, &mut stage);
+        let disp = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: 0,
+            supports_partial: true,
+        };
+
+        // Fast full refresh sequence.
+        block_on(sink.begin_frame(disp, None)).unwrap();
+        sink.spi.writes.clear();
+        block_on(sink.refresh(RefreshMode::Fast)).unwrap();
+        assert_eq!(
+            sink.spi.writes,
+            std::vec![
+                std::vec![0x1A],
+                std::vec![0x5A, 0x00],
+                std::vec![0x22],
+                std::vec![0x91],
+                std::vec![0x20],
+                std::vec![0x22],
+                std::vec![0xC7],
+                std::vec![0x20],
+                std::vec![0x10],
+                std::vec![0x01],
+            ]
+        );
+
+        // Partial update window (x=8, y=16, w=16, h=8) -> x_start=791 (0x0317), x_end=776 (0x0308).
+        sink.spi.writes.clear();
+        let rect = PartialRect {
+            x: 8,
+            y: 16,
+            w: 16,
+            h: 8,
+        };
+        block_on(sink.begin_frame(disp, Some(rect))).unwrap();
+        assert!(sink
+            .spi
+            .writes
+            .windows(2)
+            .any(|w| w == [std::vec![0x3C], std::vec![0x80]]));
+        assert!(sink
+            .spi
+            .writes
+            .windows(2)
+            .any(|w| w == [std::vec![0x44], std::vec![0x17, 0x03, 0x08, 0x03]]));
+        assert!(sink
+            .spi
+            .writes
+            .windows(2)
+            .any(|w| w == [std::vec![0x45], std::vec![0x10, 0x00, 0x17, 0x00]]));
+
+        sink.spi.writes.clear();
+        block_on(sink.refresh(RefreshMode::Partial)).unwrap();
+        assert_eq!(
+            sink.spi.writes,
+            std::vec![
+                std::vec![0x22],
+                std::vec![0xFF],
+                std::vec![0x20],
+                std::vec![0x10],
+                std::vec![0x01],
+            ]
+        );
     }
 }

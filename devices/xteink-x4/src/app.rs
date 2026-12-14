@@ -49,6 +49,7 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     width: X4_WIDTH,
     height: X4_HEIGHT,
     color_scheme: wire::ColorScheme::Mono as u8,
+    supports_partial: true,
 };
 
 const BOND_RECORD_LEN: usize = 48;
@@ -302,7 +303,7 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     disp.set_cs_pin(PIN_EPD_CS);
     disp.set_data_pin(PIN_SPI_MOSI);
     disp.set_clk_pin(PIN_SPI_CLK);
-    disp.set_partial_update_support(wire::PartialUpdateSupport::FullFrame as u8);
+    disp.set_partial_update_support(wire::PartialUpdateSupport::Supported as u8);
     disp.set_color_scheme(wire::ColorScheme::Mono as u8);
     disp.set_transmission_modes(
         (wire::OD_TRANSMISSION_MODE_DIRECT_WRITE

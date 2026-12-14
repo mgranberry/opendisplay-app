@@ -13,7 +13,7 @@ use embassy_time::{with_timeout, Duration, Instant, Timer};
 use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use od_device::{
     DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink,
-    LoggingSink, SharedDevice, MAX_DEVICE_REPLY_LEN,
+    LoggingSink, PartialRect, RefreshMode, SharedDevice, MAX_DEVICE_REPLY_LEN,
 };
 use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
 use od_proto::generated::wire_constants as wire;
@@ -1247,6 +1247,8 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
 
                 let mut begin_frame_pending = false;
                 let mut refresh_pending = false;
+                let mut refresh_mode = RefreshMode::Full;
+                let mut partial_rect: Option<PartialRect> = None;
                 let mut abort_pending = false;
                 if let Some(packet) = packet {
                     let pkt_bytes = packet.as_slice();
@@ -1290,6 +1292,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             response_len = reply_bytes.len();
                             response[..response_len].copy_from_slice(reply_bytes);
                             begin_frame_pending = result.begin_frame_pending;
+                            partial_rect = result.partial_rect;
                             if begin_frame_pending {
                                 timings.reset();
                             }
@@ -1307,6 +1310,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                 }
                             }
                             refresh_pending = result.refresh_pending;
+                            refresh_mode = result.refresh_mode;
                             abort_pending = result.abort_pending;
                             monitor.record_activity(client.is_upload_active());
                             if result.is_ack() || response_len == 0 {
@@ -1319,7 +1323,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     timings.start_conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
                     let bf_start = Instant::now();
-                    let bf_res = sink.begin_frame(display).await;
+                    let bf_res = sink.begin_frame(display, partial_rect).await;
                     timings.begin_frame_us = bf_start.elapsed().as_micros();
                     if bf_res.is_err() {
                         client.abort_upload();
@@ -1365,7 +1369,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     timings.conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
                     let ref_start = Instant::now();
-                    let ok = sink.refresh().await.is_ok();
+                    let ok = sink.refresh(refresh_mode).await.is_ok();
                     timings.refresh_us = ref_start.elapsed().as_micros();
                     timings.completed = ok;
                     let info = monitor.snapshot();
@@ -1502,6 +1506,7 @@ mod tests {
             width: 9,
             height: 3,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let device = RefCell::new(SharedDevice::<6>::new(display).unwrap());
         let a = Client::connect(&device).unwrap();
@@ -1566,6 +1571,7 @@ mod tests {
                 width: 800,
                 height: 480,
                 color_scheme: wire::ColorScheme::Mono as u8,
+                supports_partial: false,
             },
             target: FirmwareTarget::Esp32,
             panel_ic_type: 0x0027,
@@ -1666,6 +1672,7 @@ mod tests {
             width: 16,
             height: 8,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let device = RefCell::new(SharedDevice::<16>::new(display).unwrap());
         let mut client = Client::connect(&device).unwrap();

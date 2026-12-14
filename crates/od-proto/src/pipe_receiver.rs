@@ -2,6 +2,7 @@
 
 use crate::command::{Command, CommandDecodeError, CommandDecoder};
 use crate::direct_receiver::{DirectInflater, InflateError};
+use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants::{self as wire, CommandOpcode};
 use crate::pipe::{PipeRefreshMode, PipeStartConfig, PipeStartNack, PIPE_MIN_WINDOW};
 use crate::response::{EncodeError, PipeStartAck, ResponseEncoder};
@@ -131,6 +132,7 @@ pub struct PipeReceiver {
     selective_repeat: bool,
     compressed: bool,
     is_partial: bool,
+    active_partial_rect: Option<PartialRect>,
     frames_since_ack: u8,
 
     logical_base: u32,
@@ -175,6 +177,7 @@ impl PipeReceiver {
             selective_repeat: false,
             compressed: false,
             is_partial: false,
+            active_partial_rect: None,
             frames_since_ack: 0,
             logical_base: 0,
             buffered_mask: 0,
@@ -196,6 +199,10 @@ impl PipeReceiver {
 
     pub const fn written_bytes(&self) -> u32 {
         self.written_bytes
+    }
+
+    pub const fn active_partial_rect(&self) -> Option<PartialRect> {
+        self.active_partial_rect
     }
 
     /// Returns `true` when frames have been accepted since the last SACK was emitted.
@@ -245,6 +252,7 @@ impl PipeReceiver {
         self.selective_repeat = false;
         self.compressed = false;
         self.is_partial = false;
+        self.active_partial_rect = None;
         self.frames_since_ack = 0;
         self.logical_base = 0;
         self.buffered_mask = 0;
@@ -576,6 +584,16 @@ impl PipeReceiver {
         self.selective_repeat = selective_repeat;
         self.compressed = compressed;
         self.is_partial = is_partial;
+        self.active_partial_rect = if is_partial {
+            cfg.partial.map(|p| PartialRect {
+                x: p.x,
+                y: p.y,
+                w: p.w,
+                h: p.h,
+            })
+        } else {
+            None
+        };
         self.frames_since_ack = 0;
         self.logical_base = 0;
         self.buffered_mask = 0;

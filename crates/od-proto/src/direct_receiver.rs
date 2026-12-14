@@ -2,6 +2,7 @@
 
 use crate::command::{Command, CommandDecodeError, CommandDecoder, DirectEnd, DirectStart};
 use crate::direct::{DirectRefreshMode, PartialNack, PARTIAL_FLAG_COMPRESSED};
+use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants::{self as wire, CommandOpcode};
 use crate::response::{EncodeError, ResponseEncoder};
 
@@ -185,6 +186,7 @@ pub struct DirectReceiver {
     supports_partial: bool,
     is_1bpp: bool,
     compressed: bool,
+    active_partial_rect: Option<PartialRect>,
     phase: DirectReceivePhase,
     mode: DirectReceiveMode,
 }
@@ -207,6 +209,7 @@ impl DirectReceiver {
             supports_partial: config.supports_partial,
             is_1bpp: config.is_1bpp,
             compressed: false,
+            active_partial_rect: None,
             phase: DirectReceivePhase::Idle,
             mode: DirectReceiveMode::Uncompressed,
         })
@@ -228,11 +231,16 @@ impl DirectReceiver {
         self.committed_etag
     }
 
+    pub const fn active_partial_rect(&self) -> Option<PartialRect> {
+        self.active_partial_rect
+    }
+
     /// Resets active transfer state to [`DirectReceivePhase::Idle`], preserving `committed_etag`.
     pub fn reset(&mut self) {
         self.phase = DirectReceivePhase::Idle;
         self.mode = DirectReceiveMode::Uncompressed;
         self.compressed = false;
+        self.active_partial_rect = None;
         self.expected_bytes = 0;
         self.received_bytes = 0;
         self.pending_etag = None;
@@ -459,6 +467,7 @@ impl DirectReceiver {
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Uncompressed;
                 self.compressed = false;
+                self.active_partial_rect = None;
                 self.expected_bytes = self.expected_frame_bytes;
                 self.received_bytes = 0;
                 self.pending_etag = None;
@@ -499,6 +508,7 @@ impl DirectReceiver {
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Compressed;
                 self.compressed = true;
+                self.active_partial_rect = None;
                 self.expected_bytes = uncompressed_size;
                 self.received_bytes = written;
                 self.pending_etag = None;
@@ -578,6 +588,12 @@ impl DirectReceiver {
         self.phase = DirectReceivePhase::Receiving;
         self.mode = DirectReceiveMode::Partial1bpp;
         self.compressed = compressed;
+        self.active_partial_rect = Some(PartialRect {
+            x: pcfg.x,
+            y: pcfg.y,
+            w: pcfg.w,
+            h: pcfg.h,
+        });
         self.expected_bytes = expected;
         self.received_bytes = written;
         self.pending_etag = Some(pcfg.new_etag);
@@ -741,6 +757,7 @@ impl DirectReceiver {
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Uncompressed;
                 self.compressed = false;
+                self.active_partial_rect = None;
                 self.expected_bytes = self.expected_frame_bytes;
                 self.received_bytes = 0;
                 self.pending_etag = None;
@@ -784,6 +801,7 @@ impl DirectReceiver {
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Compressed;
                 self.compressed = true;
+                self.active_partial_rect = None;
                 self.expected_bytes = uncompressed_size;
                 self.received_bytes = written;
                 self.pending_etag = None;
@@ -877,6 +895,12 @@ impl DirectReceiver {
         self.phase = DirectReceivePhase::Receiving;
         self.mode = DirectReceiveMode::Partial1bpp;
         self.compressed = compressed;
+        self.active_partial_rect = Some(PartialRect {
+            x: pcfg.x,
+            y: pcfg.y,
+            w: pcfg.w,
+            h: pcfg.h,
+        });
         self.expected_bytes = expected;
         self.received_bytes = written;
         self.pending_etag = Some(pcfg.new_etag);

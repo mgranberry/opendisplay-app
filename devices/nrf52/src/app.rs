@@ -9,6 +9,7 @@ const CONFIGURATION: od_device_ble::ApplicationConfiguration<'static> =
             width: 9,
             height: 3,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         },
         target: FirmwareTarget::Nrf52840,
         panel_ic_type: 0,

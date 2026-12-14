@@ -13,6 +13,7 @@ pub mod epd;
 pub mod power;
 pub mod storage;
 
+use od_proto::direct::DirectRefreshMode;
 #[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]
 use od_proto::direct_receiver::DirectInflater;
 #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
@@ -23,9 +24,11 @@ use od_proto::direct_receiver::{
 };
 #[cfg(feature = "zlib-rs")]
 use od_proto::direct_receiver::{InflateChunkResult, InflateError};
+pub use od_proto::drive_modes::PartialRect;
 use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
 #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
 use od_proto::inflate::BoundedZlibInflater;
+use od_proto::pipe::PipeRefreshMode;
 use od_proto::pipe_receiver::{
     PipeReceiveError, PipeReceiveEvent, PipeReceivePhase, PipeReceiver, PipeReceiverConfig,
 };
@@ -42,6 +45,36 @@ pub struct DisplayConfiguration {
     pub height: u16,
     /// DisplayConfig color scheme wire value.
     pub color_scheme: u8,
+    pub supports_partial: bool,
+}
+
+/// Physical panel refresh waveform mode requested by `CMD_DIRECT_WRITE_END` or `CMD_PIPE_WRITE_END`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshMode {
+    #[default]
+    Full,
+    Fast,
+    Partial,
+}
+
+impl From<DirectRefreshMode> for RefreshMode {
+    fn from(mode: DirectRefreshMode) -> Self {
+        match mode {
+            DirectRefreshMode::Full => Self::Full,
+            DirectRefreshMode::Fast => Self::Fast,
+            DirectRefreshMode::Partial => Self::Partial,
+        }
+    }
+}
+
+impl From<PipeRefreshMode> for RefreshMode {
+    fn from(mode: PipeRefreshMode) -> Self {
+        match mode {
+            PipeRefreshMode::Full => Self::Full,
+            PipeRefreshMode::Fast => Self::Fast,
+            PipeRefreshMode::Partial => Self::Partial,
+        }
+    }
 }
 
 impl DisplayConfiguration {
@@ -75,6 +108,8 @@ pub struct DeviceReply {
     response_len: u8,
     pub begin_frame_pending: bool,
     pub refresh_pending: bool,
+    pub refresh_mode: RefreshMode,
+    pub partial_rect: Option<PartialRect>,
     pub abort_pending: bool,
     pub image_complete: bool,
     /// Offset of accepted DATA within the packed frame.
@@ -116,6 +151,8 @@ impl DeviceReply {
             response_len: bytes.len() as u8,
             begin_frame_pending,
             refresh_pending,
+            refresh_mode: RefreshMode::Full,
+            partial_rect: None,
             abort_pending,
             image_complete,
             data_offset,
@@ -145,9 +182,13 @@ pub trait DeviceLogger: Clone {
 pub trait DisplaySink {
     type Error;
 
-    async fn begin_frame(&mut self, display: DisplayConfiguration) -> Result<(), Self::Error>;
+    async fn begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+    ) -> Result<(), Self::Error>;
     async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error>;
-    async fn refresh(&mut self) -> Result<(), Self::Error>;
+    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error>;
     async fn abort(&mut self);
 }
 
@@ -170,7 +211,11 @@ impl<L> LoggingSink<L> {
 impl<L: DeviceLogger> DisplaySink for LoggingSink<L> {
     type Error = core::convert::Infallible;
 
-    async fn begin_frame(&mut self, display: DisplayConfiguration) -> Result<(), Self::Error> {
+    async fn begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        _partial_rect: Option<PartialRect>,
+    ) -> Result<(), Self::Error> {
         self.display = Some(display);
         Ok(())
     }
@@ -182,7 +227,7 @@ impl<L: DeviceLogger> DisplaySink for LoggingSink<L> {
         Ok(())
     }
 
-    async fn refresh(&mut self) -> Result<(), Self::Error> {
+    async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), Self::Error> {
         if let Some(display) = self.display {
             self.logger.image_complete(display);
         }
@@ -506,7 +551,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             panel_height: display.height,
             expected_frame_bytes: expected_u32,
             supports_compression: cfg!(any(feature = "bounded-inflate", feature = "zlib-rs")),
-            supports_partial: false,
+            supports_partial: display.supports_partial,
             is_1bpp: true,
             initial_etag: None,
         })
@@ -520,7 +565,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             max_frame: wire::PIPE_MAX_FRAME as u16,
             supports_selective_repeat: false,
             supports_compression: cfg!(any(feature = "bounded-inflate", feature = "zlib-rs")),
-            supports_partial: false,
+            supports_partial: display.supports_partial,
             is_1bpp: true,
             initial_etag: None,
         })
@@ -629,21 +674,27 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
 
             let mut begin_frame_pending = false;
             let mut refresh_pending = false;
+            let mut refresh_mode = RefreshMode::Full;
+            let mut partial_rect = None;
             let mut abort_pending = false;
             let mut data_offset = None;
             match outcome.event {
                 PipeReceiveEvent::Started { .. } => {
                     self.active_protocol = ActiveProtocol::Pipe;
                     begin_frame_pending = true;
+                    partial_rect = self.pipe_receiver.active_partial_rect();
                 }
                 PipeReceiveEvent::DataAccepted {
                     delivered_bytes, ..
                 } if delivered_bytes > 0 => {
                     data_offset = usize::try_from(delivered_bytes).ok();
                 }
-                PipeReceiveEvent::AutoCommitRefreshRequested
-                | PipeReceiveEvent::RefreshRequested { .. } => {
+                PipeReceiveEvent::AutoCommitRefreshRequested => {
                     refresh_pending = true;
+                }
+                PipeReceiveEvent::RefreshRequested { refresh, .. } => {
+                    refresh_pending = true;
+                    refresh_mode = refresh.into();
                 }
                 _ => {}
             }
@@ -652,14 +703,17 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 self.reset();
             }
 
-            return DeviceReply::with_lifecycle(
+            let mut reply = DeviceReply::with_lifecycle(
                 &reply_buf[..outcome.reply_len],
                 begin_frame_pending,
                 refresh_pending,
                 abort_pending,
                 false,
                 data_offset,
-            );
+            )?;
+            reply.partial_rect = partial_rect;
+            reply.refresh_mode = refresh_mode;
+            return Ok(reply);
         }
 
         if self.active_protocol == ActiveProtocol::Pipe {
@@ -685,18 +739,22 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
 
         let mut begin_frame_pending = false;
         let mut refresh_pending = false;
+        let mut refresh_mode = RefreshMode::Full;
+        let mut partial_rect = None;
         let mut abort_pending = false;
         let mut data_offset = None;
         match outcome.event {
             DirectReceiveEvent::Started { .. } => {
                 self.active_protocol = ActiveProtocol::Direct;
                 begin_frame_pending = true;
+                partial_rect = self.receiver.active_partial_rect();
             }
             DirectReceiveEvent::DataWritten { offset, .. } => {
                 data_offset = usize::try_from(offset).ok();
             }
-            DirectReceiveEvent::RefreshRequested { .. } => {
+            DirectReceiveEvent::RefreshRequested { refresh, .. } => {
                 refresh_pending = true;
+                refresh_mode = refresh.into();
             }
             _ => {}
         }
@@ -705,14 +763,17 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             self.reset();
         }
 
-        DeviceReply::with_lifecycle(
+        let mut reply = DeviceReply::with_lifecycle(
             &reply_buf[..outcome.reply_len],
             begin_frame_pending,
             refresh_pending,
             abort_pending,
             false,
             data_offset,
-        )
+        )?;
+        reply.partial_rect = partial_rect;
+        reply.refresh_mode = refresh_mode;
+        Ok(reply)
     }
 
     /// Async variant of [`Self::on_request_with_fallible_sink`] streaming
@@ -770,21 +831,27 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
 
             let mut begin_frame_pending = false;
             let mut refresh_pending = false;
+            let mut refresh_mode = RefreshMode::Full;
+            let mut partial_rect = None;
             let mut abort_pending = false;
             let mut data_offset = None;
             match outcome.event {
                 PipeReceiveEvent::Started { .. } => {
                     self.active_protocol = ActiveProtocol::Pipe;
                     begin_frame_pending = true;
+                    partial_rect = self.pipe_receiver.active_partial_rect();
                 }
                 PipeReceiveEvent::DataAccepted {
                     delivered_bytes, ..
                 } if delivered_bytes > 0 => {
                     data_offset = usize::try_from(delivered_bytes).ok();
                 }
-                PipeReceiveEvent::AutoCommitRefreshRequested
-                | PipeReceiveEvent::RefreshRequested { .. } => {
+                PipeReceiveEvent::AutoCommitRefreshRequested => {
                     refresh_pending = true;
+                }
+                PipeReceiveEvent::RefreshRequested { refresh, .. } => {
+                    refresh_pending = true;
+                    refresh_mode = refresh.into();
                 }
                 _ => {}
             }
@@ -793,14 +860,17 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 self.reset();
             }
 
-            return DeviceReply::with_lifecycle(
+            let mut reply = DeviceReply::with_lifecycle(
                 &reply_buf[..outcome.reply_len],
                 begin_frame_pending,
                 refresh_pending,
                 abort_pending,
                 false,
                 data_offset,
-            );
+            )?;
+            reply.partial_rect = partial_rect;
+            reply.refresh_mode = refresh_mode;
+            return Ok(reply);
         }
 
         if self.active_protocol == ActiveProtocol::Pipe {
@@ -827,18 +897,22 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
 
         let mut begin_frame_pending = false;
         let mut refresh_pending = false;
+        let mut refresh_mode = RefreshMode::Full;
+        let mut partial_rect = None;
         let mut abort_pending = false;
         let mut data_offset = None;
         match outcome.event {
             DirectReceiveEvent::Started { .. } => {
                 self.active_protocol = ActiveProtocol::Direct;
                 begin_frame_pending = true;
+                partial_rect = self.receiver.active_partial_rect();
             }
             DirectReceiveEvent::DataWritten { offset, .. } => {
                 data_offset = usize::try_from(offset).ok();
             }
-            DirectReceiveEvent::RefreshRequested { .. } => {
+            DirectReceiveEvent::RefreshRequested { refresh, .. } => {
                 refresh_pending = true;
+                refresh_mode = refresh.into();
             }
             _ => {}
         }
@@ -847,14 +921,17 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             self.reset();
         }
 
-        DeviceReply::with_lifecycle(
+        let mut reply = DeviceReply::with_lifecycle(
             &reply_buf[..outcome.reply_len],
             begin_frame_pending,
             refresh_pending,
             abort_pending,
             false,
             data_offset,
-        )
+        )?;
+        reply.partial_rect = partial_rect;
+        reply.refresh_mode = refresh_mode;
+        Ok(reply)
     }
 
     /// Complete the pending display refresh and return the receiver to `Idle`.
@@ -1088,6 +1165,7 @@ mod tests {
             width: 640,
             height: 480,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let mut device = SharedDevice::<38400>::new(display).unwrap();
         #[cfg(not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))))]
@@ -1153,6 +1231,7 @@ mod tests {
             width: 9,
             height: 3,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let mut device = SharedDevice::<6>::new(display).unwrap();
         let a = device.connect().unwrap();
@@ -1200,6 +1279,7 @@ mod tests {
             width: 16,
             height: 8,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let mut device = SharedDevice::<16>::new(display).unwrap();
         let a = device.connect().unwrap();
@@ -1283,6 +1363,7 @@ mod tests {
             width: 9,
             height: 3,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let mut device = SharedDevice::<6>::new(display).unwrap();
         for generation in 1..=4 {
@@ -1307,6 +1388,7 @@ mod tests {
             width: 9,
             height: 3,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let mut device = SharedDevice::<6>::new(display).unwrap();
         let gen = device.connect().unwrap();
@@ -1373,6 +1455,7 @@ mod tests {
             width: 16,
             height: 8,
             color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
         };
         let mut device = SharedDevice::<16>::new(display).unwrap();
         let a = device.connect().unwrap();
@@ -1513,5 +1596,88 @@ mod tests {
             .unwrap()
             .is_ack());
         assert!(device.disconnect(b));
+    }
+
+    #[test]
+    fn partial_and_fast_refresh_propagate_through_device_reply() {
+        let display = DisplayConfiguration {
+            width: 16,
+            height: 8,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let mut device = SharedDevice::<16>::new(display).unwrap();
+        let conn = device.connect().unwrap();
+
+        // Fast full update via Direct: START -> DATA -> END(Fast=1).
+        let start_reply = device
+            .on_request(conn, &[0, wire::CMD_DIRECT_WRITE_START as u8])
+            .unwrap();
+        assert!(start_reply.begin_frame_pending);
+        assert_eq!(start_reply.partial_rect, None);
+        let mut data_frame = [0u8; 18];
+        data_frame[1] = wire::CMD_DIRECT_WRITE_DATA as u8;
+        data_frame[2..].fill(0xAA);
+        assert!(device.on_request(conn, &data_frame).unwrap().is_ack());
+        let end_frame = [
+            0,
+            wire::CMD_DIRECT_WRITE_END as u8,
+            DirectRefreshMode::Fast as u8,
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+        ];
+        let end_reply = device.on_request(conn, &end_frame).unwrap();
+        assert!(end_reply.refresh_pending);
+        assert_eq!(end_reply.refresh_mode, RefreshMode::Fast);
+        assert!(device.complete_refresh(conn, true).unwrap().image_complete);
+
+        // Partial update via Direct 0x0076 (8x4 rect at x=8, y=2).
+        let old_etag = 0x1122_3344u32;
+        let new_etag = 0x1234_5678u32;
+        let mut partial_start = [0u8; 20];
+        partial_start[0] = 0;
+        partial_start[1] = wire::CMD_PARTIAL_WRITE_START as u8;
+        partial_start[2] = 0;
+        partial_start[3..7].copy_from_slice(&old_etag.to_be_bytes());
+        partial_start[7..11].copy_from_slice(&new_etag.to_be_bytes());
+        partial_start[11..13].copy_from_slice(&8u16.to_be_bytes());
+        partial_start[13..15].copy_from_slice(&2u16.to_be_bytes());
+        partial_start[15..17].copy_from_slice(&8u16.to_be_bytes());
+        partial_start[17..19].copy_from_slice(&4u16.to_be_bytes());
+        let p_start = device.on_request(conn, &partial_start[..19]).unwrap();
+        assert!(p_start.is_ack());
+        assert!(p_start.begin_frame_pending);
+        assert_eq!(
+            p_start.partial_rect,
+            Some(PartialRect {
+                x: 8,
+                y: 2,
+                w: 8,
+                h: 4
+            })
+        );
+        let p_data = [
+            0,
+            wire::CMD_DIRECT_WRITE_DATA as u8,
+            0x55,
+            0x55,
+            0x55,
+            0x55,
+            0xAA,
+            0xAA,
+            0xAA,
+            0xAA,
+        ];
+        assert!(device.on_request(conn, &p_data).unwrap().is_ack());
+        let p_end = [
+            0,
+            wire::CMD_DIRECT_WRITE_END as u8,
+            DirectRefreshMode::Partial as u8,
+        ];
+        let p_end_reply = device.on_request(conn, &p_end).unwrap();
+        assert!(p_end_reply.refresh_pending);
+        assert_eq!(p_end_reply.refresh_mode, RefreshMode::Partial);
     }
 }
