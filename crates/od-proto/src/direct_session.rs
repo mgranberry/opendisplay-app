@@ -1,7 +1,7 @@
 //! A direct or 1-bpp partial image transfer driven through one Session operation.
 
 use crate::direct::{
-    DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, DirectTransfer,
+    DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, DirectTransfer, DriveStartConfig,
     PartialStartConfig, StartFormat, TransferCapabilities, TransferRoute, PARTIAL_PIXEL_ALIGNMENT,
 };
 use crate::generated::wire_constants as wire;
@@ -60,6 +60,10 @@ pub enum DirectStart<'a> {
         panel_width: u16,
         panel_height: u16,
     },
+    Drive {
+        config: DriveStartConfig,
+        initial_data: &'a [u8],
+    },
 }
 
 /// Slice-free snapshot of [`DirectSession`] state for pause/resume.
@@ -112,8 +116,25 @@ impl<'buffers> Session<'buffers> {
                 validate_partial(config, panel_width, panel_height)?;
                 StartFormat::Partial.lengths(initial_stream.len())?
             }
+            DirectStart::Drive {
+                config,
+                initial_data,
+            } => {
+                if !config.is_valid() {
+                    return Err(DirectError::InvalidDriveArgs.into());
+                }
+                StartFormat::Drive(config.header_len()).lengths(initial_data.len())?
+            }
         };
         if matches!(start, DirectStart::Compressed { .. }) && !capabilities.supports_compression {
+            return Err(DirectSessionError::CompressionUnsupported);
+        }
+        if matches!(
+            start,
+            DirectStart::Drive { config, .. }
+                if (config.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0
+        ) && !capabilities.supports_compression
+        {
             return Err(DirectSessionError::CompressionUnsupported);
         }
         if lengths.payload > security.max_start_payload() {
@@ -135,6 +156,10 @@ impl<'buffers> Session<'buffers> {
                 initial_stream,
                 ..
             } => direct.start_partial(config, initial_stream, scratch)?,
+            DirectStart::Drive {
+                config,
+                initial_data,
+            } => direct.start_drive(config, initial_data, scratch)?,
         };
         let operation = self.start(Request {
             frame: &scratch[..written],

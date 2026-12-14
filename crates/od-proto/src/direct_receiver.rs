@@ -1,7 +1,7 @@
 //! Sans-I/O device-side state machine for Direct (`0x0070`–`0x0072`) and 1-bpp partial (`0x0076`) uploads.
 
 use crate::command::{Command, CommandDecodeError, CommandDecoder, DirectEnd, DirectStart};
-use crate::direct::{DirectRefreshMode, PartialNack, PARTIAL_FLAG_COMPRESSED};
+use crate::direct::{DirectRefreshMode, DriveStartConfig, PartialNack, PARTIAL_FLAG_COMPRESSED};
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants::{self as wire, CommandOpcode};
 use crate::response::{EncodeError, ResponseEncoder};
@@ -114,6 +114,7 @@ pub enum DirectReceiveMode {
 pub enum DirectReceiveReject {
     CompressionRefused,
     Partial(PartialNack),
+    Drive(u8),
     WrongPhase,
     Overflow,
     Incomplete,
@@ -736,6 +737,147 @@ impl DirectReceiver {
                 reason: DirectReceiveReject::Partial(nack),
             },
         })
+    }
+
+    fn reject_drive(
+        &self,
+        err: u8,
+        mode: u8,
+        out: &mut [u8],
+    ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
+        let reply_len = ResponseEncoder::encode_drive_start_nack(err, mode, out)?;
+        Ok(DirectReceiveOutcome {
+            reply_len,
+            event: DirectReceiveEvent::Rejected {
+                reason: DirectReceiveReject::Drive(err),
+            },
+        })
+    }
+
+    /// Starts a `CMD_DRIVE_WRITE_START` (`0x0085`) session after the caller resolves
+    /// `mode`, `passes`, `expected_bytes`, and `temp_c` from the device config.
+    pub fn begin_drive_write<I: DirectInflater>(
+        &mut self,
+        cfg: DriveStartConfig,
+        resolved_passes: u8,
+        expected_bytes: u32,
+        temp_c: i8,
+        inflater: &mut I,
+        out: &mut [u8],
+    ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
+        if !matches!(
+            self.phase,
+            DirectReceivePhase::Idle | DirectReceivePhase::Complete | DirectReceivePhase::Failed
+        ) {
+            return Err(DirectReceiveError::WrongPhase);
+        }
+        if !cfg.is_valid() {
+            return self.reject_drive(wire::OD_ERR_DRIVE_BAD_ARGS as u8, cfg.mode, out);
+        }
+        let unsupported_flags = (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) | 0x04;
+        if (cfg.flags & unsupported_flags) != 0 {
+            return self.reject_drive(wire::OD_ERR_DRIVE_UNSUPPORTED as u8, cfg.mode, out);
+        }
+        if let Some(old_etag) = cfg.old_etag {
+            if old_etag != 0 && self.committed_etag != Some(old_etag) {
+                return self.reject_drive(wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8, cfg.mode, out);
+            }
+        }
+        let compressed = (cfg.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;
+        if compressed {
+            if !self.supports_compression {
+                return self.reject_drive(wire::OD_ERR_DRIVE_UNSUPPORTED as u8, cfg.mode, out);
+            }
+            if cfg.uncompressed_size != Some(expected_bytes)
+                || inflater.begin(expected_bytes).is_err()
+            {
+                inflater.reset();
+                return self.reject_drive(wire::OD_ERR_DRIVE_BAD_SIZE as u8, cfg.mode, out);
+            }
+        } else {
+            inflater.reset();
+        }
+
+        let reply_len =
+            ResponseEncoder::encode_drive_start_ack(cfg.mode, resolved_passes, temp_c, out)?;
+        self.phase = DirectReceivePhase::Receiving;
+        self.mode = if compressed {
+            DirectReceiveMode::Compressed
+        } else {
+            DirectReceiveMode::Uncompressed
+        };
+        self.compressed = compressed;
+        self.active_partial_rect = cfg.rect;
+        self.expected_bytes = expected_bytes;
+        self.received_bytes = 0;
+        self.pending_etag = None;
+        self.committed_etag = None;
+        Ok(DirectReceiveOutcome {
+            reply_len,
+            event: DirectReceiveEvent::Started {
+                mode: self.mode,
+                expected_bytes,
+            },
+        })
+    }
+
+    /// Streams optional inline `initial_data` from `CMD_DRIVE_WRITE_START` (`0x0085`)
+    /// into `on_data` after `sink.begin_frame` has succeeded.
+    pub async fn feed_initial_drive_data_async<I, E, F>(
+        &mut self,
+        initial_data: &[u8],
+        inflater: &mut I,
+        chunk_buf: &mut [u8],
+        mut on_data: F,
+    ) -> Result<(), DirectReceiveReject>
+    where
+        I: DirectInflater,
+        F: AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        if initial_data.is_empty() {
+            return Ok(());
+        }
+        if self.phase != DirectReceivePhase::Receiving {
+            return Err(DirectReceiveReject::WrongPhase);
+        }
+        if self.compressed {
+            let mut next_written = self.received_bytes;
+            push_inflated_async(
+                inflater,
+                initial_data,
+                self.expected_bytes,
+                self.received_bytes,
+                &mut next_written,
+                chunk_buf,
+                &mut on_data,
+            )
+            .await
+            .inspect_err(|_| {
+                inflater.reset();
+                self.phase = DirectReceivePhase::Failed;
+            })?;
+            self.received_bytes = next_written;
+            Ok(())
+        } else {
+            let Ok(chunk_len) = u32::try_from(initial_data.len()) else {
+                self.phase = DirectReceivePhase::Failed;
+                return Err(DirectReceiveReject::Overflow);
+            };
+            let Some(next) = self.received_bytes.checked_add(chunk_len) else {
+                self.phase = DirectReceivePhase::Failed;
+                return Err(DirectReceiveReject::Overflow);
+            };
+            if next > self.expected_bytes {
+                self.phase = DirectReceivePhase::Failed;
+                return Err(DirectReceiveReject::Overflow);
+            }
+            if on_data(self.received_bytes, initial_data).await.is_err() {
+                self.phase = DirectReceivePhase::Failed;
+                return Err(DirectReceiveReject::SinkFailed);
+            }
+            self.received_bytes = next;
+            Ok(())
+        }
     }
 
     async fn handle_direct_start_async<I, E, F>(

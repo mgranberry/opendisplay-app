@@ -119,6 +119,12 @@ impl ConfiguredDriveMode {
     pub const fn rectangle_support(&self) -> RectangleModeSupport {
         self.rectangle_support
     }
+    pub const fn width(&self) -> u16 {
+        self.width
+    }
+    pub const fn height(&self) -> u16 {
+        self.height
+    }
 
     /// Resolves panel geometry and a specific mode from one parsed config.
     pub fn from_flex(

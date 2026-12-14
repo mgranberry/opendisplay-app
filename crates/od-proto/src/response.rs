@@ -359,6 +359,35 @@ impl ResponseEncoder {
         )
     }
 
+    /// Encode `CMD_DRIVE_WRITE_START` ACK (`[RESP_ACK, 0x85, mode, passes, temp_c]`).
+    pub fn encode_drive_start_ack(
+        mode: u8,
+        passes: u8,
+        temp_c: i8,
+        out: &mut [u8],
+    ) -> Result<usize, EncodeError> {
+        encode_envelope(
+            wire::RESP_ACK as u8,
+            CommandOpcode(wire::CMD_DRIVE_WRITE_START as u16),
+            &[mode, passes, temp_c as u8],
+            out,
+        )
+    }
+
+    /// Encode `CMD_DRIVE_WRITE_START` NACK (`[RESP_NACK, 0x85, err, mode]`).
+    pub fn encode_drive_start_nack(
+        err: u8,
+        mode: u8,
+        out: &mut [u8],
+    ) -> Result<usize, EncodeError> {
+        encode_envelope(
+            wire::RESP_NACK as u8,
+            CommandOpcode(wire::CMD_DRIVE_WRITE_START as u16),
+            &[err, mode],
+            out,
+        )
+    }
+
     /// Encode refresh success (`[RESP_ACK, RESP_DIRECT_WRITE_REFRESH_SUCCESS]`).
     pub fn encode_refresh_success(out: &mut [u8]) -> Result<usize, EncodeError> {
         encode_envelope(

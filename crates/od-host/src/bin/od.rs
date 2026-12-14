@@ -480,6 +480,7 @@ struct UploadArgs {
     dither: String,
     palette: Option<String>,
     fit: String,
+    drive_mode: Option<String>,
     pipe_ack_every: Option<u8>,
     timeout_ms: Option<u64>,
     jsonl: bool,
@@ -501,6 +502,7 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
         dither: "burkes".to_string(),
         palette: None,
         fit: "cover".to_string(),
+        drive_mode: None,
         pipe_ack_every: None,
         timeout_ms: None,
         jsonl: false,
@@ -610,6 +612,13 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
                 })?;
                 validate_fit_arg(val).map_err(|e| (EXIT_USAGE, e))?;
                 parsed.fit = val.clone();
+                i += 2;
+            }
+            "--drive-mode" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--drive-mode requires a name or index".into()))?;
+                parsed.drive_mode = Some(val.clone());
                 i += 2;
             }
             "--pipe-ack-every" => {
@@ -922,6 +931,7 @@ fn run_upload(args: &[String]) -> u8 {
                     &frame,
                     before_frame.as_ref(),
                     seed_frame.as_ref(),
+                    None,
                 )
                 .await
             })
@@ -1014,26 +1024,27 @@ fn run_upload(args: &[String]) -> u8 {
                     return EXIT_RUNTIME;
                 }
             };
-            let frame = match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
-                Ok(f) => f,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    if opts.jsonl {
-                        let r = UploadAttemptReport::from_pre_error(
-                            "od-cli",
-                            TransportBackend::Tcp,
-                            clock_kind,
-                            device_id,
-                            Some(fixture_name.to_string()),
-                            opts.refresh_mode,
-                            "panel_unknown",
-                            msg,
-                        );
-                        emit_report(&r, true);
+            let (frame, resolved_drive_mode) =
+                match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
+                    Ok(f) => f,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        if opts.jsonl {
+                            let r = UploadAttemptReport::from_pre_error(
+                                "od-cli",
+                                TransportBackend::Tcp,
+                                clock_kind,
+                                device_id,
+                                Some(fixture_name.to_string()),
+                                opts.refresh_mode,
+                                "panel_unknown",
+                                msg,
+                            );
+                            emit_report(&r, true);
+                        }
+                        return EXIT_RUNTIME;
                     }
-                    return EXIT_RUNTIME;
-                }
-            };
+                };
             let (display, driver) = Display::new(
                 dev,
                 CallerId::new("od-cli"),
@@ -1054,6 +1065,7 @@ fn run_upload(args: &[String]) -> u8 {
                     &frame,
                     before_frame.as_ref(),
                     seed_frame.as_ref(),
+                    resolved_drive_mode,
                 )
                 .await
             })
@@ -1081,6 +1093,7 @@ async fn run_upload_session(
     frame: &IndexedFrame,
     before_frame: Option<&IndexedFrame>,
     seed_frame: Option<&IndexedFrame>,
+    drive_mode: Option<u8>,
 ) -> u8 {
     let mut seed_run_id = None;
     if let (Some(seed_name), Some(sf)) = (opts.seed.as_deref(), seed_frame) {
@@ -1129,6 +1142,7 @@ async fn run_upload_session(
         fixture_id: Some(fixture_name.to_string()),
         compression: opts.compression,
         establish_baseline: opts.establish_baseline,
+        drive_mode,
         ..UpdateOptions::default()
     };
 
@@ -1453,8 +1467,19 @@ fn emit_snapshot_info(
             max_payload
         );
     } else {
+        let modes_suffix = if snap.drive_modes.is_empty() {
+            String::new()
+        } else {
+            let list = snap
+                .drive_modes
+                .iter()
+                .map(|m| format!("{}:{}({})", m.mode_index, m.name, m.color_scheme))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(" modes=[{list}]")
+        };
         println!(
-            "device={} transport={} target={} panel={}x{} 1bpp={} color_scheme={:?} pipe={} partial={} fast={} compression={} max_payload={}",
+            "device={} transport={} target={} panel={}x{} 1bpp={} color_scheme={:?} pipe={} partial={} fast={} compression={} max_payload={}{}",
             device_id,
             transport_name,
             target,
@@ -1466,7 +1491,8 @@ fn emit_snapshot_info(
             tc.supports_partial,
             supports_fast,
             tc.supports_compression,
-            max_payload
+            max_payload,
+            modes_suffix
         );
     }
 }
@@ -1627,31 +1653,66 @@ fn synthesize_pattern(
     })
 }
 
+fn resolve_drive_mode(
+    spec: &str,
+    modes: &[od_host::coordinator::types::DriveModeSummary],
+) -> Result<(u8, u8), String> {
+    if modes.is_empty() {
+        return Err(format!(
+            "device did not advertise any Flex DisplayMode entries for --drive-mode '{spec}'"
+        ));
+    }
+    if let Ok(idx) = spec.parse::<u8>() {
+        if let Some(m) = modes.iter().find(|m| m.mode_index == idx) {
+            return Ok((m.mode_index, m.color_scheme));
+        }
+    }
+    if let Some(m) = modes.iter().find(|m| m.name.eq_ignore_ascii_case(spec)) {
+        return Ok((m.mode_index, m.color_scheme));
+    }
+    let avail = modes
+        .iter()
+        .map(|m| format!("{}:{}", m.mode_index, m.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "unknown drive mode '{spec}'; available modes: [{avail}]"
+    ))
+}
+
 fn resolve_upload_frame(
     fixture_name: &str,
     named_frame: Option<IndexedFrame>,
     snap: &DeviceSnapshot,
     opts: &UploadArgs,
-) -> Result<IndexedFrame, String> {
+) -> Result<(IndexedFrame, Option<u8>), String> {
+    let resolved_drive = match opts.drive_mode.as_deref() {
+        Some(spec) => Some(resolve_drive_mode(spec, &snap.drive_modes)?),
+        None => None,
+    };
     if let Some(f) = named_frame {
-        return Ok(f);
+        return Ok((f, resolved_drive.map(|(idx, _)| idx)));
     }
     let (w, h) = snap.panel.ok_or_else(|| {
         "device did not report panel dimensions in ReadIdent/ReadConfig".to_string()
     })?;
-    let scheme = snap
-        .drive_capabilities
-        .and_then(|d| ColorScheme::from_display_config(d.color_scheme()))
+    let scheme = resolved_drive
+        .and_then(|(_, cs)| ColorScheme::from_display_config(cs))
+        .or_else(|| {
+            snap.drive_capabilities
+                .and_then(|d| ColorScheme::from_display_config(d.color_scheme()))
+        })
         .unwrap_or(if snap.transfer_capabilities.is_1bpp {
             ColorScheme::Mono1Bpp
         } else {
             ColorScheme::BwrDualPlane
         });
-    if is_pattern_spec(fixture_name) {
-        synthesize_pattern(fixture_name, w, h, scheme)
+    let frame = if is_pattern_spec(fixture_name) {
+        synthesize_pattern(fixture_name, w, h, scheme)?
     } else {
-        build_image_file_frame(fixture_name, w, h, scheme, opts)
-    }
+        build_image_file_frame(fixture_name, w, h, scheme, opts)?
+    };
+    Ok((frame, resolved_drive.map(|(idx, _)| idx)))
 }
 
 #[cfg(feature = "photo-decode")]
@@ -2020,27 +2081,28 @@ fn run_upload_ble(
             return EXIT_RUNTIME;
         }
     };
-    let frame = match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
-        Ok(f) => f,
-        Err(msg) => {
-            transport.disconnect_blocking();
-            eprintln!("error: {msg}");
-            if opts.jsonl {
-                let r = UploadAttemptReport::from_pre_error(
-                    "od-cli",
-                    TransportBackend::Ble,
-                    ClockKind::Hardware,
-                    device_id,
-                    Some(fixture_name.to_string()),
-                    opts.refresh_mode,
-                    "panel_unknown",
-                    msg,
-                );
-                emit_report(&r, true);
+    let (frame, resolved_drive_mode) =
+        match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
+            Ok(f) => f,
+            Err(msg) => {
+                transport.disconnect_blocking();
+                eprintln!("error: {msg}");
+                if opts.jsonl {
+                    let r = UploadAttemptReport::from_pre_error(
+                        "od-cli",
+                        TransportBackend::Ble,
+                        ClockKind::Hardware,
+                        device_id,
+                        Some(fixture_name.to_string()),
+                        opts.refresh_mode,
+                        "panel_unknown",
+                        msg,
+                    );
+                    emit_report(&r, true);
+                }
+                return EXIT_RUNTIME;
             }
-            return EXIT_RUNTIME;
-        }
-    };
+        };
 
     transport.reset_attempt_metrics();
     let (display, driver) = Display::new(
@@ -2063,6 +2125,7 @@ fn run_upload_ble(
             &frame,
             before_frame,
             seed_frame,
+            resolved_drive_mode,
         )
         .await
     });

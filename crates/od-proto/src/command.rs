@@ -1,9 +1,10 @@
 //! Checked decoding of plaintext host-to-device command frames.
 
 use crate::direct::{
-    partial_flags_valid, DirectRefreshMode, PartialNack, PartialStartConfig,
+    partial_flags_valid, DirectRefreshMode, DriveStartConfig, PartialNack, PartialStartConfig,
     PARTIAL_PIXEL_ALIGNMENT,
 };
+use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
 use crate::lifecycle::{decode_lifecycle_command, LifecycleCommand};
 use crate::pipe::{PipePartial, PipeRefreshMode, PipeStartConfig, PipeStartNack, PIPE_MIN_WINDOW};
@@ -72,6 +73,10 @@ pub enum Command<'a> {
         config: PartialStartConfig,
         initial_stream: &'a [u8],
     },
+    DriveWriteStart {
+        config: DriveStartConfig,
+        initial_data: &'a [u8],
+    },
     DirectWriteData(&'a [u8]),
     DirectWriteEnd(DirectEnd),
     PipeWriteStart(PipeStartConfig),
@@ -111,6 +116,7 @@ impl CommandDecoder {
         match opcode {
             wire::CMD_DIRECT_WRITE_START => decode_direct_start(reader),
             wire::CMD_PARTIAL_WRITE_START => decode_partial_start(reader),
+            wire::CMD_DRIVE_WRITE_START => decode_drive_start(reader),
             wire::CMD_DIRECT_WRITE_DATA => {
                 let data = reader.remaining();
                 if data.is_empty() || data.len() > DIRECT_MAX_DATA_PAYLOAD {
@@ -174,6 +180,7 @@ impl CommandDecoder {
             }
             wire::CMD_DIRECT_WRITE_START
             | wire::CMD_PARTIAL_WRITE_START
+            | wire::CMD_DRIVE_WRITE_START
             | wire::CMD_DIRECT_WRITE_DATA
             | wire::CMD_DIRECT_WRITE_END => Self::decode_direct_body(op, &mut reader),
             wire::CMD_PIPE_WRITE_START | wire::CMD_PIPE_WRITE_DATA | wire::CMD_PIPE_WRITE_END => {
@@ -291,6 +298,54 @@ fn decode_partial_start<'a>(
             is_1bpp: true,
         },
         initial_stream: reader.remaining(),
+    })
+}
+
+fn decode_drive_start<'a>(reader: &mut WireReader<'a>) -> Result<Command<'a>, CommandDecodeError> {
+    if reader.remaining().len() > wire::CONFIG_CHUNK_SIZE as usize {
+        return Err(CommandDecodeError::InvalidPayload);
+    }
+    let mode = reader.u8()?;
+    let refresh = parse_direct_refresh_mode(reader.u8()?)?;
+    let flags = reader.u8()?;
+    let reserved = reader.u16_le()?;
+    if (flags & (wire::DRIVE_WRITE_FLAG_RESERVED as u8)) != 0 {
+        return Err(CommandDecodeError::InvalidConfig);
+    }
+    let old_etag = if (flags & (wire::DRIVE_WRITE_FLAG_ETAG as u8)) != 0 {
+        Some(reader.u32_be()?)
+    } else {
+        None
+    };
+    let rect = if (flags & (wire::DRIVE_WRITE_FLAG_RECT as u8)) != 0 {
+        let x = reader.u16_le()?;
+        let y = reader.u16_le()?;
+        let w = reader.u16_le()?;
+        let h = reader.u16_le()?;
+        Some(PartialRect { x, y, w, h })
+    } else {
+        None
+    };
+    let uncompressed_size = if (flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0 {
+        let sz = reader.u32_le()?;
+        if sz == 0 {
+            return Err(CommandDecodeError::InvalidConfig);
+        }
+        Some(sz)
+    } else {
+        None
+    };
+    Ok(Command::DriveWriteStart {
+        config: DriveStartConfig {
+            mode,
+            refresh,
+            flags,
+            reserved,
+            old_etag,
+            rect,
+            uncompressed_size,
+        },
+        initial_data: reader.remaining(),
     })
 }
 

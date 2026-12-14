@@ -36,6 +36,7 @@ pub mod types;
 
 use std::collections::BTreeMap;
 
+use self::types::DriveModeSummary;
 use od_proto::direct::TransferCapabilities;
 use od_proto::drive_modes::InvalidationReason;
 use od_proto::upload_policy::{
@@ -1682,7 +1683,12 @@ impl<S: Storage> Coordinator<S> {
                         Ok(plan) => {
                             spec.prefer_compression = plan.encoding
                                 == od_proto::upload_policy::UploadEncoding::Compressed;
-                            match plan.path {
+                            let path = if spec.drive_mode.is_some() {
+                                UploadPath::Direct
+                            } else {
+                                plan.path
+                            };
+                            match path {
                                 UploadPath::Pipe => PipeUploadDriver::start(
                                     now_ms,
                                     self.config.upload_inactivity_timeout_ms,
@@ -2137,6 +2143,7 @@ impl<S: Storage> Coordinator<S> {
                 } => {
                     if raw_config.is_empty() {
                         dev.drive_caps = None;
+                        dev.drive_modes.clear();
                         dev.transfer_caps = state::DEFAULT_TRANSFER_CAPS;
                         dev.partial_state
                             .invalidate(InvalidationReason::DeviceChanged);
@@ -2147,10 +2154,13 @@ impl<S: Storage> Coordinator<S> {
                             config_transfer_caps.unwrap_or(state::DEFAULT_TRANSFER_CAPS);
                         if let Some(caps) = capabilities {
                             dev.drive_caps = Some(*caps);
+                            dev.drive_modes =
+                                parse_drive_mode_summaries(raw_config, caps.color_scheme());
                         } else {
                             // Non-empty config without drive-mode capabilities invalidates stale
                             // cached capabilities so they cannot authorize future uploads (R6).
                             dev.drive_caps = None;
+                            dev.drive_modes.clear();
                             next_tc.supports_partial = false;
                             dev.partial_state
                                 .invalidate(InvalidationReason::DeviceChanged);
@@ -2438,4 +2448,38 @@ impl<S: Storage> Coordinator<S> {
         self.record_job_terminal(now_ms, active.job_id, active.caller, outcome, effects);
         self.bump_revision();
     }
+}
+
+fn parse_drive_mode_summaries(raw_config: &[u8], default_scheme: u8) -> Vec<DriveModeSummary> {
+    let Ok(env) = od_proto::config::FlexEnvelope::parse(raw_config) else {
+        return Vec::new();
+    };
+    let mut modes = Vec::new();
+    for item in env
+        .tlvs()
+        .iter_of::<od_proto::generated::tlv_schema::DisplayMode<'_>>()
+    {
+        let Ok((_, mode)) = item else { continue };
+        if mode.instance_number() != 0 {
+            continue;
+        }
+        let raw_name = mode.mode_name();
+        let name_len = raw_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_name.len());
+        let name = String::from_utf8_lossy(&raw_name[..name_len]).into_owned();
+        let color_scheme = if mode.color_scheme() == 0xff {
+            default_scheme
+        } else {
+            mode.color_scheme()
+        };
+        modes.push(DriveModeSummary {
+            mode_index: mode.mode_index(),
+            name,
+            color_scheme,
+            passes: mode.passes().max(1),
+        });
+    }
+    modes
 }

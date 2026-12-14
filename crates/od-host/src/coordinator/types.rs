@@ -268,6 +268,7 @@ pub struct UploadImageSpec {
     pub prefer_compression: bool,
     pub require_auth: bool,
     pub security: DirectSecurity,
+    pub drive_mode: Option<u8>,
 }
 
 impl UploadImageSpec {
@@ -709,6 +710,14 @@ pub struct RouteSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveModeSummary {
+    pub mode_index: u8,
+    pub name: String,
+    pub color_scheme: u8,
+    pub passes: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceSnapshot {
     pub device_id: DeviceId,
     pub display_name: Option<String>,
@@ -719,6 +728,7 @@ pub struct DeviceSnapshot {
     pub routes: Vec<RouteSnapshot>,
     pub transfer_capabilities: TransferCapabilities,
     pub drive_capabilities: Option<DriveModeCapabilities>,
+    pub drive_modes: Vec<DriveModeSummary>,
     pub partial_state: PartialState,
     pub needs_reconciliation: bool,
     pub needs_display_baseline: bool,

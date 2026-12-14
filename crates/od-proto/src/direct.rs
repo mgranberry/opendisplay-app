@@ -1,5 +1,6 @@
 //! Direct (`0x0070`–`0x0072`) and 1-bpp partial (`0x0076`) fallback transfers.
 
+use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::wire::WireWriter;
@@ -8,6 +9,10 @@ const OPCODE_LEN: usize = size_of::<u16>();
 const COMPRESSED_START_PREFIX_LEN: usize = size_of::<u32>();
 const PARTIAL_START_PREFIX_LEN: usize =
     size_of::<u8>() + 2 * size_of::<u32>() + 4 * size_of::<u16>();
+const DRIVE_START_BASE_LEN: usize = 5;
+const DRIVE_START_ETAG_LEN: usize = size_of::<u32>();
+const DRIVE_START_RECT_LEN: usize = 4 * size_of::<u16>();
+const DRIVE_START_COMPRESSED_LEN: usize = size_of::<u32>();
 const MAX_START_ENCRYPTED: usize = 154;
 const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
 // Pinned protocol header CMD_DIRECT_WRITE_DATA payload ceilings.
@@ -102,6 +107,64 @@ pub struct PartialStartConfig {
     pub is_1bpp: bool,
 }
 
+/// Parameters for `CMD_DRIVE_WRITE_START` (`0x0085`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveStartConfig {
+    pub mode: u8,
+    pub refresh: DirectRefreshMode,
+    pub flags: u8,
+    pub reserved: u16,
+    pub old_etag: Option<u32>,
+    pub rect: Option<PartialRect>,
+    pub uncompressed_size: Option<u32>,
+}
+
+impl DriveStartConfig {
+    /// Returns the fixed + optional header byte length (excluding the 2-byte opcode and `initial_data`).
+    pub fn header_len(&self) -> usize {
+        DRIVE_START_BASE_LEN
+            + if self.old_etag.is_some() {
+                DRIVE_START_ETAG_LEN
+            } else {
+                0
+            }
+            + if self.rect.is_some() {
+                DRIVE_START_RECT_LEN
+            } else {
+                0
+            }
+            + if self.uncompressed_size.is_some() {
+                DRIVE_START_COMPRESSED_LEN
+            } else {
+                0
+            }
+    }
+
+    /// Validates flag-bit consistency and non-zero uncompressed size.
+    pub fn is_valid(&self) -> bool {
+        if (self.flags & (wire::DRIVE_WRITE_FLAG_RESERVED as u8)) != 0 {
+            return false;
+        }
+        if self.uncompressed_size == Some(0) {
+            return false;
+        }
+        let has_etag = (self.flags & (wire::DRIVE_WRITE_FLAG_ETAG as u8)) != 0;
+        let has_rect = (self.flags & (wire::DRIVE_WRITE_FLAG_RECT as u8)) != 0;
+        let has_comp = (self.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;
+        self.old_etag.is_some() == has_etag
+            && self.rect.is_some() == has_rect
+            && self.uncompressed_size.is_some() == has_comp
+    }
+}
+
+/// Decoded `CMD_DRIVE_WRITE_START` (`0x0085`) acceptance payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveStartAck {
+    pub mode: u8,
+    pub passes: u8,
+    pub temp_c: i8,
+}
+
 /// Scoped `0x0076` partial-write NACK codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartialNack {
@@ -144,6 +207,7 @@ impl PartialNack {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectEvent {
     Started,
+    DriveStartAccepted(DriveStartAck),
     CompressionRefused,
     DataAcked,
     EndAcked,
@@ -154,6 +218,7 @@ pub enum DirectEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectError {
     InvalidPartial,
+    InvalidDriveArgs,
     InvalidSize,
     StartTooLarge,
     DataTooLarge,
@@ -162,6 +227,7 @@ pub enum DirectError {
     Decode(DecodeError),
     StartRejected,
     PartialRejected(PartialNack),
+    DriveRejected { err: u8, mode: u8 },
     DataFailed,
     EndIncomplete,
     RefreshTimeout,
@@ -175,6 +241,7 @@ pub(crate) enum StartFormat {
     Bare,
     Compressed,
     Partial,
+    Drive(usize),
 }
 
 pub(crate) struct StartLengths {
@@ -190,6 +257,9 @@ impl StartFormat {
                 .checked_add(stream_len)
                 .ok_or(DirectError::StartTooLarge)?,
             Self::Partial => PARTIAL_START_PREFIX_LEN
+                .checked_add(stream_len)
+                .ok_or(DirectError::StartTooLarge)?,
+            Self::Drive(header_len) => header_len
                 .checked_add(stream_len)
                 .ok_or(DirectError::StartTooLarge)?,
         };
@@ -242,11 +312,19 @@ enum Phase {
     Failed,
 }
 
-/// Stateful driver for `0x0070`–`0x0072` direct write and `0x0076` 1-bpp partial write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartKind {
+    Direct,
+    Partial,
+    Drive,
+}
+
+/// Stateful driver for `0x0070`–`0x0072` direct write, `0x0076` 1-bpp partial write,
+/// and `0x0085` drive-mode write.
 #[derive(Debug)]
 pub struct DirectTransfer {
     phase: Phase,
-    is_partial: bool,
+    start_kind: StartKind,
     compressed_start: bool,
     pending_etag: Option<u32>,
     committed_etag: Option<u32>,
@@ -256,7 +334,7 @@ impl DirectTransfer {
     pub const fn new() -> Self {
         Self {
             phase: Phase::Idle,
-            is_partial: false,
+            start_kind: StartKind::Direct,
             compressed_start: false,
             pending_etag: None,
             committed_etag: None,
@@ -268,7 +346,9 @@ impl DirectTransfer {
     }
 
     pub(crate) fn awaiting_compressed_start_reply(&self) -> bool {
-        self.phase == Phase::WaitStart && self.compressed_start && !self.is_partial
+        self.phase == Phase::WaitStart
+            && self.compressed_start
+            && self.start_kind == StartKind::Direct
     }
 
     /// Encodes `CMD_DIRECT_WRITE_START` (`0x0070`).
@@ -304,8 +384,56 @@ impl DirectTransfer {
                 .map_err(|_| DirectError::BufferTooShort)?;
         }
         self.phase = Phase::WaitStart;
-        self.is_partial = false;
+        self.start_kind = StartKind::Direct;
         self.compressed_start = uncompressed_size.is_some();
+        self.pending_etag = None;
+        Ok(needed)
+    }
+
+    /// Encodes `CMD_DRIVE_WRITE_START` (`0x0085`).
+    pub fn start_drive(
+        &mut self,
+        cfg: DriveStartConfig,
+        initial_data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, DirectError> {
+        if !cfg.is_valid() {
+            return Err(DirectError::InvalidDriveArgs);
+        }
+        let lengths = StartFormat::Drive(cfg.header_len()).lengths(initial_data.len())?;
+        if lengths.payload > wire::CONFIG_CHUNK_SIZE as usize {
+            return Err(DirectError::StartTooLarge);
+        }
+        let needed = lengths.frame;
+        let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
+        let mut w = WireWriter::new(slot);
+        w.u16_be(wire::CMD_DRIVE_WRITE_START as u16)
+            .map_err(|_| DirectError::BufferTooShort)?;
+        w.u8(cfg.mode).map_err(|_| DirectError::BufferTooShort)?;
+        w.u8(cfg.refresh as u8)
+            .map_err(|_| DirectError::BufferTooShort)?;
+        w.u8(cfg.flags).map_err(|_| DirectError::BufferTooShort)?;
+        w.u16_le(cfg.reserved)
+            .map_err(|_| DirectError::BufferTooShort)?;
+        if let Some(old_etag) = cfg.old_etag {
+            w.u32_be(old_etag)
+                .map_err(|_| DirectError::BufferTooShort)?;
+        }
+        if let Some(rect) = cfg.rect {
+            w.u16_le(rect.x).map_err(|_| DirectError::BufferTooShort)?;
+            w.u16_le(rect.y).map_err(|_| DirectError::BufferTooShort)?;
+            w.u16_le(rect.w).map_err(|_| DirectError::BufferTooShort)?;
+            w.u16_le(rect.h).map_err(|_| DirectError::BufferTooShort)?;
+        }
+        if let Some(size) = cfg.uncompressed_size {
+            w.u32_le(size).map_err(|_| DirectError::BufferTooShort)?;
+        }
+        w.write(initial_data)
+            .map_err(|_| DirectError::BufferTooShort)?;
+
+        self.phase = Phase::WaitStart;
+        self.start_kind = StartKind::Drive;
+        self.compressed_start = cfg.uncompressed_size.is_some();
         self.pending_etag = None;
         Ok(needed)
     }
@@ -357,7 +485,7 @@ impl DirectTransfer {
             .map_err(|_| DirectError::BufferTooShort)?;
 
         self.phase = Phase::WaitStart;
-        self.is_partial = true;
+        self.start_kind = StartKind::Partial;
         self.compressed_start = false;
         self.pending_etag = Some(partial.new_etag);
         Ok(needed)
@@ -445,45 +573,69 @@ impl DirectTransfer {
     }
 
     fn handle_start_reply(&mut self, frame: &[u8]) -> Result<DirectEvent, DirectError> {
-        if !self.is_partial && self.compressed_start && frame == LEGACY_COMPRESSION_REFUSAL {
+        if self.start_kind == StartKind::Direct
+            && self.compressed_start
+            && frame == LEGACY_COMPRESSION_REFUSAL
+        {
             self.phase = Phase::Failed;
             return Ok(DirectEvent::CompressionRefused);
         }
-        let expected = if self.is_partial {
-            wire::CMD_PARTIAL_WRITE_START as u16
-        } else {
-            wire::CMD_DIRECT_WRITE_START as u16
+        let expected = match self.start_kind {
+            StartKind::Direct => wire::CMD_DIRECT_WRITE_START as u16,
+            StartKind::Partial => wire::CMD_PARTIAL_WRITE_START as u16,
+            StartKind::Drive => wire::CMD_DRIVE_WRITE_START as u16,
         };
         let resp =
             ResponseDecoder::decode(wire::CommandOpcode(expected), SessionPhase::Reply, frame)?;
         match resp {
-            Response::Ack { .. } => {
+            Response::Ack { data, .. } => {
+                if self.start_kind == StartKind::Drive {
+                    if data.len() < 3 {
+                        self.phase = Phase::Failed;
+                        return Err(DirectError::UnexpectedResponse);
+                    }
+                    self.phase = Phase::Sending;
+                    return Ok(DirectEvent::DriveStartAccepted(DriveStartAck {
+                        mode: data[0],
+                        passes: data[1],
+                        temp_c: data[2] as i8,
+                    }));
+                }
                 self.phase = Phase::Sending;
                 Ok(DirectEvent::Started)
             }
-            Response::IntegrityFailure { .. } if !self.is_partial && self.compressed_start => {
+            Response::IntegrityFailure { .. }
+                if self.start_kind == StartKind::Direct && self.compressed_start =>
+            {
                 self.phase = Phase::Failed;
                 Ok(DirectEvent::CompressionRefused)
             }
             Response::Nack { data, .. } => {
                 self.phase = Phase::Failed;
-                if self.is_partial {
-                    let code = data.first().copied().unwrap_or(0);
-                    Err(DirectError::PartialRejected(PartialNack::from_wire(code)))
-                } else if self.compressed_start {
-                    let reason = data.first().copied().unwrap_or(0);
-                    if matches!(
-                        u32::from(reason),
-                        wire::OD_GATE_CLAIM_MODE
-                            | wire::OD_ERR_NEEDS_MIGRATION
-                            | wire::OD_ERR_PANEL_BUSY
-                    ) {
-                        Err(DirectError::StartRejected)
-                    } else {
-                        Ok(DirectEvent::CompressionRefused)
+                match self.start_kind {
+                    StartKind::Partial => {
+                        let code = data.first().copied().unwrap_or(0);
+                        Err(DirectError::PartialRejected(PartialNack::from_wire(code)))
                     }
-                } else {
-                    Err(DirectError::StartRejected)
+                    StartKind::Drive => {
+                        let err = data.first().copied().unwrap_or(0);
+                        let mode = data.get(1).copied().unwrap_or(0);
+                        Err(DirectError::DriveRejected { err, mode })
+                    }
+                    StartKind::Direct if self.compressed_start => {
+                        let reason = data.first().copied().unwrap_or(0);
+                        if matches!(
+                            u32::from(reason),
+                            wire::OD_GATE_CLAIM_MODE
+                                | wire::OD_ERR_NEEDS_MIGRATION
+                                | wire::OD_ERR_PANEL_BUSY
+                        ) {
+                            Err(DirectError::StartRejected)
+                        } else {
+                            Ok(DirectEvent::CompressionRefused)
+                        }
+                    }
+                    StartKind::Direct => Err(DirectError::StartRejected),
                 }
             }
             Response::AuthRequired { .. } => {

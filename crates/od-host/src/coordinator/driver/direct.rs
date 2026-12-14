@@ -1,8 +1,8 @@
 //! Direct and 1bpp partial upload protocol session driver.
 
 use od_proto::direct::{
-    select_transfer_route, DirectError, DirectEvent, DirectRefreshMode, PartialNack,
-    PartialStartConfig, TransferCapabilities, TransferRoute,
+    select_transfer_route, DirectError, DirectEvent, DirectRefreshMode, DriveStartConfig,
+    PartialNack, PartialStartConfig, TransferCapabilities, TransferRoute,
 };
 use od_proto::direct_session::{
     DirectSession, DirectSessionError, DirectSessionEvent, DirectSessionState, DirectStart,
@@ -138,6 +138,7 @@ impl DirectCore {
                     )
                 }
                 Ok(DirectSessionEvent::Direct(DirectEvent::Started))
+                | Ok(DirectSessionEvent::Direct(DirectEvent::DriveStartAccepted(_)))
                 | Ok(DirectSessionEvent::Direct(DirectEvent::DataAcked)) => {
                     core.awaiting_protocol_ack = false;
                     core.renew_inactivity(direct, now_ms);
@@ -245,48 +246,90 @@ impl DirectUploadDriver {
             ));
         }
 
-        let (start, compressed, is_partial) = match route {
-            TransferRoute::Partial1bpp => {
-                let ValidatedPartialInputs {
-                    rect,
-                    old_etag,
-                    new_etag,
-                } = validate_partial_upload_inputs(partial_state, spec)?;
-                let cfg = PartialStartConfig {
-                    flags: 0,
-                    old_etag,
-                    new_etag,
-                    x: rect.x,
-                    y: rect.y,
-                    w: rect.w,
-                    h: rect.h,
-                    is_1bpp: true,
+        let (start, compressed, is_partial) = if let Some(mode) = spec.drive_mode {
+            let refresh = match spec.refresh_mode {
+                UploadRefreshMode::Full => DirectRefreshMode::Full,
+                UploadRefreshMode::Fast => DirectRefreshMode::Fast,
+                UploadRefreshMode::Partial => DirectRefreshMode::Partial,
+            };
+            let (compressed, uncompressed_size) =
+                if spec.prefer_compression && capabilities.supports_compression {
+                    let sz = u32::try_from(spec.frame_bytes.len())
+                        .map_err(|_| FailureReason::Protocol("image exceeds u32".into()))?;
+                    (Some(compress_all(&spec.frame_bytes)?), Some(sz))
+                } else {
+                    (None, None)
                 };
-                (
-                    DirectStart::Partial {
-                        config: cfg,
-                        initial_stream: &[],
-                        panel_width: spec.width,
-                        panel_height: spec.height,
-                    },
-                    None,
-                    true,
-                )
+            let mut flags = 0u8;
+            if uncompressed_size.is_some() {
+                flags |= u8::try_from(wire::DRIVE_WRITE_FLAG_COMPRESSED)
+                    .map_err(|_| FailureReason::Protocol("invalid drive compressed flag".into()))?;
             }
-            TransferRoute::DirectCompressed if spec.prefer_compression => {
-                let uncompressed_size = u32::try_from(spec.frame_bytes.len())
-                    .map_err(|_| FailureReason::Protocol("image exceeds u32".into()))?;
-                let comp = compress_all(&spec.frame_bytes)?;
-                (
-                    DirectStart::Compressed {
-                        uncompressed_size,
-                        initial_zlib: &[],
-                    },
-                    Some(comp),
-                    false,
-                )
+            if spec.partial_rect.is_some() {
+                flags |= u8::try_from(wire::DRIVE_WRITE_FLAG_RECT)
+                    .map_err(|_| FailureReason::Protocol("invalid drive rect flag".into()))?;
             }
-            _ => (DirectStart::Uncompressed, None, false),
+            let cfg = DriveStartConfig {
+                mode,
+                refresh,
+                flags,
+                reserved: 0,
+                old_etag: None,
+                rect: spec.partial_rect,
+                uncompressed_size,
+            };
+            (
+                DirectStart::Drive {
+                    config: cfg,
+                    initial_data: &[],
+                },
+                compressed,
+                false,
+            )
+        } else {
+            match route {
+                TransferRoute::Partial1bpp => {
+                    let ValidatedPartialInputs {
+                        rect,
+                        old_etag,
+                        new_etag,
+                    } = validate_partial_upload_inputs(partial_state, spec)?;
+                    let cfg = PartialStartConfig {
+                        flags: 0,
+                        old_etag,
+                        new_etag,
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.w,
+                        h: rect.h,
+                        is_1bpp: true,
+                    };
+                    (
+                        DirectStart::Partial {
+                            config: cfg,
+                            initial_stream: &[],
+                            panel_width: spec.width,
+                            panel_height: spec.height,
+                        },
+                        None,
+                        true,
+                    )
+                }
+                TransferRoute::DirectCompressed if spec.prefer_compression => {
+                    let uncompressed_size = u32::try_from(spec.frame_bytes.len())
+                        .map_err(|_| FailureReason::Protocol("image exceeds u32".into()))?;
+                    let comp = compress_all(&spec.frame_bytes)?;
+                    (
+                        DirectStart::Compressed {
+                            uncompressed_size,
+                            initial_zlib: &[],
+                        },
+                        Some(comp),
+                        false,
+                    )
+                }
+                _ => (DirectStart::Uncompressed, None, false),
+            }
         };
 
         let start_frame_len = match start {
@@ -297,6 +340,12 @@ impl DirectUploadDriver {
             DirectStart::Partial { initial_stream, .. } => {
                 DIRECT_START_PARTIAL_HEADER_LEN.saturating_add(initial_stream.len())
             }
+            DirectStart::Drive {
+                config,
+                initial_data,
+            } => 2usize
+                .saturating_add(config.header_len())
+                .saturating_add(initial_data.len()),
         };
         if start_frame_len > max_payload {
             return Err(FailureReason::Protocol(

@@ -83,6 +83,7 @@ fn upload_spec(bytes: Vec<u8>, require_auth: bool) -> UploadImageSpec {
         prefer_compression: true,
         require_auth,
         security: DirectSecurity::Plaintext,
+        drive_mode: None,
     }
 }
 
@@ -4647,6 +4648,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
                 prefer_compression: true,
                 require_auth: false,
                 security: DirectSecurity::Plaintext,
+                drive_mode: None,
             }),
         )
         .unwrap();
@@ -5118,6 +5120,7 @@ fn stateful_random_action_fuzzer_upholds_all_invariants() {
                                 } else {
                                     DirectSecurity::Plaintext
                                 },
+                                drive_mode: None,
                             }
                         };
                         let spec = match rng.gen_usize(6) {
@@ -7179,6 +7182,7 @@ fn a1_endpoint_verification_and_planned_reconnect_hardening() {
                         prefer_compression: false,
                         require_auth: false,
                         security: DirectSecurity::Plaintext,
+                        drive_mode: None,
                     }),
                 ],
             },
@@ -7362,6 +7366,7 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
                 prefer_compression: false,
                 require_auth: false,
                 security: DirectSecurity::Plaintext,
+                drive_mode: None,
             }),
         )
         .unwrap();
@@ -7608,6 +7613,7 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             prefer_compression: false,
             require_auth: false,
             security: DirectSecurity::Plaintext,
+            drive_mode: None,
         }),
     );
     assert_eq!(partial_err, Err(RejectReason::NeedsReconciliation));
@@ -8156,6 +8162,7 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
                         prefer_compression: false,
                         require_auth: false,
                         security: DirectSecurity::Plaintext,
+                        drive_mode: None,
                     }),
                 ],
             },
@@ -8318,6 +8325,7 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
                         prefer_compression: false,
                         require_auth: false,
                         security: DirectSecurity::Plaintext,
+                        drive_mode: None,
                     }),
                 ],
             },
@@ -9275,6 +9283,7 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
                             prefer_compression: false,
                             require_auth: false,
                             security: DirectSecurity::Plaintext,
+                            drive_mode: None,
                         }),
                     ],
                 },
@@ -9623,6 +9632,7 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 prefer_compression: false,
                 require_auth: false,
                 security: DirectSecurity::Plaintext,
+                drive_mode: None,
             }),
         )
         .unwrap();
@@ -9818,6 +9828,7 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                     prefer_compression: false,
                     require_auth: false,
                     security: DirectSecurity::Plaintext,
+                    drive_mode: None,
                 }),
             )
             .unwrap();
@@ -9931,6 +9942,7 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                     prefer_compression: false,
                     require_auth: false,
                     security: DirectSecurity::Plaintext,
+                    drive_mode: None,
                 }),
             )
             .unwrap();
@@ -9982,6 +9994,7 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                     prefer_compression: false,
                     require_auth: false,
                     security: DirectSecurity::Plaintext,
+                    drive_mode: None,
                 }),
             )
             .unwrap();
@@ -11591,6 +11604,7 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                             prefer_compression: false,
                             require_auth: true,
                             security: DirectSecurity::Plaintext,
+                            drive_mode: None,
                         }),
                         CompoundStep::PlannedReconnect {
                             new_route: Some(new_lan.clone()),
@@ -11607,6 +11621,7 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                             prefer_compression: false,
                             require_auth: true,
                             security: DirectSecurity::Plaintext,
+                            drive_mode: None,
                         }),
                     ],
                 },

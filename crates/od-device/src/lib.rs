@@ -161,6 +161,8 @@ pub struct DeviceReply {
     pub data_offset: Option<usize>,
     pub pipe_ooo: bool,
     pub pipe_dup: bool,
+    pub drive_mode: Option<u8>,
+    pub active_display: Option<DisplayConfiguration>,
 }
 
 impl DeviceReply {
@@ -205,6 +207,8 @@ impl DeviceReply {
             data_offset,
             pipe_ooo: false,
             pipe_dup: false,
+            drive_mode: None,
+            active_display: None,
         })
     }
 
@@ -239,6 +243,7 @@ pub trait DisplaySink {
     async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error>;
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error>;
     async fn abort(&mut self);
+    fn select_drive_mode(&mut self, _mode: Option<u8>) {}
 }
 
 /// Adapter wrapping a [`DeviceLogger`] as an infallible [`DisplaySink`].
@@ -653,6 +658,178 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 PipeReceiveError::BufferTooShort => DeviceError::PacketTooLarge,
                 _ => DeviceError::InvalidRequest,
             })
+    }
+
+    /// Processes `CMD_DRIVE_WRITE_START` (`0x0085`) against `config_blob`, returning
+    /// `(reply, initial_data_offset)` where `initial_data_offset` is the byte offset
+    /// within `request` where optional inline payload bytes begin.
+    pub fn handle_drive_write_start(
+        &mut self,
+        request: &[u8],
+        config_blob: &[u8],
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        let was_active = self.active_protocol == ActiveProtocol::Direct;
+        let cmd = od_proto::command::CommandDecoder::decode_direct(request)
+            .map_err(|_| DeviceError::InvalidRequest)?;
+        let od_proto::command::Command::DriveWriteStart {
+            config,
+            initial_data,
+        } = cmd
+        else {
+            return Err(DeviceError::InvalidRequest);
+        };
+        let initial_offset = request.len().saturating_sub(initial_data.len());
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+
+        let Ok(env) = od_proto::config::FlexEnvelope::parse(config_blob) else {
+            let len = ResponseEncoder::encode_drive_start_nack(
+                wire::OD_ERR_DRIVE_NO_CONFIG as u8,
+                config.mode,
+                &mut reply_buf,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                request.len(),
+            ));
+        };
+        let Ok(Some(mode_meta)) =
+            od_proto::drive_modes::ConfiguredDriveMode::from_flex(&env, 0, config.mode)
+        else {
+            let len = ResponseEncoder::encode_drive_start_nack(
+                wire::OD_ERR_DRIVE_BAD_MODE as u8,
+                config.mode,
+                &mut reply_buf,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                request.len(),
+            ));
+        };
+
+        let (eff_w, eff_h) = match config.rect {
+            Some(r) => (r.w, r.h),
+            None => (mode_meta.width(), mode_meta.height()),
+        };
+        let effective_display = DisplayConfiguration {
+            width: eff_w,
+            height: eff_h,
+            color_scheme: mode_meta.color_scheme(),
+            supports_partial: mode_meta.supports_rectangle(),
+        };
+        let Some(expected_bytes) = effective_display
+            .frame_len()
+            .and_then(|n| n.checked_mul(usize::from(mode_meta.passes())))
+        else {
+            let len = ResponseEncoder::encode_drive_start_nack(
+                wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+                config.mode,
+                &mut reply_buf,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                request.len(),
+            ));
+        };
+        let Ok(expected_u32) = u32::try_from(expected_bytes) else {
+            let len = ResponseEncoder::encode_drive_start_nack(
+                wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+                config.mode,
+                &mut reply_buf,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                request.len(),
+            ));
+        };
+        if expected_bytes > CAPACITY {
+            let len = ResponseEncoder::encode_drive_start_nack(
+                wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+                config.mode,
+                &mut reply_buf,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                request.len(),
+            ));
+        }
+
+        let outcome = self
+            .receiver
+            .begin_drive_write(
+                config,
+                mode_meta.passes(),
+                expected_u32,
+                0x7f,
+                &mut self.inflater,
+                &mut reply_buf,
+            )
+            .map_err(|err| match err {
+                DirectReceiveError::InvalidConfig
+                | DirectReceiveError::InvalidFrame
+                | DirectReceiveError::WrongPhase => DeviceError::InvalidRequest,
+                DirectReceiveError::BufferTooShort => DeviceError::FrameTooLarge,
+            })?;
+
+        let mut begin_frame_pending = false;
+        let mut abort_pending = false;
+        let mut drive_mode = None;
+        let mut active_display = None;
+        match outcome.event {
+            DirectReceiveEvent::Started { .. } => {
+                self.active_protocol = ActiveProtocol::Direct;
+                begin_frame_pending = true;
+                drive_mode = Some(config.mode);
+                active_display = Some(effective_display);
+            }
+            DirectReceiveEvent::Rejected { .. }
+                if self.receiver.phase() == DirectReceivePhase::Failed =>
+            {
+                abort_pending = was_active;
+                self.reset();
+            }
+            _ => {}
+        }
+
+        let mut reply = DeviceReply::with_lifecycle(
+            &reply_buf[..outcome.reply_len],
+            begin_frame_pending,
+            false,
+            abort_pending,
+            false,
+            None,
+        )?;
+        reply.partial_rect = config.rect;
+        reply.drive_mode = drive_mode;
+        reply.active_display = active_display;
+        Ok((reply, initial_offset))
+    }
+
+    /// Streams optional inline `initial_data` from `CMD_DRIVE_WRITE_START` (`0x0085`)
+    /// into `sink` after `begin_frame` has succeeded.
+    pub async fn feed_initial_drive_data_streaming<E, F>(
+        &mut self,
+        initial_data: &[u8],
+        chunk_buf: &mut [u8],
+        sink: F,
+    ) -> Result<(), DeviceError>
+    where
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        if self
+            .receiver
+            .feed_initial_drive_data_async(initial_data, &mut self.inflater, chunk_buf, sink)
+            .await
+            .is_err()
+        {
+            self.reset();
+            return Err(DeviceError::InvalidRequest);
+        }
+        Ok(())
     }
 
     fn reset(&mut self) {
@@ -1184,6 +1361,61 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             self.owner = Some(generation);
         }
         Ok(result)
+    }
+
+    pub fn handle_drive_write_start(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+        config_blob: &[u8],
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        if !self.connections.contains(&Some(generation)) {
+            return Err(DeviceError::RetiredConnection);
+        }
+        if self.owner.is_some_and(|owner| owner != generation) {
+            let mode = request.get(2).copied().unwrap_or(0);
+            let mut nack = [0u8; 4];
+            let len = ResponseEncoder::encode_drive_start_nack(
+                wire::OD_ERR_DRIVE_PANEL_BUSY as u8,
+                mode,
+                &mut nack,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return Ok((
+                DeviceReply::from_slice(&nack[..len], false, false, None)?,
+                request.len(),
+            ));
+        }
+        let (reply, offset) = self.core.handle_drive_write_start(request, config_blob)?;
+        if self.owner == Some(generation) && !self.core.is_active() {
+            self.owner = None;
+        } else if self.owner.is_none() && self.core.is_active() {
+            self.owner = Some(generation);
+        }
+        Ok((reply, offset))
+    }
+
+    pub async fn feed_initial_drive_data_streaming<E, F>(
+        &mut self,
+        generation: u32,
+        initial_data: &[u8],
+        chunk_buf: &mut [u8],
+        sink: F,
+    ) -> Result<(), DeviceError>
+    where
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        if self.owner != Some(generation) {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let res = self
+            .core
+            .feed_initial_drive_data_streaming(initial_data, chunk_buf, sink)
+            .await;
+        if res.is_err() {
+            self.owner = None;
+        }
+        res
     }
 
     /// Complete the owning connection's pending refresh and release ownership.
@@ -1830,6 +2062,112 @@ mod tests {
         assert_eq!(
             DisplayConfiguration::from_blob_or(&blob[..len_zero], fallback),
             fallback
+        );
+    }
+
+    #[test]
+    fn device_core_handles_drive_write_start_for_gray4_on_1bpp_default() {
+        use od_proto::config::encode_config;
+        use od_proto::direct::{DirectRefreshMode, DirectTransfer, DriveStartConfig};
+        use od_proto::generated::tlv_schema::DisplayConfig;
+
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_pixel_width(800);
+        disp.set_pixel_height(480);
+        disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+        disp.set_partial_update_support(1);
+
+        let mut pkts = [0u8; 1024];
+        let mut pos = 0usize;
+        pkts[pos] = 0;
+        pkts[pos + 1] = DisplayConfig::<()>::ID;
+        pos += 2;
+        pkts[pos..pos + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+        pos += disp.as_bytes().len();
+        for pkt in crate::generated::drive_presets::EP426_800X480.packets {
+            pkts[pos] = pkt.number;
+            pkts[pos + 1] = pkt.id;
+            pkts[pos + 2..pos + 4].copy_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pos += 4;
+            pkts[pos..pos + pkt.body.len()].copy_from_slice(pkt.body);
+            pos += pkt.body.len();
+        }
+        let mut config_blob = [0u8; 1280];
+        let cfg_len = encode_config(&pkts[..pos], &mut config_blob).unwrap();
+
+        let mono_display = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let mut core = DeviceCore::<96_000>::new(mono_display).unwrap();
+
+        let mut tx = DirectTransfer::new();
+        let mut req = [0u8; 32];
+        let bad_len = tx
+            .start_drive(
+                DriveStartConfig {
+                    mode: 9,
+                    refresh: DirectRefreshMode::Full,
+                    flags: 0,
+                    reserved: 0,
+                    old_etag: None,
+                    rect: None,
+                    uncompressed_size: None,
+                },
+                &[],
+                &mut req,
+            )
+            .unwrap();
+        let (bad_reply, _) = core
+            .handle_drive_write_start(&req[..bad_len], &config_blob[..cfg_len])
+            .unwrap();
+        assert_eq!(
+            bad_reply.response(),
+            &[
+                wire::RESP_NACK as u8,
+                wire::CMD_DRIVE_WRITE_START as u8,
+                wire::OD_ERR_DRIVE_BAD_MODE as u8,
+                9
+            ]
+        );
+
+        let mut tx2 = DirectTransfer::new();
+        let ok_len = tx2
+            .start_drive(
+                DriveStartConfig {
+                    mode: 2,
+                    refresh: DirectRefreshMode::Full,
+                    flags: 0,
+                    reserved: 0,
+                    old_etag: None,
+                    rect: None,
+                    uncompressed_size: None,
+                },
+                &[],
+                &mut req,
+            )
+            .unwrap();
+        let (ok_reply, offset) = core
+            .handle_drive_write_start(&req[..ok_len], &config_blob[..cfg_len])
+            .unwrap();
+        assert_eq!(offset, ok_len);
+        assert!(ok_reply.begin_frame_pending);
+        assert_eq!(ok_reply.drive_mode, Some(2));
+        assert_eq!(
+            ok_reply.active_display.map(|d| d.color_scheme),
+            Some(wire::ColorScheme::Gray4 as u8)
+        );
+        assert_eq!(
+            ok_reply.response(),
+            &[
+                wire::RESP_ACK as u8,
+                wire::CMD_DRIVE_WRITE_START as u8,
+                2,
+                1,
+                0x7f
+            ]
         );
     }
 }

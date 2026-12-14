@@ -136,6 +136,7 @@ pub struct UpdateOptions {
     pub require_auth: bool,
     pub establish_baseline: bool,
     pub security: DirectSecurity,
+    pub drive_mode: Option<u8>,
 }
 
 impl Default for UpdateOptions {
@@ -146,6 +147,7 @@ impl Default for UpdateOptions {
             require_auth: false,
             establish_baseline: false,
             security: DirectSecurity::Plaintext,
+            drive_mode: None,
         }
     }
 }

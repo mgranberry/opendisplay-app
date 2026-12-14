@@ -58,6 +58,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY> {
     active_display: DisplayConfiguration,
     busy_idle_high: bool,
     busy_timeout_ms: u64,
+    selected_mode: Option<u8>,
 }
 
 impl<'a, SPI, DC, RST, BUSY, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY>
@@ -103,6 +104,7 @@ where
             },
             busy_idle_high: false,
             busy_timeout_ms: 30_000,
+            selected_mode: None,
         }
     }
 
@@ -221,6 +223,27 @@ where
             }
         }
         fallback
+    }
+
+    fn find_mode_span_by_index(&self, mode_index: u8) -> Option<(usize, usize)> {
+        let env = FlexEnvelope::parse(self.config_blob).ok()?;
+        let base_ptr = self.config_blob.as_ptr() as usize;
+        for item in env.tlvs().iter_of::<DisplayMode<'_>>() {
+            let Ok((_, mode)) = item else { continue };
+            if mode.mode_index() != mode_index {
+                continue;
+            }
+            if mode.seq_len() & MODE_FLAG_UNCOMPRESSED_SEQ != 0 {
+                continue;
+            }
+            let seq_len = usize::from(mode.seq_len());
+            let Some(seq) = mode.tail().get(..seq_len) else {
+                continue;
+            };
+            let offset = (seq.as_ptr() as usize).checked_sub(base_ptr)?;
+            return Some((offset, seq.len()));
+        }
+        None
     }
 
     fn find_lut_span(&self, slot: u8) -> Option<(usize, usize)> {
@@ -554,9 +577,14 @@ where
         self.busy_idle_high = busy_idle;
         self.busy_timeout_ms = busy_to;
 
-        let (mode_offset, mode_len) = self
-            .find_mode_span(display.color_scheme, partial_rect.is_some())
-            .ok_or(FlexEpdError::MissingMode)?;
+        let (mode_offset, mode_len) = match self.selected_mode {
+            Some(idx) => self
+                .find_mode_span_by_index(idx)
+                .ok_or(FlexEpdError::MissingMode)?,
+            None => self
+                .find_mode_span(display.color_scheme, partial_rect.is_some())
+                .ok_or(FlexEpdError::MissingMode)?,
+        };
         self.active_mode_offset = mode_offset;
         self.active_mode_len = mode_len;
         self.seq_cursor = 0;
@@ -618,12 +646,18 @@ where
         self.flush_stage().await?;
         while self.step_until_image_or_end().await? {}
         self.run_sleep_sequence().await;
+        self.selected_mode = None;
         Ok(())
     }
 
     async fn abort(&mut self) {
         self.stage_len = 0;
+        self.selected_mode = None;
         self.run_sleep_sequence().await;
+    }
+
+    fn select_drive_mode(&mut self, mode: Option<u8>) {
+        self.selected_mode = mode;
     }
 }
 

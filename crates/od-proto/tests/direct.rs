@@ -255,3 +255,65 @@ fn bare_end_preserves_etag_staged_by_partial_start() {
         })
     );
 }
+
+#[test]
+fn drive_write_start_roundtrips_with_flags_and_nack() {
+    use od_proto::command::{Command, CommandDecoder};
+    use od_proto::direct::{DriveStartAck, DriveStartConfig};
+    use od_proto::drive_modes::PartialRect;
+    use od_proto::generated::wire_constants as wire;
+
+    let mut transfer = DirectTransfer::new();
+    let mut out = [0u8; 64];
+    let cfg = DriveStartConfig {
+        mode: 2,
+        refresh: DirectRefreshMode::Full,
+        flags: (wire::DRIVE_WRITE_FLAG_COMPRESSED
+            | wire::DRIVE_WRITE_FLAG_ETAG
+            | wire::DRIVE_WRITE_FLAG_RECT) as u8,
+        reserved: 0,
+        old_etag: Some(0x1234_5678),
+        rect: Some(PartialRect {
+            x: 8,
+            y: 16,
+            w: 80,
+            h: 40,
+        }),
+        uncompressed_size: Some(96_000),
+    };
+    let len = transfer.start_drive(cfg, &[0x78, 0x9c], &mut out).unwrap();
+    assert_eq!(
+        CommandDecoder::decode_direct(&out[..len]),
+        Ok(Command::DriveWriteStart {
+            config: cfg,
+            initial_data: &[0x78, 0x9c],
+        })
+    );
+    assert_eq!(
+        transfer.handle_frame(&[0x00, 0x85, 2, 1, (-5i8) as u8]),
+        Ok(DirectEvent::DriveStartAccepted(DriveStartAck {
+            mode: 2,
+            passes: 1,
+            temp_c: -5,
+        }))
+    );
+
+    let mut bad = DirectTransfer::new();
+    let bare_cfg = DriveStartConfig {
+        mode: 9,
+        refresh: DirectRefreshMode::Full,
+        flags: 0,
+        reserved: 0,
+        old_etag: None,
+        rect: None,
+        uncompressed_size: None,
+    };
+    bad.start_drive(bare_cfg, &[], &mut out).unwrap();
+    assert_eq!(
+        bad.handle_frame(&[0xff, 0x85, wire::OD_ERR_DRIVE_BAD_MODE as u8, 9]),
+        Err(DirectError::DriveRejected {
+            err: wire::OD_ERR_DRIVE_BAD_MODE as u8,
+            mode: 9,
+        })
+    );
+}

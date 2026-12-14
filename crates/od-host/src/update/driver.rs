@@ -1109,6 +1109,7 @@ where
             prefer_compression: plan.encoding == UploadEncoding::Compressed,
             require_auth: options.require_auth,
             security: options.security,
+            drive_mode: options.drive_mode,
         };
 
         let job_id = self

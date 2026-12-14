@@ -11,8 +11,8 @@ use super::driver::{DriverDeadlineKind, DriverStep};
 use super::types::{
     AuthRequestId, CallerId, CallerPermissions, CompoundStep, ConnectFailureKind,
     ConnectionGeneration, ConnectionHandle, ConnectionStateSnapshot, CoordinatorEffect, DeviceId,
-    DeviceSnapshot, DrainToken, JobId, JobSpec, JobStage, RouteId, RouteSelection, RouteSnapshot,
-    StepResult, TerminalOutcome, TimeoutPhase, WriteId,
+    DeviceSnapshot, DrainToken, DriveModeSummary, JobId, JobSpec, JobStage, RouteId,
+    RouteSelection, RouteSnapshot, StepResult, TerminalOutcome, TimeoutPhase, WriteId,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,6 +559,7 @@ pub(crate) struct DeviceState {
     pub hw_confirmed_routes: HashSet<RouteId>,
     pub transfer_caps: TransferCapabilities,
     pub drive_caps: Option<DriveModeCapabilities>,
+    pub drive_modes: Vec<DriveModeSummary>,
     pub supports_fast_refresh: Option<bool>,
     pub partial_state: PartialState,
     pub needs_config_reconciliation: bool,
@@ -586,6 +587,7 @@ impl DeviceState {
             hw_confirmed_routes: HashSet::new(),
             transfer_caps: DEFAULT_TRANSFER_CAPS,
             drive_caps: None,
+            drive_modes: Vec::new(),
             supports_fast_refresh: None,
             partial_state,
             needs_config_reconciliation,
@@ -701,6 +703,7 @@ impl DeviceState {
             routes: self.routes.clone(),
             transfer_capabilities: self.transfer_caps,
             drive_capabilities: self.drive_caps,
+            drive_modes: self.drive_modes.clone(),
             partial_state: self.partial_state,
             needs_reconciliation: self.needs_config_reconciliation,
             needs_display_baseline: self.needs_display_baseline,
