@@ -124,7 +124,14 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         let l1_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
         let l2_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
         let pwr_inverted = app::TELEMETRY.input_inverted(0);
-        let outcome = poller.poll(pwr_btn.is_high(), pwr_inverted, [l1_raw, l2_raw], BUTTON_POLL_MS);
+        let usb_aux = if usb_sense.is_high() { 0x80 } else { 0 };
+        let outcome = poller.poll(
+            pwr_btn.is_high(),
+            pwr_inverted,
+            [l1_raw, l2_raw],
+            usb_aux,
+            BUTTON_POLL_MS,
+        );
 
         match outcome.power_action {
             PowerButtonAction::ShortPress => esp_println::println!("btn=Power(short)"),
@@ -271,6 +278,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
         };
     let initial_usb = usb_sense.is_high();
+    app::TELEMETRY.update_buttons(if initial_usb { 0x80 } else { 0 }, false);
 
     match od_esp32::ble::init_ble_controller(peripherals.BT) {
         Ok(controller) => {

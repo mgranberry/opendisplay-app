@@ -309,6 +309,7 @@ impl<const N: usize> BoardInputPoller<N> {
         pwr_pin_high: bool,
         pwr_inverted: bool,
         ladder_raws: [u16; N],
+        aux_mask: u8,
         dt_ms: u32,
     ) -> BoardPollOutcome<N> {
         self.ticks = self.ticks.wrapping_add(1);
@@ -319,7 +320,7 @@ impl<const N: usize> BoardInputPoller<N> {
         };
         let power_action = self.power_button.poll(pwr_pressed, dt_ms);
         let mut pressed_edge = matches!(power_action, PowerButtonAction::ShortPress);
-        let mut button_mask = u8::from(self.power_button.is_pressed());
+        let mut button_mask = u8::from(self.power_button.is_pressed()) | aux_mask;
         let mut ladder_edges = [None; N];
 
         for i in 0..N {
@@ -601,28 +602,30 @@ mod tests {
         );
 
         // Tick 1: release power button (high when inverted), ladder 1 in band (1st sample).
-        let o1 = poller.poll(true, true, [100, 4095], 50);
+        let o1 = poller.poll(true, true, [100, 4095], 0x80, 50);
         assert!(!o1.sample_power_now);
+        assert!(!o1.pressed_edge);
+        assert_eq!(o1.button_mask, 0x80);
         assert_eq!(o1.ladder_edges, [None, None]);
 
         // Tick 2: ladder 1 confirms (2nd sample), sample_power_now fires.
-        let o2 = poller.poll(true, true, [100, 4095], 50);
+        let o2 = poller.poll(true, true, [100, 4095], 0x80, 50);
         assert!(o2.sample_power_now);
         assert_eq!(o2.ladder_edges, [Some(1), None]);
         assert!(o2.pressed_edge);
-        assert_eq!(o2.button_mask, 1 << 1);
+        assert_eq!(o2.button_mask, 0x80 | (1 << 1));
         tel.update_buttons(o2.button_mask, o2.pressed_edge);
 
         let snap = tel.snapshot();
         assert_eq!(snap.battery_mv, 4200);
         assert!(snap.usb_powered);
-        assert_eq!(snap.button_data, 1 << 1);
+        assert_eq!(snap.button_data, 0x80 | (1 << 1));
         assert_eq!(snap.loop_counter, 1);
 
         // Digital-only board (N = 0) compiles and polls cleanly.
         let mut digital_only: BoardInputPoller<0> =
             BoardInputPoller::new(PowerLatchButton::default(), [], 1);
-        let od = digital_only.poll(true, true, [], 50);
+        let od = digital_only.poll(true, true, [], 0, 50);
         assert!(od.sample_power_now);
     }
 }
