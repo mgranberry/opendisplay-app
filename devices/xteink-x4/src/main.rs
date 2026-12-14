@@ -2,8 +2,6 @@
 #![no_main]
 
 use esp_alloc as _;
-use esp_radio::ble::controller::BleConnector;
-use od_device_ble::ExternalController;
 mod app;
 use esp_backtrace as _;
 use esp_hal::timer::timg::TimerGroup;
@@ -13,11 +11,15 @@ esp_bootloader_esp_idf::esp_app_desc!();
 #[esp_rtos::main]
 async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
+    // Hold battery power latch HIGH immediately on boot and park idle SPI/RST pins.
+    let _pwr_latch = od_esp32::power::hold_power_latch(peripherals.GPIO13);
+    let _sd_cs = od_esp32::power::park_pin_high(peripherals.GPIO12);
+    let _epd_rst = od_esp32::power::park_pin_high(peripherals.GPIO5);
+
     let timer = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timer.timer0);
-    esp_alloc::heap_allocator!(size: 72 * 1024);
-    let connector = BleConnector::new(peripherals.BT, Default::default()).unwrap();
-    let controller: ExternalController<_, 20> = ExternalController::new(connector);
+    esp_alloc::heap_allocator!(size: 128 * 1024);
+    let controller = od_esp32::ble::init_ble_controller(peripherals.BT).unwrap();
     app::run(controller).await;
     loop {
         core::hint::spin_loop();

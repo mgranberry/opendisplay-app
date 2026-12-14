@@ -4,9 +4,16 @@
 //! controller bring-up, BLE event delivery, logging, interrupts and a display
 //! configuration; this crate owns the application state for a Direct upload.
 
+#[cfg(feature = "zlib-rs")]
+extern crate alloc;
+
+#[cfg(not(feature = "zlib-rs"))]
+use od_proto::direct_receiver::NoInflater;
+#[cfg(feature = "zlib-rs")]
+use od_proto::direct_receiver::{DirectInflater, InflateError};
 use od_proto::direct_receiver::{
     DirectReceiveError, DirectReceiveEvent, DirectReceivePhase, DirectReceiver,
-    DirectReceiverConfig, NoInflater,
+    DirectReceiverConfig,
 };
 use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
 use od_proto::response::ResponseEncoder;
@@ -145,9 +152,147 @@ impl<const CAPACITY: usize> DeviceProtocol for DeviceCore<CAPACITY> {
     }
 }
 
+#[cfg(feature = "zlib-rs")]
+#[derive(Default)]
+struct ZlibRsInflater {
+    state: Option<alloc::boxed::Box<zlib_rs::Inflate>>,
+    expected: u32,
+    emitted: u32,
+    stream_end: bool,
+}
+
+#[cfg(feature = "zlib-rs")]
+impl DirectInflater for ZlibRsInflater {
+    fn begin(&mut self, expected_uncompressed: u32) -> Result<(), InflateError> {
+        self.state = Some(alloc::boxed::Box::new(zlib_rs::Inflate::new(true, 15)));
+        self.expected = expected_uncompressed;
+        self.emitted = 0;
+        self.stream_end = false;
+        Ok(())
+    }
+
+    fn push(
+        &mut self,
+        compressed: &[u8],
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), InflateError>,
+    ) -> Result<u32, InflateError> {
+        let Some(inflater) = self.state.as_mut() else {
+            return Err(InflateError::CorruptStream);
+        };
+        if self.stream_end {
+            return if compressed.is_empty() {
+                Ok(0)
+            } else {
+                Err(InflateError::CorruptStream)
+            };
+        }
+        let mut input = compressed;
+        let mut produced = 0u32;
+        let mut out = [0u8; 256];
+        loop {
+            let before_in = inflater.total_in();
+            let before_out = inflater.total_out();
+            let status = inflater
+                .decompress(input, &mut out, zlib_rs::InflateFlush::NoFlush)
+                .map_err(|_| InflateError::CorruptStream)?;
+            let consumed = (inflater.total_in() - before_in) as usize;
+            let written = (inflater.total_out() - before_out) as usize;
+            input = &input[consumed..];
+            if written > 0 {
+                let written_u32 =
+                    u32::try_from(written).map_err(|_| InflateError::OutputOverflow)?;
+                let next_emitted = self
+                    .emitted
+                    .checked_add(written_u32)
+                    .ok_or(InflateError::OutputOverflow)?;
+                if next_emitted > self.expected {
+                    return Err(InflateError::OutputOverflow);
+                }
+                self.emitted = next_emitted;
+                produced = produced
+                    .checked_add(written_u32)
+                    .ok_or(InflateError::OutputOverflow)?;
+                on_chunk(&out[..written])?;
+            }
+            if status == zlib_rs::Status::StreamEnd {
+                self.stream_end = true;
+                if !input.is_empty() {
+                    return Err(InflateError::CorruptStream);
+                }
+                break;
+            }
+            if input.is_empty() && written < out.len() {
+                break;
+            }
+            if consumed == 0 && written == 0 {
+                break;
+            }
+        }
+        Ok(produced)
+    }
+
+    fn finish(
+        &mut self,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), InflateError>,
+    ) -> Result<u32, InflateError> {
+        let Some(inflater) = self.state.as_mut() else {
+            return Err(InflateError::CorruptStream);
+        };
+        let mut produced = 0u32;
+        if !self.stream_end {
+            let mut out = [0u8; 256];
+            loop {
+                let before_out = inflater.total_out();
+                let status = inflater
+                    .decompress(&[], &mut out, zlib_rs::InflateFlush::Finish)
+                    .map_err(|_| InflateError::CorruptStream)?;
+                let written = (inflater.total_out() - before_out) as usize;
+                if written > 0 {
+                    let written_u32 =
+                        u32::try_from(written).map_err(|_| InflateError::OutputOverflow)?;
+                    let next_emitted = self
+                        .emitted
+                        .checked_add(written_u32)
+                        .ok_or(InflateError::OutputOverflow)?;
+                    if next_emitted > self.expected {
+                        return Err(InflateError::OutputOverflow);
+                    }
+                    self.emitted = next_emitted;
+                    produced = produced
+                        .checked_add(written_u32)
+                        .ok_or(InflateError::OutputOverflow)?;
+                    on_chunk(&out[..written])?;
+                }
+                if status == zlib_rs::Status::StreamEnd {
+                    self.stream_end = true;
+                    break;
+                }
+                if written == 0 {
+                    return Err(InflateError::CorruptStream);
+                }
+            }
+        }
+        if !self.stream_end || self.emitted != self.expected {
+            return Err(InflateError::CorruptStream);
+        }
+        Ok(produced)
+    }
+
+    fn reset(&mut self) {
+        self.state = None;
+        self.expected = 0;
+        self.emitted = 0;
+        self.stream_end = false;
+    }
+}
+
 /// Direct image receiver state shared by all platform applications.
 pub struct DeviceCore<const CAPACITY: usize> {
     receiver: DirectReceiver,
+    #[cfg(feature = "zlib-rs")]
+    inflater: ZlibRsInflater,
+    #[cfg(not(feature = "zlib-rs"))]
+    inflater: NoInflater,
 }
 
 impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
@@ -163,13 +308,19 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             panel_width: display.width,
             panel_height: display.height,
             expected_frame_bytes: expected_u32,
-            supports_compression: false,
+            supports_compression: cfg!(feature = "zlib-rs"),
             supports_partial: false,
             is_1bpp: true,
             initial_etag: None,
         })
         .map_err(|_| DeviceError::UnsupportedDisplay)?;
-        Ok(Self { receiver })
+        Ok(Self {
+            receiver,
+            #[cfg(feature = "zlib-rs")]
+            inflater: ZlibRsInflater::default(),
+            #[cfg(not(feature = "zlib-rs"))]
+            inflater: NoInflater,
+        })
     }
 
     fn is_active(&self) -> bool {
@@ -187,13 +338,28 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
     /// The transport adapter owns notification delivery and triggers `complete_refresh`
     /// when `reply.refresh_pending` is true.
     pub fn on_request(&mut self, request: &[u8]) -> Result<DeviceReply, DeviceError> {
+        self.on_request_with_sink(request, |_, _| {})
+    }
+
+    /// Consume one unencrypted v2 request payload, forwarding unpacked/decompressed
+    /// pixel chunks to `sink`.
+    pub fn on_request_with_sink(
+        &mut self,
+        request: &[u8],
+        mut sink: impl FnMut(u32, &[u8]),
+    ) -> Result<DeviceReply, DeviceError> {
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
-        let mut inflater = NoInflater;
         let outcome = self
             .receiver
-            .handle_frame(request, &mut inflater, &mut reply_buf, |_, _| {
-                Ok::<(), ()>(())
-            })
+            .handle_frame(
+                request,
+                &mut self.inflater,
+                &mut reply_buf,
+                |offset, chunk| {
+                    sink(offset, chunk);
+                    Ok::<(), ()>(())
+                },
+            )
             .map_err(|err| match err {
                 DirectReceiveError::InvalidFrame
                 | DirectReceiveError::InvalidConfig
@@ -284,6 +450,15 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         generation: u32,
         request: &[u8],
     ) -> Result<DeviceReply, DeviceError> {
+        self.on_request_with_sink(generation, request, |_, _| {})
+    }
+
+    pub fn on_request_with_sink(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+        sink: impl FnMut(u32, &[u8]),
+    ) -> Result<DeviceReply, DeviceError> {
         if !self.connections.contains(&Some(generation)) {
             return Err(DeviceError::RetiredConnection);
         }
@@ -298,7 +473,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
                 .map_err(|_| DeviceError::InvalidRequest)?;
             return DeviceReply::from_slice(&nack, false, false, None);
         }
-        let result = self.core.on_request(request)?;
+        let result = self.core.on_request_with_sink(request, sink)?;
         if self.owner == Some(generation) && !self.core.is_active() {
             self.owner = None;
         } else if self.owner.is_none() && self.core.is_active() {
@@ -555,5 +730,56 @@ mod tests {
             device.on_request(2, &[0, wire::CMD_DIRECT_WRITE_START as u8]),
             Err(DeviceError::RetiredConnection)
         );
+    }
+
+    #[cfg(feature = "zlib-rs")]
+    #[test]
+    fn compressed_direct_upload_inflates_via_zlib_rs() {
+        let display = DisplayConfiguration {
+            width: 9,
+            height: 3,
+            color_scheme: wire::ColorScheme::Mono as u8,
+        };
+        let mut device = SharedDevice::<6>::new(display).unwrap();
+        let gen = device.connect().unwrap();
+        let start = [0, wire::CMD_DIRECT_WRITE_START as u8, 6, 0, 0, 0];
+        assert!(device.on_request(gen, &start).unwrap().is_ack());
+
+        let zlib_stored = [
+            0,
+            wire::CMD_DIRECT_WRITE_DATA as u8,
+            0x78,
+            0x01,
+            0x01,
+            0x06,
+            0x00,
+            0xf9,
+            0xff,
+            0xaa,
+            0xbb,
+            0xcc,
+            0xdd,
+            0xee,
+            0xff,
+            0x10,
+            0x4b,
+            0x04,
+            0xfc,
+        ];
+        let mut out = [0u8; 6];
+        let mut written = 0usize;
+        let reply = device
+            .on_request_with_sink(gen, &zlib_stored, |offset, chunk| {
+                let start = offset as usize;
+                out[start..start + chunk.len()].copy_from_slice(chunk);
+                written += chunk.len();
+            })
+            .unwrap();
+        assert!(reply.is_ack());
+        let end = [0, wire::CMD_DIRECT_WRITE_END as u8];
+        let end_reply = device.on_request(gen, &end).unwrap();
+        assert!(end_reply.refresh_pending);
+        assert_eq!(written, 6);
+        assert_eq!(out, [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
     }
 }

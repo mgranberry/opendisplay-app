@@ -791,6 +791,7 @@ name = "od-device"
 version = "0.1.0"
 dependencies = [
  "od-proto",
+ "zlib-rs",
 ]
 
 [[package]]

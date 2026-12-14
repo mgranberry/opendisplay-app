@@ -3,8 +3,13 @@ name = "od-device"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+zlib-rs = ["dep:zlib-rs"]
+
 [dependencies]
 od-proto = { path = "../od-proto" }
+zlib-rs = { version = "=0.6.9", default-features = false, features = ["rust-allocator"], optional = true }
 
 [lib]
 path = "src/lib.rs"

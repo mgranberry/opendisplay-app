@@ -1464,6 +1464,7 @@ name = "od-device"
 version = "0.1.0"
 dependencies = [
  "od-proto",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1493,7 +1494,18 @@ dependencies = [
  "esp-rtos",
  "od-device",
  "od-device-ble",
+ "od-esp32",
  "od-proto",
+]
+
+[[package]]
+name = "od-esp32"
+version = "0.1.0"
+dependencies = [
+ "esp-hal",
+ "esp-radio",
+ "esp-rtos",
+ "od-device-ble",
 ]
 
 [[package]]
@@ -2293,3 +2305,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
