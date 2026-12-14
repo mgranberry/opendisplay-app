@@ -104,6 +104,32 @@ impl DisplayConfiguration {
             .checked_mul(usize::from(self.height))?
             .checked_mul(planes)
     }
+
+    /// Parses `DisplayConfig` (`0x20`) from a Flex config blob, falling back to
+    /// `fallback` when the blob is invalid, omits the TLV, or specifies an
+    /// unsupported/zero-dimension display.
+    pub fn from_blob_or(blob: &[u8], fallback: Self) -> Self {
+        let Ok(env) = od_proto::config::FlexEnvelope::parse(blob) else {
+            return fallback;
+        };
+        let Ok(Some(disp)) = env
+            .tlvs()
+            .get::<od_proto::generated::tlv_schema::DisplayConfig<&[u8; 46]>>()
+        else {
+            return fallback;
+        };
+        let candidate = Self {
+            width: disp.pixel_width(),
+            height: disp.pixel_height(),
+            color_scheme: disp.color_scheme(),
+            supports_partial: disp.partial_update_support() != 0,
+        };
+        if candidate.frame_len().is_some() {
+            candidate
+        } else {
+            fallback
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1756,5 +1782,54 @@ mod tests {
             ..base
         };
         assert_eq!(spectra6.frame_len(), Some(192_000));
+    }
+
+    #[test]
+    fn display_configuration_from_blob_or_parses_and_falls_back() {
+        use od_proto::config::encode_config;
+        use od_proto::generated::tlv_schema::DisplayConfig;
+
+        let fallback = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+
+        assert_eq!(
+            DisplayConfiguration::from_blob_or(&[0xFF, 0x00], fallback),
+            fallback
+        );
+
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_pixel_width(800);
+        disp.set_pixel_height(480);
+        disp.set_color_scheme(wire::ColorScheme::Gray4 as u8);
+        disp.set_partial_update_support(1);
+
+        let mut pkts = [0u8; 64];
+        pkts[0] = 0;
+        pkts[1] = DisplayConfig::<()>::ID;
+        pkts[2..2 + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+        let mut blob = [0u8; 128];
+        let len = encode_config(&pkts[..2 + disp.as_bytes().len()], &mut blob).unwrap();
+
+        assert_eq!(
+            DisplayConfiguration::from_blob_or(&blob[..len], fallback),
+            DisplayConfiguration {
+                width: 800,
+                height: 480,
+                color_scheme: wire::ColorScheme::Gray4 as u8,
+                supports_partial: true,
+            }
+        );
+
+        disp.set_pixel_width(0);
+        pkts[2..2 + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+        let len_zero = encode_config(&pkts[..2 + disp.as_bytes().len()], &mut blob).unwrap();
+        assert_eq!(
+            DisplayConfiguration::from_blob_or(&blob[..len_zero], fallback),
+            fallback
+        );
     }
 }

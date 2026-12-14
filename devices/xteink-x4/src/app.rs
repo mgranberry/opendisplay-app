@@ -387,7 +387,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
         }
     };
     let default_blob = &default_buf[..default_len];
-    let app_cfg = od_device_ble::ApplicationConfiguration {
+    let mut app_cfg = od_device_ble::ApplicationConfiguration {
         name: "OD-X4",
         display: DISPLAY_CONFIG,
         target: FirmwareTarget::Esp32,
@@ -404,11 +404,14 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
             let persistence = X4ConfigPersistence::boot(region, default_blob);
             let active_len = persistence.current_config().len();
             active_storage[..active_len].copy_from_slice(persistence.current_config());
+            app_cfg.display =
+                DisplayConfiguration::from_blob_or(&active_storage[..active_len], DISPLAY_CONFIG);
             esp_println::println!(
-                "flex config active_len={} default_len={} parse_ok={}",
+                "flex config active_len={} default_len={} parse_ok={} color_scheme={}",
                 active_len,
                 default_len,
-                od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok()
+                od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok(),
+                app_cfg.display.color_scheme
             );
             let sink = FlexDisplaySink::new(
                 spi,
@@ -428,6 +431,8 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
         }
         None => {
             active_storage[..default_len].copy_from_slice(default_blob);
+            app_cfg.display =
+                DisplayConfiguration::from_blob_or(&active_storage[..default_len], DISPLAY_CONFIG);
             let sink = FlexDisplaySink::new(
                 spi,
                 dc,
