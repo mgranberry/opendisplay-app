@@ -6,10 +6,14 @@ edition.workspace = true
 [features]
 default = []
 zlib-rs = ["dep:zlib-rs"]
+epd = ["dep:embedded-hal", "dep:embedded-hal-async", "dep:embassy-time"]
 
 [dependencies]
 od-proto = { path = "../od-proto" }
 zlib-rs = { version = "=0.6.9", default-features = false, features = ["rust-allocator"], optional = true }
+embedded-hal = { version = "1.0", optional = true }
+embedded-hal-async = { version = "1.0", optional = true }
+embassy-time = { version = "0.5", optional = true }
 
 [lib]
 path = "src/lib.rs"

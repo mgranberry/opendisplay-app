@@ -33,6 +33,7 @@ const CHARACTERISTIC_CAPACITY: usize = 244;
 const OPENDISPLAY_BLE_SERVICE_UUID_16: u16 = 0x2446;
 const MAX_PROBE_REPLY_LEN: usize = 128;
 const MAX_CONFIG_CHUNK_FRAME_LEN: usize = 6 + NEXT_DATA_LEN;
+const ASYNC_INFLATE_CHUNK_LEN: usize = 2048;
 const FW_VERSION_MAJOR: u8 = 3;
 const FW_VERSION_MINOR: u8 = 0;
 const FW_VERSION_SHA: &[u8] = b"rodie-0.1.0";
@@ -745,6 +746,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
         return;
     };
     let mut config_writer = ConfigWriteReassembler::new();
+    let mut chunk_buf = [0u8; ASYNC_INFLATE_CHUNK_LEN];
     let mut timings = TransferTimings::default();
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
@@ -1036,17 +1038,26 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     let pkt_start = Instant::now();
                     let mut first_spi_chunk = true;
                     let mut pkt_spi_us = 0u64;
-                    if let Ok(result) =
-                        client.process_packet_with_fallible_sink(&packet, |offset, packed| {
-                            if first_spi_chunk {
-                                first_spi_chunk = false;
-                                timings.record_pkt_to_spi(pkt_start.elapsed().as_micros());
-                            }
-                            let spi_start = Instant::now();
-                            let res = sink.write_chunk(offset as usize, packed).map_err(|_| ());
-                            pkt_spi_us = pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
-                            res
-                        })
+                    if let Ok(result) = client
+                        .process_packet_with_async_sink(
+                            &packet,
+                            &mut chunk_buf,
+                            async |offset, packed| {
+                                if first_spi_chunk {
+                                    first_spi_chunk = false;
+                                    timings.record_pkt_to_spi(pkt_start.elapsed().as_micros());
+                                }
+                                let spi_start = Instant::now();
+                                let res = sink
+                                    .write_chunk(offset as usize, packed)
+                                    .await
+                                    .map_err(|_| ());
+                                pkt_spi_us =
+                                    pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
+                                res
+                            },
+                        )
+                        .await
                     {
                         let dispatch_us = pkt_start.elapsed().as_micros();
                         let reply_bytes = result.response();
@@ -1217,16 +1228,19 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
             .on_request(self.generation, packet.as_slice())
     }
 
-    fn process_packet_with_fallible_sink(
+    // `serve_client` is the sole borrower during `MAX_CONNECTIONS == 1`, and the
+    // async `sink` closure only drives `DisplaySink::write_chunk`.
+    #[allow(clippy::await_holding_refcell_ref)]
+    async fn process_packet_with_async_sink(
         &self,
         packet: &DevicePacket,
-        sink: impl FnMut(u32, &[u8]) -> Result<(), ()>,
+        chunk_buf: &mut [u8],
+        sink: impl core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), ()>,
     ) -> Result<DeviceReply, DeviceError> {
-        self.device.borrow_mut().on_request_with_fallible_sink(
-            self.generation,
-            packet.as_slice(),
-            sink,
-        )
+        self.device
+            .borrow_mut()
+            .on_request_with_async_sink(self.generation, packet.as_slice(), chunk_buf, sink)
+            .await
     }
 
     fn abort_upload(&self) -> bool {

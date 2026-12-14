@@ -1,20 +1,20 @@
 #![no_std]
 #![no_main]
 
-use core::cell::RefCell;
-use embassy_embedded_hal::shared_bus::blocking::spi::SpiDevice;
+use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::mutex::Mutex;
 use esp_alloc as _;
 mod app;
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
+use esp_hal::{dma_rx_buffer, dma_tx_buffer};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-use od_esp32::epd::Ssd1677Sink;
+use od_device::epd::Ssd1677Sink;
 use od_esp32::storage::EspFlashRegion;
 
 const CONFIG_FLASH_OFFSET: u32 = 0x003F_0000;
@@ -32,6 +32,27 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     esp_rtos::start(timer.timer0);
     esp_alloc::heap_allocator!(size: 128 * 1024);
 
+    #[allow(clippy::manual_div_ceil)]
+    let dma_rx_buf = match dma_rx_buffer!(512) {
+        Ok(buf) => buf,
+        Err(err) => {
+            esp_println::println!("DMA RX buf init failed: {:?}", err);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    };
+    #[allow(clippy::manual_div_ceil)]
+    let dma_tx_buf = match dma_tx_buffer!(4096) {
+        Ok(buf) => buf,
+        Err(err) => {
+            esp_println::println!("DMA TX buf init failed: {:?}", err);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    };
+
     let spi = match Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
@@ -41,7 +62,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         Ok(spi) => spi
             .with_sck(peripherals.GPIO8)
             .with_mosi(peripherals.GPIO10)
-            .with_miso(peripherals.GPIO7),
+            .with_miso(peripherals.GPIO7)
+            .with_dma(peripherals.DMA_CH0)
+            .with_buffers(dma_rx_buf, dma_tx_buf)
+            .into_async(),
         Err(err) => {
             esp_println::println!("SPI2 init failed: {:?}", err);
             loop {
@@ -49,7 +73,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             }
         }
     };
-    let spi_bus = Mutex::<NoopRawMutex, _>::new(RefCell::new(spi));
+    let spi_bus = Mutex::<NoopRawMutex, _>::new(spi);
     let epd_cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
     let epd_spi = SpiDevice::new(&spi_bus, epd_cs);
     let epd_dc = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());

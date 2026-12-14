@@ -347,6 +347,106 @@ impl PipeReceiver {
         }
     }
 
+    /// Async variant of [`Self::handle_frame`] that streams uncompressed and
+    /// pull-inflated chunks to an async `on_data` sink.
+    pub async fn handle_frame_async<I, E, F>(
+        &mut self,
+        frame: &[u8],
+        inflater: &mut I,
+        reorder: &mut [u8],
+        out: &mut [u8],
+        chunk_buf: &mut [u8],
+        mut on_data: F,
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError>
+    where
+        I: DirectInflater,
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        if frame.len() < 2 || frame[0] != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Err(PipeReceiveError::InvalidFrame);
+        }
+        let op_byte = frame[1];
+        let op = CommandOpcode(u16::from(op_byte));
+        if out.len() < 2 {
+            return Err(PipeReceiveError::BufferTooShort);
+        }
+
+        if self.phase == PipeReceivePhase::Refreshing
+            && u32::from(op_byte) == wire::CMD_PIPE_WRITE_DATA
+        {
+            return match CommandDecoder::decode_pipe(frame) {
+                Ok(Command::PipeWriteData { .. }) => Ok(PipeReceiveOutcome {
+                    reply_len: 0,
+                    event: PipeReceiveEvent::DataAccepted {
+                        delivered_bytes: 0,
+                        buffered_ooo: false,
+                        duplicate_or_stale: true,
+                        sack_emitted: false,
+                    },
+                }),
+                _ => self.reject_nack(op, out, PipeReceiveReject::WrongPhase),
+            };
+        }
+
+        if matches!(
+            self.phase,
+            PipeReceivePhase::Refreshing | PipeReceivePhase::Complete | PipeReceivePhase::Failed
+        ) {
+            return self.reject_nack(op, out, PipeReceiveReject::WrongPhase);
+        }
+
+        let cmd = match CommandDecoder::decode_pipe(frame) {
+            Ok(cmd) => cmd,
+            Err(CommandDecodeError::InvalidPipePartial(nack))
+                if u32::from(op_byte) == wire::CMD_PIPE_WRITE_START =>
+            {
+                return self.reject_start(nack, out);
+            }
+            Err(CommandDecodeError::InvalidConfig | CommandDecodeError::Truncated)
+                if u32::from(op_byte) == wire::CMD_PIPE_WRITE_START =>
+            {
+                let nack = if frame.len() >= 4
+                    && frame[2] == wire::PIPE_VERSION as u8
+                    && (frame[3] & !((wire::PIPE_FLAG_COMPRESSED | wire::PIPE_FLAG_PARTIAL) as u8))
+                        != 0
+                {
+                    PipeStartNack::UnknownFlag
+                } else {
+                    PipeStartNack::BadHeader
+                };
+                return self.reject_start(nack, out);
+            }
+            Err(CommandDecodeError::UnknownOpcode) => {
+                return self.reject_nack(op, out, PipeReceiveReject::UnsupportedCommand);
+            }
+            Err(_) => {
+                return self.reject_nack(op, out, PipeReceiveReject::InvalidCommand);
+            }
+        };
+
+        match (self.phase, cmd) {
+            (PipeReceivePhase::Idle, Command::PipeWriteStart(cfg)) => {
+                self.handle_start(cfg, inflater, out)
+            }
+            (
+                PipeReceivePhase::Idle,
+                Command::PipeWriteData { .. } | Command::PipeWriteEnd { .. },
+            ) => self.reject_nack(op, out, PipeReceiveReject::WrongPhase),
+            (PipeReceivePhase::Receiving, Command::PipeWriteStart(_)) => {
+                self.reject_nack(op, out, PipeReceiveReject::WrongPhase)
+            }
+            (PipeReceivePhase::Receiving, Command::PipeWriteData { seq, data }) => {
+                self.handle_data_async(seq, data, inflater, reorder, out, chunk_buf, &mut on_data)
+                    .await
+            }
+            (PipeReceivePhase::Receiving, Command::PipeWriteEnd { refresh, new_etag }) => {
+                self.handle_end_async(refresh, new_etag, inflater, out, chunk_buf, &mut on_data)
+                    .await
+            }
+            _ => self.reject_nack(op, out, PipeReceiveReject::UnsupportedCommand),
+        }
+    }
+
     /// Completes display refresh after [`PipeReceiveEvent::AutoCommitRefreshRequested`]
     /// or [`PipeReceiveEvent::RefreshRequested`].
     pub fn complete_refresh(
@@ -810,6 +910,385 @@ impl PipeReceiver {
                 Err(PipeReceiveReject::InflateFailed)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_data_async<I, E, F>(
+        &mut self,
+        seq: u8,
+        data: &[u8],
+        inflater: &mut I,
+        reorder: &mut [u8],
+        out: &mut [u8],
+        chunk_buf: &mut [u8],
+        on_data: &mut F,
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError>
+    where
+        I: DirectInflater,
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        let op = CommandOpcode(wire::CMD_PIPE_WRITE_DATA as u16);
+        let cap = usize::from(self.payload_cap);
+        if data.len() > cap {
+            return self.reject_nack(op, out, PipeReceiveReject::Overflow);
+        }
+
+        let delta = seq.wrapping_sub(self.expected_seq());
+        if delta == 0 {
+            if self.selective_repeat
+                && self.buffered_mask != 0
+                && reorder.len() < self.required_reorder_len()
+            {
+                return Err(PipeReceiveError::ReorderBufferTooShort);
+            }
+            if out.len() < 7 {
+                return Err(PipeReceiveError::BufferTooShort);
+            }
+
+            let start_written = self.written_bytes;
+            if let Err(reject) = self
+                .deliver_payload_async(data, inflater, chunk_buf, on_data)
+                .await
+            {
+                if self.compressed || reject != PipeReceiveReject::Overflow {
+                    if self.compressed {
+                        inflater.reset();
+                    }
+                    self.phase = PipeReceivePhase::Failed;
+                    self.pending_etag = None;
+                    self.buffered_mask = 0;
+                    self.slot_lens = [0; MAX_SACK_WINDOW];
+                }
+                return self.reject_nack(op, out, reject);
+            }
+            let Some(next_base) = self.logical_base.checked_add(1) else {
+                self.phase = PipeReceivePhase::Failed;
+                return self.reject_nack(op, out, PipeReceiveReject::Overflow);
+            };
+            self.logical_base = next_base;
+            self.frames_since_ack = self.frames_since_ack.saturating_add(1);
+
+            if self.selective_repeat {
+                while (self.buffered_mask & 1) != 0 {
+                    let slot = (self.logical_base % u32::from(self.effective_window)) as usize;
+                    let slot_len = usize::from(self.slot_lens[slot]);
+                    let offset = slot * cap;
+                    let buffered_slice = &reorder[offset..offset + slot_len];
+                    if let Err(reject) = self
+                        .deliver_payload_async(buffered_slice, inflater, chunk_buf, on_data)
+                        .await
+                    {
+                        if self.compressed {
+                            inflater.reset();
+                        }
+                        self.phase = PipeReceivePhase::Failed;
+                        self.pending_etag = None;
+                        self.buffered_mask = 0;
+                        self.slot_lens = [0; MAX_SACK_WINDOW];
+                        return self.reject_nack(op, out, reject);
+                    }
+                    self.buffered_mask >>= 1;
+                    self.slot_lens[slot] = 0;
+                    let Some(next_base) = self.logical_base.checked_add(1) else {
+                        self.phase = PipeReceivePhase::Failed;
+                        return self.reject_nack(op, out, PipeReceiveReject::Overflow);
+                    };
+                    self.logical_base = next_base;
+                    self.frames_since_ack = self.frames_since_ack.saturating_add(1);
+                }
+                self.buffered_mask >>= 1;
+            }
+
+            let delivered_bytes = self.written_bytes - start_written;
+            if !self.compressed
+                && !self.is_partial
+                && self.written_bytes == self.expected_bytes
+                && self.buffered_mask == 0
+            {
+                let reply_len = ResponseEncoder::encode_pipe_end_ack(out)?;
+                self.pending_etag = None;
+                self.phase = PipeReceivePhase::Refreshing;
+                return Ok(PipeReceiveOutcome {
+                    reply_len,
+                    event: PipeReceiveEvent::AutoCommitRefreshRequested,
+                });
+            }
+
+            let should_ack = self.frames_since_ack >= self.effective_ack_every
+                || self.buffered_mask != 0
+                || (self.logical_base == 1 && self.frames_since_ack == 1)
+                || self.written_bytes == self.expected_bytes;
+            let reply_len = if should_ack {
+                self.frames_since_ack = 0;
+                self.encode_sack(out)?
+            } else {
+                0
+            };
+            return Ok(PipeReceiveOutcome {
+                reply_len,
+                event: PipeReceiveEvent::DataAccepted {
+                    delivered_bytes,
+                    buffered_ooo: false,
+                    duplicate_or_stale: false,
+                    sack_emitted: should_ack,
+                },
+            });
+        }
+
+        if delta < self.effective_window {
+            if !self.selective_repeat {
+                let (reply_len, sack_emitted) = if self.logical_base > 0 {
+                    (self.encode_sack(out)?, true)
+                } else {
+                    (0, false)
+                };
+                return Ok(PipeReceiveOutcome {
+                    reply_len,
+                    event: PipeReceiveEvent::DataAccepted {
+                        delivered_bytes: 0,
+                        buffered_ooo: false,
+                        duplicate_or_stale: true,
+                        sack_emitted,
+                    },
+                });
+            }
+
+            if reorder.len() < self.required_reorder_len() {
+                return Err(PipeReceiveError::ReorderBufferTooShort);
+            }
+            if out.len() < 7 {
+                return Err(PipeReceiveError::BufferTooShort);
+            }
+
+            let bit = 1u32 << (delta - 1);
+            let duplicate = (self.buffered_mask & bit) != 0;
+            if !duplicate {
+                let slot = (self.logical_base.wrapping_add(u32::from(delta))
+                    % u32::from(self.effective_window)) as usize;
+                let offset = slot * cap;
+                reorder[offset..offset + data.len()].copy_from_slice(data);
+                self.slot_lens[slot] = data.len() as u16;
+                self.buffered_mask |= bit;
+            }
+            self.frames_since_ack = 0;
+            let reply_len = self.encode_sack(out)?;
+            return Ok(PipeReceiveOutcome {
+                reply_len,
+                event: PipeReceiveEvent::DataAccepted {
+                    delivered_bytes: 0,
+                    buffered_ooo: !duplicate,
+                    duplicate_or_stale: duplicate,
+                    sack_emitted: true,
+                },
+            });
+        }
+
+        let (reply_len, sack_emitted) = if self.logical_base > 0 || self.buffered_mask != 0 {
+            (self.encode_sack(out)?, true)
+        } else {
+            (0, false)
+        };
+        Ok(PipeReceiveOutcome {
+            reply_len,
+            event: PipeReceiveEvent::DataAccepted {
+                delivered_bytes: 0,
+                buffered_ooo: false,
+                duplicate_or_stale: true,
+                sack_emitted,
+            },
+        })
+    }
+
+    async fn handle_end_async<I, E, F>(
+        &mut self,
+        refresh: PipeRefreshMode,
+        new_etag: Option<u32>,
+        inflater: &mut I,
+        out: &mut [u8],
+        chunk_buf: &mut [u8],
+        on_data: &mut F,
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError>
+    where
+        I: DirectInflater,
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        let op = CommandOpcode(wire::CMD_PIPE_WRITE_END as u16);
+        if self.buffered_mask != 0 {
+            self.phase = PipeReceivePhase::Failed;
+            self.pending_etag = None;
+            self.buffered_mask = 0;
+            self.slot_lens = [0; MAX_SACK_WINDOW];
+            return self.reject_nack(op, out, PipeReceiveReject::Incomplete);
+        }
+        if self.compressed {
+            if let Err(reject) = self
+                .finish_compressed_async(inflater, chunk_buf, on_data)
+                .await
+            {
+                inflater.reset();
+                self.phase = PipeReceivePhase::Failed;
+                self.pending_etag = None;
+                self.buffered_mask = 0;
+                self.slot_lens = [0; MAX_SACK_WINDOW];
+                return self.reject_nack(op, out, reject);
+            }
+        }
+        if self.written_bytes != self.expected_bytes {
+            self.phase = PipeReceivePhase::Failed;
+            self.pending_etag = None;
+            self.buffered_mask = 0;
+            self.slot_lens = [0; MAX_SACK_WINDOW];
+            return self.reject_nack(op, out, PipeReceiveReject::Incomplete);
+        }
+        if self.is_partial && !new_etag.is_some_and(|e| e != 0) {
+            self.phase = PipeReceivePhase::Failed;
+            self.pending_etag = None;
+            self.buffered_mask = 0;
+            self.slot_lens = [0; MAX_SACK_WINDOW];
+            return self.reject_nack(op, out, PipeReceiveReject::InvalidCommand);
+        }
+
+        let reply_len = ResponseEncoder::encode_pipe_end_ack(out)?;
+        self.pending_etag = new_etag.filter(|&e| e != 0);
+        self.phase = PipeReceivePhase::Refreshing;
+        Ok(PipeReceiveOutcome {
+            reply_len,
+            event: PipeReceiveEvent::RefreshRequested {
+                refresh,
+                pending_etag: self.pending_etag,
+            },
+        })
+    }
+
+    async fn deliver_payload_async<I, E, F>(
+        &mut self,
+        chunk: &[u8],
+        inflater: &mut I,
+        chunk_buf: &mut [u8],
+        on_data: &mut F,
+    ) -> Result<(), PipeReceiveReject>
+    where
+        I: DirectInflater,
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        if self.compressed {
+            if chunk_buf.is_empty() {
+                return Err(PipeReceiveReject::InflateFailed);
+            }
+            let mut cursor = self.written_bytes;
+            let expected = self.expected_bytes;
+            let mut remaining = chunk;
+            while !remaining.is_empty() {
+                let step = match inflater.push_chunk(remaining, chunk_buf) {
+                    Ok(step) => step,
+                    Err(InflateError::OutputOverflow) => {
+                        self.written_bytes = cursor;
+                        return Err(PipeReceiveReject::Overflow);
+                    }
+                    Err(InflateError::Refused | InflateError::CorruptStream) => {
+                        self.written_bytes = cursor;
+                        return Err(PipeReceiveReject::InflateFailed);
+                    }
+                };
+                if step.produced > 0 {
+                    let Some(produced) = chunk_buf.get(..step.produced) else {
+                        self.written_bytes = cursor;
+                        return Err(PipeReceiveReject::InflateFailed);
+                    };
+                    let Ok(len) = u32::try_from(produced.len()) else {
+                        self.written_bytes = cursor;
+                        return Err(PipeReceiveReject::Overflow);
+                    };
+                    let Some(next) = cursor.checked_add(len).filter(|&n| n <= expected) else {
+                        self.written_bytes = cursor;
+                        return Err(PipeReceiveReject::Overflow);
+                    };
+                    if on_data(cursor, produced).await.is_err() {
+                        self.written_bytes = cursor;
+                        return Err(PipeReceiveReject::SinkFailed);
+                    }
+                    cursor = next;
+                }
+                if step.consumed == 0 && step.produced == 0 {
+                    break;
+                }
+                let Some(rest) = remaining.get(step.consumed..) else {
+                    self.written_bytes = cursor;
+                    return Err(PipeReceiveReject::InflateFailed);
+                };
+                remaining = rest;
+            }
+            self.written_bytes = cursor;
+            return Ok(());
+        }
+
+        let Ok(chunk_len) = u32::try_from(chunk.len()) else {
+            return Err(PipeReceiveReject::Overflow);
+        };
+        let Some(next) = self
+            .written_bytes
+            .checked_add(chunk_len)
+            .filter(|&n| n <= self.expected_bytes)
+        else {
+            return Err(PipeReceiveReject::Overflow);
+        };
+        if on_data(self.written_bytes, chunk).await.is_err() {
+            return Err(PipeReceiveReject::SinkFailed);
+        }
+        self.written_bytes = next;
+        Ok(())
+    }
+
+    async fn finish_compressed_async<I, E, F>(
+        &mut self,
+        inflater: &mut I,
+        chunk_buf: &mut [u8],
+        on_data: &mut F,
+    ) -> Result<(), PipeReceiveReject>
+    where
+        I: DirectInflater,
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        if chunk_buf.is_empty() {
+            return Err(PipeReceiveReject::InflateFailed);
+        }
+        let mut cursor = self.written_bytes;
+        let expected = self.expected_bytes;
+        loop {
+            let produced_len = match inflater.finish_chunk(chunk_buf) {
+                Ok(n) => n,
+                Err(InflateError::OutputOverflow) => {
+                    self.written_bytes = cursor;
+                    return Err(PipeReceiveReject::Overflow);
+                }
+                Err(InflateError::Refused | InflateError::CorruptStream) => {
+                    self.written_bytes = cursor;
+                    return Err(PipeReceiveReject::InflateFailed);
+                }
+            };
+            if produced_len == 0 {
+                break;
+            }
+            let Some(produced) = chunk_buf.get(..produced_len) else {
+                self.written_bytes = cursor;
+                return Err(PipeReceiveReject::InflateFailed);
+            };
+            let Ok(len) = u32::try_from(produced.len()) else {
+                self.written_bytes = cursor;
+                return Err(PipeReceiveReject::Overflow);
+            };
+            let Some(next) = cursor.checked_add(len).filter(|&n| n <= expected) else {
+                self.written_bytes = cursor;
+                return Err(PipeReceiveReject::Overflow);
+            };
+            if on_data(cursor, produced).await.is_err() {
+                self.written_bytes = cursor;
+                return Err(PipeReceiveReject::SinkFailed);
+            }
+            cursor = next;
+        }
+        self.written_bytes = cursor;
+        Ok(())
     }
 
     /// Computes `(highest_seen, ack_mask)` for the current `logical_base` and `buffered_mask`.

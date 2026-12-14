@@ -7,12 +7,15 @@
 #[cfg(feature = "zlib-rs")]
 extern crate alloc;
 
+#[cfg(feature = "epd")]
+pub mod epd;
+pub mod power;
 pub mod storage;
 
 #[cfg(not(feature = "zlib-rs"))]
 use od_proto::direct_receiver::NoInflater;
 #[cfg(feature = "zlib-rs")]
-use od_proto::direct_receiver::{DirectInflater, InflateError};
+use od_proto::direct_receiver::{DirectInflater, InflateChunkResult, InflateError};
 use od_proto::direct_receiver::{
     DirectReceiveError, DirectReceiveEvent, DirectReceivePhase, DirectReceiver,
     DirectReceiverConfig,
@@ -138,7 +141,7 @@ pub trait DisplaySink {
     type Error;
 
     async fn begin_frame(&mut self, display: DisplayConfiguration) -> Result<(), Self::Error>;
-    fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error>;
+    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error>;
     async fn refresh(&mut self) -> Result<(), Self::Error>;
     async fn abort(&mut self);
 }
@@ -167,7 +170,7 @@ impl<L: DeviceLogger> DisplaySink for LoggingSink<L> {
         Ok(())
     }
 
-    fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error> {
+    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error> {
         if let Some(display) = self.display {
             self.logger.image_chunk(offset, packed, display);
         }
@@ -311,6 +314,54 @@ impl DirectInflater for ZlibRsInflater {
         Ok(produced)
     }
 
+    fn push_chunk(
+        &mut self,
+        compressed: &[u8],
+        out: &mut [u8],
+    ) -> Result<InflateChunkResult, InflateError> {
+        let Some(inflater) = self.state.as_mut() else {
+            return Err(InflateError::CorruptStream);
+        };
+        if out.is_empty() {
+            return Err(InflateError::OutputOverflow);
+        }
+        if self.stream_end {
+            return if compressed.is_empty() {
+                Ok(InflateChunkResult {
+                    consumed: 0,
+                    produced: 0,
+                })
+            } else {
+                Err(InflateError::CorruptStream)
+            };
+        }
+        let before_in = inflater.total_in();
+        let before_out = inflater.total_out();
+        let status = inflater
+            .decompress(compressed, out, zlib_rs::InflateFlush::NoFlush)
+            .map_err(|_| InflateError::CorruptStream)?;
+        let consumed = (inflater.total_in() - before_in) as usize;
+        let produced = (inflater.total_out() - before_out) as usize;
+        if produced > 0 {
+            let written_u32 = u32::try_from(produced).map_err(|_| InflateError::OutputOverflow)?;
+            let next_emitted = self
+                .emitted
+                .checked_add(written_u32)
+                .ok_or(InflateError::OutputOverflow)?;
+            if next_emitted > self.expected {
+                return Err(InflateError::OutputOverflow);
+            }
+            self.emitted = next_emitted;
+        }
+        if status == zlib_rs::Status::StreamEnd {
+            self.stream_end = true;
+            if consumed < compressed.len() {
+                return Err(InflateError::CorruptStream);
+            }
+        }
+        Ok(InflateChunkResult { consumed, produced })
+    }
+
     fn finish(
         &mut self,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), InflateError>,
@@ -356,6 +407,47 @@ impl DirectInflater for ZlibRsInflater {
             return Err(InflateError::CorruptStream);
         }
         Ok(produced)
+    }
+
+    fn finish_chunk(&mut self, out: &mut [u8]) -> Result<usize, InflateError> {
+        let Some(inflater) = self.state.as_mut() else {
+            return Err(InflateError::CorruptStream);
+        };
+        if self.stream_end {
+            return if self.emitted == self.expected {
+                Ok(0)
+            } else {
+                Err(InflateError::CorruptStream)
+            };
+        }
+        if out.is_empty() {
+            return Err(InflateError::OutputOverflow);
+        }
+        let before_out = inflater.total_out();
+        let status = inflater
+            .decompress(&[], out, zlib_rs::InflateFlush::Finish)
+            .map_err(|_| InflateError::CorruptStream)?;
+        let written = (inflater.total_out() - before_out) as usize;
+        if written > 0 {
+            let written_u32 = u32::try_from(written).map_err(|_| InflateError::OutputOverflow)?;
+            let next_emitted = self
+                .emitted
+                .checked_add(written_u32)
+                .ok_or(InflateError::OutputOverflow)?;
+            if next_emitted > self.expected {
+                return Err(InflateError::OutputOverflow);
+            }
+            self.emitted = next_emitted;
+        }
+        if status == zlib_rs::Status::StreamEnd {
+            self.stream_end = true;
+            if written == 0 && self.emitted != self.expected {
+                return Err(InflateError::CorruptStream);
+            }
+        } else if written == 0 {
+            return Err(InflateError::CorruptStream);
+        }
+        Ok(written)
     }
 
     fn reset(&mut self) {
@@ -608,6 +700,148 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         )
     }
 
+    /// Async variant of [`Self::on_request_with_fallible_sink`] streaming
+    /// uncompressed and pull-inflated chunks into an async display sink.
+    pub async fn on_request_with_async_sink<E, F>(
+        &mut self,
+        request: &[u8],
+        chunk_buf: &mut [u8],
+        sink: F,
+    ) -> Result<DeviceReply, DeviceError>
+    where
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&op_byte, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Err(DeviceError::InvalidRequest);
+        }
+
+        let is_pipe = matches!(
+            u32::from(op_byte),
+            wire::CMD_PIPE_WRITE_START | wire::CMD_PIPE_WRITE_DATA | wire::CMD_PIPE_WRITE_END
+        );
+
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        if is_pipe {
+            if self.active_protocol == ActiveProtocol::Direct {
+                let len = ResponseEncoder::encode_nack(
+                    CommandOpcode(u16::from(op_byte)),
+                    &[],
+                    &mut reply_buf,
+                )
+                .map_err(|_| DeviceError::InvalidRequest)?;
+                return DeviceReply::from_slice(&reply_buf[..len], false, false, None);
+            }
+            let was_active = self.active_protocol == ActiveProtocol::Pipe;
+            let outcome =
+                self.pipe_receiver
+                    .handle_frame_async(
+                        request,
+                        &mut self.inflater,
+                        &mut [],
+                        &mut reply_buf,
+                        chunk_buf,
+                        sink,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        PipeReceiveError::InvalidFrame
+                        | PipeReceiveError::InvalidConfig
+                        | PipeReceiveError::WrongPhase => DeviceError::InvalidRequest,
+                        PipeReceiveError::BufferTooShort
+                        | PipeReceiveError::ReorderBufferTooShort => DeviceError::FrameTooLarge,
+                    })?;
+
+            let mut begin_frame_pending = false;
+            let mut refresh_pending = false;
+            let mut abort_pending = false;
+            let mut data_offset = None;
+            match outcome.event {
+                PipeReceiveEvent::Started { .. } => {
+                    self.active_protocol = ActiveProtocol::Pipe;
+                    begin_frame_pending = true;
+                }
+                PipeReceiveEvent::DataAccepted {
+                    delivered_bytes, ..
+                } if delivered_bytes > 0 => {
+                    data_offset = usize::try_from(delivered_bytes).ok();
+                }
+                PipeReceiveEvent::AutoCommitRefreshRequested
+                | PipeReceiveEvent::RefreshRequested { .. } => {
+                    refresh_pending = true;
+                }
+                _ => {}
+            }
+            if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
+                abort_pending = was_active;
+                self.reset();
+            }
+
+            return DeviceReply::with_lifecycle(
+                &reply_buf[..outcome.reply_len],
+                begin_frame_pending,
+                refresh_pending,
+                abort_pending,
+                false,
+                data_offset,
+            );
+        }
+
+        if self.active_protocol == ActiveProtocol::Pipe {
+            let len = ResponseEncoder::encode_nack(
+                CommandOpcode(u16::from(op_byte)),
+                &[],
+                &mut reply_buf,
+            )
+            .map_err(|_| DeviceError::InvalidRequest)?;
+            return DeviceReply::from_slice(&reply_buf[..len], false, false, None);
+        }
+
+        let was_active = self.active_protocol == ActiveProtocol::Direct;
+        let outcome = self
+            .receiver
+            .handle_frame_async(request, &mut self.inflater, &mut reply_buf, chunk_buf, sink)
+            .await
+            .map_err(|err| match err {
+                DirectReceiveError::InvalidFrame
+                | DirectReceiveError::InvalidConfig
+                | DirectReceiveError::WrongPhase => DeviceError::InvalidRequest,
+                DirectReceiveError::BufferTooShort => DeviceError::FrameTooLarge,
+            })?;
+
+        let mut begin_frame_pending = false;
+        let mut refresh_pending = false;
+        let mut abort_pending = false;
+        let mut data_offset = None;
+        match outcome.event {
+            DirectReceiveEvent::Started { .. } => {
+                self.active_protocol = ActiveProtocol::Direct;
+                begin_frame_pending = true;
+            }
+            DirectReceiveEvent::DataWritten { offset, .. } => {
+                data_offset = usize::try_from(offset).ok();
+            }
+            DirectReceiveEvent::RefreshRequested { .. } => {
+                refresh_pending = true;
+            }
+            _ => {}
+        }
+        if self.receiver.phase() == DirectReceivePhase::Failed {
+            abort_pending = was_active;
+            self.reset();
+        }
+
+        DeviceReply::with_lifecycle(
+            &reply_buf[..outcome.reply_len],
+            begin_frame_pending,
+            refresh_pending,
+            abort_pending,
+            false,
+            data_offset,
+        )
+    }
+
     /// Complete the pending display refresh and return the receiver to `Idle`.
     pub fn complete_refresh(&mut self, success: bool) -> Result<DeviceReply, DeviceError> {
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
@@ -742,6 +976,42 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return DeviceReply::from_slice(&nack, false, false, None);
         }
         let result = self.core.on_request_with_fallible_sink(request, sink)?;
+        if self.owner == Some(generation) && !self.core.is_active() {
+            self.owner = None;
+        } else if self.owner.is_none() && self.core.is_active() {
+            self.owner = Some(generation);
+        }
+        Ok(result)
+    }
+
+    pub async fn on_request_with_async_sink<E, F>(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+        chunk_buf: &mut [u8],
+        sink: F,
+    ) -> Result<DeviceReply, DeviceError>
+    where
+        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+    {
+        if !self.connections.contains(&Some(generation)) {
+            return Err(DeviceError::RetiredConnection);
+        }
+        let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Err(DeviceError::InvalidRequest);
+        }
+        if self.owner.is_some_and(|owner| owner != generation) {
+            let mut nack = [0u8; 2];
+            ResponseEncoder::encode_nack(CommandOpcode(u16::from(command)), &[], &mut nack)
+                .map_err(|_| DeviceError::InvalidRequest)?;
+            return DeviceReply::from_slice(&nack, false, false, None);
+        }
+        let result = self
+            .core
+            .on_request_with_async_sink(request, chunk_buf, sink)
+            .await?;
         if self.owner == Some(generation) && !self.core.is_active() {
             self.owner = None;
         } else if self.owner.is_none() && self.core.is_active() {
