@@ -9,18 +9,59 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 use od_proto::config::FlexEnvelope;
-use od_proto::generated::tlv_schema::{DisplayLut, DisplayMode, DisplayPanel};
+use od_proto::generated::tlv_schema::{DisplayConfigRef, DisplayLut, DisplayMode, DisplayPanel};
 use od_proto::generated::wire_constants as wire;
 
 use crate::epd::{plan_staged_write, EpdError, DIRECT_WRITE_MIN_LEN};
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
 const MIN_BUSY_TIMEOUT_MS: u64 = 1_000;
-const MODE_FLAG_UNCOMPRESSED_SEQ: u16 = 0x8000;
+const MODE_FLAG_COMPRESSED_SEQ: u16 = 0x8000;
+const COLOR_SCHEME_INHERIT: u8 = 0xFF;
+const LUT_SLOT_NONE: u8 = 0xFF;
+const LUT_SLOT_ID_MASK: u8 = 0x0F;
+const LUT_SLOT_FLAG_COMPRESSED: u8 = 0x80;
+const PANEL_FLAG_BUSY_USABLE: u8 = 0x01;
+
+const WINDOW_KIND_LITERAL: u8 = 0;
+const WINDOW_KIND_GEOMETRY: u8 = 1;
+const WINDOW_GEOM_SEL_MASK: u8 = 0x07;
+const WINDOW_GEOM_DIV8: u8 = 0x08;
+const WINDOW_GEOM_MIRROR: u8 = 0x10;
+const WINDOW_GEOM_HI_BYTE: u8 = 0x20;
+const WINDOW_GEOM_RESERVED_MASK: u8 = 0xC0;
+
+const FILL_BPP_MASK: u8 = 0x03;
+const FILL_RESERVED_MASK: u8 = 0x7C;
+const FILL_FLAG_WINDOW: u8 = 0x80;
 
 struct ScanStep {
     next_pos: usize,
     is_image: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PanelInfo {
+    busy_usable: bool,
+    busy_idle_high: bool,
+    busy_timeout_ms: u64,
+    busy_fixed_delay_ms: u64,
+    sleep_offset: usize,
+    sleep_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ModeSpan {
+    offset: usize,
+    len: usize,
+    lut_slot: u8,
+    is_fast_ext: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SequenceSummary {
+    image_count: usize,
+    has_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +97,11 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY> {
     plane_remaining: usize,
     active_rect: PartialRect,
     active_display: DisplayConfiguration,
+    busy_usable: bool,
     busy_idle_high: bool,
     busy_timeout_ms: u64,
+    busy_fixed_delay_ms: u64,
+    active_lut_slot: u8,
     selected_mode: Option<u8>,
 }
 
@@ -102,8 +146,11 @@ where
                 color_scheme: 0,
                 supports_partial: false,
             },
+            busy_usable: true,
             busy_idle_high: false,
             busy_timeout_ms: 30_000,
+            busy_fixed_delay_ms: 0,
+            active_lut_slot: LUT_SLOT_NONE,
             selected_mode: None,
         }
     }
@@ -126,6 +173,10 @@ where
     }
 
     async fn wait_busy_idle(&mut self) -> Result<(), FlexEpdError<SPI::Error, P>> {
+        if !self.busy_usable {
+            Timer::after(Duration::from_millis(self.busy_fixed_delay_ms)).await;
+            return Ok(());
+        }
         let is_idle = if self.busy_idle_high {
             self.busy.is_high().map_err(EpdError::Pin)?
         } else {
@@ -182,30 +233,58 @@ where
         Ok(())
     }
 
-    fn find_panel(&self) -> Option<(bool, u64, usize, usize)> {
+    fn find_panel(&self) -> Option<PanelInfo> {
         let env = FlexEnvelope::parse(self.config_blob).ok()?;
         let panel = env.tlvs().get::<DisplayPanel<'_>>().ok().flatten()?;
         let sleep_seq = panel.sleep_sequence();
         let base_ptr = self.config_blob.as_ptr() as usize;
         let offset = (sleep_seq.as_ptr() as usize).checked_sub(base_ptr)?;
-        Some((
-            panel.busy_idle_level() != 0,
-            u64::from(panel.busy_timeout_ms()),
-            offset,
-            sleep_seq.len(),
-        ))
+        Some(PanelInfo {
+            busy_usable: (panel.panel_flags() & PANEL_FLAG_BUSY_USABLE) != 0,
+            busy_idle_high: panel.busy_idle_level() != 0,
+            busy_timeout_ms: u64::from(panel.busy_timeout_ms()),
+            busy_fixed_delay_ms: u64::from(panel.busy_fixed_delay_ms()),
+            sleep_offset: offset,
+            sleep_len: sleep_seq.len(),
+        })
     }
 
-    fn find_mode_span(&self, color_scheme: u8, want_partial: bool) -> Option<(usize, usize)> {
+    fn mode_is_fast_ext(mode: &DisplayMode<'_>) -> bool {
+        let Some(ext) = od_proto::config::display_mode_extension(mode.seq_len(), mode.tail())
+        else {
+            return false;
+        };
+        if ext.first() != Some(&(wire::OD_DRIVE_MODE_EXT_VERSION as u8)) {
+            return false;
+        }
+        let flags = ext
+            .get(wire::OD_DRIVE_MODE_EXT_OFF_FLAGS as usize)
+            .copied()
+            .unwrap_or(0);
+        (flags & (wire::OD_DRIVE_MODE_FLAG_FAST as u8)) != 0
+    }
+
+    fn find_mode_span(&self, color_scheme: u8, want_partial: bool) -> Option<ModeSpan> {
         let env = FlexEnvelope::parse(self.config_blob).ok()?;
         let base_ptr = self.config_blob.as_ptr() as usize;
-        let mut fallback: Option<(usize, usize)> = None;
+        let default_cs = env
+            .tlvs()
+            .get::<DisplayConfigRef<'_>>()
+            .ok()
+            .flatten()
+            .map_or(color_scheme, |d| d.color_scheme());
+        let mut fallback: Option<ModeSpan> = None;
         for item in env.tlvs().iter_of::<DisplayMode<'_>>() {
             let Ok((_, mode)) = item else { continue };
-            if mode.color_scheme() != color_scheme {
+            let effective_cs = if mode.color_scheme() == COLOR_SCHEME_INHERIT {
+                default_cs
+            } else {
+                mode.color_scheme()
+            };
+            if effective_cs != color_scheme {
                 continue;
             }
-            if mode.seq_len() & MODE_FLAG_UNCOMPRESSED_SEQ != 0 {
+            if mode.seq_len() & MODE_FLAG_COMPRESSED_SEQ != 0 {
                 continue;
             }
             let seq_len = usize::from(mode.seq_len());
@@ -213,7 +292,12 @@ where
                 continue;
             };
             let offset = (seq.as_ptr() as usize).checked_sub(base_ptr)?;
-            let span = (offset, seq.len());
+            let span = ModeSpan {
+                offset,
+                len: seq.len(),
+                lut_slot: mode.lut_slot()[0],
+                is_fast_ext: Self::mode_is_fast_ext(&mode),
+            };
             let is_partial_name = mode.mode_name().starts_with(b"partial");
             if want_partial == is_partial_name {
                 return Some(span);
@@ -225,7 +309,7 @@ where
         fallback
     }
 
-    fn find_mode_span_by_index(&self, mode_index: u8) -> Option<(usize, usize)> {
+    fn find_mode_span_by_index(&self, mode_index: u8) -> Option<ModeSpan> {
         let env = FlexEnvelope::parse(self.config_blob).ok()?;
         let base_ptr = self.config_blob.as_ptr() as usize;
         for item in env.tlvs().iter_of::<DisplayMode<'_>>() {
@@ -233,7 +317,7 @@ where
             if mode.mode_index() != mode_index {
                 continue;
             }
-            if mode.seq_len() & MODE_FLAG_UNCOMPRESSED_SEQ != 0 {
+            if mode.seq_len() & MODE_FLAG_COMPRESSED_SEQ != 0 {
                 continue;
             }
             let seq_len = usize::from(mode.seq_len());
@@ -241,23 +325,40 @@ where
                 continue;
             };
             let offset = (seq.as_ptr() as usize).checked_sub(base_ptr)?;
-            return Some((offset, seq.len()));
+            return Some(ModeSpan {
+                offset,
+                len: seq.len(),
+                lut_slot: mode.lut_slot()[0],
+                is_fast_ext: Self::mode_is_fast_ext(&mode),
+            });
         }
         None
     }
 
-    fn find_lut_span(&self, slot: u8) -> Option<(usize, usize)> {
-        let env = FlexEnvelope::parse(self.config_blob).ok()?;
+    fn find_lut_span(&self, slot: u8) -> Result<(usize, usize), FlexEpdError<SPI::Error, P>> {
+        if slot == LUT_SLOT_NONE {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        let target_id = slot & LUT_SLOT_ID_MASK;
+        let env =
+            FlexEnvelope::parse(self.config_blob).map_err(|_| FlexEpdError::InvalidSequence)?;
         let base_ptr = self.config_blob.as_ptr() as usize;
         for item in env.tlvs().iter_of::<DisplayLut<'_>>() {
             let Ok((_, lut)) = item else { continue };
-            if lut.lut_slot() == slot {
+            if (lut.lut_slot() & LUT_SLOT_ID_MASK) == target_id {
+                if (lut.lut_slot() & LUT_SLOT_FLAG_COMPRESSED) != 0 {
+                    return Err(FlexEpdError::UnsupportedEscape(
+                        wire::DriveSeqEscape::Lut as u8,
+                    ));
+                }
                 let tail = lut.tail();
-                let offset = (tail.as_ptr() as usize).checked_sub(base_ptr)?;
-                return Some((offset, tail.len()));
+                let offset = (tail.as_ptr() as usize)
+                    .checked_sub(base_ptr)
+                    .ok_or(FlexEpdError::InvalidSequence)?;
+                return Ok((offset, tail.len()));
             }
         }
-        None
+        Err(FlexEpdError::InvalidSequence)
     }
 
     fn active_sequence(&self) -> &[u8] {
@@ -294,7 +395,7 @@ where
             wire::DriveSeqEscape::End => return Ok(None),
             wire::DriveSeqEscape::Busy | wire::DriveSeqEscape::Lut => (2, false),
             wire::DriveSeqEscape::Image => (2, true),
-            wire::DriveSeqEscape::Delay | wire::DriveSeqEscape::SetPin => (4, false),
+            wire::DriveSeqEscape::Delay => (4, false),
             wire::DriveSeqEscape::ImageSlice => (4, true),
             wire::DriveSeqEscape::LutSlice => (6, false),
             wire::DriveSeqEscape::Window => {
@@ -316,59 +417,149 @@ where
         }))
     }
 
-    fn count_image_escapes(seq: &[u8]) -> Result<usize, FlexEpdError<SPI::Error, P>> {
-        let mut pos = 0usize;
-        let mut count = 0usize;
-        while let Some(step) = Self::step_image_escape_scan(seq, pos)? {
-            if step.is_image {
-                count += 1;
-            }
-            pos = step.next_pos;
-        }
-        Ok(count)
-    }
-
     fn eval_window_pair(
         kind: u8,
         value: u8,
         display: DisplayConfiguration,
         rect: PartialRect,
     ) -> Result<u8, FlexEpdError<SPI::Error, P>> {
-        if kind == 0 {
+        if kind == WINDOW_KIND_LITERAL {
             return Ok(value);
         }
-        if kind != 1 {
+        if kind != WINDOW_KIND_GEOMETRY {
             return Err(FlexEpdError::InvalidSequence);
         }
-        let sel = value & 0x07;
-        let hi_byte = (value & 0x08) != 0;
-        let mirror = (value & 0x10) != 0;
-        let end_minus_1 = (value & 0x20) != 0;
+        if (value & WINDOW_GEOM_RESERVED_MASK) != 0 {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        let sel = value & WINDOW_GEOM_SEL_MASK;
+        let div8 = (value & WINDOW_GEOM_DIV8) != 0;
+        let mirror = (value & WINDOW_GEOM_MIRROR) != 0;
+        let hi_byte = (value & WINDOW_GEOM_HI_BYTE) != 0;
+        if mirror && sel >= 6 {
+            return Err(FlexEpdError::InvalidSequence);
+        }
         let mut coord: u16 = match sel {
             0 => rect.x,
-            1 => rect.x.saturating_add(rect.w),
+            1 => rect.x.saturating_add(rect.w).saturating_sub(1),
             2 => rect.y,
-            3 => rect.y.saturating_add(rect.h),
-            4 => rect.w,
-            5 => rect.h,
-            6 => display.width,
-            7 => display.height,
+            3 => rect.y.saturating_add(rect.h).saturating_sub(1),
+            4 => display.width.saturating_sub(1),
+            5 => display.height.saturating_sub(1),
+            6 => rect.w,
+            7 => rect.h,
             _ => unreachable!(),
         };
-        if end_minus_1 {
-            coord = coord.saturating_sub(1);
-        }
-        if mirror && sel < 6 {
+        if mirror {
             coord = if matches!(sel, 0 | 1 | 4) {
                 display.width.saturating_sub(1).saturating_sub(coord)
             } else {
                 display.height.saturating_sub(1).saturating_sub(coord)
             };
         }
+        if div8 {
+            coord >>= 3;
+        }
         Ok(if hi_byte {
             (coord >> 8) as u8
         } else {
             (coord & 0xFF) as u8
+        })
+    }
+
+    fn eval_fill_bytes(
+        flags: u8,
+        display: DisplayConfiguration,
+        rect: PartialRect,
+    ) -> Result<usize, FlexEpdError<SPI::Error, P>> {
+        if (flags & FILL_RESERVED_MASK) != 0 {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        let bpp: usize = match flags & FILL_BPP_MASK {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => return Err(FlexEpdError::InvalidSequence),
+        };
+        let (w, h) = if (flags & FILL_FLAG_WINDOW) != 0 {
+            (usize::from(rect.w), usize::from(rect.h))
+        } else {
+            (usize::from(display.width), usize::from(display.height))
+        };
+        let row_bits = w.checked_mul(bpp).ok_or(FlexEpdError::InvalidSequence)?;
+        let row_bytes = row_bits.div_ceil(8);
+        row_bytes
+            .checked_mul(h)
+            .ok_or(FlexEpdError::InvalidSequence)
+    }
+
+    fn validate_active_sequence(&self) -> Result<SequenceSummary, FlexEpdError<SPI::Error, P>> {
+        let seq = self.active_sequence();
+        let mut pos = 0usize;
+        let mut image_count = 0usize;
+        let mut has_window = false;
+        while let Some(step) = Self::step_image_escape_scan(seq, pos)? {
+            if seq[pos] == 0 {
+                let esc = seq[pos + 1];
+                let escape = wire::DriveSeqEscape::try_from(u32::from(esc))
+                    .map_err(|_| FlexEpdError::UnsupportedEscape(esc))?;
+                match escape {
+                    wire::DriveSeqEscape::ImageSlice => {
+                        let part = seq[pos + 2];
+                        let of = seq[pos + 3];
+                        if of == 0 || part >= of {
+                            return Err(FlexEpdError::InvalidSequence);
+                        }
+                    }
+                    wire::DriveSeqEscape::Lut => {
+                        let _ = self.find_lut_span(self.active_lut_slot)?;
+                    }
+                    wire::DriveSeqEscape::LutSlice => {
+                        let off = usize::from(u16::from_le_bytes([seq[pos + 2], seq[pos + 3]]));
+                        let len = usize::from(u16::from_le_bytes([seq[pos + 4], seq[pos + 5]]));
+                        let (_, lut_len) = self.find_lut_span(self.active_lut_slot)?;
+                        let end = off.checked_add(len).ok_or(FlexEpdError::InvalidSequence)?;
+                        if end > lut_len {
+                            return Err(FlexEpdError::InvalidSequence);
+                        }
+                    }
+                    wire::DriveSeqEscape::Window => {
+                        let count = usize::from(seq[pos + 2]);
+                        if count == 0 || count > 32 {
+                            return Err(FlexEpdError::InvalidSequence);
+                        }
+                        for idx in 0..count {
+                            let kind = seq[pos + 3 + idx * 2];
+                            let val = seq[pos + 4 + idx * 2];
+                            let _ = Self::eval_window_pair(
+                                kind,
+                                val,
+                                self.active_display,
+                                self.active_rect,
+                            )?;
+                        }
+                        has_window = true;
+                    }
+                    wire::DriveSeqEscape::Fill => {
+                        let flags = seq[pos + 4];
+                        let _ =
+                            Self::eval_fill_bytes(flags, self.active_display, self.active_rect)?;
+                    }
+                    wire::DriveSeqEscape::End
+                    | wire::DriveSeqEscape::Busy
+                    | wire::DriveSeqEscape::Image
+                    | wire::DriveSeqEscape::Delay => {}
+                    _ => return Err(FlexEpdError::UnsupportedEscape(esc)),
+                }
+            }
+            if step.is_image {
+                image_count += 1;
+            }
+            pos = step.next_pos;
+        }
+        Ok(SequenceSummary {
+            image_count,
+            has_window,
         })
     }
 
@@ -441,17 +632,49 @@ where
                 }
                 wire::DriveSeqEscape::Lut => {
                     self.seq_cursor += 2;
-                    if let Some((lut_off, lut_len)) = self.find_lut_span(0) {
-                        let mut tmp = [0u8; 128];
-                        let mut pos = 0;
-                        while pos < lut_len {
-                            let n = (lut_len - pos).min(tmp.len());
-                            tmp[..n].copy_from_slice(
-                                &self.config_blob[lut_off + pos..lut_off + pos + n],
-                            );
-                            self.send_data(&tmp[..n]).await?;
-                            pos += n;
-                        }
+                    let (lut_off, lut_len) = self.find_lut_span(self.active_lut_slot)?;
+                    let mut tmp = [0u8; 128];
+                    let mut pos = 0;
+                    while pos < lut_len {
+                        let n = (lut_len - pos).min(tmp.len());
+                        tmp[..n]
+                            .copy_from_slice(&self.config_blob[lut_off + pos..lut_off + pos + n]);
+                        self.send_data(&tmp[..n]).await?;
+                        pos += n;
+                    }
+                }
+                wire::DriveSeqEscape::LutSlice => {
+                    let off_lo = *seq
+                        .get(self.seq_cursor + 2)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    let off_hi = *seq
+                        .get(self.seq_cursor + 3)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    let len_lo = *seq
+                        .get(self.seq_cursor + 4)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    let len_hi = *seq
+                        .get(self.seq_cursor + 5)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    self.seq_cursor += 6;
+                    let off = usize::from(u16::from_le_bytes([off_lo, off_hi]));
+                    let slice_len = usize::from(u16::from_le_bytes([len_lo, len_hi]));
+                    let (lut_off, lut_len) = self.find_lut_span(self.active_lut_slot)?;
+                    let end = off
+                        .checked_add(slice_len)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    if end > lut_len {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                    let mut tmp = [0u8; 128];
+                    let mut pos = 0;
+                    while pos < slice_len {
+                        let n = (slice_len - pos).min(tmp.len());
+                        tmp[..n].copy_from_slice(
+                            &self.config_blob[lut_off + off + pos..lut_off + off + pos + n],
+                        );
+                        self.send_data(&tmp[..n]).await?;
+                        pos += n;
                     }
                 }
                 wire::DriveSeqEscape::Window => {
@@ -487,10 +710,15 @@ where
                     let fill_byte = *seq
                         .get(self.seq_cursor + 3)
                         .ok_or(FlexEpdError::InvalidSequence)?;
+                    let flags = *seq
+                        .get(self.seq_cursor + 4)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    let mut remaining =
+                        Self::eval_fill_bytes(flags, self.active_display, self.active_rect)?;
                     self.seq_cursor += 5;
+                    self.flush_stage().await?;
                     self.send_command(cmd).await?;
                     self.dc.set_high().map_err(EpdError::Pin)?;
-                    let mut remaining = self.plane_bytes;
                     let chunk = self.stage.len().clamp(1, 512);
                     self.stage[..chunk].fill(fill_byte);
                     while remaining > 0 {
@@ -508,14 +736,18 @@ where
     }
 
     async fn run_sleep_sequence(&mut self) {
-        let Some((busy_idle, busy_to, offset, len)) = self.find_panel() else {
+        let Some(panel) = self.find_panel() else {
             let _ = self.send_command(0x10).await;
             let _ = self.send_data(&[0x01]).await;
             let _ = self.rst.set_high();
             return;
         };
-        self.busy_idle_high = busy_idle;
-        self.busy_timeout_ms = busy_to;
+        self.busy_usable = panel.busy_usable;
+        self.busy_idle_high = panel.busy_idle_high;
+        self.busy_timeout_ms = panel.busy_timeout_ms;
+        self.busy_fixed_delay_ms = panel.busy_fixed_delay_ms;
+        let offset = panel.sleep_offset;
+        let len = panel.sleep_len;
         let mut pos = 0usize;
         while pos < len {
             let slice = &self.config_blob[offset..offset + len];
@@ -543,15 +775,22 @@ where
                 break;
             }
             let cmd = slice[pos + 1];
-            let mut tmp = [0u8; 32];
-            let data_len = (end - (pos + 2)).min(tmp.len());
-            tmp[..data_len].copy_from_slice(&slice[pos + 2..pos + 2 + data_len]);
+            let data_start = pos + 2;
             pos = end;
             if self.send_command(cmd).await.is_err() {
                 break;
             }
-            if data_len > 0 && self.send_data(&tmp[..data_len]).await.is_err() {
-                break;
+            let mut data_pos = data_start;
+            let mut tmp = [0u8; 32];
+            while data_pos < end {
+                let n = (end - data_pos).min(tmp.len());
+                tmp[..n]
+                    .copy_from_slice(&self.config_blob[offset + data_pos..offset + data_pos + n]);
+                if self.send_data(&tmp[..n]).await.is_err() {
+                    let _ = self.rst.set_high();
+                    return;
+                }
+                data_pos += n;
             }
         }
         let _ = self.rst.set_high();
@@ -573,11 +812,20 @@ where
         partial_rect: Option<PartialRect>,
     ) -> Result<(), Self::Error> {
         self.stage_len = 0;
-        let (busy_idle, busy_to, _, _) = self.find_panel().unwrap_or((false, 30_000, 0, 0));
-        self.busy_idle_high = busy_idle;
-        self.busy_timeout_ms = busy_to;
+        let selected_mode = self.selected_mode.take();
+        if let Some(panel) = self.find_panel() {
+            self.busy_usable = panel.busy_usable;
+            self.busy_idle_high = panel.busy_idle_high;
+            self.busy_timeout_ms = panel.busy_timeout_ms;
+            self.busy_fixed_delay_ms = panel.busy_fixed_delay_ms;
+        } else {
+            self.busy_usable = true;
+            self.busy_idle_high = false;
+            self.busy_timeout_ms = 30_000;
+            self.busy_fixed_delay_ms = 0;
+        }
 
-        let (mode_offset, mode_len) = match self.selected_mode {
+        let mode_span = match selected_mode {
             Some(idx) => self
                 .find_mode_span_by_index(idx)
                 .ok_or(FlexEpdError::MissingMode)?,
@@ -585,8 +833,9 @@ where
                 .find_mode_span(display.color_scheme, partial_rect.is_some())
                 .ok_or(FlexEpdError::MissingMode)?,
         };
-        self.active_mode_offset = mode_offset;
-        self.active_mode_len = mode_len;
+        self.active_mode_offset = mode_span.offset;
+        self.active_mode_len = mode_span.len;
+        self.active_lut_slot = mode_span.lut_slot;
         self.seq_cursor = 0;
         self.active_display = display;
         self.active_rect = partial_rect.unwrap_or(PartialRect {
@@ -596,7 +845,11 @@ where
             h: display.height,
         });
 
-        let image_count = Self::count_image_escapes(self.active_sequence())?.max(1);
+        let summary = self.validate_active_sequence()?;
+        if summary.image_count == 0 {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        let image_count = summary.image_count;
         let frame_bytes = if let Some(rect) = partial_rect {
             let rect_disp = DisplayConfiguration {
                 width: rect.w,
@@ -608,10 +861,10 @@ where
         } else {
             display.frame_len().ok_or(FlexEpdError::InvalidSequence)?
         };
-        self.plane_bytes = if partial_rect.is_some()
-            && display.color_scheme == wire::ColorScheme::Mono as u8
+        let is_differential_2plane = display.color_scheme == wire::ColorScheme::Mono as u8
             && image_count == 2
-        {
+            && (partial_rect.is_some() || summary.has_window || mode_span.is_fast_ext);
+        self.plane_bytes = if is_differential_2plane {
             frame_bytes
         } else {
             frame_bytes / image_count
@@ -960,6 +1213,123 @@ mod tests {
         assert!(cmd26 < cmd24 && cmd24 < cmd22);
         assert_eq!(writes[cmd26 + 1], std::vec![0xAAu8; 16]);
         assert_eq!(writes[cmd24 + 1], std::vec![0x55u8; 16]);
+
+        // Verify whole-panel Fill(0x26, 0xFF, 0x00) and Fill(0x24, 0xFF, 0x00) each wrote 48,000 B.
+        let fill26 = writes
+            .iter()
+            .position(|w| w == &[0x26])
+            .expect("first 0x26 fill");
+        let fill24 = writes
+            .iter()
+            .position(|w| w == &[0x24])
+            .expect("first 0x24 fill");
+        assert!(fill26 < fill24 && fill24 < cmd26);
+        let fill26_bytes: usize = writes[fill26 + 1..fill24].iter().map(|w| w.len()).sum();
+        assert_eq!(fill26_bytes, 48_000);
+
+        // Verify Window(0x44/0x4E/0x45/0x4F) bytes for rect=(0,0,16,8) on 800x480 mirrored X:
+        // x0_mirrored = 799 (0x031F), x1_mirrored = 784 (0x0310), y0 = 0, y1 = 7.
+        let win44 = writes[..cmd26]
+            .iter()
+            .rposition(|w| w == &[0x44])
+            .expect("0x44 window");
+        assert_eq!(writes[win44 + 1], std::vec![0x1F, 0x03, 0x10, 0x03]);
+        let win4e = writes[..cmd26]
+            .iter()
+            .rposition(|w| w == &[0x4E])
+            .expect("0x4E window");
+        assert_eq!(writes[win4e + 1], std::vec![0x1F, 0x03]);
+        let win45 = writes[..cmd26]
+            .iter()
+            .rposition(|w| w == &[0x45])
+            .expect("0x45 window");
+        assert_eq!(writes[win45 + 1], std::vec![0x00, 0x00, 0x07, 0x00]);
+        let win4f = writes[..cmd26]
+            .iter()
+            .rposition(|w| w == &[0x4F])
+            .expect("0x4F window");
+        assert_eq!(writes[win4f + 1], std::vec![0x00, 0x00]);
+    }
+
+    #[test]
+    fn flex_sink_executes_ep42b_lut_slice_div8_window_and_ep579_inherit_cascade() {
+        // 1) EP42B_400x300 partial: exercises Window div8 (0x08/0x09) + LutSlice (0x0B).
+        let mut pkts = Vec::new();
+        for pkt in crate::generated::drive_presets::EP42B_400X300.packets {
+            pkts.push(pkt.number);
+            pkts.push(pkt.id);
+            pkts.extend_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pkts.extend_from_slice(pkt.body);
+        }
+        let mut out = [0u8; 2048];
+        let len = encode_config(&pkts, &mut out).unwrap();
+        let blob = &out[..len];
+
+        let mut stage = [0u8; crate::epd::WRITE_STAGE_LEN];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            blob,
+        );
+        let ep42b_disp = DisplayConfiguration {
+            width: 400,
+            height: 300,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let rect = PartialRect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 8,
+        };
+        block_on_ready(sink.begin_frame(ep42b_disp, Some(rect))).unwrap();
+        // 400x8 1bpp = 400 B per plane (old + new = 800 B total).
+        block_on_ready(sink.write_chunk(0, &[0x11u8; 400])).unwrap();
+        block_on_ready(sink.write_chunk(400, &[0x22u8; 400])).unwrap();
+        block_on_ready(sink.refresh(RefreshMode::Partial)).unwrap();
+
+        let writes = &sink.spi.writes;
+        let win44 = writes
+            .iter()
+            .rposition(|w| w == &[0x44])
+            .expect("EP42B 0x44 div8 window");
+        // x0/8 = 0, x1/8 = 399/8 = 49 (0x31).
+        assert_eq!(writes[win44 + 1], std::vec![0x00, 0x31]);
+
+        // 2) EP579_792x272 full: exercises color_scheme == 0xFF inheritance + 2-slice cascade (frame/2).
+        let mut pkts2 = Vec::new();
+        for pkt in crate::generated::drive_presets::EP579_792X272.packets {
+            pkts2.push(pkt.number);
+            pkts2.push(pkt.id);
+            pkts2.extend_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pkts2.extend_from_slice(pkt.body);
+        }
+        let len2 = encode_config(&pkts2, &mut out).unwrap();
+        let blob2 = &out[..len2];
+
+        let mut sink2 = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            blob2,
+        );
+        let ep579_disp = DisplayConfiguration {
+            width: 792,
+            height: 272,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
+        };
+        let total = ep579_disp.frame_len().unwrap(); // 792*272/8 = 26,928 B
+        block_on_ready(sink2.begin_frame(ep579_disp, None)).unwrap();
+        block_on_ready(sink2.write_chunk(0, &std::vec![0x33u8; total / 2])).unwrap();
+        block_on_ready(sink2.write_chunk(total / 2, &std::vec![0x44u8; total / 2])).unwrap();
+        block_on_ready(sink2.refresh(RefreshMode::Full)).unwrap();
     }
 }
 
@@ -1060,7 +1430,63 @@ mod kani_proofs {
         } else if kind == 0 {
             assert_eq!(res, Ok(value));
         } else {
-            assert!(res.is_ok());
+            let reserved = (value & 0xC0) != 0;
+            let invalid_mirror = (value & 0x10) != 0 && (value & 0x07) >= 6;
+            if reserved || invalid_mirror {
+                assert!(res.is_err());
+            } else {
+                assert!(res.is_ok());
+            }
         }
+        kani::cover!(kind == 1 && (value & 0xC0) != 0);
+        kani::cover!(kind == 1 && (value & 0x10) != 0 && (value & 0x07) >= 6);
+        kani::cover!(kind == 1 && value == 0x30 && display.width == 800 && rect.x == 0);
+    }
+
+    #[kani::proof]
+    fn flex_fill_bytes_checks_flags_and_bounds() {
+        let flags: u8 = kani::any();
+        let display = DisplayConfiguration {
+            width: kani::any(),
+            height: kani::any(),
+            color_scheme: 0,
+            supports_partial: true,
+        };
+        let rect = PartialRect {
+            x: 0,
+            y: 0,
+            w: kani::any(),
+            h: kani::any(),
+        };
+        let res = FlexDisplaySink::<DummySpi, DummyPin, DummyPin, DummyPin>::eval_fill_bytes(
+            flags, display, rect,
+        );
+        let invalid = (flags & 0x7C) != 0 || (flags & 0x03) == 3;
+        if invalid {
+            assert!(res.is_err());
+        } else {
+            let bpp: usize = match flags & 0x03 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => unreachable!(),
+            };
+            let (w, h) = if (flags & 0x80) != 0 {
+                (usize::from(rect.w), usize::from(rect.h))
+            } else {
+                (usize::from(display.width), usize::from(display.height))
+            };
+            let expected = w
+                .checked_mul(bpp)
+                .map(|bits| bits.div_ceil(8))
+                .and_then(|row| row.checked_mul(h));
+            match expected {
+                Some(n) => assert_eq!(res, Ok(n)),
+                None => assert!(res.is_err()),
+            }
+        }
+        kani::cover!(invalid);
+        kani::cover!(flags == 0x00 && display.width == 800 && display.height == 480);
+        kani::cover!(flags == 0x80 && rect.w == 16 && rect.h == 8);
     }
 }

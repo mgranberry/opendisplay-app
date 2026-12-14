@@ -718,8 +718,16 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             color_scheme: mode_meta.color_scheme(),
             supports_partial: mode_meta.supports_rectangle(),
         };
+        let plane_multiplier = if mode_meta.fast_stream_requirement()
+            == od_proto::drive_modes::FastStreamRequirement::OldAndNewPlanes
+        {
+            2usize
+        } else {
+            1usize
+        };
         let Some(expected_bytes) = effective_display
             .frame_len()
+            .and_then(|n| n.checked_mul(plane_multiplier))
             .and_then(|n| n.checked_mul(usize::from(mode_meta.passes())))
         else {
             let len = ResponseEncoder::encode_drive_start_nack(

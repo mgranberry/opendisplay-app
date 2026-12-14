@@ -464,7 +464,7 @@ const DISPLAY_MODE_SEQ_COMPRESSED: u16 = 1 << 15;
 
 /// Returns the optional extension bytes after a DisplayMode's stored sequence.
 /// Shared by packet validation and consumers of the versioned extension.
-pub(crate) fn display_mode_extension(sequence_length: u16, tail: &[u8]) -> Option<&[u8]> {
+pub fn display_mode_extension(sequence_length: u16, tail: &[u8]) -> Option<&[u8]> {
     tail.get(usize::from(sequence_length & DISPLAY_MODE_SEQ_LENGTH_MASK)..)
 }
 
