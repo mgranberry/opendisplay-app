@@ -2,10 +2,347 @@
 
 use core::cell::{Cell, RefCell};
 use core::future::poll_fn;
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use core::task::{Poll, Waker};
+
+use crate::config::DevicePowerConfig;
 
 /// Minimum battery voltage (mV) allowed for risky flash writes or panel refreshes.
 pub const LOW_BATTERY_GUARD_MV: u16 = 3300;
+
+/// Default debounce duration (ms) for [`PowerLatchButton`].
+pub const PWR_LATCH_DEBOUNCE_MS: u32 = 50;
+
+/// Default long-press duration (ms) for [`PowerLatchButton`] clean shutdown.
+pub const PWR_LATCH_SHUTDOWN_MS: u32 = 3000;
+
+/// Sentinel button ID meaning no button is pressed on an ADC resistor ladder.
+pub const BUTTON_NONE: u8 = 0;
+
+/// Outcome of polling [`PowerLatchButton`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerButtonAction {
+    None,
+    ShortPress,
+    LongPressShutdown,
+}
+
+/// Hardware-agnostic state machine for `OD_DEVICE_FLAG_PWR_LATCH` (`pwr_pin_3`).
+///
+/// Requires the power button to be released at least once after boot before arming
+/// short-press or 3-second long-press shutdown, preventing a boot-hold from turning
+/// the device off before the user lets go.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerLatchButton {
+    debounce_ms: u32,
+    long_press_ms: u32,
+    released_since_boot: bool,
+    pressed_ms: u32,
+    shutdown_fired: bool,
+}
+
+impl Default for PowerLatchButton {
+    fn default() -> Self {
+        Self::new(PWR_LATCH_DEBOUNCE_MS, PWR_LATCH_SHUTDOWN_MS)
+    }
+}
+
+impl PowerLatchButton {
+    pub const fn new(debounce_ms: u32, long_press_ms: u32) -> Self {
+        Self {
+            debounce_ms,
+            long_press_ms,
+            released_since_boot: false,
+            pressed_ms: 0,
+            shutdown_fired: false,
+        }
+    }
+
+    pub const fn is_pressed(&self) -> bool {
+        self.released_since_boot && self.pressed_ms >= self.debounce_ms
+    }
+
+    pub fn poll(&mut self, pressed: bool, dt_ms: u32) -> PowerButtonAction {
+        if !self.released_since_boot {
+            if !pressed {
+                self.released_since_boot = true;
+            }
+            return PowerButtonAction::None;
+        }
+        if pressed {
+            self.pressed_ms = self.pressed_ms.saturating_add(dt_ms);
+            if self.pressed_ms >= self.long_press_ms && !self.shutdown_fired {
+                self.shutdown_fired = true;
+                return PowerButtonAction::LongPressShutdown;
+            }
+            return PowerButtonAction::None;
+        }
+        let action = if self.pressed_ms >= self.debounce_ms && !self.shutdown_fired {
+            PowerButtonAction::ShortPress
+        } else {
+            PowerButtonAction::None
+        };
+        self.pressed_ms = 0;
+        self.shutdown_fired = false;
+        action
+    }
+}
+
+/// Inclusive raw ADC band for one button on a resistor ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdcLadderBand {
+    pub min_raw: u16,
+    pub max_raw: u16,
+    pub button_id: u8,
+}
+
+/// Hysteresis + consecutive-sample debouncer for ADC resistor-ladder buttons.
+#[derive(Clone, Copy, Debug)]
+pub struct AdcLadderDebouncer {
+    bands: &'static [AdcLadderBand],
+    hysteresis: u16,
+    debounce_samples: u8,
+    active_button: u8,
+    candidate_button: u8,
+    candidate_count: u8,
+}
+
+impl AdcLadderDebouncer {
+    pub const fn new(
+        bands: &'static [AdcLadderBand],
+        hysteresis: u16,
+        debounce_samples: u8,
+    ) -> Self {
+        let req = if debounce_samples == 0 {
+            1
+        } else {
+            debounce_samples
+        };
+        Self {
+            bands,
+            hysteresis,
+            debounce_samples: req,
+            active_button: BUTTON_NONE,
+            candidate_button: BUTTON_NONE,
+            candidate_count: 0,
+        }
+    }
+
+    pub const fn active(&self) -> u8 {
+        self.active_button
+    }
+
+    fn classify(&self, raw: u16) -> u8 {
+        if self.active_button != BUTTON_NONE {
+            for band in self.bands {
+                if band.button_id == self.active_button {
+                    let lo = band.min_raw.saturating_sub(self.hysteresis);
+                    let hi = band.max_raw.saturating_add(self.hysteresis);
+                    if raw >= lo && raw <= hi {
+                        return self.active_button;
+                    }
+                    break;
+                }
+            }
+        }
+        for band in self.bands {
+            if raw >= band.min_raw && raw <= band.max_raw {
+                return band.button_id;
+            }
+        }
+        BUTTON_NONE
+    }
+
+    /// Feed a raw ADC reading. Returns `Some(button_id)` on a debounced rising edge
+    /// to a non-zero button, or `None` otherwise.
+    pub fn update(&mut self, raw: u16) -> Option<u8> {
+        let classified = self.classify(raw);
+        if classified == self.active_button {
+            self.candidate_button = classified;
+            self.candidate_count = 0;
+            return None;
+        }
+        if classified != self.candidate_button {
+            self.candidate_button = classified;
+            self.candidate_count = 1;
+        } else {
+            self.candidate_count = self.candidate_count.saturating_add(1);
+        }
+        if self.candidate_count >= self.debounce_samples {
+            self.active_button = classified;
+            self.candidate_count = 0;
+            if classified != BUTTON_NONE {
+                return Some(classified);
+            }
+        }
+        None
+    }
+}
+
+/// Snapshot of live board power and button telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoardTelemetrySnapshot {
+    pub battery_mv: u16,
+    pub usb_powered: bool,
+    pub button_data: u8,
+    pub loop_counter: u8,
+}
+
+/// Lock-free shared board telemetry and active power-config state for embedded targets.
+/// Uses only atomic `load`/`store` so it works on `riscv32imc` without `A` extension.
+pub struct BoardTelemetry {
+    battery_mv: AtomicU16,
+    usb_powered: AtomicBool,
+    button_data: AtomicU8,
+    loop_counter: AtomicU8,
+    voltage_scaling_factor: AtomicU16,
+    device_flags: AtomicU8,
+    input_invert: AtomicU8,
+}
+
+impl Default for BoardTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoardTelemetry {
+    pub const fn new() -> Self {
+        Self {
+            battery_mv: AtomicU16::new(0),
+            usb_powered: AtomicBool::new(false),
+            button_data: AtomicU8::new(0),
+            loop_counter: AtomicU8::new(0),
+            voltage_scaling_factor: AtomicU16::new(1000),
+            device_flags: AtomicU8::new(0),
+            input_invert: AtomicU8::new(0),
+        }
+    }
+
+    pub fn apply_config(&self, cfg: &DevicePowerConfig) {
+        self.voltage_scaling_factor
+            .store(cfg.voltage_scaling_factor, Ordering::Relaxed);
+        self.device_flags.store(cfg.device_flags, Ordering::Relaxed);
+        self.input_invert.store(cfg.input_invert, Ordering::Relaxed);
+    }
+
+    pub fn update_power_from_adc_mv(&self, adc_mv: u16, usb_powered: bool) -> u16 {
+        let cfg = DevicePowerConfig {
+            voltage_scaling_factor: self.voltage_scaling_factor.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        let scaled = cfg.scale_battery_mv(adc_mv);
+        self.battery_mv.store(scaled, Ordering::Relaxed);
+        self.usb_powered.store(usb_powered, Ordering::Relaxed);
+        scaled
+    }
+
+    pub fn update_buttons(&self, button_mask: u8, pressed_edge: bool) {
+        self.button_data.store(button_mask, Ordering::Relaxed);
+        if pressed_edge {
+            let next = self.loop_counter.load(Ordering::Relaxed).wrapping_add(1);
+            self.loop_counter.store(next, Ordering::Relaxed);
+        }
+    }
+
+    pub fn has_pwr_latch(&self) -> bool {
+        let cfg = DevicePowerConfig {
+            device_flags: self.device_flags.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        cfg.has_pwr_latch()
+    }
+
+    pub fn input_inverted(&self, input_index: u8) -> bool {
+        input_index < 8 && (self.input_invert.load(Ordering::Relaxed) & (1 << input_index)) != 0
+    }
+
+    pub fn snapshot(&self) -> BoardTelemetrySnapshot {
+        BoardTelemetrySnapshot {
+            battery_mv: self.battery_mv.load(Ordering::Relaxed),
+            usb_powered: self.usb_powered.load(Ordering::Relaxed),
+            button_data: self.button_data.load(Ordering::Relaxed),
+            loop_counter: self.loop_counter.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Result of one [`BoardInputPoller::poll`] tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardPollOutcome<const N: usize> {
+    pub power_action: PowerButtonAction,
+    pub ladder_edges: [Option<u8>; N],
+    pub button_mask: u8,
+    pub pressed_edge: bool,
+    pub sample_power_now: bool,
+}
+
+/// Shared poller combining [`PowerLatchButton`], `N` [`AdcLadderDebouncer`] channels,
+/// button bitmask assembly, and periodic power-sampling cadence.
+pub struct BoardInputPoller<const N: usize> {
+    power_button: PowerLatchButton,
+    ladders: [AdcLadderDebouncer; N],
+    power_sample_every_ticks: u32,
+    ticks: u32,
+}
+
+impl<const N: usize> BoardInputPoller<N> {
+    pub const fn new(
+        power_button: PowerLatchButton,
+        ladders: [AdcLadderDebouncer; N],
+        power_sample_every_ticks: u32,
+    ) -> Self {
+        Self {
+            power_button,
+            ladders,
+            power_sample_every_ticks: if power_sample_every_ticks == 0 {
+                1
+            } else {
+                power_sample_every_ticks
+            },
+            ticks: 0,
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        pwr_pin_high: bool,
+        pwr_inverted: bool,
+        ladder_raws: [u16; N],
+        dt_ms: u32,
+    ) -> BoardPollOutcome<N> {
+        self.ticks = self.ticks.wrapping_add(1);
+        let pwr_pressed = if pwr_inverted {
+            !pwr_pin_high
+        } else {
+            pwr_pin_high
+        };
+        let power_action = self.power_button.poll(pwr_pressed, dt_ms);
+        let mut pressed_edge = matches!(power_action, PowerButtonAction::ShortPress);
+        let mut button_mask = u8::from(self.power_button.is_pressed());
+        let mut ladder_edges = [None; N];
+
+        for i in 0..N {
+            let edge = self.ladders[i].update(ladder_raws[i]);
+            if edge.is_some() {
+                pressed_edge = true;
+            }
+            ladder_edges[i] = edge;
+            let active = self.ladders[i].active();
+            if active != BUTTON_NONE && active < 8 {
+                button_mask |= 1 << active;
+            }
+        }
+
+        BoardPollOutcome {
+            power_action,
+            ladder_edges,
+            button_mask,
+            pressed_edge,
+            sample_power_now: self.ticks.is_multiple_of(self.power_sample_every_ticks),
+        }
+    }
+}
 
 /// Returns `true` if flash writes / EPD refreshes are safe under current power conditions.
 /// Always allows when USB-powered or when battery voltage has not been measured yet (`0`).
@@ -160,5 +497,132 @@ mod tests {
         assert!(!is_battery_safe_for_write(3299, false));
         assert!(is_battery_safe_for_write(3300, false));
         assert!(is_battery_safe_for_write(4150, false));
+    }
+
+    #[test]
+    fn power_latch_button_gates_boot_hold_and_fires_short_and_long() {
+        let mut btn = PowerLatchButton::default();
+        // Held across boot: must not arm or fire until released.
+        for _ in 0..80 {
+            assert_eq!(btn.poll(true, 50), PowerButtonAction::None);
+            assert!(!btn.is_pressed());
+        }
+        assert_eq!(btn.poll(false, 50), PowerButtonAction::None);
+
+        // Bounce < 50 ms ignored.
+        assert_eq!(btn.poll(true, 25), PowerButtonAction::None);
+        assert_eq!(btn.poll(false, 25), PowerButtonAction::None);
+
+        // Short press (100 ms) -> ShortPress on release.
+        assert_eq!(btn.poll(true, 50), PowerButtonAction::None);
+        assert!(btn.is_pressed());
+        assert_eq!(btn.poll(true, 50), PowerButtonAction::None);
+        assert_eq!(btn.poll(false, 50), PowerButtonAction::ShortPress);
+        assert!(!btn.is_pressed());
+
+        // Long press (>= 3000 ms) -> LongPressShutdown once, no ShortPress on release.
+        for _ in 0..59 {
+            assert_eq!(btn.poll(true, 50), PowerButtonAction::None);
+        }
+        assert_eq!(btn.poll(true, 50), PowerButtonAction::LongPressShutdown);
+        assert_eq!(btn.poll(true, 50), PowerButtonAction::None);
+        assert_eq!(btn.poll(false, 50), PowerButtonAction::None);
+    }
+
+    #[test]
+    fn adc_ladder_debouncer_filters_glitches_and_applies_hysteresis() {
+        static BANDS: [AdcLadderBand; 2] = [
+            AdcLadderBand {
+                min_raw: 0,
+                max_raw: 400,
+                button_id: 1,
+            },
+            AdcLadderBand {
+                min_raw: 1000,
+                max_raw: 1900,
+                button_id: 2,
+            },
+        ];
+        let mut deb = AdcLadderDebouncer::new(&BANDS, 100, 2);
+
+        // Single-sample glitch ignored.
+        assert_eq!(deb.update(1450), None);
+        assert_eq!(deb.active(), BUTTON_NONE);
+        assert_eq!(deb.update(4095), None);
+
+        // Two consecutive samples trigger rising edge.
+        assert_eq!(deb.update(1450), None);
+        assert_eq!(deb.update(1480), Some(2));
+        assert_eq!(deb.active(), 2);
+
+        // Hysteresis keeps button 2 active at 950 (below min_raw 1000, within 100).
+        assert_eq!(deb.update(950), None);
+        assert_eq!(deb.update(950), None);
+        assert_eq!(deb.active(), 2);
+
+        // Two idle samples release.
+        assert_eq!(deb.update(4095), None);
+        assert_eq!(deb.update(4095), None);
+        assert_eq!(deb.active(), BUTTON_NONE);
+    }
+
+    #[test]
+    fn board_telemetry_and_poller_work_for_digital_and_ladder_boards() {
+        let tel = BoardTelemetry::new();
+        let cfg = DevicePowerConfig {
+            voltage_scaling_factor: 2000,
+            device_flags: od_proto::generated::wire_constants::OD_DEVICE_FLAG_PWR_LATCH as u8,
+            input_invert: 0x01,
+            ..Default::default()
+        };
+        tel.apply_config(&cfg);
+        assert!(tel.has_pwr_latch());
+        assert!(tel.input_inverted(0));
+        assert!(!tel.input_inverted(1));
+        assert_eq!(tel.update_power_from_adc_mv(2100, true), 4200);
+
+        static B1: [AdcLadderBand; 1] = [AdcLadderBand {
+            min_raw: 0,
+            max_raw: 400,
+            button_id: 1,
+        }];
+        static B2: [AdcLadderBand; 1] = [AdcLadderBand {
+            min_raw: 1700,
+            max_raw: 2650,
+            button_id: 6,
+        }];
+        let mut poller = BoardInputPoller::new(
+            PowerLatchButton::default(),
+            [
+                AdcLadderDebouncer::new(&B1, 100, 2),
+                AdcLadderDebouncer::new(&B2, 100, 2),
+            ],
+            2,
+        );
+
+        // Tick 1: release power button (high when inverted), ladder 1 in band (1st sample).
+        let o1 = poller.poll(true, true, [100, 4095], 50);
+        assert!(!o1.sample_power_now);
+        assert_eq!(o1.ladder_edges, [None, None]);
+
+        // Tick 2: ladder 1 confirms (2nd sample), sample_power_now fires.
+        let o2 = poller.poll(true, true, [100, 4095], 50);
+        assert!(o2.sample_power_now);
+        assert_eq!(o2.ladder_edges, [Some(1), None]);
+        assert!(o2.pressed_edge);
+        assert_eq!(o2.button_mask, 1 << 1);
+        tel.update_buttons(o2.button_mask, o2.pressed_edge);
+
+        let snap = tel.snapshot();
+        assert_eq!(snap.battery_mv, 4200);
+        assert!(snap.usb_powered);
+        assert_eq!(snap.button_data, 1 << 1);
+        assert_eq!(snap.loop_counter, 1);
+
+        // Digital-only board (N = 0) compiles and polls cleanly.
+        let mut digital_only: BoardInputPoller<0> =
+            BoardInputPoller::new(PowerLatchButton::default(), [], 1);
+        let od = digital_only.poll(true, true, [], 50);
+        assert!(od.sample_power_now);
     }
 }

@@ -11,32 +11,151 @@ use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
-use esp_hal::peripherals::{ADC1, GPIO0};
+use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2, LPWR};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 use od_device::epd::{Ssd1677Sink, WRITE_STAGE_LEN};
+use od_device::power::{
+    AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, PowerButtonAction, PowerLatchButton,
+};
 use od_esp32::storage::EspFlashRegion;
 use static_cell::StaticCell;
 
 const CONFIG_FLASH_OFFSET: u32 = 0x003F_0000;
-const POWER_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const BUTTON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const BUTTON_POLL_MS: u32 = 50;
+const POWER_SAMPLE_EVERY_TICKS: u32 = 100; // 100 * 50ms = 5s
+const LADDER_HYSTERESIS: u16 = 100;
+const LADDER_DEBOUNCE_SAMPLES: u8 = 2;
+
+const BTN_RIGHT: u8 = 1;
+const BTN_LEFT: u8 = 2;
+const BTN_CONFIRM: u8 = 3;
+const BTN_BACK: u8 = 4;
+const BTN_DOWN: u8 = 5;
+const BTN_UP: u8 = 6;
+
+static LADDER1_BANDS: [AdcLadderBand; 4] = [
+    AdcLadderBand {
+        min_raw: 0,
+        max_raw: 400,
+        button_id: BTN_RIGHT,
+    },
+    AdcLadderBand {
+        min_raw: 1000,
+        max_raw: 1900,
+        button_id: BTN_LEFT,
+    },
+    AdcLadderBand {
+        min_raw: 2200,
+        max_raw: 3050,
+        button_id: BTN_CONFIRM,
+    },
+    AdcLadderBand {
+        min_raw: 3100,
+        max_raw: 3750,
+        button_id: BTN_BACK,
+    },
+];
+
+static LADDER2_BANDS: [AdcLadderBand; 2] = [
+    AdcLadderBand {
+        min_raw: 0,
+        max_raw: 400,
+        button_id: BTN_DOWN,
+    },
+    AdcLadderBand {
+        min_raw: 1700,
+        max_raw: 2650,
+        button_id: BTN_UP,
+    },
+];
+
+fn ladder_btn_name(id: u8) -> &'static str {
+    match id {
+        BTN_RIGHT => "Right",
+        BTN_LEFT => "Left",
+        BTN_CONFIRM => "Confirm",
+        BTN_BACK => "Back",
+        BTN_DOWN => "Down",
+        BTN_UP => "Up",
+        _ => "Unknown",
+    }
+}
+
+struct BoardMonitorInputs {
+    adc1: Adc<'static, ADC1<'static>, Blocking>,
+    batt_pin: AdcPin<GPIO0<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
+    l1_pin: AdcPin<GPIO1<'static>, ADC1<'static>>,
+    l2_pin: AdcPin<GPIO2<'static>, ADC1<'static>>,
+    usb_sense: Input<'static>,
+    pwr_btn: Input<'static>,
+    pwr_latch: Output<'static>,
+    lpwr: LPWR<'static>,
+}
 
 #[embassy_executor::task]
-async fn power_monitor_task(
-    mut adc1: Adc<'static, ADC1<'static>, Blocking>,
-    mut batt_pin: AdcPin<GPIO0<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
-    usb_sense: Input<'static>,
-) {
+async fn board_monitor_task(inputs: BoardMonitorInputs) {
+    let BoardMonitorInputs {
+        mut adc1,
+        mut batt_pin,
+        mut l1_pin,
+        mut l2_pin,
+        usb_sense,
+        pwr_btn,
+        pwr_latch,
+        lpwr,
+    } = inputs;
+    let mut poller = BoardInputPoller::new(
+        PowerLatchButton::default(),
+        [
+            AdcLadderDebouncer::new(&LADDER1_BANDS, LADDER_HYSTERESIS, LADDER_DEBOUNCE_SAMPLES),
+            AdcLadderDebouncer::new(&LADDER2_BANDS, LADDER_HYSTERESIS, LADDER_DEBOUNCE_SAMPLES),
+        ],
+        POWER_SAMPLE_EVERY_TICKS,
+    );
+
     loop {
-        Timer::after(POWER_SAMPLE_INTERVAL).await;
-        let batt_mv = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin)
-            .map(app::scale_battery_mv)
-            .unwrap_or(0);
-        let usb_powered = usb_sense.is_high();
-        app::update_power_telemetry(batt_mv, usb_powered);
+        Timer::after(BUTTON_POLL_INTERVAL).await;
+
+        let l1_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
+        let l2_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
+        let pwr_inverted = app::TELEMETRY.input_inverted(0);
+        let outcome = poller.poll(pwr_btn.is_high(), pwr_inverted, [l1_raw, l2_raw], BUTTON_POLL_MS);
+
+        match outcome.power_action {
+            PowerButtonAction::ShortPress => esp_println::println!("btn=Power(short)"),
+            PowerButtonAction::LongPressShutdown if app::TELEMETRY.has_pwr_latch() => {
+                esp_println::println!("btn=Power(3s shutdown)");
+                while if app::TELEMETRY.input_inverted(0) {
+                    pwr_btn.is_low()
+                } else {
+                    pwr_btn.is_high()
+                } {
+                    Timer::after(BUTTON_POLL_INTERVAL).await;
+                }
+                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, lpwr);
+            }
+            _ => {}
+        }
+
+        if let Some(id) = outcome.ladder_edges[0] {
+            esp_println::println!("btn={} raw={}", ladder_btn_name(id), l1_raw);
+        }
+        if let Some(id) = outcome.ladder_edges[1] {
+            esp_println::println!("btn={} raw={}", ladder_btn_name(id), l2_raw);
+        }
+
+        app::TELEMETRY.update_buttons(outcome.button_mask, outcome.pressed_edge);
+
+        if outcome.sample_power_now {
+            if let Some(adc_mv) = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin) {
+                app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_sense.is_high());
+            }
+        }
     }
 }
 
@@ -46,7 +165,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 async fn main(spawner: embassy_executor::Spawner) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     // Hold battery power latch HIGH immediately on boot and park microSD CS HIGH.
-    let _pwr_latch = od_esp32::power::hold_power_latch(peripherals.GPIO13);
+    let pwr_latch = od_esp32::power::hold_power_latch(peripherals.GPIO13);
     let _sd_cs = od_esp32::power::park_pin_high(peripherals.GPIO12);
 
     let timer = TimerGroup::new(peripherals.TIMG0);
@@ -116,6 +235,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
     };
 
+    let pwr_btn = Input::new(
+        peripherals.GPIO3,
+        InputConfig::default().with_pull(Pull::Up),
+    );
     let usb_sense = Input::new(
         peripherals.GPIO20,
         InputConfig::default().with_pull(Pull::None),
@@ -126,39 +249,53 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             peripherals.GPIO0,
             Attenuation::_11dB,
         );
-    let (mut adc1_opt, mut batt_pin, initial_batt_mv) =
+    let mut l1_pin = adc1_cfg.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
+    let mut l2_pin = adc1_cfg.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
+    app::TELEMETRY.apply_config(&app::build_default_power_config());
+    let (mut adc1_opt, mut batt_pin, initial_batt_mv, l1_idle, l2_idle) =
         match (Adc::new(peripherals.ADC1, adc1_cfg), batt_pin) {
             (Ok(mut adc1), Ok(mut pin)) => {
-                let mv = od_esp32::adc::read_averaged(&mut adc1, &mut pin)
-                    .map(app::scale_battery_mv)
-                    .unwrap_or(0);
-                (Some(adc1), Some(pin), mv)
+                let adc_mv = od_esp32::adc::read_averaged(&mut adc1, &mut pin).unwrap_or(0);
+                let mv = app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_sense.is_high());
+                let l1 = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
+                let l2 = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
+                (Some(adc1), Some(pin), mv, l1, l2)
             }
             (Err(err), _) => {
                 esp_println::println!("ADC1 init failed: {:?}", err);
-                (None, None, 0)
+                (None, None, 0, 4095, 4095)
             }
             (_, Err(err)) => {
                 esp_println::println!("ADC1 calibration init failed: {:?}", err);
-                (None, None, 0)
+                (None, None, 0, 4095, 4095)
             }
         };
     let initial_usb = usb_sense.is_high();
-    app::update_power_telemetry(initial_batt_mv, initial_usb);
 
     match od_esp32::ble::init_ble_controller(peripherals.BT) {
         Ok(controller) => {
             esp_println::println!(
-                "OD-X4 boot ok heap_free={} batt={}mV usb={}",
+                "OD-X4 boot ok heap_free={} batt={}mV usb={} l1={} l2={}",
                 esp_alloc::HEAP.free(),
                 initial_batt_mv,
-                initial_usb
+                initial_usb,
+                l1_idle,
+                l2_idle
             );
             if let (Some(adc1), Some(pin)) = (adc1_opt.take(), batt_pin.take()) {
-                match power_monitor_task(adc1, pin, usb_sense) {
+                match board_monitor_task(BoardMonitorInputs {
+                    adc1,
+                    batt_pin: pin,
+                    l1_pin,
+                    l2_pin,
+                    usb_sense,
+                    pwr_btn,
+                    pwr_latch,
+                    lpwr: peripherals.LPWR,
+                }) {
                     Ok(token) => spawner.spawn(token),
                     Err(err) => {
-                        esp_println::println!("power_monitor_task spawn failed: {:?}", err)
+                        esp_println::println!("board_monitor_task spawn failed: {:?}", err)
                     }
                 }
             }

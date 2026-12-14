@@ -1,5 +1,5 @@
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use od_device::config::DevicePowerConfig;
+use od_device::power::BoardTelemetry;
 use od_device::storage::{
     BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN,
 };
@@ -32,31 +32,15 @@ const PIN_PWR_LATCH: u8 = 13;
 const PIN_USB_DETECT: u8 = 20;
 const PIN_EPD_CS: u8 = 21;
 
-static BATTERY_MV: AtomicU16 = AtomicU16::new(0);
-static USB_POWERED: AtomicBool = AtomicBool::new(false);
-static BUTTON_DATA: AtomicU8 = AtomicU8::new(0);
-static LOOP_COUNTER: AtomicU8 = AtomicU8::new(0);
-static VOLTAGE_SCALING_FACTOR: AtomicU16 = AtomicU16::new(2000);
-
-pub fn update_power_telemetry(battery_mv: u16, usb_powered: bool) {
-    BATTERY_MV.store(battery_mv, Ordering::Relaxed);
-    USB_POWERED.store(usb_powered, Ordering::Relaxed);
-}
-
-pub fn scale_battery_mv(adc_mv: u16) -> u16 {
-    let cfg = DevicePowerConfig {
-        voltage_scaling_factor: VOLTAGE_SCALING_FACTOR.load(Ordering::Relaxed),
-        ..Default::default()
-    };
-    cfg.scale_battery_mv(adc_mv)
-}
+pub static TELEMETRY: BoardTelemetry = BoardTelemetry::new();
 
 pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
+    let snap = TELEMETRY.snapshot();
     MsdTelemetry {
-        battery_mv: BATTERY_MV.load(Ordering::Relaxed),
+        battery_mv: snap.battery_mv,
         temperature_half_c: 0,
-        button_data: BUTTON_DATA.load(Ordering::Relaxed),
-        loop_counter: LOOP_COUNTER.load(Ordering::Relaxed),
+        button_data: snap.button_data,
+        loop_counter: snap.loop_counter,
         reboot_flag,
     }
 }
@@ -101,8 +85,7 @@ impl<'d> X4ConfigPersistence<'d> {
                 len
             }
         };
-        let power_cfg = DevicePowerConfig::from_blob(&config_buf[..config_len]);
-        VOLTAGE_SCALING_FACTOR.store(power_cfg.voltage_scaling_factor, Ordering::Relaxed);
+        TELEMETRY.apply_config(&DevicePowerConfig::from_blob(&config_buf[..config_len]));
         Self {
             flash,
             store,
@@ -183,8 +166,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             .map_err(|_| ConfigCommitError)?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
-        let power_cfg = DevicePowerConfig::from_blob(blob);
-        VOLTAGE_SCALING_FACTOR.store(power_cfg.voltage_scaling_factor, Ordering::Relaxed);
+        TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
         Ok(())
     }
 
@@ -329,6 +311,14 @@ fn build_x4_config(out: &mut [u8; 256]) -> Result<usize, ConfigError> {
     push_packet(&mut pkts, &mut pos, BinaryInputs::<()>::ID, bin.as_bytes());
 
     encode_config(&pkts[..pos], out)
+}
+
+pub fn build_default_power_config() -> DevicePowerConfig {
+    let mut default_buf = [0u8; 256];
+    match build_x4_config(&mut default_buf) {
+        Ok(len) => DevicePowerConfig::from_blob(&default_buf[..len]),
+        Err(_) => DevicePowerConfig::default(),
+    }
 }
 
 pub async fn run<C: od_device_ble::LinkController, S: DisplaySink>(

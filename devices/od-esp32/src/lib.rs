@@ -3,22 +3,48 @@
 //! Shared ESP32 platform layer for OpenDisplay devices (`od-esp32`).
 
 pub mod power {
-    use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin};
+    use esp_hal::gpio::{Event, Input, Level, Output, OutputConfig, OutputPin, WakeupConfig};
+    use esp_hal::peripherals::LPWR;
+    use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
 
     /// Drive and hold a MOSFET power-latch pin HIGH immediately at boot
-    /// (`OD_DEVICE_FLAG_PWR_LATCH` on `pwr_pin_2`).
+    /// (`OD_DEVICE_FLAG_PWR_LATCH` on `pwr_pin_2`), releasing any prior sleep pad-hold.
     pub fn hold_power_latch<'d>(pin: impl OutputPin + 'd) -> Output<'d> {
-        Output::new(pin, Level::High, OutputConfig::default())
+        let mut out = Output::new(pin, Level::High, OutputConfig::default());
+        out.set_pad_hold(false);
+        out
     }
 
     /// Configure a `SystemConfig.sleep_hold_pins` output HIGH while awake.
     pub fn park_pin_high<'d>(pin: impl OutputPin + 'd) -> Output<'d> {
-        Output::new(pin, Level::High, OutputConfig::default())
+        let mut out = Output::new(pin, Level::High, OutputConfig::default());
+        out.set_pad_hold(false);
+        out
     }
 
     /// Configure a `SystemConfig.sleep_hold_pins` output LOW while awake.
     pub fn park_pin_low<'d>(pin: impl OutputPin + 'd) -> Output<'d> {
-        Output::new(pin, Level::Low, OutputConfig::default())
+        let mut out = Output::new(pin, Level::Low, OutputConfig::default());
+        out.set_pad_hold(false);
+        out
+    }
+
+    /// Release `OD_DEVICE_FLAG_PWR_LATCH` (`pwr_pin_2`) LOW with pad-hold and enter deep sleep
+    /// armed for active-LOW wake on `wake_btn` (`pwr_pin_3`, USB-powered fallback).
+    pub fn power_off_latch<'d>(
+        mut latch: Output<'d>,
+        mut wake_btn: Input<'d>,
+        lpwr: LPWR<'d>,
+    ) -> ! {
+        latch.set_pad_hold(false);
+        latch.set_low();
+        latch.set_pad_hold(true);
+
+        wake_btn.listen(Event::LowLevel);
+        let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
+
+        let mut lp = LowPower::new(lpwr);
+        lp.sleep_deep(RtcSleepConfig::deep());
     }
 
     /// Trigger an immediate SoC software reset (used after `CMD_CONFIG_WRITE` / `CMD_REBOOT`).
