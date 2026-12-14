@@ -9,18 +9,19 @@ use esp_alloc as _;
 mod app;
 use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
-use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
-use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2, LPWR};
+use esp_hal::gpio::{Input, InputConfig, Output, Pull};
+use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::tsens::{Config as TsensConfig, TemperatureSensor};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
+use esp_rtos::sleep::DeepSleep;
 use od_device::epd::{Ssd1677Sink, WRITE_STAGE_LEN};
 use od_device::power::{
-    AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, PowerButtonAction, PowerLatchButton,
+    AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, IdleSleepTracker, PowerButtonAction,
+    PowerLatchButton,
 };
 use od_esp32::storage::EspFlashRegion;
 use static_cell::StaticCell;
@@ -31,6 +32,8 @@ const BUTTON_POLL_MS: u32 = 50;
 const POWER_SAMPLE_EVERY_TICKS: u32 = 100; // 100 * 50ms = 5s
 const LADDER_HYSTERESIS: u16 = 100;
 const LADDER_DEBOUNCE_SAMPLES: u8 = 2;
+/// EPD DC (LOW), EPD RST (HIGH), and EPD CS (HIGH) held across deep sleep (`GPIO 12` SD CS and `GPIO 13` latch held via handles).
+const SLEEP_HOLD_PINS: &[u8] = &[4, 5, 21];
 
 const BTN_RIGHT: u8 = 1;
 const BTN_LEFT: u8 = 2;
@@ -93,10 +96,11 @@ struct BoardMonitorInputs {
     l1_pin: AdcPin<GPIO1<'static>, ADC1<'static>>,
     l2_pin: AdcPin<GPIO2<'static>, ADC1<'static>>,
     usb_sense: Input<'static>,
+    usb_wake_lock: od_esp32::power::UsbWakeLock,
     pwr_btn: Input<'static>,
     pwr_latch: Output<'static>,
     sd_cs: Output<'static>,
-    lpwr: LPWR<'static>,
+    deep_sleep: DeepSleep,
     tsens: Option<TemperatureSensor<'static>>,
 }
 
@@ -108,10 +112,11 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         mut l1_pin,
         mut l2_pin,
         usb_sense,
+        mut usb_wake_lock,
         pwr_btn,
         pwr_latch,
         sd_cs,
-        lpwr,
+        deep_sleep,
         mut tsens,
     } = inputs;
     let mut poller = BoardInputPoller::new(
@@ -122,17 +127,16 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         ],
         POWER_SAMPLE_EVERY_TICKS,
     );
-    let mut idle_ms = 0u32;
-    let mut uptime_ms = 0u32;
+    let mut idle_sleep = IdleSleepTracker::new();
 
     loop {
         Timer::after(BUTTON_POLL_INTERVAL).await;
-        uptime_ms = uptime_ms.saturating_add(BUTTON_POLL_MS);
 
         let l1_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
         let l2_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
         let pwr_inverted = app::TELEMETRY.input_inverted(0);
         let usb_high = usb_sense.is_high();
+        usb_wake_lock.sync(usb_high);
         let usb_aux = if usb_high { 0x80 } else { 0 };
         let outcome = poller.poll(
             pwr_btn.is_high(),
@@ -154,11 +158,11 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 } {
                     Timer::after(BUTTON_POLL_INTERVAL).await;
                 }
-                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, lpwr);
+                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, SLEEP_HOLD_PINS, deep_sleep);
             }
             _ if shutdown_req && app::TELEMETRY.has_pwr_latch() => {
                 esp_println::println!("cmd=CMD_POWER_OFF");
-                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, lpwr);
+                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, SLEEP_HOLD_PINS, deep_sleep);
             }
             _ => {}
         }
@@ -181,22 +185,22 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             }
         }
 
-        if usb_high || outcome.pressed_edge || app::TELEMETRY.is_ble_connected() {
-            idle_ms = 0;
-        } else {
-            idle_ms = idle_ms.saturating_add(BUTTON_POLL_MS);
-            let timeout_ms = u32::from(app::TELEMETRY.sleep_timeout_ms());
-            let min_wake_ms = u32::from(app::TELEMETRY.min_wake_time_seconds()).saturating_mul(1000);
-            if timeout_ms > 0 && idle_ms >= timeout_ms && uptime_ms >= min_wake_ms {
-                esp_println::println!("entering deep sleep");
-                od_esp32::power::enter_timed_deep_sleep(
-                    pwr_latch,
-                    sd_cs,
-                    pwr_btn,
-                    lpwr,
-                    app::TELEMETRY.deep_sleep_time_seconds(),
-                );
-            }
+        let stay_awake = usb_high || outcome.pressed_edge || app::TELEMETRY.is_ble_connected();
+        if idle_sleep.tick(
+            BUTTON_POLL_MS,
+            stay_awake,
+            app::TELEMETRY.sleep_timeout_ms(),
+            app::TELEMETRY.min_wake_time_seconds(),
+        ) {
+            esp_println::println!("entering deep sleep");
+            od_esp32::power::enter_timed_deep_sleep(
+                pwr_latch,
+                sd_cs,
+                pwr_btn,
+                SLEEP_HOLD_PINS,
+                deep_sleep,
+                app::TELEMETRY.deep_sleep_time_seconds(),
+            );
         }
     }
 }
@@ -205,13 +209,20 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 #[esp_rtos::main]
 async fn main(spawner: embassy_executor::Spawner) -> ! {
-    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    let peripherals = od_esp32::power::init_low_power();
     // Hold battery power latch HIGH immediately on boot and park microSD CS HIGH.
     let pwr_latch = od_esp32::power::hold_power_latch(peripherals.GPIO13);
     let sd_cs = od_esp32::power::park_pin_high(peripherals.GPIO12);
+    let usb_sense = Input::new(
+        peripherals.GPIO20,
+        InputConfig::default().with_pull(Pull::None),
+    );
+    let mut usb_wake_lock = od_esp32::power::UsbWakeLock::new();
+    usb_wake_lock.sync(usb_sense.is_high());
 
     let timer = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timer.timer0);
+    let (deep_sleep, cpu_pd) =
+        od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
     // BoundedZlibInflater is allocation-free (~1.9 KiB); 64 KiB heap covers esp-radio (~35 KiB) with generous stack headroom.
     esp_alloc::heap_allocator!(size: 64 * 1024);
 
@@ -257,10 +268,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
     };
     let spi_bus = Mutex::<NoopRawMutex, _>::new(spi);
-    let epd_cs = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
+    let epd_cs = od_esp32::power::park_pin_high(peripherals.GPIO21);
     let epd_spi = SpiDevice::new(&spi_bus, epd_cs);
-    let epd_dc = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
-    let epd_rst = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());
+    let epd_dc = od_esp32::power::park_pin_low(peripherals.GPIO4);
+    let epd_rst = od_esp32::power::park_pin_high(peripherals.GPIO5);
     let epd_busy = Input::new(
         peripherals.GPIO6,
         InputConfig::default().with_pull(Pull::None),
@@ -280,10 +291,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let pwr_btn = Input::new(
         peripherals.GPIO3,
         InputConfig::default().with_pull(Pull::Up),
-    );
-    let usb_sense = Input::new(
-        peripherals.GPIO20,
-        InputConfig::default().with_pull(Pull::None),
     );
     let mut adc1_cfg = AdcConfig::new();
     let batt_pin = adc1_cfg
@@ -330,7 +337,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     match od_esp32::ble::init_ble_controller(peripherals.BT) {
         Ok(controller) => {
             esp_println::println!(
-                "OD-X4 boot ok heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",
+                "OD-X4 boot ok cpu_pd={} modem_sleep=true heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",
+                cpu_pd,
                 esp_alloc::HEAP.free(),
                 initial_batt_mv,
                 initial_temp_half_c,
@@ -345,10 +353,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     l1_pin,
                     l2_pin,
                     usb_sense,
+                    usb_wake_lock,
                     pwr_btn,
                     pwr_latch,
                     sd_cs,
-                    lpwr: peripherals.LPWR,
+                    deep_sleep,
                     tsens: tsens.take(),
                 }) {
                     Ok(token) => spawner.spawn(token),

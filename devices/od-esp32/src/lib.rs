@@ -3,9 +3,110 @@
 //! Shared ESP32 platform layer for OpenDisplay devices (`od-esp32`).
 
 pub mod power {
+    use esp_hal::clock::{ll::BleLpClkConfig, ClockConfig, CpuClock};
     use esp_hal::gpio::{Event, Input, Level, Output, OutputConfig, OutputPin, WakeupConfig};
     use esp_hal::peripherals::LPWR;
-    use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
+    use esp_hal::rtc_cntl::{sleep::LowPower, CpuRetentionStorage};
+    use esp_hal::time::{Duration, Instant};
+    use esp_hal::timer::timg::Timer;
+    use esp_rtos::sleep::DeepSleep;
+
+    #[esp_hal::ram(reclaimed, unstable(zeroed))]
+    static CPU_RETENTION: CpuRetentionStorage = CpuRetentionStorage::new();
+
+    /// Build a low-power ESP32-C3 clock configuration using `CpuClock::max()` when active and
+    /// `BleLpClkConfig::Xtal` for accurate BLE modem-sleep timing on boards without a 32.768 kHz crystal.
+    pub fn low_power_clock_config() -> ClockConfig {
+        let mut cfg = ClockConfig::from(CpuClock::max());
+        cfg.ble_lp_clk = Some(BleLpClkConfig::Xtal);
+        cfg
+    }
+
+    /// Initialize `esp-hal` with [`low_power_clock_config`].
+    pub fn init_low_power() -> esp_hal::peripherals::Peripherals {
+        esp_hal::init(esp_hal::Config::default().with_cpu_clock(low_power_clock_config()))
+    }
+
+    /// RAII light-sleep inhibitor held while USB power is active so USB-Serial/JTAG stays live.
+    /// Releasing it on battery lets `esp-rtos` enter automatic light sleep + CPU power-down.
+    pub struct UsbWakeLock {
+        lock: Option<esp_hal::rtc_cntl::WakeLock>,
+    }
+
+    impl Default for UsbWakeLock {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl UsbWakeLock {
+        /// Create an unlocked `UsbWakeLock`.
+        pub const fn new() -> Self {
+            Self { lock: None }
+        }
+
+        /// Acquire the wake lock while `usb_connected` is `true`, and release it when `false`.
+        pub fn sync(&mut self, usb_connected: bool) {
+            match (usb_connected, self.lock.is_some()) {
+                (true, false) => self.lock = Some(esp_hal::rtc_cntl::WakeLock::new()),
+                (false, true) => self.lock = None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Start `esp-rtos` with automatic light sleep and CPU domain power-down retention.
+    ///
+    /// Returns `(deep_sleep, cpu_powerdown_enabled)`.
+    pub fn start_rtos_with_auto_light_sleep(
+        timer0: Timer<'static>,
+        lpwr: LPWR<'static>,
+    ) -> (DeepSleep, bool) {
+        let mut sleep = esp_rtos::sleep::configure(lpwr);
+        let cpu_pd = sleep.enable_cpu_powerdown(CPU_RETENTION.take()).is_ok();
+        esp_rtos::start_with_idle_hook(timer0, sleep.light_sleep_hook);
+        (sleep.deep_sleep, cpu_pd)
+    }
+
+    /// Enable or release hardware pad-hold for any ESP32-C3 GPIO (`0..=21`) across deep sleep.
+    pub fn set_pin_pad_hold(pin: u8, enable: bool) {
+        let lpwr = LPWR::regs();
+        match pin {
+            0 => {
+                lpwr.pad_hold()
+                    .modify(|_, w| w.gpio_pin0_hold().bit(enable));
+            }
+            1 => {
+                lpwr.pad_hold()
+                    .modify(|_, w| w.gpio_pin1_hold().bit(enable));
+            }
+            2 => {
+                lpwr.pad_hold()
+                    .modify(|_, w| w.gpio_pin2_hold().bit(enable));
+            }
+            3 => {
+                lpwr.pad_hold()
+                    .modify(|_, w| w.gpio_pin3_hold().bit(enable));
+            }
+            4 => {
+                lpwr.pad_hold()
+                    .modify(|_, w| w.gpio_pin4_hold().bit(enable));
+            }
+            5 => {
+                lpwr.pad_hold()
+                    .modify(|_, w| w.gpio_pin5_hold().bit(enable));
+            }
+            6..=21 => {
+                let mask = 1u32 << pin;
+                lpwr.dig_pad_hold().modify(|r, w| unsafe {
+                    let bits = r.dig_pad_hold().bits();
+                    w.dig_pad_hold()
+                        .bits(if enable { bits | mask } else { bits & !mask })
+                });
+            }
+            _ => {}
+        }
+    }
 
     /// Drive and hold a MOSFET power-latch pin HIGH immediately at boot
     /// (`OD_DEVICE_FLAG_PWR_LATCH` on `pwr_pin_2`), releasing any prior sleep pad-hold.
@@ -15,63 +116,70 @@ pub mod power {
         out
     }
 
-    /// Configure a `SystemConfig.sleep_hold_pins` output HIGH while awake.
+    /// Configure a `SystemConfig.sleep_hold_pins` output HIGH while awake, releasing any prior hold.
     pub fn park_pin_high<'d>(pin: impl OutputPin + 'd) -> Output<'d> {
         let mut out = Output::new(pin, Level::High, OutputConfig::default());
         out.set_pad_hold(false);
         out
     }
 
-    /// Configure a `SystemConfig.sleep_hold_pins` output LOW while awake.
+    /// Configure a `SystemConfig.sleep_hold_pins` output LOW while awake, releasing any prior hold.
     pub fn park_pin_low<'d>(pin: impl OutputPin + 'd) -> Output<'d> {
         let mut out = Output::new(pin, Level::Low, OutputConfig::default());
         out.set_pad_hold(false);
         out
     }
 
-    /// Release `OD_DEVICE_FLAG_PWR_LATCH` (`pwr_pin_2`) LOW with pad-hold and enter deep sleep
-    /// armed for active-LOW wake on `wake_btn` (`pwr_pin_3`, USB-powered fallback).
+    /// Release `OD_DEVICE_FLAG_PWR_LATCH` (`pwr_pin_2`) LOW with pad-hold, hold `hold_pins`,
+    /// and enter deep sleep armed for active-LOW wake on `wake_btn` (`pwr_pin_3`, USB fallback).
     pub fn power_off_latch<'d>(
         mut latch: Output<'d>,
         mut wake_btn: Input<'d>,
-        lpwr: LPWR<'d>,
+        hold_pins: &[u8],
+        mut deep_sleep: DeepSleep,
     ) -> ! {
         latch.set_pad_hold(false);
         latch.set_low();
         latch.set_pad_hold(true);
+        for &pin in hold_pins {
+            set_pin_pad_hold(pin, true);
+        }
 
         wake_btn.listen(Event::LowLevel);
         let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
 
-        let mut lp = LowPower::new(lpwr);
-        lp.sleep_deep(RtcSleepConfig::deep());
+        deep_sleep.deep_sleep();
     }
 
-    /// Hold `latch` (`pwr_pin_2`) and `sd_cs` HIGH across deep sleep, arm `wake_btn`
+    /// Hold `latch` (`pwr_pin_2`), `sd_cs`, and `hold_pins` across deep sleep, arm `wake_btn`
     /// (`pwr_pin_3`) active-LOW wakeup (plus optional RTC timer wakeup when `sleep_secs > 0`),
     /// and enter ESP32 deep sleep.
     pub fn enter_timed_deep_sleep<'d>(
         mut latch: Output<'d>,
         mut sd_cs: Output<'d>,
         mut wake_btn: Input<'d>,
-        lpwr: LPWR<'d>,
+        hold_pins: &[u8],
+        mut deep_sleep: DeepSleep,
         sleep_secs: u16,
     ) -> ! {
         latch.set_high();
         latch.set_pad_hold(true);
         sd_cs.set_high();
         sd_cs.set_pad_hold(true);
+        for &pin in hold_pins {
+            set_pin_pad_hold(pin, true);
+        }
 
         wake_btn.listen(Event::LowLevel);
         let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
 
-        let mut lp = LowPower::new(lpwr);
         if sleep_secs > 0 {
-            let deadline =
-                esp_hal::time::Instant::now() + esp_hal::time::Duration::from_secs(u64::from(sleep_secs));
-            lp.set_wakeup_deadline(deadline);
+            let deadline = Instant::now() + Duration::from_secs(u64::from(sleep_secs));
+            // SAFETY: `DeepSleep` owns `LPWR<'static>`; arming the wakeup timer immediately before
+            // `deep_sleep.deep_sleep()` does not alias any concurrent `LowPower` user.
+            LowPower::new(unsafe { LPWR::steal() }).set_wakeup_deadline(deadline);
         }
-        lp.sleep_deep(RtcSleepConfig::deep());
+        deep_sleep.deep_sleep();
     }
 
     /// Trigger an immediate SoC software reset (used after `CMD_CONFIG_WRITE` / `CMD_REBOOT`).
@@ -82,14 +190,17 @@ pub mod power {
 
 pub mod ble {
     use esp_hal::peripherals::BT;
-    use esp_radio::ble::controller::{BleConnector, BleInitError};
+    use esp_radio::ble::{
+        controller::{BleConnector, BleInitError},
+        Config as BleConfig,
+    };
     use od_device_ble::ExternalController;
 
-    /// Initialize the shared `trouble-host` BLE controller for ESP32.
+    /// Initialize the shared `trouble-host` BLE controller for ESP32 with modem sleep enabled.
     pub fn init_ble_controller<'d>(
         bt: BT<'d>,
     ) -> Result<ExternalController<BleConnector<'d>, 20>, BleInitError> {
-        let connector = BleConnector::new(bt, Default::default())?;
+        let connector = BleConnector::new(bt, BleConfig::default().with_modem_sleep(true))?;
         Ok(ExternalController::new(connector))
     }
 }

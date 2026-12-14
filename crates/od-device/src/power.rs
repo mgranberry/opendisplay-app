@@ -431,6 +431,44 @@ pub const fn is_battery_safe_for_write(battery_mv: u16, usb_powered: bool) -> bo
     usb_powered || battery_mv == 0 || battery_mv >= LOW_BATTERY_GUARD_MV
 }
 
+/// Hardware-agnostic idle deep-sleep policy tracker honoring `PowerOption`
+/// (`sleep_timeout_ms` and `min_wake_time_seconds`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleSleepTracker {
+    idle_ms: u32,
+    uptime_ms: u32,
+}
+
+impl IdleSleepTracker {
+    /// Create a new idle sleep tracker starting at zero uptime and zero idle time.
+    pub const fn new() -> Self {
+        Self {
+            idle_ms: 0,
+            uptime_ms: 0,
+        }
+    }
+
+    /// Advance uptime by `elapsed_ms`, reset or accumulate idle time, and return `true`
+    /// when both `sleep_timeout_ms` and `min_wake_time_seconds` have been reached.
+    pub fn tick(
+        &mut self,
+        elapsed_ms: u32,
+        stay_awake: bool,
+        sleep_timeout_ms: u16,
+        min_wake_time_seconds: u16,
+    ) -> bool {
+        self.uptime_ms = self.uptime_ms.saturating_add(elapsed_ms);
+        if stay_awake {
+            self.idle_ms = 0;
+            return false;
+        }
+        self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
+        let timeout_ms = u32::from(sleep_timeout_ms);
+        let min_wake_ms = u32::from(min_wake_time_seconds).saturating_mul(1000);
+        timeout_ms > 0 && self.idle_ms >= timeout_ms && self.uptime_ms >= min_wake_ms
+    }
+}
+
 /// Sleep depth inhibited by a [`SleepGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepLevel {
@@ -721,5 +759,20 @@ mod tests {
         }
         let expired = digital_only.poll(true, true, [], 0, 50);
         assert_eq!(expired.button_mask, 0x00);
+    }
+
+    #[test]
+    fn idle_sleep_tracker_enforces_timeout_min_wake_and_stay_awake() {
+        let mut tracker = IdleSleepTracker::new();
+        // Disabled when sleep_timeout_ms == 0.
+        assert!(!tracker.tick(10_000, false, 0, 0));
+
+        let mut tracker = IdleSleepTracker::new();
+        // Gated by min_wake_time_seconds even after idle timeout is met.
+        assert!(!tracker.tick(5_000, false, 4_000, 10));
+        // Activity resets idle_ms, so uptime >= min_wake_ms still waits for a fresh idle window.
+        assert!(!tracker.tick(6_000, true, 4_000, 10));
+        assert!(!tracker.tick(3_000, false, 4_000, 10));
+        assert!(tracker.tick(1_000, false, 4_000, 10));
     }
 }
