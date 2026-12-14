@@ -1,0 +1,453 @@
+//! Public `flutter_rust_bridge` v2 API exported to Flutter Studio.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use od_host::scripted::{
+    build_scripted_display, drive_with_clock, find_scripted_device, load_named_fixture,
+    scripted_devices,
+};
+use od_host::update::{AsyncClock, IndexedFrame, UpdateKind};
+use od_imaging::{ColorScheme, FrameLayout};
+use od_photo::{dither_rgba, DisplayPalette, DitherAlgorithm, RenderSettings};
+
+use crate::frb_generated::StreamSink;
+
+/// Device summary returned by Rust discovery (`OD-42`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BridgeDeviceInfo {
+    pub id: String,
+    pub label: String,
+    pub width: u16,
+    pub height: u16,
+    pub color_scheme_wire: u8,
+    pub supports_pipe: bool,
+    pub supports_compression: bool,
+    pub supports_partial: bool,
+    pub supports_fast_refresh: bool,
+}
+
+/// Request to render a live e-paper preview from an RGBA8888 buffer decoded by Flutter.
+#[derive(Clone, Debug)]
+pub struct PreviewRequest {
+    /// Monotonic caller-supplied generation token used by Flutter to drop stale previews.
+    pub generation: u64,
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+    pub color_scheme_wire: u8,
+    pub palette_name: Option<String>,
+    pub algorithm: String,
+    pub contrast: f64,
+    pub exposure: f64,
+    pub saturation: f64,
+    pub auto_contrast: bool,
+}
+
+/// Preview and canonical pixel result returned by [`render_preview_rgba`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewResponse {
+    pub generation: u64,
+    pub width: u16,
+    pub height: u16,
+    pub color_scheme_wire: u8,
+    pub palette_id: String,
+    pub preview_rgba: Vec<u8>,
+    pub canonical_pixels: Vec<u8>,
+    pub fingerprint_hex: String,
+}
+
+/// Request to execute an upload against a scripted Rust device (`OD-42` A1 shell).
+#[derive(Clone, Debug)]
+pub struct ScriptedUploadRequest {
+    pub job_id: u64,
+    pub device_id: String,
+    /// Either a named A1 fixture (e.g. `"mono_odd"`, `"aligned_24x8_zero"`) or `None` when
+    /// `canonical_pixels` is provided directly from [`PreviewResponse`].
+    pub fixture_name: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    pub color_scheme_wire: u8,
+    pub canonical_pixels: Vec<u8>,
+    pub refresh_mode: String,
+}
+
+/// Incremental upload progress emitted from Rust to Flutter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadProgressEvent {
+    pub job_id: u64,
+    pub stage: String,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Terminal upload result and Rust timing report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadSummary {
+    pub job_id: u64,
+    pub device_id: String,
+    pub outcome: String,
+    pub writes: u64,
+    pub retransmissions: u64,
+    pub raw_bytes: u64,
+    pub encoded_bytes: u64,
+    pub transfer_us: u64,
+    pub refresh_us: u64,
+    pub e2e_us: u64,
+    pub error: Option<String>,
+}
+
+fn next_job_counter() -> &'static AtomicU64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    &COUNTER
+}
+
+fn cancel_registry() -> &'static Mutex<HashMap<u64, Arc<AtomicBool>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct JobGuard {
+    job_id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl JobGuard {
+    fn register(job_id: u64) -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = cancel_registry().lock() {
+            map.insert(job_id, Arc::clone(&flag));
+        }
+        Self {
+            job_id,
+            cancelled: flag,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = cancel_registry().lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+/// Allocate a fresh monotonic job identifier for Flutter upload requests.
+#[flutter_rust_bridge::frb(sync)]
+pub fn allocate_job_id() -> u64 {
+    next_job_counter().fetch_add(1, Ordering::Relaxed)
+}
+
+/// Request cancellation of an in-flight upload job. Returns `true` if the job was active.
+#[flutter_rust_bridge::frb(sync)]
+pub fn cancel_upload(job_id: u64) -> bool {
+    if let Ok(map) = cancel_registry().lock() {
+        if let Some(flag) = map.get(&job_id) {
+            flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    false
+}
+
+/// List built-in scripted Rust devices for the `OD-42` A1 Studio shell and tests.
+#[flutter_rust_bridge::frb(sync)]
+pub fn list_scripted_devices() -> Vec<BridgeDeviceInfo> {
+    scripted_devices()
+        .iter()
+        .map(|d| BridgeDeviceInfo {
+            id: d.id.to_owned(),
+            label: format!("{} ({}×{})", d.id, d.width, d.height),
+            width: d.width,
+            height: d.height,
+            color_scheme_wire: if d.caps.is_1bpp { 0 } else { 1 },
+            supports_pipe: d.caps.supports_pipe,
+            supports_compression: d.caps.supports_compression,
+            supports_partial: d.caps.supports_partial,
+            supports_fast_refresh: d.supports_fast_refresh,
+        })
+        .collect()
+}
+
+/// Dither an RGBA8888 buffer in Rust (`od-photo`) and return both the preview RGBA
+/// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
+pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, String> {
+    let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
+        .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
+    let algorithm = req
+        .algorithm
+        .parse::<DitherAlgorithm>()
+        .map_err(|e| e.to_string())?;
+    let palette = match req.palette_name.as_deref() {
+        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
+        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
+    };
+    let settings = RenderSettings {
+        algorithm,
+        contrast: req.contrast,
+        exposure: req.exposure,
+        saturation: req.saturation,
+        auto_contrast: req.auto_contrast,
+        ..RenderSettings::default()
+    };
+    let rendered = dither_rgba(req.width, req.height, &req.rgba, &palette, &settings)
+        .map_err(|e| e.to_string())?;
+    let preview_rgba = rendered.preview_rgba();
+    let fingerprint_hex = hex_encode(&rendered.fingerprint);
+
+    Ok(PreviewResponse {
+        generation: req.generation,
+        width: rendered.width,
+        height: rendered.height,
+        color_scheme_wire: rendered.scheme as u8,
+        palette_id: rendered.palette_id,
+        preview_rgba,
+        canonical_pixels: rendered.canonical_pixels,
+        fingerprint_hex,
+    })
+}
+
+/// Execute an upload against a scripted Rust device, streaming progress events and
+/// returning a terminal [`UploadSummary`]. Respects [`cancel_upload`].
+pub fn run_scripted_upload(
+    req: ScriptedUploadRequest,
+    sink: StreamSink<UploadProgressEvent>,
+) -> Result<UploadSummary, String> {
+    let guard = JobGuard::register(req.job_id);
+    execute_scripted_upload_inner(req, &guard, |ev| {
+        let _ = sink.add(ev);
+    })
+}
+
+/// Synchronous single-call variant of [`run_scripted_upload`] without a progress stream.
+pub fn run_scripted_upload_once(req: ScriptedUploadRequest) -> Result<UploadSummary, String> {
+    let guard = JobGuard::register(req.job_id);
+    execute_scripted_upload_inner(req, &guard, |_| {})
+}
+
+fn execute_scripted_upload_inner(
+    req: ScriptedUploadRequest,
+    guard: &JobGuard,
+    mut on_progress: impl FnMut(UploadProgressEvent),
+) -> Result<UploadSummary, String> {
+    let profile = find_scripted_device(&req.device_id)
+        .ok_or_else(|| format!("unknown scripted device '{}'", req.device_id))?;
+    let kind = match req.refresh_mode.as_str() {
+        "full" | "" => UpdateKind::Full,
+        "fast" => UpdateKind::Fast,
+        "partial" => UpdateKind::Partial,
+        other => return Err(format!("unknown refresh_mode '{other}'")),
+    };
+
+    let frame = if let Some(name) = req.fixture_name.as_deref() {
+        load_named_fixture(name)?
+    } else {
+        let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
+            .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
+        IndexedFrame {
+            width: req.width,
+            height: req.height,
+            scheme,
+            layout: FrameLayout::default(),
+            pixels: req.canonical_pixels,
+        }
+    };
+    let raw_bytes = frame
+        .scheme
+        .required_len(frame.width, frame.height)
+        .map_err(|e| format!("invalid frame dimensions: {e:?}"))? as u64;
+
+    if guard.is_cancelled() {
+        return Ok(cancelled_summary(req.job_id, req.device_id, raw_bytes));
+    }
+
+    on_progress(UploadProgressEvent {
+        job_id: req.job_id,
+        stage: "connecting".to_owned(),
+        bytes_sent: 0,
+        total_bytes: raw_bytes,
+        elapsed_ms: 0,
+    });
+
+    let (display, driver, transport, clock) = build_scripted_display(profile, Some(5_000));
+    let start_ms = clock.now_ms();
+    let result = drive_with_clock(driver, &clock, async {
+        if guard.is_cancelled() {
+            return Err(od_host::update::UpdateError::Cancelled);
+        }
+        display.update(kind, &frame).await
+    });
+    let elapsed_ms = clock.now_ms().saturating_sub(start_ms);
+    let metrics = transport.metrics_snapshot();
+
+    if guard.is_cancelled() {
+        return Ok(cancelled_summary(req.job_id, req.device_id, raw_bytes));
+    }
+
+    match result {
+        Ok(outcome) => {
+            on_progress(UploadProgressEvent {
+                job_id: req.job_id,
+                stage: "completed".to_owned(),
+                bytes_sent: raw_bytes,
+                total_bytes: raw_bytes,
+                elapsed_ms,
+            });
+            Ok(UploadSummary {
+                job_id: req.job_id,
+                device_id: req.device_id,
+                outcome: "completed".to_owned(),
+                writes: metrics.image_writes as u64,
+                retransmissions: u64::from(outcome.retransmissions),
+                raw_bytes,
+                encoded_bytes: metrics.encoded_bytes as u64,
+                transfer_us: elapsed_ms.saturating_mul(1_000),
+                refresh_us: 0,
+                e2e_us: elapsed_ms.saturating_mul(1_000),
+                error: None,
+            })
+        }
+        Err(od_host::update::UpdateError::Cancelled) => {
+            Ok(cancelled_summary(req.job_id, req.device_id, raw_bytes))
+        }
+        Err(err) => Ok(UploadSummary {
+            job_id: req.job_id,
+            device_id: req.device_id,
+            outcome: "error".to_owned(),
+            writes: metrics.image_writes as u64,
+            retransmissions: 0,
+            raw_bytes,
+            encoded_bytes: metrics.encoded_bytes as u64,
+            transfer_us: 0,
+            refresh_us: 0,
+            e2e_us: elapsed_ms.saturating_mul(1_000),
+            error: Some(format!("{err:?}")),
+        }),
+    }
+}
+
+fn cancelled_summary(job_id: u64, device_id: String, raw_bytes: u64) -> UploadSummary {
+    UploadSummary {
+        job_id,
+        device_id,
+        outcome: "cancelled".to_owned(),
+        writes: 0,
+        retransmissions: 0,
+        raw_bytes,
+        encoded_bytes: 0,
+        transfer_us: 0,
+        refresh_us: 0,
+        e2e_us: 0,
+        error: None,
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0F)] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_preview_scripted_upload_cancel_and_resend() {
+        let devices = list_scripted_devices();
+        assert!(devices.iter().any(|d| d.id == "scripted-mono-odd"));
+        assert!(devices.iter().any(|d| d.id == "scripted-pipe-24x8"));
+
+        // 1) Preview RGBA with generation tag.
+        let mut rgba = Vec::with_capacity(9 * 3 * 4);
+        for i in 0..(9 * 3) {
+            let v = if i % 2 == 0 { 0u8 } else { 255u8 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+        let prev = render_preview_rgba(PreviewRequest {
+            generation: 42,
+            width: 9,
+            height: 3,
+            rgba,
+            color_scheme_wire: 0,
+            palette_name: None,
+            algorithm: "ordered".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+        })
+        .unwrap();
+        assert_eq!(prev.generation, 42);
+        assert_eq!(prev.preview_rgba.len(), 9 * 3 * 4);
+        assert_eq!(prev.canonical_pixels.len(), 9 * 3);
+        assert_eq!(prev.fingerprint_hex.len(), 64);
+
+        // 2) Scripted upload from rendered preview pixels.
+        let j1 = allocate_job_id();
+        let s1 = run_scripted_upload_once(ScriptedUploadRequest {
+            job_id: j1,
+            device_id: "scripted-mono-odd".to_owned(),
+            fixture_name: None,
+            width: prev.width,
+            height: prev.height,
+            color_scheme_wire: prev.color_scheme_wire,
+            canonical_pixels: prev.canonical_pixels.clone(),
+            refresh_mode: "full".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(s1.outcome, "completed");
+        assert!(s1.writes > 0);
+        assert_eq!(s1.retransmissions, 0);
+
+        // 3) Pre-cancelled job returns cancelled without emitting writes.
+        let j2 = allocate_job_id();
+        let guard = JobGuard::register(j2);
+        assert!(cancel_upload(j2));
+        let mut progress_count = 0usize;
+        let s2 = execute_scripted_upload_inner(
+            ScriptedUploadRequest {
+                job_id: j2,
+                device_id: "scripted-mono-odd".to_owned(),
+                fixture_name: Some("mono_odd".to_owned()),
+                width: 9,
+                height: 3,
+                color_scheme_wire: 0,
+                canonical_pixels: Vec::new(),
+                refresh_mode: "full".to_owned(),
+            },
+            &guard,
+            |_| progress_count += 1,
+        )
+        .unwrap();
+        assert_eq!(s2.outcome, "cancelled");
+        assert_eq!(progress_count, 0);
+        drop(guard);
+
+        // 4) Resend on scripted-pipe-24x8 succeeds cleanly.
+        let j3 = allocate_job_id();
+        let s3 = run_scripted_upload_once(ScriptedUploadRequest {
+            job_id: j3,
+            device_id: "scripted-pipe-24x8".to_owned(),
+            fixture_name: Some("aligned_24x8_zero".to_owned()),
+            width: 24,
+            height: 8,
+            color_scheme_wire: 0,
+            canonical_pixels: Vec::new(),
+            refresh_mode: "full".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(s3.outcome, "completed");
+    }
+}

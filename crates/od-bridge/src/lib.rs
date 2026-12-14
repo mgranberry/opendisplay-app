@@ -1,0 +1,16 @@
+//! Thin `flutter_rust_bridge` v2 FFI/WASM facade over `od-host` and `od-photo` (`OD-42`).
+//!
+//! Protocol state machines, dithering, and upload orchestration remain in Rust;
+//! Flutter passes raw RGBA buffers and receives previews, progress events, and
+//! terminal timing reports.
+
+pub mod api;
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    dead_code,
+    unused_imports,
+    unused_variables
+)]
+mod frb_generated;

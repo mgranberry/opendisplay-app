@@ -1,0 +1,18 @@
+[package]
+name = "od-bridge"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "flutter_rust_bridge v2 FFI/WASM bridge for OpenDisplay Studio"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+od-host = { path = "../od-host", default-features = false }
+od-imaging = { path = "../od-imaging" }
+od-photo = { path = "../od-photo", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
