@@ -9,10 +9,11 @@ use od_proto::identity::{FirmwareTarget, ManufacturerData};
 
 use super::driver::{DriverDeadlineKind, DriverStep};
 use super::types::{
-    AuthRequestId, CallerId, CallerPermissions, CompoundStep, ConnectFailureKind,
-    ConnectionGeneration, ConnectionHandle, ConnectionStateSnapshot, CoordinatorEffect, DeviceId,
-    DeviceSnapshot, DrainToken, DriveModeSummary, JobId, JobSpec, JobStage, RouteId,
-    RouteSelection, RouteSnapshot, StepResult, TerminalOutcome, TimeoutPhase, WriteId,
+    AuthRequestId, CalibrationSummary, CallerId, CallerPermissions, CompoundStep,
+    ConnectFailureKind, ConnectionGeneration, ConnectionHandle, ConnectionStateSnapshot,
+    CoordinatorEffect, DeviceId, DeviceSnapshot, DrainToken, DriveModeSummary, JobId, JobSpec,
+    JobStage, RouteId, RouteSelection, RouteSnapshot, StepResult, TerminalOutcome, TimeoutPhase,
+    WriteId,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -560,6 +561,7 @@ pub(crate) struct DeviceState {
     pub transfer_caps: TransferCapabilities,
     pub drive_caps: Option<DriveModeCapabilities>,
     pub drive_modes: Vec<DriveModeSummary>,
+    pub calibrations: Vec<CalibrationSummary>,
     pub supports_fast_refresh: Option<bool>,
     pub partial_state: PartialState,
     pub needs_config_reconciliation: bool,
@@ -588,6 +590,7 @@ impl DeviceState {
             transfer_caps: DEFAULT_TRANSFER_CAPS,
             drive_caps: None,
             drive_modes: Vec::new(),
+            calibrations: Vec::new(),
             supports_fast_refresh: None,
             partial_state,
             needs_config_reconciliation,
@@ -704,6 +707,7 @@ impl DeviceState {
             transfer_capabilities: self.transfer_caps,
             drive_capabilities: self.drive_caps,
             drive_modes: self.drive_modes.clone(),
+            calibrations: self.calibrations.clone(),
             partial_state: self.partial_state,
             needs_reconciliation: self.needs_config_reconciliation,
             needs_display_baseline: self.needs_display_baseline,

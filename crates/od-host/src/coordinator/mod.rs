@@ -2148,6 +2148,7 @@ impl<S: Storage> Coordinator<S> {
                     if raw_config.is_empty() {
                         dev.drive_caps = None;
                         dev.drive_modes.clear();
+                        dev.calibrations.clear();
                         dev.transfer_caps = state::DEFAULT_TRANSFER_CAPS;
                         dev.partial_state
                             .invalidate(InvalidationReason::DeviceChanged);
@@ -2160,11 +2161,13 @@ impl<S: Storage> Coordinator<S> {
                             dev.drive_caps = Some(*caps);
                             dev.drive_modes =
                                 parse_drive_mode_summaries(raw_config, caps.color_scheme());
+                            dev.calibrations = parse_calibration_summaries(raw_config);
                         } else {
                             // Non-empty config without drive-mode capabilities invalidates stale
                             // cached capabilities so they cannot authorize future uploads (R6).
                             dev.drive_caps = None;
                             dev.drive_modes.clear();
+                            dev.calibrations.clear();
                             next_tc.supports_partial = false;
                             dev.partial_state
                                 .invalidate(InvalidationReason::DeviceChanged);
@@ -2486,4 +2489,41 @@ fn parse_drive_mode_summaries(raw_config: &[u8], default_scheme: u8) -> Vec<Driv
         });
     }
     modes
+}
+
+fn parse_calibration_summaries(raw_config: &[u8]) -> Vec<types::CalibrationSummary> {
+    const CAL_FLAG_MEASURED: u8 = 0x01;
+    const CAL_FLAG_CODE_WIDTH_MASK: u8 = 0x06;
+
+    let Ok(env) = od_proto::config::FlexEnvelope::parse(raw_config) else {
+        return Vec::new();
+    };
+    let mut calibrations = Vec::new();
+    for item in env
+        .tlvs()
+        .iter_of::<od_proto::generated::tlv_schema::DisplayCalibration<'_>>()
+    {
+        let Ok((_, cal)) = item else { continue };
+        if cal.instance_number() != 0 {
+            continue;
+        }
+        // Per opendisplay_structs.h 2.10, CODES_3BIT | CODES_4BIT together are invalid.
+        if (cal.cal_flags() & CAL_FLAG_CODE_WIDTH_MASK) == CAL_FLAG_CODE_WIDTH_MASK {
+            continue;
+        }
+        let entries = (0..cal.entry_count())
+            .filter_map(|i| cal.entry(i))
+            .map(|e| types::CalibrationEntrySummary {
+                code: e.codes,
+                lab_x100: e.lab_x100,
+            })
+            .collect();
+        calibrations.push(types::CalibrationSummary {
+            mode_index: cal.mode_index(),
+            cal_flags: cal.cal_flags(),
+            measured: (cal.cal_flags() & CAL_FLAG_MEASURED) != 0,
+            entries,
+        });
+    }
+    calibrations
 }

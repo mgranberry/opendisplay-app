@@ -717,6 +717,20 @@ pub struct DriveModeSummary {
     pub passes: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibrationEntrySummary {
+    pub code: u16,
+    pub lab_x100: [i16; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalibrationSummary {
+    pub mode_index: u8,
+    pub cal_flags: u8,
+    pub measured: bool,
+    pub entries: Vec<CalibrationEntrySummary>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceSnapshot {
     pub device_id: DeviceId,
@@ -729,6 +743,7 @@ pub struct DeviceSnapshot {
     pub transfer_capabilities: TransferCapabilities,
     pub drive_capabilities: Option<DriveModeCapabilities>,
     pub drive_modes: Vec<DriveModeSummary>,
+    pub calibrations: Vec<CalibrationSummary>,
     pub partial_state: PartialState,
     pub needs_reconciliation: bool,
     pub needs_display_baseline: bool,
