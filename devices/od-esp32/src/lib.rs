@@ -4,12 +4,26 @@
 
 pub mod power {
     use esp_hal::clock::{ll::BleLpClkConfig, ClockConfig, CpuClock};
-    use esp_hal::gpio::{Event, Input, Level, Output, OutputConfig, OutputPin, WakeupConfig};
-    use esp_hal::peripherals::LPWR;
+    use esp_hal::gpio::{Event, Input, Level, Output, OutputConfig, OutputPin, Pull, WakeupConfig};
+    use esp_hal::peripherals::{GPIO, LPWR};
     use esp_hal::rtc_cntl::{sleep::LowPower, CpuRetentionStorage};
     use esp_hal::time::{Duration, Instant};
     use esp_hal::timer::timg::Timer;
     use esp_rtos::sleep::DeepSleep;
+    use od_device::config::{InputPull, PowerLatchMode, SleepHoldPin};
+    use od_device::power::SleepPinPlan;
+
+    /// Highest valid ESP32-C3 GPIO number (`GPIO0..=GPIO21`).
+    pub const ESP32C3_MAX_PIN: u8 = 21;
+
+    /// Convert hardware-agnostic [`InputPull`] to `esp_hal::gpio::Pull`.
+    pub const fn to_esp_pull(pull: InputPull) -> Pull {
+        match pull {
+            InputPull::None => Pull::None,
+            InputPull::Up => Pull::Up,
+            InputPull::Down => Pull::Down,
+        }
+    }
 
     #[esp_hal::ram(reclaimed, unstable(zeroed))]
     static CPU_RETENTION: CpuRetentionStorage = CpuRetentionStorage::new();
@@ -108,6 +122,60 @@ pub mod power {
         }
     }
 
+    /// Drive an ESP32-C3 GPIO (`0..=21`) as an output at `high`, releasing any prior pad-hold first.
+    pub fn drive_pin_level(pin: u8, high: bool) {
+        if pin > ESP32C3_MAX_PIN {
+            return;
+        }
+        set_pin_pad_hold(pin, false);
+        let mask = 1u32 << pin;
+        let gpio = GPIO::regs();
+        if high {
+            gpio.out_w1ts().write(|w| unsafe { w.bits(mask) });
+        } else {
+            gpio.out_w1tc().write(|w| unsafe { w.bits(mask) });
+        }
+        gpio.enable_w1ts().write(|w| unsafe { w.bits(mask) });
+    }
+
+    /// Release deep-sleep pad-hold at boot for every resolved `SystemConfig.sleep_hold_pins` entry
+    /// so normal peripheral drivers can drive those pins while awake.
+    pub fn release_sleep_hold_pins(holds: &[Option<SleepHoldPin>]) {
+        for hold in holds.iter().flatten() {
+            set_pin_pad_hold(hold.pin, false);
+        }
+    }
+
+    /// Drive and pad-hold every resolved `SystemConfig.sleep_hold_pins` entry before deep sleep.
+    pub fn apply_sleep_hold_pins(holds: &[Option<SleepHoldPin>]) {
+        for hold in holds.iter().flatten() {
+            drive_pin_level(hold.pin, hold.high);
+            set_pin_pad_hold(hold.pin, true);
+        }
+    }
+
+    /// Release an external power-latch circuit (`HoldPin` or `Dff`) before deep sleep.
+    pub fn release_power_latch(mode: PowerLatchMode) {
+        match mode {
+            PowerLatchMode::None => {}
+            PowerLatchMode::HoldPin { enable_pin, .. } => {
+                drive_pin_level(enable_pin, false);
+                set_pin_pad_hold(enable_pin, true);
+            }
+            PowerLatchMode::Dff {
+                data_pin,
+                clock_pin,
+            } => {
+                drive_pin_level(data_pin, false);
+                drive_pin_level(clock_pin, true);
+                esp_hal::delay::Delay::new().delay_micros(50);
+                drive_pin_level(clock_pin, false);
+                set_pin_pad_hold(data_pin, true);
+                set_pin_pad_hold(clock_pin, true);
+            }
+        }
+    }
+
     /// Drive and hold a MOSFET power-latch pin HIGH immediately at boot
     /// (`OD_DEVICE_FLAG_PWR_LATCH` on `pwr_pin_2`), releasing any prior sleep pad-hold.
     pub fn hold_power_latch<'d>(pin: impl OutputPin + 'd) -> Output<'d> {
@@ -130,19 +198,31 @@ pub mod power {
         out
     }
 
-    /// Release `OD_DEVICE_FLAG_PWR_LATCH` (`pwr_pin_2`) LOW with pad-hold, hold `hold_pins`,
-    /// and enter deep sleep armed for active-LOW wake on `wake_btn` (`pwr_pin_3`, USB fallback).
+    /// Release `OD_DEVICE_FLAG_PWR_LATCH` (`pwr_pin_2`) LOW with pad-hold, apply the
+    /// hardware-agnostic [`SleepPinPlan`] (`power_rail`, `sleep_holds`, `power_latch`) plus
+    /// any board `extra_hold_pins`, and enter deep sleep armed for active-LOW wake on
+    /// `wake_btn` (`pwr_pin_3`, USB fallback).
     pub fn power_off_latch<'d>(
         mut latch: Output<'d>,
         mut wake_btn: Input<'d>,
-        hold_pins: &[u8],
+        plan: &SleepPinPlan,
+        extra_hold_pins: &[u8],
         mut deep_sleep: DeepSleep,
     ) -> ! {
+        if let Some(rail) = plan.power_rail {
+            drive_pin_level(rail.pin, rail.active_low);
+            set_pin_pad_hold(rail.pin, true);
+        }
+        apply_sleep_hold_pins(&plan.sleep_holds[..plan.sleep_hold_count]);
+        for &pin in extra_hold_pins {
+            set_pin_pad_hold(pin, true);
+        }
+
         latch.set_pad_hold(false);
         latch.set_low();
         latch.set_pad_hold(true);
-        for &pin in hold_pins {
-            set_pin_pad_hold(pin, true);
+        if matches!(plan.power_latch, PowerLatchMode::Dff { .. }) {
+            release_power_latch(plan.power_latch);
         }
 
         wake_btn.listen(Event::LowLevel);
@@ -151,22 +231,28 @@ pub mod power {
         deep_sleep.deep_sleep();
     }
 
-    /// Hold `latch` (`pwr_pin_2`), `sd_cs`, and `hold_pins` across deep sleep, arm `wake_btn`
-    /// (`pwr_pin_3`) active-LOW wakeup (plus optional RTC timer wakeup when `sleep_secs > 0`),
-    /// and enter ESP32 deep sleep.
+    /// Hold `latch` (`pwr_pin_2`), `sd_cs`, `plan.sleep_holds`, and `extra_hold_pins` across
+    /// deep sleep, arm `wake_btn` (`pwr_pin_3`) active-LOW wakeup (plus optional RTC timer
+    /// wakeup when `sleep_secs > 0`), and enter ESP32 deep sleep.
     pub fn enter_timed_deep_sleep<'d>(
         mut latch: Output<'d>,
         mut sd_cs: Output<'d>,
         mut wake_btn: Input<'d>,
-        hold_pins: &[u8],
+        plan: &SleepPinPlan,
+        extra_hold_pins: &[u8],
         mut deep_sleep: DeepSleep,
         sleep_secs: u16,
     ) -> ! {
+        if let Some(rail) = plan.power_rail {
+            drive_pin_level(rail.pin, rail.active_low);
+            set_pin_pad_hold(rail.pin, true);
+        }
+        apply_sleep_hold_pins(&plan.sleep_holds[..plan.sleep_hold_count]);
         latch.set_high();
         latch.set_pad_hold(true);
         sd_cs.set_high();
         sd_cs.set_pad_hold(true);
-        for &pin in hold_pins {
+        for &pin in extra_hold_pins {
             set_pin_pad_hold(pin, true);
         }
 

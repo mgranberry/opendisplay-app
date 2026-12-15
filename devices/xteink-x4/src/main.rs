@@ -22,8 +22,9 @@ use esp_rtos::sleep::DeepSleep;
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{
     AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, IdleSleepTracker,
-    PowerButtonAction, PowerLatchButton,
+    PowerButtonAction, PowerLatchButton, SleepPinPlan,
 };
+use od_esp32::power::ESP32C3_MAX_PIN;
 use od_esp32::storage::EspFlashRegion;
 use static_cell::StaticCell;
 
@@ -39,6 +40,9 @@ const LADDER_DEBOUNCE_SAMPLES: u8 = 2;
 const LADDER_IDLE_FAST_THRESHOLD: u16 = 3900;
 /// EPD DC (LOW), EPD RST (HIGH), and EPD CS (HIGH) held across deep sleep (`GPIO 12` SD CS and `GPIO 13` latch held via handles).
 const SLEEP_HOLD_PINS: &[u8] = &[4, 5, 21];
+/// Fixed X4 ADC, power-button, SPI bus, USB-Serial/JTAG, and USB-sense pins that
+/// `SystemConfig.sleep_hold_pins` must never drive as arbitrary outputs.
+const X4_SLEEP_HOLD_RESERVED_PINS: &[u8] = &[0, 1, 2, 3, 6, 7, 8, 10, 18, 19, 20];
 
 const BTN_RIGHT: u8 = 1;
 const BTN_LEFT: u8 = 2;
@@ -107,6 +111,7 @@ struct BoardMonitorInputs {
     pwr_btn: Input<'static>,
     pwr_latch: Output<'static>,
     sd_cs: Output<'static>,
+    sleep_plan: SleepPinPlan,
     deep_sleep: DeepSleep,
     tsens: Option<TemperatureSensor<'static>>,
 }
@@ -123,6 +128,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         mut pwr_btn,
         pwr_latch,
         sd_cs,
+        sleep_plan,
         deep_sleep,
         mut tsens,
     } = inputs;
@@ -201,11 +207,23 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 } {
                     Timer::after(BUTTON_POLL_INTERVAL).await;
                 }
-                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, SLEEP_HOLD_PINS, deep_sleep);
+                od_esp32::power::power_off_latch(
+                    pwr_latch,
+                    pwr_btn,
+                    &sleep_plan,
+                    SLEEP_HOLD_PINS,
+                    deep_sleep,
+                );
             }
             _ if shutdown_req && app::TELEMETRY.has_pwr_latch() => {
                 esp_println::println!("cmd=CMD_POWER_OFF");
-                od_esp32::power::power_off_latch(pwr_latch, pwr_btn, SLEEP_HOLD_PINS, deep_sleep);
+                od_esp32::power::power_off_latch(
+                    pwr_latch,
+                    pwr_btn,
+                    &sleep_plan,
+                    SLEEP_HOLD_PINS,
+                    deep_sleep,
+                );
             }
             _ => {}
         }
@@ -248,6 +266,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 pwr_latch,
                 sd_cs,
                 pwr_btn,
+                &sleep_plan,
                 SLEEP_HOLD_PINS,
                 deep_sleep,
                 app::TELEMETRY.deep_sleep_time_seconds(),
@@ -383,6 +402,15 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut l2_pin = adc1_cfg.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
     let power_cfg = od_device::config::DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
+    let sleep_plan = SleepPinPlan::from_config(
+        &power_cfg,
+        X4_SLEEP_HOLD_RESERVED_PINS,
+        ESP32C3_MAX_PIN,
+        false,
+    );
+    od_esp32::power::release_sleep_hold_pins(
+        &sleep_plan.sleep_holds[..sleep_plan.sleep_hold_count],
+    );
     let (mut adc1_opt, mut batt_pin, initial_batt_mv, l1_idle, l2_idle) =
         match (Adc::new(peripherals.ADC1, adc1_cfg), batt_pin) {
             (Ok(mut adc1), Ok(mut pin)) => {
@@ -441,6 +469,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     pwr_btn,
                     pwr_latch,
                     sd_cs,
+                    sleep_plan,
                     deep_sleep,
                     tsens: tsens.take(),
                 }) {
