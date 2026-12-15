@@ -2818,13 +2818,19 @@ mod tests {
             let sub_clone = Arc::clone(&active_sub);
             let saw_pipelined_refusal = Arc::new(Mutex::new(false));
             let saw_direct_fallback = Arc::new(Mutex::new(false));
+            let saw_direct_uncompressed_size = Arc::new(Mutex::new(0u32));
+            let saw_direct_payload_bytes = Arc::new(Mutex::new(0usize));
             let refusal_ref = Arc::clone(&saw_pipelined_refusal);
             let direct_ref = Arc::clone(&saw_direct_fallback);
+            let size_ref = Arc::clone(&saw_direct_uncompressed_size);
+            let payload_ref = Arc::clone(&saw_direct_payload_bytes);
 
             set_test_command_handler(move |cmd| {
                 let sub_ref = Arc::clone(&sub_clone);
                 let refusal_ref = Arc::clone(&refusal_ref);
                 let direct_ref = Arc::clone(&direct_ref);
+                let size_ref = Arc::clone(&size_ref);
+                let payload_ref = Arc::clone(&payload_ref);
                 std::thread::spawn(move || match cmd.kind.as_str() {
                     "connect" => {
                         assert!(ble_on_connected(cmd.connection_id));
@@ -2920,6 +2926,19 @@ mod tests {
                                 ));
                             } else {
                                 *direct_ref.lock().unwrap() = true;
+                                if (flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0 {
+                                    if cmd.data.len() >= 11 {
+                                        *size_ref.lock().unwrap() = u32::from_le_bytes([
+                                            cmd.data[7],
+                                            cmd.data[8],
+                                            cmd.data[9],
+                                            cmd.data[10],
+                                        ]);
+                                        *payload_ref.lock().unwrap() += cmd.data.len() - 11;
+                                    }
+                                } else if cmd.data.len() > 7 {
+                                    *payload_ref.lock().unwrap() += cmd.data.len() - 7;
+                                }
                                 assert!(ble_on_notification(
                                     cmd.connection_id,
                                     sub_id,
@@ -2940,6 +2959,7 @@ mod tests {
                             return;
                         }
                         if op == wire::CMD_DIRECT_WRITE_DATA {
+                            *payload_ref.lock().unwrap() += cmd.data.len().saturating_sub(2);
                             assert!(ble_on_notification(
                                 cmd.connection_id,
                                 sub_id,
@@ -3011,6 +3031,7 @@ mod tests {
             assert_eq!(report.color_scheme_wire, 5);
             assert!(*saw_pipelined_refusal.lock().unwrap());
             assert!(*saw_direct_fallback.lock().unwrap());
+            assert_eq!(*saw_direct_payload_bytes.lock().unwrap(), 8);
         });
     }
 }

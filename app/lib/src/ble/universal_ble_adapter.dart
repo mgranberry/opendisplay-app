@@ -635,6 +635,9 @@ class BleBridgeController extends ChangeNotifier {
         }
       }
       _lastError = report.error;
+      if (report.error != null) {
+        debugPrint('BLE upload error (${tag.deviceKey}): ${report.error}');
+      }
       return report;
     } catch (err) {
       if (!_disposed) {

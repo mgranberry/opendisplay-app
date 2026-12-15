@@ -194,9 +194,14 @@ impl PipeUploadDriver {
 
         let compressed = if use_compression {
             let c = compress_all(&spec.frame_bytes)?;
-            // Release raw frame_bytes once compressed; Pipe never rewinds to uncompressed.
-            spec.frame_bytes = Vec::new();
+            // Release raw frame_bytes once compressed unless a drive_mode upload may
+            // fall back to Direct 0x0085 on OD_ERR_DRIVE_UNSUPPORTED.
+            if spec.drive_mode.is_none() {
+                spec.frame_bytes = Vec::new();
+            }
             c
+        } else if spec.drive_mode.is_some() {
+            spec.frame_bytes.clone()
         } else {
             core::mem::take(&mut spec.frame_bytes)
         };
