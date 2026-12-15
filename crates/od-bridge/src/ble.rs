@@ -670,12 +670,12 @@ impl BridgedBleTransport {
     }
 
     fn current_conn_limits(&self) -> (u64, Option<u32>, u32, u32) {
-        let cid = self
+        let cid = *self
             .active_conn_id
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = *cid {
+        if let Some(id) = cid {
             if let Some(conn) = hub.connections.get(&id) {
                 if let Some(sess) = conn.session.as_ref() {
                     let lim = sess.limits();
@@ -1173,7 +1173,7 @@ fn spawn_dither_task(
                 .algorithm
                 .parse::<DitherAlgorithm>()
                 .unwrap_or(DitherAlgorithm::Burkes);
-            let contrast = if input.contrast.is_finite() && input.contrast > 0.0 {
+            let contrast = if input.contrast.is_finite() && input.contrast >= 0.0 {
                 input.contrast
             } else {
                 1.0
@@ -1213,10 +1213,15 @@ fn spawn_dither_task(
                 res
             } else {
                 let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
-                let rgba = if input.rgba.len() == expected_rgba {
+                let rgba = if input.rgba.is_empty() {
+                    synthetic_panel_rgba(panel_w, panel_h)
+                } else if input.rgba.len() == expected_rgba {
                     input.rgba
                 } else {
-                    synthetic_panel_rgba(panel_w, panel_h)
+                    return Err(format!(
+                        "invalid rgba length {}, expected {expected_rgba}",
+                        input.rgba.len()
+                    ));
                 };
                 dither_rgba(panel_w, panel_h, &rgba, &palette, &settings)
                     .map_err(|e| e.to_string())?
@@ -1494,7 +1499,7 @@ pub async fn ble_run_upload_session(
         {
             let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
             hub.known_panels
-                .insert(req.device_key.clone(), (panel_w, panel_h, scheme));
+                .insert(req.device_key.clone(), (panel_w, panel_h, probed_scheme));
             hub.known_palettes
                 .insert((req.device_key.clone(), scheme as u8), palette.clone());
         }

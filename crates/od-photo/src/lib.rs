@@ -1158,13 +1158,22 @@ fn normalize_and_fit_dynamic(
         let out = match transform.fit {
             FitMode::Stretch => resize(&rgb, dst_w, dst_h, FilterType::Lanczos3),
             FitMode::Cover => {
-                let scale = (dst_w as f64 / src_w as f64).max(dst_h as f64 / src_h as f64);
-                let scaled_w = ((src_w as f64 * scale).round() as u32).max(dst_w);
-                let scaled_h = ((src_h as f64 * scale).round() as u32).max(dst_h);
-                let resized = resize(&rgb, scaled_w, scaled_h, FilterType::Lanczos3);
-                let crop_x = (scaled_w - dst_w) / 2;
-                let crop_y = (scaled_h - dst_h) / 2;
-                image::imageops::crop_imm(&resized, crop_x, crop_y, dst_w, dst_h).to_image()
+                // Crop the source to the target aspect ratio before resizing so extreme aspect
+                // ratios (e.g. 1x16384) never trigger an unbounded intermediate allocation.
+                let (crop_w, crop_h) = if src_w as u64 * dst_h as u64 > dst_w as u64 * src_h as u64
+                {
+                    let cw = ((src_h as f64 * dst_w as f64 / dst_h as f64).round() as u32)
+                        .clamp(1, src_w);
+                    (cw, src_h)
+                } else {
+                    let ch = ((src_w as f64 * dst_h as f64 / dst_w as f64).round() as u32)
+                        .clamp(1, src_h);
+                    (src_w, ch)
+                };
+                let crop_x = (src_w - crop_w) / 2;
+                let crop_y = (src_h - crop_h) / 2;
+                let cropped = image::imageops::crop_imm(&rgb, crop_x, crop_y, crop_w, crop_h);
+                resize(&cropped.to_image(), dst_w, dst_h, FilterType::Lanczos3)
             }
             FitMode::Contain => {
                 let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
@@ -1199,6 +1208,29 @@ fn build_image_limits(limits: DecodeLimits) -> image::Limits {
     lim
 }
 
+#[cfg(feature = "decode")]
+fn decode_oriented_image<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+    path_label: &str,
+) -> Result<image::DynamicImage, PhotoError> {
+    use image::ImageDecoder as _;
+
+    let mut decoder = reader.into_decoder().map_err(|e| PhotoError::ImageDecode {
+        path: path_label.to_owned(),
+        reason: e.to_string(),
+    })?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dyn_img =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| PhotoError::ImageDecode {
+            path: path_label.to_owned(),
+            reason: e.to_string(),
+        })?;
+    dyn_img.apply_orientation(orientation);
+    Ok(dyn_img)
+}
+
 /// Decode encoded image bytes (`PNG`, `JPEG`, `BMP`, `WebP`) under explicit dimension
 /// and allocation bounds, composite alpha over `transform.background_rgb`, rotate, and fit.
 #[cfg(feature = "decode")]
@@ -1216,10 +1248,7 @@ pub fn decode_and_fit_bytes(
             reason: e.to_string(),
         })?;
     reader.limits(build_image_limits(limits));
-    let dyn_img = reader.decode().map_err(|e| PhotoError::ImageDecode {
-        path: "<memory>".to_owned(),
-        reason: e.to_string(),
-    })?;
+    let dyn_img = decode_oriented_image(reader, "<memory>")?;
     normalize_and_fit_dynamic(dyn_img, width, height, transform)
 }
 
@@ -1233,21 +1262,19 @@ pub fn decode_and_fit_image_with(
     transform: SourceTransform,
     limits: DecodeLimits,
 ) -> Result<NormalizedImage, PhotoError> {
+    let path_str = path.display().to_string();
     let mut reader = image::ImageReader::open(path)
         .map_err(|e| PhotoError::ImageDecode {
-            path: path.display().to_string(),
+            path: path_str.clone(),
             reason: e.to_string(),
         })?
         .with_guessed_format()
         .map_err(|e| PhotoError::ImageDecode {
-            path: path.display().to_string(),
+            path: path_str.clone(),
             reason: e.to_string(),
         })?;
     reader.limits(build_image_limits(limits));
-    let dyn_img = reader.decode().map_err(|e| PhotoError::ImageDecode {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
+    let dyn_img = decode_oriented_image(reader, &path_str)?;
     normalize_and_fit_dynamic(dyn_img, width, height, transform)
 }
 
@@ -1934,5 +1961,85 @@ mod tests {
         assert!(preview[4][2] > preview[4][0] && preview[4][2] > preview[4][1]);
         // Canonical index 5 (panel code 6 = green) has G > R and G > B.
         assert!(preview[5][1] > preview[5][0] && preview[5][1] > preview[5][2]);
+    }
+
+    #[test]
+    fn decode_and_fit_bytes_applies_exif_orientation_rotate90() {
+        // 4x2 image where top row is black and bottom row is white; with EXIF Orientation=6
+        // (Rotate90 CW), it becomes 2x4 with the black column on the right (x=1) and white on left (x=0).
+        let mut src = image::RgbImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                let px = if y == 0 { [0, 0, 0] } else { [255, 255, 255] };
+                src.put_pixel(x, y, image::Rgb(px));
+            }
+        }
+        let mut raw_jpg = Vec::new();
+        src.write_to(
+            &mut std::io::Cursor::new(&mut raw_jpg),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("encode jpeg");
+        // Insert a minimal JPEG APP1 Exif segment right after SOI (0xFF 0xD8) with Orientation = 6.
+        let tiff_exif: [u8; 26] = [
+            b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // TIFF header, IFD0 at offset 8
+            0x00, 0x01, // 1 IFD entry
+            0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00,
+            0x00, // Orientation=6
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        let seg_len = (2 + 6 + tiff_exif.len()) as u16;
+        let mut exif_jpg = Vec::with_capacity(raw_jpg.len() + usize::from(seg_len) + 2);
+        exif_jpg.extend_from_slice(&raw_jpg[..2]); // FF D8
+        exif_jpg.extend_from_slice(&[0xFF, 0xE1]);
+        exif_jpg.extend_from_slice(&seg_len.to_be_bytes());
+        exif_jpg.extend_from_slice(b"Exif\0\0");
+        exif_jpg.extend_from_slice(&tiff_exif);
+        exif_jpg.extend_from_slice(&raw_jpg[2..]);
+
+        let norm = decode_and_fit_bytes(
+            &exif_jpg,
+            2,
+            4,
+            SourceTransform {
+                fit: FitMode::Stretch,
+                ..SourceTransform::default()
+            },
+            DecodeLimits::default(),
+        )
+        .unwrap();
+        // Left pixel (x=0, y=0) should be white (~255), right pixel (x=1, y=0) should be black (~0).
+        assert!(
+            norm.rgb[0] > 200,
+            "expected left column white, got {}",
+            norm.rgb[0]
+        );
+        assert!(
+            norm.rgb[3] < 55,
+            "expected right column black, got {}",
+            norm.rgb[3]
+        );
+    }
+
+    #[test]
+    fn cover_extreme_aspect_ratio_does_not_oom() {
+        let dyn_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1,
+            16_384,
+            image::Rgb([42, 84, 126]),
+        ));
+        let norm = normalize_and_fit_dynamic(
+            dyn_img,
+            100,
+            100,
+            SourceTransform {
+                fit: FitMode::Cover,
+                ..SourceTransform::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(norm.width, 100);
+        assert_eq!(norm.height, 100);
+        assert_eq!(norm.rgb.len(), 100 * 100 * 3);
     }
 }
