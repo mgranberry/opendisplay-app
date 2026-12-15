@@ -342,6 +342,7 @@ class BleBridgeController extends ChangeNotifier {
   BigInt? _probingJobId;
   Future<void>? _probeFuture;
   Future<void>? _loadRememberedFuture;
+  frb_ble.BleTimeoutBudget? _timeoutBudget;
   frb_ble.BleSessionReport? _lastReport;
   frb_ble.BleProgressEvent? _latestProgress;
   String? _lastError;
@@ -417,12 +418,31 @@ class BleBridgeController extends ChangeNotifier {
   String? get lastError => _lastError;
 
   /// Binds the Rust GATT command stream and adapter availability listener once.
+  Duration _budgetDuration(BigInt? ms, int fallbackMs) =>
+      Duration(milliseconds: ms?.toInt() ?? fallbackMs);
+
+  Duration get _gattConnectTimeout =>
+      _budgetDuration(_timeoutBudget?.gattConnectMs, 12000);
+  Duration get _gattDiscoverTimeout =>
+      _budgetDuration(_timeoutBudget?.gattDiscoverMs, 8000);
+  Duration get _gattMtuTimeout =>
+      _budgetDuration(_timeoutBudget?.gattMtuMs, 3000);
+  Duration get _gattSubscribeTimeout =>
+      _budgetDuration(_timeoutBudget?.gattSubscribeMs, 3000);
+  Duration get _gattWriteTimeout =>
+      _budgetDuration(_timeoutBudget?.gattWriteMs, 8000);
+  Duration get _gattDisconnectTimeout =>
+      _budgetDuration(_timeoutBudget?.gattDisconnectMs, 3000);
+  Duration get _cmdQueueDrainTimeout =>
+      _budgetDuration(_timeoutBudget?.cmdQueueDrainMs, 4000);
+
   /// Safe to call repeatedly without creating duplicate listeners.
   Future<void> bind() async {
     if (_disposed || _bound) return;
     await ensureRustLibInitialized(externalLibrary: externalLibrary);
     if (_disposed || _bound) return;
     _bound = true;
+    _timeoutBudget = frb.bleTimeoutBudget();
 
     _availSub = _driver.availabilityStream.listen((next) {
       if (_disposed) return;
@@ -455,7 +475,12 @@ class BleBridgeController extends ChangeNotifier {
       if (_activeJobId == null || ev.jobId != _activeJobId) return;
       _latestProgress = ev;
       final deviceKey = _activeUploadDeviceKey;
-      if (deviceKey != null && ev.panelWidth > 0 && ev.panelHeight > 0) {
+      final shouldSyncConfig =
+          ev.stage != 'uploading' || _tagConfigs[deviceKey] == null;
+      if (deviceKey != null &&
+          shouldSyncConfig &&
+          ev.panelWidth > 0 &&
+          ev.panelHeight > 0) {
         final rustCached = frb.bleGetCachedTagConfig(deviceKey: deviceKey);
         if (rustCached != null && rustCached.panelWidth > 0) {
           _tagConfigs[deviceKey] = _mergeCachedConfig(
@@ -793,6 +818,8 @@ class BleBridgeController extends ChangeNotifier {
     }
   }
 
+  String? _lastPersistedJson;
+
   void _persistRememberedDevices() {
     final store = _store;
     if (_disposed || store == null) return;
@@ -841,7 +868,10 @@ class BleBridgeController extends ChangeNotifier {
           },
       ],
     };
-    unawaited(store.saveJson(jsonEncode(payload)));
+    final encoded = jsonEncode(payload);
+    if (encoded == _lastPersistedJson) return;
+    _lastPersistedJson = encoded;
+    unawaited(store.saveJson(encoded));
   }
 
   void claimTag(String deviceKey) {
@@ -1140,6 +1170,7 @@ class BleBridgeController extends ChangeNotifier {
     _latestProgress = null;
     _lastError = null;
     _safeNotify();
+    var uploadSucceeded = false;
 
     try {
       if (_probing) {
@@ -1252,6 +1283,7 @@ class BleBridgeController extends ChangeNotifier {
         }
       }
       _lastError = report.error;
+      uploadSucceeded = report.outcome == 'completed';
       if (report.error != null) {
         debugPrint('BLE upload error (${tag.deviceKey}): ${report.error}');
       }
@@ -1263,9 +1295,15 @@ class BleBridgeController extends ChangeNotifier {
       return null;
     } finally {
       // Allow any final Rust disconnect command to enqueue and finish on Android
-      // before re-enabling Send so back-to-back taps cannot race disconnect vs connect.
+      // before re-enabling Send, bounded so a hung GATT callback cannot trap _uploading.
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      await _cmdQueue;
+      if (!uploadSucceeded && lanEndpoint == null) {
+        await retireAll('upload_incomplete', newStatus: null);
+      }
+      await _cmdQueue.timeout(
+        _cmdQueueDrainTimeout,
+        onTimeout: () {},
+      );
       _uploading = false;
       _activeUploadDeviceKey = null;
       _activeJobId = null;
@@ -1292,7 +1330,9 @@ class BleBridgeController extends ChangeNotifier {
     for (final b in active) {
       await b.close(_driver);
       try {
-        await _driver.disconnect(b.deviceKey);
+        await _driver
+            .disconnect(b.deviceKey)
+            .timeout(_gattDisconnectTimeout);
       } catch (_) {}
     }
     if (_bound) {
@@ -1335,7 +1375,9 @@ class BleBridgeController extends ChangeNotifier {
           }
         });
         try {
-          await _driver.connect(cmd.deviceKey);
+          await _driver
+              .connect(cmd.deviceKey)
+              .timeout(_gattConnectTimeout);
           if (_disposed ||
               epoch != _lifecycleEpoch ||
               _bindings[cmd.connectionId] != binding) {
@@ -1360,9 +1402,9 @@ class BleBridgeController extends ChangeNotifier {
         if (binding == null || binding.epoch != epoch) return;
         binding.subscriptionId = cmd.subscriptionId;
         try {
-          final charInfo = await _driver.discoverOpenDisplayChar(
-            cmd.deviceKey,
-          );
+          final charInfo = await _driver
+              .discoverOpenDisplayChar(cmd.deviceKey)
+              .timeout(_gattDiscoverTimeout);
           if (_disposed ||
               epoch != _lifecycleEpoch ||
               _bindings[cmd.connectionId] != binding) {
@@ -1389,20 +1431,21 @@ class BleBridgeController extends ChangeNotifier {
                 );
               });
 
-          final attMtu = await _driver.requestMtu(
-            cmd.deviceKey,
-            cmd.requestedMtu,
-          );
+          final attMtu = await _driver
+              .requestMtu(cmd.deviceKey, cmd.requestedMtu)
+              .timeout(_gattMtuTimeout);
           if (_disposed ||
               epoch != _lifecycleEpoch ||
               _bindings[cmd.connectionId] != binding) {
             return;
           }
-          await _driver.subscribeNotifications(
-            cmd.deviceKey,
-            charInfo.serviceUuid,
-            charInfo.characteristicUuid,
-          );
+          await _driver
+              .subscribeNotifications(
+                cmd.deviceKey,
+                charInfo.serviceUuid,
+                charInfo.characteristicUuid,
+              )
+              .timeout(_gattSubscribeTimeout);
           if (_disposed ||
               epoch != _lifecycleEpoch ||
               _bindings[cmd.connectionId] != binding) {
@@ -1445,13 +1488,15 @@ class BleBridgeController extends ChangeNotifier {
           return;
         }
         try {
-          await _driver.write(
-            cmd.deviceKey,
-            binding.serviceUuid!,
-            binding.charUuid!,
-            cmd.data,
-            withResponse: cmd.withResponse,
-          );
+          await _driver
+              .write(
+                cmd.deviceKey,
+                binding.serviceUuid!,
+                binding.charUuid!,
+                cmd.data,
+                withResponse: cmd.withResponse,
+              )
+              .timeout(_gattWriteTimeout);
           if (_disposed || epoch != _lifecycleEpoch) return;
           frb.bleOnWriteComplete(
             connectionId: cmd.connectionId,
@@ -1470,7 +1515,9 @@ class BleBridgeController extends ChangeNotifier {
       case 'disconnect':
         await _cleanupBinding(cmd.connectionId);
         try {
-          await _driver.disconnect(cmd.deviceKey);
+          await _driver
+              .disconnect(cmd.deviceKey)
+              .timeout(_gattDisconnectTimeout);
           await _driver
               .connectionStream(cmd.deviceKey)
               .firstWhere((connected) => !connected)

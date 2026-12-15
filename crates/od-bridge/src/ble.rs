@@ -78,6 +78,65 @@ pub struct BleIngestResult {
     pub tag: Option<BleDiscoveredTag>,
 }
 
+/// Single source of truth for Rust coordinator and Dart GATT timeout budgets.
+///
+/// Compile-time assertions guarantee every platform GATT call times out strictly
+/// before the enclosing Rust coordinator timer fires, preventing hung Android
+/// GATT callbacks from trapping `_cmdQueue` or racing coordinator timeouts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BleTimeoutBudget {
+    pub connect_timeout_ms: u64,
+    pub upload_inactivity_timeout_ms: u64,
+    pub refresh_timeout_ms: u64,
+    pub gatt_connect_ms: u64,
+    pub gatt_discover_ms: u64,
+    pub gatt_mtu_ms: u64,
+    pub gatt_subscribe_ms: u64,
+    pub gatt_write_ms: u64,
+    pub gatt_disconnect_ms: u64,
+    pub cmd_queue_drain_ms: u64,
+}
+
+pub const BLE_TIMEOUT_BUDGET: BleTimeoutBudget = BleTimeoutBudget {
+    connect_timeout_ms: 15_000,
+    upload_inactivity_timeout_ms: 30_000,
+    refresh_timeout_ms: 60_000,
+    gatt_connect_ms: 12_000,
+    gatt_discover_ms: 8_000,
+    gatt_mtu_ms: 3_000,
+    gatt_subscribe_ms: 3_000,
+    gatt_write_ms: 8_000,
+    gatt_disconnect_ms: 3_000,
+    cmd_queue_drain_ms: 4_000,
+};
+
+const _: () = {
+    assert!(BLE_TIMEOUT_BUDGET.gatt_connect_ms < BLE_TIMEOUT_BUDGET.connect_timeout_ms);
+    assert!(
+        BLE_TIMEOUT_BUDGET.gatt_discover_ms
+            + BLE_TIMEOUT_BUDGET.gatt_mtu_ms
+            + BLE_TIMEOUT_BUDGET.gatt_subscribe_ms
+            < BLE_TIMEOUT_BUDGET.connect_timeout_ms
+    );
+    assert!(BLE_TIMEOUT_BUDGET.gatt_write_ms < BLE_TIMEOUT_BUDGET.upload_inactivity_timeout_ms);
+    assert!(BLE_TIMEOUT_BUDGET.gatt_disconnect_ms < BLE_TIMEOUT_BUDGET.cmd_queue_drain_ms);
+};
+
+impl BleTimeoutBudget {
+    pub fn coordinator_config(self) -> CoordinatorConfig {
+        CoordinatorConfig {
+            connect_timeout_ms: self.connect_timeout_ms,
+            refresh_timeout_ms: self.refresh_timeout_ms,
+            upload_inactivity_timeout_ms: self.upload_inactivity_timeout_ms,
+            ..CoordinatorConfig::default()
+        }
+    }
+}
+
+pub fn ble_timeout_budget() -> BleTimeoutBudget {
+    BLE_TIMEOUT_BUDGET
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BleBridgeCommand {
     pub kind: String,
@@ -1440,12 +1499,7 @@ async fn run_probe_phase(
     cancel_flag: &AtomicBool,
 ) -> Result<ProbeResult, String> {
     let mut clock = WallAsyncClock::new();
-    let cfg = CoordinatorConfig {
-        connect_timeout_ms: 15_000,
-        refresh_timeout_ms: 60_000,
-        upload_inactivity_timeout_ms: 15_000,
-        ..CoordinatorConfig::default()
-    };
+    let cfg = BLE_TIMEOUT_BUDGET.coordinator_config();
     let mut coord = Coordinator::new(cfg, MemoryStorage::default());
     let dev = coord
         .ingest_discovery_at(
@@ -1654,22 +1708,30 @@ async fn await_ble_upload_job(
     job: od_host::update::UpdateJob,
     cancel_flag: &AtomicBool,
 ) -> Result<od_host::update::UpdateOutcome, UpdateError> {
+    let mut seen_events = 0usize;
     loop {
-        for ev in display.events() {
-            if let od_host::update::UpdateEventKind::Progress {
-                completed,
-                total: Some(total_bytes),
-                ..
-            } = ev.kind
-            {
-                if total_bytes > 0 {
-                    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                    hub.expected_total_bytes = total_bytes;
-                    if hub.metrics.end_ack_us.is_none() {
-                        let sent = completed.max(hub.wire_payload_bytes_sent).min(total_bytes);
-                        let ratio = (sent as f64 / total_bytes as f64).clamp(0.0, 1.0);
-                        hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total_bytes);
+        let new_events = display.events_since(&mut seen_events);
+        if !new_events.is_empty() {
+            let mut latest_progress: Option<(u64, u64)> = None;
+            for ev in &new_events {
+                if let od_host::update::UpdateEventKind::Progress {
+                    completed,
+                    total: Some(total_bytes),
+                    ..
+                } = ev.kind
+                {
+                    if total_bytes > 0 {
+                        latest_progress = Some((completed, total_bytes));
                     }
+                }
+            }
+            if let Some((completed, total_bytes)) = latest_progress {
+                let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                hub.expected_total_bytes = total_bytes;
+                if hub.metrics.end_ack_us.is_none() {
+                    let sent = completed.max(hub.wire_payload_bytes_sent).min(total_bytes);
+                    let ratio = (sent as f64 / total_bytes as f64).clamp(0.0, 1.0);
+                    hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total_bytes);
                 }
             }
         }
@@ -2245,6 +2307,23 @@ pub async fn ble_run_upload_session(
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
                 hub.emit_terminal_progress("error", raw_bytes);
             }
+            let last_ops: Vec<String> = metrics
+                .command_trace
+                .iter()
+                .rev()
+                .take(4)
+                .rev()
+                .map(|ev| format!("{}:{}({}B)", ev.dir, ev.label, ev.bytes))
+                .collect();
+            let detail = if last_ops.is_empty() {
+                format!("{err:?}")
+            } else {
+                format!(
+                    "{err:?} (writes={}, trace=[{}])",
+                    metrics.image_writes,
+                    last_ops.join(" -> ")
+                )
+            };
             Ok(BleSessionReport {
                 job_id: req.job_id,
                 connection_id: conn_id,
@@ -2266,7 +2345,7 @@ pub async fn ble_run_upload_session(
                 transfer_us,
                 refresh_us,
                 e2e_us,
-                error: Some(format!("{err:?}")),
+                error: Some(detail),
             })
         }
     }

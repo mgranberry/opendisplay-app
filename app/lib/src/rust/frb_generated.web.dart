@@ -76,6 +76,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BleSessionReport dco_decode_ble_session_report(dynamic raw);
 
   @protected
+  BleTimeoutBudget dco_decode_ble_timeout_budget(dynamic raw);
+
+  @protected
   BleUploadSessionRequest dco_decode_ble_upload_session_request(dynamic raw);
 
   @protected
@@ -283,6 +286,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BleSessionReport sse_decode_ble_session_report(SseDeserializer deserializer);
+
+  @protected
+  BleTimeoutBudget sse_decode_ble_timeout_budget(SseDeserializer deserializer);
 
   @protected
   BleUploadSessionRequest sse_decode_ble_upload_session_request(
@@ -545,6 +551,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_ble_session_report(
     BleSessionReport self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ble_timeout_budget(
+    BleTimeoutBudget self,
     SseSerializer serializer,
   );
 

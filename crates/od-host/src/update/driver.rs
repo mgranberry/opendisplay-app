@@ -526,6 +526,15 @@ impl Display {
             .collect()
     }
 
+    /// Returns only events recorded since `*cursor`, advancing `*cursor` to the
+    /// end of the log so polling loops are O(new events) instead of O(N^2).
+    pub fn events_since(&self, cursor: &mut usize) -> Vec<UpdateEvent> {
+        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let start = (*cursor).min(guard.len());
+        *cursor = guard.len();
+        guard.iter().skip(start).cloned().collect()
+    }
+
     /// Submits an update with default [`UpdateOptions`] and awaits terminal confirmation.
     ///
     /// Dropping the returned future at any point (even before submission acknowledgement)

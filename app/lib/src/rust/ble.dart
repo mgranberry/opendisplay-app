@@ -485,6 +485,66 @@ class BleSessionReport {
           error == other.error;
 }
 
+/// Single source of truth for Rust coordinator and Dart GATT timeout budgets.
+///
+/// Compile-time assertions guarantee every platform GATT call times out strictly
+/// before the enclosing Rust coordinator timer fires, preventing hung Android
+/// GATT callbacks from trapping `_cmdQueue` or racing coordinator timeouts.
+class BleTimeoutBudget {
+  final BigInt connectTimeoutMs;
+  final BigInt uploadInactivityTimeoutMs;
+  final BigInt refreshTimeoutMs;
+  final BigInt gattConnectMs;
+  final BigInt gattDiscoverMs;
+  final BigInt gattMtuMs;
+  final BigInt gattSubscribeMs;
+  final BigInt gattWriteMs;
+  final BigInt gattDisconnectMs;
+  final BigInt cmdQueueDrainMs;
+
+  const BleTimeoutBudget({
+    required this.connectTimeoutMs,
+    required this.uploadInactivityTimeoutMs,
+    required this.refreshTimeoutMs,
+    required this.gattConnectMs,
+    required this.gattDiscoverMs,
+    required this.gattMtuMs,
+    required this.gattSubscribeMs,
+    required this.gattWriteMs,
+    required this.gattDisconnectMs,
+    required this.cmdQueueDrainMs,
+  });
+
+  @override
+  int get hashCode =>
+      connectTimeoutMs.hashCode ^
+      uploadInactivityTimeoutMs.hashCode ^
+      refreshTimeoutMs.hashCode ^
+      gattConnectMs.hashCode ^
+      gattDiscoverMs.hashCode ^
+      gattMtuMs.hashCode ^
+      gattSubscribeMs.hashCode ^
+      gattWriteMs.hashCode ^
+      gattDisconnectMs.hashCode ^
+      cmdQueueDrainMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BleTimeoutBudget &&
+          runtimeType == other.runtimeType &&
+          connectTimeoutMs == other.connectTimeoutMs &&
+          uploadInactivityTimeoutMs == other.uploadInactivityTimeoutMs &&
+          refreshTimeoutMs == other.refreshTimeoutMs &&
+          gattConnectMs == other.gattConnectMs &&
+          gattDiscoverMs == other.gattDiscoverMs &&
+          gattMtuMs == other.gattMtuMs &&
+          gattSubscribeMs == other.gattSubscribeMs &&
+          gattWriteMs == other.gattWriteMs &&
+          gattDisconnectMs == other.gattDisconnectMs &&
+          cmdQueueDrainMs == other.cmdQueueDrainMs;
+}
+
 class BleUploadSessionRequest {
   final BigInt jobId;
   final String deviceKey;

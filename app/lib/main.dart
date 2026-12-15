@@ -297,6 +297,9 @@ class _StudioShellPageState extends State<StudioShellPage>
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  String? _lastTileTargetName;
+  String? _lastTileState;
+
   void _syncQuickSendTile() {
     final driver = _quickSend;
     if (driver == null) return;
@@ -312,6 +315,11 @@ class _StudioShellPageState extends State<StudioShellPage>
                         _ble.status == BleAdapterStatus.permissionDenied)
                     ? 'permission_denied'
                     : 'idle'));
+    if (targetName == _lastTileTargetName && state == _lastTileState) {
+      return;
+    }
+    _lastTileTargetName = targetName;
+    _lastTileState = state;
     unawaited(driver.updateTileState(targetName: targetName, state: state));
   }
 

@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1156842843;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -778644042;
 
 // Section: executor
 
@@ -615,6 +615,35 @@ fn wire__crate__api__ble_scan_stop_impl(
                 let output_ok = Ok::<_, ()>({
                     crate::api::ble_scan_stop(api_scan_gen);
                 })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_timeout_budget_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_timeout_budget",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_timeout_budget())?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -1215,6 +1244,34 @@ impl SseDecode for crate::ble::BleSessionReport {
     }
 }
 
+impl SseDecode for crate::ble::BleTimeoutBudget {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_connectTimeoutMs = <u64>::sse_decode(deserializer);
+        let mut var_uploadInactivityTimeoutMs = <u64>::sse_decode(deserializer);
+        let mut var_refreshTimeoutMs = <u64>::sse_decode(deserializer);
+        let mut var_gattConnectMs = <u64>::sse_decode(deserializer);
+        let mut var_gattDiscoverMs = <u64>::sse_decode(deserializer);
+        let mut var_gattMtuMs = <u64>::sse_decode(deserializer);
+        let mut var_gattSubscribeMs = <u64>::sse_decode(deserializer);
+        let mut var_gattWriteMs = <u64>::sse_decode(deserializer);
+        let mut var_gattDisconnectMs = <u64>::sse_decode(deserializer);
+        let mut var_cmdQueueDrainMs = <u64>::sse_decode(deserializer);
+        return crate::ble::BleTimeoutBudget {
+            connect_timeout_ms: var_connectTimeoutMs,
+            upload_inactivity_timeout_ms: var_uploadInactivityTimeoutMs,
+            refresh_timeout_ms: var_refreshTimeoutMs,
+            gatt_connect_ms: var_gattConnectMs,
+            gatt_discover_ms: var_gattDiscoverMs,
+            gatt_mtu_ms: var_gattMtuMs,
+            gatt_subscribe_ms: var_gattSubscribeMs,
+            gatt_write_ms: var_gattWriteMs,
+            gatt_disconnect_ms: var_gattDisconnectMs,
+            cmd_queue_drain_ms: var_cmdQueueDrainMs,
+        };
+    }
+}
+
 impl SseDecode for crate::ble::BleUploadSessionRequest {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1763,13 +1820,13 @@ fn pde_ffi_dispatcher_primary_impl(
         12 => wire__crate__api__ble_open_progress_channel_impl(port, ptr, rust_vec_len, data_len),
         13 => wire__crate__api__ble_probe_tag_impl(port, ptr, rust_vec_len, data_len),
         15 => wire__crate__api__ble_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1795,8 +1852,9 @@ fn pde_ffi_dispatcher_sync_impl(
         14 => wire__crate__api__ble_retire_all_impl(ptr, rust_vec_len, data_len),
         16 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
         17 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__ble_timeout_budget_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2046,6 +2104,34 @@ impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleSessionReport>
     for crate::ble::BleSessionReport
 {
     fn into_into_dart(self) -> crate::ble::BleSessionReport {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleTimeoutBudget {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.connect_timeout_ms.into_into_dart().into_dart(),
+            self.upload_inactivity_timeout_ms
+                .into_into_dart()
+                .into_dart(),
+            self.refresh_timeout_ms.into_into_dart().into_dart(),
+            self.gatt_connect_ms.into_into_dart().into_dart(),
+            self.gatt_discover_ms.into_into_dart().into_dart(),
+            self.gatt_mtu_ms.into_into_dart().into_dart(),
+            self.gatt_subscribe_ms.into_into_dart().into_dart(),
+            self.gatt_write_ms.into_into_dart().into_dart(),
+            self.gatt_disconnect_ms.into_into_dart().into_dart(),
+            self.cmd_queue_drain_ms.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleTimeoutBudget {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleTimeoutBudget>
+    for crate::ble::BleTimeoutBudget
+{
+    fn into_into_dart(self) -> crate::ble::BleTimeoutBudget {
         self
     }
 }
@@ -2502,6 +2588,22 @@ impl SseEncode for crate::ble::BleSessionReport {
         <u64>::sse_encode(self.refresh_us, serializer);
         <u64>::sse_encode(self.e2e_us, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::ble::BleTimeoutBudget {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.connect_timeout_ms, serializer);
+        <u64>::sse_encode(self.upload_inactivity_timeout_ms, serializer);
+        <u64>::sse_encode(self.refresh_timeout_ms, serializer);
+        <u64>::sse_encode(self.gatt_connect_ms, serializer);
+        <u64>::sse_encode(self.gatt_discover_ms, serializer);
+        <u64>::sse_encode(self.gatt_mtu_ms, serializer);
+        <u64>::sse_encode(self.gatt_subscribe_ms, serializer);
+        <u64>::sse_encode(self.gatt_write_ms, serializer);
+        <u64>::sse_encode(self.gatt_disconnect_ms, serializer);
+        <u64>::sse_encode(self.cmd_queue_drain_ms, serializer);
     }
 }
 

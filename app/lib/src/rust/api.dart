@@ -95,6 +95,11 @@ BleEffectiveLimits bleOnGattReady({
   maxWriteNrOverride: maxWriteNrOverride,
 );
 
+/// Returns the single-source-of-truth timeout budget shared between Rust's
+/// coordinator and Flutter's GATT driver.
+BleTimeoutBudget bleTimeoutBudget() =>
+    RustLib.instance.api.crateApiBleTimeoutBudget();
+
 /// Notify Rust of a GATT connect/discovery/subscribe failure.
 bool bleOnGattError({required BigInt connectionId, required String reason}) =>
     RustLib.instance.api.crateApiBleOnGattError(

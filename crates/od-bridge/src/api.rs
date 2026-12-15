@@ -20,7 +20,7 @@ use crate::frb_generated::StreamSink;
 pub use crate::ble::{
     BleAdvInput, BleBridgeCommand, BleDiscoveredTag, BleDriveMode, BleEffectiveLimits,
     BleIngestResult, BleMsdEntry, BleProbedTagConfig, BleProgressEvent, BleSessionReport,
-    BleUploadSessionRequest,
+    BleTimeoutBudget, BleUploadSessionRequest,
 };
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 
@@ -561,6 +561,13 @@ pub fn ble_on_gatt_ready(
         max_write_override,
         max_write_nr_override,
     )
+}
+
+/// Returns the single-source-of-truth timeout budget shared between Rust's
+/// coordinator and Flutter's GATT driver.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_timeout_budget() -> BleTimeoutBudget {
+    crate::ble::ble_timeout_budget()
 }
 
 /// Notify Rust of a GATT connect/discovery/subscribe failure.

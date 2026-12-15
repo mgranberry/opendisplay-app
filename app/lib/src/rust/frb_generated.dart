@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1156842843;
+  int get rustContentHash => -778644042;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -144,6 +144,8 @@ abstract class RustLibApi extends BaseApi {
   BigInt crateApiBleScanStart();
 
   void crateApiBleScanStop({required BigInt scanGen});
+
+  BleTimeoutBudget crateApiBleTimeoutBudget();
 
   bool crateApiCancelUpload({required BigInt jobId});
 
@@ -697,13 +699,35 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "ble_scan_stop", argNames: ["scanGen"]);
 
   @override
+  BleTimeoutBudget crateApiBleTimeoutBudget() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_timeout_budget,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleTimeoutBudgetConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleTimeoutBudgetConstMeta =>
+      const TaskConstMeta(debugName: "ble_timeout_budget", argNames: []);
+
+  @override
   bool crateApiCancelUpload({required BigInt jobId}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -731,7 +755,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 20,
             port: port_,
           );
         },
@@ -769,7 +793,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 21,
             port: port_,
           );
         },
@@ -801,7 +825,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 22,
             port: port_,
           );
         },
@@ -828,7 +852,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_bridge_device_info,
@@ -856,7 +880,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 24,
             port: port_,
           );
         },
@@ -889,7 +913,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 25,
             port: port_,
           );
         },
@@ -922,7 +946,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 25,
+              funcId: 26,
               port: port_,
             );
           },
@@ -956,7 +980,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 27,
             port: port_,
           );
         },
@@ -1193,6 +1217,26 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       refreshUs: dco_decode_u_64(arr[18]),
       e2EUs: dco_decode_u_64(arr[19]),
       error: dco_decode_opt_String(arr[20]),
+    );
+  }
+
+  @protected
+  BleTimeoutBudget dco_decode_ble_timeout_budget(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    return BleTimeoutBudget(
+      connectTimeoutMs: dco_decode_u_64(arr[0]),
+      uploadInactivityTimeoutMs: dco_decode_u_64(arr[1]),
+      refreshTimeoutMs: dco_decode_u_64(arr[2]),
+      gattConnectMs: dco_decode_u_64(arr[3]),
+      gattDiscoverMs: dco_decode_u_64(arr[4]),
+      gattMtuMs: dco_decode_u_64(arr[5]),
+      gattSubscribeMs: dco_decode_u_64(arr[6]),
+      gattWriteMs: dco_decode_u_64(arr[7]),
+      gattDisconnectMs: dco_decode_u_64(arr[8]),
+      cmdQueueDrainMs: dco_decode_u_64(arr[9]),
     );
   }
 
@@ -1917,6 +1961,33 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       refreshUs: var_refreshUs,
       e2EUs: var_e2EUs,
       error: var_error,
+    );
+  }
+
+  @protected
+  BleTimeoutBudget sse_decode_ble_timeout_budget(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_connectTimeoutMs = sse_decode_u_64(deserializer);
+    var var_uploadInactivityTimeoutMs = sse_decode_u_64(deserializer);
+    var var_refreshTimeoutMs = sse_decode_u_64(deserializer);
+    var var_gattConnectMs = sse_decode_u_64(deserializer);
+    var var_gattDiscoverMs = sse_decode_u_64(deserializer);
+    var var_gattMtuMs = sse_decode_u_64(deserializer);
+    var var_gattSubscribeMs = sse_decode_u_64(deserializer);
+    var var_gattWriteMs = sse_decode_u_64(deserializer);
+    var var_gattDisconnectMs = sse_decode_u_64(deserializer);
+    var var_cmdQueueDrainMs = sse_decode_u_64(deserializer);
+    return BleTimeoutBudget(
+      connectTimeoutMs: var_connectTimeoutMs,
+      uploadInactivityTimeoutMs: var_uploadInactivityTimeoutMs,
+      refreshTimeoutMs: var_refreshTimeoutMs,
+      gattConnectMs: var_gattConnectMs,
+      gattDiscoverMs: var_gattDiscoverMs,
+      gattMtuMs: var_gattMtuMs,
+      gattSubscribeMs: var_gattSubscribeMs,
+      gattWriteMs: var_gattWriteMs,
+      gattDisconnectMs: var_gattDisconnectMs,
+      cmdQueueDrainMs: var_cmdQueueDrainMs,
     );
   }
 
@@ -2768,6 +2839,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.refreshUs, serializer);
     sse_encode_u_64(self.e2EUs, serializer);
     sse_encode_opt_String(self.error, serializer);
+  }
+
+  @protected
+  void sse_encode_ble_timeout_budget(
+    BleTimeoutBudget self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.connectTimeoutMs, serializer);
+    sse_encode_u_64(self.uploadInactivityTimeoutMs, serializer);
+    sse_encode_u_64(self.refreshTimeoutMs, serializer);
+    sse_encode_u_64(self.gattConnectMs, serializer);
+    sse_encode_u_64(self.gattDiscoverMs, serializer);
+    sse_encode_u_64(self.gattMtuMs, serializer);
+    sse_encode_u_64(self.gattSubscribeMs, serializer);
+    sse_encode_u_64(self.gattWriteMs, serializer);
+    sse_encode_u_64(self.gattDisconnectMs, serializer);
+    sse_encode_u_64(self.cmdQueueDrainMs, serializer);
   }
 
   @protected

@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
 use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
 use od_host::coordinator::types::{
-    CallerId, CallerPermissions, CoordinatorConfig, DeviceId, DeviceSnapshot, FailureReason,
-    JobSpec, ResultLookup, RouteCapabilities, RouteKind, RouteSelection, TerminalOutcome,
-    TimeoutPhase,
+    CallerId, CallerPermissions, DeviceId, DeviceSnapshot, FailureReason, JobSpec, ResultLookup,
+    RouteCapabilities, RouteKind, RouteSelection, TerminalOutcome, TimeoutPhase,
 };
 use od_host::coordinator::Coordinator;
 use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
@@ -30,7 +29,7 @@ use crate::api::resolve_render_settings;
 use crate::ble::{
     bridge_hub, build_probed_tag_config, plan_bridge_upload, remap_gray4_pixels,
     resolve_device_palette, resolve_probed_scheme, resolve_upload_scheme_and_mode,
-    BleProbedTagConfig, BleSessionReport, BridgeUploadPlan,
+    BleProbedTagConfig, BleSessionReport, BridgeUploadPlan, BLE_TIMEOUT_BUDGET,
 };
 
 enum Select2<A, B> {
@@ -185,12 +184,7 @@ async fn run_lan_probe_phase(
 ) -> Result<ConnectedLanSession, String> {
     let endpoint = format!("{host}:{port}");
     let mut clock = SystemAsyncClock::new();
-    let cfg = CoordinatorConfig {
-        connect_timeout_ms: 8_000,
-        refresh_timeout_ms: 30_000,
-        upload_inactivity_timeout_ms: 10_000,
-        ..CoordinatorConfig::default()
-    };
+    let cfg = BLE_TIMEOUT_BUDGET.coordinator_config();
     let mut coord = Coordinator::new(cfg, MemoryStorage::default());
     let dev = coord
         .ingest_discovery_at(
@@ -373,12 +367,7 @@ pub fn lan_run_upload_session(
     let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
     let mut session = if let Some((panel_w, panel_h)) = panel_hint {
         let clock = SystemAsyncClock::new();
-        let cfg = CoordinatorConfig {
-            connect_timeout_ms: 8_000,
-            refresh_timeout_ms: 60_000,
-            upload_inactivity_timeout_ms: 15_000,
-            ..CoordinatorConfig::default()
-        };
+        let cfg = BLE_TIMEOUT_BUDGET.coordinator_config();
         let mut coord = Coordinator::new(cfg, MemoryStorage::default());
         let dev = coord
             .ingest_discovery_at(
@@ -808,7 +797,10 @@ mod tests {
             layout: FrameLayout::default(),
             pixels: vec![0u8; 24 * 8],
         };
-        let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+        let mut coord = Coordinator::new(
+            BLE_TIMEOUT_BUDGET.coordinator_config(),
+            MemoryStorage::default(),
+        );
         let dev = coord
             .ingest_discovery_at(
                 0,
