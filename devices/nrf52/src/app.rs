@@ -152,8 +152,31 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         current_msd_telemetry(self.reboot_flag)
     }
 
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: {}", msg);
+    }
+
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
         defmt::info!(
+            "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us spi={}us xfer={}us refresh={}us total={}us",
+            t.completed,
+            t.start_conn_interval_us,
+            t.conn_interval_us,
+            t.tx_phy,
+            t.rx_phy,
+            t.frames_rx,
+            t.bytes_rx,
+            t.sacks_tx,
+            t.ooo_frames,
+            t.dup_frames,
+            t.begin_frame_us,
+            t.inflate_and_proto_us,
+            t.spi_write_us,
+            t.transfer_us,
+            t.refresh_us,
+            t.total_us,
+        );
+        crate::usb_println!(
             "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us spi={}us xfer={}us refresh={}us total={}us",
             t.completed,
             t.start_conn_interval_us,
@@ -258,6 +281,16 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, P>(
     default_storage[..boot.default_len].copy_from_slice(&boot.default_buf[..boot.default_len]);
     let default_blob = &default_storage[..boot.default_len];
 
+    let ble_addr = od_nrf::ble::ficr_static_random_address();
+    crate::usb_println!(
+        "BLE addr {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        ble_addr[5],
+        ble_addr[4],
+        ble_addr[3],
+        ble_addr[2],
+        ble_addr[1],
+        ble_addr[0]
+    );
     let mut app_cfg = od_device_ble::ApplicationConfiguration {
         name: "OD-nRF52",
         display: DISPLAY_CONFIG,
@@ -265,6 +298,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, P>(
         panel_ic_type: PANEL.panel_ic_type,
         board: Some("en04"),
         config_blob: default_blob,
+        random_address: Some(ble_addr),
     };
 
     static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();

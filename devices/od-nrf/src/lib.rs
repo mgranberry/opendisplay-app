@@ -595,6 +595,28 @@ pub mod ble {
     /// DLE 251 B + 2M PHY + 3 TX/RX buffers.
     pub const SDC_MEM_SIZE: usize = 8192;
 
+    /// Read the factory-unique nRF52840 static random BLE address from `FICR.DEVICEADDR`
+    /// in little-endian byte order with the top two bits of the MSB set (`0b11`) per
+    /// Bluetooth Core Spec Vol 6 Part B §1.3.2.1.
+    pub fn ficr_static_random_address() -> [u8; 6] {
+        let ficr = embassy_nrf::pac::FICR;
+        let lo = ficr.deviceaddr(0).read();
+        let hi = ficr.deviceaddr(1).read();
+        let mut addr = [
+            lo as u8,
+            (lo >> 8) as u8,
+            (lo >> 16) as u8,
+            (lo >> 24) as u8,
+            hi as u8,
+            ((hi >> 8) as u8) | 0xC0,
+        ];
+        // Ensure the random part is neither all-0 nor all-1.
+        if addr[..5].iter().all(|&b| b == 0) && (addr[5] & 0x3F) == 0 {
+            addr[0] = 1;
+        }
+        addr
+    }
+
     /// Build a peripheral `SoftdeviceController` with 2M PHY, DLE, PHY update, and
     /// configured default TX power (clamped to nRF52840 `-40..=8 dBm`).
     pub fn build_peripheral_controller_with_tx_power<'d, const N: usize>(
@@ -611,6 +633,7 @@ pub mod ble {
             .support_dle_peripheral()
             .support_le_2m_phy()
             .support_phy_update_peripheral()
+            .adv_count(1)?
             .peripheral_count(1)?
             .buffer_cfg(
                 DefaultPacketPool::MTU as u16,

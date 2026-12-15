@@ -301,6 +301,9 @@ pub trait ConfigPersistence {
         }
     }
     fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
+    /// Called on BLE lifecycle / error diagnostics (advertising start/failure, init errors)
+    /// so platform crates never silently swallow BLE host/controller errors.
+    fn on_ble_status(&mut self, _msg: core::fmt::Arguments<'_>) {}
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
         None
@@ -411,6 +414,9 @@ pub struct ApplicationConfiguration<'a> {
     pub panel_ic_type: u16,
     pub board: Option<&'static str>,
     pub config_blob: &'a [u8],
+    /// Optional 6-byte static random BLE device address (little-endian, MSB top 2 bits `0b11`).
+    /// Required on Nordic SoftDevice Controller (`nrf-sdc`) which has no public BD_ADDR.
+    pub random_address: Option<[u8; 6]>,
 }
 
 impl<'a> ApplicationConfiguration<'a> {
@@ -627,7 +633,13 @@ async fn run_with_sink_impl<
         HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
     > = StaticCell::new();
     let resources = HOST_RESOURCES_PLAIN.init_with(HostResources::new);
-    let stack = trouble_host::new(controller, resources).build();
+    let builder = trouble_host::new(controller, resources);
+    let stack = match config.random_address {
+        Some(addr) => builder
+            .set_random_address(trouble_host::Address::random(addr))
+            .build(),
+        None => builder.build(),
+    };
     #[cfg(feature = "bonding")]
     if let Some(bond) = persistence.load_bond() {
         let _ = stack.add_bond_information(bond);
@@ -749,29 +761,45 @@ async fn run_with_sink_tuned<
         HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
     > = StaticCell::new();
     let resources = HOST_RESOURCES_TUNED.init_with(HostResources::new);
-    let stack = trouble_host::new(controller, resources).build();
+    let builder = trouble_host::new(controller, resources);
+    let stack = match config.random_address {
+        Some(addr) => builder
+            .set_random_address(trouble_host::Address::random(addr))
+            .build(),
+        None => builder.build(),
+    };
     #[cfg(feature = "bonding")]
     if let Some(bond) = persistence.load_bond() {
         let _ = stack.add_bond_information(bond);
     }
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
-    let Ok(server) = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+    let server = match Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: config.name,
         appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
-    })) else {
-        return;
+    })) {
+        Ok(s) => s,
+        Err(err) => {
+            persistence.on_ble_status(format_args!("server init failed: {err:?}"));
+            return;
+        }
     };
 
-    let Ok(shared_device) = SharedDevice::<FRAME>::new(config.display) else {
-        return;
+    let shared_device = match SharedDevice::<FRAME>::new(config.display) {
+        Ok(d) => d,
+        Err(err) => {
+            persistence.on_ble_status(format_args!("device init failed: {err:?}"));
+            return;
+        }
     };
     static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
     let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
+        persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
         let mut fast_adv = true;
+        let mut adv_logged = false;
         loop {
             let advertised_telemetry = persistence.msd_telemetry();
             let mut advertisement = [0; 31];
@@ -782,7 +810,7 @@ async fn run_with_sink_tuned<
                 &mut advertisement,
                 &mut scan_data,
             );
-            let Ok(advertiser) = peripheral
+            let advertiser = match peripheral
                 .advertise(
                     &advertising_params(fast_adv),
                     Advertisement::ConnectableScannableUndirected {
@@ -791,9 +819,21 @@ async fn run_with_sink_tuned<
                     },
                 )
                 .await
-            else {
-                Timer::after(Duration::from_millis(100)).await;
-                continue;
+            {
+                Ok(adv) => {
+                    if !adv_logged {
+                        persistence.on_ble_status(format_args!(
+                            "advertising started adv_len={advertisement_len} scan_len={scan_data_len}"
+                        ));
+                        adv_logged = true;
+                    }
+                    adv
+                }
+                Err(err) => {
+                    persistence.on_ble_status(format_args!("advertise failed: {err:?}"));
+                    Timer::after(Duration::from_secs(1)).await;
+                    continue;
+                }
             };
             let pending_conn = if fast_adv {
                 match select3(
@@ -1854,6 +1894,7 @@ mod tests {
             panel_ic_type: 0x0027,
             board: Some("x4"),
             config_blob: &[],
+            random_address: None,
         };
         let mut buf = [0u8; MAX_PROBE_REPLY_LEN];
         let len = encode_ident_reply(&cfg, &mut buf).unwrap();
@@ -1880,6 +1921,7 @@ mod tests {
             panel_ic_type: 0x003b,
             board: Some("en04"),
             config_blob: &[],
+            random_address: None,
         };
         let mut panel = DisplayConfig::zeroed();
         panel.set_panel_ic_type(2);

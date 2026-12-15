@@ -170,6 +170,10 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         current_msd_telemetry(self.reboot_flag)
     }
 
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        esp_println::println!("ble: {}", msg);
+    }
+
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
         esp_println::println!(
             "xfer ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} sacks={} ooo={} dup={} init={}us dispatch={}us (inflate_proto={}us spi={}us) pkt2spi={}/{}/{}us transfer={}us refresh={}us total={}us idle={}us",
@@ -344,6 +348,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
         panel_ic_type: X4_PANEL_IC_TYPE,
         board: Some("x4"),
         config_blob: default_blob,
+        random_address: None,
     };
 
     static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();

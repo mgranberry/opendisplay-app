@@ -6,12 +6,13 @@ use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{AnyPin, Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
-use embassy_nrf::peripherals::{RNG, SPI3};
+use embassy_nrf::peripherals::{RNG, SPI3, USBD};
 use embassy_nrf::saadc::{
     AnyInput, ChannelConfig, Config as SaadcConfig, Gain, Input as SaadcInput, Reference,
     Resolution, Saadc, VddInput,
 };
 use embassy_nrf::spim::{self, Frequency, Spim};
+use embassy_nrf::usb::{self, vbus_detect::SoftwareVbusDetect, Driver as UsbDriver};
 use embassy_nrf::{bind_interrupts, rng, saadc, Peri};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -23,11 +24,33 @@ use od_device::power::{IdleSleepTracker, SleepPinPlan};
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::power::NRF52840_MAX_PIN;
 use od_nrf::storage::NrfFlashRegion;
-use panic_probe as _;
 use static_cell::StaticCell;
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    // Red LED ON (P0.26 active-low) = Rust panic.
+    od_nrf::power::drive_pin_level(6, true);
+    od_nrf::power::drive_pin_level(30, true);
+    od_nrf::power::drive_pin_level(26, false);
+    loop {
+        cortex_m::asm::wfe();
+    }
+}
+
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    // Magenta (Red + Blue ON, Green OFF) = Cortex-M HardFault.
+    od_nrf::power::drive_pin_level(30, true);
+    od_nrf::power::drive_pin_level(26, false);
+    od_nrf::power::drive_pin_level(6, false);
+    loop {
+        cortex_m::asm::wfe();
+    }
+}
 
 mod app;
 mod en04;
+mod usb_serial;
 
 // Linker symbols are addresses, never dereferenced.
 extern "C" {
@@ -41,6 +64,7 @@ bind_interrupts!(struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
     SPIM3 => spim::InterruptHandler<SPI3>;
+    USBD => usb::InterruptHandler<USBD>;
     EGU0_SWI0 => mpsl::LowPrioInterruptHandler;
     CLOCK_POWER => mpsl::ClockInterruptHandler;
     RADIO => mpsl::HighPrioInterruptHandler;
@@ -154,29 +178,104 @@ fn select_spim_frequency(hz: u32) -> Frequency {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    let p = embassy_nrf::init(od_nrf::power::init_low_power_config());
-    for irq in [interrupt::RNG, interrupt::SAADC, interrupt::SPIM3] {
+    let mut nrf_cfg = od_nrf::power::init_low_power_config();
+    let boot_usb = od_nrf::power::usb_vbus_present();
+    if boot_usb {
+        // HFXO is required for nRF52840 USBD enumeration.
+        nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
+    }
+    let p = embassy_nrf::init(nrf_cfg);
+    for irq in [
+        interrupt::RNG,
+        interrupt::SAADC,
+        interrupt::SPIM3,
+        interrupt::USBD,
+    ] {
         irq.set_priority(Priority::P3);
     }
 
+    // XIAO nRF52840 Plus RGB LEDs (active-low: Red=P0.26, Green=P0.30, Blue=P0.06).
+    // Only drive status LEDs while USB-powered so battery current stays minimal.
+    if boot_usb {
+        od_nrf::power::drive_pin_level(26, true); // Red off
+        od_nrf::power::drive_pin_level(30, true); // Green off
+        od_nrf::power::drive_pin_level(6, false); // Blue on: entered main()
+    }
+
+    // Start USB CDC-ACM serial console when USB VBUS is present so boot stages,
+    // errors, and transfer timings are visible on /dev/ttyACM* without an SWD probe.
+    if boot_usb {
+        static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
+        let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
+        let usb_driver = UsbDriver::new(p.USBD, Irqs, &*vbus);
+        spawner.spawn(usb_serial::usb_serial_task(usb_driver).unwrap());
+        // Let Linux enumerate /dev/ttyACM0 and attach before MPSL takes over clocks.
+        Timer::after_millis(2500).await;
+    }
+    {
+        let pwr = embassy_nrf::pac::POWER;
+        let clk = embassy_nrf::pac::CLOCK;
+        usb_println!(
+            "stage 1: mpsl vddh={} usb={} pwr_int={:#x} clk_int={:#x} lf={:#x} hf={:#x}",
+            od_nrf::power::is_high_voltage_vddh(),
+            boot_usb,
+            pwr.intenset().read().0,
+            clk.intenset().read().0,
+            clk.lfclkstat().read().0,
+            clk.hfclkstat().read().0
+        );
+        // Clear any stale POWER/CLOCK interrupts left enabled by the UF2 bootloader
+        // before MPSL enables the shared CLOCK_POWER IRQ.
+        pwr.intenclr().write(|w| w.0 = u32::MAX);
+        pwr.events_usbdetected().write_value(0);
+        pwr.events_usbremoved().write_value(0);
+        pwr.events_usbpwrrdy().write_value(0);
+        clk.intenclr().write(|w| w.0 = u32::MAX);
+    }
+    Timer::after_millis(100).await;
+
     // Start MPSL with 1 timeslot session before flash boot so nrf_mpsl::Flash
     // can safely schedule erases and writes without stalling BLE radio events.
+    // RC LFCLK requires 500 ppm accuracy per Nordic MPSL specification (`mpsl_clock.h`).
+    // `embassy_nrf::init` already started LFCLK, so skip waiting for a fresh LFCLKSTARTED event.
+    const LFCLK_RC_ACCURACY_PPM: u16 = 500;
     let mpsl_p =
         mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
     let clock = mpsl::raw::mpsl_clock_lfclk_cfg_t {
         source: mpsl::raw::MPSL_CLOCK_LF_SRC_RC as u8,
         rc_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_CTIV as u8,
         rc_temp_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_TEMP_CTIV as u8,
-        accuracy_ppm: mpsl::raw::MPSL_DEFAULT_CLOCK_ACCURACY_PPM as u16,
-        skip_wait_lfclk_started: mpsl::raw::MPSL_DEFAULT_SKIP_WAIT_LFCLK_STARTED != 0,
+        accuracy_ppm: LFCLK_RC_ACCURACY_PPM,
+        skip_wait_lfclk_started: true,
     };
     static MPSL_SESSION_MEM: StaticCell<mpsl::SessionMem<1>> = StaticCell::new();
     let session_mem = MPSL_SESSION_MEM.init(mpsl::SessionMem::new());
     static MPSL: StaticCell<mpsl::MultiprotocolServiceLayer> = StaticCell::new();
-    let mpsl = MPSL.init(
-        mpsl::MultiprotocolServiceLayer::with_timeslots(mpsl_p, Irqs, clock, session_mem).unwrap(),
-    );
+    let mpsl =
+        match mpsl::MultiprotocolServiceLayer::with_timeslots(mpsl_p, Irqs, clock, session_mem) {
+            Ok(m) => MPSL.init(m),
+            Err(err) => {
+                if boot_usb {
+                    od_nrf::power::drive_pin_level(6, true);
+                    od_nrf::power::drive_pin_level(26, false); // Red on
+                }
+                loop {
+                    usb_println!("MPSL init failed: {:?}", err);
+                    Timer::after_secs(2).await;
+                }
+            }
+        };
     spawner.spawn(mpsl_task(mpsl).unwrap());
+    usb_println!("stage 2: hfclk");
+    Timer::after_millis(20).await;
+    // Keep HFXO active through MPSL while USB console is running so USBD stays enumerated.
+    let _usb_hfclk = if boot_usb {
+        mpsl.request_hfclk().await.ok()
+    } else {
+        None
+    };
+    usb_println!("stage 3: flash");
+    Timer::after_millis(20).await;
 
     let mpsl_flash = mpsl::Flash::take(mpsl, p.NVMC);
     let flash_region = NrfFlashRegion::new(
@@ -185,6 +284,8 @@ async fn main(spawner: Spawner) {
     )
     .ok();
     let mut boot_cfg = app::boot_config_async(flash_region).await;
+    usb_println!("stage 4: gpio+rail");
+    Timer::after_millis(20).await;
     let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
@@ -392,6 +493,8 @@ async fn main(spawner: Spawner) {
             };
             Output::new(pin, idle_level, OutputDrive::Standard)
         });
+    usb_println!("stage 5: saadc");
+    Timer::after_millis(20).await;
     let initial_usb = od_nrf::power::usb_vbus_present();
     let initial_mv =
         od_nrf::adc::read_pin_mv_with_optional_enable(&mut saadc, batt_en.as_mut(), batt_inverted)
@@ -403,6 +506,12 @@ async fn main(spawner: Spawner) {
     }
     app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
 
+    usb_println!(
+        "stage 6: sdc batt_mv={}",
+        app::TELEMETRY.snapshot().battery_mv
+    );
+    Timer::after_millis(20).await;
+
     let sdc_p = sdc::Peripherals::new(
         p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
         p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
@@ -411,14 +520,30 @@ async fn main(spawner: Spawner) {
     let rng = RNG_CELL.init(rng::Rng::new(p.RNG, Irqs));
     static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
     let sdc_mem = SDC_MEM.init(sdc::Mem::<SDC_MEM_SIZE>::new());
-    let controller = od_nrf::ble::build_peripheral_controller_with_tx_power(
+    let controller = match od_nrf::ble::build_peripheral_controller_with_tx_power(
         sdc_p,
         rng,
         mpsl,
         sdc_mem,
         power_cfg.tx_power_dbm(),
-    )
-    .unwrap();
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            if boot_usb {
+                od_nrf::power::drive_pin_level(6, true);
+                od_nrf::power::drive_pin_level(26, false); // Red on
+            }
+            loop {
+                usb_println!("SDC build failed: {:?}", err);
+                Timer::after_secs(2).await;
+            }
+        }
+    };
+
+    if boot_usb {
+        od_nrf::power::drive_pin_level(6, true); // Blue off
+        od_nrf::power::drive_pin_level(30, false); // Green on: BLE running
+    }
 
     spawner.spawn(
         board_monitor_task(
@@ -432,7 +557,17 @@ async fn main(spawner: Spawner) {
         .unwrap(),
     );
 
+    let snap = app::TELEMETRY.snapshot();
     defmt::info!("OD-nRF52 EN04 boot ok spi_hz={}", spi_speed_hz);
+    usb_println!(
+        "OD-nRF52 EN04 boot ok spi_hz={} batt={}mV temp_half_c={} usb={} inputs={} tx_dbm={}",
+        spi_speed_hz,
+        snap.battery_mv,
+        snap.temperature_half_c,
+        snap.usb_powered,
+        input_count,
+        power_cfg.tx_power_dbm()
+    );
     app::run(
         controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg,
     )
