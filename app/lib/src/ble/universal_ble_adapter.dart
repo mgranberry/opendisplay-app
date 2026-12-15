@@ -997,7 +997,13 @@ class BleBridgeController extends ChangeNotifier {
       return null;
     } finally {
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      await _cmdQueue;
+      await _cmdQueue.timeout(
+        _cmdQueueDrainTimeout,
+        onTimeout: () {},
+      );
+      if (_lanEndpoints[deviceKey] == null) {
+        await _ensureDisconnected(deviceKey);
+      }
       _probing = false;
       _probingDeviceKey = null;
       _probingJobId = null;
@@ -1309,6 +1315,9 @@ class BleBridgeController extends ChangeNotifier {
         _cmdQueueDrainTimeout,
         onTimeout: () {},
       );
+      if (lanEndpoint == null) {
+        await _ensureDisconnected(tag.deviceKey);
+      }
       _uploading = false;
       _activeUploadDeviceKey = null;
       _activeJobId = null;
@@ -1530,6 +1539,19 @@ class BleBridgeController extends ChangeNotifier {
         } catch (_) {}
         break;
     }
+  }
+
+  Future<void> _ensureDisconnected(String deviceKey) async {
+    final matchingIds = _bindings.entries
+        .where((e) => e.value.deviceKey == deviceKey)
+        .map((e) => e.key)
+        .toList(growable: false);
+    for (final id in matchingIds) {
+      await _cleanupBinding(id);
+    }
+    try {
+      await _driver.disconnect(deviceKey).timeout(_gattDisconnectTimeout);
+    } catch (_) {}
   }
 
   Future<void> _cleanupBinding(BigInt connectionId) async {
