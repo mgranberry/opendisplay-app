@@ -158,7 +158,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
         defmt::info!(
-            "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us spi={}us xfer={}us refresh={}us total={}us",
+            "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
             t.completed,
             t.start_conn_interval_us,
             t.conn_interval_us,
@@ -170,14 +170,15 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             t.ooo_frames,
             t.dup_frames,
             t.begin_frame_us,
-            t.inflate_and_proto_us,
+            t.inflate_us,
+            t.proto_us,
             t.spi_write_us,
             t.transfer_us,
             t.refresh_us,
             t.total_us,
         );
         crate::usb_println!(
-            "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us spi={}us xfer={}us refresh={}us total={}us",
+            "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
             t.completed,
             t.start_conn_interval_us,
             t.conn_interval_us,
@@ -189,7 +190,8 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             t.ooo_frames,
             t.dup_frames,
             t.begin_frame_us,
-            t.inflate_and_proto_us,
+            t.inflate_us,
+            t.proto_us,
             t.spi_write_us,
             t.transfer_us,
             t.refresh_us,

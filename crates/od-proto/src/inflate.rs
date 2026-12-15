@@ -985,6 +985,11 @@ impl Default for BoundedZlibInflater {
 }
 
 impl BoundedZlibInflater {
+    /// Returns `true` while a compressed inflate session is active (`begin()` called and not reset).
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.phase, Phase::Uninitialized)
+    }
+
     /// Create a new uninitialized inflater. Call [`DirectInflater::begin`] before pushing data.
     pub const fn new() -> Self {
         Self {

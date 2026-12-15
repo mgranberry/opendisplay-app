@@ -34,4 +34,7 @@ codegen-units = 1
 debug = 2
 panic = "abort"
 
+[profile.release.package.od-proto]
+opt-level = 3
+
 [workspace]

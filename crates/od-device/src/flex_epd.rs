@@ -928,6 +928,49 @@ where
     fn select_drive_mode(&mut self, mode: Option<u8>) {
         self.selected_mode = mode;
     }
+
+    fn validate_begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+    ) -> Result<(), Self::Error> {
+        let mode_span = match self.selected_mode {
+            Some(idx) => self
+                .find_mode_span_by_index(idx)
+                .ok_or(FlexEpdError::MissingMode)?,
+            None => self
+                .find_mode_span(display.color_scheme, partial_rect.is_some())
+                .ok_or(FlexEpdError::MissingMode)?,
+        };
+        let saved_off = self.active_mode_offset;
+        let saved_len = self.active_mode_len;
+        let saved_lut = self.active_lut_slot;
+        self.active_mode_offset = mode_span.offset;
+        self.active_mode_len = mode_span.len;
+        self.active_lut_slot = mode_span.lut_slot;
+        let res = (|| {
+            let summary = self.validate_active_sequence()?;
+            if summary.image_count == 0 {
+                return Err(FlexEpdError::InvalidSequence);
+            }
+            if let Some(rect) = partial_rect {
+                let rect_disp = DisplayConfiguration {
+                    width: rect.w,
+                    height: rect.h,
+                    color_scheme: display.color_scheme,
+                    supports_partial: display.supports_partial,
+                };
+                rect_disp.frame_len().ok_or(FlexEpdError::InvalidSequence)?;
+            } else {
+                display.frame_len().ok_or(FlexEpdError::InvalidSequence)?;
+            }
+            Ok(())
+        })();
+        self.active_mode_offset = saved_off;
+        self.active_mode_len = saved_len;
+        self.active_lut_slot = saved_lut;
+        res
+    }
 }
 
 #[cfg(test)]

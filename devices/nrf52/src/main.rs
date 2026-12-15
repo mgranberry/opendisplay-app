@@ -149,7 +149,8 @@ async fn board_monitor_task(
             app::TELEMETRY.min_wake_time_seconds(),
         );
         if app::TELEMETRY.take_power_off_requested() || timed_out {
-            od_nrf::power::enter_system_off_with_plan(&sleep_plan, &[]);
+            // Keep XIAO QSPI flash CSN (P0.25) driven HIGH across System OFF so P25Q16H stays in <1 uA DPD.
+            od_nrf::power::enter_system_off_with_plan(&sleep_plan, &[25]);
         }
     }
 }
@@ -193,6 +194,10 @@ async fn main(spawner: Spawner) {
     ] {
         irq.set_priority(Priority::P3);
     }
+
+    // Put the XIAO nRF52840 Plus onboard QSPI NOR flash (P25Q16H: SCK=P0.21, CSN=P0.25,
+    // IO0=P0.20, IO1=P0.24, IO2=P0.22, IO3=P0.23) into <1 uA Deep Power-Down at boot.
+    od_nrf::power::qspi_flash_deep_power_down(21, 25, 20, 24, 22, 23);
 
     // XIAO nRF52840 Plus RGB LEDs (active-low: Red=P0.26, Green=P0.30, Blue=P0.06).
     // Only drive status LEDs while USB-powered so battery current stays minimal.

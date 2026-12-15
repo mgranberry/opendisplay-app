@@ -253,6 +253,15 @@ pub trait DisplaySink {
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error>;
     async fn abort(&mut self);
     fn select_drive_mode(&mut self, _mode: Option<u8>) {}
+    /// Synchronous pre-flight validation before `begin_frame` so transports can
+    /// ACK `START` immediately and overlap hardware panel wake with BLE RX.
+    fn validate_begin_frame(
+        &mut self,
+        _display: DisplayConfiguration,
+        _partial_rect: Option<PartialRect>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Adapter wrapping a [`DeviceLogger`] as an infallible [`DisplaySink`].
@@ -592,6 +601,13 @@ const PIPE_MAX_WINDOW: u8 = BLE_PACKET_POOL_SIZE - PIPE_TX_HEADROOM;
 const PIPE_MAX_ACK_EVERY: u8 = 8;
 
 /// Direct and Pipe image receiver state shared by all platform applications.
+#[cfg(feature = "zlib-rs")]
+impl ZlibRsInflater {
+    const fn is_active(&self) -> bool {
+        self.expected > 0
+    }
+}
+
 pub struct DeviceCore<const CAPACITY: usize> {
     receiver: DirectReceiver,
     pipe_receiver: PipeReceiver,
@@ -1407,6 +1423,17 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
     pub fn is_upload_active(&self) -> bool {
         self.owner.is_some()
+    }
+
+    pub fn is_upload_compressed(&self) -> bool {
+        #[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]
+        {
+            self.owner.is_some() && self.core.inflater.is_active()
+        }
+        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
+        {
+            false
+        }
     }
 
     pub fn encode_idle_sack(
