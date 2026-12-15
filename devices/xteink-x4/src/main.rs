@@ -381,7 +381,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     );
     let mut l1_pin = adc1_cfg.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
     let mut l2_pin = adc1_cfg.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
-    let power_cfg = app::build_default_power_config();
+    let power_cfg = od_device::config::DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
     let (mut adc1_opt, mut batt_pin, initial_batt_mv, l1_idle, l2_idle) =
         match (Adc::new(peripherals.ADC1, adc1_cfg), batt_pin) {

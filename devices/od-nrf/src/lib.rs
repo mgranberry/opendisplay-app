@@ -1,48 +1,7 @@
-//! Shared Nordic nRF52 platform primitives (power, UF2/MBR boot, NVMC storage,
+//! Shared Nordic nRF52 platform primitives (power, NVMC storage,
 //! SAADC battery, MPSL temperature, and SoftDevice Controller BLE setup).
 
 #![no_std]
-
-pub mod boot {
-    /// Nordic MBR `SD_MBR_COMMAND_IRQ_FORWARD_ADDRESS_SET` command ID.
-    const SD_MBR_COMMAND_IRQ_FORWARD_ADDRESS_SET: u32 = 5;
-
-    #[repr(C)]
-    struct SdMbrCommandIrqForward {
-        command: u32,
-        base_addr: u32,
-    }
-
-    /// Forward Nordic MBR interrupts to `app_base` and update `SCB->VTOR`.
-    ///
-    /// When booting behind the Seeed/Adafruit nRF52840 UF2 bootloader with SoftDevice
-    /// S140 present (`app_base = 0x0002_7000`), the MBR at `0x0000_0000` intercepts
-    /// interrupts until told to forward them to the application vector table. Must be
-    /// called before enabling `nrf-mpsl` or `embassy-nrf` interrupts.
-    ///
-    /// No-op when `app_base == 0`.
-    pub fn init_adafruit_mbr_vtor(app_base: u32) {
-        if app_base == 0 {
-            return;
-        }
-        let mut cmd = SdMbrCommandIrqForward {
-            command: SD_MBR_COMMAND_IRQ_FORWARD_ADDRESS_SET,
-            base_addr: app_base,
-        };
-        // SAFETY: `cmd` is a valid `sd_mbr_command_t` layout for SVC #0x18 (SD_MBR_COMMAND)
-        // when running under the Nordic MBR on Cortex-M4F, and we set `SCB->VTOR` to the
-        // linked application vector table base before any peripheral interrupts are unmasked.
-        unsafe {
-            core::arch::asm!(
-                "svc #0x18",
-                inout("r0") (&mut cmd as *mut SdMbrCommandIrqForward) => _,
-                options(nostack),
-            );
-            let scb = &*cortex_m::peripheral::SCB::PTR;
-            scb.vtor.write(app_base);
-        }
-    }
-}
 
 pub mod power {
     use embassy_nrf::config::{Config, DcdcConfig};
@@ -118,9 +77,17 @@ pub mod storage {
 
         /// Create a 3-sector (`12 KiB`) flash region starting at `base_offset`.
         /// An adjacent 4 KiB bond sector is reserved at `base_offset + 12 KiB`.
-        /// `base_offset` must be 4 KiB sector-aligned and leave `16 KiB` below the bootloader.
-        pub fn new(nvmc: Nvmc<'d>, base_offset: u32) -> Result<Self, NrfFlashError> {
-            if base_offset % (SECTOR_SIZE as u32) != 0 {
+        /// Validate the entire reserved range before permitting an erase.
+        pub fn new(nvmc: Nvmc<'d>, reserved: core::ops::Range<u32>) -> Result<Self, NrfFlashError> {
+            let base_offset = reserved.start;
+            let required_end = base_offset
+                .checked_add(Self::REGION_LEN)
+                .and_then(|end| end.checked_add(SECTOR_SIZE as u32))
+                .ok_or(NrfFlashError::OutOfBounds)?;
+            if base_offset % (SECTOR_SIZE as u32) != 0
+                || required_end > reserved.end
+                || reserved.end as usize > nvmc.capacity()
+            {
                 return Err(NrfFlashError::OutOfBounds);
             }
             Ok(Self { nvmc, base_offset })
@@ -252,7 +219,7 @@ pub mod adc {
         raw_12bit_gain1_6_to_mv((sum / SAADC_AVG_SAMPLES as i32) as i16)
     }
 
-    /// Enable a switched battery divider (`battery_sense_enable_pin`), wait 2 ms for
+    /// Enable a switched battery divider (`battery_sense_enable_pin`), wait 10 ms for
     /// settling, sample SAADC, and disable the divider again to avoid quiescent bleed.
     pub async fn read_pin_mv_with_enable(
         saadc: &mut Saadc<'_, 1>,
@@ -265,7 +232,7 @@ pub mod adc {
             (Level::High, Level::Low)
         };
         enable_pin.set_level(on);
-        Timer::after(Duration::from_millis(2)).await;
+        Timer::after(Duration::from_millis(10)).await;
         let mv = read_pin_mv(saadc).await;
         enable_pin.set_level(off);
         mv

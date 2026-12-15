@@ -6,20 +6,22 @@ use od_device::storage::{
 };
 use od_device::DisplayConfiguration;
 use static_cell::StaticCell;
+use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
 use od_device_ble::{
     ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
 };
 use od_esp32::storage::EspFlashRegion;
-use od_proto::config::{config_crc, encode_config, ConfigError};
+use od_proto::config::ConfigError;
 use od_proto::generated::tlv_schema::{
     BinaryInputs, DisplayConfig, ManufacturerData, PowerOption, SystemConfig,
 };
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::FirmwareTarget;
 
-const X4_PANEL_IC_TYPE: u16 = 0x0027;
-const X4_WIDTH: u16 = 800;
-const X4_HEIGHT: u16 = 480;
+use od_device::generated::drive_presets::EP426_800X480 as PANEL;
+const X4_PANEL_IC_TYPE: u16 = PANEL.panel_ic_type;
+const X4_WIDTH: u16 = PANEL.width;
+const X4_HEIGHT: u16 = PANEL.height;
 const FRAME_CAPACITY: usize = 96_000;
 const X4_COLOR_SCHEME: u8 = if cfg!(feature = "gray4") {
     wire::ColorScheme::Gray4 as u8
@@ -59,8 +61,6 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     supports_partial: true,
 };
 
-const BOND_RECORD_LEN: usize = 48;
-const BOND_MAGIC: [u8; 4] = *b"ODBN";
 
 struct X4ConfigPersistence<'d> {
     flash: EspFlashRegion<'d>,
@@ -93,7 +93,6 @@ impl<'d> X4ConfigPersistence<'d> {
                 len
             }
         };
-        TELEMETRY.apply_config(&DevicePowerConfig::from_blob(&config_buf[..config_len]));
         Self {
             flash,
             store,
@@ -102,62 +101,6 @@ impl<'d> X4ConfigPersistence<'d> {
             reboot_flag: true,
         }
     }
-}
-
-fn encode_bond_record(bond: &od_device_ble::BondInformation) -> [u8; BOND_RECORD_LEN] {
-    let mut buf = [0u8; BOND_RECORD_LEN];
-    buf[..4].copy_from_slice(&BOND_MAGIC);
-    buf[4..20].copy_from_slice(&bond.ltk.0.to_le_bytes());
-    buf[20] = bond.identity.addr.kind.as_raw();
-    buf[21..27].copy_from_slice(bond.identity.addr.addr.raw());
-    if let Some(irk) = bond.identity.irk {
-        buf[27] = 1;
-        buf[28..44].copy_from_slice(&irk.0.get().to_le_bytes());
-    }
-    buf[44] = match bond.security_level {
-        od_device_ble::SecurityLevel::NoEncryption => 0,
-        od_device_ble::SecurityLevel::Encrypted => 1,
-        od_device_ble::SecurityLevel::EncryptedAuthenticated => 2,
-    };
-    buf[45] = u8::from(bond.is_bonded);
-    let crc = config_crc(&buf[..46]).unwrap_or(0);
-    buf[46..48].copy_from_slice(&crc.to_le_bytes());
-    buf
-}
-
-fn decode_bond_record(buf: &[u8; BOND_RECORD_LEN]) -> Option<od_device_ble::BondInformation> {
-    if buf[..4] != BOND_MAGIC {
-        return None;
-    }
-    let expected = u16::from_le_bytes([buf[46], buf[47]]);
-    if config_crc(&buf[..46]).ok()? != expected {
-        return None;
-    }
-    let ltk = od_device_ble::LongTermKey(u128::from_le_bytes(buf[4..20].try_into().ok()?));
-    let kind = od_device_ble::AddrKind::new(buf[20]);
-    let mut raw = [0u8; 6];
-    raw.copy_from_slice(&buf[21..27]);
-    let irk = if buf[27] == 1 {
-        let val = core::num::NonZeroU128::new(u128::from_le_bytes(buf[28..44].try_into().ok()?))?;
-        Some(od_device_ble::IdentityResolvingKey(val))
-    } else {
-        None
-    };
-    let security_level = match buf[44] {
-        1 => od_device_ble::SecurityLevel::Encrypted,
-        2 => od_device_ble::SecurityLevel::EncryptedAuthenticated,
-        _ => od_device_ble::SecurityLevel::NoEncryption,
-    };
-    let is_bonded = buf[45] != 0;
-    Some(od_device_ble::BondInformation::new(
-        od_device_ble::Identity {
-            addr: od_device_ble::Address::new(kind, od_device_ble::BdAddr::new(raw)),
-            irk,
-        },
-        ltk,
-        security_level,
-        is_bonded,
-    ))
 }
 
 impl ConfigPersistence for X4ConfigPersistence<'_> {
@@ -259,25 +202,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 }
 
-fn push_packet(buf: &mut [u8], pos: &mut usize, id: u8, body: &[u8]) {
-    buf[*pos] = 0;
-    buf[*pos + 1] = id;
-    buf[*pos + 2..*pos + 2 + body.len()].copy_from_slice(body);
-    *pos += 2 + body.len();
-}
-
-fn push_extended_packet(buf: &mut [u8], pos: &mut usize, num: u8, id: u8, body: &[u8]) {
-    buf[*pos] = num;
-    buf[*pos + 1] = id;
-    buf[*pos + 2..*pos + 4].copy_from_slice(&(body.len() as u16).to_le_bytes());
-    buf[*pos + 4..*pos + 4 + body.len()].copy_from_slice(body);
-    *pos += 4 + body.len();
-}
-
 fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
-    let mut pkts = [0u8; 1100];
-    let mut pos = 0usize;
-
     let mut sys = SystemConfig::zeroed();
     sys.set_ic_type(wire::OD_IC_TYPE_ESP32C3 as u16);
     sys.set_communication_modes(wire::OD_COMM_MODE_BLE as u8);
@@ -285,16 +210,9 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
     sys.set_pwr_pin(PIN_NONE);
     sys.set_pwr_pin_2(PIN_PWR_LATCH);
     sys.set_pwr_pin_3(PIN_PWR_BUTTON);
-    push_packet(&mut pkts, &mut pos, SystemConfig::<()>::ID, sys.as_bytes());
 
     let mut mfg = ManufacturerData::zeroed();
     mfg.set_board_revision(1);
-    push_packet(
-        &mut pkts,
-        &mut pos,
-        ManufacturerData::<()>::ID,
-        mfg.as_bytes(),
-    );
 
     let mut pwr = PowerOption::zeroed();
     pwr.set_power_mode(wire::PowerMode::Battery as u8);
@@ -307,13 +225,9 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
     pwr.set_voltage_scaling_factor(2000);
     pwr.set_charge_enable_pin(PIN_NONE);
     pwr.set_charge_state_pin(PIN_USB_DETECT);
-    push_packet(&mut pkts, &mut pos, PowerOption::<()>::ID, pwr.as_bytes());
 
     let mut disp = DisplayConfig::zeroed();
     disp.set_display_technology(wire::DisplayTechnology::EPaper as u8);
-    disp.set_panel_ic_type(X4_PANEL_IC_TYPE);
-    disp.set_pixel_width(X4_WIDTH);
-    disp.set_pixel_height(X4_HEIGHT);
     disp.set_active_width_mm(93);
     disp.set_active_height_mm(56);
     disp.set_reset_pin(PIN_EPD_RST);
@@ -329,7 +243,6 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
             | wire::OD_TRANSMISSION_MODE_PIPE_WRITE
             | wire::OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION) as u8,
     );
-    push_packet(&mut pkts, &mut pos, DisplayConfig::<()>::ID, disp.as_bytes());
 
     let mut bin = BinaryInputs::zeroed();
     bin.set_input_type(1);
@@ -346,21 +259,16 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
     bin.set_isused(0xFF);
     bin.set_invert(0x01);
     bin.set_pullups(0x01);
-    push_packet(&mut pkts, &mut pos, BinaryInputs::<()>::ID, bin.as_bytes());
 
-    for pkt in od_device::generated::drive_presets::EP426_800X480.packets {
-        push_extended_packet(&mut pkts, &mut pos, pkt.number, pkt.id, pkt.body);
+    od_device::board_config::BoardConfig {
+        system: sys,
+        manufacturer: mfg,
+        power: pwr,
+        display: disp,
+        buttons: bin,
+        panel: &PANEL,
     }
-
-    encode_config(&pkts[..pos], out)
-}
-
-pub fn build_default_power_config() -> DevicePowerConfig {
-    let mut default_buf = [0u8; 1280];
-    match build_x4_config(&mut default_buf) {
-        Ok(len) => DevicePowerConfig::from_blob(&default_buf[..len]),
-        Err(_) => DevicePowerConfig::default(),
-    }
+    .encode::<1100>(out)
 }
 
 pub struct BootConfig<'d> {
@@ -431,8 +339,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
         Some(persistence) => {
             let active_len = persistence.current_config().len();
             active_storage[..active_len].copy_from_slice(persistence.current_config());
-            app_cfg.display =
-                DisplayConfiguration::from_blob_or(&active_storage[..active_len], DISPLAY_CONFIG);
+            app_cfg.apply_config(&active_storage[..active_len]);
             esp_println::println!(
                 "flex config active_len={} default_len={} parse_ok={} color_scheme={}",
                 active_len,
@@ -458,8 +365,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
         }
         None => {
             active_storage[..boot.default_len].copy_from_slice(default_blob);
-            app_cfg.display =
-                DisplayConfiguration::from_blob_or(&active_storage[..boot.default_len], DISPLAY_CONFIG);
+            app_cfg.apply_config(&active_storage[..boot.default_len]);
             let sink = FlexDisplaySink::new(
                 spi,
                 dc,

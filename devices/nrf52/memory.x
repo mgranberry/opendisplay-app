@@ -10,3 +10,9 @@ MEMORY
   FLASH : ORIGIN = 0x00001000, LENGTH = 908K
   RAM   : ORIGIN = 0x20000000, LENGTH = 256K
 }
+
+/* Reserve the entire remainder up to the bootloader for config and bonds. */
+_od_storage_start = ORIGIN(FLASH) + LENGTH(FLASH);
+_od_storage_end = 0x000EA000;
+ASSERT(_od_storage_start % 4096 == 0, "storage must be sector aligned");
+ASSERT(_od_storage_start + 16K <= _od_storage_end, "no space for config and bonds");

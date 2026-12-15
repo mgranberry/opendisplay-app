@@ -10,6 +10,7 @@ UF2_MAGIC_END = 0x0AB16F30
 UF2_FLAG_FAMILY_ID_PRESENT = 0x00002000
 XIAO_NRF52840_PLUS_FAMILY_ID = 0x28860064
 APP_FLASH_ORIGIN = 0x00001000
+APP_FLASH_END = 0x000E4000  # first config sector, exclusive
 PAYLOAD_SIZE = 256
 
 
@@ -28,12 +29,21 @@ def elf32_to_bin(elf_bytes: bytes, min_paddr: int) -> tuple[bytes, int]:
         p_type, p_offset, _p_vaddr, p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
             struct.unpack_from("<IIIIIIII", elf_bytes, off)
         )
-        if p_type == 1 and p_filesz > 0 and p_paddr >= min_paddr:  # PT_LOAD in flash
-            segments.append((p_paddr, elf_bytes[p_offset : p_offset + p_filesz]))
+        if p_type != 1 or not p_filesz:
+            continue
+        if p_offset == 0 and p_paddr + p_filesz <= min_paddr:
+            continue  # lld header-only segment
+        if p_paddr < min_paddr or p_paddr + p_filesz > APP_FLASH_END:
+            raise SystemExit("error: ELF segment outside application flash")
+        if p_offset + p_filesz > len(elf_bytes):
+            raise SystemExit("error: truncated ELF segment")
+        segments.append((p_paddr, elf_bytes[p_offset : p_offset + p_filesz]))
     if not segments:
         raise SystemExit(f"error: ELF has no PT_LOAD segments at >= 0x{min_paddr:08X}")
     segments.sort(key=lambda s: s[0])
     base = segments[0][0]
+    if base != min_paddr or base < APP_FLASH_ORIGIN:
+        raise SystemExit("error: ELF origin does not match selected application base")
     end = max(addr + len(data) for addr, data in segments)
     out = bytearray(b"\xff" * (end - base))
     for addr, data in segments:
@@ -43,6 +53,8 @@ def elf32_to_bin(elf_bytes: bytes, min_paddr: int) -> tuple[bytes, int]:
 
 def bin_to_uf2(data: bytes, base_addr: int, family_id: int) -> bytes:
     num_blocks = (len(data) + PAYLOAD_SIZE - 1) // PAYLOAD_SIZE
+    if not data or base_addr < APP_FLASH_ORIGIN or base_addr + num_blocks * PAYLOAD_SIZE > APP_FLASH_END:
+        raise SystemExit("error: padded UF2 image outside application flash")
     out = bytearray()
     for block_no in range(num_blocks):
         chunk = data[block_no * PAYLOAD_SIZE : (block_no + 1) * PAYLOAD_SIZE]

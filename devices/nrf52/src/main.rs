@@ -5,6 +5,7 @@ use defmt_rtt as _;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{Input, Output, Pull};
+use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::nvmc::Nvmc;
 use embassy_nrf::peripherals::{RNG, SPI3};
 use embassy_nrf::saadc::{
@@ -14,8 +15,9 @@ use embassy_nrf::spim::{self, Frequency, Spim};
 use embassy_nrf::{bind_interrupts, rng, saadc};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use nrf_sdc::{self as sdc, mpsl};
+use od_device::config::DevicePowerConfig;
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::IdleSleepTracker;
 use od_nrf::ble::SDC_MEM_SIZE;
@@ -24,11 +26,13 @@ use panic_probe as _;
 use static_cell::StaticCell;
 
 mod app;
+mod en04;
 
-/// Application base address matching `memory.x` (Seeed XIAO nRF52840 Plus UF2, no SoftDevice).
-const APP_FLASH_ORIGIN: u32 = 0x0000_1000;
-/// 3-sector `PersistentConfigStore` (12 KiB) + 4 KiB bond sector below UF2 end (`0x000E_A000`).
-const CONFIG_FLASH_OFFSET: u32 = 0x000E_4000;
+// Linker symbols are addresses, never dereferenced.
+extern "C" {
+    static _od_storage_start: u8;
+    static _od_storage_end: u8;
+}
 const TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_SPI_SPEED_HZ: u32 = 8_000_000;
 
@@ -48,40 +52,88 @@ async fn mpsl_task(mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>) -> !
     mpsl.run().await
 }
 
+#[embassy_executor::task(pool_size = 3)]
+async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
+    use od_device::power::{encode_msd_button_byte, MSD_BUTTON_PRESS_COUNT_MASK};
+    let mut pressed = false;
+    let mut count = 0u8;
+    loop {
+        if pressed == inverted {
+            pin.wait_for_high().await;
+        } else {
+            pin.wait_for_low().await;
+        }
+        Timer::after_millis(20).await;
+        let active = pin.is_high() ^ inverted;
+        if active != pressed {
+            pressed = active;
+            if pressed {
+                count = count.wrapping_add(1u8) & MSD_BUTTON_PRESS_COUNT_MASK;
+            }
+            app::TELEMETRY.update_buttons(encode_msd_button_byte(id, count, pressed), pressed);
+            od_device_ble::notify_msd_telemetry_changed();
+        }
+    }
+}
+
+fn sleep_with_button_wake(rail: &mut Output<'_>, active_low: bool, wake: &[Option<bool>; 3]) {
+    use embassy_nrf::pac::{gpio::vals::Sense, P0};
+    // Prevent the GPIOTE handler from clearing SENSE between arming and System OFF.
+    cortex_m::interrupt::free(|_| {
+        if od_nrf::power::usb_vbus_present() || wake.iter().all(Option::is_none) {
+            return;
+        }
+        rail.set_level(active_low.into());
+        for (pin, inverted) in en04::BUTTON_PINS.into_iter().zip(wake) {
+            if let Some(inverted) = inverted {
+                let sense = if *inverted { Sense::Low } else { Sense::High };
+                P0.pin_cnf(pin as usize).modify(|w| w.set_sense(sense));
+            }
+        }
+        od_nrf::power::enter_system_off();
+    });
+}
+
 #[embassy_executor::task]
 async fn board_monitor_task(
     mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
     mut saadc: Saadc<'static, 1>,
     mut batt_en: Output<'static>,
+    batt_inverted: bool,
+    mut rail: Output<'static>,
+    active_low: bool,
+    wake: [Option<bool>; 3],
 ) {
     let mut idle_sleep = IdleSleepTracker::new();
-    let sample_ms = TELEMETRY_SAMPLE_INTERVAL.as_millis() as u32;
+    let mut previous = Instant::now();
+    let mut button_count = app::TELEMETRY.snapshot().loop_counter;
 
     loop {
         let usb_vbus = od_nrf::power::usb_vbus_present();
-        let pin_mv = od_nrf::adc::read_pin_mv_with_enable(&mut saadc, &mut batt_en, false).await;
+        let pin_mv =
+            od_nrf::adc::read_pin_mv_with_enable(&mut saadc, &mut batt_en, batt_inverted).await;
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
-        app::TELEMETRY.update_power_from_adc_mv(pin_mv, usb_vbus);
+        app::TELEMETRY.update_power_from_nordic_adc_mv(pin_mv, usb_vbus);
         app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
         }
 
-        if app::TELEMETRY.take_power_off_requested() {
-            defmt::info!("CMD_POWER_OFF -> System OFF");
-            od_nrf::power::enter_system_off();
-        }
-
-        let stay_awake = usb_vbus || app::TELEMETRY.is_ble_connected();
-        if idle_sleep.tick(
-            sample_ms,
-            stay_awake,
+        let now = Instant::now();
+        let elapsed = (now - previous).as_millis();
+        previous = now;
+        let current_count = app::TELEMETRY.snapshot().loop_counter;
+        let button_activity = current_count != button_count;
+        button_count = current_count;
+        let timed_out = idle_sleep.tick(
+            u32::try_from(elapsed).unwrap_or(u32::MAX),
+            usb_vbus || button_activity || app::TELEMETRY.is_ble_connected(),
             app::TELEMETRY.sleep_timeout_ms(),
             app::TELEMETRY.deep_sleep_time_seconds(),
             app::TELEMETRY.min_wake_time_seconds(),
-        ) {
-            defmt::info!("idle timeout -> System OFF");
-            od_nrf::power::enter_system_off();
+        );
+        if app::TELEMETRY.take_power_off_requested() || timed_out {
+            sleep_with_button_wake(&mut rail, active_low, &wake);
         }
 
         Timer::after(TELEMETRY_SAMPLE_INTERVAL).await;
@@ -95,32 +147,78 @@ fn select_spim_frequency(hz: u32) -> Frequency {
         Frequency::M8
     } else if hz >= 4_000_000 {
         Frequency::M4
-    } else {
+    } else if hz >= 2_000_000 {
         Frequency::M2
+    } else {
+        Frequency::M1
     }
 }
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    // Forward Nordic MBR IRQs to our UF2 application vector table before enabling interrupts.
-    od_nrf::boot::init_adafruit_mbr_vtor(APP_FLASH_ORIGIN);
-
     let p = embassy_nrf::init(od_nrf::power::init_low_power_config());
+    for irq in [interrupt::RNG, interrupt::SAADC, interrupt::SPIM3] {
+        irq.set_priority(Priority::P3);
+    }
 
-    // Power EN04 EPD rail (P1.11) and park EPD control pins safely.
-    let _epd_pwr = od_nrf::power::park_pin_high(p.P1_11);
+    let nvmc = Nvmc::new(p.NVMC);
+    let flash_region = NrfFlashRegion::new(
+        nvmc,
+        core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
+    )
+    .ok();
+    let boot_cfg = app::boot_config(flash_region);
+    let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
+    let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
+    app::TELEMETRY.apply_config(&power_cfg);
+
+    let mut wake = [None; 3];
+    for (index, pin) in [
+        p.P0_03.into::<embassy_nrf::gpio::AnyPin>(),
+        p.P0_28.into::<embassy_nrf::gpio::AnyPin>(),
+        p.P0_04.into::<embassy_nrf::gpio::AnyPin>(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(id) = power_cfg
+            .input_pins
+            .iter()
+            .position(|&n| n == en04::BUTTON_PINS[index])
+        else {
+            continue;
+        };
+        let bit = 1 << id;
+        if power_cfg.input_is_used & bit == 0 {
+            continue;
+        }
+        let inverted = power_cfg.input_invert & bit != 0;
+        wake[index] = Some(inverted);
+        let pull = if power_cfg.input_pullups & bit != 0 {
+            Pull::Up
+        } else {
+            Pull::None
+        };
+        spawner.spawn(button_task(Input::new(pin, pull), id as u8, inverted).unwrap());
+    }
+
+    // Firmware_Unified od_display_pin_init: select boost, cold-cycle once, settle.
+    let _boost_select = od_nrf::power::park_pin_low(p.P0_13);
+    let active_low = power_cfg.pwr_pin_active_low();
+    let mut rail = if active_low {
+        od_nrf::power::park_pin_low(p.P1_11)
+    } else {
+        od_nrf::power::park_pin_high(p.P1_11)
+    };
+    Timer::after_millis(50).await;
+    rail.set_level(active_low.into());
+    Timer::after_millis(50).await;
+    rail.set_level((!active_low).into());
+    Timer::after_millis(800).await;
     let epd_cs = od_nrf::power::park_pin_high(p.P1_12);
     let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
     let epd_rst = od_nrf::power::park_pin_high(p.P0_15);
     let epd_busy = Input::new(p.P0_29, Pull::None);
-
-    // Boot persisted FlexTLV config from NVMC before initializing SPIM/BLE.
-    let nvmc = Nvmc::new(p.NVMC);
-    let flash_region = NrfFlashRegion::new(nvmc, CONFIG_FLASH_OFFSET).ok();
-    let boot_cfg = app::boot_config(flash_region);
-    let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
-    let power_cfg = app::build_default_power_config();
-    app::TELEMETRY.apply_config(&power_cfg);
 
     // EasyDMA TX-only SPIM3 for EN04 EPD (SCK=P1.13, MOSI=P1.15).
     let mut spim_cfg = spim::Config::default();
@@ -139,7 +237,12 @@ async fn main(spawner: Spawner) {
     ch_cfg.gain = Gain::Gain1_6;
     ch_cfg.reference = Reference::Internal;
     let saadc = Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]);
-    let batt_en = od_nrf::power::park_pin_low(p.P0_05);
+    let batt_inverted = power_cfg.battery_sense_enable_inverted();
+    let batt_en = if batt_inverted {
+        od_nrf::power::park_pin_high(p.P0_05)
+    } else {
+        od_nrf::power::park_pin_low(p.P0_05)
+    };
 
     // Start MPSL (using internal RC LFCLK for boards without a 32.768 kHz crystal).
     let mpsl_p =
@@ -165,7 +268,9 @@ async fn main(spawner: Spawner) {
     let sdc_mem = SDC_MEM.init(sdc::Mem::<SDC_MEM_SIZE>::new());
     let controller = od_nrf::ble::build_peripheral_controller(sdc_p, rng, mpsl, sdc_mem).unwrap();
 
-    spawner.spawn(board_monitor_task(mpsl, saadc, batt_en).unwrap());
+    spawner.spawn(
+        board_monitor_task(mpsl, saadc, batt_en, batt_inverted, rail, active_low, wake).unwrap(),
+    );
 
     defmt::info!("OD-nRF52 EN04 boot ok spi_hz={}", spi_speed_hz);
     app::run(

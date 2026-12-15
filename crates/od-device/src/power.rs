@@ -333,9 +333,23 @@ impl BoardTelemetry {
             ..Default::default()
         };
         let scaled = cfg.scale_battery_mv(adc_mv);
-        self.battery_mv.store(scaled, Ordering::Relaxed);
-        self.usb_powered.store(usb_powered, Ordering::Relaxed);
+        self.update_battery_mv(scaled, usb_powered);
         scaled
+    }
+
+    /// Nordic presets calibrate against 10-bit counts at 3.6 V full scale.
+    /// Firmware_Unified opendisplay_battery.c uses raw10 * factor / 100000 volts.
+    pub fn update_power_from_nordic_adc_mv(&self, pin_mv: u16, usb_powered: bool) -> u16 {
+        let raw10 = u32::from(pin_mv) * 1024 / 3600;
+        let factor = u32::from(self.voltage_scaling_factor.load(Ordering::Relaxed));
+        let mv = u16::try_from(raw10 * factor / 100).unwrap_or(u16::MAX);
+        self.update_battery_mv(mv, usb_powered);
+        mv
+    }
+
+    fn update_battery_mv(&self, mv: u16, usb_powered: bool) {
+        self.battery_mv.store(mv, Ordering::Relaxed);
+        self.usb_powered.store(usb_powered, Ordering::Relaxed);
     }
 
     pub fn update_temperature_half_c(&self, temp_half_c: i16) {
@@ -701,6 +715,21 @@ impl Drop for SleepGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn en04_battery_calibration_controls_write_guard() {
+        let board = BoardTelemetry::new();
+        board.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 706,
+            ..Default::default()
+        });
+        assert_eq!(board.update_power_from_nordic_adc_mv(1800, false), 3614);
+        assert!(board.is_safe_for_write());
+        assert_eq!(board.update_power_from_nordic_adc_mv(1600, false), 3212);
+        assert!(!board.is_safe_for_write());
+        board.update_power_from_nordic_adc_mv(1600, true);
+        assert!(board.is_safe_for_write());
+    }
 
     #[test]
     fn nested_guards_control_light_and_deep_sleep() {

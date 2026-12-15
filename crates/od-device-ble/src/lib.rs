@@ -2,6 +2,9 @@
 
 //! Shared Trouble BLE application for the named device targets.
 
+#[cfg(feature = "bonding")]
+pub mod bond;
+
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use core::cell::{Cell, RefCell};
@@ -396,6 +399,17 @@ pub struct ApplicationConfiguration<'a> {
     pub panel_ic_type: u16,
     pub board: Option<&'static str>,
     pub config_blob: &'a [u8],
+}
+
+impl<'a> ApplicationConfiguration<'a> {
+    /// Apply the same boot blob used by the display sink and CONFIG_READ.
+    pub fn apply_config(&mut self, blob: &'a [u8]) {
+        self.config_blob = blob;
+        if let Some(profile) = od_device::DisplayProfile::from_blob(blob) {
+            self.display = profile.display;
+            self.panel_ic_type = profile.panel_ic_type;
+        }
+    }
 }
 
 /// Encode `CMD_READ_IDENT` (`0x0046`) reply for the configured device.
@@ -1633,7 +1647,9 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
             GattConnectionEvent::PairingComplete {
                 bond: Some(bond), ..
             } => {
-                persistence.save_bond(&bond);
+                if persistence.allow_write() {
+                    persistence.save_bond(&bond);
+                }
             }
             _ => {}
         }
@@ -1831,6 +1847,44 @@ mod tests {
         assert_eq!(decoded.primary_panel(), Some((800, 480)));
         assert_eq!(decoded.displays()[0].panel_ic_type, 0x0027);
         assert_eq!(decoded.tail.unwrap().board, Some("x4"));
+    }
+
+    #[test]
+    fn stored_panel_changes_identity_and_geometry_together() {
+        use od_proto::config::FlexBuilder;
+        use od_proto::generated::tlv_schema::DisplayConfig;
+        let mut cfg = ApplicationConfiguration {
+            name: "OD",
+            display: DisplayConfiguration {
+                width: 800,
+                height: 480,
+                color_scheme: 0,
+                supports_partial: false,
+            },
+            target: FirmwareTarget::Nrf52840,
+            panel_ic_type: 0x003b,
+            board: Some("en04"),
+            config_blob: &[],
+        };
+        let mut panel = DisplayConfig::zeroed();
+        panel.set_panel_ic_type(2);
+        panel.set_pixel_width(400);
+        let mut invalid = [0; 64];
+        let mut builder = FlexBuilder::new(&mut invalid).unwrap();
+        builder.push(&panel).unwrap();
+        cfg.apply_config(builder.finish().unwrap());
+        assert_eq!((cfg.panel_ic_type, cfg.display.width), (0x003b, 800));
+
+        panel.set_pixel_height(300);
+        let mut valid = [0; 64];
+        let mut builder = FlexBuilder::new(&mut valid).unwrap();
+        builder.push(&panel).unwrap();
+        cfg.apply_config(builder.finish().unwrap());
+        let mut buf = [0; MAX_PROBE_REPLY_LEN];
+        let len = encode_ident_reply(&cfg, &mut buf).unwrap();
+        let decoded = DeviceIdentity::decode(&buf[..len]).unwrap();
+        assert_eq!(decoded.primary_panel(), Some((400, 300)));
+        assert_eq!(decoded.displays()[0].panel_ic_type, 2);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 #[cfg(feature = "zlib-rs")]
 extern crate alloc;
 
+pub mod board_config;
 pub mod config;
 #[cfg(feature = "epd")]
 pub mod epd;
@@ -109,26 +110,34 @@ impl DisplayConfiguration {
     /// `fallback` when the blob is invalid, omits the TLV, or specifies an
     /// unsupported/zero-dimension display.
     pub fn from_blob_or(blob: &[u8], fallback: Self) -> Self {
-        let Ok(env) = od_proto::config::FlexEnvelope::parse(blob) else {
-            return fallback;
-        };
-        let Ok(Some(disp)) = env
+        DisplayProfile::from_blob(blob).map_or(fallback, |profile| profile.display)
+    }
+}
+
+/// Keep identity and geometry together when accepting or rejecting a stored panel.
+pub struct DisplayProfile {
+    pub panel_ic_type: u16,
+    pub display: DisplayConfiguration,
+}
+
+impl DisplayProfile {
+    pub fn from_blob(blob: &[u8]) -> Option<Self> {
+        let env = od_proto::config::FlexEnvelope::parse(blob).ok()?;
+        let disp = env
             .tlvs()
-            .get::<od_proto::generated::tlv_schema::DisplayConfig<&[u8; 46]>>()
-        else {
-            return fallback;
-        };
-        let candidate = Self {
+            .get::<od_proto::generated::tlv_schema::DisplayConfig>()
+            .ok()??;
+        let display = DisplayConfiguration {
             width: disp.pixel_width(),
             height: disp.pixel_height(),
             color_scheme: disp.color_scheme(),
             supports_partial: disp.partial_update_support() != 0,
         };
-        if candidate.frame_len().is_some() {
-            candidate
-        } else {
-            fallback
-        }
+        display.frame_len()?;
+        Some(Self {
+            panel_ic_type: disp.panel_ic_type(),
+            display,
+        })
     }
 }
 
