@@ -788,7 +788,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
               const SizedBox(width: 10),
               Expanded(
                 child: StudioPrimaryButton(
-                  label: widget.hasPrimedPhoto ? 'Send to Display' : 'Choose Photo',
+                  label: widget.hasPrimedPhoto ? 'Send' : 'Choose Photo',
                   icon: widget.hasPrimedPhoto
                       ? Icons.send_rounded
                       : Icons.add_photo_alternate_outlined,
@@ -843,6 +843,16 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
         ],
       ),
     );
+  }
+
+  String _algorithmTechnicalName(String alg) {
+    return switch (alg) {
+      'dizzy' => 'Dizzy',
+      'burkes' => 'Burkes',
+      'ordered' => 'Ordered (Bayer)',
+      'none' => 'None',
+      _ => alg,
+    };
   }
 
   Widget _buildMoreCaretDropdown({
@@ -932,13 +942,26 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
           ),
           if (widget.hasPrimedPhoto) ...[
             const SizedBox(height: 12),
-            const Text(
-              'Dither Style',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: StudioColors.mutedInk,
-              ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Dither Style',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: StudioColors.mutedInk,
+                  ),
+                ),
+                Text(
+                  _algorithmTechnicalName(widget.algorithm),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: StudioColors.terracotta,
+                  ),
+                ),
+              ],
             ),
             const SizedBox(height: 6),
             StudioSegmentedPill<String>(

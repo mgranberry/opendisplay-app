@@ -598,34 +598,73 @@ class _StudioShellPageState extends State<StudioShellPage> {
     );
   }
 
+  Widget _buildBottomScanButton() {
+    final scanning = _ble.isScanning;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 8),
+      child: Center(
+        child: OutlinedButton.icon(
+          onPressed: () {
+            if (scanning) {
+              unawaited(_ble.stopScan());
+            } else {
+              unawaited(
+                _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+              );
+            }
+          },
+          icon: scanning
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: StudioColors.terracotta,
+                  ),
+                )
+              : const Icon(Icons.radar_rounded, size: 18),
+          label: Text(scanning ? 'Stop Scan' : 'Scan'),
+        ),
+      ),
+    );
+  }
+
   Widget _buildStudioView() {
     final visible = _ble.visibleTags;
 
-    return ListView(
-      key: const ValueKey('studio_view'),
-      padding: const EdgeInsets.all(16),
-      children: [
-        if (_ble.lastError != null) ...[
-          Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Text(
-              _ble.lastError!,
-              style: const TextStyle(
-                fontSize: 12.5,
-                color: StudioColors.crimsonAccent,
+    return RefreshIndicator(
+      color: StudioColors.terracotta,
+      onRefresh: () =>
+          _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+      child: ListView(
+        key: const ValueKey('studio_view'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        children: [
+          if (_ble.lastError != null) ...[
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text(
+                _ble.lastError!,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: StudioColors.crimsonAccent,
+                ),
               ),
             ),
-          ),
-        ],
-        if (visible.isEmpty)
-          _buildEmptyDisplaysCard()
-        else
-          for (final tag in visible) ...[
-            _buildDisplayCard(tag),
-            const SizedBox(height: 14),
           ],
-        _buildIgnoredSection(),
-      ],
+          if (visible.isEmpty)
+            _buildEmptyDisplaysCard()
+          else ...[
+            for (final tag in visible) ...[
+              _buildDisplayCard(tag),
+              const SizedBox(height: 14),
+            ],
+            _buildBottomScanButton(),
+          ],
+          _buildIgnoredSection(),
+        ],
+      ),
     );
   }
 
@@ -642,74 +681,82 @@ class _StudioShellPageState extends State<StudioShellPage> {
               )
               .toList(growable: false);
 
-    return ListView(
-      key: const ValueKey('tags_view'),
-      padding: const EdgeInsets.all(16),
-      children: [
-        if (showInlineSearch) ...[
-          TextField(
-            controller: _tagsSearchController,
-            onChanged: _mocks.setSearchQuery,
-            decoration: const InputDecoration(
-              hintText: 'Search your displays...',
-              prefixIcon: Icon(Icons.search, size: 18),
-            ),
-          ),
-          const SizedBox(height: 12),
-        ],
-        Card(
-          color: StudioColors.terracottaSoft,
-          child: ListTile(
-            leading: CircleAvatar(
-              backgroundColor: StudioColors.terracotta,
-              child: Icon(
-                _ble.isScanning
-                    ? Icons.bluetooth_searching
-                    : Icons.bluetooth,
-                color: Colors.white,
-                size: 20,
+    return RefreshIndicator(
+      color: StudioColors.terracotta,
+      onRefresh: () =>
+          _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+      child: ListView(
+        key: const ValueKey('tags_view'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        children: [
+          if (showInlineSearch) ...[
+            TextField(
+              controller: _tagsSearchController,
+              onChanged: _mocks.setSearchQuery,
+              decoration: const InputDecoration(
+                hintText: 'Search your displays...',
+                prefixIcon: Icon(Icons.search, size: 18),
               ),
             ),
-            title: Text(
-              _ble.isScanning
-                  ? 'Scanning for OpenDisplay Tags...'
-                  : 'Add & Claim New Tag',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            subtitle: Text(
-              _ble.isScanning
-                  ? 'Tap to stop BLE scan (${tags.length} found)'
-                  : 'Pair or update a nearby tag · Tap to scan',
-              style: const TextStyle(fontSize: 12),
-            ),
-            trailing: ScanningPulseIndicator(active: _ble.isScanning),
-            onTap: _ble.isScanning
-                ? () => unawaited(_ble.stopScan())
-                : () => unawaited(
-                    _ble.discoverAndPrefetchConfigs(requestPermissions: true),
-                  ),
-          ),
-        ),
-        if (_ble.lastError != null) ...[
-          const SizedBox(height: 8),
-          Text(
-            _ble.lastError!,
-            style: const TextStyle(
-              fontSize: 12,
-              color: StudioColors.crimsonAccent,
-            ),
-          ),
-        ],
-        const SizedBox(height: 16),
-        if (tags.isEmpty)
-          _buildEmptyDisplaysCard()
-        else
-          for (final tag in tags) ...[
-            _buildDisplayCard(tag),
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
           ],
-        _buildIgnoredSection(),
-      ],
+          Card(
+            color: StudioColors.terracottaSoft,
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: StudioColors.terracotta,
+                child: Icon(
+                  _ble.isScanning
+                      ? Icons.bluetooth_searching
+                      : Icons.bluetooth,
+                  color: Colors.white,
+                  size: 20,
+                ),
+              ),
+              title: Text(
+                _ble.isScanning
+                    ? 'Scanning for OpenDisplay Tags...'
+                    : 'Add & Claim New Tag',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text(
+                _ble.isScanning
+                    ? 'Tap to stop BLE scan (${tags.length} found)'
+                    : 'Pair or update a nearby tag · Tap to scan',
+                style: const TextStyle(fontSize: 12),
+              ),
+              trailing: ScanningPulseIndicator(active: _ble.isScanning),
+              onTap: _ble.isScanning
+                  ? () => unawaited(_ble.stopScan())
+                  : () => unawaited(
+                      _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+                    ),
+            ),
+          ),
+          if (_ble.lastError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _ble.lastError!,
+              style: const TextStyle(
+                fontSize: 12,
+                color: StudioColors.crimsonAccent,
+              ),
+            ),
+          ],
+          const SizedBox(height: 16),
+          if (tags.isEmpty)
+            _buildEmptyDisplaysCard()
+          else ...[
+            for (final tag in tags) ...[
+              _buildDisplayCard(tag),
+              const SizedBox(height: 14),
+            ],
+            _buildBottomScanButton(),
+          ],
+          _buildIgnoredSection(),
+        ],
+      ),
     );
   }
 

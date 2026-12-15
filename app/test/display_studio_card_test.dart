@@ -150,7 +150,7 @@ void main() {
 
       expect(find.text('800 × 480 · Spectra 6'), findsOneWidget);
       expect(find.text('Adjust'), findsOneWidget);
-      expect(find.text('Send to Display'), findsOneWidget);
+      expect(find.text('Send'), findsOneWidget);
       // Collapsed by default: Dither Style is off-stage / zero-size in AnimatedCrossFade.
       expect(find.text('Smooth').hitTestable(), findsNothing);
 
@@ -158,6 +158,7 @@ void main() {
       await tester.tap(find.text('Adjust'));
       await tester.pumpAndSettle();
       expect(find.text('Dither Style'), findsOneWidget);
+      expect(find.text('Dizzy'), findsOneWidget);
       expect(find.text('Smooth').hitTestable(), findsOneWidget);
       expect(find.text('Fill').hitTestable(), findsOneWidget);
 

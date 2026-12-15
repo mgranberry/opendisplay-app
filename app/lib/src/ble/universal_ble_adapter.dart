@@ -623,7 +623,7 @@ class BleBridgeController extends ChangeNotifier {
   }
 
   Future<void> discoverAndPrefetchConfigs({
-    Duration scanDuration = const Duration(seconds: 5),
+    Duration scanDuration = const Duration(seconds: 15),
     bool requestPermissions = false,
   }) async {
     if (_disposed || _uploading) return;
