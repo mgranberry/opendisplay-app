@@ -376,4 +376,56 @@ void main() {
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
         : false,
   );
+
+  test(
+    'BleBridgeController claimTag sorts claimed first and ignoreTag/restoreIgnoredTag filters visibleTags',
+    () async {
+      final driver = _FakeBlePlatformDriver();
+      final controller = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath!),
+      );
+      driver.nextStatus = BleAdapterStatus.ready;
+      await controller.startScan();
+      driver.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:21',
+          localName: 'First-Tag',
+          serviceUuids16: [0x2446],
+        ),
+      );
+      driver.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:22',
+          localName: 'Second-Tag',
+          serviceUuids16: [0x2446],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.visibleTags.length, 2);
+
+      // Claiming Second-Tag moves it to the front of visibleTags.
+      controller.claimTag('AA:BB:CC:DD:EE:22');
+      expect(controller.isClaimed('AA:BB:CC:DD:EE:22'), isTrue);
+      expect(controller.visibleTags.first.deviceKey, 'AA:BB:CC:DD:EE:22');
+
+      // Ignoring First-Tag hides it from visibleTags and moves it to ignoredTags.
+      controller.ignoreTag('AA:BB:CC:DD:EE:21');
+      expect(controller.visibleTags.length, 1);
+      expect(controller.ignoredTags.length, 1);
+      expect(controller.ignoredTags.first.deviceKey, 'AA:BB:CC:DD:EE:21');
+
+      // Restoring First-Tag brings it back to visibleTags.
+      controller.restoreIgnoredTag('AA:BB:CC:DD:EE:21');
+      expect(controller.visibleTags.length, 2);
+      expect(controller.ignoredTags, isEmpty);
+
+      controller.dispose();
+      await driver.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
 }

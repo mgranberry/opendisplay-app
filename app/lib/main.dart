@@ -13,6 +13,7 @@ import 'src/rust/api.dart' as frb;
 import 'src/rust/ble.dart' as frb_ble;
 import 'src/shell/studio_shell.dart';
 import 'src/theme/studio_theme.dart';
+import 'src/widgets/display_studio_card.dart';
 import 'src/widgets/physical_epaper_preview.dart';
 import 'src/widgets/studio_primitives.dart';
 import 'src/widgets/transfer_progress_card.dart';
@@ -28,12 +29,14 @@ class OpenDisplayStudioApp extends StatelessWidget {
     this.bleController,
     this.intakeController,
     this.mockStore,
+    this.autoDiscoverOnBoot,
   });
 
   final StudioBridge? bridge;
   final BleBridgeController? bleController;
   final ImageIntakeController? intakeController;
   final StudioMockStore? mockStore;
+  final bool? autoDiscoverOnBoot;
 
   @override
   Widget build(BuildContext context) {
@@ -46,6 +49,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
         bleController: bleController,
         intakeController: intakeController,
         mockStore: mockStore,
+        autoDiscoverOnBoot: autoDiscoverOnBoot,
       ),
     );
   }
@@ -58,12 +62,14 @@ class StudioShellPage extends StatefulWidget {
     this.bleController,
     this.intakeController,
     this.mockStore,
+    this.autoDiscoverOnBoot,
   });
 
   final StudioBridge? bridge;
   final BleBridgeController? bleController;
   final ImageIntakeController? intakeController;
   final StudioMockStore? mockStore;
+  final bool? autoDiscoverOnBoot;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -106,6 +112,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
   BigInt? _decodedGeneration;
   ui.Image? _decodedBlePreview;
   BigInt? _decodedBleGeneration;
+  BigInt? _dismissedReportJobId;
   final Map<String, _LastSentPreview> _lastSentPreviews = {};
 
   @override
@@ -130,6 +137,12 @@ class _StudioShellPageState extends State<StudioShellPage> {
 
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
+    final autoDiscover =
+        widget.autoDiscoverOnBoot ??
+        (widget.bleController == null && widget.bridge == null);
+    if (autoDiscover) {
+      unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: false));
+    }
   }
 
   void _onMocksChanged() {
@@ -298,48 +311,41 @@ class _StudioShellPageState extends State<StudioShellPage> {
     super.dispose();
   }
 
-  String _activeTagLabel() {
+  String? _activeTagLabel() {
     final live = _ble.selectedTag;
-    if (live != null) {
-      final cfg = _ble.selectedTagConfig;
-      final name = live.localName ?? live.deviceKey;
-      if (cfg != null && cfg.panelWidth > 0) {
-        return '$name · ${_schemeLabel(cfg.colorSchemeWire)}';
-      }
-      return name;
+    if (live == null) return null;
+    final cfg = _ble.selectedTagConfig;
+    final name = live.localName ?? live.deviceKey;
+    if (cfg != null && cfg.panelWidth > 0) {
+      return '$name · ${_schemeLabel(cfg.colorSchemeWire)}';
     }
-    return _mocks.selectedTag.contextLabel;
+    return name;
   }
 
   bool _activeTagConnected() {
     if (_ble.selectedTag != null) {
       return _ble.selectedTagConfig != null || _ble.isUploading;
     }
-    return _mocks.selectedTag.connected;
+    return false;
   }
 
-  String _quickPresetTitle() {
+  String? _quickPresetTitle() {
     final live = _ble.selectedTag;
-    if (live != null) {
-      return live.localName ?? live.deviceKey;
-    }
-    return _mocks.selectedTag.name;
+    if (live == null) return null;
+    return live.localName ?? live.deviceKey;
   }
 
-  String _quickPresetSubtitle() {
+  String? _quickPresetSubtitle() {
     final cfg = _ble.selectedTagConfig;
     if (cfg != null && cfg.panelWidth > 0) {
       return '${_schemeLabel(cfg.colorSchemeWire)}, ${cfg.panelWidth}×${cfg.panelHeight} px';
     }
-    final m = _mocks.selectedTag;
-    return '${m.panelLabel}, ${m.width}×${m.height} px';
+    return null;
   }
 
   @override
   Widget build(BuildContext context) {
-    final connectedCount = _ble.tags.isNotEmpty
-        ? _ble.tags.length
-        : _mocks.connectedCount;
+    final connectedCount = _ble.visibleTags.length;
 
     return StudioShell(
       destination: _destination,
@@ -351,10 +357,18 @@ class _StudioShellPageState extends State<StudioShellPage> {
       connectedFleetCount: connectedCount,
       searchQuery: _mocks.searchQuery,
       onSearchChanged: _mocks.setSearchQuery,
+      isScanning: _ble.isScanning,
+      onScanPressed: () {
+        if (_ble.isScanning) {
+          unawaited(_ble.stopScan());
+        } else {
+          unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: true));
+        }
+      },
       onAddClaimTag: () {
         setState(() => _destination = StudioDestination.tags);
         if (!_ble.isScanning) {
-          unawaited(_ble.startScan());
+          unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: true));
         }
       },
       onActiveTagTap: () =>
@@ -382,161 +396,251 @@ class _StudioShellPageState extends State<StudioShellPage> {
     );
   }
 
-  Widget _buildStudioView() {
+  Widget _buildDisplayCard(frb_ble.BleDiscoveredTag tag) {
     final selected = _ble.selectedTag;
+    final isSelected = selected?.deviceKey == tag.deviceKey;
+    final cfg = _ble.cachedConfigFor(tag.deviceKey);
+    final isProbingThis = _ble.isProbing && _ble.probingDeviceKey == tag.deviceKey;
+    final isUploadingThis =
+        _ble.isUploading && _ble.activeUploadDeviceKey == tag.deviceKey;
+    final lastSent = _lastSentPreviews[tag.deviceKey];
     final report = _ble.lastReport;
-    final target = _resolvedBleTarget();
+    final matchingReport =
+        (report != null &&
+                report.deviceKey == tag.deviceKey &&
+                _dismissedReportJobId != report.jobId)
+            ? report
+            : null;
+    final activeWire = isSelected && _colorModeWire != 0xFF
+        ? _colorModeWire
+        : (cfg?.colorSchemeWire ?? 0);
+
+    return DisplayStudioCard(
+      key: ValueKey('display_card_${tag.deviceKey}'),
+      tag: tag,
+      isSelected: isSelected,
+      isClaimed: _ble.isClaimed(tag.deviceKey),
+      isProbing: isProbingThis,
+      isUploadingThis: isUploadingThis,
+      anyUploading: _ble.isUploading,
+      config: cfg,
+      lastSentImage: lastSent?.image,
+      primedPreviewImage: isSelected ? _decodedBlePreview : null,
+      hasPrimedPhoto: isSelected && _intake.selectedBytes != null,
+      previewLoading: isSelected && _intake.previewBusy,
+      previewError: isSelected ? _intake.previewError : null,
+      photoCount: _intake.items.length,
+      selectedPhotoIndex: _intake.selectedIndex,
+      rotationDeg: _intake.rotationDeg,
+      fitMode: _intake.fitMode,
+      autoContrast: _intake.autoContrast,
+      algorithm: _intake.algorithm,
+      selectedDriveMode: isSelected ? _selectedDriveMode : null,
+      activeColorSchemeWire: activeWire,
+      progress: isUploadingThis ? _ble.latestProgress : null,
+      report: matchingReport,
+      onSelect: () => _ble.selectTag(tag),
+      onClaim: () => _ble.claimTag(tag.deviceKey),
+      onIgnore: () => _ble.ignoreTag(tag.deviceKey),
+      onPickPhoto: () {
+        if (!isSelected) {
+          _ble.selectTag(tag);
+        }
+        unawaited(_intake.pickSingle());
+      },
+      onRotate: () => unawaited(_intake.rotateClockwise()),
+      onToggleFitMode: () => unawaited(
+        _intake.setFitMode(_intake.fitMode == 'cover' ? 'contain' : 'cover'),
+      ),
+      onToggleAutoContrast: (v) => unawaited(_intake.setAutoContrast(v)),
+      onAlgorithmChanged: (alg) => unawaited(_intake.setAlgorithm(alg)),
+      onDriveModeChanged: (modeIdx) {
+        if (cfg == null) return;
+        if (modeIdx == null) {
+          setState(() {
+            _selectedDriveMode = null;
+            _colorModeWire = 0xFF;
+          });
+          _intake.setDisplayTarget(
+            width: cfg.panelWidth,
+            height: cfg.panelHeight,
+            colorSchemeWire: cfg.colorSchemeWire,
+          );
+          return;
+        }
+        for (final mode in cfg.driveModes) {
+          if (mode.modeIndex == modeIdx) {
+            setState(() {
+              _selectedDriveMode = mode.modeIndex;
+              _colorModeWire = mode.colorSchemeWire;
+            });
+            _intake.setDisplayTarget(
+              width: cfg.panelWidth,
+              height: cfg.panelHeight,
+              colorSchemeWire: mode.colorSchemeWire,
+            );
+            break;
+          }
+        }
+      },
+      onPrevPhoto: () {
+        if (_intake.selectedIndex > 0) {
+          unawaited(_intake.selectIndex(_intake.selectedIndex - 1));
+        }
+      },
+      onNextPhoto: () {
+        if (_intake.selectedIndex + 1 < _intake.items.length) {
+          unawaited(_intake.selectIndex(_intake.selectedIndex + 1));
+        }
+      },
+      onSend: () => unawaited(_sendToSelectedTag()),
+      onCancelUpload: () => unawaited(_ble.cancelUpload()),
+      onDismissReport: () {
+        if (report != null) {
+          setState(() => _dismissedReportJobId = report.jobId);
+        }
+      },
+    );
+  }
+
+  Widget _buildEmptyDisplaysCard() {
+    final scanning = _ble.isScanning;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+        child: Column(
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: StudioColors.terracottaSoft,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Icon(
+                scanning ? Icons.bluetooth_searching : Icons.cast_connected,
+                color: StudioColors.terracotta,
+                size: 28,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              scanning
+                  ? 'Looking for your displays…'
+                  : 'No displays nearby yet',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.charcoal,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              scanning
+                  ? 'Nearby OpenDisplay frames will appear here as soon as they wake.'
+                  : 'Make sure your e-paper frame is nearby, then scan to load its screen.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13,
+                color: StudioColors.mutedInk,
+              ),
+            ),
+            const SizedBox(height: 18),
+            StudioPrimaryButton(
+              label: scanning ? 'Scanning…' : 'Scan for Displays',
+              icon: Icons.radar_rounded,
+              busy: scanning,
+              onPressed: scanning
+                  ? null
+                  : () => unawaited(
+                      _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIgnoredSection() {
+    final ignored = _ble.ignoredTags;
+    if (ignored.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: ExpansionTile(
+        tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+        title: Text(
+          'Ignored displays (${ignored.length})',
+          style: const TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: StudioColors.mutedInk,
+          ),
+        ),
+        children: [
+          for (final tag in ignored)
+            ListTile(
+              dense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+              title: Text(tag.localName ?? 'OpenDisplay'),
+              subtitle: Text(
+                tag.deviceKey,
+                style: const TextStyle(fontSize: 11),
+              ),
+              trailing: TextButton(
+                onPressed: () => _ble.restoreIgnoredTag(tag.deviceKey),
+                child: const Text('Restore'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStudioView() {
+    final visible = _ble.visibleTags;
 
     return ListView(
       key: const ValueKey('studio_view'),
       padding: const EdgeInsets.all(16),
       children: [
-        if (selected == null)
+        if (_ble.lastError != null) ...[
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
-            child: Card(
-              color: StudioColors.terracottaSoft,
-              child: ListTile(
-                leading: const Icon(
-                  Icons.bluetooth_searching,
-                  color: StudioColors.terracotta,
-                ),
-                title: const Text(
-                  'No live tag selected',
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-                ),
-                subtitle: Text(
-                  'Previewing ${_mocks.selectedTag.contextLabel}. Tap to scan & select a tag.',
-                  style: const TextStyle(fontSize: 12),
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () {
-                  setState(() => _destination = StudioDestination.tags);
-                  unawaited(_ble.startScan());
-                },
+            child: Text(
+              _ble.lastError!,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: StudioColors.crimsonAccent,
               ),
             ),
           ),
-        _buildIntakeCard(target: target),
-        const SizedBox(height: 12),
-        StudioCardSection(
-          title: 'Display & Send',
-          subtitle: selected == null
-              ? 'Select a tag in My Tags to send over BLE'
-              : (selected.localName ?? selected.deviceKey),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Builder(
-                builder: (context) {
-                  final cfg = _ble.selectedTagConfig;
-                  if (cfg == null) {
-                    return Text(
-                      _ble.isProbing
-                          ? 'Reading panel modes...'
-                          : 'Default (select a tag to read panel modes)',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: StudioColors.mutedInk,
-                      ),
-                    );
-                  }
-                  return Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      ChoiceChip(
-                        label: Text(
-                          'Default (${_schemeLabel(cfg.colorSchemeWire)})',
-                        ),
-                        selected: _selectedDriveMode == null,
-                        onSelected: _ble.isUploading
-                            ? null
-                            : (_) {
-                                setState(() {
-                                  _selectedDriveMode = null;
-                                  _colorModeWire = 0xFF;
-                                });
-                                _intake.setDisplayTarget(
-                                  width: cfg.panelWidth,
-                                  height: cfg.panelHeight,
-                                  colorSchemeWire: cfg.colorSchemeWire,
-                                );
-                              },
-                      ),
-                      for (final mode in cfg.driveModes)
-                        ChoiceChip(
-                          label: Text(_driveModeLabel(mode)),
-                          selected: _selectedDriveMode == mode.modeIndex,
-                          onSelected: (_ble.isUploading || !mode.supported)
-                              ? null
-                              : (_) {
-                                  setState(() {
-                                    _selectedDriveMode = mode.modeIndex;
-                                    _colorModeWire = mode.colorSchemeWire;
-                                  });
-                                  _intake.setDisplayTarget(
-                                    width: cfg.panelWidth,
-                                    height: cfg.panelHeight,
-                                    colorSchemeWire: mode.colorSchemeWire,
-                                  );
-                                },
-                        ),
-                    ],
-                  );
-                },
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: StudioPrimaryButton(
-                      label: 'Send Photo',
-                      icon: Icons.send_outlined,
-                      busy: _ble.isUploading,
-                      onPressed:
-                          selected == null ||
-                              _intake.selectedBytes == null ||
-                              _ble.isUploading
-                          ? null
-                          : () => unawaited(_sendToSelectedTag()),
-                    ),
-                  ),
-                  if (_ble.isUploading) ...[
-                    const SizedBox(width: 8),
-                    StudioSecondaryButton(
-                      label: 'Cancel',
-                      onPressed: () => unawaited(_ble.cancelUpload()),
-                    ),
-                  ],
-                ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        TransferProgressCard(
-          progress: _ble.latestProgress,
-          isUploading: _ble.isUploading,
-          report: report,
-        ),
+        ],
+        if (visible.isEmpty)
+          _buildEmptyDisplaysCard()
+        else
+          for (final tag in visible) ...[
+            _buildDisplayCard(tag),
+            const SizedBox(height: 14),
+          ],
+        _buildIgnoredSection(),
       ],
     );
   }
 
   Widget _buildTagsView({required bool showInlineSearch}) {
     final query = _mocks.searchQuery.trim().toLowerCase();
+    final visible = _ble.visibleTags;
     final tags = query.isEmpty
-        ? _ble.tags
-        : _ble.tags
+        ? visible
+        : visible
               .where(
                 (t) =>
                     (t.localName ?? '').toLowerCase().contains(query) ||
                     t.deviceKey.toLowerCase().contains(query),
               )
               .toList(growable: false);
-    final selected = _ble.selectedTag;
-    final mockTags = _mocks.filteredTags;
 
     return ListView(
       key: const ValueKey('tags_view'),
@@ -547,7 +651,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
             controller: _tagsSearchController,
             onChanged: _mocks.setSearchQuery,
             decoration: const InputDecoration(
-              hintText: 'Search your tags...',
+              hintText: 'Search your displays...',
               prefixIcon: Icon(Icons.search, size: 18),
             ),
           ),
@@ -581,164 +685,30 @@ class _StudioShellPageState extends State<StudioShellPage> {
             trailing: ScanningPulseIndicator(active: _ble.isScanning),
             onTap: _ble.isScanning
                 ? () => unawaited(_ble.stopScan())
-                : () => unawaited(_ble.startScan()),
+                : () => unawaited(
+                    _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+                  ),
           ),
         ),
         if (_ble.lastError != null) ...[
           const SizedBox(height: 8),
           Text(
             _ble.lastError!,
-            style: const TextStyle(fontSize: 12, color: Colors.redAccent),
+            style: const TextStyle(
+              fontSize: 12,
+              color: StudioColors.crimsonAccent,
+            ),
           ),
         ],
         const SizedBox(height: 16),
-        if (tags.isNotEmpty) ...[
-          const Text(
-            'Nearby BLE Tags',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: StudioColors.mutedInk,
-            ),
-          ),
-          const SizedBox(height: 8),
-          for (final tag in tags)
-            Builder(
-              builder: (context) {
-                final cached = _ble.cachedConfigFor(tag.deviceKey);
-                final isProbingThis =
-                    _ble.isProbing && _ble.probingDeviceKey == tag.deviceKey;
-                final isSelected = selected?.deviceKey == tag.deviceKey;
-                String subtitle = '${tag.deviceKey} · RSSI ${tag.rssi ?? "?"}';
-                if (isProbingThis) {
-                  subtitle = 'Reading config...';
-                } else if (cached != null && cached.panelWidth > 0) {
-                  final altModes = cached.driveModes
-                      .where(
-                        (m) =>
-                            m.supported &&
-                            m.colorSchemeWire != cached.colorSchemeWire,
-                      )
-                      .map(
-                        (m) => m.name.isNotEmpty
-                            ? m.name
-                            : _schemeLabel(m.colorSchemeWire),
-                      )
-                      .toList(growable: false);
-                  final altSuffix =
-                      altModes.isEmpty ? '' : ' (+${altModes.join(", ")})';
-                  subtitle =
-                      '${cached.panelWidth}×${cached.panelHeight}'
-                      ' · ${_schemeLabel(cached.colorSchemeWire)}'
-                      '$altSuffix'
-                      '${cached.hasCalibration ? " · calibrated" : ""}';
-                }
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Card(
-                    color: isSelected
-                        ? StudioColors.terracottaSoft
-                        : StudioColors.surfaceCard,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(StudioRadii.card),
-                      side: BorderSide(
-                        color: isSelected
-                            ? StudioColors.terracotta
-                            : StudioColors.hairline,
-                      ),
-                    ),
-                    child: ListTile(
-                      leading: _lastSentPreviews[tag.deviceKey] != null
-                          ? ClipRRect(
-                              borderRadius: BorderRadius.circular(6),
-                              child: SizedBox(
-                                width: 48,
-                                height: 36,
-                                child: RawImage(
-                                  image: _lastSentPreviews[tag.deviceKey]!.image,
-                                  fit: BoxFit.cover,
-                                ),
-                              ),
-                            )
-                          : const Icon(
-                              Icons.sell_outlined,
-                              color: StudioColors.terracotta,
-                            ),
-                      title: Text(
-                        tag.localName ?? 'OpenDisplay Tag',
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                      subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
-                      trailing: isSelected
-                          ? const Icon(
-                              Icons.check_circle,
-                              color: StudioColors.terracotta,
-                            )
-                          : null,
-                      onTap: () => _ble.selectTag(tag),
-                    ),
-                  ),
-                );
-              },
-            ),
-          const SizedBox(height: 8),
-        ],
-        const Text(
-          'Virtual Preview Tags',
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-            color: StudioColors.mutedInk,
-          ),
-        ),
-        const SizedBox(height: 8),
-        for (final m in mockTags)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Card(
-              color: _mocks.selectedTagId == m.id && selected == null
-                  ? StudioColors.terracottaSoft
-                  : StudioColors.surfaceCard,
-              child: ListTile(
-                leading: Icon(
-                  Icons.sell_outlined,
-                  color: m.connected
-                      ? StudioColors.terracotta
-                      : StudioColors.mutedInk,
-                ),
-                title: Text(
-                  m.name,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: Text(
-                  '${m.panelLabel} · ${m.width}×${m.height} px · ${m.batteryPct}% Battery · ${m.lastUpdated}',
-                  style: const TextStyle(fontSize: 12),
-                ),
-                trailing: OutlinedButton(
-                  onPressed: () {
-                    _ble.clearSelectedTag();
-                    _mocks.selectTag(m.id);
-                    _intake.setDisplayTarget(
-                      width: m.width,
-                      height: m.height,
-                      colorSchemeWire: m.colorSchemeWire,
-                    );
-                    setState(() => _destination = StudioDestination.studio);
-                  },
-                  child: const Text('Use'),
-                ),
-                onTap: () {
-                  _ble.clearSelectedTag();
-                  _mocks.selectTag(m.id);
-                  _intake.setDisplayTarget(
-                    width: m.width,
-                    height: m.height,
-                    colorSchemeWire: m.colorSchemeWire,
-                  );
-                },
-              ),
-            ),
-          ),
+        if (tags.isEmpty)
+          _buildEmptyDisplaysCard()
+        else
+          for (final tag in tags) ...[
+            _buildDisplayCard(tag),
+            const SizedBox(height: 14),
+          ],
+        _buildIgnoredSection(),
       ],
     );
   }
@@ -1023,25 +993,12 @@ class _StudioShellPageState extends State<StudioShellPage> {
     );
   }
 
-  String _driveModeLabel(frb_ble.BleDriveMode mode) {
-    final name = mode.name.trim();
-    final schemeLabel = _schemeLabel(mode.colorSchemeWire);
-    final base = name.isEmpty
-        ? 'Mode ${mode.modeIndex}'
-        : (name.toLowerCase() == schemeLabel.toLowerCase()
-              ? name
-              : '$name · $schemeLabel');
-    if (mode.supported) return base;
-    return mode.passes > 1
-        ? '$base (${mode.passes}-pass)'
-        : '$base (unsupported)';
-  }
-
   Future<void> _sendToSelectedTag() async {
     final photo = _intake.selectedBytes;
     final tag = _ble.selectedTag;
     if (photo == null || tag == null) return;
 
+    setState(() => _dismissedReportJobId = null);
     final deviceKey = tag.deviceKey;
     final capturedImage = _decodedBlePreview?.clone();
     final capturedPreview = _intake.preview;
@@ -1087,160 +1044,6 @@ class _StudioShellPageState extends State<StudioShellPage> {
     } catch (_) {
       capturedImage?.dispose();
     }
-  }
-
-  Widget _buildIntakeCard({
-    required ({int width, int height, int colorSchemeWire})? target,
-  }) {
-    final items = _intake.items;
-    final selected = _intake.selectedItem;
-    final selectedBle = _ble.selectedTag;
-    final lastSent = selectedBle != null
-        ? _lastSentPreviews[selectedBle.deviceKey]
-        : null;
-    final fallbackTarget = _mocks.selectedTag;
-    final hasPhoto = _intake.selectedBytes != null;
-    final panelWidth = hasPhoto
-        ? (_intake.preview?.width ?? target?.width ?? fallbackTarget.width)
-        : (lastSent?.width ?? target?.width ?? fallbackTarget.width);
-    final panelHeight = hasPhoto
-        ? (_intake.preview?.height ?? target?.height ?? fallbackTarget.height)
-        : (lastSent?.height ?? target?.height ?? fallbackTarget.height);
-    final effectiveScheme = hasPhoto
-        ? (_intake.preview?.colorSchemeWire ??
-              (_colorModeWire == 0xFF
-                  ? (target?.colorSchemeWire ?? fallbackTarget.colorSchemeWire)
-                  : _colorModeWire))
-        : (lastSent?.colorSchemeWire ??
-              (_colorModeWire == 0xFF
-                  ? (target?.colorSchemeWire ?? fallbackTarget.colorSchemeWire)
-                  : _colorModeWire));
-    final isColorPanel = const {1, 2, 3, 4, 7}.contains(effectiveScheme);
-
-    return StudioCardSection(
-      title: 'Photo Studio',
-      trailing: items.isNotEmpty
-          ? TextButton(
-              onPressed: () => unawaited(_intake.clear()),
-              child: const Text('Clear'),
-            )
-          : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          PhysicalEpaperPreview(
-            image: hasPhoto ? _decodedBlePreview : lastSent?.image,
-            panelWidth: panelWidth,
-            panelHeight: panelHeight,
-            colorSchemeWire: effectiveScheme,
-            algorithmLabel: hasPhoto
-                ? _intake.algorithm
-                : (lastSent != null
-                      ? 'Last sent · ${lastSent.algorithm}'
-                      : null),
-            paletteLabel: hasPhoto
-                ? _intake.preview?.paletteId
-                : lastSent?.paletteId,
-            waveform: EpaperRefreshWaveform.forScheme(effectiveScheme, 'full'),
-            isRefreshing: _ble.latestProgress?.stage == 'refreshing',
-            maxHeight: 220,
-            emptyText: hasPhoto
-                ? (_intake.previewBusy
-                      ? 'Decoding & dithering in Rust...'
-                      : 'Preparing preview...')
-                : 'Pick a photo to preview on $panelWidth×$panelHeight e-paper',
-            errorText: hasPhoto ? _intake.previewError : null,
-          ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                onPressed: () => unawaited(_intake.pickSingle()),
-                icon: const Icon(Icons.photo_library_outlined, size: 18),
-                label: const Text('Pick Photo'),
-              ),
-              OutlinedButton.icon(
-                onPressed: () => unawaited(_intake.pickMultiple()),
-                icon: const Icon(Icons.collections_outlined, size: 18),
-                label: const Text('Pick Multiple'),
-              ),
-            ],
-          ),
-          if (_intake.intakeError != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              _intake.intakeError!,
-              style: const TextStyle(fontSize: 12, color: Colors.redAccent),
-            ),
-          ],
-          if (items.length > 1) ...[
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                IconButton(
-                  onPressed: _intake.selectedIndex > 0
-                      ? () => unawaited(
-                          _intake.selectIndex(_intake.selectedIndex - 1),
-                        )
-                      : null,
-                  icon: const Icon(Icons.chevron_left),
-                ),
-                Text(
-                  'Photo ${_intake.selectedIndex + 1} / ${items.length}'
-                  ' (${selected?.source.name ?? ""})',
-                  style: const TextStyle(fontSize: 12),
-                ),
-                IconButton(
-                  onPressed: _intake.selectedIndex + 1 < items.length
-                      ? () => unawaited(
-                          _intake.selectIndex(_intake.selectedIndex + 1),
-                        )
-                      : null,
-                  icon: const Icon(Icons.chevron_right),
-                ),
-              ],
-            ),
-          ],
-          if (hasPhoto) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                ActionChip(
-                  avatar: const Icon(Icons.rotate_right, size: 16),
-                  label: Text('${_intake.rotationDeg}°'),
-                  onPressed: () => unawaited(_intake.rotateClockwise()),
-                ),
-                ChoiceChip(
-                  label: Text(_intake.fitMode),
-                  selected: true,
-                  onSelected: (_) => unawaited(
-                    _intake.setFitMode(
-                      _intake.fitMode == 'cover' ? 'contain' : 'cover',
-                    ),
-                  ),
-                ),
-                if (!isColorPanel)
-                  FilterChip(
-                    label: const Text('Auto contrast'),
-                    selected: _intake.autoContrast,
-                    onSelected: (v) => unawaited(_intake.setAutoContrast(v)),
-                  ),
-                for (final alg in const ['dizzy', 'burkes', 'ordered', 'none'])
-                  ChoiceChip(
-                    label: Text(alg),
-                    selected: _intake.algorithm == alg,
-                    onSelected: (_) => unawaited(_intake.setAlgorithm(alg)),
-                  ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
   }
 
   Widget _buildDeviceListCard() {

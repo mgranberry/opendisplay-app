@@ -79,18 +79,18 @@ void main() {
 
       expect(find.byType(NavigationBar), findsOneWidget);
       expect(find.text('Studio'), findsOneWidget);
-      expect(find.text('Send Photo'), findsOneWidget);
+      expect(find.text('Scan for Displays'), findsOneWidget);
       expect(find.text('Send Test Pattern'), findsNothing);
       expect(find.text('My Tags'), findsOneWidget);
       expect(find.text('Widgets & Mirror'), findsOneWidget);
       expect(find.text('Settings'), findsOneWidget);
 
-      // Navigate to My Tags -> shows mock virtual tags without BLE hardware.
+      // Navigate to My Tags -> virtual preview tags are removed.
       await tester.tap(find.text('My Tags'));
       await tester.pumpAndSettle();
       expect(find.text('Add & Claim New Tag'), findsOneWidget);
-      expect(find.text('Living Room Desk'), findsOneWidget);
-      expect(find.text('Kitchen Fridge Tag'), findsOneWidget);
+      expect(find.text('Living Room Desk'), findsNothing);
+      expect(find.text('Kitchen Fridge Tag'), findsNothing);
 
       // Navigate to Widgets & Mirror -> exercises SegmentedButton and Slider.
       await tester.tap(find.text('Widgets & Mirror'));
@@ -140,8 +140,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField).first, 'Kitchen');
       await tester.pumpAndSettle();
-      expect(find.text('Kitchen Fridge Tag'), findsOneWidget);
+      expect(find.text('Kitchen Fridge Tag'), findsNothing);
       expect(find.text('Living Room Desk'), findsNothing);
+      expect(find.text('Scan for Displays'), findsOneWidget);
 
       await tester.tap(find.text('Settings'));
       await tester.pumpAndSettle();
@@ -207,8 +208,8 @@ void main() {
       expect(find.byType(NavigationRail), findsOneWidget);
       expect(find.text('OpenDisplay Studio'), findsOneWidget);
       expect(find.text('Add / Claim Tag'), findsOneWidget);
-      expect(find.text('Fleet Status (2 Connected)'), findsOneWidget);
-      expect(find.text('Quick Panel Presets'), findsOneWidget);
+      expect(find.text('Fleet Status (0 Connected)'), findsOneWidget);
+      expect(find.text('Quick Panel Presets'), findsNothing);
 
       expect(find.text('Photo Studio'), findsAtLeastNWidgets(1));
       expect(find.text('Widget Studio'), findsOneWidget);

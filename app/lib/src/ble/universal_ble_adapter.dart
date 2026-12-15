@@ -296,6 +296,8 @@ class BleBridgeController extends ChangeNotifier {
   String? _activeUploadDeviceKey;
   bool _uploading = false;
   final Map<String, frb_ble.BleProbedTagConfig> _tagConfigs = {};
+  final Set<String> _claimedDeviceKeys = {};
+  final Set<String> _ignoredDeviceKeys = {};
   bool _probing = false;
   String? _probingDeviceKey;
   BigInt? _probingJobId;
@@ -313,9 +315,24 @@ class BleBridgeController extends ChangeNotifier {
 
   BleAdapterStatus get status => _status;
   List<frb_ble.BleDiscoveredTag> get tags => _tags;
+  List<frb_ble.BleDiscoveredTag> get visibleTags {
+    final visible = _tags
+        .where((tag) => !_ignoredDeviceKeys.contains(tag.deviceKey))
+        .toList();
+    visible.sort((a, b) {
+      final aClaimed = _claimedDeviceKeys.contains(a.deviceKey) ? 0 : 1;
+      final bClaimed = _claimedDeviceKeys.contains(b.deviceKey) ? 0 : 1;
+      return aClaimed.compareTo(bClaimed);
+    });
+    return List.unmodifiable(visible);
+  }
+  List<frb_ble.BleDiscoveredTag> get ignoredTags => List.unmodifiable(
+      _tags.where((tag) => _ignoredDeviceKeys.contains(tag.deviceKey)));
+  bool isClaimed(String deviceKey) => _claimedDeviceKeys.contains(deviceKey);
   frb_ble.BleDiscoveredTag? get selectedTag => _selectedTag;
   bool get isScanning => _status == BleAdapterStatus.scanning;
   bool get isUploading => _uploading;
+  String? get activeUploadDeviceKey => _activeUploadDeviceKey;
   bool get isProbing => _probing;
   String? get probingDeviceKey => _probingDeviceKey;
   frb_ble.BleProbedTagConfig? get selectedTagConfig =>
@@ -426,8 +443,11 @@ class BleBridgeController extends ChangeNotifier {
       );
       if (res.accepted) {
         _tags = List.unmodifiable(frb.bleListDiscoveredTags());
-        if (_selectedTag == null && _tags.isNotEmpty) {
-          _selectedTag = _tags.first;
+        if (_selectedTag == null) {
+          final visible = visibleTags;
+          if (visible.isNotEmpty) {
+            _selectedTag = visible.first;
+          }
         }
         _safeNotify();
       }
@@ -481,21 +501,77 @@ class BleBridgeController extends ChangeNotifier {
     _safeNotify();
   }
 
+  void claimTag(String deviceKey) {
+    if (_disposed) return;
+    _ignoredDeviceKeys.remove(deviceKey);
+    _claimedDeviceKeys.add(deviceKey);
+    if (_selectedTag == null) {
+      for (final tag in _tags) {
+        if (tag.deviceKey == deviceKey) {
+          _selectedTag = tag;
+          break;
+        }
+      }
+    }
+    _safeNotify();
+    if (!_uploading && _tagConfigs[deviceKey] == null) {
+      unawaited(probeTagByKey(deviceKey));
+    }
+  }
+
+  void ignoreTag(String deviceKey) {
+    if (_disposed) return;
+    _claimedDeviceKeys.remove(deviceKey);
+    _ignoredDeviceKeys.add(deviceKey);
+    if (_selectedTag?.deviceKey == deviceKey) {
+      final visible = visibleTags;
+      _selectedTag = visible.isNotEmpty ? visible.first : null;
+      if (_probing && _probingDeviceKey == deviceKey) {
+        unawaited(_cancelInFlightProbe());
+      }
+    }
+    _safeNotify();
+  }
+
+  void restoreIgnoredTag(String deviceKey) {
+    if (_disposed) return;
+    if (!_ignoredDeviceKeys.remove(deviceKey)) return;
+    if (_selectedTag == null) {
+      for (final tag in _tags) {
+        if (tag.deviceKey == deviceKey) {
+          _selectedTag = tag;
+          break;
+        }
+      }
+    }
+    _safeNotify();
+  }
+
   Future<frb_ble.BleProbedTagConfig?> probeSelectedTag({
     bool force = false,
   }) async {
     final tag = _selectedTag;
-    if (_disposed || tag == null || _uploading) return null;
-    if (!force && _tagConfigs[tag.deviceKey] != null) {
-      return _tagConfigs[tag.deviceKey];
+    if (tag == null) return null;
+    return probeTagByKey(tag.deviceKey, force: force);
+  }
+
+  Future<frb_ble.BleProbedTagConfig?> probeTagByKey(
+    String deviceKey, {
+    bool force = false,
+  }) async {
+    if (_disposed || _uploading || _ignoredDeviceKeys.contains(deviceKey)) {
+      return null;
+    }
+    if (!force && _tagConfigs[deviceKey] != null) {
+      return _tagConfigs[deviceKey];
     }
     if (_probing) {
-      if (_probingDeviceKey == tag.deviceKey && _probeFuture != null) {
+      if (_probingDeviceKey == deviceKey && _probeFuture != null) {
         await _probeFuture;
-        return _tagConfigs[tag.deviceKey];
+        return _tagConfigs[deviceKey];
       }
       await _cancelInFlightProbe();
-      if (_disposed || _uploading || _selectedTag?.deviceKey != tag.deviceKey) {
+      if (_disposed || _uploading || _ignoredDeviceKeys.contains(deviceKey)) {
         return null;
       }
     }
@@ -503,29 +579,31 @@ class BleBridgeController extends ChangeNotifier {
     final completer = Completer<void>();
     _probeFuture = completer.future;
     _probing = true;
-    _probingDeviceKey = tag.deviceKey;
-    _lastError = null;
+    _probingDeviceKey = deviceKey;
+    if (_selectedTag?.deviceKey == deviceKey) {
+      _lastError = null;
+    }
     _safeNotify();
 
     try {
       await bind();
       await stopScan();
       await _cmdQueue;
-      if (_disposed || _uploading || _selectedTag?.deviceKey != tag.deviceKey) {
+      if (_disposed || _uploading || _ignoredDeviceKeys.contains(deviceKey)) {
         return null;
       }
 
       final jobId = frb.allocateJobId();
       _probingJobId = jobId;
-      final cfg = await frb.bleProbeTag(jobId: jobId, deviceKey: tag.deviceKey);
+      final cfg = await frb.bleProbeTag(jobId: jobId, deviceKey: deviceKey);
       if (_disposed) return null;
       if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
-        _tagConfigs[tag.deviceKey] = cfg;
+        _tagConfigs[deviceKey] = cfg;
       }
       return cfg;
     } catch (err) {
       if (!_disposed &&
-          _selectedTag?.deviceKey == tag.deviceKey &&
+          _selectedTag?.deviceKey == deviceKey &&
           err.toString() != 'probe cancelled') {
         _lastError = err.toString();
       }
@@ -541,6 +619,27 @@ class BleBridgeController extends ChangeNotifier {
         completer.complete();
       }
       _safeNotify();
+    }
+  }
+
+  Future<void> discoverAndPrefetchConfigs({
+    Duration scanDuration = const Duration(seconds: 5),
+    bool requestPermissions = false,
+  }) async {
+    if (_disposed || _uploading) return;
+    await startScan(requestPermissions: requestPermissions);
+    if (_disposed || _status != BleAdapterStatus.scanning) return;
+
+    await Future<void>.delayed(scanDuration);
+    if (_disposed) return;
+    await stopScan();
+
+    final keys = visibleTags.map((t) => t.deviceKey).toList(growable: false);
+    for (final key in keys) {
+      if (_disposed || _uploading) break;
+      if (_ignoredDeviceKeys.contains(key)) continue;
+      if (_tagConfigs[key] != null) continue;
+      await probeTagByKey(key);
     }
   }
 

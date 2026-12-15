@@ -57,6 +57,7 @@ class PhysicalEpaperPreview extends StatefulWidget {
     this.refreshProgressOverride,
     this.preferFallback = false,
     this.maxHeight = 260,
+    this.showCaption = true,
     this.emptyText = 'Preparing preview...',
     this.errorText,
   });
@@ -74,6 +75,7 @@ class PhysicalEpaperPreview extends StatefulWidget {
   final double? refreshProgressOverride;
   final bool preferFallback;
   final double maxHeight;
+  final bool showCaption;
   final String emptyText;
   final String? errorText;
 
@@ -257,6 +259,7 @@ class _PhysicalEpaperPreviewState extends State<PhysicalEpaperPreview>
         : (_shaderAttempted ? 'Fallback' : 'Paper');
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Center(
@@ -341,38 +344,40 @@ class _PhysicalEpaperPreviewState extends State<PhysicalEpaperPreview>
             ),
           ),
         ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                [
-                  '$w×$h px',
-                  _schemeLabel(widget.colorSchemeWire),
-                  if (widget.algorithmLabel != null) widget.algorithmLabel!,
-                  if (widget.paletteLabel != null) widget.paletteLabel!,
-                  backendLabel,
-                  if (_lastFrameMs != null)
-                    '${_lastFrameMs!.toStringAsFixed(1)}ms',
-                ].join(' · '),
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: StudioColors.mutedInk,
+        if (widget.showCaption) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  [
+                    '$w×$h px',
+                    _schemeLabel(widget.colorSchemeWire),
+                    if (widget.algorithmLabel != null) widget.algorithmLabel!,
+                    if (widget.paletteLabel != null) widget.paletteLabel!,
+                    backendLabel,
+                    if (_lastFrameMs != null)
+                      '${_lastFrameMs!.toStringAsFixed(1)}ms',
+                  ].join(' · '),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: StudioColors.mutedInk,
+                  ),
+                  overflow: TextOverflow.ellipsis,
                 ),
-                overflow: TextOverflow.ellipsis,
               ),
-            ),
-            IconButton(
-              tooltip: 'Replay refresh waveform',
-              visualDensity: VisualDensity.compact,
-              iconSize: 16,
-              onPressed: (img == null || widget.isRefreshing)
-                  ? null
-                  : _replayWaveform,
-              icon: const Icon(Icons.replay_rounded),
-            ),
-          ],
-        ),
+              IconButton(
+                tooltip: 'Replay refresh waveform',
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                onPressed: (img == null || widget.isRefreshing)
+                    ? null
+                    : _replayWaveform,
+                icon: const Icon(Icons.replay_rounded),
+              ),
+            ],
+          ),
+        ],
       ],
     );
   }

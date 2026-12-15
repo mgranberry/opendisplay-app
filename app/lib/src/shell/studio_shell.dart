@@ -46,20 +46,24 @@ class StudioShell extends StatefulWidget {
     required this.onSearchChanged,
     required this.onAddClaimTag,
     required this.onActiveTagTap,
+    this.isScanning = false,
+    this.onScanPressed,
     required this.body,
   });
 
   final StudioDestination destination;
   final ValueChanged<StudioDestination> onDestinationChanged;
-  final String activeTagLabel;
+  final String? activeTagLabel;
   final bool activeTagConnected;
-  final String quickPresetTitle;
-  final String quickPresetSubtitle;
+  final String? quickPresetTitle;
+  final String? quickPresetSubtitle;
   final int connectedFleetCount;
   final String searchQuery;
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onAddClaimTag;
   final VoidCallback onActiveTagTap;
+  final bool isScanning;
+  final VoidCallback? onScanPressed;
   final Widget body;
 
   @override
@@ -90,7 +94,7 @@ class _StudioShellState extends State<StudioShell> {
 
   static String _mobileTitle(StudioDestination dest) {
     return switch (dest) {
-      StudioDestination.studio => 'OpenDisplay Studio',
+      StudioDestination.studio => 'OpenDisplay',
       StudioDestination.tags => 'My Tags',
       StudioDestination.widgets || StudioDestination.mirror => 'Widgets & Mirror',
       StudioDestination.presets => 'Presets & Profiles',
@@ -196,17 +200,26 @@ class _StudioShellState extends State<StudioShell> {
           style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
         ),
         actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 160),
-              child: ActiveTagContextPill(
-                label: widget.activeTagLabel,
-                connected: widget.activeTagConnected,
-                onTap: widget.onActiveTagTap,
+          if (widget.onScanPressed != null)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: IconButton(
+                tooltip: widget.isScanning
+                    ? 'Stop scanning'
+                    : 'Scan for displays',
+                onPressed: widget.onScanPressed,
+                icon: widget.isScanning
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: StudioColors.terracotta,
+                        ),
+                      )
+                    : const Icon(Icons.radar_rounded),
               ),
             ),
-          ),
         ],
         bottom: const PreferredSize(
           preferredSize: Size.fromHeight(1),
@@ -265,7 +278,9 @@ class _StudioShellState extends State<StudioShell> {
                   trailing: Expanded(
                     child: LayoutBuilder(
                       builder: (context, railConstraints) {
-                        if (railConstraints.maxHeight < 110) {
+                        if (railConstraints.maxHeight < 110 ||
+                            widget.quickPresetTitle == null ||
+                            widget.quickPresetSubtitle == null) {
                           return const SizedBox.shrink();
                         }
                         return Align(
@@ -273,8 +288,8 @@ class _StudioShellState extends State<StudioShell> {
                           child: Padding(
                             padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
                             child: _QuickPanelPresetsCard(
-                              title: widget.quickPresetTitle,
-                              subtitle: widget.quickPresetSubtitle,
+                              title: widget.quickPresetTitle!,
+                              subtitle: widget.quickPresetSubtitle!,
                               onTap: widget.onActiveTagTap,
                             ),
                           ),
@@ -342,11 +357,13 @@ class _StudioShellState extends State<StudioShell> {
             flex: 3,
             child: Align(
               alignment: Alignment.centerLeft,
-              child: ActiveTagContextPill(
-                label: widget.activeTagLabel,
-                connected: widget.activeTagConnected,
-                onTap: widget.onActiveTagTap,
-              ),
+              child: widget.activeTagLabel == null
+                  ? const SizedBox.shrink()
+                  : ActiveTagContextPill(
+                      label: widget.activeTagLabel!,
+                      connected: widget.activeTagConnected,
+                      onTap: widget.onActiveTagTap,
+                    ),
             ),
           ),
           const SizedBox(width: 10),
