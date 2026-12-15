@@ -137,6 +137,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
 
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
+    unawaited(_ble.loadRememberedDevices());
     final autoDiscover =
         widget.autoDiscoverOnBoot ??
         (widget.bleController == null && widget.bridge == null);
@@ -420,6 +421,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
       tag: tag,
       isSelected: isSelected,
       isClaimed: _ble.isClaimed(tag.deviceKey),
+      isHeard: _ble.isHeard(tag.deviceKey),
       isProbing: isProbingThis,
       isUploadingThis: isUploadingThis,
       anyUploading: _ble.isUploading,

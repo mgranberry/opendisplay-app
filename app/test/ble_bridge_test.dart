@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
@@ -423,6 +424,82 @@ void main() {
 
       controller.dispose();
       await driver.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  test(
+    'BleBridgeController keeps unheard remembered devices across rescans and restores persisted state',
+    () async {
+      final store = MemoryRememberedDeviceStore();
+      final driver1 = _FakeBlePlatformDriver();
+      final c1 = BleBridgeController(
+        driver: driver1,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath!),
+        store: store,
+      );
+      driver1.nextStatus = BleAdapterStatus.ready;
+      await c1.startScan();
+      driver1.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:31',
+          localName: 'Sleeping-Tag',
+          serviceUuids16: [0x2446],
+          rssi: -60,
+        ),
+      );
+      driver1.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:32',
+          localName: 'Ignored-Tag',
+          serviceUuids16: [0x2446],
+          rssi: -70,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(c1.isHeard('AA:BB:CC:DD:EE:31'), isTrue);
+      c1.claimTag('AA:BB:CC:DD:EE:31');
+      c1.ignoreTag('AA:BB:CC:DD:EE:32');
+
+      // Second scan: Sleeping-Tag does not advertise, yet remains in visibleTags with isHeard == false.
+      await c1.startScan();
+      expect(c1.visibleTags.map((t) => t.deviceKey), ['AA:BB:CC:DD:EE:31']);
+      expect(c1.isHeard('AA:BB:CC:DD:EE:31'), isFalse);
+
+      // If Sleeping-Tag advertises again, isHeard flips back to true.
+      driver1.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:31',
+          localName: 'Sleeping-Tag',
+          serviceUuids16: [0x2446],
+          rssi: -55,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(c1.isHeard('AA:BB:CC:DD:EE:31'), isTrue);
+
+      c1.dispose();
+      await driver1.dispose();
+
+      // Fresh controller loads remembered, claimed, and ignored devices from store.
+      final driver2 = _FakeBlePlatformDriver();
+      final c2 = BleBridgeController(
+        driver: driver2,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath),
+        store: store,
+      );
+      await c2.loadRememberedDevices();
+      expect(c2.visibleTags.map((t) => t.deviceKey), ['AA:BB:CC:DD:EE:31']);
+      expect(c2.ignoredTags.map((t) => t.deviceKey), ['AA:BB:CC:DD:EE:32']);
+      expect(c2.isClaimed('AA:BB:CC:DD:EE:31'), isTrue);
+      expect(c2.isHeard('AA:BB:CC:DD:EE:31'), isFalse);
+
+      c2.dispose();
+      await driver2.dispose();
     },
     skip: libPath == null
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'

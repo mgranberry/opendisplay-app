@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
@@ -7,6 +8,7 @@ import 'package:universal_ble/universal_ble.dart' as uble;
 import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import 'remembered_device_store.dart';
 
 /// Typed adapter states returned to `OD-43` and Studio UI callers.
 enum BleAdapterStatus {
@@ -278,19 +280,25 @@ class BleBridgeController extends ChangeNotifier {
     required BlePlatformDriver driver,
     this.simulated = false,
     this.externalLibrary,
+    RememberedDeviceStore? store,
     // ignore: prefer_initializing_formals
-  }) : _driver = driver;
+  }) : _driver = driver,
+       _store = store ?? (simulated ? null : MethodChannelRememberedDeviceStore());
 
   final BlePlatformDriver _driver;
   final bool simulated;
   final ExternalLibrary? externalLibrary;
+  final RememberedDeviceStore? _store;
 
   bool _disposed = false;
   bool _bound = false;
+  bool _rememberedLoaded = false;
   int _lifecycleEpoch = 0;
   BleAdapterStatus _status = BleAdapterStatus.ready;
   BigInt? _scanGeneration;
   List<frb_ble.BleDiscoveredTag> _tags = const [];
+  final Map<String, frb_ble.BleDiscoveredTag> _rememberedTags = {};
+  final Set<String> _heardInCurrentScan = {};
   frb_ble.BleDiscoveredTag? _selectedTag;
   BigInt? _activeJobId;
   String? _activeUploadDeviceKey;
@@ -329,6 +337,7 @@ class BleBridgeController extends ChangeNotifier {
   List<frb_ble.BleDiscoveredTag> get ignoredTags => List.unmodifiable(
       _tags.where((tag) => _ignoredDeviceKeys.contains(tag.deviceKey)));
   bool isClaimed(String deviceKey) => _claimedDeviceKeys.contains(deviceKey);
+  bool isHeard(String deviceKey) => _heardInCurrentScan.contains(deviceKey);
   frb_ble.BleDiscoveredTag? get selectedTag => _selectedTag;
   bool get isScanning => _status == BleAdapterStatus.scanning;
   bool get isUploading => _uploading;
@@ -386,6 +395,7 @@ class BleBridgeController extends ChangeNotifier {
         final rustCached = frb.bleGetCachedTagConfig(deviceKey: deviceKey);
         if (rustCached != null && rustCached.panelWidth > 0) {
           _tagConfigs[deviceKey] = rustCached;
+          _persistRememberedDevices();
         } else {
           final prev = _tagConfigs[deviceKey];
           _tagConfigs[deviceKey] = frb_ble.BleProbedTagConfig(
@@ -397,6 +407,7 @@ class BleBridgeController extends ChangeNotifier {
             hasCalibration: prev?.hasCalibration ?? false,
             driveModes: prev?.driveModes ?? const [],
           );
+          _persistRememberedDevices();
         }
       }
       _safeNotify();
@@ -421,9 +432,13 @@ class BleBridgeController extends ChangeNotifier {
     await stopScan();
     if (_disposed) return BleAdapterStatus.error;
 
+    await loadRememberedDevices();
+    if (_disposed) return BleAdapterStatus.error;
+
     final scanGen = frb.bleScanStart();
     _scanGeneration = scanGen;
-    _tags = const [];
+    _heardInCurrentScan.clear();
+    _tags = List.unmodifiable(_rememberedTags.values);
     _status = BleAdapterStatus.scanning;
     _lastError = null;
     _safeNotify();
@@ -442,13 +457,24 @@ class BleBridgeController extends ChangeNotifier {
         ),
       );
       if (res.accepted) {
-        _tags = List.unmodifiable(frb.bleListDiscoveredTags());
-        if (_selectedTag == null) {
+        final liveTags = frb.bleListDiscoveredTags();
+        for (final tag in liveTags) {
+          _rememberedTags[tag.deviceKey] = tag;
+          _heardInCurrentScan.add(tag.deviceKey);
+        }
+        _tags = List.unmodifiable(_rememberedTags.values);
+        if (_selectedTag != null) {
+          final updated = _rememberedTags[_selectedTag!.deviceKey];
+          if (updated != null) {
+            _selectedTag = updated;
+          }
+        } else {
           final visible = visibleTags;
           if (visible.isNotEmpty) {
             _selectedTag = visible.first;
           }
         }
+        _persistRememberedDevices();
         _safeNotify();
       }
     });
@@ -501,6 +527,140 @@ class BleBridgeController extends ChangeNotifier {
     _safeNotify();
   }
 
+  Future<void> loadRememberedDevices() async {
+    if (_disposed || _rememberedLoaded) return;
+    _rememberedLoaded = true;
+    final store = _store;
+    if (store == null) return;
+    final raw = await store.loadJson();
+    if (_disposed || raw == null || raw.isEmpty) return;
+
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+
+      final claimed = decoded['claimed'];
+      if (claimed is List) {
+        for (final key in claimed) {
+          if (key is String && key.isNotEmpty) {
+            _claimedDeviceKeys.add(key);
+          }
+        }
+      }
+
+      final ignored = decoded['ignored'];
+      if (ignored is List) {
+        for (final key in ignored) {
+          if (key is String && key.isNotEmpty) {
+            _ignoredDeviceKeys.add(key);
+          }
+        }
+      }
+
+      final devices = decoded['devices'];
+      if (devices is List) {
+        for (final item in devices) {
+          if (item is! Map<String, dynamic>) continue;
+          final key = item['deviceKey'] as String?;
+          if (key == null || key.isEmpty) continue;
+          _rememberedTags.putIfAbsent(
+            key,
+            () => frb_ble.BleDiscoveredTag(
+              deviceKey: key,
+              scanGeneration: BigInt.zero,
+              localName: item['localName'] as String?,
+              rssi: null,
+              hasMsd: item['hasMsd'] as bool? ?? false,
+              batteryMv: (item['batteryMv'] as num?)?.toInt(),
+              temperatureC: (item['temperatureC'] as num?)?.toInt(),
+            ),
+          );
+          final cfgJson = item['config'];
+          if (cfgJson is Map<String, dynamic> && !_tagConfigs.containsKey(key)) {
+            final pw = (cfgJson['panelWidth'] as num?)?.toInt() ?? 0;
+            final ph = (cfgJson['panelHeight'] as num?)?.toInt() ?? 0;
+            if (pw > 0 && ph > 0) {
+              final modesJson = cfgJson['driveModes'];
+              final modes = <frb_ble.BleDriveMode>[];
+              if (modesJson is List) {
+                for (final m in modesJson) {
+                  if (m is! Map<String, dynamic>) continue;
+                  modes.add(
+                    frb_ble.BleDriveMode(
+                      modeIndex: (m['modeIndex'] as num?)?.toInt() ?? 0,
+                      colorSchemeWire: (m['colorSchemeWire'] as num?)?.toInt() ?? 0,
+                      passes: (m['passes'] as num?)?.toInt() ?? 1,
+                      supported: m['supported'] as bool? ?? true,
+                      name: m['name'] as String? ?? '',
+                    ),
+                  );
+                }
+              }
+              _tagConfigs[key] = frb_ble.BleProbedTagConfig(
+                deviceKey: key,
+                configReadOk: cfgJson['configReadOk'] as bool? ?? true,
+                panelWidth: pw,
+                panelHeight: ph,
+                colorSchemeWire: (cfgJson['colorSchemeWire'] as num?)?.toInt() ?? 0,
+                hasCalibration: cfgJson['hasCalibration'] as bool? ?? false,
+                driveModes: List.unmodifiable(modes),
+              );
+            }
+          }
+        }
+      }
+
+      _tags = List.unmodifiable(_rememberedTags.values);
+      if (_selectedTag == null) {
+        final visible = visibleTags;
+        if (visible.isNotEmpty) {
+          _selectedTag = visible.first;
+        }
+      }
+      _safeNotify();
+    } catch (_) {
+      // Ignore corrupt persisted cache.
+    }
+  }
+
+  void _persistRememberedDevices() {
+    final store = _store;
+    if (_disposed || store == null) return;
+    final payload = <String, dynamic>{
+      'claimed': _claimedDeviceKeys.toList(growable: false),
+      'ignored': _ignoredDeviceKeys.toList(growable: false),
+      'devices': [
+        for (final tag in _rememberedTags.values)
+          <String, dynamic>{
+            'deviceKey': tag.deviceKey,
+            'localName': tag.localName,
+            'hasMsd': tag.hasMsd,
+            'batteryMv': tag.batteryMv,
+            'temperatureC': tag.temperatureC,
+            if (_tagConfigs[tag.deviceKey] != null)
+              'config': <String, dynamic>{
+                'configReadOk': _tagConfigs[tag.deviceKey]!.configReadOk,
+                'panelWidth': _tagConfigs[tag.deviceKey]!.panelWidth,
+                'panelHeight': _tagConfigs[tag.deviceKey]!.panelHeight,
+                'colorSchemeWire': _tagConfigs[tag.deviceKey]!.colorSchemeWire,
+                'hasCalibration': _tagConfigs[tag.deviceKey]!.hasCalibration,
+                'driveModes': [
+                  for (final m in _tagConfigs[tag.deviceKey]!.driveModes)
+                    <String, dynamic>{
+                      'modeIndex': m.modeIndex,
+                      'colorSchemeWire': m.colorSchemeWire,
+                      'passes': m.passes,
+                      'supported': m.supported,
+                      'name': m.name,
+                    },
+                ],
+              },
+          },
+      ],
+    };
+    unawaited(store.saveJson(jsonEncode(payload)));
+  }
+
   void claimTag(String deviceKey) {
     if (_disposed) return;
     _ignoredDeviceKeys.remove(deviceKey);
@@ -513,6 +673,7 @@ class BleBridgeController extends ChangeNotifier {
         }
       }
     }
+    _persistRememberedDevices();
     _safeNotify();
     if (!_uploading && _tagConfigs[deviceKey] == null) {
       unawaited(probeTagByKey(deviceKey));
@@ -530,6 +691,7 @@ class BleBridgeController extends ChangeNotifier {
         unawaited(_cancelInFlightProbe());
       }
     }
+    _persistRememberedDevices();
     _safeNotify();
   }
 
@@ -544,6 +706,7 @@ class BleBridgeController extends ChangeNotifier {
         }
       }
     }
+    _persistRememberedDevices();
     _safeNotify();
   }
 
@@ -599,6 +762,7 @@ class BleBridgeController extends ChangeNotifier {
       if (_disposed) return null;
       if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
         _tagConfigs[deviceKey] = cfg;
+        _persistRememberedDevices();
       }
       return cfg;
     } catch (err) {
@@ -627,6 +791,8 @@ class BleBridgeController extends ChangeNotifier {
     bool requestPermissions = false,
   }) async {
     if (_disposed || _uploading) return;
+    await loadRememberedDevices();
+    if (_disposed || _uploading) return;
     await startScan(requestPermissions: requestPermissions);
     if (_disposed || _status != BleAdapterStatus.scanning) return;
 
@@ -638,6 +804,7 @@ class BleBridgeController extends ChangeNotifier {
     for (final key in keys) {
       if (_disposed || _uploading) break;
       if (_ignoredDeviceKeys.contains(key)) continue;
+      if (!_heardInCurrentScan.contains(key)) continue;
       if (_tagConfigs[key] != null) continue;
       await probeTagByKey(key);
     }

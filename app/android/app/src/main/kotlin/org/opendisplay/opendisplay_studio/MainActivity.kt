@@ -22,6 +22,9 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val INTAKE_METHOD_CHANNEL = "org.opendisplay.studio/image_intake"
         private const val INTAKE_EVENT_CHANNEL = "org.opendisplay.studio/image_intake_events"
+        private const val DEVICE_STORE_CHANNEL = "org.opendisplay.studio/device_store"
+        private const val DEVICE_STORE_PREFS = "opendisplay_studio_devices"
+        private const val DEVICE_STORE_KEY = "state_json"
         private const val REQ_PICK_SINGLE = 4101
         private const val REQ_PICK_MULTIPLE = 4102
         private const val MAX_IMAGE_BYTES = 32L * 1024L * 1024L
@@ -115,6 +118,20 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_STORE_CHANNEL)
+            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                val prefs = getSharedPreferences(DEVICE_STORE_PREFS, MODE_PRIVATE)
+                when (call.method) {
+                    "load" -> result.success(prefs.getString(DEVICE_STORE_KEY, null))
+                    "save" -> {
+                        val json = call.argument<String>("json")
+                        prefs.edit().putString(DEVICE_STORE_KEY, json).apply()
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }

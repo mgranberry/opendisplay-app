@@ -21,6 +21,7 @@ class DisplayStudioCard extends StatefulWidget {
     required this.tag,
     required this.isSelected,
     required this.isClaimed,
+    this.isHeard = true,
     required this.isProbing,
     required this.isUploadingThis,
     required this.anyUploading,
@@ -59,6 +60,7 @@ class DisplayStudioCard extends StatefulWidget {
   final frb_ble.BleDiscoveredTag tag;
   final bool isSelected;
   final bool isClaimed;
+  final bool isHeard;
   final bool isProbing;
   final bool isUploadingThis;
   final bool anyUploading;
@@ -331,9 +333,9 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
         ],
       );
     } else {
-      subtitleWidget = const Text(
-        'Nearby display',
-        style: TextStyle(fontSize: 12, color: StudioColors.mutedInk),
+      subtitleWidget = Text(
+        widget.isHeard ? 'Nearby display' : 'Remembered · not heard yet',
+        style: const TextStyle(fontSize: 12, color: StudioColors.mutedInk),
       );
     }
 
@@ -396,15 +398,19 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                         vertical: 2,
                       ),
                       decoration: BoxDecoration(
-                        color: StudioColors.terracottaSoft,
+                        color: widget.isHeard
+                            ? StudioColors.terracottaSoft
+                            : StudioColors.pillSurface,
                         borderRadius: BorderRadius.circular(StudioRadii.pill),
                       ),
-                      child: const Text(
-                        'Discovered',
+                      child: Text(
+                        widget.isHeard ? 'Discovered' : 'Sleeping',
                         style: TextStyle(
                           fontSize: 10.5,
                           fontWeight: FontWeight.w600,
-                          color: StudioColors.terracotta,
+                          color: widget.isHeard
+                              ? StudioColors.terracotta
+                              : StudioColors.mutedInk,
                         ),
                       ),
                     ),
@@ -416,7 +422,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
           ),
         ),
         const SizedBox(width: 8),
-        _SignalBars(rssi: tag.rssi),
+        _SignalBars(rssi: widget.isHeard ? tag.rssi : null),
       ],
     );
   }
