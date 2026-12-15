@@ -527,6 +527,8 @@ pub fn lan_run_upload_session(
         .map_err(|e| format!("invalid frame dimensions: {e:?}"))? as u64;
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.expected_total_bytes = raw_bytes;
+        hub.reset_wire_payload_for_start();
         hub.emit_progress("uploading", 0.45, 0, raw_bytes);
     }
 
@@ -582,7 +584,7 @@ pub fn lan_run_upload_session(
             } else {
                 "error"
             };
-            hub.emit_terminal_progress(stage, 0, raw_bytes);
+            hub.emit_terminal_progress(stage, raw_bytes);
             return Err(format!("LAN upload failed: {e:?}"));
         }
         Err(e) => {
@@ -592,14 +594,14 @@ pub fn lan_run_upload_session(
             } else {
                 "error"
             };
-            hub.emit_terminal_progress(stage, 0, raw_bytes);
+            hub.emit_terminal_progress(stage, raw_bytes);
             return Err(e);
         }
     };
 
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.emit_terminal_progress("completed", raw_bytes, raw_bytes);
+        hub.emit_terminal_progress("completed", raw_bytes);
     }
     let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(BleSessionReport {
@@ -683,19 +685,45 @@ mod tests {
     }
 
     #[test]
-    fn wire_data_header_len_matches_protocol() {
+    fn wire_data_header_len_and_write_start_ops_match_protocol() {
+        use od_proto::generated::wire_constants as wire;
         assert_eq!(
-            crate::ble::wire_data_header_len(
-                od_proto::generated::wire_constants::CMD_PIPE_WRITE_DATA
-            ),
+            crate::ble::wire_data_header_len(wire::CMD_PIPE_WRITE_DATA),
             3
         );
         assert_eq!(
-            crate::ble::wire_data_header_len(
-                od_proto::generated::wire_constants::CMD_DIRECT_WRITE_DATA
-            ),
+            crate::ble::wire_data_header_len(wire::CMD_DIRECT_WRITE_DATA),
             2
         );
+        assert!(crate::ble::is_write_start_op(wire::CMD_DIRECT_WRITE_START));
+        assert!(crate::ble::is_write_start_op(wire::CMD_PARTIAL_WRITE_START));
+        assert!(crate::ble::is_write_start_op(wire::CMD_PIPE_WRITE_START));
+        assert!(crate::ble::is_write_start_op(wire::CMD_DRIVE_WRITE_START));
+        assert!(!crate::ble::is_write_start_op(wire::CMD_PIPE_WRITE_DATA));
+    }
+
+    #[test]
+    fn terminal_progress_uses_post_compression_total_and_clamps_bytes_sent() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let mut hub = crate::ble::BridgeHub::default();
+        hub.progress_sink = Some(Box::new(move |ev| {
+            captured.lock().unwrap().push(ev);
+        }));
+        hub.expected_total_bytes = 1_234;
+        hub.reset_wire_payload_for_start();
+        hub.emit_terminal_progress("cancelled", 48_000);
+        hub.emit_terminal_progress("completed", 48_000);
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].stage, "cancelled");
+        assert_eq!(recorded[0].total_bytes, 1_234);
+        assert!(recorded[0].bytes_sent <= recorded[0].total_bytes);
+        assert_eq!(recorded[1].stage, "completed");
+        assert_eq!(recorded[1].bytes_sent, 1_234);
+        assert_eq!(recorded[1].total_bytes, 1_234);
+        assert!((recorded[1].fraction - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]

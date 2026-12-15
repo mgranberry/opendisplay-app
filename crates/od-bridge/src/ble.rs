@@ -319,9 +319,9 @@ pub(crate) struct BridgeHub {
     active_session_id: u64,
     session_active: bool,
     command_sink: Option<Box<dyn Fn(BleBridgeCommand) + Send + Sync>>,
-    progress_sink: Option<Box<dyn Fn(BleProgressEvent) + Send + Sync>>,
+    pub(crate) progress_sink: Option<Box<dyn Fn(BleProgressEvent) + Send + Sync>>,
     pub(crate) active_job_id: u64,
-    expected_total_bytes: u64,
+    pub(crate) expected_total_bytes: u64,
     wire_payload_bytes_sent: u64,
     last_progress_emit_ms: u64,
     last_progress_fraction: f64,
@@ -344,19 +344,24 @@ impl BridgeHub {
         self.wire_payload_bytes_sent = 0;
     }
 
-    /// Emits a terminal progress event (`"completed"`, `"cancelled"`, `"error"`).
-    pub(crate) fn emit_terminal_progress(
-        &mut self,
-        stage: &str,
-        bytes_sent: u64,
-        total_bytes: u64,
-    ) {
-        let fraction = if stage == "completed" {
-            1.0
+    /// Emits a terminal progress event (`"completed"`, `"cancelled"`, `"error"`)
+    /// using post-compression `expected_total_bytes` when known (falling back to
+    /// `fallback_total`), preserving `bytes_sent <= total_bytes`.
+    pub(crate) fn emit_terminal_progress(&mut self, stage: &str, fallback_total: u64) {
+        let total = if self.expected_total_bytes > 0 {
+            self.expected_total_bytes
         } else {
-            self.last_progress_fraction.clamp(0.0, 1.0)
+            fallback_total
         };
-        self.emit_progress(stage, fraction, bytes_sent, total_bytes);
+        let (fraction, bytes_sent) = if stage == "completed" {
+            (1.0, total)
+        } else {
+            (
+                self.last_progress_fraction.clamp(0.0, 1.0),
+                self.wire_payload_bytes_sent.min(total),
+            )
+        };
+        self.emit_progress(stage, fraction, bytes_sent, total);
     }
 
     fn alloc_conn_id(&mut self) -> u64 {
@@ -870,12 +875,13 @@ impl AsyncTransport for BridgedBleTransport {
                     let elapsed_us = hub.elapsed_us();
                     let conn_id = handle.0;
                     let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
-                    if op == wire::CMD_PIPE_WRITE_START && frame.len() >= 4 {
+                    if is_write_start_op(op) {
                         hub.reset_wire_payload_for_start();
+                    }
+                    if op == wire::CMD_PIPE_WRITE_START && frame.len() >= 4 {
                         hub.actually_compressed =
                             (frame[3] & (wire::PIPE_FLAG_COMPRESSED as u8)) != 0;
                     } else if op == wire::CMD_DIRECT_WRITE_START {
-                        hub.reset_wire_payload_for_start();
                         hub.actually_compressed = frame.len() >= 6;
                     }
                     let is_image_data =
@@ -1549,6 +1555,16 @@ async fn disconnect_active_connection(
     }
 }
 
+pub(crate) fn is_write_start_op(op: u32) -> bool {
+    matches!(
+        op,
+        wire::CMD_DIRECT_WRITE_START
+            | wire::CMD_PARTIAL_WRITE_START
+            | wire::CMD_PIPE_WRITE_START
+            | wire::CMD_DRIVE_WRITE_START
+    )
+}
+
 pub(crate) fn wire_data_header_len(op: u32) -> usize {
     match op {
         // Pipe data frame: [0x00, CMD_PIPE_WRITE_DATA (0x81), seq, payload...]
@@ -2007,7 +2023,7 @@ pub async fn ble_run_upload_session(
         Ok(out) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_terminal_progress("completed", metrics.encoded_bytes as u64, raw_bytes);
+                hub.emit_terminal_progress("completed", raw_bytes);
             }
             Ok(BleSessionReport {
                 job_id: req.job_id,
@@ -2036,7 +2052,7 @@ pub async fn ble_run_upload_session(
         Err(UpdateError::Cancelled) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_terminal_progress("cancelled", metrics.encoded_bytes as u64, raw_bytes);
+                hub.emit_terminal_progress("cancelled", raw_bytes);
             }
             Ok(cancelled_ble_report(
                 &req,
@@ -2051,7 +2067,7 @@ pub async fn ble_run_upload_session(
         Err(err) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_terminal_progress("error", metrics.encoded_bytes as u64, raw_bytes);
+                hub.emit_terminal_progress("error", raw_bytes);
             }
             Ok(BleSessionReport {
                 job_id: req.job_id,

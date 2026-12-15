@@ -472,7 +472,9 @@ class BleBridgeController extends ChangeNotifier {
               configReadOk: true,
               panelWidth: ev.panelWidth,
               panelHeight: ev.panelHeight,
-              colorSchemeWire: ev.colorSchemeWire,
+              colorSchemeWire: (prev != null && prev.panelWidth > 0)
+                  ? prev.colorSchemeWire
+                  : ev.colorSchemeWire,
               hasCalibration: prev?.hasCalibration ?? false,
               driveModes: prev?.driveModes ?? const [],
               friendlyName: prev?.friendlyName,
@@ -1231,7 +1233,9 @@ class BleBridgeController extends ChangeNotifier {
               configReadOk: report.configReadOk,
               panelWidth: report.panelWidth,
               panelHeight: report.panelHeight,
-              colorSchemeWire: report.colorSchemeWire,
+              colorSchemeWire: (prev != null && prev.panelWidth > 0)
+                  ? prev.colorSchemeWire
+                  : report.colorSchemeWire,
               hasCalibration: prev?.hasCalibration ?? false,
               driveModes: prev?.driveModes ?? const [],
               friendlyName: prev?.friendlyName,
