@@ -6,7 +6,6 @@ use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{Input, Output, Pull};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
-use embassy_nrf::nvmc::Nvmc;
 use embassy_nrf::peripherals::{RNG, SPI3};
 use embassy_nrf::saadc::{
     ChannelConfig, Config as SaadcConfig, Gain, Reference, Resolution, Saadc,
@@ -109,6 +108,8 @@ async fn board_monitor_task(
     let mut button_count = app::TELEMETRY.snapshot().loop_counter;
 
     loop {
+        Timer::after(TELEMETRY_SAMPLE_INTERVAL).await;
+
         let usb_vbus = od_nrf::power::usb_vbus_present();
         let pin_mv =
             od_nrf::adc::read_pin_mv_with_enable(&mut saadc, &mut batt_en, batt_inverted).await;
@@ -135,8 +136,6 @@ async fn board_monitor_task(
         if app::TELEMETRY.take_power_off_requested() || timed_out {
             sleep_with_button_wake(&mut rail, active_low, &wake);
         }
-
-        Timer::after(TELEMETRY_SAMPLE_INTERVAL).await;
     }
 }
 
@@ -161,13 +160,32 @@ async fn main(spawner: Spawner) {
         irq.set_priority(Priority::P3);
     }
 
-    let nvmc = Nvmc::new(p.NVMC);
+    // Start MPSL with 1 timeslot session before flash boot so nrf_mpsl::Flash
+    // can safely schedule erases and writes without stalling BLE radio events.
+    let mpsl_p =
+        mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
+    let clock = mpsl::raw::mpsl_clock_lfclk_cfg_t {
+        source: mpsl::raw::MPSL_CLOCK_LF_SRC_RC as u8,
+        rc_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_CTIV as u8,
+        rc_temp_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_TEMP_CTIV as u8,
+        accuracy_ppm: mpsl::raw::MPSL_DEFAULT_CLOCK_ACCURACY_PPM as u16,
+        skip_wait_lfclk_started: mpsl::raw::MPSL_DEFAULT_SKIP_WAIT_LFCLK_STARTED != 0,
+    };
+    static MPSL_SESSION_MEM: StaticCell<mpsl::SessionMem<1>> = StaticCell::new();
+    let session_mem = MPSL_SESSION_MEM.init(mpsl::SessionMem::new());
+    static MPSL: StaticCell<mpsl::MultiprotocolServiceLayer> = StaticCell::new();
+    let mpsl = MPSL.init(
+        mpsl::MultiprotocolServiceLayer::with_timeslots(mpsl_p, Irqs, clock, session_mem).unwrap(),
+    );
+    spawner.spawn(mpsl_task(mpsl).unwrap());
+
+    let mpsl_flash = mpsl::Flash::take(mpsl, p.NVMC);
     let flash_region = NrfFlashRegion::new(
-        nvmc,
+        mpsl_flash,
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
-    let boot_cfg = app::boot_config(flash_region);
+    let mut boot_cfg = app::boot_config_async(flash_region).await;
     let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
@@ -201,6 +219,7 @@ async fn main(spawner: Spawner) {
         };
         spawner.spawn(button_task(Input::new(pin, pull), id as u8, inverted).unwrap());
     }
+    boot_cfg.set_has_wake_source(wake.iter().any(Option::is_some));
 
     // Firmware_Unified od_display_pin_init: select boost, cold-cycle once, settle.
     let _boost_select = od_nrf::power::park_pin_low(p.P0_13);
@@ -231,32 +250,25 @@ async fn main(spawner: Spawner) {
     let epd_stage = EPD_STAGE.init([0u8; WRITE_STAGE_LEN]);
 
     // SAADC battery divider sense (P0.02 / AIN0, enable = P0.05).
+    // Take the first battery and temperature reading before starting BLE so
+    // TELEMETRY.is_safe_for_write() guards any flash/display write from the very first connection.
     let mut saadc_cfg = SaadcConfig::default();
     saadc_cfg.resolution = Resolution::_12bit;
     let mut ch_cfg = ChannelConfig::single_ended(p.P0_02);
     ch_cfg.gain = Gain::Gain1_6;
     ch_cfg.reference = Reference::Internal;
-    let saadc = Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]);
+    let mut saadc = Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]);
     let batt_inverted = power_cfg.battery_sense_enable_inverted();
-    let batt_en = if batt_inverted {
+    let mut batt_en = if batt_inverted {
         od_nrf::power::park_pin_high(p.P0_05)
     } else {
         od_nrf::power::park_pin_low(p.P0_05)
     };
-
-    // Start MPSL (using internal RC LFCLK for boards without a 32.768 kHz crystal).
-    let mpsl_p =
-        mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
-    let clock = mpsl::raw::mpsl_clock_lfclk_cfg_t {
-        source: mpsl::raw::MPSL_CLOCK_LF_SRC_RC as u8,
-        rc_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_CTIV as u8,
-        rc_temp_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_TEMP_CTIV as u8,
-        accuracy_ppm: mpsl::raw::MPSL_DEFAULT_CLOCK_ACCURACY_PPM as u16,
-        skip_wait_lfclk_started: mpsl::raw::MPSL_DEFAULT_SKIP_WAIT_LFCLK_STARTED != 0,
-    };
-    static MPSL: StaticCell<mpsl::MultiprotocolServiceLayer> = StaticCell::new();
-    let mpsl = MPSL.init(mpsl::MultiprotocolServiceLayer::new(mpsl_p, Irqs, clock).unwrap());
-    spawner.spawn(mpsl_task(mpsl).unwrap());
+    let initial_usb = od_nrf::power::usb_vbus_present();
+    let initial_pin_mv =
+        od_nrf::adc::read_pin_mv_with_enable(&mut saadc, &mut batt_en, batt_inverted).await;
+    app::TELEMETRY.update_power_from_nordic_adc_mv(initial_pin_mv, initial_usb);
+    app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
 
     let sdc_p = sdc::Peripherals::new(
         p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
@@ -266,7 +278,14 @@ async fn main(spawner: Spawner) {
     let rng = RNG_CELL.init(rng::Rng::new(p.RNG, Irqs));
     static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
     let sdc_mem = SDC_MEM.init(sdc::Mem::<SDC_MEM_SIZE>::new());
-    let controller = od_nrf::ble::build_peripheral_controller(sdc_p, rng, mpsl, sdc_mem).unwrap();
+    let controller = od_nrf::ble::build_peripheral_controller_with_tx_power(
+        sdc_p,
+        rng,
+        mpsl,
+        sdc_mem,
+        power_cfg.tx_power_dbm(),
+    )
+    .unwrap();
 
     spawner.spawn(
         board_monitor_task(mpsl, saadc, batt_en, batt_inverted, rail, active_low, wake).unwrap(),

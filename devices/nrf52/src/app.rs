@@ -43,13 +43,17 @@ struct NrfConfigPersistence<'d> {
     config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
     config_len: usize,
     reboot_flag: bool,
+    has_wake_source: bool,
 }
 
 impl<'d> NrfConfigPersistence<'d> {
-    fn boot(mut flash: NrfFlashRegion<'d>, default_blob: &[u8]) -> Self {
+    async fn boot(mut flash: NrfFlashRegion<'d>, default_blob: &[u8]) -> Self {
         let mut store = PersistentConfigStore::new();
         let mut config_buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
-        let config_len = match store.boot_and_load(&mut flash, default_blob, &mut config_buf) {
+        let config_len = match store
+            .boot_and_load_async(&mut flash, default_blob, &mut config_buf)
+            .await
+        {
             Ok(outcome) => {
                 if !matches!(outcome.recovery, BootRecovery::None) {
                     defmt::warn!(
@@ -61,7 +65,7 @@ impl<'d> NrfConfigPersistence<'d> {
                 outcome.len
             }
             Err(_) => {
-                defmt::warn!("config boot_and_load failed; using defaults");
+                defmt::warn!("config boot_and_load_async failed; using defaults");
                 let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
                 config_buf[..len].copy_from_slice(&default_blob[..len]);
                 len
@@ -73,6 +77,7 @@ impl<'d> NrfConfigPersistence<'d> {
             config_buf,
             config_len,
             reboot_flag: true,
+            has_wake_source: false,
         }
     }
 }
@@ -82,12 +87,13 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         &self.config_buf[..self.config_len]
     }
 
-    fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
         if blob.len() > MAX_PERSISTED_CONFIG_LEN {
             return Err(ConfigCommitError);
         }
         self.store
-            .commit(&mut self.flash, blob)
+            .commit_async(&mut self.flash, blob)
+            .await
             .map_err(|_| ConfigCommitError)?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
@@ -100,7 +106,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     fn power_off(&mut self) -> bool {
-        if od_nrf::power::usb_vbus_present() {
+        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
             return false;
         }
         TELEMETRY.request_power_off();
@@ -123,9 +129,14 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         self.reboot_flag = false;
     }
 
-    fn mark_healthy(&mut self) {
-        if self.store.mark_boot_healthy(&mut self.flash).is_err() {
-            defmt::warn!("mark_boot_healthy failed");
+    async fn mark_healthy(&mut self) {
+        if self
+            .store
+            .mark_boot_healthy_async(&mut self.flash)
+            .await
+            .is_err()
+        {
+            defmt::warn!("mark_boot_healthy_async failed");
         }
     }
 
@@ -161,11 +172,16 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         decode_bond_record(&buf)
     }
 
-    fn save_bond(&mut self, bond: &od_device_ble::BondInformation) {
+    async fn save_bond(
+        &mut self,
+        bond: &od_device_ble::BondInformation,
+    ) -> Result<(), ConfigCommitError> {
         let record = encode_bond_record(bond);
-        if self.flash.write_bond(&record).is_err() {
+        if self.flash.write_bond(&record).await.is_err() {
             defmt::warn!("save_bond failed");
+            return Err(ConfigCommitError);
         }
+        Ok(())
     }
 }
 
@@ -183,12 +199,18 @@ impl BootConfig<'_> {
         }
     }
 
+    pub fn set_has_wake_source(&mut self, has_wake_source: bool) {
+        if let Some(p) = &mut self.persistence {
+            p.has_wake_source = has_wake_source;
+        }
+    }
+
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
         od_device::config::spi_speed_hz_from_blob(self.current_config(), default_hz)
     }
 }
 
-pub fn boot_config<'d>(flash: Option<NrfFlashRegion<'d>>) -> BootConfig<'d> {
+pub async fn boot_config_async<'d>(flash: Option<NrfFlashRegion<'d>>) -> BootConfig<'d> {
     let mut default_buf = [0u8; 2048];
     let default_len = match build_en04_config(&mut default_buf) {
         Ok(len) => len,
@@ -197,8 +219,10 @@ pub fn boot_config<'d>(flash: Option<NrfFlashRegion<'d>>) -> BootConfig<'d> {
             0
         }
     };
-    let persistence =
-        flash.map(|region| NrfConfigPersistence::boot(region, &default_buf[..default_len]));
+    let persistence = match flash {
+        Some(region) => Some(NrfConfigPersistence::boot(region, &default_buf[..default_len]).await),
+        None => None,
+    };
     BootConfig {
         default_buf,
         default_len,

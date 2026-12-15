@@ -1,11 +1,8 @@
 use od_device::config::DevicePowerConfig;
 use od_device::flex_epd::FlexDisplaySink;
 use od_device::power::BoardTelemetry;
-use od_device::storage::{
-    BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN,
-};
+use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::DisplayConfiguration;
-use static_cell::StaticCell;
 use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
 use od_device_ble::{
     ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
@@ -17,6 +14,7 @@ use od_proto::generated::tlv_schema::{
 };
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::FirmwareTarget;
+use static_cell::StaticCell;
 
 use od_device::generated::drive_presets::EP426_800X480 as PANEL;
 const X4_PANEL_IC_TYPE: u16 = PANEL.panel_ic_type;
@@ -60,7 +58,6 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     color_scheme: X4_COLOR_SCHEME,
     supports_partial: true,
 };
-
 
 struct X4ConfigPersistence<'d> {
     flash: EspFlashRegion<'d>,
@@ -108,7 +105,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         &self.config_buf[..self.config_len]
     }
 
-    fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
         if blob.len() > MAX_PERSISTED_CONFIG_LEN {
             return Err(ConfigCommitError);
         }
@@ -150,7 +147,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         self.reboot_flag = false;
     }
 
-    fn mark_healthy(&mut self) {
+    async fn mark_healthy(&mut self) {
         if let Err(err) = self.store.mark_boot_healthy(&mut self.flash) {
             esp_println::println!("mark_boot_healthy failed: {:?}", err);
         }
@@ -194,11 +191,16 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         decode_bond_record(&buf)
     }
 
-    fn save_bond(&mut self, bond: &od_device_ble::BondInformation) {
+    async fn save_bond(
+        &mut self,
+        bond: &od_device_ble::BondInformation,
+    ) -> Result<(), ConfigCommitError> {
         let record = encode_bond_record(bond);
         if let Err(err) = self.flash.write_bond(&record) {
             esp_println::println!("save_bond failed: {:?}", err);
+            return Err(ConfigCommitError);
         }
+        Ok(())
     }
 }
 
@@ -299,7 +301,8 @@ pub fn boot_config<'d>(flash: Option<EspFlashRegion<'d>>) -> BootConfig<'d> {
             0
         }
     };
-    let persistence = flash.map(|region| X4ConfigPersistence::boot(region, &default_buf[..default_len]));
+    let persistence =
+        flash.map(|region| X4ConfigPersistence::boot(region, &default_buf[..default_len]));
     BootConfig {
         persistence,
         default_buf,
@@ -347,14 +350,8 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
                 od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok(),
                 app_cfg.display.color_scheme
             );
-            let sink = FlexDisplaySink::new(
-                spi,
-                dc,
-                rst,
-                busy,
-                stage,
-                &active_storage[..active_len],
-            );
+            let sink =
+                FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,
                 app_cfg,

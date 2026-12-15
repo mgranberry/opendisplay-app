@@ -53,32 +53,36 @@ pub mod power {
 }
 
 pub mod storage {
-    use embassy_nrf::nvmc::Nvmc;
-    use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
-    use od_device::storage::{NorFlashRegion, SECTOR_SIZE, STORE_SECTORS};
+    use embassy_nrf::nvmc::FLASH_SIZE;
+    use nrf_mpsl::Flash;
+    use od_device::storage::{AsyncNorFlashRegion, SECTOR_SIZE, STORE_SECTORS};
 
-    /// `od_device::storage::NorFlashRegion` backed by nRF52840 internal `Nvmc`.
+    /// `od_device::storage::AsyncNorFlashRegion` backed by `nrf_mpsl::Flash`.
     ///
-    /// Handles 4-byte alignment required by nRF52840 NVMC via read-modify-write
-    /// for unaligned/sub-word writes (such as 1-byte `BootLog` entries).
+    /// Executes erases and writes inside MPSL radio timeslots so active BLE connections
+    /// remain serviced, and handles 4-byte NVMC alignment via read-modify-write for
+    /// unaligned/sub-word writes (such as 1-byte `BootLog` entries).
     pub struct NrfFlashRegion<'d> {
-        nvmc: Nvmc<'d>,
+        flash: Flash<'d>,
         base_offset: u32,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum NrfFlashError {
         OutOfBounds,
-        Nvmc,
+        Flash,
     }
 
     impl<'d> NrfFlashRegion<'d> {
         const REGION_LEN: u32 = (SECTOR_SIZE as u32) * STORE_SECTORS;
 
-        /// Create a 3-sector (`12 KiB`) flash region starting at `base_offset`.
-        /// An adjacent 4 KiB bond sector is reserved at `base_offset + 12 KiB`.
-        /// Validate the entire reserved range before permitting an erase.
-        pub fn new(nvmc: Nvmc<'d>, reserved: core::ops::Range<u32>) -> Result<Self, NrfFlashError> {
+        /// Create a 3-sector (`12 KiB`) flash region starting at `reserved.start`.
+        /// An adjacent 4 KiB bond sector is reserved at `reserved.start + 12 KiB`.
+        /// Validates the entire reserved range before permitting an erase.
+        pub fn new(
+            flash: Flash<'d>,
+            reserved: core::ops::Range<u32>,
+        ) -> Result<Self, NrfFlashError> {
             let base_offset = reserved.start;
             let required_end = base_offset
                 .checked_add(Self::REGION_LEN)
@@ -86,11 +90,11 @@ pub mod storage {
                 .ok_or(NrfFlashError::OutOfBounds)?;
             if base_offset % (SECTOR_SIZE as u32) != 0
                 || required_end > reserved.end
-                || reserved.end as usize > nvmc.capacity()
+                || reserved.end as usize > FLASH_SIZE
             {
                 return Err(NrfFlashError::OutOfBounds);
             }
-            Ok(Self { nvmc, base_offset })
+            Ok(Self { flash, base_offset })
         }
 
         fn bond_addr(&self) -> Result<u32, NrfFlashError> {
@@ -105,11 +109,12 @@ pub mod storage {
                 return Err(NrfFlashError::OutOfBounds);
             }
             let addr = self.bond_addr()?;
-            self.nvmc.read(addr, buf).map_err(|_| NrfFlashError::Nvmc)
+            self.flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
         }
 
-        /// Erase and write the BLE bond record in the reserved 4 KiB bond sector.
-        pub fn write_bond(&mut self, data: &[u8]) -> Result<(), NrfFlashError> {
+        /// Erase and write the BLE bond record in the reserved 4 KiB bond sector
+        /// inside MPSL radio timeslots.
+        pub async fn write_bond(&mut self, data: &[u8]) -> Result<(), NrfFlashError> {
             if data.len() > SECTOR_SIZE || data.len() % 4 != 0 {
                 return Err(NrfFlashError::OutOfBounds);
             }
@@ -117,10 +122,14 @@ pub mod storage {
             let end = addr
                 .checked_add(SECTOR_SIZE as u32)
                 .ok_or(NrfFlashError::OutOfBounds)?;
-            self.nvmc
+            self.flash
                 .erase(addr, end)
-                .map_err(|_| NrfFlashError::Nvmc)?;
-            self.nvmc.write(addr, data).map_err(|_| NrfFlashError::Nvmc)
+                .await
+                .map_err(|_| NrfFlashError::Flash)?;
+            self.flash
+                .write(addr, data)
+                .await
+                .map_err(|_| NrfFlashError::Flash)
         }
 
         fn checked_addr(&self, offset: u32, len: usize) -> Result<u32, NrfFlashError> {
@@ -137,7 +146,7 @@ pub mod storage {
         }
     }
 
-    impl NorFlashRegion for NrfFlashRegion<'_> {
+    impl AsyncNorFlashRegion for NrfFlashRegion<'_> {
         type Error = NrfFlashError;
 
         fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error> {
@@ -145,10 +154,10 @@ pub mod storage {
                 return Ok(());
             }
             let addr = self.checked_addr(offset, buf.len())?;
-            self.nvmc.read(addr, buf).map_err(|_| NrfFlashError::Nvmc)
+            self.flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
         }
 
-        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error> {
+        async fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error> {
             if data.is_empty() {
                 return Ok(());
             }
@@ -158,24 +167,25 @@ pub mod storage {
             let mut pos = aligned_start;
             while pos < aligned_end {
                 let mut word = [0xFFu8; 4];
-                self.nvmc
+                self.flash
                     .read(pos, &mut word)
-                    .map_err(|_| NrfFlashError::Nvmc)?;
+                    .map_err(|_| NrfFlashError::Flash)?;
                 for i in 0..4u32 {
                     let byte_addr = pos + i;
                     if byte_addr >= addr && byte_addr < addr + data.len() as u32 {
                         word[i as usize] = data[(byte_addr - addr) as usize];
                     }
                 }
-                self.nvmc
+                self.flash
                     .write(pos, &word)
-                    .map_err(|_| NrfFlashError::Nvmc)?;
+                    .await
+                    .map_err(|_| NrfFlashError::Flash)?;
                 pos += 4;
             }
             Ok(())
         }
 
-        fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error> {
+        async fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error> {
             if sector_index >= STORE_SECTORS {
                 return Err(NrfFlashError::OutOfBounds);
             }
@@ -186,7 +196,10 @@ pub mod storage {
             let end = start
                 .checked_add(SECTOR_SIZE as u32)
                 .ok_or(NrfFlashError::OutOfBounds)?;
-            self.nvmc.erase(start, end).map_err(|_| NrfFlashError::Nvmc)
+            self.flash
+                .erase(start, end)
+                .await
+                .map_err(|_| NrfFlashError::Flash)
         }
     }
 }
@@ -261,13 +274,16 @@ pub mod ble {
     /// DLE 251 B + 2M PHY + 3 TX/RX buffers.
     pub const SDC_MEM_SIZE: usize = 8192;
 
-    /// Build a peripheral `SoftdeviceController` with 2M PHY, DLE, and PHY update support.
-    pub fn build_peripheral_controller<'d, const N: usize>(
+    /// Build a peripheral `SoftdeviceController` with 2M PHY, DLE, PHY update, and
+    /// configured default TX power (clamped to nRF52840 `-40..=8 dBm`).
+    pub fn build_peripheral_controller_with_tx_power<'d, const N: usize>(
         sdc_p: sdc::Peripherals<'d>,
         rng: &'d mut Rng<'d, Async>,
         mpsl: &'d MultiprotocolServiceLayer<'d>,
         mem: &'d mut sdc::Mem<N>,
+        tx_power_dbm: i8,
     ) -> Result<SoftdeviceController<'d>, sdc::Error> {
+        let clamped_dbm = tx_power_dbm.clamp(-40, 8);
         sdc::Builder::new()?
             .support_adv()
             .support_peripheral()
@@ -281,6 +297,17 @@ pub mod ble {
                 3,
                 3,
             )?
+            .default_tx_power(clamped_dbm)?
             .build(sdc_p, rng, mpsl, mem)
+    }
+
+    /// Build a peripheral `SoftdeviceController` with default `+8 dBm` TX power.
+    pub fn build_peripheral_controller<'d, const N: usize>(
+        sdc_p: sdc::Peripherals<'d>,
+        rng: &'d mut Rng<'d, Async>,
+        mpsl: &'d MultiprotocolServiceLayer<'d>,
+        mem: &'d mut sdc::Mem<N>,
+    ) -> Result<SoftdeviceController<'d>, sdc::Error> {
+        build_peripheral_controller_with_tx_power(sdc_p, rng, mpsl, mem, 8)
     }
 }

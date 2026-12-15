@@ -273,9 +273,14 @@ impl TransferTimings {
 pub struct ConfigCommitError;
 
 /// Platform persistence hook for `CMD_CONFIG_READ`, `CMD_CONFIG_WRITE`, and `CMD_REBOOT`.
+///
+/// Mutating flash hooks (`commit_config`, `mark_healthy`, `save_bond`) are `async` so
+/// radio-timeslot flash drivers (such as `nrf-mpsl::Flash`) can yield while servicing BLE
+/// and only report success once durable.
+#[allow(async_fn_in_trait)]
 pub trait ConfigPersistence {
     fn current_config(&self) -> &[u8];
-    fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError>;
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError>;
     fn reboot(&mut self) -> !;
     fn power_off(&mut self) -> bool {
         false
@@ -286,7 +291,7 @@ pub trait ConfigPersistence {
     }
     fn reboot_flag(&self) -> bool;
     fn clear_reboot_flag(&mut self);
-    fn mark_healthy(&mut self);
+    async fn mark_healthy(&mut self);
     fn msd_telemetry(&self) -> MsdTelemetry {
         MsdTelemetry {
             reboot_flag: self.reboot_flag(),
@@ -299,7 +304,12 @@ pub trait ConfigPersistence {
         None
     }
     #[cfg(feature = "bonding")]
-    fn save_bond(&mut self, _bond: &trouble_host::BondInformation) {}
+    async fn save_bond(
+        &mut self,
+        _bond: &trouble_host::BondInformation,
+    ) -> Result<(), ConfigCommitError> {
+        Ok(())
+    }
 }
 
 /// Read-only in-memory persistence stub for bring-up boards without flash storage.
@@ -318,7 +328,7 @@ impl ConfigPersistence for NoopConfigPersistence<'_> {
         self.config_blob
     }
 
-    fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
+    async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
         Err(ConfigCommitError)
     }
 
@@ -334,7 +344,7 @@ impl ConfigPersistence for NoopConfigPersistence<'_> {
 
     fn clear_reboot_flag(&mut self) {}
 
-    fn mark_healthy(&mut self) {}
+    async fn mark_healthy(&mut self) {}
 }
 
 /// Live telemetry encoded into OpenDisplay v1 Manufacturer Specific Data (MSD).
@@ -632,11 +642,11 @@ async fn run_with_sink_impl<
     let Ok(shared_device) = SharedDevice::<FRAME>::new(config.display) else {
         return;
     };
-    persistence.mark_healthy();
     static CHUNK_BUF_PLAIN: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
     let chunk_buf = CHUNK_BUF_PLAIN.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
+        persistence.mark_healthy().await;
         let mut fast_adv = true;
         loop {
             let advertised_telemetry = persistence.msd_telemetry();
@@ -754,11 +764,11 @@ async fn run_with_sink_tuned<
     let Ok(shared_device) = SharedDevice::<FRAME>::new(config.display) else {
         return;
     };
-    persistence.mark_healthy();
     static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
     let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
+        persistence.mark_healthy().await;
         let mut fast_adv = true;
         loop {
             let advertised_telemetry = persistence.msd_telemetry();
@@ -1179,7 +1189,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                     }
                                     ConfigWriteStep::Complete(blob) => {
                                         if persistence.allow_write()
-                                            && persistence.commit_config(blob).is_ok()
+                                            && persistence.commit_config(blob).await.is_ok()
                                         {
                                             should_reboot = true;
                                             &[wire::RESP_ACK as u8, bytes[1]]
@@ -1237,14 +1247,19 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             continue;
                         }
                         if bytes.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
-                            let ack = [wire::RESP_ACK as u8, bytes[1]];
+                            let accepted = persistence.power_off();
+                            let reply = if accepted {
+                                [wire::RESP_ACK as u8, bytes[1]]
+                            } else {
+                                [wire::RESP_NACK as u8, bytes[1]]
+                            };
                             let _ = select(
-                                command.notify_raw(connection, &ack, false),
+                                command.notify_raw(connection, &reply, false),
                                 Timer::at(deadline),
                             )
                             .await;
-                            Timer::after(REBOOT_FLUSH_DELAY).await;
-                            if persistence.power_off() {
+                            if accepted {
+                                Timer::after(REBOOT_FLUSH_DELAY).await;
                                 connection.raw().disconnect();
                                 break;
                             }
@@ -1648,7 +1663,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 bond: Some(bond), ..
             } => {
                 if persistence.allow_write() {
-                    persistence.save_bond(&bond);
+                    let _ = persistence.save_bond(&bond).await;
                 }
             }
             _ => {}

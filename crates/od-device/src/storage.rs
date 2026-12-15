@@ -37,6 +37,20 @@ pub trait NorFlashRegion {
     fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error>;
 }
 
+/// Platform-agnostic asynchronous NOR flash region of 3 × 4 KiB sectors
+/// (e.g. Nordic `nrf-mpsl::Flash` executing erases/writes inside BLE radio timeslots).
+///
+/// `read` remains synchronous because memory-mapped flash reads do not require a
+/// radio timeslot; `write` and `erase_sector` yield until durable.
+#[allow(async_fn_in_trait)]
+pub trait AsyncNorFlashRegion {
+    type Error;
+
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error>;
+    async fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error>;
+    async fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageError<E> {
     InvalidConfig,
@@ -103,51 +117,72 @@ impl PersistentConfigStore {
         let (unconfirmed_boots, boot_index) = self.record_boot_attempt(flash)?;
         self.current_boot_index = Some(boot_index);
 
-        let slot_a = read_valid_slot(flash, SECTOR_SLOT_A, out)?;
-        let slot_b = read_valid_slot(flash, SECTOR_SLOT_B, out)?;
+        let slot_a = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_A, out)?;
+        let slot_b = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_B, out)?;
 
-        let (chosen_slot, chosen_meta, recovery) = if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
-            match (slot_a, slot_b) {
-                (Some(a), Some(b)) => {
-                    if a.generation >= b.generation {
-                        (
-                            Some(SECTOR_SLOT_B as u8),
-                            Some(b),
-                            BootRecovery::RolledBackToPrevious,
-                        )
-                    } else {
-                        (
-                            Some(SECTOR_SLOT_A as u8),
-                            Some(a),
-                            BootRecovery::RolledBackToPrevious,
-                        )
-                    }
-                }
-                _ => (None, None, BootRecovery::FellBackToDefaults),
-            }
-        } else {
-            match (slot_a, slot_b) {
-                (Some(a), Some(b)) => {
-                    if a.generation >= b.generation {
-                        (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None)
-                    } else {
-                        (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None)
-                    }
-                }
-                (Some(a), None) => (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None),
-                (None, Some(b)) => (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None),
-                (None, None) => (None, None, BootRecovery::DefaultInitial),
-            }
-        };
+        let (chosen_slot, chosen_meta, recovery) =
+            choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
 
+        self.finish_boot_load(
+            |o, b| flash.read(o, b),
+            chosen_slot,
+            chosen_meta,
+            recovery,
+            unconfirmed_boots,
+            default_blob,
+            out,
+        )
+    }
+
+    /// Async counterpart to [`Self::boot_and_load`] for radio-timeslot flash drivers.
+    pub async fn boot_and_load_async<F: AsyncNorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+        default_blob: &[u8],
+        out: &mut [u8],
+    ) -> Result<BootLoadOutcome, StorageError<F::Error>> {
+        if default_blob.len() > MAX_PERSISTED_CONFIG_LEN || out.len() < default_blob.len() {
+            return Err(StorageError::BufferTooShort);
+        }
+        FlexEnvelope::parse_validated(default_blob).map_err(|_| StorageError::InvalidConfig)?;
+
+        let (unconfirmed_boots, boot_index) = self.record_boot_attempt_async(flash).await?;
+        self.current_boot_index = Some(boot_index);
+
+        let slot_a = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_A, out)?;
+        let slot_b = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_B, out)?;
+
+        let (chosen_slot, chosen_meta, recovery) =
+            choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
+
+        self.finish_boot_load(
+            |o, b| flash.read(o, b),
+            chosen_slot,
+            chosen_meta,
+            recovery,
+            unconfirmed_boots,
+            default_blob,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_boot_load<E, R: FnMut(u32, &mut [u8]) -> Result<(), E>>(
+        &mut self,
+        mut read_fn: R,
+        chosen_slot: Option<u8>,
+        chosen_meta: Option<SlotMeta>,
+        recovery: BootRecovery,
+        unconfirmed_boots: u16,
+        default_blob: &[u8],
+        out: &mut [u8],
+    ) -> Result<BootLoadOutcome, StorageError<E>> {
         if let (Some(slot), Some(meta)) = (chosen_slot, chosen_meta) {
             if out.len() < meta.payload_len {
                 return Err(StorageError::BufferTooShort);
             }
             let payload_offset = u32::from(slot) * (SECTOR_SIZE as u32) + (SLOT_HEADER_LEN as u32);
-            flash
-                .read(payload_offset, &mut out[..meta.payload_len])
-                .map_err(StorageError::Flash)?;
+            read_fn(payload_offset, &mut out[..meta.payload_len]).map_err(StorageError::Flash)?;
             self.active_slot = Some(slot);
             self.active_generation = meta.generation;
             Ok(BootLoadOutcome {
@@ -186,6 +221,23 @@ impl PersistentConfigStore {
         Ok(())
     }
 
+    /// Async counterpart to [`Self::mark_boot_healthy`] for radio-timeslot flash drivers.
+    pub async fn mark_boot_healthy_async<F: AsyncNorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), StorageError<F::Error>> {
+        let Some(index) = self.current_boot_index else {
+            return Ok(());
+        };
+        let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (index as u32);
+        flash
+            .write(offset, &[BOOT_ENTRY_HEALTHY])
+            .await
+            .map_err(StorageError::Flash)?;
+        self.current_boot_index = None;
+        Ok(())
+    }
+
     /// Validate `blob` as a FlexTLV envelope and atomically commit it to the
     /// inactive flash slot, writing the header last.
     pub fn commit<F: NorFlashRegion>(
@@ -193,6 +245,56 @@ impl PersistentConfigStore {
         flash: &mut F,
         blob: &[u8],
     ) -> Result<u32, StorageError<F::Error>> {
+        let (target_slot, next_gen, header) = self.prepare_commit(blob)?;
+        let sector_index = u32::from(target_slot);
+        let base = sector_index * (SECTOR_SIZE as u32);
+
+        flash
+            .erase_sector(sector_index)
+            .map_err(StorageError::Flash)?;
+        flash
+            .write(base + (SLOT_HEADER_LEN as u32), blob)
+            .map_err(StorageError::Flash)?;
+        flash.write(base, &header).map_err(StorageError::Flash)?;
+
+        self.active_slot = Some(target_slot);
+        self.active_generation = next_gen;
+        Ok(next_gen)
+    }
+
+    /// Async counterpart to [`Self::commit`] for radio-timeslot flash drivers.
+    /// Reports `Ok` only after erase, payload write, and commit header write are all durable.
+    pub async fn commit_async<F: AsyncNorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+        blob: &[u8],
+    ) -> Result<u32, StorageError<F::Error>> {
+        let (target_slot, next_gen, header) = self.prepare_commit(blob)?;
+        let sector_index = u32::from(target_slot);
+        let base = sector_index * (SECTOR_SIZE as u32);
+
+        flash
+            .erase_sector(sector_index)
+            .await
+            .map_err(StorageError::Flash)?;
+        flash
+            .write(base + (SLOT_HEADER_LEN as u32), blob)
+            .await
+            .map_err(StorageError::Flash)?;
+        flash
+            .write(base, &header)
+            .await
+            .map_err(StorageError::Flash)?;
+
+        self.active_slot = Some(target_slot);
+        self.active_generation = next_gen;
+        Ok(next_gen)
+    }
+
+    fn prepare_commit<E>(
+        &self,
+        blob: &[u8],
+    ) -> Result<(u8, u32, [u8; SLOT_HEADER_LEN]), StorageError<E>> {
         if blob.len() > MAX_PERSISTED_CONFIG_LEN {
             return Err(StorageError::BufferTooShort);
         }
@@ -207,23 +309,8 @@ impl PersistentConfigStore {
         if next_gen == 0 {
             next_gen = 1;
         }
-
-        let sector_index = u32::from(target_slot);
-        let base = sector_index * (SECTOR_SIZE as u32);
-
-        flash
-            .erase_sector(sector_index)
-            .map_err(StorageError::Flash)?;
-        flash
-            .write(base + (SLOT_HEADER_LEN as u32), blob)
-            .map_err(StorageError::Flash)?;
-
         let header = encode_slot_header(next_gen, blob.len() as u16, payload_crc);
-        flash.write(base, &header).map_err(StorageError::Flash)?;
-
-        self.active_slot = Some(target_slot);
-        self.active_generation = next_gen;
-        Ok(next_gen)
+        Ok((target_slot, next_gen, header))
     }
 
     fn record_boot_attempt<F: NorFlashRegion>(
@@ -235,20 +322,7 @@ impl PersistentConfigStore {
             .read(SECTOR_BOOT_LOG * (SECTOR_SIZE as u32), &mut log)
             .map_err(StorageError::Flash)?;
 
-        let first_erased = log
-            .iter()
-            .position(|&b| b == BOOT_ENTRY_ERASED)
-            .unwrap_or(SECTOR_SIZE);
-
-        let mut streak = 0u16;
-        for &byte in log[..first_erased].iter().rev() {
-            if byte == BOOT_ENTRY_UNCONFIRMED {
-                streak = streak.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-
+        let (first_erased, streak) = scan_boot_log(&log);
         let write_index = if first_erased >= SECTOR_SIZE {
             flash
                 .erase_sector(SECTOR_BOOT_LOG)
@@ -271,6 +345,46 @@ impl PersistentConfigStore {
         let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (write_index as u32);
         flash
             .write(offset, &[BOOT_ENTRY_UNCONFIRMED])
+            .map_err(StorageError::Flash)?;
+
+        Ok((streak, write_index))
+    }
+
+    async fn record_boot_attempt_async<F: AsyncNorFlashRegion>(
+        &self,
+        flash: &mut F,
+    ) -> Result<(u16, usize), StorageError<F::Error>> {
+        let mut log = [BOOT_ENTRY_ERASED; SECTOR_SIZE];
+        flash
+            .read(SECTOR_BOOT_LOG * (SECTOR_SIZE as u32), &mut log)
+            .map_err(StorageError::Flash)?;
+
+        let (first_erased, streak) = scan_boot_log(&log);
+        let write_index = if first_erased >= SECTOR_SIZE {
+            flash
+                .erase_sector(SECTOR_BOOT_LOG)
+                .await
+                .map_err(StorageError::Flash)?;
+            let carry = usize::from(streak.min(BOOT_LOOP_THRESHOLD));
+            if carry > 0 {
+                let carry_bytes = [BOOT_ENTRY_UNCONFIRMED; BOOT_LOOP_THRESHOLD as usize];
+                flash
+                    .write(
+                        SECTOR_BOOT_LOG * (SECTOR_SIZE as u32),
+                        &carry_bytes[..carry],
+                    )
+                    .await
+                    .map_err(StorageError::Flash)?;
+            }
+            carry
+        } else {
+            first_erased
+        };
+
+        let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (write_index as u32);
+        flash
+            .write(offset, &[BOOT_ENTRY_UNCONFIRMED])
+            .await
             .map_err(StorageError::Flash)?;
 
         Ok((streak, write_index))
@@ -299,14 +413,71 @@ fn encode_slot_header(
     header
 }
 
-fn read_valid_slot<F: NorFlashRegion>(
-    flash: &mut F,
+fn scan_boot_log(log: &[u8; SECTOR_SIZE]) -> (usize, u16) {
+    let first_erased = log
+        .iter()
+        .position(|&b| b == BOOT_ENTRY_ERASED)
+        .unwrap_or(SECTOR_SIZE);
+
+    let mut streak = 0u16;
+    for &byte in log[..first_erased].iter().rev() {
+        if byte == BOOT_ENTRY_UNCONFIRMED {
+            streak = streak.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    (first_erased, streak)
+}
+
+fn choose_boot_slot(
+    slot_a: Option<SlotMeta>,
+    slot_b: Option<SlotMeta>,
+    unconfirmed_boots: u16,
+) -> (Option<u8>, Option<SlotMeta>, BootRecovery) {
+    if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
+        match (slot_a, slot_b) {
+            (Some(a), Some(b)) => {
+                if a.generation >= b.generation {
+                    (
+                        Some(SECTOR_SLOT_B as u8),
+                        Some(b),
+                        BootRecovery::RolledBackToPrevious,
+                    )
+                } else {
+                    (
+                        Some(SECTOR_SLOT_A as u8),
+                        Some(a),
+                        BootRecovery::RolledBackToPrevious,
+                    )
+                }
+            }
+            _ => (None, None, BootRecovery::FellBackToDefaults),
+        }
+    } else {
+        match (slot_a, slot_b) {
+            (Some(a), Some(b)) => {
+                if a.generation >= b.generation {
+                    (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None)
+                } else {
+                    (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None)
+                }
+            }
+            (Some(a), None) => (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None),
+            (None, Some(b)) => (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None),
+            (None, None) => (None, None, BootRecovery::DefaultInitial),
+        }
+    }
+}
+
+fn read_valid_slot_with<E, R: FnMut(u32, &mut [u8]) -> Result<(), E>>(
+    mut read_fn: R,
     sector_index: u32,
     scratch: &mut [u8],
-) -> Result<Option<SlotMeta>, StorageError<F::Error>> {
+) -> Result<Option<SlotMeta>, StorageError<E>> {
     let base = sector_index * (SECTOR_SIZE as u32);
     let mut header = [0u8; SLOT_HEADER_LEN];
-    flash.read(base, &mut header).map_err(StorageError::Flash)?;
+    read_fn(base, &mut header).map_err(StorageError::Flash)?;
 
     if header[..4] != SLOT_MAGIC {
         return Ok(None);
@@ -330,9 +501,7 @@ fn read_valid_slot<F: NorFlashRegion>(
     }
 
     let payload = &mut scratch[..payload_len];
-    flash
-        .read(base + (SLOT_HEADER_LEN as u32), payload)
-        .map_err(StorageError::Flash)?;
+    read_fn(base + (SLOT_HEADER_LEN as u32), payload).map_err(StorageError::Flash)?;
     let Ok(actual_pcrc) = config_crc(payload) else {
         return Ok(None);
     };
@@ -721,5 +890,108 @@ mod tests {
             .unwrap();
         assert_eq!(o4.unconfirmed_boots, 3);
         assert_eq!(o4.recovery, BootRecovery::FellBackToDefaults);
+    }
+
+    struct AsyncMemFlash {
+        inner: MockFlash,
+        fail_write_after: Option<usize>,
+        writes: usize,
+        fail_next_erase: bool,
+    }
+
+    impl AsyncMemFlash {
+        fn new() -> Self {
+            Self {
+                inner: MockFlash::new(),
+                fail_write_after: None,
+                writes: 0,
+                fail_next_erase: false,
+            }
+        }
+    }
+
+    impl AsyncNorFlashRegion for AsyncMemFlash {
+        type Error = &'static str;
+
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error> {
+            self.inner.read(offset, buf)
+        }
+
+        async fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error> {
+            if let Some(limit) = self.fail_write_after {
+                if self.writes >= limit {
+                    return Err("injected write failure");
+                }
+            }
+            self.writes += 1;
+            self.inner.write(offset, data)
+        }
+
+        async fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error> {
+            if self.fail_next_erase {
+                self.fail_next_erase = false;
+                return Err("injected erase failure");
+            }
+            self.inner.erase_sector(sector_index)
+        }
+    }
+
+    fn block_on_ready<F: core::future::Future>(fut: F) -> F::Output {
+        use core::pin::Pin;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = core::pin::pin!(fut);
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("AsyncMemFlash future unexpectedly returned Pending"),
+        }
+    }
+
+    #[test]
+    fn async_store_commits_handles_write_failure_and_power_loss_mid_commit() {
+        let mut flash = AsyncMemFlash::new();
+        let (def_cfg, def_len) = make_config(1, 0);
+        let (cfg_v1, v1_len) = make_config(2, 0);
+        let (cfg_v2, v2_len) = make_config(3, 0);
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        // Boot 1: initial default load + async commit v1 + mark healthy.
+        let mut store = PersistentConfigStore::new();
+        let o1 =
+            block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+                .unwrap();
+        assert_eq!(o1.recovery, BootRecovery::DefaultInitial);
+        let g1 = block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
+        assert_eq!(g1, 1);
+        block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
+
+        // Failed erase leaves active slot/generation untouched.
+        flash.fail_next_erase = true;
+        assert!(matches!(
+            block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])),
+            Err(StorageError::Flash(_))
+        ));
+
+        // Simulate power interruption after payload write (before header write):
+        // fail on the 2nd write of commit_async (write 0 = payload, write 1 = header).
+        flash.writes = 0;
+        flash.fail_write_after = Some(1);
+        assert!(matches!(
+            block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])),
+            Err(StorageError::Flash(_))
+        ));
+        flash.fail_write_after = None;
+
+        // Reboot after interrupted commit must still load intact v1 cleanly.
+        let mut rebooted = PersistentConfigStore::new();
+        let o2 =
+            block_on_ready(rebooted.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+                .unwrap();
+        assert_eq!(o2.recovery, BootRecovery::None);
+        assert_eq!(o2.generation, 1);
+        assert_eq!(&buf[..o2.len], &cfg_v1[..v1_len]);
     }
 }
