@@ -715,6 +715,7 @@ pub struct DriveModeSummary {
     pub name: String,
     pub color_scheme: u8,
     pub passes: u8,
+    pub requires_old_and_new_planes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

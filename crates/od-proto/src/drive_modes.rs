@@ -83,6 +83,7 @@ pub struct ConfiguredDriveMode {
     fast_stream_requirement: FastStreamRequirement,
     rectangle_alignment: u8,
     sequence_has_window: bool,
+    image_count: u8,
     rectangle_support: RectangleModeSupport,
     width: u16,
     height: u16,
@@ -106,6 +107,20 @@ impl ConfiguredDriveMode {
     }
     pub const fn sequence_has_window(&self) -> bool {
         self.sequence_has_window
+    }
+    pub const fn image_count(&self) -> u8 {
+        self.image_count
+    }
+    /// Returns `true` when this mode streams `[old_plane, new_plane]` (`2 * frame_len`)
+    /// per pass — either because `OD_DRIVE_MODE_FLAG_FAST` is set on a sequence mode or
+    /// because the Flex sequence is a 2-plane windowed monochrome differential update.
+    pub const fn requires_old_and_new_planes(&self) -> bool {
+        matches!(
+            self.fast_stream_requirement,
+            FastStreamRequirement::OldAndNewPlanes
+        ) || (self.color_scheme == wire::ColorScheme::Mono as u8
+            && self.image_count == 2
+            && self.sequence_has_window)
     }
     pub const fn rectangle_alignment(&self) -> u8 {
         self.rectangle_alignment

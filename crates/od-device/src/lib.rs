@@ -718,9 +718,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             color_scheme: mode_meta.color_scheme(),
             supports_partial: mode_meta.supports_rectangle(),
         };
-        let plane_multiplier = if mode_meta.fast_stream_requirement()
-            == od_proto::drive_modes::FastStreamRequirement::OldAndNewPlanes
-        {
+        let plane_multiplier = if mode_meta.requires_old_and_new_planes() {
             2usize
         } else {
             1usize
@@ -2439,5 +2437,123 @@ mod tests {
             tx.handle_frame(end_reply.response()),
             Ok(PipeEvent::EndAcked)
         );
+    }
+
+    #[test]
+    fn all_upstream_mono_partial_presets_require_old_and_new_planes_in_drive_start() {
+        use od_proto::config::{encode_config, FlexEnvelope};
+        use od_proto::direct::{DirectRefreshMode, DriveStartConfig};
+        use od_proto::drive_modes::ConfiguredDriveMode;
+        use od_proto::generated::tlv_schema::DisplayConfig;
+        use od_proto::pipe::PipeTransfer;
+
+        let mut mono_partial_count = 0usize;
+        for preset in crate::generated::drive_presets::ALL_PRESETS {
+            let mut pkts = [0u8; 4096];
+            let mut pos = 0usize;
+            let mut disp = DisplayConfig::zeroed();
+            disp.set_pixel_width(preset.width);
+            disp.set_pixel_height(preset.height);
+            disp.set_color_scheme(preset.color_scheme);
+            disp.set_partial_update_support(wire::PartialUpdateSupport::Supported as u8);
+            pkts[pos] = 0;
+            pkts[pos + 1] = DisplayConfig::<()>::ID;
+            pkts[pos + 2..pos + 2 + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+            pos += 2 + disp.as_bytes().len();
+            for pkt in preset.packets {
+                pkts[pos] = pkt.number;
+                pkts[pos + 1] = pkt.id;
+                pkts[pos + 2..pos + 4].copy_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+                pkts[pos + 4..pos + 4 + pkt.body.len()].copy_from_slice(pkt.body);
+                pos += 4 + pkt.body.len();
+            }
+            let mut blob = [0u8; 4096];
+            let len = encode_config(&pkts[..pos], &mut blob).unwrap();
+            let env = FlexEnvelope::parse(&blob[..len]).unwrap();
+
+            for item in env
+                .tlvs()
+                .iter_of::<od_proto::generated::tlv_schema::DisplayMode<'_>>()
+            {
+                let (_, mode) = item.unwrap();
+                let name = mode.mode_name();
+                let is_mono_partial = preset.color_scheme == wire::ColorScheme::Mono as u8
+                    && name.starts_with(b"partial");
+                let meta = ConfiguredDriveMode::from_flex(&env, 0, mode.mode_index())
+                    .unwrap()
+                    .unwrap();
+                if is_mono_partial {
+                    mono_partial_count += 1;
+                    assert!(
+                        meta.requires_old_and_new_planes(),
+                        "preset {} mode {} must require old+new planes",
+                        preset.name,
+                        mode.mode_index()
+                    );
+                    assert_eq!(meta.image_count(), 2);
+                } else if name.starts_with(b"full") || name.starts_with(b"gray4") {
+                    assert!(
+                        !meta.requires_old_and_new_planes(),
+                        "preset {} mode {} must not require old+new planes",
+                        preset.name,
+                        mode.mode_index()
+                    );
+                }
+            }
+        }
+        assert!(
+            mono_partial_count >= 9,
+            "expected all 9 upstream mono partial presets, found {mono_partial_count}"
+        );
+
+        // Verify X4 (EP426_800X480) mode 1 ("partial") in handle_drive_write_start expects 96,000 B.
+        let mut pkts = [0u8; 2048];
+        let mut pos = 0usize;
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_pixel_width(800);
+        disp.set_pixel_height(480);
+        disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+        disp.set_partial_update_support(wire::PartialUpdateSupport::Supported as u8);
+        pkts[pos] = 0;
+        pkts[pos + 1] = DisplayConfig::<()>::ID;
+        pkts[pos + 2..pos + 2 + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+        pos += 2 + disp.as_bytes().len();
+        for pkt in crate::generated::drive_presets::EP426_800X480.packets {
+            pkts[pos] = pkt.number;
+            pkts[pos + 1] = pkt.id;
+            pkts[pos + 2..pos + 4].copy_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pkts[pos + 4..pos + 4 + pkt.body.len()].copy_from_slice(pkt.body);
+            pos += 4 + pkt.body.len();
+        }
+        let mut blob = [0u8; 2048];
+        let len = encode_config(&pkts[..pos], &mut blob).unwrap();
+
+        let mut core = DeviceCore::<96_000>::new(DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        })
+        .unwrap();
+        let mut req = [0u8; 64];
+        let mut tx = PipeTransfer::new();
+        let cfg = DriveStartConfig {
+            mode: 1,
+            refresh: DirectRefreshMode::Partial,
+            flags: wire::DRIVE_WRITE_FLAG_PIPELINED as u8,
+            reserved: 0,
+            old_etag: None,
+            rect: None,
+            uncompressed_size: None,
+        };
+        // 1 plane (48,000 B) is rejected/fails size mismatch; 2 planes (96,000 B) succeeds.
+        let start_len = tx
+            .start_drive_pipelined(cfg, 96_000, 244, &mut req)
+            .unwrap();
+        let (reply, _) = core
+            .handle_drive_write_start(&req[..start_len], &blob[..len])
+            .unwrap();
+        assert!(reply.begin_frame_pending);
+        assert_eq!(reply.drive_mode, Some(1));
     }
 }

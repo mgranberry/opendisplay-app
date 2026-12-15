@@ -292,6 +292,16 @@ impl<S: Storage> Coordinator<S> {
         self.devices.get(&device_id).map(|dev| dev.partial_state)
     }
 
+    /// Seeds a previously committed ETag into a device's `PartialState` so a
+    /// subsequent session can resume verified partial updates across reconnects.
+    pub fn seed_verified_etag(&mut self, device_id: DeviceId, etag: u32) {
+        if let Some(dev) = self.devices.get_mut(&device_id) {
+            dev.partial_state.record_full_refresh(Some(etag));
+            self.bump_revision();
+        }
+        self.check_invariants_if_debug();
+    }
+
     pub fn max_route_payload(&self, device_id: DeviceId) -> Option<usize> {
         self.selected_route_payload(device_id)
     }
@@ -2531,6 +2541,8 @@ fn parse_drive_mode_summaries(raw_config: &[u8], default_scheme: u8) -> Vec<Driv
     let Ok(env) = od_proto::config::FlexEnvelope::parse(raw_config) else {
         return Vec::new();
     };
+    let mut decoder = crate::raw_deflate::ZlibRsRawDeflateDecoder;
+    let mut scratch = [0u8; od_proto::drive_modes::MODE_SEQUENCE_OUTPUT_MAX];
     let mut modes = Vec::new();
     for item in env
         .tlvs()
@@ -2551,11 +2563,23 @@ fn parse_drive_mode_summaries(raw_config: &[u8], default_scheme: u8) -> Vec<Driv
         } else {
             mode.color_scheme()
         };
+        let requires_old_and_new_planes =
+            od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
+                &env,
+                0,
+                mode.mode_index(),
+                &mut decoder,
+                Some(&mut scratch),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.requires_old_and_new_planes());
         modes.push(DriveModeSummary {
             mode_index: mode.mode_index(),
             name,
             color_scheme,
             passes: mode.passes().max(1),
+            requires_old_and_new_planes,
         });
     }
     modes

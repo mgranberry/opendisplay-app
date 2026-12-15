@@ -766,6 +766,15 @@ where
         }
     }
 
+    /// Seeds a previously committed `(etag, frame)` baseline into both the
+    /// coordinator's `PartialState` and this driver's `baseline_frame` so
+    /// `UpdateKind::Partial` can resume across reconnects.
+    pub fn seed_verified_baseline(&mut self, etag: u32, frame: IndexedFrame) {
+        self.coordinator.seed_verified_etag(self.device_id, etag);
+        self.baseline_frame = Some(frame);
+        self.etag_counter = etag.wrapping_add(1).max(1);
+    }
+
     /// Runs the coordinator/transport/timer loop until all [`Display`] handles are dropped
     /// and in-flight jobs finish, or the transport closes.
     pub async fn run(mut self) {

@@ -19,7 +19,7 @@ use od_host::coordinator::types::{
 use od_host::coordinator::Coordinator;
 use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::update::{
-    AsyncClock, AsyncTransport, Display, IndexedFrame, UpdateKind, UpdateOptions,
+    AsyncClock, AsyncTransport, Diff, Display, IndexedFrame, UpdateError, UpdateKind, UpdateOptions,
 };
 use od_imaging::{ColorScheme, FrameLayout};
 use od_photo::{
@@ -28,8 +28,9 @@ use od_photo::{
 
 use crate::api::resolve_render_settings;
 use crate::ble::{
-    bridge_hub, build_probed_tag_config, remap_gray4_pixels, resolve_device_palette,
-    resolve_probed_scheme, resolve_upload_scheme_and_mode, BleProbedTagConfig, BleSessionReport,
+    bridge_hub, build_probed_tag_config, plan_bridge_upload, remap_gray4_pixels,
+    resolve_device_palette, resolve_probed_scheme, resolve_upload_scheme_and_mode,
+    BleProbedTagConfig, BleSessionReport, BridgeUploadPlan,
 };
 
 enum Select2<A, B> {
@@ -545,15 +546,6 @@ pub fn lan_run_upload_session(
     }
 
     let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
-    let (display, driver) = Display::new(
-        session.dev,
-        caller,
-        session.coord,
-        FakeAuthenticator::always_succeed(None),
-        session.transport,
-        session.clock,
-    );
-
     let kind = match req.refresh_mode.as_str() {
         "fast" => UpdateKind::Fast,
         "partial" => UpdateKind::Partial,
@@ -566,14 +558,90 @@ pub fn lan_run_upload_session(
         layout: FrameLayout::default(),
         pixels,
     };
-    let opts = UpdateOptions {
-        drive_mode: resolved_drive_mode,
-        ..UpdateOptions::default()
-    };
+    let upload_plan = plan_bridge_upload(
+        &req.device_key,
+        snap_opt.as_ref(),
+        kind,
+        &frame,
+        resolved_drive_mode,
+    );
+
+    let (display, mut driver) = Display::new(
+        session.dev,
+        caller,
+        session.coord,
+        FakeAuthenticator::always_succeed(None),
+        session.transport,
+        session.clock,
+    );
+    if let BridgeUploadPlan::PartialWithFallback {
+        etag, ref before, ..
+    } = upload_plan
+    {
+        driver.seed_verified_baseline(etag, before.clone());
+    }
 
     let out = match block_on_pair(
         driver.run(),
-        display.update_with_options(kind, &frame, opts),
+        async {
+            match upload_plan {
+                BridgeUploadPlan::PartialWithFallback {
+                    ref before,
+                    supports_partial,
+                    ..
+                } => {
+                    let partial_res = match Diff::between(before, &frame) {
+                        Ok(diff) => {
+                            display
+                                .update_with_options(
+                                    UpdateKind::Partial,
+                                    diff,
+                                    UpdateOptions::default(),
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match partial_res {
+                        Ok(out) => Ok(out),
+                        Err(UpdateError::Cancelled) => Err(UpdateError::Cancelled),
+                        Err(_) => {
+                            bridge_hub()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .invalidate_baseline(&req.device_key);
+                            display
+                                .update_with_options(
+                                    UpdateKind::Full,
+                                    &frame,
+                                    UpdateOptions {
+                                        establish_baseline: supports_partial,
+                                        ..UpdateOptions::default()
+                                    },
+                                )
+                                .await
+                        }
+                    }
+                }
+                BridgeUploadPlan::Single {
+                    kind,
+                    drive_mode,
+                    establish_baseline,
+                } => {
+                    display
+                        .update_with_options(
+                            kind,
+                            &frame,
+                            UpdateOptions {
+                                drive_mode,
+                                establish_baseline,
+                                ..UpdateOptions::default()
+                            },
+                        )
+                        .await
+                }
+            }
+        },
         &cancel_flag,
     ) {
         Ok(Ok(out)) => out,
@@ -601,6 +669,7 @@ pub fn lan_run_upload_session(
 
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.record_upload_outcome(&req.device_key, &frame, &out);
         hub.emit_terminal_progress("completed", raw_bytes);
     }
     let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -724,6 +793,129 @@ mod tests {
         assert_eq!(recorded[1].bytes_sent, 1_234);
         assert_eq!(recorded[1].total_bytes, 1_234);
         assert!((recorded[1].fraction - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn plan_bridge_upload_routes_mono_partial_via_verified_baseline_and_invalidates_on_gray4() {
+        use od_host::coordinator::types::DriveModeSummary;
+        use od_host::update::{UpdateOutcome, UpdateRunId};
+
+        let key = "test:PARTIAL_PLAN";
+        let mono_frame = IndexedFrame {
+            width: 24,
+            height: 8,
+            scheme: ColorScheme::Mono1Bpp,
+            layout: FrameLayout::default(),
+            pixels: vec![0u8; 24 * 8],
+        };
+        let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+        let dev = coord
+            .ingest_discovery_at(
+                0,
+                DiscoveryObservation {
+                    route_kind: RouteKind::Lan {
+                        host: "127.0.0.1".to_owned(),
+                        port: 2446,
+                    },
+                    route_caps: RouteCapabilities::default(),
+                    display_name: Some(key.to_owned()),
+                    hardware_key: Some(HardwareKey::Serial(key.to_owned())),
+                    target_hint: None,
+                    panel_hint: Some((24, 8)),
+                    payload: DiscoveryPayload::None,
+                },
+            )
+            .unwrap();
+        let mut snap = coord
+            .snapshot()
+            .devices
+            .into_iter()
+            .find(|d| d.device_id == dev)
+            .unwrap();
+        snap.transfer_capabilities = TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: true,
+            supports_partial: true,
+            is_1bpp: true,
+        };
+        snap.drive_modes = vec![
+            DriveModeSummary {
+                mode_index: 0,
+                name: "full".to_owned(),
+                color_scheme: 0,
+                passes: 1,
+                requires_old_and_new_planes: false,
+            },
+            DriveModeSummary {
+                mode_index: 1,
+                name: "partial".to_owned(),
+                color_scheme: 0,
+                passes: 1,
+                requires_old_and_new_planes: true,
+            },
+        ];
+
+        // 1) Selecting 2-plane partial mode with no baseline falls back to Full + establish_baseline.
+        bridge_hub()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_baseline(key);
+        let plan1 = plan_bridge_upload(key, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
+        assert!(matches!(
+            plan1,
+            BridgeUploadPlan::Single {
+                kind: UpdateKind::Full,
+                drive_mode: None,
+                establish_baseline: true
+            }
+        ));
+
+        // 2) Recording a completed Full upload with committed_etag seeds the baseline.
+        let outcome = UpdateOutcome {
+            run_id: UpdateRunId(1),
+            confirmed_kind: UpdateKind::Full,
+            affected_bounds: None,
+            committed_etag: Some(42),
+            unchanged: false,
+            retransmissions: 0,
+        };
+        bridge_hub()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_upload_outcome(key, &mono_frame, &outcome);
+
+        let plan2 = plan_bridge_upload(key, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
+        assert!(matches!(
+            plan2,
+            BridgeUploadPlan::PartialWithFallback {
+                etag: 42,
+                supports_partial: true,
+                ..
+            }
+        ));
+
+        // 3) Recording a Gray4 upload invalidates the 1bpp baseline.
+        let gray4_frame = IndexedFrame {
+            width: 24,
+            height: 8,
+            scheme: ColorScheme::Gray4Bpp2,
+            layout: FrameLayout::default(),
+            pixels: vec![0u8; 24 * 8],
+        };
+        bridge_hub()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_upload_outcome(key, &gray4_frame, &outcome);
+        snap.drive_modes[1].requires_old_and_new_planes = true;
+        let plan3 = plan_bridge_upload(key, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
+        assert!(matches!(
+            plan3,
+            BridgeUploadPlan::Single {
+                kind: UpdateKind::Full,
+                drive_mode: None,
+                establish_baseline: true
+            }
+        ));
     }
 
     #[test]

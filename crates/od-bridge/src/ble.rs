@@ -31,7 +31,7 @@ use od_host::coordinator::Coordinator;
 use od_host::report::{opcode_label, CommandTimingEvent, TransportMetrics};
 use od_host::scripted::load_named_fixture;
 use od_host::update::{
-    AsyncClock, AsyncTransport, Display, IndexedFrame, UpdateError, UpdateKind, UpdateOptions,
+    AsyncClock, AsyncTransport, Diff, Display, IndexedFrame, UpdateError, UpdateKind, UpdateOptions,
 };
 use od_imaging::{ColorScheme, FrameLayout};
 use od_photo::{
@@ -332,6 +332,7 @@ pub(crate) struct BridgeHub {
     pub(crate) known_panels: HashMap<String, (u16, u16, ColorScheme)>,
     pub(crate) known_palettes: HashMap<(String, u8, Option<u8>), DisplayPalette>,
     pub(crate) known_configs: HashMap<String, BleProbedTagConfig>,
+    pub(crate) known_baselines: HashMap<String, (u32, IndexedFrame)>,
     connections: HashMap<u64, ActiveConnection>,
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
@@ -340,6 +341,49 @@ pub(crate) struct BridgeHub {
 }
 
 impl BridgeHub {
+    /// Returns a verified `(etag, frame)` baseline when `device_key` has a cached
+    /// 1bpp mono frame matching `frame`'s dimensions.
+    pub(crate) fn lookup_partial_baseline(
+        &self,
+        device_key: &str,
+        frame: &IndexedFrame,
+    ) -> Option<(u32, IndexedFrame)> {
+        if frame.scheme != ColorScheme::Mono1Bpp {
+            return None;
+        }
+        self.known_baselines
+            .get(device_key)
+            .filter(|(_, prev)| {
+                prev.width == frame.width
+                    && prev.height == frame.height
+                    && prev.scheme == ColorScheme::Mono1Bpp
+            })
+            .cloned()
+    }
+
+    pub(crate) fn invalidate_baseline(&mut self, device_key: &str) {
+        self.known_baselines.remove(device_key);
+    }
+
+    /// Updates or clears the cached partial baseline after a completed upload.
+    pub(crate) fn record_upload_outcome(
+        &mut self,
+        device_key: &str,
+        frame: &IndexedFrame,
+        out: &od_host::update::UpdateOutcome,
+    ) {
+        if frame.scheme == ColorScheme::Mono1Bpp {
+            if let Some(new_etag) = out.committed_etag {
+                self.known_baselines
+                    .insert(device_key.to_owned(), (new_etag, frame.clone()));
+            } else if !out.unchanged {
+                self.known_baselines.remove(device_key);
+            }
+        } else {
+            self.known_baselines.remove(device_key);
+        }
+    }
+
     pub(crate) fn reset_wire_payload_for_start(&mut self) {
         self.wire_payload_bytes_sent = 0;
     }
@@ -1591,6 +1635,115 @@ pub(crate) fn resolve_probed_scheme(
         })
 }
 
+pub(crate) fn mode_requires_old_and_new_planes(
+    snap_opt: Option<&od_host::coordinator::types::DeviceSnapshot>,
+    drive_mode: Option<u8>,
+) -> bool {
+    let Some(mode_idx) = drive_mode else {
+        return false;
+    };
+    snap_opt.is_some_and(|snap| {
+        snap.drive_modes
+            .iter()
+            .any(|m| m.mode_index == mode_idx && m.requires_old_and_new_planes)
+    })
+}
+
+async fn await_ble_upload_job(
+    display: &Display,
+    job: od_host::update::UpdateJob,
+    cancel_flag: &AtomicBool,
+) -> Result<od_host::update::UpdateOutcome, UpdateError> {
+    loop {
+        for ev in display.events() {
+            if let od_host::update::UpdateEventKind::Progress {
+                completed,
+                total: Some(total_bytes),
+                ..
+            } = ev.kind
+            {
+                if total_bytes > 0 {
+                    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                    hub.expected_total_bytes = total_bytes;
+                    if hub.metrics.end_ack_us.is_none() {
+                        let sent = completed.max(hub.wire_payload_bytes_sent).min(total_bytes);
+                        let ratio = (sent as f64 / total_bytes as f64).clamp(0.0, 1.0);
+                        hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total_bytes);
+                    }
+                }
+            }
+        }
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = display.cancel(job).await;
+            return Err(UpdateError::Cancelled);
+        }
+        match select2(
+            display.wait_outcome(job),
+            Some(WallAsyncClock::new().sleep_until(60)),
+        )
+        .await
+        {
+            Select2::First(out) => return out,
+            Select2::Second(()) => {}
+        }
+    }
+}
+
+pub(crate) enum BridgeUploadPlan {
+    PartialWithFallback {
+        etag: u32,
+        before: IndexedFrame,
+        supports_partial: bool,
+    },
+    Single {
+        kind: UpdateKind,
+        drive_mode: Option<u8>,
+        establish_baseline: bool,
+    },
+}
+
+pub(crate) fn plan_bridge_upload(
+    device_key: &str,
+    snap_opt: Option<&od_host::coordinator::types::DeviceSnapshot>,
+    kind: UpdateKind,
+    frame: &IndexedFrame,
+    resolved_drive_mode: Option<u8>,
+) -> BridgeUploadPlan {
+    let is_diff_partial_mode = mode_requires_old_and_new_planes(snap_opt, resolved_drive_mode);
+    let wants_partial = is_diff_partial_mode || kind == UpdateKind::Partial;
+    let supports_partial = snap_opt.is_some_and(|s| s.transfer_capabilities.supports_partial);
+
+    if wants_partial {
+        if supports_partial {
+            let baseline = bridge_hub()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup_partial_baseline(device_key, frame);
+            if let Some((etag, before)) = baseline {
+                return BridgeUploadPlan::PartialWithFallback {
+                    etag,
+                    before,
+                    supports_partial,
+                };
+            }
+        }
+        return BridgeUploadPlan::Single {
+            kind: UpdateKind::Full,
+            drive_mode: None,
+            establish_baseline: supports_partial && frame.scheme == ColorScheme::Mono1Bpp,
+        };
+    }
+
+    BridgeUploadPlan::Single {
+        kind,
+        drive_mode: resolved_drive_mode,
+        establish_baseline: kind == UpdateKind::Full
+            && resolved_drive_mode.is_none()
+            && frame.scheme == ColorScheme::Mono1Bpp
+            && supports_partial,
+    }
+}
+
 pub(crate) fn resolve_upload_scheme_and_mode(
     snap_opt: Option<&od_host::coordinator::types::DeviceSnapshot>,
     probed_scheme: ColorScheme,
@@ -1920,6 +2073,14 @@ pub async fn ble_run_upload_session(
         _ => UpdateKind::Full,
     };
 
+    let upload_plan = plan_bridge_upload(
+        &req.device_key,
+        Some(&snap),
+        kind,
+        &frame,
+        resolved_drive_mode,
+    );
+
     transport.reset_attempt_metrics();
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
@@ -1928,7 +2089,7 @@ pub async fn ble_run_upload_session(
         hub.wire_payload_bytes_sent = 0;
         hub.emit_progress("uploading", 0.25, 0, 0);
     }
-    let (display, driver) = Display::new(
+    let (display, mut driver) = Display::new(
         dev,
         caller,
         coord,
@@ -1936,57 +2097,71 @@ pub async fn ble_run_upload_session(
         transport.clone(),
         clock,
     );
+    if let BridgeUploadPlan::PartialWithFallback {
+        etag, ref before, ..
+    } = upload_plan
+    {
+        driver.seed_verified_baseline(etag, before.clone());
+    }
 
     let update_res = match select2(
         driver.run(),
         Some(async {
-            let job = display
-                .submit(
-                    kind,
-                    &frame,
-                    UpdateOptions {
-                        drive_mode: resolved_drive_mode,
-                        ..UpdateOptions::default()
-                    },
-                )
-                .await?;
-            loop {
-                for ev in display.events() {
-                    if let od_host::update::UpdateEventKind::Progress {
-                        completed,
-                        total: Some(total_bytes),
-                        ..
-                    } = ev.kind
-                    {
-                        if total_bytes > 0 {
-                            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                            hub.expected_total_bytes = total_bytes;
-                            if hub.metrics.end_ack_us.is_none() {
-                                let sent =
-                                    completed.max(hub.wire_payload_bytes_sent).min(total_bytes);
-                                let ratio = (sent as f64 / total_bytes as f64).clamp(0.0, 1.0);
-                                hub.emit_progress(
-                                    "uploading",
-                                    0.25 + ratio * 0.63,
-                                    sent,
-                                    total_bytes,
-                                );
-                            }
+            match upload_plan {
+                BridgeUploadPlan::PartialWithFallback {
+                    ref before,
+                    supports_partial,
+                    ..
+                } => {
+                    let partial_res = match Diff::between(before, &frame) {
+                        Ok(diff) => match display
+                            .submit(UpdateKind::Partial, diff, UpdateOptions::default())
+                            .await
+                        {
+                            Ok(job) => await_ble_upload_job(&display, job, &cancel_flag).await,
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    match partial_res {
+                        Ok(out) => Ok(out),
+                        Err(UpdateError::Cancelled) => Err(UpdateError::Cancelled),
+                        Err(_) => {
+                            bridge_hub()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .invalidate_baseline(&req.device_key);
+                            let job = display
+                                .submit(
+                                    UpdateKind::Full,
+                                    &frame,
+                                    UpdateOptions {
+                                        establish_baseline: supports_partial,
+                                        ..UpdateOptions::default()
+                                    },
+                                )
+                                .await?;
+                            await_ble_upload_job(&display, job, &cancel_flag).await
                         }
                     }
                 }
-                if cancel_flag.load(Ordering::SeqCst) {
-                    let _ = display.cancel(job).await;
-                    return Err(UpdateError::Cancelled);
-                }
-                match select2(
-                    display.wait_outcome(job),
-                    Some(WallAsyncClock::new().sleep_until(60)),
-                )
-                .await
-                {
-                    Select2::First(out) => return out,
-                    Select2::Second(()) => {}
+                BridgeUploadPlan::Single {
+                    kind,
+                    drive_mode,
+                    establish_baseline,
+                } => {
+                    let job = display
+                        .submit(
+                            kind,
+                            &frame,
+                            UpdateOptions {
+                                drive_mode,
+                                establish_baseline,
+                                ..UpdateOptions::default()
+                            },
+                        )
+                        .await?;
+                    await_ble_upload_job(&display, job, &cancel_flag).await
                 }
             }
         }),
@@ -2023,6 +2198,7 @@ pub async fn ble_run_upload_session(
         Ok(out) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                hub.record_upload_outcome(&req.device_key, &frame, &out);
                 hub.emit_terminal_progress("completed", raw_bytes);
             }
             Ok(BleSessionReport {

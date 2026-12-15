@@ -40,13 +40,18 @@ pub(super) fn configured_mode(
     } else {
         FastStreamRequirement::OldAndNewPlanes
     };
+    let seq_features = decoded_sequence
+        .or_else(|| mode_sequence_features(&selected.mode))
+        .filter(|f| f.valid);
     ConfiguredDriveMode {
         mode_index: selected.mode.mode_index(),
         color_scheme: selected.effective_color_scheme,
         passes: selected.mode.passes(),
         fast_stream_requirement,
         rectangle_alignment: assessment.alignment,
-        sequence_has_window: assessment.sequence_has_window,
+        sequence_has_window: assessment.sequence_has_window
+            || seq_features.is_some_and(|f| f.has_window),
+        image_count: seq_features.map_or(0, |f| f.image_count),
         rectangle_support: assessment.support,
         width: selected.display.pixel_width(),
         height: selected.display.pixel_height(),

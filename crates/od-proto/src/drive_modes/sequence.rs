@@ -60,6 +60,7 @@ pub(super) struct SequenceFeatures {
     pub(super) has_window: bool,
     pub(super) window_precedes_image: bool,
     pub(super) has_image: bool,
+    pub(super) image_count: u8,
     pub(super) selects_second_cs: bool,
     pub(super) image_slice_of: u8,
 }
@@ -97,6 +98,7 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
             wire::DriveSeqEscape::Busy | wire::DriveSeqEscape::Lut => 2,
             wire::DriveSeqEscape::Image => {
                 features.has_image = true;
+                features.image_count = features.image_count.saturating_add(1);
                 features.window_precedes_image |= features.has_window;
                 2
             }
@@ -136,6 +138,7 @@ fn scan_drive_sequence(mut remaining: &[u8]) -> SequenceFeatures {
                     return invalid_sequence_features();
                 }
                 features.has_image = true;
+                features.image_count = features.image_count.saturating_add(1);
                 features.window_precedes_image |= features.has_window;
                 features.image_slice_of = features.image_slice_of.max(slice_of);
                 4
