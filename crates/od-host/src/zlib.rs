@@ -16,15 +16,17 @@ pub enum ZlibRsError {
 
 /// zlib-rs backed RFC 1950 encoder configured for a 512-byte DEFLATE window.
 ///
-/// zlib-rs allocates its compressor state. At version 0.6.9 the measured minimum
-/// setting used 137,152 bytes plus this 128-byte wrapper, so this adapter is
-/// intended as a host-side backend until a lower-memory implementation is selected.
+/// The 9-bit window (`window_bits: 9`, CMF `0x18`) is fixed by the OpenDisplay
+/// protocol so constrained receivers can inflate with a 512-byte sliding window.
+/// Host-side encoder memory level is left at zlib's default (`mem_level: 8`) so
+/// compression efficiency is not penalized by tiny block/hash buffers.
 pub struct ZlibRsEncoder {
     inner: Deflate,
 }
 
 impl ZlibRsEncoder {
-    /// Create a zlib stream encoder at compression level 6 and minimum memory level.
+    /// Create a zlib stream encoder at compression level 6 with a protocol-fixed
+    /// 9-bit DEFLATE window and default host encoder memory level.
     ///
     /// zlib-rs initializes its state in this call and may panic if its allocator
     /// cannot provide the required memory.
@@ -32,7 +34,6 @@ impl ZlibRsEncoder {
         Self {
             inner: Deflate::new_with_config(DeflateConfig {
                 window_bits: 9,
-                mem_level: 1,
                 ..DeflateConfig::new(6)
             }),
         }
@@ -129,5 +130,60 @@ mod tests {
         assert_eq!(status, zlib_rs::Status::StreamEnd);
         assert_eq!(inflater.total_out(), input.len() as u64);
         assert_eq!(&decoded[..input.len()], input);
+    }
+
+    #[test]
+    fn compresses_dither_like_payload_within_9bit_decoder_window() {
+        // 800x480 1bpp-sized (48,000 B) synthetic ordered/dithered pattern:
+        // mem_level=1 expands/barely compresses this because of 256-symbol block flushes,
+        // while default mem_level compresses it substantially while still decoding at wbits=9.
+        let mut input = Vec::with_capacity(48_000);
+        let mut state: u32 = 0x1234_5678;
+        for row in 0..480usize {
+            for col in 0..100usize {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Mix smooth spatial band with dither noise so LZ77 matches occur across rows/cols
+                let band = if ((row / 16) + (col / 8)) % 2 == 0 {
+                    0xAAu8
+                } else {
+                    0x55u8
+                };
+                let noise = ((state >> 24) as u8) & 0x0F;
+                input.push(band ^ noise);
+            }
+        }
+
+        let mut encoder = ZlibRsEncoder::new();
+        let mut encoded = Vec::new();
+        let mut consumed = 0;
+        let mut scratch = [0u8; 512];
+        loop {
+            let p = encoder
+                .encode(&input[consumed..], &mut scratch, true)
+                .unwrap();
+            consumed += p.consumed;
+            encoded.extend_from_slice(&scratch[..p.written]);
+            if p.status == EncodeStatus::Finished {
+                break;
+            }
+        }
+
+        assert_eq!(consumed, input.len());
+        assert_eq!(encoded[0], 0x18, "must remain a 9-bit window zlib stream");
+        assert!(
+            encoded.len() < input.len() * 80 / 100,
+            "expected meaningful compression, got {} / {} bytes",
+            encoded.len(),
+            input.len()
+        );
+
+        let mut decoded = vec![0u8; input.len()];
+        let mut inflater = zlib_rs::Inflate::new(true, 9);
+        let status = inflater
+            .decompress(&encoded, &mut decoded, zlib_rs::InflateFlush::Finish)
+            .unwrap();
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        assert_eq!(inflater.total_out(), input.len() as u64);
+        assert_eq!(decoded, input);
     }
 }
