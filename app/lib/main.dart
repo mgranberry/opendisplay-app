@@ -110,7 +110,6 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final bool _ownsMocks;
   QuickSendDriver? _quickSend;
   StreamSubscription<void>? _quickSendSub;
-  bool _autoSendNextPick = false;
 
   StudioDestination _destination = StudioDestination.studio;
   late final TextEditingController _tagsSearchController =
@@ -214,7 +213,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     unawaited(driver.updateTileState(targetName: targetName, state: state));
   }
 
-  void _handleQuickSendTrigger() {
+  Future<void> _handleQuickSendTrigger() async {
     if (_ble.isUploading) {
       _showSnack('Transfer already in progress');
       return;
@@ -242,8 +241,13 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (_intake.selectedBytes != null) {
       unawaited(_sendToSelectedTag(trigger: 'quick_send'));
     } else {
-      _autoSendNextPick = true;
-      unawaited(_intake.pickSingle());
+      final prevGen = _intake.previewGeneration;
+      await _intake.pickSingle();
+      if (mounted &&
+          _intake.selectedBytes != null &&
+          _intake.previewGeneration != prevGen) {
+        unawaited(_sendToSelectedTag(trigger: 'quick_send'));
+      }
     }
   }
 
@@ -319,10 +323,6 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   void _onIntakeChanged() {
     if (!mounted) return;
-    if (_autoSendNextPick && _intake.selectedBytes != null) {
-      _autoSendNextPick = false;
-      unawaited(_sendToSelectedTag(trigger: 'quick_send'));
-    }
     final p = _intake.preview;
     if (p != null) {
       if (_decodedBleGeneration != p.generation) {

@@ -322,6 +322,7 @@ pub(crate) struct BridgeHub {
     progress_sink: Option<Box<dyn Fn(BleProgressEvent) + Send + Sync>>,
     pub(crate) active_job_id: u64,
     expected_total_bytes: u64,
+    wire_payload_bytes_sent: u64,
     last_progress_emit_ms: u64,
     last_progress_fraction: f64,
     pub(crate) active_panel_width: u16,
@@ -407,9 +408,13 @@ impl BridgeHub {
             let label = opcode_label("rx", &frame);
             if matches!(label, "DIRECT_END_ACK" | "PIPE_END_ACK") {
                 self.metrics.end_ack_us = Some(elapsed_us);
-                let total = self.expected_total_bytes;
-                let sent = (self.metrics.encoded_bytes as u64).max(total);
-                self.emit_progress("refreshing", 0.92, sent, total);
+                let total = if self.expected_total_bytes > 0 {
+                    self.expected_total_bytes
+                } else {
+                    self.wire_payload_bytes_sent
+                        .max(self.metrics.encoded_bytes as u64)
+                };
+                self.emit_progress("refreshing", 0.92, total, total);
             } else if label == "REFRESH_COMPLETE" {
                 self.metrics.refresh_us = Some(elapsed_us);
             }
@@ -858,15 +863,25 @@ impl AsyncTransport for BridgedBleTransport {
                         hub.metrics.first_write_us = Some(elapsed_us);
                     }
                     if is_image_data {
+                        let header_len = if op == wire::CMD_PIPE_WRITE_DATA {
+                            4
+                        } else {
+                            2
+                        };
+                        let payload_len =
+                            u64::try_from(frame.len().saturating_sub(header_len)).unwrap_or(0);
                         hub.metrics.image_writes += 1;
                         hub.metrics.encoded_bytes += frame.len();
+                        hub.wire_payload_bytes_sent =
+                            hub.wire_payload_bytes_sent.saturating_add(payload_len);
                         hub.metrics.last_data_submit_us = Some(elapsed_us);
                         let now_ms = elapsed_us / 1_000;
-                        if hub.metrics.image_writes % 4 == 1
-                            || now_ms.saturating_sub(hub.last_progress_emit_ms) >= 60
+                        if hub.expected_total_bytes > 0
+                            && (hub.metrics.image_writes % 4 == 1
+                                || now_ms.saturating_sub(hub.last_progress_emit_ms) >= 60)
                         {
-                            let total = hub.expected_total_bytes.max(1);
-                            let sent = hub.metrics.encoded_bytes as u64;
+                            let total = hub.expected_total_bytes;
+                            let sent = hub.wire_payload_bytes_sent.min(total);
                             let ratio = (sent as f64 / total as f64).clamp(0.0, 1.0);
                             hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total);
                         }
@@ -1337,6 +1352,7 @@ fn begin_ble_session(
     }
     hub.active_job_id = job_id;
     hub.expected_total_bytes = 0;
+    hub.wire_payload_bytes_sent = 0;
     hub.last_progress_fraction = 0.0;
     hub.active_panel_width = 0;
     hub.active_panel_height = 0;
@@ -1840,8 +1856,9 @@ pub async fn ble_run_upload_session(
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.active_job_id = req.job_id;
-        hub.expected_total_bytes = raw_bytes;
-        hub.emit_progress("uploading", 0.25, 0, raw_bytes);
+        hub.expected_total_bytes = 0;
+        hub.wire_payload_bytes_sent = 0;
+        hub.emit_progress("uploading", 0.25, 0, 0);
     }
     let (display, driver) = Display::new(
         dev,
@@ -1866,13 +1883,37 @@ pub async fn ble_run_upload_session(
                 )
                 .await?;
             loop {
+                for ev in display.events() {
+                    if let od_host::update::UpdateEventKind::Progress {
+                        completed,
+                        total: Some(total_bytes),
+                        ..
+                    } = ev.kind
+                    {
+                        if total_bytes > 0 {
+                            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+                            hub.expected_total_bytes = total_bytes;
+                            if hub.metrics.end_ack_us.is_none() {
+                                let sent =
+                                    completed.max(hub.wire_payload_bytes_sent).min(total_bytes);
+                                let ratio = (sent as f64 / total_bytes as f64).clamp(0.0, 1.0);
+                                hub.emit_progress(
+                                    "uploading",
+                                    0.25 + ratio * 0.63,
+                                    sent,
+                                    total_bytes,
+                                );
+                            }
+                        }
+                    }
+                }
                 if cancel_flag.load(Ordering::SeqCst) {
                     let _ = display.cancel(job).await;
                     return Err(UpdateError::Cancelled);
                 }
                 match select2(
                     display.wait_outcome(job),
-                    Some(WallAsyncClock::new().sleep_until(150)),
+                    Some(WallAsyncClock::new().sleep_until(60)),
                 )
                 .await
                 {

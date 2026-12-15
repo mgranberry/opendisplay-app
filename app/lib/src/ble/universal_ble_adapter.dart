@@ -968,13 +968,16 @@ class BleBridgeController extends ChangeNotifier {
     if (_disposed || _uploading) return;
     await loadRememberedDevices();
     if (_disposed || _uploading) return;
-    unawaited(discoverLanTags());
+    final lanFuture = discoverLanTags();
     await startScan(requestPermissions: requestPermissions);
-    if (_disposed || _status != BleAdapterStatus.scanning) return;
-
-    await Future<void>.delayed(scanDuration);
     if (_disposed) return;
-    await stopScan();
+
+    if (_status == BleAdapterStatus.scanning) {
+      await Future<void>.delayed(scanDuration);
+      if (_disposed) return;
+      await stopScan();
+    }
+    await lanFuture;
 
     final keys = visibleTags.map((t) => t.deviceKey).toList(growable: false);
     for (final key in keys) {

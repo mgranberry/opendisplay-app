@@ -70,8 +70,8 @@
         <service
             android:name=".QuickSendTileService"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher"
-            android:label="Quick Send"
+            android:icon="@drawable/ic_quick_send"
+            android:label="OpenDisplay"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

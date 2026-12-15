@@ -14,20 +14,29 @@ class QuickSendTileService : TileService() {
         const val KEY_STATE = "quick_send_state"
     }
 
+    override fun onTileAdded() {
+        super.onTileAdded()
+        refreshTile()
+    }
+
     override fun onStartListening() {
         super.onStartListening()
+        refreshTile()
+    }
+
+    private fun refreshTile() {
         val tile = qsTile ?: return
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val targetName = prefs.getString(KEY_TARGET_NAME, null)
         val state = prefs.getString(KEY_STATE, "idle") ?: "idle"
 
-        tile.label = "Quick Send"
+        tile.label = "OpenDisplay"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when (state) {
                 "uploading" -> "Sending…"
                 "permission_denied" -> "Permission needed"
-                "no_device" -> "No display selected"
-                else -> targetName ?: "Tap to send"
+                "no_device" -> "No display"
+                else -> targetName ?: "Quick Send"
             }
         }
         tile.state = when (state) {
