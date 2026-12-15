@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Convert an nRF52840 ELF or raw binary into an Adafruit UF2 image (family 0xADA52840)."""
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+UF2_MAGIC_START0 = 0x0A324655
+UF2_MAGIC_START1 = 0x9E5D5157
+UF2_MAGIC_END = 0x0AB16F30
+UF2_FLAG_FAMILY_ID_PRESENT = 0x00002000
+NRF52840_FAMILY_ID = 0xADA52840
+APP_FLASH_ORIGIN = 0x00027000
+PAYLOAD_SIZE = 256
+
+
+def elf32_to_bin(elf_bytes: bytes, min_paddr: int) -> tuple[bytes, int]:
+    """Extract contiguous flash image and base physical address from a 32-bit LE ELF.
+
+    Skips lld's synthetic header-only PT_LOAD segment (p_offset == 0 below `min_paddr`).
+    """
+    if elf_bytes[:5] != b"\x7fELF\x01" or elf_bytes[5] != 1:
+        raise SystemExit("error: expected 32-bit little-endian ELF")
+    e_phoff, = struct.unpack_from("<I", elf_bytes, 28)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", elf_bytes, 42)
+    segments = []
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, p_offset, _p_vaddr, p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
+            struct.unpack_from("<IIIIIIII", elf_bytes, off)
+        )
+        if p_type == 1 and p_filesz > 0 and p_paddr >= min_paddr:  # PT_LOAD in flash
+            segments.append((p_paddr, elf_bytes[p_offset : p_offset + p_filesz]))
+    if not segments:
+        raise SystemExit(f"error: ELF has no PT_LOAD segments at >= 0x{min_paddr:08X}")
+    segments.sort(key=lambda s: s[0])
+    base = segments[0][0]
+    end = max(addr + len(data) for addr, data in segments)
+    out = bytearray(b"\xff" * (end - base))
+    for addr, data in segments:
+        out[addr - base : addr - base + len(data)] = data
+    return bytes(out), base
+
+
+def bin_to_uf2(data: bytes, base_addr: int, family_id: int) -> bytes:
+    num_blocks = (len(data) + PAYLOAD_SIZE - 1) // PAYLOAD_SIZE
+    out = bytearray()
+    for block_no in range(num_blocks):
+        chunk = data[block_no * PAYLOAD_SIZE : (block_no + 1) * PAYLOAD_SIZE]
+        padded = chunk + b"\x00" * (476 - len(chunk))
+        header = struct.pack(
+            "<IIIIIIII",
+            UF2_MAGIC_START0,
+            UF2_MAGIC_START1,
+            UF2_FLAG_FAMILY_ID_PRESENT,
+            base_addr + block_no * PAYLOAD_SIZE,
+            PAYLOAD_SIZE,
+            block_no,
+            num_blocks,
+            family_id,
+        )
+        out += header + padded + struct.pack("<I", UF2_MAGIC_END)
+    return bytes(out)
+
+
+def main() -> None:
+    if len(sys.argv) < 3:
+        raise SystemExit(f"usage: {sys.argv[0]} <input.elf|input.bin> <output.uf2> [base_hex]")
+    src = Path(sys.argv[1])
+    dst = Path(sys.argv[2])
+    min_base = int(sys.argv[3], 16) if len(sys.argv) >= 4 else APP_FLASH_ORIGIN
+
+    raw = src.read_bytes()
+    if raw[:4] == b"\x7fELF":
+        raw, base = elf32_to_bin(raw, min_base)
+    else:
+        base = min_base
+
+    uf2 = bin_to_uf2(raw, base, NRF52840_FAMILY_ID)
+    dst.write_bytes(uf2)
+    print(f"wrote {dst} ({len(raw)} B binary -> {len(uf2)} B UF2, {len(uf2)//512} blocks @ 0x{base:08X})")
+
+
+if __name__ == "__main__":
+    main()

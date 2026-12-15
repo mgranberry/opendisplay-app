@@ -5,19 +5,25 @@ edition = "2021"
 publish = false
 
 [dependencies]
-od-device = { path = "../../crates/od-device" }
-od-device-ble = { path = "../../crates/od-device-ble" }
+od-device = { path = "../../crates/od-device", features = ["bounded-inflate", "epd"] }
+od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding"] }
+od-nrf = { path = "../od-nrf", features = ["nrf52840"] }
 od-proto = { path = "../../crates/od-proto" }
 cortex-m = "0.7"
-embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
-nrf-sdc = { version = "=0.4.0", features = ["nrf52840", "peripheral"] }
-nrf-mpsl = { version = "=0.4.0", features = ["nrf52840", "critical-section-impl"] }
-static_cell = "2"
-embassy-nrf = { version = "0.11", features = ["nrf52840", "time-driver-rtc1"] }
 cortex-m-rt = "0.7"
-panic-probe = { version = "1", features = ["print-rtt"] }
-defmt-rtt = "1"
 defmt = "1"
+defmt-rtt = "1"
+embassy-embedded-hal = "0.6"
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
+embassy-nrf = { version = "0.11", features = ["nrf52840", "time-driver-rtc1", "gpiote"] }
+embassy-sync = "0.8"
+embassy-time = "0.5"
+embedded-hal = "1"
+embedded-hal-async = "1"
+nrf-mpsl = { version = "=0.4.0", features = ["nrf52840", "critical-section-impl"] }
+nrf-sdc = { version = "=0.4.0", features = ["nrf52840", "peripheral"] }
+panic-probe = { version = "1", features = ["print-rtt"] }
+static_cell = "2"
 
 [profile.release]
 opt-level = "s"
