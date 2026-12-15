@@ -685,8 +685,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     );
     final double sentFraction;
     if (prog?.stage == 'uploading' && totalBytes > 0) {
-      final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.63;
-      sentFraction = rawSent.clamp(ackedFraction, 0.88);
+      final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.67;
+      sentFraction = rawSent.clamp(ackedFraction, 0.92);
     } else {
       sentFraction = ackedFraction;
     }

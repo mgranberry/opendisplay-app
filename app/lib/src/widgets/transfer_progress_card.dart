@@ -175,8 +175,8 @@ class _TransferProgressCardState extends State<TransferProgressCard>
     final totalBytes = prog?.totalBytes.toInt() ?? 0;
     final double sentFraction;
     if (stage == 'uploading' && totalBytes > 0) {
-      final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.63;
-      sentFraction = rawSent.clamp(targetFraction, 0.88);
+      final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.67;
+      sentFraction = rawSent.clamp(targetFraction, 0.92);
     } else {
       sentFraction = targetFraction;
     }

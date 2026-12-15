@@ -231,6 +231,10 @@ pub struct BleProbedTagConfig {
     pub display_count: u8,
 }
 
+const UPLOAD_PROGRESS_START: f64 = 0.25;
+const UPLOAD_PROGRESS_END: f64 = 0.92;
+const UPLOAD_PROGRESS_SPAN: f64 = UPLOAD_PROGRESS_END - UPLOAD_PROGRESS_START;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BleProgressEvent {
     pub job_id: u64,
@@ -555,7 +559,7 @@ impl BridgeHub {
                 };
                 self.wire_payload_bytes_sent = total;
                 self.wire_payload_bytes_acked = total;
-                self.emit_progress("refreshing", 0.92, total, total, total);
+                self.emit_progress("refreshing", UPLOAD_PROGRESS_END, total, total, total);
             } else if label == "REFRESH_COMPLETE" {
                 self.metrics.refresh_us = Some(elapsed_us);
             }
@@ -1026,7 +1030,7 @@ impl AsyncTransport for BridgedBleTransport {
                             let acked_ratio = (acked as f64 / total as f64).clamp(0.0, 1.0);
                             hub.emit_progress(
                                 "uploading",
-                                0.25 + acked_ratio * 0.63,
+                                UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
                                 sent,
                                 acked,
                                 total,
@@ -1755,7 +1759,7 @@ async fn await_ble_upload_job(
                     let acked_ratio = (acked as f64 / total_bytes as f64).clamp(0.0, 1.0);
                     hub.emit_progress(
                         "uploading",
-                        0.25 + acked_ratio * 0.63,
+                        UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
                         sent,
                         acked,
                         total_bytes,
