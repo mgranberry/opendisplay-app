@@ -15,6 +15,7 @@ od-esp32 = { path = "../od-esp32", features = ["esp32c3"] }
 od-proto = { path = "../../crates/od-proto" }
 embassy-embedded-hal = "0.6"
 embassy-executor = "0.10"
+embassy-futures = "0.1"
 embassy-sync = "0.8"
 embassy-time = "0.5"
 embedded-hal = "1"

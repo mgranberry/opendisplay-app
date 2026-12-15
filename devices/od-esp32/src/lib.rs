@@ -273,8 +273,8 @@ pub mod storage {
     impl<'d> EspFlashRegion<'d> {
         /// Create a region at `base_offset` (must be 4 KiB sector-aligned and outside `.text`/`.rodata`).
         pub fn new(flash: FLASH<'d>, base_offset: u32) -> Result<Self, FlashError> {
-            let flash = Flash::new(flash, FlashConfig::default())
-                .map_err(|_| FlashError::NotAligned)?;
+            let flash =
+                Flash::new(flash, FlashConfig::default()).map_err(|_| FlashError::NotAligned)?;
             let region_bytes = TOTAL_RESERVED_SECTORS * (SECTOR_SIZE as u32);
             if !base_offset.is_multiple_of(SECTOR_SIZE as u32)
                 || base_offset
@@ -312,7 +312,10 @@ pub mod storage {
             }
             let bond_base = self.base_offset + BOND_SECTOR_INDEX * (SECTOR_SIZE as u32);
             // SAFETY: `bond_base..bond_base + SECTOR_SIZE` is reserved outside `.text`/`.rodata`.
-            unsafe { self.flash.erase(bond_base, bond_base + (SECTOR_SIZE as u32))? };
+            unsafe {
+                self.flash
+                    .erase(bond_base, bond_base + (SECTOR_SIZE as u32))?
+            };
             let mut pos = 0usize;
             while pos < data.len() {
                 let mut word_bytes = [0xFFu8; 4];
@@ -416,6 +419,44 @@ pub mod adc {
     {
         let mut sum = 0u32;
         for _ in 0..ADC_AVG_SAMPLES {
+            let sample = loop {
+                match adc.read_oneshot(pin) {
+                    Ok(v) => break v,
+                    Err(nb::Error::WouldBlock) => core::hint::spin_loop(),
+                    Err(_) => return None,
+                }
+            };
+            sum += u32::from(sample);
+        }
+        Some((sum / ADC_AVG_SAMPLES as u32) as u16)
+    }
+
+    /// Low-power resistor-ladder read: takes a single oneshot sample first and
+    /// returns immediately when `sample >= idle_threshold` (no button pressed),
+    /// only averaging the remaining `ADC_AVG_SAMPLES - 1` samples when a button
+    /// is actively pulling the ladder below `idle_threshold`.
+    pub fn read_ladder_fast<'a, ADCX, PIN, CS>(
+        adc: &mut Adc<'a, ADCX, Blocking>,
+        pin: &mut AdcPin<PIN, ADCX, CS>,
+        idle_threshold: u16,
+    ) -> Option<u16>
+    where
+        ADCX: esp_hal::analog::adc::RegisterAccess + 'a,
+        PIN: AdcChannel,
+        CS: AdcCalScheme<ADCX>,
+    {
+        let first = loop {
+            match adc.read_oneshot(pin) {
+                Ok(v) => break v,
+                Err(nb::Error::WouldBlock) => core::hint::spin_loop(),
+                Err(_) => return None,
+            }
+        };
+        if first >= idle_threshold {
+            return Some(first);
+        }
+        let mut sum = u32::from(first);
+        for _ in 1..ADC_AVG_SAMPLES {
             let sample = loop {
                 match adc.read_oneshot(pin) {
                     Ok(v) => break v,

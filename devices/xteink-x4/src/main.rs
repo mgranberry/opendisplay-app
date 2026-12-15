@@ -2,9 +2,10 @@
 #![no_main]
 
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
+use embassy_futures::select::select;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_alloc as _;
 mod app;
 use esp_backtrace as _;
@@ -29,11 +30,13 @@ use static_cell::StaticCell;
 const CONFIG_FLASH_OFFSET: u32 = 0x003F_0000;
 const BUTTON_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const BUTTON_FAST_POLL_MS: u32 = 25;
-const BUTTON_SLOW_POLL_MS: u32 = 100;
+const BUTTON_SLOW_POLL_MS: u32 = 250;
 const BUTTON_BOOST_MS: u32 = 5_000;
 const POWER_SAMPLE_INTERVAL_MS: u32 = 5_000;
 const LADDER_HYSTERESIS: u16 = 100;
 const LADDER_DEBOUNCE_SAMPLES: u8 = 2;
+/// Above highest button band (`3750`) + hysteresis (`100`) so idle polls take 1 ADC sample.
+const LADDER_IDLE_FAST_THRESHOLD: u16 = 3900;
 /// EPD DC (LOW), EPD RST (HIGH), and EPD CS (HIGH) held across deep sleep (`GPIO 12` SD CS and `GPIO 13` latch held via handles).
 const SLEEP_HOLD_PINS: &[u8] = &[4, 5, 21];
 
@@ -117,7 +120,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         mut l2_pin,
         usb_sense,
         mut usb_wake_lock,
-        pwr_btn,
+        mut pwr_btn,
         pwr_latch,
         sd_cs,
         deep_sleep,
@@ -147,18 +150,33 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     let mut poll_ms = BUTTON_FAST_POLL_MS;
     let mut power_sample_ms = 0u32;
     let mut first_poll = true;
+    let mut last_tick = Instant::now();
 
     loop {
         let dt_ms = if first_poll {
             first_poll = false;
+            last_tick = Instant::now();
             0
         } else {
-            Timer::after(Duration::from_millis(u64::from(poll_ms))).await;
-            poll_ms
+            // Wake immediately on a power-button GPIO edge or at the adaptive poll interval.
+            let _ = select(
+                Timer::after(Duration::from_millis(u64::from(poll_ms))),
+                pwr_btn.wait_for_any_edge(),
+            )
+            .await;
+            let now = Instant::now();
+            let elapsed = u32::try_from(now.saturating_duration_since(last_tick).as_millis())
+                .unwrap_or(u32::MAX);
+            last_tick = now;
+            elapsed
         };
 
-        let l1_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
-        let l2_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
+        let l1_raw =
+            od_esp32::adc::read_ladder_fast(&mut adc1, &mut l1_pin, LADDER_IDLE_FAST_THRESHOLD)
+                .unwrap_or(4095);
+        let l2_raw =
+            od_esp32::adc::read_ladder_fast(&mut adc1, &mut l2_pin, LADDER_IDLE_FAST_THRESHOLD)
+                .unwrap_or(4095);
         let pwr_inverted = app::TELEMETRY.input_inverted(0);
         let usb_high = usb_sense.is_high();
         usb_wake_lock.sync(usb_high);
