@@ -148,6 +148,41 @@ class BleDiscoveredTag {
           msdError == other.msdError;
 }
 
+class BleDriveMode {
+  final int modeIndex;
+  final String name;
+  final int colorSchemeWire;
+  final int passes;
+  final bool supported;
+
+  const BleDriveMode({
+    required this.modeIndex,
+    required this.name,
+    required this.colorSchemeWire,
+    required this.passes,
+    required this.supported,
+  });
+
+  @override
+  int get hashCode =>
+      modeIndex.hashCode ^
+      name.hashCode ^
+      colorSchemeWire.hashCode ^
+      passes.hashCode ^
+      supported.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BleDriveMode &&
+          runtimeType == other.runtimeType &&
+          modeIndex == other.modeIndex &&
+          name == other.name &&
+          colorSchemeWire == other.colorSchemeWire &&
+          passes == other.passes &&
+          supported == other.supported;
+}
+
 class BleEffectiveLimits {
   final BigInt connectionId;
   final int? attMtu;
@@ -228,6 +263,7 @@ class BleProbedTagConfig {
   final int panelHeight;
   final int colorSchemeWire;
   final bool hasCalibration;
+  final List<BleDriveMode> driveModes;
 
   const BleProbedTagConfig({
     required this.deviceKey,
@@ -236,6 +272,7 @@ class BleProbedTagConfig {
     required this.panelHeight,
     required this.colorSchemeWire,
     required this.hasCalibration,
+    required this.driveModes,
   });
 
   @override
@@ -245,7 +282,8 @@ class BleProbedTagConfig {
       panelWidth.hashCode ^
       panelHeight.hashCode ^
       colorSchemeWire.hashCode ^
-      hasCalibration.hashCode;
+      hasCalibration.hashCode ^
+      driveModes.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -257,7 +295,8 @@ class BleProbedTagConfig {
           panelWidth == other.panelWidth &&
           panelHeight == other.panelHeight &&
           colorSchemeWire == other.colorSchemeWire &&
-          hasCalibration == other.hasCalibration;
+          hasCalibration == other.hasCalibration &&
+          driveModes == other.driveModes;
 }
 
 class BleProgressEvent {
@@ -422,6 +461,7 @@ class BleUploadSessionRequest {
   final int width;
   final int height;
   final int colorSchemeWire;
+  final int? driveMode;
   final Uint8List rgba;
   final Uint8List encodedImage;
   final int rotationDeg;
@@ -439,6 +479,7 @@ class BleUploadSessionRequest {
     required this.width,
     required this.height,
     required this.colorSchemeWire,
+    this.driveMode,
     required this.rgba,
     required this.encodedImage,
     required this.rotationDeg,
@@ -458,6 +499,7 @@ class BleUploadSessionRequest {
       width.hashCode ^
       height.hashCode ^
       colorSchemeWire.hashCode ^
+      driveMode.hashCode ^
       rgba.hashCode ^
       encodedImage.hashCode ^
       rotationDeg.hashCode ^
@@ -479,6 +521,7 @@ class BleUploadSessionRequest {
           width == other.width &&
           height == other.height &&
           colorSchemeWire == other.colorSchemeWire &&
+          driveMode == other.driveMode &&
           rgba == other.rgba &&
           encodedImage == other.encodedImage &&
           rotationDeg == other.rotationDeg &&

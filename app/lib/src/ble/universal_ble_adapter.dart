@@ -366,15 +366,21 @@ class BleBridgeController extends ChangeNotifier {
       _latestProgress = ev;
       final deviceKey = _activeUploadDeviceKey;
       if (deviceKey != null && ev.panelWidth > 0 && ev.panelHeight > 0) {
-        final prev = _tagConfigs[deviceKey];
-        _tagConfigs[deviceKey] = frb_ble.BleProbedTagConfig(
-          deviceKey: deviceKey,
-          configReadOk: true,
-          panelWidth: ev.panelWidth,
-          panelHeight: ev.panelHeight,
-          colorSchemeWire: ev.colorSchemeWire,
-          hasCalibration: prev?.hasCalibration ?? false,
-        );
+        final rustCached = frb.bleGetCachedTagConfig(deviceKey: deviceKey);
+        if (rustCached != null && rustCached.panelWidth > 0) {
+          _tagConfigs[deviceKey] = rustCached;
+        } else {
+          final prev = _tagConfigs[deviceKey];
+          _tagConfigs[deviceKey] = frb_ble.BleProbedTagConfig(
+            deviceKey: deviceKey,
+            configReadOk: true,
+            panelWidth: ev.panelWidth,
+            panelHeight: ev.panelHeight,
+            colorSchemeWire: ev.colorSchemeWire,
+            hasCalibration: prev?.hasCalibration ?? false,
+            driveModes: prev?.driveModes ?? const [],
+          );
+        }
       }
       _safeNotify();
     });
@@ -546,6 +552,7 @@ class BleBridgeController extends ChangeNotifier {
     String refreshMode = 'full',
     String algorithm = 'burkes',
     int colorSchemeWire = 0xFF,
+    int? driveMode,
     Uint8List? encodedImage,
     int rotationDeg = 0,
     String fitMode = 'cover',
@@ -597,6 +604,7 @@ class BleBridgeController extends ChangeNotifier {
           colorSchemeWire: colorSchemeWire != 0xFF
               ? colorSchemeWire
               : knownScheme,
+          driveMode: driveMode,
           rgba: Uint8List(0),
           encodedImage: encodedImage ?? Uint8List(0),
           rotationDeg: rotationDeg,
@@ -610,15 +618,21 @@ class BleBridgeController extends ChangeNotifier {
       if (_disposed) return null;
       _lastReport = report;
       if (report.panelWidth > 0 && report.panelHeight > 0) {
-        final prev = _tagConfigs[tag.deviceKey];
-        _tagConfigs[tag.deviceKey] = frb_ble.BleProbedTagConfig(
-          deviceKey: tag.deviceKey,
-          configReadOk: report.configReadOk,
-          panelWidth: report.panelWidth,
-          panelHeight: report.panelHeight,
-          colorSchemeWire: report.colorSchemeWire,
-          hasCalibration: prev?.hasCalibration ?? false,
-        );
+        final rustCached = frb.bleGetCachedTagConfig(deviceKey: tag.deviceKey);
+        if (rustCached != null && rustCached.panelWidth > 0) {
+          _tagConfigs[tag.deviceKey] = rustCached;
+        } else {
+          final prev = _tagConfigs[tag.deviceKey];
+          _tagConfigs[tag.deviceKey] = frb_ble.BleProbedTagConfig(
+            deviceKey: tag.deviceKey,
+            configReadOk: report.configReadOk,
+            panelWidth: report.panelWidth,
+            panelHeight: report.panelHeight,
+            colorSchemeWire: report.colorSchemeWire,
+            hasCalibration: prev?.hasCalibration ?? false,
+            driveModes: prev?.driveModes ?? const [],
+          );
+        }
       }
       _lastError = report.error;
       return report;

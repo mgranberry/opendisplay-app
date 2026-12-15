@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 75347342;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -526715566;
 
 // Section: executor
 
@@ -71,6 +71,36 @@ fn wire__crate__api__allocate_job_id_impl(
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
                 let output_ok = Ok::<_, ()>(crate::api::allocate_job_id())?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__ble_get_cached_tag_config_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_get_cached_tag_config",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::ble_get_cached_tag_config(api_device_key))?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -906,6 +936,24 @@ impl SseDecode for crate::ble::BleDiscoveredTag {
     }
 }
 
+impl SseDecode for crate::ble::BleDriveMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_modeIndex = <u8>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
+        let mut var_passes = <u8>::sse_decode(deserializer);
+        let mut var_supported = <bool>::sse_decode(deserializer);
+        return crate::ble::BleDriveMode {
+            mode_index: var_modeIndex,
+            name: var_name,
+            color_scheme_wire: var_colorSchemeWire,
+            passes: var_passes,
+            supported: var_supported,
+        };
+    }
+}
+
 impl SseDecode for crate::ble::BleEffectiveLimits {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -957,6 +1005,7 @@ impl SseDecode for crate::ble::BleProbedTagConfig {
         let mut var_panelHeight = <u16>::sse_decode(deserializer);
         let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
         let mut var_hasCalibration = <bool>::sse_decode(deserializer);
+        let mut var_driveModes = <Vec<crate::ble::BleDriveMode>>::sse_decode(deserializer);
         return crate::ble::BleProbedTagConfig {
             device_key: var_deviceKey,
             config_read_ok: var_configReadOk,
@@ -964,6 +1013,7 @@ impl SseDecode for crate::ble::BleProbedTagConfig {
             panel_height: var_panelHeight,
             color_scheme_wire: var_colorSchemeWire,
             has_calibration: var_hasCalibration,
+            drive_modes: var_driveModes,
         };
     }
 }
@@ -1056,6 +1106,7 @@ impl SseDecode for crate::ble::BleUploadSessionRequest {
         let mut var_width = <u16>::sse_decode(deserializer);
         let mut var_height = <u16>::sse_decode(deserializer);
         let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
+        let mut var_driveMode = <Option<u8>>::sse_decode(deserializer);
         let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
         let mut var_encodedImage = <Vec<u8>>::sse_decode(deserializer);
         let mut var_rotationDeg = <u16>::sse_decode(deserializer);
@@ -1072,6 +1123,7 @@ impl SseDecode for crate::ble::BleUploadSessionRequest {
             width: var_width,
             height: var_height,
             color_scheme_wire: var_colorSchemeWire,
+            drive_mode: var_driveMode,
             rgba: var_rgba,
             encoded_image: var_encodedImage,
             rotation_deg: var_rotationDeg,
@@ -1184,6 +1236,18 @@ impl SseDecode for Vec<crate::ble::BleDiscoveredTag> {
     }
 }
 
+impl SseDecode for Vec<crate::ble::BleDriveMode> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::ble::BleDriveMode>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::ble::BleMsdEntry> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1254,6 +1318,17 @@ impl SseDecode for Option<crate::ble::BleDiscoveredTag> {
     }
 }
 
+impl SseDecode for Option<crate::ble::BleProbedTagConfig> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::ble::BleProbedTagConfig>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<i16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1292,6 +1367,17 @@ impl SseDecode for Option<u32> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<u8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u8>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -1484,14 +1570,14 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        10 => wire__crate__api__ble_open_command_channel_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__ble_open_progress_channel_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__ble_probe_tag_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__ble_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__ble_open_command_channel_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__ble_open_progress_channel_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__ble_probe_tag_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__ble_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1505,19 +1591,20 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         1 => wire__crate__api__allocate_job_id_impl(ptr, rust_vec_len, data_len),
-        2 => wire__crate__api__ble_ingest_advertisement_impl(ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__ble_list_discovered_tags_impl(ptr, rust_vec_len, data_len),
-        4 => wire__crate__api__ble_on_connected_impl(ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__ble_on_disconnected_impl(ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__ble_on_gatt_error_impl(ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__ble_on_gatt_ready_impl(ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__ble_on_notification_impl(ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__ble_on_write_complete_impl(ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__ble_retire_all_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        2 => wire__crate__api__ble_get_cached_tag_config_impl(ptr, rust_vec_len, data_len),
+        3 => wire__crate__api__ble_ingest_advertisement_impl(ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__ble_list_discovered_tags_impl(ptr, rust_vec_len, data_len),
+        5 => wire__crate__api__ble_on_connected_impl(ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__ble_on_disconnected_impl(ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__ble_on_gatt_error_impl(ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__ble_on_gatt_ready_impl(ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__ble_on_notification_impl(ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__ble_on_write_complete_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__ble_retire_all_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1595,6 +1682,25 @@ impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleDiscoveredTag>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleDriveMode {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.mode_index.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
+            self.passes.into_into_dart().into_dart(),
+            self.supported.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::BleDriveMode {}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleDriveMode> for crate::ble::BleDriveMode {
+    fn into_into_dart(self) -> crate::ble::BleDriveMode {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::ble::BleEffectiveLimits {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -1662,6 +1768,7 @@ impl flutter_rust_bridge::IntoDart for crate::ble::BleProbedTagConfig {
             self.panel_height.into_into_dart().into_dart(),
             self.color_scheme_wire.into_into_dart().into_dart(),
             self.has_calibration.into_into_dart().into_dart(),
+            self.drive_modes.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -1751,6 +1858,7 @@ impl flutter_rust_bridge::IntoDart for crate::ble::BleUploadSessionRequest {
             self.width.into_into_dart().into_dart(),
             self.height.into_into_dart().into_dart(),
             self.color_scheme_wire.into_into_dart().into_dart(),
+            self.drive_mode.into_into_dart().into_dart(),
             self.rgba.into_into_dart().into_dart(),
             self.encoded_image.into_into_dart().into_dart(),
             self.rotation_deg.into_into_dart().into_dart(),
@@ -2040,6 +2148,17 @@ impl SseEncode for crate::ble::BleDiscoveredTag {
     }
 }
 
+impl SseEncode for crate::ble::BleDriveMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u8>::sse_encode(self.mode_index, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <u8>::sse_encode(self.color_scheme_wire, serializer);
+        <u8>::sse_encode(self.passes, serializer);
+        <bool>::sse_encode(self.supported, serializer);
+    }
+}
+
 impl SseEncode for crate::ble::BleEffectiveLimits {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2076,6 +2195,7 @@ impl SseEncode for crate::ble::BleProbedTagConfig {
         <u16>::sse_encode(self.panel_height, serializer);
         <u8>::sse_encode(self.color_scheme_wire, serializer);
         <bool>::sse_encode(self.has_calibration, serializer);
+        <Vec<crate::ble::BleDriveMode>>::sse_encode(self.drive_modes, serializer);
     }
 }
 
@@ -2132,6 +2252,7 @@ impl SseEncode for crate::ble::BleUploadSessionRequest {
         <u16>::sse_encode(self.width, serializer);
         <u16>::sse_encode(self.height, serializer);
         <u8>::sse_encode(self.color_scheme_wire, serializer);
+        <Option<u8>>::sse_encode(self.drive_mode, serializer);
         <Vec<u8>>::sse_encode(self.rgba, serializer);
         <Vec<u8>>::sse_encode(self.encoded_image, serializer);
         <u16>::sse_encode(self.rotation_deg, serializer);
@@ -2215,6 +2336,16 @@ impl SseEncode for Vec<crate::ble::BleDiscoveredTag> {
     }
 }
 
+impl SseEncode for Vec<crate::ble::BleDriveMode> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::ble::BleDriveMode>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::ble::BleMsdEntry> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2275,6 +2406,16 @@ impl SseEncode for Option<crate::ble::BleDiscoveredTag> {
     }
 }
 
+impl SseEncode for Option<crate::ble::BleProbedTagConfig> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::ble::BleProbedTagConfig>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<i16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2311,6 +2452,16 @@ impl SseEncode for Option<u32> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<u8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u8>::sse_encode(value, serializer);
         }
     }
 }

@@ -2149,6 +2149,7 @@ impl<S: Storage> Coordinator<S> {
                         dev.drive_caps = None;
                         dev.drive_modes.clear();
                         dev.calibrations.clear();
+                        dev.gray4_code_map = None;
                         dev.transfer_caps = state::DEFAULT_TRANSFER_CAPS;
                         dev.partial_state
                             .invalidate(InvalidationReason::DeviceChanged);
@@ -2162,12 +2163,14 @@ impl<S: Storage> Coordinator<S> {
                             dev.drive_modes =
                                 parse_drive_mode_summaries(raw_config, caps.color_scheme());
                             dev.calibrations = parse_calibration_summaries(raw_config);
+                            dev.gray4_code_map = parse_gray4_code_map(raw_config);
                         } else {
                             // Non-empty config without drive-mode capabilities invalidates stale
                             // cached capabilities so they cannot authorize future uploads (R6).
                             dev.drive_caps = None;
                             dev.drive_modes.clear();
                             dev.calibrations.clear();
+                            dev.gray4_code_map = None;
                             next_tc.supports_partial = false;
                             dev.partial_state
                                 .invalidate(InvalidationReason::DeviceChanged);
@@ -2526,4 +2529,54 @@ fn parse_calibration_summaries(raw_config: &[u8]) -> Vec<types::CalibrationSumma
         });
     }
     calibrations
+}
+
+fn parse_gray4_code_map(raw_config: &[u8]) -> Option<[u8; 4]> {
+    let env = od_proto::config::FlexEnvelope::parse(raw_config).ok()?;
+    for item in env
+        .tlvs()
+        .iter_of::<od_proto::generated::tlv_schema::DisplayPanel<'_>>()
+    {
+        let Ok((_, panel)) = item else { continue };
+        if panel.instance_number() != 0 {
+            continue;
+        }
+        if u32::from(panel.panel_flags())
+            & od_proto::generated::wire_constants::OD_PANEL_FLAG_GRAY4_MAP
+            != 0
+        {
+            let map = *panel.code_map();
+            let mut seen = [false; 4];
+            let valid = map.iter().all(|&c| {
+                let idx = usize::from(c);
+                idx < 4 && !core::mem::replace(&mut seen[idx], true)
+            });
+            if valid {
+                return Some(map);
+            }
+        }
+        break;
+    }
+    for item in env
+        .tlvs()
+        .iter_of::<od_proto::generated::tlv_schema::DisplayConfigRef<'_>>()
+    {
+        let Ok((_, display)) = item else { continue };
+        if display.instance_number() != 0 {
+            continue;
+        }
+        if matches!(
+            od_proto::generated::wire_constants::PanelIC::from_wire(u32::from(
+                display.panel_ic_type()
+            )),
+            Some(
+                od_proto::generated::wire_constants::PanelIC::Ep426800x4804gray
+                    | od_proto::generated::wire_constants::PanelIC::Ep368792x5284gray
+            )
+        ) {
+            return Some([3, 2, 1, 0]);
+        }
+        break;
+    }
+    None
 }

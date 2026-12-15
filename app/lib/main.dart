@@ -9,6 +9,7 @@ import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/intake/image_intake.dart';
 import 'src/rust/api.dart' as frb;
+import 'src/rust/ble.dart' as frb_ble;
 import 'src/theme/studio_theme.dart';
 import 'src/widgets/physical_epaper_preview.dart';
 import 'src/widgets/transfer_progress_card.dart';
@@ -68,6 +69,8 @@ class _StudioShellPageState extends State<StudioShellPage> {
   late final bool _ownsIntake;
   String _bleAlgorithm = 'ordered';
   int _colorModeWire = 0xFF;
+  int? _selectedDriveMode;
+  String? _lastSelectedTagKey;
   ui.Image? _decodedPreview;
   BigInt? _decodedGeneration;
   ui.Image? _decodedBlePreview;
@@ -125,12 +128,20 @@ class _StudioShellPageState extends State<StudioShellPage> {
       3 => 'BWRY',
       4 => 'Spectra 6',
       5 => 'Gray4',
-      7 => '6-Color',
+      6 => 'Gray16',
+      7 => '7-Color',
+      10 => 'BWRY 16',
       _ => 'Scheme $wire',
     };
   }
 
   void _onBleChanged() {
+    final selectedKey = _ble.selectedTag?.deviceKey;
+    if (selectedKey != _lastSelectedTagKey) {
+      _lastSelectedTagKey = selectedKey;
+      _selectedDriveMode = null;
+      _colorModeWire = 0xFF;
+    }
     final target = _resolvedBleTarget();
     if (target != null) {
       _intake.setDisplayTarget(
@@ -396,14 +407,37 @@ class _StudioShellPageState extends State<StudioShellPage> {
                                   ] else if (cached != null &&
                                       cached.panelWidth > 0) ...[
                                     const SizedBox(height: 4),
-                                    Text(
-                                      '${cached.panelWidth}×${cached.panelHeight}'
-                                      ' · ${_schemeLabel(cached.colorSchemeWire)}'
-                                      '${cached.hasCalibration ? " · calibrated" : ""}',
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        color: StudioColors.mutedInk,
-                                      ),
+                                    Builder(
+                                      builder: (context) {
+                                        final altModes = cached.driveModes
+                                            .where(
+                                              (m) =>
+                                                  m.supported &&
+                                                  m.colorSchemeWire !=
+                                                      cached.colorSchemeWire,
+                                            )
+                                            .map(
+                                              (m) => m.name.isNotEmpty
+                                                  ? m.name
+                                                  : _schemeLabel(
+                                                      m.colorSchemeWire,
+                                                    ),
+                                            )
+                                            .toList(growable: false);
+                                        final altSuffix = altModes.isEmpty
+                                            ? ''
+                                            : ' (+${altModes.join(", ")})';
+                                        return Text(
+                                          '${cached.panelWidth}×${cached.panelHeight}'
+                                          ' · ${_schemeLabel(cached.colorSchemeWire)}'
+                                          '$altSuffix'
+                                          '${cached.hasCalibration ? " · calibrated" : ""}',
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            color: StudioColors.mutedInk,
+                                          ),
+                                        );
+                                      },
                                     ),
                                   ],
                                 ],
@@ -431,34 +465,64 @@ class _StudioShellPageState extends State<StudioShellPage> {
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
                 ),
                 const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final mode in const [
-                      (0xFF, 'Auto'),
-                      (0, 'Mono'),
-                      (5, 'Gray4'),
-                      (4, 'Spectra 6'),
-                    ])
-                      ChoiceChip(
-                        label: Text(mode.$2),
-                        selected: _colorModeWire == mode.$1,
-                        onSelected: _ble.isUploading
-                            ? null
-                            : (_) {
-                                setState(() => _colorModeWire = mode.$1);
-                                final target = _resolvedBleTarget();
-                                _intake.setDisplayTarget(
-                                  width: target?.width ?? 800,
-                                  height: target?.height ?? 480,
-                                  colorSchemeWire: mode.$1 == 0xFF
-                                      ? (target?.colorSchemeWire ?? 0)
-                                      : mode.$1,
-                                );
-                              },
-                      ),
-                  ],
+                Builder(
+                  builder: (context) {
+                    final cfg = _ble.selectedTagConfig;
+                    if (cfg == null) {
+                      return Text(
+                        _ble.isProbing
+                            ? 'Reading panel modes...'
+                            : 'Default (select a tag to read panel modes)',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: StudioColors.mutedInk,
+                        ),
+                      );
+                    }
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ChoiceChip(
+                          label: Text(
+                            'Default (${_schemeLabel(cfg.colorSchemeWire)})',
+                          ),
+                          selected: _selectedDriveMode == null,
+                          onSelected: _ble.isUploading
+                              ? null
+                              : (_) {
+                                  setState(() {
+                                    _selectedDriveMode = null;
+                                    _colorModeWire = 0xFF;
+                                  });
+                                  _intake.setDisplayTarget(
+                                    width: cfg.panelWidth,
+                                    height: cfg.panelHeight,
+                                    colorSchemeWire: cfg.colorSchemeWire,
+                                  );
+                                },
+                        ),
+                        for (final mode in cfg.driveModes)
+                          ChoiceChip(
+                            label: Text(_driveModeLabel(mode)),
+                            selected: _selectedDriveMode == mode.modeIndex,
+                            onSelected: (_ble.isUploading || !mode.supported)
+                                ? null
+                                : (_) {
+                                    setState(() {
+                                      _selectedDriveMode = mode.modeIndex;
+                                      _colorModeWire = mode.colorSchemeWire;
+                                    });
+                                    _intake.setDisplayTarget(
+                                      width: cfg.panelWidth,
+                                      height: cfg.panelHeight,
+                                      colorSchemeWire: mode.colorSchemeWire,
+                                    );
+                                  },
+                          ),
+                      ],
+                    );
+                  },
                 ),
                 const SizedBox(height: 8),
                 if (_intake.selectedBytes == null)
@@ -519,6 +583,20 @@ class _StudioShellPageState extends State<StudioShellPage> {
     );
   }
 
+  String _driveModeLabel(frb_ble.BleDriveMode mode) {
+    final name = mode.name.trim();
+    final schemeLabel = _schemeLabel(mode.colorSchemeWire);
+    final base = name.isEmpty
+        ? 'Mode ${mode.modeIndex}'
+        : (name.toLowerCase() == schemeLabel.toLowerCase()
+              ? name
+              : '$name · $schemeLabel');
+    if (mode.supported) return base;
+    return mode.passes > 1
+        ? '$base (${mode.passes}-pass)'
+        : '$base (unsupported)';
+  }
+
   void _sendToSelectedTag() {
     final photo = _intake.selectedBytes;
     if (photo != null) {
@@ -526,6 +604,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
         _ble.sendTestPattern(
           algorithm: _intake.algorithm,
           colorSchemeWire: _colorModeWire,
+          driveMode: _selectedDriveMode,
           encodedImage: photo,
           rotationDeg: _intake.rotationDeg,
           fitMode: _intake.fitMode,
@@ -538,6 +617,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
         _ble.sendTestPattern(
           algorithm: _bleAlgorithm,
           colorSchemeWire: _colorModeWire,
+          driveMode: _selectedDriveMode,
         ),
       );
     }

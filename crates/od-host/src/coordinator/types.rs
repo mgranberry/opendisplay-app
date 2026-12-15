@@ -744,6 +744,7 @@ pub struct DeviceSnapshot {
     pub drive_capabilities: Option<DriveModeCapabilities>,
     pub drive_modes: Vec<DriveModeSummary>,
     pub calibrations: Vec<CalibrationSummary>,
+    pub gray4_code_map: Option<[u8; 4]>,
     pub partial_state: PartialState,
     pub needs_reconciliation: bool,
     pub needs_display_baseline: bool,

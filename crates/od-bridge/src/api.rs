@@ -18,8 +18,9 @@ use od_photo::{
 use crate::frb_generated::StreamSink;
 
 pub use crate::ble::{
-    BleAdvInput, BleBridgeCommand, BleDiscoveredTag, BleEffectiveLimits, BleIngestResult,
-    BleMsdEntry, BleProbedTagConfig, BleProgressEvent, BleSessionReport, BleUploadSessionRequest,
+    BleAdvInput, BleBridgeCommand, BleDiscoveredTag, BleDriveMode, BleEffectiveLimits,
+    BleIngestResult, BleMsdEntry, BleProbedTagConfig, BleProgressEvent, BleSessionReport,
+    BleUploadSessionRequest,
 };
 
 /// Device summary returned by Rust discovery (`OD-42`).
@@ -589,6 +590,13 @@ pub fn ble_on_disconnected(connection_id: u64, reason: String) -> bool {
 #[flutter_rust_bridge::frb(sync)]
 pub fn ble_retire_all(reason: String) -> u32 {
     crate::ble::ble_retire_all(reason)
+}
+
+/// Return the cached probed configuration (including advertised drive modes)
+/// for a BLE device key if already probed or uploaded in this session.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfig> {
+    crate::ble::ble_get_cached_tag_config(device_key)
 }
 
 /// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration

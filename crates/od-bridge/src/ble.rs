@@ -108,6 +108,7 @@ pub struct BleUploadSessionRequest {
     pub width: u16,
     pub height: u16,
     pub color_scheme_wire: u8,
+    pub drive_mode: Option<u8>,
     pub rgba: Vec<u8>,
     pub encoded_image: Vec<u8>,
     pub rotation_deg: u16,
@@ -144,6 +145,15 @@ pub struct BleSessionReport {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleDriveMode {
+    pub mode_index: u8,
+    pub name: String,
+    pub color_scheme_wire: u8,
+    pub passes: u8,
+    pub supported: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BleProbedTagConfig {
     pub device_key: String,
     pub config_read_ok: bool,
@@ -151,6 +161,7 @@ pub struct BleProbedTagConfig {
     pub panel_height: u16,
     pub color_scheme_wire: u8,
     pub has_calibration: bool,
+    pub drive_modes: Vec<BleDriveMode>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,7 +321,8 @@ struct BridgeHub {
     active_color_scheme_wire: u8,
     actually_compressed: bool,
     known_panels: HashMap<String, (u16, u16, ColorScheme)>,
-    known_palettes: HashMap<(String, u8), DisplayPalette>,
+    known_palettes: HashMap<(String, u8, Option<u8>), DisplayPalette>,
+    known_configs: HashMap<String, BleProbedTagConfig>,
     connections: HashMap<u64, ActiveConnection>,
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
@@ -1506,6 +1518,53 @@ fn resolve_probed_scheme(
         })
 }
 
+fn build_probed_tag_config(
+    device_key: &str,
+    config_read_ok: bool,
+    panel_width: u16,
+    panel_height: u16,
+    probed_scheme: ColorScheme,
+    snap: &od_host::coordinator::types::DeviceSnapshot,
+) -> BleProbedTagConfig {
+    let drive_modes = snap
+        .drive_modes
+        .iter()
+        .map(|m| BleDriveMode {
+            mode_index: m.mode_index,
+            name: m.name.clone(),
+            color_scheme_wire: m.color_scheme,
+            passes: m.passes,
+            supported: m.passes == 1 && ColorScheme::from_display_config(m.color_scheme).is_some(),
+        })
+        .collect();
+    BleProbedTagConfig {
+        device_key: device_key.to_owned(),
+        config_read_ok,
+        panel_width,
+        panel_height,
+        color_scheme_wire: probed_scheme as u8,
+        has_calibration: !snap.calibrations.is_empty(),
+        drive_modes,
+    }
+}
+
+pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfig> {
+    bridge_hub()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .known_configs
+        .get(&device_key)
+        .cloned()
+}
+
+fn remap_gray4_pixels(pixels: &mut [u8], target_map: [u8; 4]) {
+    const INV_DEFAULT: [u8; 4] = [3, 1, 2, 0];
+    for p in pixels.iter_mut() {
+        let code = target_map[usize::from(*p & 0x03)];
+        *p = INV_DEFAULT[usize::from(code & 0x03)];
+    }
+}
+
 /// Connects to a BLE tag, runs `ReadIdent` + `ReadConfig`, caches panel and
 /// calibration metadata in `BridgeHub`, and disconnects cleanly.
 pub async fn ble_probe_tag(
@@ -1528,7 +1587,14 @@ pub async fn ble_probe_tag(
 
     let (panel_w, panel_h) = snap.panel.unwrap_or((0, 0));
     let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
-    let has_calibration = !snap.calibrations.is_empty();
+    let probed_cfg = build_probed_tag_config(
+        &device_key,
+        config_read_ok,
+        panel_w,
+        panel_h,
+        probed_scheme,
+        &snap,
+    );
 
     if panel_w > 0 && panel_h > 0 {
         let palette = resolve_device_palette(&device_key, probed_scheme, None, &snap.calibrations)?;
@@ -1536,20 +1602,14 @@ pub async fn ble_probe_tag(
         hub.known_panels
             .insert(device_key.clone(), (panel_w, panel_h, probed_scheme));
         hub.known_palettes
-            .insert((device_key.clone(), probed_scheme as u8), palette);
+            .insert((device_key.clone(), probed_scheme as u8, None), palette);
+        hub.known_configs.insert(device_key, probed_cfg.clone());
     }
 
     let (conn_id, _, _, _) = transport.current_conn_limits();
     disconnect_active_connection(&mut transport, &mut session_guard, conn_id).await;
 
-    Ok(BleProbedTagConfig {
-        device_key,
-        config_read_ok,
-        panel_width: panel_w,
-        panel_height: panel_h,
-        color_scheme_wire: probed_scheme as u8,
-        has_calibration,
-    })
+    Ok(probed_cfg)
 }
 
 /// Runs a full `OD-31` + `OD-104` BLE session over [`BridgedBleTransport`]:
@@ -1578,7 +1638,7 @@ pub async fn ble_run_upload_session(
         dims.and_then(|(w, h, scheme)| {
             let pal = hub
                 .known_palettes
-                .get(&(req.device_key.clone(), scheme as u8))
+                .get(&(req.device_key.clone(), scheme as u8, req.drive_mode))
                 .cloned()
                 .or_else(|| DisplayPalette::builtin(scheme).ok())?;
             Some((w, h, scheme, pal))
@@ -1622,21 +1682,60 @@ pub async fn ble_run_upload_session(
 
     let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
     let probed_scheme = resolve_probed_scheme(&snap, req.color_scheme_wire);
-    let scheme = if req.color_scheme_wire == 0xFF {
-        probed_scheme
-    } else {
-        ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme)
-    };
-    let resolved_drive_mode = if scheme != probed_scheme {
-        snap.drive_modes
+    let (scheme, resolved_drive_mode) = if let Some(mode_idx) = req.drive_mode {
+        let mode = snap
+            .drive_modes
             .iter()
-            .find(|m| m.color_scheme == scheme as u8)
-            .map(|m| m.mode_index)
+            .find(|m| m.mode_index == mode_idx)
+            .ok_or_else(|| format!("drive mode {mode_idx} not advertised by tag"))?;
+        if mode.passes > 1 {
+            return Err(format!(
+                "multi-pass drive mode '{}' ({} passes) is not yet supported",
+                mode.name, mode.passes
+            ));
+        }
+        let mode_scheme = ColorScheme::from_display_config(mode.color_scheme).ok_or_else(|| {
+            format!(
+                "drive mode '{}' uses unsupported color scheme {}",
+                mode.name, mode.color_scheme
+            )
+        })?;
+        (mode_scheme, Some(mode_idx))
     } else {
-        None
+        let scheme = if req.color_scheme_wire == 0xFF {
+            probed_scheme
+        } else {
+            ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme)
+        };
+        let mode_idx = if scheme != probed_scheme {
+            let found = snap
+                .drive_modes
+                .iter()
+                .find(|m| m.color_scheme == scheme as u8 && m.passes == 1)
+                .map(|m| m.mode_index);
+            if found.is_none() && !snap.drive_modes.is_empty() {
+                return Err(format!(
+                    "tag does not advertise a single-pass drive mode for color scheme {}",
+                    scheme as u8
+                ));
+            }
+            found
+        } else {
+            None
+        };
+        (scheme, mode_idx)
     };
     if panel_w > 0 && panel_h > 0 {
+        let probed_cfg = build_probed_tag_config(
+            &req.device_key,
+            config_read_ok,
+            panel_w,
+            panel_h,
+            probed_scheme,
+            &snap,
+        );
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.known_configs.insert(req.device_key.clone(), probed_cfg);
         hub.active_panel_width = panel_w;
         hub.active_panel_height = panel_h;
         hub.active_color_scheme_wire = scheme as u8;
@@ -1644,7 +1743,7 @@ pub async fn ble_run_upload_session(
     }
     let (conn_id, att_mtu, max_write_value, max_write_nr_value) = transport.current_conn_limits();
 
-    let frame = if let Some(name) = req.fixture_name.as_deref() {
+    let mut frame = if let Some(name) = req.fixture_name.as_deref() {
         load_named_fixture(name)?
     } else {
         if panel_w == 0 || panel_h == 0 {
@@ -1661,8 +1760,10 @@ pub async fn ble_run_upload_session(
             let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
             hub.known_panels
                 .insert(req.device_key.clone(), (panel_w, panel_h, probed_scheme));
-            hub.known_palettes
-                .insert((req.device_key.clone(), scheme as u8), palette.clone());
+            hub.known_palettes.insert(
+                (req.device_key.clone(), scheme as u8, resolved_drive_mode),
+                palette.clone(),
+            );
         }
         let task = match speculative_task.take() {
             Some(t) if t.matches(panel_w, panel_h, scheme, palette_sha256) => {
@@ -1696,6 +1797,11 @@ pub async fn ble_run_upload_session(
         };
         task.wait().await?
     };
+    if req.fixture_name.is_none() && frame.scheme == ColorScheme::Gray4Bpp2 {
+        if let Some(target_map) = snap.gray4_code_map {
+            remap_gray4_pixels(&mut frame.pixels, target_map);
+        }
+    }
 
     let raw_bytes = frame
         .scheme
@@ -2235,6 +2341,7 @@ mod tests {
                     width: 9,
                     height: 3,
                     color_scheme_wire: 0,
+                    drive_mode: None,
                     rgba: Vec::new(),
                     encoded_image: Vec::new(),
                     rotation_deg: 0,
@@ -2272,6 +2379,7 @@ mod tests {
                     width: 9,
                     height: 3,
                     color_scheme_wire: 0,
+                    drive_mode: None,
                     rgba: Vec::new(),
                     encoded_image: Vec::new(),
                     rotation_deg: 0,
@@ -2336,6 +2444,7 @@ mod tests {
                     width: 9,
                     height: 3,
                     color_scheme_wire: 0,
+                    drive_mode: None,
                     rgba: Vec::new(),
                     encoded_image: Vec::new(),
                     rotation_deg: 0,
@@ -2368,7 +2477,7 @@ mod tests {
             {
                 let mut hub = bridge_hub().lock().unwrap();
                 hub.known_panels.remove("probe-x4");
-                hub.known_palettes.remove(&("probe-x4".to_owned(), 0));
+                hub.known_palettes.remove(&("probe-x4".to_owned(), 0, None));
                 let pe = Arc::clone(&progress_events);
                 hub.progress_sink = Some(Box::new(move |ev| {
                     pe.lock().unwrap().push(ev);
@@ -2402,6 +2511,7 @@ mod tests {
                     width: 0,
                     height: 0,
                     color_scheme_wire: 0xFF,
+                    drive_mode: None,
                     rgba: Vec::new(),
                     encoded_image: Vec::new(),
                     rotation_deg: 0,
@@ -2425,6 +2535,278 @@ mod tests {
                     && ev.panel_height == 3
                     && ev.color_scheme_wire == 0
             }));
+        });
+    }
+
+    #[test]
+    fn remap_gray4_pixels_matches_target_code_map() {
+        let mut pixels = [0u8, 1, 2, 3];
+        remap_gray4_pixels(&mut pixels, [3, 2, 1, 0]);
+        // GRAY4_DEFAULT_CODE_MAP = [3, 1, 2, 0] -> applying it to remapped pixels
+        // must produce [3, 2, 1, 0].
+        const DEFAULT_MAP: [u8; 4] = [3, 1, 2, 0];
+        let wire_codes: Vec<u8> = pixels
+            .iter()
+            .map(|&p| DEFAULT_MAP[usize::from(p)])
+            .collect();
+        assert_eq!(wire_codes, vec![3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn ble_probe_and_upload_advertise_and_select_drive_modes() {
+        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        futures::executor::block_on(async {
+            let active_sub = Arc::new(Mutex::new(0u64));
+            let sub_clone = Arc::clone(&active_sub);
+            let sent_drive_mode = Arc::new(Mutex::new(None::<u8>));
+            let sent_drive_mode_clone = Arc::clone(&sent_drive_mode);
+
+            set_test_command_handler(move |cmd| {
+                let sub_ref = Arc::clone(&sub_clone);
+                let sent_mode_ref = Arc::clone(&sent_drive_mode_clone);
+                std::thread::spawn(move || match cmd.kind.as_str() {
+                    "connect" => {
+                        assert!(ble_on_connected(cmd.connection_id));
+                    }
+                    "disconnect" => {}
+                    "discover_and_subscribe" => {
+                        *sub_ref.lock().unwrap() = cmd.subscription_id;
+                        assert!(ble_on_gatt_ready(
+                            cmd.connection_id,
+                            cmd.subscription_id,
+                            true,
+                            true,
+                            true,
+                            Some(247),
+                            None,
+                            None,
+                        )
+                        .is_ok());
+                    }
+                    "write" => {
+                        let sub_id = *sub_ref.lock().unwrap();
+                        let op = cmd.data.get(1).copied().map(u32::from).unwrap_or(0);
+                        if op == wire::CMD_READ_IDENT {
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![
+                                    wire::RESP_ACK as u8,
+                                    wire::CMD_READ_IDENT as u8,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0
+                                ],
+                            ));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_CONFIG_READ {
+                            let mut disp = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+                            disp.set_pixel_width(8);
+                            disp.set_pixel_height(4);
+                            disp.set_color_scheme(0);
+                            disp.set_transmission_modes(0);
+
+                            let mut mode0 = [0u8; 37];
+                            mode0[1] = 0;
+                            mode0[2..6].copy_from_slice(b"full");
+                            mode0[14] = 0;
+                            mode0[15] = 1;
+
+                            let mut mode3 = [0u8; 37];
+                            mode3[1] = 3;
+                            mode3[2..7].copy_from_slice(b"gray4");
+                            mode3[14] = 5;
+                            mode3[15] = 1;
+
+                            let mut mode9 = [0u8; 37];
+                            mode9[1] = 9;
+                            mode9[2..10].copy_from_slice(b"colour24");
+                            mode9[14] = 4;
+                            mode9[15] = 3;
+
+                            let mut body = vec![0u8, 0u8, 1u8, 0u8, 0x20u8];
+                            body.extend_from_slice(disp.as_bytes());
+                            body.extend_from_slice(&[1u8, 0xaeu8, 37, 0]);
+                            body.extend_from_slice(&mode0);
+                            body.extend_from_slice(&[2u8, 0xaeu8, 37, 0]);
+                            body.extend_from_slice(&mode3);
+                            body.extend_from_slice(&[3u8, 0xaeu8, 37, 0]);
+                            body.extend_from_slice(&mode9);
+
+                            let total_len = (body.len() + 2) as u16;
+                            body[0..2].copy_from_slice(&total_len.to_le_bytes());
+                            let crc = od_proto::config::config_crc(&body).unwrap();
+                            body.extend_from_slice(&crc.to_le_bytes());
+                            let env =
+                                od_proto::config::FlexEnvelope::parse_validated(&body).unwrap();
+                            let _ =
+                                od_proto::drive_modes::derive_primary_display_capabilities(&env)
+                                    .unwrap();
+                            let first_cap = od_proto::config_read::FIRST_DATA_LEN;
+                            let first_len = body.len().min(first_cap);
+                            let mut cfg0 =
+                                vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
+                            cfg0.extend_from_slice(&total_len.to_le_bytes());
+                            cfg0.extend_from_slice(&body[..first_len]);
+                            assert!(ble_on_notification(cmd.connection_id, sub_id, cfg0));
+                            if first_len < body.len() {
+                                let mut cfg1 =
+                                    vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 1, 0];
+                                cfg1.extend_from_slice(&body[first_len..]);
+                                assert!(ble_on_notification(cmd.connection_id, sub_id, cfg1));
+                            }
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_DRIVE_WRITE_START {
+                            *sent_mode_ref.lock().unwrap() = cmd.data.get(2).copied();
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![
+                                    wire::RESP_ACK as u8,
+                                    wire::RESP_DRIVE_WRITE_START as u8,
+                                    3,
+                                    1,
+                                    22
+                                ],
+                            ));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_DIRECT_WRITE_DATA {
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_DATA_ACK as u8],
+                            ));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_DIRECT_WRITE_END {
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_END_ACK as u8],
+                            ));
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![
+                                    wire::RESP_ACK as u8,
+                                    wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                                ],
+                            ));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        assert!(ble_on_write_complete(
+                            cmd.connection_id,
+                            cmd.write_token,
+                            None
+                        ));
+                    }
+                    _ => {}
+                });
+            });
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let probed = ble_probe_tag(20, "mode-x4".to_owned(), Arc::clone(&cancel))
+                .await
+                .unwrap();
+            assert!(probed.config_read_ok, "probed={probed:?}");
+            assert_eq!(probed.drive_modes.len(), 3, "probed={probed:?}");
+            assert_eq!(probed.drive_modes[0].name, "full");
+            assert!(probed.drive_modes[0].supported);
+            assert_eq!(probed.drive_modes[1].mode_index, 3);
+            assert_eq!(probed.drive_modes[1].name, "gray4");
+            assert_eq!(probed.drive_modes[1].color_scheme_wire, 5);
+            assert!(probed.drive_modes[1].supported);
+            assert_eq!(probed.drive_modes[2].mode_index, 9);
+            assert!(!probed.drive_modes[2].supported);
+            assert_eq!(
+                ble_get_cached_tag_config("mode-x4".to_owned()).as_ref(),
+                Some(&probed)
+            );
+
+            // Upload using explicit drive_mode=3 (Gray4).
+            let report = ble_run_upload_session(
+                BleUploadSessionRequest {
+                    job_id: 21,
+                    device_key: "mode-x4".to_owned(),
+                    simulated: true,
+                    fixture_name: None,
+                    width: 8,
+                    height: 4,
+                    color_scheme_wire: 0xFF,
+                    drive_mode: Some(3),
+                    rgba: Vec::new(),
+                    encoded_image: Vec::new(),
+                    rotation_deg: 0,
+                    fit_mode: "cover".to_owned(),
+                    contrast: 1.0,
+                    auto_contrast: false,
+                    algorithm: "ordered".to_owned(),
+                    refresh_mode: "full".to_owned(),
+                },
+                Arc::clone(&cancel),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.outcome, "completed", "err={:?}", report.error);
+            assert_eq!(report.color_scheme_wire, 5);
+            assert_eq!(*sent_drive_mode.lock().unwrap(), Some(3));
+
+            // Multi-pass drive_mode=9 must be rejected cleanly.
+            let err = ble_run_upload_session(
+                BleUploadSessionRequest {
+                    job_id: 22,
+                    device_key: "mode-x4".to_owned(),
+                    simulated: true,
+                    fixture_name: None,
+                    width: 8,
+                    height: 4,
+                    color_scheme_wire: 0xFF,
+                    drive_mode: Some(9),
+                    rgba: Vec::new(),
+                    encoded_image: Vec::new(),
+                    rotation_deg: 0,
+                    fit_mode: "cover".to_owned(),
+                    contrast: 1.0,
+                    auto_contrast: false,
+                    algorithm: "ordered".to_owned(),
+                    refresh_mode: "full".to_owned(),
+                },
+                Arc::clone(&cancel),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("multi-pass"));
         });
     }
 }

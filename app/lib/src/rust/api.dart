@@ -136,6 +136,11 @@ bool bleOnDisconnected({
 int bleRetireAll({required String reason}) =>
     RustLib.instance.api.crateApiBleRetireAll(reason: reason);
 
+/// Return the cached probed configuration (including advertised drive modes)
+/// for a BLE device key if already probed or uploaded in this session.
+BleProbedTagConfig? bleGetCachedTagConfig({required String deviceKey}) =>
+    RustLib.instance.api.crateApiBleGetCachedTagConfig(deviceKey: deviceKey);
+
 /// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration
 /// metadata in `od-bridge`, and cleanly disconnect without uploading an image.
 Future<BleProbedTagConfig> bleProbeTag({
