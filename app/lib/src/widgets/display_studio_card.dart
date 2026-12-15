@@ -676,9 +676,25 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
 
   Widget _buildUploadStage() {
     final prog = widget.progress;
-    final fraction = (prog?.fraction ?? 0.05).clamp(0.0, 1.0);
+    final ackedFraction = (prog?.fraction ?? 0.05).clamp(0.0, 1.0);
     final totalBytes = prog?.totalBytes.toInt() ?? 0;
+    final bytesSent = prog?.bytesSent.toInt() ?? 0;
+    final bytesAcked = (prog?.bytesAcked.toInt() ?? 0).clamp(
+      0,
+      totalBytes > 0 ? totalBytes : bytesSent,
+    );
+    final double sentFraction;
+    if (prog?.stage == 'uploading' && totalBytes > 0) {
+      final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.63;
+      sentFraction = rawSent.clamp(ackedFraction, 0.88);
+    } else {
+      sentFraction = ackedFraction;
+    }
     final phaseLabel = _humanPhase(prog?.stage);
+    final displayPct = (ackedFraction * 100).round();
+    final detail = totalBytes > 0
+        ? '${(bytesAcked / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB'
+        : phaseLabel;
 
     return Padding(
       key: const ValueKey('upload_stage'),
@@ -693,61 +709,72 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            TweenAnimationBuilder<double>(
-              tween: Tween<double>(begin: 0, end: fraction),
-              duration: const Duration(milliseconds: 90),
-              curve: Curves.linear,
-              builder: (context, value, _) {
-                final clamped = value.clamp(0.0, 1.0);
-                final displayPct = (clamped * 100).round();
-                final displayBytes = totalBytes > 0
-                    ? (clamped * totalBytes).round()
-                    : 0;
-                final detail = totalBytes > 0
-                    ? '${(displayBytes / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB'
-                    : phaseLabel;
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    detail,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: StudioColors.charcoal,
+                      fontFeatures: [ui.FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                Text(
+                  '$displayPct%',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: StudioColors.terracotta,
+                    fontFeatures: [ui.FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(StudioRadii.pill),
+              child: SizedBox(
+                height: 8,
+                child: Stack(
+                  fit: StackFit.expand,
                   children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            detail,
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w500,
-                              color: StudioColors.charcoal,
-                              fontFeatures: [ui.FontFeature.tabularFigures()],
+                    const ColoredBox(color: StudioColors.pillSurface),
+                    TweenAnimationBuilder<double>(
+                      tween: Tween<double>(begin: 0, end: sentFraction),
+                      duration: const Duration(milliseconds: 90),
+                      curve: Curves.linear,
+                      builder: (context, sentVal, _) {
+                        return FractionallySizedBox(
+                          alignment: Alignment.centerLeft,
+                          widthFactor: sentVal.clamp(0.0, 1.0),
+                          child: ColoredBox(
+                            color: StudioColors.terracotta.withValues(
+                              alpha: 0.30,
                             ),
                           ),
-                        ),
-                        Text(
-                          '$displayPct%',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: StudioColors.terracotta,
-                            fontFeatures: [ui.FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
+                        );
+                      },
                     ),
-                    const SizedBox(height: 8),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(StudioRadii.pill),
-                      child: LinearProgressIndicator(
-                        value: clamped,
-                        minHeight: 8,
-                        backgroundColor: StudioColors.pillSurface,
-                        valueColor: const AlwaysStoppedAnimation<Color>(
-                          StudioColors.terracotta,
-                        ),
-                      ),
+                    TweenAnimationBuilder<double>(
+                      tween: Tween<double>(begin: 0, end: ackedFraction),
+                      duration: const Duration(milliseconds: 90),
+                      curve: Curves.linear,
+                      builder: (context, ackedVal, _) {
+                        return FractionallySizedBox(
+                          alignment: Alignment.centerLeft,
+                          widthFactor: ackedVal.clamp(0.0, 1.0),
+                          child: const ColoredBox(
+                            color: StudioColors.terracotta,
+                          ),
+                        );
+                      },
                     ),
                   ],
-                );
-              },
+                ),
+              ),
             ),
             const SizedBox(height: 10),
             Align(

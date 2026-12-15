@@ -361,7 +361,7 @@ pub fn lan_run_upload_session(
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.active_job_id = req.job_id;
         hub.start_instant = Some(started);
-        hub.emit_progress("connecting", 0.05, 0, 0);
+        hub.emit_progress("connecting", 0.05, 0, 0, 0);
     }
 
     let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
@@ -456,13 +456,13 @@ pub fn lan_run_upload_session(
         hub.active_panel_width = panel_w;
         hub.active_panel_height = panel_h;
         hub.active_color_scheme_wire = scheme as u8;
-        hub.emit_progress("dithering", 0.25, 0, 0);
+        hub.emit_progress("dithering", 0.25, 0, 0, 0);
     } else {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.active_panel_width = panel_w;
         hub.active_panel_height = panel_h;
         hub.active_color_scheme_wire = scheme as u8;
-        hub.emit_progress("dithering", 0.25, 0, 0);
+        hub.emit_progress("dithering", 0.25, 0, 0, 0);
     }
 
     let calibrations = snap_opt
@@ -519,7 +519,7 @@ pub fn lan_run_upload_session(
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.expected_total_bytes = raw_bytes;
         hub.reset_wire_payload_for_start();
-        hub.emit_progress("uploading", 0.45, 0, raw_bytes);
+        hub.emit_progress("uploading", 0.45, 0, 0, raw_bytes);
     }
 
     if !config_read_ok {

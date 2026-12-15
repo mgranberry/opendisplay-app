@@ -171,7 +171,15 @@ class _TransferProgressCardState extends State<TransferProgressCard>
     final isRefreshing = stage == 'refreshing';
 
     final bytesSent = prog?.bytesSent.toInt() ?? 0;
+    final bytesAcked = prog?.bytesAcked.toInt() ?? 0;
     final totalBytes = prog?.totalBytes.toInt() ?? 0;
+    final double sentFraction;
+    if (stage == 'uploading' && totalBytes > 0) {
+      final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.63;
+      sentFraction = rawSent.clamp(targetFraction, 0.88);
+    } else {
+      sentFraction = targetFraction;
+    }
     final elapsedMs = prog?.elapsedMs.toInt() ?? 0;
     final writes = prog?.writes.toInt() ?? 0;
     final kbps = (elapsedMs > 0 && bytesSent > 0)
@@ -232,73 +240,79 @@ class _TransferProgressCardState extends State<TransferProgressCard>
               ],
             ),
             const SizedBox(height: 12),
-            TweenAnimationBuilder<double>(
-              tween: Tween<double>(begin: 0, end: targetFraction),
-              duration: const Duration(milliseconds: 90),
-              curve: Curves.linear,
-              builder: (context, value, _) {
-                final clamped = value.clamp(0.0, 1.0);
-                final displayBytes = totalBytes > 0
-                    ? (clamped * totalBytes).round()
-                    : bytesSent;
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: SizedBox(
+                height: 10,
+                child: Stack(
+                  fit: StackFit.expand,
                   children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(6),
-                      child: SizedBox(
-                        height: 10,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Container(color: StudioColors.epaperSubstrate),
-                            FractionallySizedBox(
-                              alignment: Alignment.centerLeft,
-                              widthFactor: clamped,
-                              child: Container(
-                                color: stage == 'completed'
-                                    ? StudioColors.sageSuccess
-                                    : StudioColors.terracotta,
-                              ),
+                    Container(color: StudioColors.epaperSubstrate),
+                    TweenAnimationBuilder<double>(
+                      tween: Tween<double>(begin: 0, end: sentFraction),
+                      duration: const Duration(milliseconds: 90),
+                      curve: Curves.linear,
+                      builder: (context, sentVal, _) {
+                        return FractionallySizedBox(
+                          alignment: Alignment.centerLeft,
+                          widthFactor: sentVal.clamp(0.0, 1.0),
+                          child: Container(
+                            color: stage == 'completed'
+                                ? StudioColors.sageSuccess.withValues(
+                                    alpha: 0.30,
+                                  )
+                                : StudioColors.terracotta.withValues(
+                                    alpha: 0.30,
+                                  ),
+                          ),
+                        );
+                      },
+                    ),
+                    TweenAnimationBuilder<double>(
+                      tween: Tween<double>(begin: 0, end: targetFraction),
+                      duration: const Duration(milliseconds: 90),
+                      curve: Curves.linear,
+                      builder: (context, ackedVal, _) {
+                        return FractionallySizedBox(
+                          alignment: Alignment.centerLeft,
+                          widthFactor: ackedVal.clamp(0.0, 1.0),
+                          child: Container(
+                            color: stage == 'completed'
+                                ? StudioColors.sageSuccess
+                                : StudioColors.terracotta,
+                          ),
+                        );
+                      },
+                    ),
+                    if (isRefreshing)
+                      AnimatedBuilder(
+                        animation: _loop,
+                        builder: (context, _) {
+                          return FractionallySizedBox(
+                            alignment: Alignment(-1.0 + _loop.value * 2.0, 0.0),
+                            widthFactor: 0.28,
+                            child: Container(
+                              color: Colors.white.withValues(alpha: 0.45),
                             ),
-                            if (isRefreshing)
-                              AnimatedBuilder(
-                                animation: _loop,
-                                builder: (context, _) {
-                                  return FractionallySizedBox(
-                                    alignment: Alignment(
-                                      -1.0 + _loop.value * 2.0,
-                                      0.0,
-                                    ),
-                                    widthFactor: 0.28,
-                                    child: Container(
-                                      color: Colors.white.withValues(
-                                        alpha: 0.45,
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      totalBytes > 0
-                          ? '$displayBytes / $totalBytes B  •  $writes writes  •  ${kbps.toStringAsFixed(1)} KB/s  •  ${(elapsedMs / 1000).toStringAsFixed(1)}s'
-                          : (elapsedMs > 0
-                                ? 'Elapsed: ${(elapsedMs / 1000).toStringAsFixed(1)}s'
-                                : 'Ready to transfer'),
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: StudioColors.mutedInk,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
                   ],
-                );
-              },
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              totalBytes > 0
+                  ? '$bytesAcked / $totalBytes B  •  $writes writes  •  ${kbps.toStringAsFixed(1)} KB/s  •  ${(elapsedMs / 1000).toStringAsFixed(1)}s'
+                  : (elapsedMs > 0
+                        ? 'Elapsed: ${(elapsedMs / 1000).toStringAsFixed(1)}s'
+                        : 'Ready to transfer'),
+              style: const TextStyle(
+                fontSize: 12,
+                color: StudioColors.mutedInk,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
             ),
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 220),

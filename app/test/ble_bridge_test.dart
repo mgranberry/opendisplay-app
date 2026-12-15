@@ -301,6 +301,7 @@ void main() {
       stage: 'refreshing',
       fraction: 0.92,
       bytesSent: BigInt.from(64000),
+      bytesAcked: BigInt.from(64000),
       totalBytes: BigInt.from(192000),
       writes: BigInt.from(120),
       elapsedMs: BigInt.from(28000),

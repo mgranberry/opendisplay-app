@@ -237,6 +237,7 @@ pub struct BleProgressEvent {
     pub stage: String,
     pub fraction: f64,
     pub bytes_sent: u64,
+    pub bytes_acked: u64,
     pub total_bytes: u64,
     pub writes: u64,
     pub elapsed_ms: u64,
@@ -382,6 +383,7 @@ pub(crate) struct BridgeHub {
     pub(crate) active_job_id: u64,
     pub(crate) expected_total_bytes: u64,
     wire_payload_bytes_sent: u64,
+    wire_payload_bytes_acked: u64,
     last_progress_emit_ms: u64,
     last_progress_fraction: f64,
     pub(crate) active_panel_width: u16,
@@ -445,26 +447,28 @@ impl BridgeHub {
 
     pub(crate) fn reset_wire_payload_for_start(&mut self) {
         self.wire_payload_bytes_sent = 0;
+        self.wire_payload_bytes_acked = 0;
     }
 
     /// Emits a terminal progress event (`"completed"`, `"cancelled"`, `"error"`)
     /// using post-compression `expected_total_bytes` when known (falling back to
-    /// `fallback_total`), preserving `bytes_sent <= total_bytes`.
+    /// `fallback_total`), preserving `bytes_acked <= bytes_sent <= total_bytes`.
     pub(crate) fn emit_terminal_progress(&mut self, stage: &str, fallback_total: u64) {
         let total = if self.expected_total_bytes > 0 {
             self.expected_total_bytes
         } else {
             fallback_total
         };
-        let (fraction, bytes_sent) = if stage == "completed" {
-            (1.0, total)
+        let (fraction, bytes_sent, bytes_acked) = if stage == "completed" {
+            (1.0, total, total)
         } else {
             (
                 self.last_progress_fraction.clamp(0.0, 1.0),
                 self.wire_payload_bytes_sent.min(total),
+                self.wire_payload_bytes_acked.min(total),
             )
         };
-        self.emit_progress(stage, fraction, bytes_sent, total);
+        self.emit_progress(stage, fraction, bytes_sent, bytes_acked, total);
     }
 
     fn alloc_conn_id(&mut self) -> u64 {
@@ -488,10 +492,17 @@ impl BridgeHub {
         stage: &str,
         fraction: f64,
         bytes_sent: u64,
+        bytes_acked: u64,
         total_bytes: u64,
     ) {
         let elapsed_ms = self.elapsed_us() / 1_000;
         let clamped = fraction.clamp(0.0, 1.0);
+        let clamped_sent = if total_bytes > 0 {
+            bytes_sent.min(total_bytes)
+        } else {
+            bytes_sent
+        };
+        let clamped_acked = bytes_acked.min(clamped_sent);
         self.last_progress_emit_ms = elapsed_ms;
         self.last_progress_fraction = clamped;
         if let Some(sink) = &self.progress_sink {
@@ -499,7 +510,8 @@ impl BridgeHub {
                 job_id: self.active_job_id,
                 stage: stage.to_owned(),
                 fraction: clamped,
-                bytes_sent,
+                bytes_sent: clamped_sent,
+                bytes_acked: clamped_acked,
                 total_bytes,
                 writes: self.metrics.image_writes as u64,
                 elapsed_ms,
@@ -541,7 +553,9 @@ impl BridgeHub {
                     self.wire_payload_bytes_sent
                         .max(self.metrics.encoded_bytes as u64)
                 };
-                self.emit_progress("refreshing", 0.92, total, total);
+                self.wire_payload_bytes_sent = total;
+                self.wire_payload_bytes_acked = total;
+                self.emit_progress("refreshing", 0.92, total, total, total);
             } else if label == "REFRESH_COMPLETE" {
                 self.metrics.refresh_us = Some(elapsed_us);
             }
@@ -653,7 +667,7 @@ pub fn ble_on_gatt_ready(
     };
     conn.session = Some(sess);
     hub.push_event(ev);
-    hub.emit_progress("probing", 0.15, 0, 0);
+    hub.emit_progress("probing", 0.15, 0, 0, 0);
 
     Ok(BleEffectiveLimits {
         connection_id,
@@ -1008,8 +1022,15 @@ impl AsyncTransport for BridgedBleTransport {
                         {
                             let total = hub.expected_total_bytes;
                             let sent = hub.wire_payload_bytes_sent.min(total);
-                            let ratio = (sent as f64 / total as f64).clamp(0.0, 1.0);
-                            hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total);
+                            let acked = hub.wire_payload_bytes_acked.min(sent);
+                            let acked_ratio = (acked as f64 / total as f64).clamp(0.0, 1.0);
+                            hub.emit_progress(
+                                "uploading",
+                                0.25 + acked_ratio * 0.63,
+                                sent,
+                                acked,
+                                total,
+                            );
                         }
                     }
                     hub.metrics.record_command(CommandTimingEvent {
@@ -1478,7 +1499,7 @@ fn begin_ble_session(
     }
     hub.active_job_id = job_id;
     hub.expected_total_bytes = 0;
-    hub.wire_payload_bytes_sent = 0;
+    hub.reset_wire_payload_for_start();
     hub.last_progress_fraction = 0.0;
     hub.active_panel_width = 0;
     hub.active_panel_height = 0;
@@ -1487,7 +1508,7 @@ fn begin_ble_session(
     hub.metrics = TransportMetrics::default();
     hub.start_instant = Some(Instant::now());
     if let Some(stage) = initial_stage {
-        hub.emit_progress(stage, 0.05, 0, 0);
+        hub.emit_progress(stage, 0.05, 0, 0, 0);
     }
     Ok(sid)
 }
@@ -1728,13 +1749,17 @@ async fn await_ble_upload_job(
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
                 hub.expected_total_bytes = total_bytes;
                 if hub.metrics.end_ack_us.is_none() {
-                    let sent = if completed > 0 {
-                        completed.min(total_bytes)
-                    } else {
-                        hub.wire_payload_bytes_sent.min(total_bytes)
-                    };
-                    let ratio = (sent as f64 / total_bytes as f64).clamp(0.0, 1.0);
-                    hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total_bytes);
+                    let acked = hub.wire_payload_bytes_acked.max(completed).min(total_bytes);
+                    hub.wire_payload_bytes_acked = acked;
+                    let sent = hub.wire_payload_bytes_sent.max(acked).min(total_bytes);
+                    let acked_ratio = (acked as f64 / total_bytes as f64).clamp(0.0, 1.0);
+                    hub.emit_progress(
+                        "uploading",
+                        0.25 + acked_ratio * 0.63,
+                        sent,
+                        acked,
+                        total_bytes,
+                    );
                 }
             }
         }
@@ -2064,7 +2089,7 @@ pub async fn ble_run_upload_session(
         hub.active_panel_width = panel_w;
         hub.active_panel_height = panel_h;
         hub.active_color_scheme_wire = scheme as u8;
-        hub.emit_progress("probing", 0.20, 0, 0);
+        hub.emit_progress("probing", 0.20, 0, 0, 0);
     }
     let (conn_id, att_mtu, max_write_value, max_write_nr_value) = transport.current_conn_limits();
 
@@ -2094,14 +2119,14 @@ pub async fn ble_run_upload_session(
             Some(t) if t.matches(panel_w, panel_h, scheme, palette_sha256) => {
                 if !t.is_finished() {
                     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                    hub.emit_progress("dithering", 0.22, 0, 0);
+                    hub.emit_progress("dithering", 0.22, 0, 0, 0);
                 }
                 t
             }
             _ => {
                 {
                     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                    hub.emit_progress("dithering", 0.22, 0, 0);
+                    hub.emit_progress("dithering", 0.22, 0, 0, 0);
                 }
                 spawn_dither_task(
                     panel_w,
@@ -2151,8 +2176,8 @@ pub async fn ble_run_upload_session(
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.active_job_id = req.job_id;
         hub.expected_total_bytes = 0;
-        hub.wire_payload_bytes_sent = 0;
-        hub.emit_progress("uploading", 0.25, 0, 0);
+        hub.reset_wire_payload_for_start();
+        hub.emit_progress("uploading", 0.25, 0, 0, 0);
     }
     let (display, mut driver) = Display::new(
         dev,

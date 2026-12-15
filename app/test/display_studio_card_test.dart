@@ -137,6 +137,7 @@ void main() {
                         stage: 'uploading',
                         fraction: 0.64,
                         bytesSent: BigInt.from(6400),
+                        bytesAcked: BigInt.from(5200),
                         totalBytes: BigInt.from(10000),
                         elapsedMs: BigInt.from(900),
                         writes: BigInt.from(32),

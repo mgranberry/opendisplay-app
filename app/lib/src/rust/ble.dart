@@ -336,6 +336,7 @@ class BleProgressEvent {
   final String stage;
   final double fraction;
   final BigInt bytesSent;
+  final BigInt bytesAcked;
   final BigInt totalBytes;
   final BigInt writes;
   final BigInt elapsedMs;
@@ -348,6 +349,7 @@ class BleProgressEvent {
     required this.stage,
     required this.fraction,
     required this.bytesSent,
+    required this.bytesAcked,
     required this.totalBytes,
     required this.writes,
     required this.elapsedMs,
@@ -362,6 +364,7 @@ class BleProgressEvent {
       stage.hashCode ^
       fraction.hashCode ^
       bytesSent.hashCode ^
+      bytesAcked.hashCode ^
       totalBytes.hashCode ^
       writes.hashCode ^
       elapsedMs.hashCode ^
@@ -378,6 +381,7 @@ class BleProgressEvent {
           stage == other.stage &&
           fraction == other.fraction &&
           bytesSent == other.bytesSent &&
+          bytesAcked == other.bytesAcked &&
           totalBytes == other.totalBytes &&
           writes == other.writes &&
           elapsedMs == other.elapsedMs &&

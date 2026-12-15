@@ -241,6 +241,7 @@ void main() {
                 stage: stage,
                 fraction: fraction,
                 bytesSent: BigInt.from(2400),
+                bytesAcked: BigInt.from(2400),
                 totalBytes: BigInt.from(4800),
                 writes: BigInt.from(12),
                 elapsedMs: BigInt.from(500),

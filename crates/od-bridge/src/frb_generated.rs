@@ -1173,6 +1173,7 @@ impl SseDecode for crate::ble::BleProgressEvent {
         let mut var_stage = <String>::sse_decode(deserializer);
         let mut var_fraction = <f64>::sse_decode(deserializer);
         let mut var_bytesSent = <u64>::sse_decode(deserializer);
+        let mut var_bytesAcked = <u64>::sse_decode(deserializer);
         let mut var_totalBytes = <u64>::sse_decode(deserializer);
         let mut var_writes = <u64>::sse_decode(deserializer);
         let mut var_elapsedMs = <u64>::sse_decode(deserializer);
@@ -1184,6 +1185,7 @@ impl SseDecode for crate::ble::BleProgressEvent {
             stage: var_stage,
             fraction: var_fraction,
             bytes_sent: var_bytesSent,
+            bytes_acked: var_bytesAcked,
             total_bytes: var_totalBytes,
             writes: var_writes,
             elapsed_ms: var_elapsedMs,
@@ -2052,6 +2054,7 @@ impl flutter_rust_bridge::IntoDart for crate::ble::BleProgressEvent {
             self.stage.into_into_dart().into_dart(),
             self.fraction.into_into_dart().into_dart(),
             self.bytes_sent.into_into_dart().into_dart(),
+            self.bytes_acked.into_into_dart().into_dart(),
             self.total_bytes.into_into_dart().into_dart(),
             self.writes.into_into_dart().into_dart(),
             self.elapsed_ms.into_into_dart().into_dart(),
@@ -2555,6 +2558,7 @@ impl SseEncode for crate::ble::BleProgressEvent {
         <String>::sse_encode(self.stage, serializer);
         <f64>::sse_encode(self.fraction, serializer);
         <u64>::sse_encode(self.bytes_sent, serializer);
+        <u64>::sse_encode(self.bytes_acked, serializer);
         <u64>::sse_encode(self.total_bytes, serializer);
         <u64>::sse_encode(self.writes, serializer);
         <u64>::sse_encode(self.elapsed_ms, serializer);

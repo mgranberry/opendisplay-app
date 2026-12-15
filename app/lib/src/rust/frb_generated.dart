@@ -1173,19 +1173,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BleProgressEvent dco_decode_ble_progress_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return BleProgressEvent(
       jobId: dco_decode_u_64(arr[0]),
       stage: dco_decode_String(arr[1]),
       fraction: dco_decode_f_64(arr[2]),
       bytesSent: dco_decode_u_64(arr[3]),
-      totalBytes: dco_decode_u_64(arr[4]),
-      writes: dco_decode_u_64(arr[5]),
-      elapsedMs: dco_decode_u_64(arr[6]),
-      panelWidth: dco_decode_u_16(arr[7]),
-      panelHeight: dco_decode_u_16(arr[8]),
-      colorSchemeWire: dco_decode_u_8(arr[9]),
+      bytesAcked: dco_decode_u_64(arr[4]),
+      totalBytes: dco_decode_u_64(arr[5]),
+      writes: dco_decode_u_64(arr[6]),
+      elapsedMs: dco_decode_u_64(arr[7]),
+      panelWidth: dco_decode_u_16(arr[8]),
+      panelHeight: dco_decode_u_16(arr[9]),
+      colorSchemeWire: dco_decode_u_8(arr[10]),
     );
   }
 
@@ -1895,6 +1896,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_stage = sse_decode_String(deserializer);
     var var_fraction = sse_decode_f_64(deserializer);
     var var_bytesSent = sse_decode_u_64(deserializer);
+    var var_bytesAcked = sse_decode_u_64(deserializer);
     var var_totalBytes = sse_decode_u_64(deserializer);
     var var_writes = sse_decode_u_64(deserializer);
     var var_elapsedMs = sse_decode_u_64(deserializer);
@@ -1906,6 +1908,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       stage: var_stage,
       fraction: var_fraction,
       bytesSent: var_bytesSent,
+      bytesAcked: var_bytesAcked,
       totalBytes: var_totalBytes,
       writes: var_writes,
       elapsedMs: var_elapsedMs,
@@ -2804,6 +2807,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.stage, serializer);
     sse_encode_f_64(self.fraction, serializer);
     sse_encode_u_64(self.bytesSent, serializer);
+    sse_encode_u_64(self.bytesAcked, serializer);
     sse_encode_u_64(self.totalBytes, serializer);
     sse_encode_u_64(self.writes, serializer);
     sse_encode_u_64(self.elapsedMs, serializer);
