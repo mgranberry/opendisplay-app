@@ -10,6 +10,7 @@ import 'src/bridge/studio_bridge.dart';
 import 'src/intake/image_intake.dart';
 import 'src/rust/api.dart' as frb;
 import 'src/theme/studio_theme.dart';
+import 'src/widgets/physical_epaper_preview.dart';
 import 'src/widgets/transfer_progress_card.dart';
 
 void main() {
@@ -542,28 +543,29 @@ class _StudioShellPageState extends State<StudioShellPage> {
             ],
             if (_intake.selectedBytes != null) ...[
               const SizedBox(height: 10),
-              Container(
-                height: 180,
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: StudioColors.epaperSubstrate,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: StudioColors.hairline),
+              PhysicalEpaperPreview(
+                image: _decodedBlePreview,
+                panelWidth: _intake.preview?.width ?? (_ble.lastReport?.panelWidth ?? 800),
+                panelHeight: _intake.preview?.height ?? (_ble.lastReport?.panelHeight ?? 480),
+                colorSchemeWire: _intake.preview?.colorSchemeWire ??
+                    (_colorModeWire == 0xFF
+                        ? (_ble.lastReport?.colorSchemeWire ?? 0)
+                        : _colorModeWire),
+                algorithmLabel: _intake.algorithm,
+                paletteLabel: _intake.preview?.paletteId,
+                waveform: EpaperRefreshWaveform.forScheme(
+                  _intake.preview?.colorSchemeWire ??
+                      (_colorModeWire == 0xFF
+                          ? (_ble.lastReport?.colorSchemeWire ?? 0)
+                          : _colorModeWire),
+                  _ble.selectedTag != null ? 'full' : 'full',
                 ),
-                alignment: Alignment.center,
-                child: _decodedBlePreview != null
-                    ? RawImage(
-                        image: _decodedBlePreview,
-                        fit: BoxFit.contain,
-                        filterQuality: FilterQuality.none,
-                      )
-                    : Text(
-                        _intake.previewError ??
-                            (_intake.previewBusy
-                                ? 'Decoding & dithering in Rust...'
-                                : 'Preparing preview...'),
-                        style: const TextStyle(color: StudioColors.mutedInk),
-                      ),
+                isRefreshing: _ble.latestProgress?.stage == 'refreshing',
+                maxHeight: 220,
+                emptyText: _intake.previewBusy
+                    ? 'Decoding & dithering in Rust...'
+                    : 'Preparing preview...',
+                errorText: _intake.previewError,
               ),
               const SizedBox(height: 10),
               Wrap(
@@ -721,28 +723,25 @@ class _StudioShellPageState extends State<StudioShellPage> {
               ],
             ),
             const SizedBox(height: 12),
-            Container(
-              height: 200,
-              width: double.infinity,
-              decoration: BoxDecoration(
-                color: StudioColors.epaperSubstrate,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: StudioColors.hairline),
+            PhysicalEpaperPreview(
+              image: _decodedPreview,
+              panelWidth: preview?.width ?? (_controller.selectedDevice?.width ?? 400),
+              panelHeight: preview?.height ?? (_controller.selectedDevice?.height ?? 300),
+              colorSchemeWire: preview?.colorSchemeWire ??
+                  (_controller.selectedDevice?.colorSchemeWire ?? 0),
+              algorithmLabel: _controller.algorithm,
+              paletteLabel: preview?.paletteId,
+              waveform: EpaperRefreshWaveform.forScheme(
+                preview?.colorSchemeWire ??
+                    (_controller.selectedDevice?.colorSchemeWire ?? 0),
+                'full',
               ),
-              alignment: Alignment.center,
-              child: _decodedPreview != null
-                  ? RawImage(
-                      image: _decodedPreview,
-                      fit: BoxFit.contain,
-                      filterQuality: FilterQuality.none,
-                    )
-                  : Text(
-                      _controller.previewError ??
-                          (_controller.previewBusy
-                              ? 'Dithering in Rust...'
-                              : 'No preview'),
-                      style: const TextStyle(color: StudioColors.mutedInk),
-                    ),
+              isRefreshing: _controller.lastProgress?.stage == 'refreshing',
+              maxHeight: 220,
+              emptyText: _controller.previewBusy
+                  ? 'Dithering in Rust...'
+                  : 'No preview',
+              errorText: _controller.previewError,
             ),
             const SizedBox(height: 12),
             if (preview != null)
