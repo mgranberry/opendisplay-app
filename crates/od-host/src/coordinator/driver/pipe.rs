@@ -54,6 +54,10 @@ pub(crate) struct PipeUploadDriver {
     ack_retry_timeout_ms: u64,
     tail_flush_timeout_ms: u64,
     ack_retry_deadline_ms: Option<u64>,
+    /// Tracks whether a 1-frame tail-flush probe was already attempted at this
+    /// `window_base`; if unacked frames still remain, the next timeout escalates
+    /// to full-window unacked retransmission.
+    tail_probed_base: Option<u32>,
 }
 
 impl PipeUploadDriver {
@@ -239,6 +243,7 @@ impl PipeUploadDriver {
             ack_retry_timeout_ms,
             tail_flush_timeout_ms,
             ack_retry_deadline_ms: None,
+            tail_probed_base: None,
         })
     }
 
@@ -334,13 +339,9 @@ impl PipeUploadDriver {
                 self.enqueue_retransmits(sack.retransmit);
                 if made_progress || has_retransmits {
                     let next_dl = now_ms.saturating_add(self.ack_retry_timeout_ms);
-                    let base = sack.window_base.logical();
-                    for slot_dl in &mut self.retry_eligible_at {
-                        if slot_dl.is_some() {
-                            *slot_dl = Some(next_dl);
-                        }
+                    for slot_dl in self.retry_eligible_at.iter_mut().flatten() {
+                        *slot_dl = next_dl;
                     }
-                    let _ = base;
                 }
                 self.recompute_ack_retry_deadline();
                 if made_progress {
@@ -413,7 +414,19 @@ impl PipeUploadDriver {
             return DriverProgress::None;
         }
         let uncertain = self.is_outcome_uncertain();
-        match self.transfer.timeout_retransmit() {
+        let current_base = self.transfer.window_base().map(FrameIndex::logical);
+        let use_single_tail_probe = !self.uncompressed_full_frame
+            && self
+                .transfer
+                .tail_probe_needed(self.offset >= self.compressed.len())
+            && self.tail_probed_base != current_base;
+        let res = if use_single_tail_probe {
+            self.tail_probed_base = current_base;
+            self.transfer.timeout_retransmit()
+        } else {
+            self.transfer.timeout_retransmit_window()
+        };
+        match res {
             Ok(plan) => {
                 for idx in plan.iter() {
                     self.retry_eligible_at[(idx.logical() as usize) % MAX_SACK_WINDOW] = None;

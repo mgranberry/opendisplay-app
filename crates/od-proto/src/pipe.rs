@@ -368,6 +368,24 @@ impl PipeTransfer {
         }
     }
 
+    /// Retransmits every unacknowledged frame in the active window on a full
+    /// PTO timeout, charging a single retry event.
+    pub fn timeout_retransmit_window(&mut self) -> Result<RetransmitPlan, PipeError> {
+        if self.phase != Phase::Sending {
+            return Err(PipeError::WrongPhase);
+        }
+        let sack = self.sack.as_mut().ok_or(PipeError::WrongPhase)?;
+        match sack.timeout_retransmit_window() {
+            Ok(plan) => Ok(plan),
+            Err(error) => {
+                if error == SackError::RetryBudgetExceeded {
+                    self.phase = Phase::Failed;
+                }
+                Err(error.into())
+            }
+        }
+    }
+
     /// Validates `config` and writes a `CMD_PIPE_WRITE_START` frame into `out`.
     pub fn start(&mut self, config: PipeStartConfig, out: &mut [u8]) -> Result<usize, PipeError> {
         if config.total_size == 0

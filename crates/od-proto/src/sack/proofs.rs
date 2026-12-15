@@ -151,6 +151,48 @@ fn timeout_retransmits_oldest_or_reports_budget_exhaustion() {
 
 #[kani::proof]
 #[kani::unwind(2)]
+fn timeout_retransmit_window_covers_all_unacked_in_one_pto() {
+    let base: u32 = kani::any();
+    let count: u8 = kani::any();
+    let budget: u32 = kani::any();
+    let spent: u32 = kani::any();
+    let bitmap: u32 = kani::any();
+    let witness: u8 = kani::any();
+    kani::assume(count >= 1 && count <= 32 && spent <= budget);
+    kani::assume(base <= u32::MAX - u32::from(count));
+    kani::assume(witness < count);
+    // Window base itself is never acked in a valid SackWindow (prefix is retired).
+    let base_slot = (base % MAX_SACK_WINDOW as u32) as u32;
+    let acked = bitmap & !(1u32 << base_slot);
+    let mut window = SackWindow::new(32, budget).unwrap();
+    window.window_base = base;
+    window.next_to_send = base + u32::from(count);
+    window.retries_scheduled = spent;
+    window.acked[0] = acked;
+
+    let witness_slot = ((base + u32::from(witness)) % MAX_SACK_WINDOW as u32) as u32;
+    let witness_was_acked = (acked & (1u32 << witness_slot)) != 0;
+
+    let result = window.timeout_retransmit_window();
+    if spent == budget {
+        assert_eq!(result, Err(SackError::RetryBudgetExceeded));
+    } else {
+        let plan = result.unwrap();
+        assert_eq!(window.retries_scheduled, spent + 1);
+        let in_plan = (plan.selected[0] & (1u32 << u32::from(witness))) != 0;
+        assert_eq!(in_plan, !witness_was_acked);
+        // Contiguous burst loss (acked == 0) recovers all `count` frames in 1 PTO.
+        if acked == 0 {
+            assert_eq!(plan.len(), usize::from(count));
+        }
+    }
+    assert_eq!(window.window_base, base);
+    kani::cover!(count == 16 && acked == 0 && spent < budget);
+    kani::cover!(count == 16 && witness_was_acked && spent < budget);
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
 fn advancement_retires_only_acknowledged_prefix() {
     let base: u32 = kani::any();
     let count: u8 = kani::any();

@@ -1728,7 +1728,11 @@ async fn await_ble_upload_job(
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
                 hub.expected_total_bytes = total_bytes;
                 if hub.metrics.end_ack_us.is_none() {
-                    let sent = completed.max(hub.wire_payload_bytes_sent).min(total_bytes);
+                    let sent = if completed > 0 {
+                        completed.min(total_bytes)
+                    } else {
+                        hub.wire_payload_bytes_sent.min(total_bytes)
+                    };
                     let ratio = (sent as f64 / total_bytes as f64).clamp(0.0, 1.0);
                     hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total_bytes);
                 }

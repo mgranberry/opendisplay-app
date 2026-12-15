@@ -507,7 +507,8 @@ impl SackWindow {
         self.window_base += advance;
     }
 
-    /// Request retransmission of the oldest outstanding frame after a timeout.
+    /// Request retransmission of the oldest outstanding frame after a timeout
+    /// (e.g. a 1-frame tail-flush probe to elicit a missing cadence SACK).
     pub fn timeout_retransmit(&mut self) -> Result<RetransmitPlan, SackError> {
         if self.window_base == self.next_to_send {
             return Ok(RetransmitPlan::empty(self.window_base));
@@ -515,6 +516,34 @@ impl SackWindow {
         let plan = RetransmitPlan::rewind(self.window_base, self.window_base + 1);
         self.charge_retry_budget(plan.len())?;
         Ok(plan)
+    }
+
+    /// Request retransmission of every unacknowledged frame in the active window
+    /// after a full PTO timeout, recovering a contiguous burst loss in O(1) PTOs
+    /// while charging a single retry event against the retry budget.
+    pub fn timeout_retransmit_window(&mut self) -> Result<RetransmitPlan, SackError> {
+        if self.window_base == self.next_to_send {
+            return Ok(RetransmitPlan::empty(self.window_base));
+        }
+        let in_flight = self.next_to_send - self.window_base;
+        let base_slot = self.slot(FrameIndex(self.window_base)) as u32;
+        let active_mask = if in_flight == ACK_BITMAP_WORD_BITS as u32 {
+            u32::MAX
+        } else {
+            (1u32 << in_flight) - 1
+        };
+        let aligned_acked = self.acked[0].rotate_right(base_slot);
+        let unacked_mask = (!aligned_acked) & active_mask;
+        if unacked_mask == 0 {
+            return Ok(RetransmitPlan::empty(self.window_base));
+        }
+        self.charge_retry_budget(1)?;
+        Ok(RetransmitPlan {
+            start: self.window_base,
+            end_exclusive: self.next_to_send,
+            selected: [unacked_mask],
+            selective: true,
+        })
     }
 
     fn slot(&self, index: FrameIndex) -> usize {
