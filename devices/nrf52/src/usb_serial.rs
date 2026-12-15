@@ -6,7 +6,7 @@
 
 use core::fmt::Write as _;
 
-use embassy_futures::join::join;
+use embassy_futures::join::join3;
 use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
 use embassy_nrf::usb::Driver;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -85,21 +85,25 @@ pub async fn usb_serial_task(driver: Driver<'static, &'static SoftwareVbusDetect
         &mut [],
         CONTROL_BUF.init([0; 64]),
     );
-    let mut class = CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), 64);
+    let class = CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), 64);
+    let (mut tx, mut rx) = class.split();
     let mut usb = builder.build();
 
     let usb_fut = usb.run();
-    let log_fut = async {
+    let tx_fut = async {
         loop {
-            class.wait_connection().await;
-            let _ = class
+            tx.wait_connection().await;
+            let _ = tx
                 .write_packet(b"--- OD-nRF52 USB console ready ---\r\n")
                 .await;
             loop {
                 let line = LOG_QUEUE.receive().await;
+                if !tx.dtr() {
+                    break;
+                }
                 let mut err = false;
                 for chunk in line.buf[..line.len].chunks(64) {
-                    if class.write_packet(chunk).await.is_err() {
+                    if tx.write_packet(chunk).await.is_err() {
                         err = true;
                         break;
                     }
@@ -110,6 +114,27 @@ pub async fn usb_serial_task(driver: Driver<'static, &'static SoftwareVbusDetect
             }
         }
     };
-    join(usb_fut, log_fut).await;
+    let rx_fut = async {
+        let mut buf = [0u8; 64];
+        loop {
+            rx.wait_connection().await;
+            if rx.line_coding().data_rate() == 1200 {
+                od_nrf::power::enter_uf2_bootloader();
+            }
+            loop {
+                match rx.read_packet(&mut buf).await {
+                    Ok(n) => {
+                        if rx.line_coding().data_rate() == 1200
+                            || buf[..n].windows(4).any(|w| w == b"BOOT")
+                        {
+                            od_nrf::power::enter_uf2_bootloader();
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    };
+    join3(usb_fut, tx_fut, rx_fut).await;
     unreachable!()
 }

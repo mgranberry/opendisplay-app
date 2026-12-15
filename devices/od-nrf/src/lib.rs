@@ -231,6 +231,18 @@ pub mod power {
     pub fn reboot() -> ! {
         cortex_m::peripheral::SCB::sys_reset()
     }
+
+    /// Adafruit/Seeed nRF52 UF2 bootloader magic value (`DFU_MAGIC_UF2_RESET`).
+    const DFU_MAGIC_UF2_RESET: u8 = 0x57;
+
+    /// Write `DFU_MAGIC_UF2_RESET` (`0x57`) to `POWER.GPREGRET` and reset into the
+    /// UF2 mass-storage bootloader (`XIAO-BOOT`) without touching the physical reset button.
+    pub fn enter_uf2_bootloader() -> ! {
+        pac::POWER
+            .gpregret()
+            .write(|w| w.set_gpregret(DFU_MAGIC_UF2_RESET));
+        reboot()
+    }
 }
 
 pub mod storage {
@@ -592,8 +604,15 @@ pub mod ble {
     use od_device_ble::{DefaultPacketPool, PacketPool};
 
     /// Recommended static SDC memory pool size for 1 peripheral connection with
-    /// DLE 251 B + 2M PHY + 3 TX/RX buffers.
-    pub const SDC_MEM_SIZE: usize = 8192;
+    /// DLE 251 B + 2M PHY + 12 TX/RX buffers + extended connection event length.
+    pub const SDC_MEM_SIZE: usize = 16384;
+
+    /// Target BLE connection event length (µs) so SoftDevice Controller can exchange
+    /// multiple 251-byte PDUs per connection interval instead of closing at the 2.5 ms default.
+    const SDC_EVENT_LENGTH_US: u32 = 15_000;
+
+    /// TX and RX LL ACL buffer count (matches `Firmware_Unified` `CONFIG_BT_CTLR_SDC_TX_PACKET_COUNT`).
+    const SDC_ACL_PACKET_COUNT: u8 = 12;
 
     /// Read the factory-unique nRF52840 static random BLE address from `FICR.DEVICEADDR`
     /// in little-endian byte order with the top two bits of the MSB set (`0b11`) per
@@ -627,7 +646,7 @@ pub mod ble {
         tx_power_dbm: i8,
     ) -> Result<SoftdeviceController<'d>, sdc::Error> {
         let clamped_dbm = tx_power_dbm.clamp(-40, 8);
-        sdc::Builder::new()?
+        let controller = sdc::Builder::new()?
             .support_adv()
             .support_peripheral()
             .support_dle_peripheral()
@@ -638,11 +657,18 @@ pub mod ble {
             .buffer_cfg(
                 DefaultPacketPool::MTU as u16,
                 DefaultPacketPool::MTU as u16,
-                3,
-                3,
+                SDC_ACL_PACKET_COUNT,
+                SDC_ACL_PACKET_COUNT,
             )?
             .default_tx_power(clamped_dbm)?
-            .build(sdc_p, rng, mpsl, mem)
+            .build(sdc_p, rng, mpsl, mem)?;
+        // Extend connection event length from the 2.5 ms default to 15 ms so multiple
+        // full-MTU PDUs fit in each connection interval (preventing 1-packet/CI throttling).
+        let event_len = sdc::raw::sdc_hci_cmd_vs_event_length_set_t {
+            event_length_us: SDC_EVENT_LENGTH_US,
+        };
+        let _ = unsafe { sdc::raw::sdc_hci_cmd_vs_event_length_set(&event_len) };
+        Ok(controller)
     }
 
     /// Build a peripheral `SoftdeviceController` with default `+8 dBm` TX power.
