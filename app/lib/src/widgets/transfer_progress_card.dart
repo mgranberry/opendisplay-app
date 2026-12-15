@@ -234,59 +234,71 @@ class _TransferProgressCardState extends State<TransferProgressCard>
             const SizedBox(height: 12),
             TweenAnimationBuilder<double>(
               tween: Tween<double>(begin: 0, end: targetFraction),
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutCubic,
+              duration: const Duration(milliseconds: 90),
+              curve: Curves.linear,
               builder: (context, value, _) {
-                return ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: SizedBox(
-                    height: 10,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Container(color: StudioColors.epaperSubstrate),
-                        FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: value.clamp(0.0, 1.0),
-                          child: Container(
-                            color: stage == 'completed'
-                                ? StudioColors.sageSuccess
-                                : StudioColors.terracotta,
-                          ),
+                final clamped = value.clamp(0.0, 1.0);
+                final displayBytes = totalBytes > 0
+                    ? (clamped * totalBytes).round()
+                    : bytesSent;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: SizedBox(
+                        height: 10,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Container(color: StudioColors.epaperSubstrate),
+                            FractionallySizedBox(
+                              alignment: Alignment.centerLeft,
+                              widthFactor: clamped,
+                              child: Container(
+                                color: stage == 'completed'
+                                    ? StudioColors.sageSuccess
+                                    : StudioColors.terracotta,
+                              ),
+                            ),
+                            if (isRefreshing)
+                              AnimatedBuilder(
+                                animation: _loop,
+                                builder: (context, _) {
+                                  return FractionallySizedBox(
+                                    alignment: Alignment(
+                                      -1.0 + _loop.value * 2.0,
+                                      0.0,
+                                    ),
+                                    widthFactor: 0.28,
+                                    child: Container(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.45,
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                          ],
                         ),
-                        if (isRefreshing)
-                          AnimatedBuilder(
-                            animation: _loop,
-                            builder: (context, _) {
-                              return FractionallySizedBox(
-                                alignment: Alignment(
-                                  -1.0 + _loop.value * 2.0,
-                                  0.0,
-                                ),
-                                widthFactor: 0.28,
-                                child: Container(
-                                  color: Colors.white.withValues(alpha: 0.45),
-                                ),
-                              );
-                            },
-                          ),
-                      ],
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    Text(
+                      totalBytes > 0
+                          ? '$displayBytes / $totalBytes B  •  $writes writes  •  ${kbps.toStringAsFixed(1)} KB/s  •  ${(elapsedMs / 1000).toStringAsFixed(1)}s'
+                          : (elapsedMs > 0
+                                ? 'Elapsed: ${(elapsedMs / 1000).toStringAsFixed(1)}s'
+                                : 'Ready to transfer'),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: StudioColors.mutedInk,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
                 );
               },
-            ),
-            const SizedBox(height: 8),
-            Text(
-              totalBytes > 0
-                  ? '$bytesSent / $totalBytes B  •  $writes writes  •  ${kbps.toStringAsFixed(1)} KB/s  •  ${(elapsedMs / 1000).toStringAsFixed(1)}s'
-                  : (elapsedMs > 0
-                        ? 'Elapsed: ${(elapsedMs / 1000).toStringAsFixed(1)}s'
-                        : 'Ready to transfer'),
-              style: const TextStyle(
-                fontSize: 12,
-                color: StudioColors.mutedInk,
-              ),
             ),
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 220),

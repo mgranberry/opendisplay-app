@@ -677,12 +677,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
   Widget _buildUploadStage() {
     final prog = widget.progress;
     final fraction = (prog?.fraction ?? 0.05).clamp(0.0, 1.0);
-    final pct = (fraction * 100).round();
-    final bytesSent = prog?.bytesSent.toInt() ?? 0;
     final totalBytes = prog?.totalBytes.toInt() ?? 0;
-    final detail = totalBytes > 0
-        ? '${(bytesSent / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB'
-        : _humanPhase(prog?.stage);
+    final phaseLabel = _humanPhase(prog?.stage);
 
     return Padding(
       key: const ValueKey('upload_stage'),
@@ -697,45 +693,59 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    detail,
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: StudioColors.charcoal,
-                    ),
-                  ),
-                ),
-                Text(
-                  '$pct%',
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: StudioColors.terracotta,
-                    fontFeatures: [ui.FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
             TweenAnimationBuilder<double>(
               tween: Tween<double>(begin: 0, end: fraction),
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutCubic,
+              duration: const Duration(milliseconds: 90),
+              curve: Curves.linear,
               builder: (context, value, _) {
-                return ClipRRect(
-                  borderRadius: BorderRadius.circular(StudioRadii.pill),
-                  child: LinearProgressIndicator(
-                    value: value,
-                    minHeight: 8,
-                    backgroundColor: StudioColors.pillSurface,
-                    valueColor: const AlwaysStoppedAnimation<Color>(
-                      StudioColors.terracotta,
+                final clamped = value.clamp(0.0, 1.0);
+                final displayPct = (clamped * 100).round();
+                final displayBytes = totalBytes > 0
+                    ? (clamped * totalBytes).round()
+                    : 0;
+                final detail = totalBytes > 0
+                    ? '${(displayBytes / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB'
+                    : phaseLabel;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            detail,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: StudioColors.charcoal,
+                              fontFeatures: [ui.FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '$displayPct%',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: StudioColors.terracotta,
+                            fontFeatures: [ui.FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(StudioRadii.pill),
+                      child: LinearProgressIndicator(
+                        value: clamped,
+                        minHeight: 8,
+                        backgroundColor: StudioColors.pillSurface,
+                        valueColor: const AlwaysStoppedAnimation<Color>(
+                          StudioColors.terracotta,
+                        ),
+                      ),
+                    ),
+                  ],
                 );
               },
             ),
