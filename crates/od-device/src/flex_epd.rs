@@ -12,10 +12,16 @@ use od_proto::config::FlexEnvelope;
 use od_proto::generated::tlv_schema::{DisplayConfigRef, DisplayLut, DisplayMode, DisplayPanel};
 use od_proto::generated::wire_constants as wire;
 
-use crate::epd::{plan_staged_write, EpdError, DIRECT_WRITE_MIN_LEN};
+use crate::epd::{plan_staged_write, EpdError, BUSY_ASSERT_SETTLE_MS, DIRECT_WRITE_MIN_LEN};
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
 const MIN_BUSY_TIMEOUT_MS: u64 = 1_000;
+/// Settle delay (ms) after enabling a switched panel power rail before pre-driving signals
+/// (matches `Firmware_Unified` `OD_PANEL_RAIL_SETTLE_MS`).
+pub const PANEL_RAIL_SETTLE_MS: u64 = 800;
+/// Settle delay (ms) after pre-driving idle `CS`/`DC`/`RST` levels before the first `RST` toggle
+/// (matches `Firmware_Unified` `OD_PANEL_PIN_SETTLE_MS`).
+pub const PANEL_PIN_SETTLE_MS: u64 = 100;
 const MODE_FLAG_COMPRESSED_SEQ: u16 = 0x8000;
 const COLOR_SCHEME_INHERIT: u8 = 0xFF;
 const LUT_SLOT_NONE: u8 = 0xFF;
@@ -177,6 +183,9 @@ where
             Timer::after(Duration::from_millis(self.busy_fixed_delay_ms)).await;
             return Ok(());
         }
+        // Allow the panel controller time to assert BUSY after SPI commands such as
+        // 0x04 (Power On), 0x12 (Refresh), or 0x02 (Power Off) before sampling idle.
+        Timer::after(Duration::from_millis(BUSY_ASSERT_SETTLE_MS)).await;
         let is_idle = if self.busy_idle_high {
             self.busy.is_high().map_err(EpdError::Pin)?
         } else {

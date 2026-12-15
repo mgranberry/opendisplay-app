@@ -7,6 +7,10 @@ use embedded_hal_async::spi::SpiDevice;
 
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
+/// Settle delay (ms) before sampling `BUSY` after issuing a panel command (e.g., `0x12` SWRESET/Refresh,
+/// `0x20` Master Activation, `0x04` Power On) so `BUSY` has time to assert before we check for idle.
+pub const BUSY_ASSERT_SETTLE_MS: u64 = 1;
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Coalesce small BLE chunks into 4 KiB (`4096 B`) bursts to match `dma_tx_buf!(4096)` 1:1
 /// and amortize DMA descriptor + CS setup overhead on ESP32 and nRF52.
@@ -102,6 +106,8 @@ where
     }
 
     async fn wait_busy_low(&mut self) -> Result<(), EpdError<SPI::Error, P>> {
+        // Allow the panel controller time to assert BUSY after SPI commands before sampling idle.
+        Timer::after(Duration::from_millis(BUSY_ASSERT_SETTLE_MS)).await;
         if self.busy.is_low().map_err(EpdError::Pin)? {
             return Ok(());
         }

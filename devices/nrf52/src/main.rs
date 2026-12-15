@@ -456,13 +456,14 @@ async fn main(spawner: Spawner) {
         rail.set_level(active_low.into());
         Timer::after_millis(50).await;
         rail.set_level((!active_low).into());
-        Timer::after_millis(800).await;
+        Timer::after_millis(od_device::flex_epd::PANEL_RAIL_SETTLE_MS).await;
     }
     let _rail_hold = rail;
     let epd_cs = od_nrf::power::park_pin_high(p.P1_12);
     let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
     let epd_rst = od_nrf::power::park_pin_high(p.P0_15);
     let epd_busy = Input::new(p.P0_29, Pull::None);
+    Timer::after_millis(od_device::flex_epd::PANEL_PIN_SETTLE_MS).await;
 
     // EasyDMA TX-only SPIM3 for EN04 EPD (SCK=P1.13, MOSI=P1.15).
     let mut spim_cfg = spim::Config::default();
