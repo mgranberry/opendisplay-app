@@ -4,6 +4,8 @@
 
 #[cfg(feature = "bonding")]
 pub mod bond;
+#[cfg(feature = "bonding")]
+pub mod offline_erase;
 
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
@@ -1661,10 +1663,8 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
             #[cfg(feature = "bonding")]
             GattConnectionEvent::PairingComplete {
                 bond: Some(bond), ..
-            } => {
-                if persistence.allow_write() {
-                    let _ = persistence.save_bond(&bond).await;
-                }
+            } if persistence.allow_write() => {
+                let _ = persistence.save_bond(&bond).await;
             }
             _ => {}
         }

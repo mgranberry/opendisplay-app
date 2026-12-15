@@ -44,12 +44,14 @@ struct NrfConfigPersistence<'d> {
     config_len: usize,
     reboot_flag: bool,
     has_wake_source: bool,
+    config_loaded: bool,
 }
 
 impl<'d> NrfConfigPersistence<'d> {
     async fn boot(mut flash: NrfFlashRegion<'d>, default_blob: &[u8]) -> Self {
         let mut store = PersistentConfigStore::new();
         let mut config_buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        let mut config_loaded = false;
         let config_len = match store
             .boot_and_load_async(&mut flash, default_blob, &mut config_buf)
             .await
@@ -62,6 +64,7 @@ impl<'d> NrfConfigPersistence<'d> {
                         outcome.unconfirmed_boots
                     );
                 }
+                config_loaded = true;
                 outcome.len
             }
             Err(_) => {
@@ -78,6 +81,7 @@ impl<'d> NrfConfigPersistence<'d> {
             config_len,
             reboot_flag: true,
             has_wake_source: false,
+            config_loaded,
         }
     }
 }
@@ -88,7 +92,8 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        if blob.len() > MAX_PERSISTED_CONFIG_LEN {
+        // A failed slot scan leaves no safe choice of inactive sector.
+        if !self.config_loaded || blob.len() > MAX_PERSISTED_CONFIG_LEN {
             return Err(ConfigCommitError);
         }
         self.store
@@ -130,6 +135,9 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     async fn mark_healthy(&mut self) {
+        if !self.config_loaded || !self.allow_write() {
+            return;
+        }
         if self
             .store
             .mark_boot_healthy_async(&mut self.flash)

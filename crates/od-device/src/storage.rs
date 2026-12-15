@@ -25,6 +25,40 @@ const SECTOR_SLOT_A: u32 = 0;
 const SECTOR_SLOT_B: u32 = 1;
 const SECTOR_BOOT_LOG: u32 = 2;
 
+/// Next word-aligned transfer within a previously bounds-checked NOR write.
+/// A partial word is padded with erased bits so programming it cannot
+/// clear neighboring bytes. The aligned middle borrows the original data.
+pub struct WordProgram<'a> {
+    pub address: u32,
+    pub bytes: &'a [u8],
+    pub consumed: usize,
+}
+
+impl<'a> WordProgram<'a> {
+    pub fn first(address: u32, data: &'a [u8], scratch: &'a mut [u8; 4]) -> Option<Self> {
+        if data.is_empty() {
+            return None;
+        }
+        let skip = address as usize % scratch.len();
+        if skip == 0 && data.len() >= scratch.len() {
+            let consumed = data.len() - data.len() % scratch.len();
+            return Some(Self {
+                address,
+                bytes: &data[..consumed],
+                consumed,
+            });
+        }
+        let consumed = data.len().min(scratch.len() - skip);
+        scratch.fill(0xff);
+        scratch[skip..skip + consumed].copy_from_slice(&data[..consumed]);
+        Some(Self {
+            address: address - skip as u32,
+            bytes: scratch,
+            consumed,
+        })
+    }
+}
+
 /// Platform-agnostic NOR flash region of 3 × 4 KiB sectors.
 ///
 /// Offsets passed to `read` and `write` are relative to the start of the
@@ -35,6 +69,13 @@ pub trait NorFlashRegion {
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), Self::Error>;
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error>;
     fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error>;
+}
+
+/// Separate bond sector. Byte offsets are relative to its start.
+pub trait BondSector: NorFlashRegion {
+    fn read_bond(&mut self, offset: usize, out: &mut [u8]) -> Result<(), Self::Error>;
+    fn program_bond(&mut self, offset: usize, data: &[u8]) -> Result<(), Self::Error>;
+    fn erase_bond(&mut self) -> Result<(), Self::Error>;
 }
 
 /// Platform-agnostic asynchronous NOR flash region of 3 × 4 KiB sectors
@@ -291,6 +332,15 @@ impl PersistentConfigStore {
         Ok(next_gen)
     }
 
+    /// Inactive sector for the next commit. A blocking driver may reclaim
+    /// it only after the active configuration has survived startup.
+    pub fn inactive_sector(&self) -> u32 {
+        match self.active_slot {
+            Some(0) => SECTOR_SLOT_B,
+            _ => SECTOR_SLOT_A,
+        }
+    }
+
     fn prepare_commit<E>(
         &self,
         blob: &[u8],
@@ -301,10 +351,7 @@ impl PersistentConfigStore {
         FlexEnvelope::parse_validated(blob).map_err(|_| StorageError::InvalidConfig)?;
 
         let payload_crc = config_crc(blob).map_err(|_| StorageError::InvalidConfig)?;
-        let target_slot = match self.active_slot {
-            Some(0) => 1u8,
-            _ => 0u8,
-        };
+        let target_slot = self.inactive_sector() as u8;
         let mut next_gen = self.active_generation.wrapping_add(1);
         if next_gen == 0 {
             next_gen = 1;
@@ -681,6 +728,38 @@ mod tests {
             let start = (sector_index as usize) * SECTOR_SIZE;
             self.data[start..start + SECTOR_SIZE].fill(0xFF);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn nor_program_batches_aligned_payload_and_preserves_adjacent_bytes() {
+        for start in 0..4 {
+            for len in [0, 1, 2, 3, 4, 5, 7, 8, 47, 48, 63, 64, 65, 4000, 4080] {
+                let input = [0x5a; 4080];
+                let mut flash = [0xf3u8; 4096];
+                let mut scratch = [0; 4];
+                let mut pos = 0;
+                let mut calls = 0;
+                while let Some(chunk) =
+                    WordProgram::first((start + pos) as u32, &input[pos..len], &mut scratch)
+                {
+                    assert_eq!(chunk.address % 4, 0);
+                    assert_eq!(chunk.bytes.len() % 4, 0);
+                    for (dest, src) in flash[chunk.address as usize..].iter_mut().zip(chunk.bytes) {
+                        *dest &= *src;
+                    }
+                    pos += chunk.consumed;
+                    calls += 1;
+                    assert!(calls <= 3);
+                }
+                assert_eq!(pos, len);
+                if start == 0 && matches!(len, 4000 | 4080) {
+                    assert_eq!(calls, 1);
+                }
+                assert!(flash[..start].iter().all(|&b| b == 0xf3));
+                assert!(flash[start..start + len].iter().all(|&b| b == 0x52));
+                assert!(flash[start + len..].iter().all(|&b| b == 0xf3));
+            }
         }
     }
 

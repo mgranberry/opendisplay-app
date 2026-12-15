@@ -241,7 +241,7 @@ pub mod storage {
     /// `od_device::storage::AsyncNorFlashRegion` backed by `nrf_mpsl::Flash`.
     ///
     /// Executes erases and writes inside MPSL radio timeslots so active BLE connections
-    /// remain serviced, and handles 4-byte NVMC alignment via read-modify-write for
+    /// remain serviced, and handles 4-byte NVMC alignment with erased-bit padding for
     /// unaligned/sub-word writes (such as 1-byte `BootLog` entries).
     pub struct NrfFlashRegion<'d> {
         flash: Flash<'d>,
@@ -342,26 +342,20 @@ pub mod storage {
             if data.is_empty() {
                 return Ok(());
             }
-            let addr = self.checked_addr(offset, data.len())?;
-            let aligned_start = addr & !3;
-            let aligned_end = (addr + data.len() as u32 + 3) & !3;
-            let mut pos = aligned_start;
-            while pos < aligned_end {
-                let mut word = [0xFFu8; 4];
+            let mut addr = self.checked_addr(offset, data.len())?;
+            let mut remaining = data;
+            let mut scratch = [0; 4];
+            // Each Flash::write opens a session. Let MPSL split a contiguous
+            // payload across timeslots instead of opening one session per word.
+            while let Some(chunk) =
+                od_device::storage::WordProgram::first(addr, remaining, &mut scratch)
+            {
                 self.flash
-                    .read(pos, &mut word)
-                    .map_err(|_| NrfFlashError::Flash)?;
-                for i in 0..4u32 {
-                    let byte_addr = pos + i;
-                    if byte_addr >= addr && byte_addr < addr + data.len() as u32 {
-                        word[i as usize] = data[(byte_addr - addr) as usize];
-                    }
-                }
-                self.flash
-                    .write(pos, &word)
+                    .write(chunk.address, chunk.bytes)
                     .await
                     .map_err(|_| NrfFlashError::Flash)?;
-                pos += 4;
+                addr += chunk.consumed as u32;
+                remaining = &remaining[chunk.consumed..];
             }
             Ok(())
         }

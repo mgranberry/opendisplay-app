@@ -3,7 +3,7 @@ use od_device::flex_epd::FlexDisplaySink;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::DisplayConfiguration;
-use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
+use od_device_ble::offline_erase::OfflineEraseFlash;
 use od_device_ble::{
     ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
 };
@@ -60,7 +60,7 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
 };
 
 struct X4ConfigPersistence<'d> {
-    flash: EspFlashRegion<'d>,
+    flash: Option<OfflineEraseFlash<EspFlashRegion<'d>>>,
     store: PersistentConfigStore,
     config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
     config_len: usize,
@@ -71,6 +71,7 @@ impl<'d> X4ConfigPersistence<'d> {
     fn boot(mut flash: EspFlashRegion<'d>, default_blob: &[u8]) -> Self {
         let mut store = PersistentConfigStore::new();
         let mut config_buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        let mut journal = None;
         let config_len = match store.boot_and_load(&mut flash, default_blob, &mut config_buf) {
             Ok(outcome) => {
                 if !matches!(outcome.recovery, BootRecovery::None) {
@@ -81,17 +82,22 @@ impl<'d> X4ConfigPersistence<'d> {
                         outcome.unconfirmed_boots
                     );
                 }
+                match OfflineEraseFlash::open(flash, &store) {
+                    Ok(driver) => journal = Some(driver),
+                    Err(err) => esp_println::println!("bond journal read failed: {:?}", err),
+                }
                 outcome.len
             }
             Err(err) => {
                 esp_println::println!("config boot_and_load failed: {:?}", err);
+                // No known active slot: never guess which sector is safe to erase.
                 let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
                 config_buf[..len].copy_from_slice(&default_blob[..len]);
                 len
             }
         };
         Self {
-            flash,
+            flash: journal,
             store,
             config_buf,
             config_len,
@@ -110,7 +116,8 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             return Err(ConfigCommitError);
         }
         self.store
-            .commit(&mut self.flash, blob)
+            .commit_async(self.flash.as_mut().ok_or(ConfigCommitError)?, blob)
+            .await
             .map_err(|_| ConfigCommitError)?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
@@ -148,8 +155,14 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     async fn mark_healthy(&mut self) {
-        if let Err(err) = self.store.mark_boot_healthy(&mut self.flash) {
-            esp_println::println!("mark_boot_healthy failed: {:?}", err);
+        if !self.allow_write() {
+            return;
+        }
+        let Some(flash) = self.flash.as_mut() else {
+            return;
+        };
+        if let Err(err) = flash.prepare(&mut self.store) {
+            esp_println::println!("offline flash preparation failed: {:?}", err);
         }
     }
 
@@ -186,17 +199,15 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
-        let mut buf = [0u8; BOND_RECORD_LEN];
-        self.flash.read_bond(&mut buf).ok()?;
-        decode_bond_record(&buf)
+        self.flash.as_ref()?.load_bond()
     }
 
     async fn save_bond(
         &mut self,
         bond: &od_device_ble::BondInformation,
     ) -> Result<(), ConfigCommitError> {
-        let record = encode_bond_record(bond);
-        if let Err(err) = self.flash.write_bond(&record) {
+        let flash = self.flash.as_mut().ok_or(ConfigCommitError)?;
+        if let Err(err) = flash.save_bond(bond).await {
             esp_println::println!("save_bond failed: {:?}", err);
             return Err(ConfigCommitError);
         }

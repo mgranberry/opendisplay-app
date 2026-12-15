@@ -259,7 +259,7 @@ pub mod storage {
     use esp_hal::flash::{Config as FlashConfig, Error as FlashError, Flash};
     use esp_hal::peripherals::FLASH;
     use esp_hal::Blocking;
-    use od_device::storage::{NorFlashRegion, SECTOR_SIZE, STORE_SECTORS};
+    use od_device::storage::{BondSector, NorFlashRegion, SECTOR_SIZE, STORE_SECTORS};
 
     /// 3-sector (`12 KiB`) config + 1-sector (`4 KiB`) bond NOR flash region backed by `esp_hal::flash::Flash`.
     pub struct EspFlashRegion<'d> {
@@ -286,47 +286,76 @@ pub mod storage {
             Ok(Self { flash, base_offset })
         }
 
-        /// Read `out.len()` bytes from the dedicated bond sector (`STORE_SECTORS`).
-        pub fn read_bond(&mut self, out: &mut [u8]) -> Result<(), FlashError> {
-            if out.len() > SECTOR_SIZE {
-                return Err(FlashError::OutOfBounds);
-            }
-            let bond_base = self.base_offset + BOND_SECTOR_INDEX * (SECTOR_SIZE as u32);
-            let mut pos = 0usize;
-            while pos < out.len() {
-                let addr = bond_base + pos as u32;
-                let mut word = [0u32; 1];
-                self.flash.read(addr, &mut word)?;
-                let word_bytes = word[0].to_le_bytes();
-                let take = 4.min(out.len() - pos);
-                out[pos..pos + take].copy_from_slice(&word_bytes[..take]);
-                pos += take;
+        fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            let mut addr = offset;
+            let mut remaining = buf;
+            while !remaining.is_empty() {
+                let mut words = [0u32; 16];
+                let skip = addr as usize % 4;
+                let take = remaining.len().min(core::mem::size_of_val(&words) - skip);
+                let count = (skip + take).div_ceil(4);
+                self.flash.read(addr - skip as u32, &mut words[..count])?;
+                for (i, dest) in remaining[..take].iter_mut().enumerate() {
+                    let pos = i + skip;
+                    *dest = words[pos / 4].to_le_bytes()[pos % 4];
+                }
+                remaining = &mut remaining[take..];
+                addr += take as u32;
             }
             Ok(())
         }
 
-        /// Erase and write `data` (4-byte padded) into the dedicated bond sector (`STORE_SECTORS`).
-        pub fn write_bond(&mut self, data: &[u8]) -> Result<(), FlashError> {
-            if data.len() > SECTOR_SIZE {
-                return Err(FlashError::OutOfBounds);
-            }
-            let bond_base = self.base_offset + BOND_SECTOR_INDEX * (SECTOR_SIZE as u32);
-            // SAFETY: `bond_base..bond_base + SECTOR_SIZE` is reserved outside `.text`/`.rodata`.
-            unsafe {
-                self.flash
-                    .erase(bond_base, bond_base + (SECTOR_SIZE as u32))?
-            };
-            let mut pos = 0usize;
-            while pos < data.len() {
-                let mut word_bytes = [0xFFu8; 4];
-                let take = 4.min(data.len() - pos);
-                word_bytes[..take].copy_from_slice(&data[pos..pos + take]);
-                let word = [u32::from_le_bytes(word_bytes)];
-                // SAFETY: `bond_base + pos` is 4-byte aligned inside the erased bond sector.
-                unsafe { self.flash.write(bond_base + pos as u32, &word)? };
-                pos += 4;
+        // One aligned DRAM staging buffer per ROM program. Never span a
+        // 64-byte boundary, even for a partial first or last word.
+        fn program_at(&mut self, mut addr: u32, mut data: &[u8]) -> Result<(), FlashError> {
+            let mut scratch = [0; 4];
+            let mut words = [0u32; 16];
+            let block = core::mem::size_of_val(&words);
+            while !data.is_empty() {
+                let take = data.len().min(block - addr as usize % block);
+                let Some(chunk) =
+                    od_device::storage::WordProgram::first(addr, &data[..take], &mut scratch)
+                else {
+                    break;
+                };
+                let (source, _) = chunk.bytes.as_chunks::<4>();
+                for (word, bytes) in words.iter_mut().zip(source) {
+                    *word = u32::from_le_bytes(*bytes);
+                }
+                // SAFETY: callers bound the range to reserved sectors. The
+                // word-aligned staging buffer resides in internal DRAM.
+                unsafe { self.flash.write(chunk.address, &words[..source.len()])? };
+                addr += chunk.consumed as u32;
+                data = &data[chunk.consumed..];
             }
             Ok(())
+        }
+
+        fn erase_reserved(&mut self, sector_index: u32) -> Result<(), FlashError> {
+            let from = self.base_offset + sector_index * SECTOR_SIZE as u32;
+            // SAFETY: private callers only pass one of the four reserved sectors.
+            unsafe { self.flash.erase(from, from + SECTOR_SIZE as u32) }
+        }
+
+        fn bond_addr(&self, offset: usize, len: usize) -> Result<u32, FlashError> {
+            if offset.checked_add(len).is_none_or(|end| end > SECTOR_SIZE) {
+                return Err(FlashError::OutOfBounds);
+            }
+            Ok(self.base_offset + BOND_SECTOR_INDEX * SECTOR_SIZE as u32 + offset as u32)
+        }
+    }
+
+    impl BondSector for EspFlashRegion<'_> {
+        fn read_bond(&mut self, offset: usize, out: &mut [u8]) -> Result<(), FlashError> {
+            self.read_at(self.bond_addr(offset, out.len())?, out)
+        }
+
+        fn program_bond(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
+            self.program_at(self.bond_addr(offset, data.len())?, data)
+        }
+
+        fn erase_bond(&mut self) -> Result<(), FlashError> {
+            self.erase_reserved(BOND_SECTOR_INDEX)
         }
     }
 
@@ -342,20 +371,7 @@ pub mod storage {
             {
                 return Err(FlashError::OutOfBounds);
             }
-            let mut pos = 0usize;
-            let mut addr = self.base_offset + offset;
-            while pos < buf.len() {
-                let aligned = addr & !3;
-                let skip = (addr - aligned) as usize;
-                let mut word = [0u32; 1];
-                self.flash.read(aligned, &mut word)?;
-                let word_bytes = word[0].to_le_bytes();
-                let take = (4 - skip).min(buf.len() - pos);
-                buf[pos..pos + take].copy_from_slice(&word_bytes[skip..skip + take]);
-                pos += take;
-                addr += take as u32;
-            }
-            Ok(())
+            self.read_at(self.base_offset + offset, buf)
         }
 
         fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error> {
@@ -367,32 +383,14 @@ pub mod storage {
             {
                 return Err(FlashError::OutOfBounds);
             }
-            let mut pos = 0usize;
-            let mut addr = self.base_offset + offset;
-            while pos < data.len() {
-                let aligned = addr & !3;
-                let skip = (addr - aligned) as usize;
-                let take = (4 - skip).min(data.len() - pos);
-                let mut word_bytes = [0xFFu8; 4];
-                word_bytes[skip..skip + take].copy_from_slice(&data[pos..pos + take]);
-                let word = [u32::from_le_bytes(word_bytes)];
-                // SAFETY: `aligned` is 4-byte aligned in the reserved config region, and
-                // leaving untouched bytes as `0xFF` preserves existing NOR flash bits.
-                unsafe { self.flash.write(aligned, &word)? };
-                pos += take;
-                addr += take as u32;
-            }
-            Ok(())
+            self.program_at(self.base_offset + offset, data)
         }
 
         fn erase_sector(&mut self, sector_index: u32) -> Result<(), Self::Error> {
             if sector_index >= STORE_SECTORS {
                 return Err(FlashError::OutOfBounds);
             }
-            let from = self.base_offset + sector_index * (SECTOR_SIZE as u32);
-            let to = from + (SECTOR_SIZE as u32);
-            // SAFETY: callers reserve `base_offset..base_offset + 3*4096` outside mapped code/rodata.
-            unsafe { self.flash.erase(from, to) }
+            self.erase_reserved(sector_index)
         }
     }
 }
