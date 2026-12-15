@@ -6,8 +6,8 @@ use od_proto::direct::{DirectRefreshMode, DriveStartConfig, TransferCapabilities
 use od_proto::drive_modes::PartialState;
 use od_proto::generated::wire_constants as wire;
 use od_proto::pipe::{
-    PipeError, PipeEvent, PipePartial, PipeRefreshMode, PipeStartConfig, PipeStartNack,
-    PipeTransfer, PIPE_PARTIAL_EXTENSION_LEN, PIPE_START_FRAME_LEN,
+    PipeDisposition, PipeError, PipeEvent, PipePartial, PipeRefreshMode, PipeStartConfig,
+    PipeStartNack, PipeTransfer, PIPE_PARTIAL_EXTENSION_LEN, PIPE_START_FRAME_LEN,
 };
 use od_proto::sack::{FrameIndex, RetransmitPlan, SackError, MAX_SACK_WINDOW};
 
@@ -384,6 +384,11 @@ impl PipeUploadDriver {
                     DriverProgress::Completed(step_res)
                 }
             }
+            Err(PipeError::StartRejected(PipeStartNack::Other(_), PipeDisposition::Replan))
+                if self.phase == PipePhase::Negotiating && !self.is_partial =>
+            {
+                DriverProgress::FallbackToDirect
+            }
             Err(e) => DriverProgress::Failed {
                 reason: classify_pipe_error(e),
                 outcome_uncertain: uncertain,
@@ -411,6 +416,11 @@ impl PipeUploadDriver {
                 self.enqueue_retransmits(plan);
                 self.recompute_ack_retry_deadline();
                 DriverProgress::None
+            }
+            Err(PipeError::StartRejected(PipeStartNack::Other(_), PipeDisposition::Replan))
+                if self.phase == PipePhase::Negotiating && !self.is_partial =>
+            {
+                DriverProgress::FallbackToDirect
             }
             Err(e) => DriverProgress::Failed {
                 reason: classify_pipe_error(e),
@@ -737,5 +747,53 @@ mod tests {
         let p2 = driver.poll(6, 16);
         assert_eq!(p2.transmits.len(), 1);
         assert_eq!(&p2.transmits[0].frame[..3], &[0x00, cmd_direct_end, 0x00]);
+    }
+
+    #[test]
+    fn pipe_upload_driver_drive_mode_unsupported_nack_triggers_fallback_to_direct() {
+        let caps = TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: true,
+            supports_partial: false,
+            is_1bpp: false,
+        };
+        let mut spec = UploadImageSpec {
+            frame_bytes: vec![0xAA; 16],
+            width: 8,
+            height: 4,
+            want_partial: false,
+            partial_rect: None,
+            new_etag: None,
+            refresh_mode: UploadRefreshMode::Full,
+            prefer_compression: true,
+            require_auth: false,
+            security: od_proto::direct::DirectSecurity::Plaintext,
+            drive_mode: Some(3),
+        };
+        let partial_state = PartialState::default();
+        let mut driver = PipeUploadDriver::start(
+            0,
+            5_000,
+            5_000,
+            500,
+            500,
+            8,
+            16,
+            4,
+            244,
+            caps,
+            &partial_state,
+            &mut spec,
+        )
+        .expect("pipe drive start");
+
+        let p0 = driver.poll(0, 16);
+        assert_eq!(p0.transmits.len(), 1);
+        driver.on_write_completed(1, p0.transmits[0].kind);
+
+        let cmd_drive_start = u8::try_from(wire::CMD_DRIVE_WRITE_START).expect("u8");
+        let err_unsupported = u8::try_from(wire::OD_ERR_DRIVE_UNSUPPORTED).expect("u8");
+        let p = driver.on_notification(2, &[0xFF, cmd_drive_start, err_unsupported, 3]);
+        assert!(matches!(p, DriverProgress::FallbackToDirect));
     }
 }

@@ -161,6 +161,9 @@ pub(crate) enum DriverProgress {
     /// Driver state changed (e.g. a zero-progress SACK queued retransmits) and needs another poll
     /// without emitting a new [`JobProgress`] snapshot.
     NeedsPoll,
+    /// Pipelined drive-mode upload (`0x0085` + `DRIVE_WRITE_FLAG_PIPELINED`) was refused with
+    /// `OD_ERR_DRIVE_UNSUPPORTED`; coordinator should re-run the step over Direct `0x0085`.
+    FallbackToDirect,
     AcceptedProgress {
         acknowledged: u64,
         total: Option<u64>,

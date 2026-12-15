@@ -2809,4 +2809,208 @@ mod tests {
             assert!(err.contains("multi-pass"));
         });
     }
+
+    #[test]
+    fn ble_drive_mode_pipelined_refusal_falls_back_to_direct() {
+        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        futures::executor::block_on(async {
+            let active_sub = Arc::new(Mutex::new(0u64));
+            let sub_clone = Arc::clone(&active_sub);
+            let saw_pipelined_refusal = Arc::new(Mutex::new(false));
+            let saw_direct_fallback = Arc::new(Mutex::new(false));
+            let refusal_ref = Arc::clone(&saw_pipelined_refusal);
+            let direct_ref = Arc::clone(&saw_direct_fallback);
+
+            set_test_command_handler(move |cmd| {
+                let sub_ref = Arc::clone(&sub_clone);
+                let refusal_ref = Arc::clone(&refusal_ref);
+                let direct_ref = Arc::clone(&direct_ref);
+                std::thread::spawn(move || match cmd.kind.as_str() {
+                    "connect" => {
+                        assert!(ble_on_connected(cmd.connection_id));
+                    }
+                    "disconnect" => {}
+                    "discover_and_subscribe" => {
+                        *sub_ref.lock().unwrap() = cmd.subscription_id;
+                        assert!(ble_on_gatt_ready(
+                            cmd.connection_id,
+                            cmd.subscription_id,
+                            true,
+                            true,
+                            true,
+                            Some(247),
+                            None,
+                            None,
+                        )
+                        .is_ok());
+                    }
+                    "write" => {
+                        let sub_id = *sub_ref.lock().unwrap();
+                        let op = cmd.data.get(1).copied().map(u32::from).unwrap_or(0);
+                        if op == wire::CMD_READ_IDENT {
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![
+                                    wire::RESP_ACK as u8,
+                                    wire::CMD_READ_IDENT as u8,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                ],
+                            ));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_CONFIG_READ {
+                            let mut disp = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+                            disp.set_pixel_width(8);
+                            disp.set_pixel_height(4);
+                            disp.set_color_scheme(0);
+                            disp.set_transmission_modes(
+                                wire::OD_TRANSMISSION_MODE_PIPE_WRITE as u8,
+                            );
+
+                            let mut mode3 = [0u8; 37];
+                            mode3[1] = 3;
+                            mode3[2..7].copy_from_slice(b"gray4");
+                            mode3[14] = 5;
+                            mode3[15] = 1;
+
+                            let mut body = vec![0u8, 0u8, 1u8, 0u8, 0x20u8];
+                            body.extend_from_slice(disp.as_bytes());
+                            body.extend_from_slice(&[1u8, 0xaeu8, 37, 0]);
+                            body.extend_from_slice(&mode3);
+                            let total_len = (body.len() + 2) as u16;
+                            body[0..2].copy_from_slice(&total_len.to_le_bytes());
+                            let crc = od_proto::config::config_crc(&body).unwrap();
+                            body.extend_from_slice(&crc.to_le_bytes());
+                            let mut cfg =
+                                vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
+                            cfg.extend_from_slice(&total_len.to_le_bytes());
+                            cfg.extend_from_slice(&body);
+                            assert!(ble_on_notification(cmd.connection_id, sub_id, cfg));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_DRIVE_WRITE_START {
+                            let flags = cmd.data.get(4).copied().unwrap_or(0);
+                            if (flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) != 0 {
+                                *refusal_ref.lock().unwrap() = true;
+                                assert!(ble_on_notification(
+                                    cmd.connection_id,
+                                    sub_id,
+                                    vec![
+                                        wire::RESP_NACK as u8,
+                                        wire::RESP_DRIVE_WRITE_START as u8,
+                                        wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+                                        3,
+                                    ],
+                                ));
+                            } else {
+                                *direct_ref.lock().unwrap() = true;
+                                assert!(ble_on_notification(
+                                    cmd.connection_id,
+                                    sub_id,
+                                    vec![
+                                        wire::RESP_ACK as u8,
+                                        wire::RESP_DRIVE_WRITE_START as u8,
+                                        3,
+                                        1,
+                                        22,
+                                    ],
+                                ));
+                            }
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_DIRECT_WRITE_DATA {
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_DATA_ACK as u8],
+                            ));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        if op == wire::CMD_DIRECT_WRITE_END {
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_END_ACK as u8],
+                            ));
+                            assert!(ble_on_notification(
+                                cmd.connection_id,
+                                sub_id,
+                                vec![
+                                    wire::RESP_ACK as u8,
+                                    wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                                ],
+                            ));
+                            assert!(ble_on_write_complete(
+                                cmd.connection_id,
+                                cmd.write_token,
+                                None
+                            ));
+                            return;
+                        }
+                        assert!(ble_on_write_complete(
+                            cmd.connection_id,
+                            cmd.write_token,
+                            None
+                        ));
+                    }
+                    _ => {}
+                });
+            });
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let report = ble_run_upload_session(
+                BleUploadSessionRequest {
+                    job_id: 23,
+                    device_key: "stock-75".to_owned(),
+                    simulated: true,
+                    fixture_name: None,
+                    width: 8,
+                    height: 4,
+                    color_scheme_wire: 0xFF,
+                    drive_mode: Some(3),
+                    rgba: Vec::new(),
+                    encoded_image: Vec::new(),
+                    rotation_deg: 0,
+                    fit_mode: "cover".to_owned(),
+                    contrast: 1.0,
+                    auto_contrast: false,
+                    algorithm: "ordered".to_owned(),
+                    refresh_mode: "full".to_owned(),
+                },
+                cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.outcome, "completed", "err={:?}", report.error);
+            assert_eq!(report.color_scheme_wire, 5);
+            assert!(*saw_pipelined_refusal.lock().unwrap());
+            assert!(*saw_direct_fallback.lock().unwrap());
+        });
+    }
 }

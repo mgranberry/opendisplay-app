@@ -1589,6 +1589,7 @@ impl<S: Storage> Coordinator<S> {
                 .and_then(|rid| dev.routes.iter().find(|r| r.route_id == rid))
                 .map_or(DEFAULT_ROUTE_MAX_PAYLOAD, |r| r.capabilities.max_payload);
             let transfer_caps = dev.transfer_caps;
+            let drive_pipe_unsupported = dev.drive_pipe_unsupported;
             let partial_state = dev.partial_state;
             let LinkState::Connected {
                 handle, generation, ..
@@ -1684,7 +1685,10 @@ impl<S: Storage> Coordinator<S> {
                             spec.prefer_compression = plan.encoding
                                 == od_proto::upload_policy::UploadEncoding::Compressed;
                             let path = if spec.drive_mode.is_some() {
-                                if transfer_caps.supports_pipe && !spec.want_partial {
+                                if transfer_caps.supports_pipe
+                                    && !spec.want_partial
+                                    && !drive_pipe_unsupported
+                                {
                                     UploadPath::Pipe
                                 } else {
                                     UploadPath::Direct
@@ -1981,6 +1985,65 @@ impl<S: Storage> Coordinator<S> {
         match progress {
             DriverProgress::None => false,
             DriverProgress::NeedsPoll => true,
+            DriverProgress::FallbackToDirect => {
+                let fallback_res = self.devices.get_mut(&device_id).map(|dev| {
+                    dev.drive_pipe_unsupported = true;
+                    let transfer_caps = dev.transfer_caps;
+                    let partial_state = dev.partial_state;
+                    let active = dev.active.as_mut().ok_or_else(|| {
+                        FailureReason::Protocol("missing active job for direct fallback".into())
+                    })?;
+                    let max_payload = active
+                        .chosen_route
+                        .and_then(|rid| dev.routes.iter().find(|r| r.route_id == rid))
+                        .map_or(DEFAULT_ROUTE_MAX_PAYLOAD, |r| r.capabilities.max_payload);
+                    let mut spec = match active.steps.get(active.step_index) {
+                        Some(CompoundStep::UploadImage(spec)) => spec.clone(),
+                        _ => {
+                            return Err(FailureReason::Protocol(
+                                "direct fallback on non-upload step".into(),
+                            ));
+                        }
+                    };
+                    let direct_drv = DirectUploadDriver::start(
+                        now_ms,
+                        self.config.upload_inactivity_timeout_ms,
+                        self.config.refresh_timeout_ms,
+                        self.config.max_pending_early_notifications,
+                        max_payload,
+                        transfer_caps,
+                        &partial_state,
+                        &mut spec,
+                    )?;
+                    let step_kind = match &active.phase {
+                        ActivePhase::RunningDriver { kind, .. } => kind.clone(),
+                        _ => RunningStepKind::Normal,
+                    };
+                    active.phase = ActivePhase::running_driver(
+                        step_kind,
+                        DriverStep::DirectUpload(Box::new(direct_drv)),
+                    );
+                    Ok(())
+                });
+                match fallback_res {
+                    Some(Ok(())) => true,
+                    Some(Err(reason)) => {
+                        let _ = self.retire_link_and_finish(
+                            device_id,
+                            now_ms,
+                            TerminalOutcome::Failed {
+                                reason,
+                                outcome_uncertain: false,
+                                chosen_route: None,
+                                attempted_routes: Vec::new(),
+                            },
+                            effects,
+                        );
+                        false
+                    }
+                    None => false,
+                }
+            }
             DriverProgress::AcceptedProgress {
                 acknowledged,
                 total,
@@ -2150,6 +2213,7 @@ impl<S: Storage> Coordinator<S> {
                         dev.drive_modes.clear();
                         dev.calibrations.clear();
                         dev.gray4_code_map = None;
+                        dev.drive_pipe_unsupported = false;
                         dev.transfer_caps = state::DEFAULT_TRANSFER_CAPS;
                         dev.partial_state
                             .invalidate(InvalidationReason::DeviceChanged);
@@ -2164,6 +2228,7 @@ impl<S: Storage> Coordinator<S> {
                                 parse_drive_mode_summaries(raw_config, caps.color_scheme());
                             dev.calibrations = parse_calibration_summaries(raw_config);
                             dev.gray4_code_map = parse_gray4_code_map(raw_config);
+                            dev.drive_pipe_unsupported = false;
                         } else {
                             // Non-empty config without drive-mode capabilities invalidates stale
                             // cached capabilities so they cannot authorize future uploads (R6).
