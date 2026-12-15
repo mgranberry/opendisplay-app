@@ -8,10 +8,13 @@ import 'package:flutter/material.dart';
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/intake/image_intake.dart';
+import 'src/mock/studio_mocks.dart';
 import 'src/rust/api.dart' as frb;
 import 'src/rust/ble.dart' as frb_ble;
+import 'src/shell/studio_shell.dart';
 import 'src/theme/studio_theme.dart';
 import 'src/widgets/physical_epaper_preview.dart';
+import 'src/widgets/studio_primitives.dart';
 import 'src/widgets/transfer_progress_card.dart';
 
 void main() {
@@ -24,11 +27,13 @@ class OpenDisplayStudioApp extends StatelessWidget {
     this.bridge,
     this.bleController,
     this.intakeController,
+    this.mockStore,
   });
 
   final StudioBridge? bridge;
   final BleBridgeController? bleController;
   final ImageIntakeController? intakeController;
+  final StudioMockStore? mockStore;
 
   @override
   Widget build(BuildContext context) {
@@ -40,6 +45,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
         bridge: bridge,
         bleController: bleController,
         intakeController: intakeController,
+        mockStore: mockStore,
       ),
     );
   }
@@ -51,11 +57,13 @@ class StudioShellPage extends StatefulWidget {
     this.bridge,
     this.bleController,
     this.intakeController,
+    this.mockStore,
   });
 
   final StudioBridge? bridge;
   final BleBridgeController? bleController;
   final ImageIntakeController? intakeController;
+  final StudioMockStore? mockStore;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -67,6 +75,12 @@ class _StudioShellPageState extends State<StudioShellPage> {
   late final bool _ownsBle;
   late final ImageIntakeController _intake;
   late final bool _ownsIntake;
+  late final StudioMockStore _mocks;
+  late final bool _ownsMocks;
+
+  StudioDestination _destination = StudioDestination.studio;
+  late final TextEditingController _tagsSearchController =
+      TextEditingController();
   String _bleAlgorithm = 'ordered';
   int _colorModeWire = 0xFF;
   int? _selectedDriveMode;
@@ -92,8 +106,22 @@ class _StudioShellPageState extends State<StudioShellPage> {
         widget.intakeController ??
         ImageIntakeController(driver: AndroidImageIntakeDriver());
     _intake.addListener(_onIntakeChanged);
+    _ownsMocks = widget.mockStore == null;
+    _mocks = widget.mockStore ?? StudioMockStore();
+    _mocks.addListener(_onMocksChanged);
+
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
+  }
+
+  void _onMocksChanged() {
+    if (_tagsSearchController.text != _mocks.searchQuery) {
+      _tagsSearchController.value = TextEditingValue(
+        text: _mocks.searchQuery,
+        selection: TextSelection.collapsed(offset: _mocks.searchQuery.length),
+      );
+    }
+    if (mounted) setState(() {});
   }
 
   ({int width, int height, int colorSchemeWire})? _resolvedBleTarget() {
@@ -236,6 +264,11 @@ class _StudioShellPageState extends State<StudioShellPage> {
     if (_ownsIntake) {
       _intake.dispose();
     }
+    _mocks.removeListener(_onMocksChanged);
+    if (_ownsMocks) {
+      _mocks.dispose();
+    }
+    _tagsSearchController.dispose();
     _decodedPreview?.dispose();
     _decodedPreview = null;
     _decodedBlePreview?.dispose();
@@ -243,334 +276,236 @@ class _StudioShellPageState extends State<StudioShellPage> {
     super.dispose();
   }
 
+  String _activeTagLabel() {
+    final live = _ble.selectedTag;
+    if (live != null) {
+      final cfg = _ble.selectedTagConfig;
+      final name = live.localName ?? live.deviceKey;
+      if (cfg != null && cfg.panelWidth > 0) {
+        return '$name · ${_schemeLabel(cfg.colorSchemeWire)}';
+      }
+      return name;
+    }
+    return _mocks.selectedTag.contextLabel;
+  }
+
+  bool _activeTagConnected() {
+    if (_ble.selectedTag != null) {
+      return _ble.selectedTagConfig != null || _ble.isUploading;
+    }
+    return _mocks.selectedTag.connected;
+  }
+
+  String _quickPresetTitle() {
+    final live = _ble.selectedTag;
+    if (live != null) {
+      return live.localName ?? live.deviceKey;
+    }
+    return _mocks.selectedTag.name;
+  }
+
+  String _quickPresetSubtitle() {
+    final cfg = _ble.selectedTagConfig;
+    if (cfg != null && cfg.panelWidth > 0) {
+      return '${_schemeLabel(cfg.colorSchemeWire)}, ${cfg.panelWidth}×${cfg.panelHeight} px';
+    }
+    final m = _mocks.selectedTag;
+    return '${m.panelLabel}, ${m.width}×${m.height} px';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 860;
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Row(
-            children: [
-              Icon(Icons.wallpaper_outlined, color: StudioColors.terracotta),
-              SizedBox(width: 10),
-              Text(
-                'OpenDisplay Studio',
-                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
-              ),
-            ],
-          ),
-          bottom: const TabBar(
-            labelColor: StudioColors.terracotta,
-            unselectedLabelColor: StudioColors.mutedInk,
-            indicatorColor: StudioColors.terracotta,
-            tabs: [
-              Tab(text: 'Scripted (OD-42)'),
-              Tab(text: 'BLE Tag (OD-104)'),
-            ],
-          ),
-        ),
-        body: TabBarView(
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: wide
-                  ? Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        SizedBox(width: 260, child: _buildDeviceListCard()),
-                        const SizedBox(width: 16),
-                        Expanded(child: _buildPreviewCard()),
-                        const SizedBox(width: 16),
-                        SizedBox(width: 300, child: _buildTransferCard()),
-                      ],
-                    )
-                  : ListView(
-                      children: [
-                        _buildDeviceListCard(),
-                        const SizedBox(height: 12),
-                        _buildPreviewCard(),
-                        const SizedBox(height: 12),
-                        _buildTransferCard(),
-                      ],
-                    ),
+    final connectedCount = _ble.tags.isNotEmpty
+        ? _ble.tags.length
+        : _mocks.connectedCount;
+
+    return StudioShell(
+      destination: _destination,
+      onDestinationChanged: (next) => setState(() => _destination = next),
+      activeTagLabel: _activeTagLabel(),
+      activeTagConnected: _activeTagConnected(),
+      quickPresetTitle: _quickPresetTitle(),
+      quickPresetSubtitle: _quickPresetSubtitle(),
+      connectedFleetCount: connectedCount,
+      searchQuery: _mocks.searchQuery,
+      onSearchChanged: _mocks.setSearchQuery,
+      onAddClaimTag: () {
+        setState(() => _destination = StudioDestination.tags);
+        if (!_ble.isScanning) {
+          unawaited(_ble.startScan());
+        }
+      },
+      onActiveTagTap: () =>
+          setState(() => _destination = StudioDestination.tags),
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final isDesktop =
+              MediaQuery.sizeOf(context).width >= StudioBreakpoints.desktop;
+          return switch (_destination) {
+            StudioDestination.studio => _buildStudioView(),
+            StudioDestination.tags => _buildTagsView(
+              showInlineSearch: MediaQuery.sizeOf(context).width < 920,
             ),
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: _buildBleTab(),
+            StudioDestination.widgets => _buildWidgetStudioView(),
+            StudioDestination.mirror => isDesktop
+                ? _buildNotificationMirrorView()
+                : _buildWidgetsAndMirrorView(),
+            StudioDestination.presets => _buildPresetsView(),
+            StudioDestination.settings => _buildSettingsView(
+              wide: constraints.maxWidth >= 820,
             ),
-          ],
-        ),
+          };
+        },
       ),
     );
   }
 
-  Widget _buildBleTab() {
-    final tags = _ble.tags;
+  Widget _buildStudioView() {
     final selected = _ble.selectedTag;
     final report = _ble.lastReport;
+    final target = _resolvedBleTarget();
+
     return ListView(
+      key: const ValueKey('studio_view'),
+      padding: const EdgeInsets.all(16),
       children: [
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Row(
-                        children: [
-                          ScanningPulseIndicator(active: _ble.isScanning),
-                          if (_ble.isScanning) const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'BLE Adapter: ${_ble.status.name}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: _ble.isScanning
-                          ? () => unawaited(_ble.stopScan())
-                          : () => unawaited(_ble.startScan()),
-                      child: Text(_ble.isScanning ? 'Stop Scan' : 'Scan BLE'),
-                    ),
-                  ],
+        if (selected == null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Card(
+              color: StudioColors.terracottaSoft,
+              child: ListTile(
+                leading: const Icon(
+                  Icons.bluetooth_searching,
+                  color: StudioColors.terracotta,
                 ),
-                if (_ble.lastError != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    _ble.lastError!,
-                    style: const TextStyle(fontSize: 12, color: Colors.redAccent),
-                  ),
-                ],
-                const SizedBox(height: 10),
-                if (tags.isEmpty)
-                  const Text(
-                    'No OpenDisplay tags discovered yet.',
-                    style: TextStyle(color: StudioColors.mutedInk),
-                  )
-                else
-                  for (final tag in tags)
-                    Builder(
-                      builder: (context) {
-                        final cached = _ble.cachedConfigFor(tag.deviceKey);
-                        final isProbingThis = _ble.isProbing &&
-                            _ble.probingDeviceKey == tag.deviceKey;
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: () => _ble.selectTag(tag),
-                            child: Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: selected?.deviceKey == tag.deviceKey
-                                    ? StudioColors.terracottaSoft
-                                    : StudioColors.canvas,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: selected?.deviceKey == tag.deviceKey
-                                      ? StudioColors.terracotta
-                                      : StudioColors.hairline,
-                                ),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    '${tag.localName ?? "OpenDisplay"} (${tag.deviceKey})'
-                                    '  RSSI: ${tag.rssi ?? "?"}',
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  if (isProbingThis) ...[
-                                    const SizedBox(height: 4),
-                                    const Text(
-                                      'Reading config...',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: StudioColors.terracotta,
-                                      ),
-                                    ),
-                                  ] else if (cached != null &&
-                                      cached.panelWidth > 0) ...[
-                                    const SizedBox(height: 4),
-                                    Builder(
-                                      builder: (context) {
-                                        final altModes = cached.driveModes
-                                            .where(
-                                              (m) =>
-                                                  m.supported &&
-                                                  m.colorSchemeWire !=
-                                                      cached.colorSchemeWire,
-                                            )
-                                            .map(
-                                              (m) => m.name.isNotEmpty
-                                                  ? m.name
-                                                  : _schemeLabel(
-                                                      m.colorSchemeWire,
-                                                    ),
-                                            )
-                                            .toList(growable: false);
-                                        final altSuffix = altModes.isEmpty
-                                            ? ''
-                                            : ' (+${altModes.join(", ")})';
-                                        return Text(
-                                          '${cached.panelWidth}×${cached.panelHeight}'
-                                          ' · ${_schemeLabel(cached.colorSchemeWire)}'
-                                          '$altSuffix'
-                                          '${cached.hasCalibration ? " · calibrated" : ""}',
-                                          style: const TextStyle(
-                                            fontSize: 12,
-                                            color: StudioColors.mutedInk,
-                                          ),
-                                        );
-                                      },
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-              ],
+                title: const Text(
+                  'No live tag selected',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                ),
+                subtitle: Text(
+                  'Previewing ${_mocks.selectedTag.contextLabel}. Tap to scan & select a tag.',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  setState(() => _destination = StudioDestination.tags);
+                  unawaited(_ble.startScan());
+                },
+              ),
             ),
           ),
-        ),
+        _buildIntakeCard(target: target),
         const SizedBox(height: 12),
-        _buildIntakeCard(),
-        const SizedBox(height: 12),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'GATT Session (OD-104)',
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-                ),
-                const SizedBox(height: 10),
-                Builder(
-                  builder: (context) {
-                    final cfg = _ble.selectedTagConfig;
-                    if (cfg == null) {
-                      return Text(
-                        _ble.isProbing
-                            ? 'Reading panel modes...'
-                            : 'Default (select a tag to read panel modes)',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: StudioColors.mutedInk,
+        StudioCardSection(
+          title: 'Display & Send',
+          subtitle: selected == null
+              ? 'Select a tag in My Tags to send over BLE'
+              : (selected.localName ?? selected.deviceKey),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Builder(
+                builder: (context) {
+                  final cfg = _ble.selectedTagConfig;
+                  if (cfg == null) {
+                    return Text(
+                      _ble.isProbing
+                          ? 'Reading panel modes...'
+                          : 'Default (select a tag to read panel modes)',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: StudioColors.mutedInk,
+                      ),
+                    );
+                  }
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      ChoiceChip(
+                        label: Text(
+                          'Default (${_schemeLabel(cfg.colorSchemeWire)})',
                         ),
-                      );
-                    }
-                    return Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
+                        selected: _selectedDriveMode == null,
+                        onSelected: _ble.isUploading
+                            ? null
+                            : (_) {
+                                setState(() {
+                                  _selectedDriveMode = null;
+                                  _colorModeWire = 0xFF;
+                                });
+                                _intake.setDisplayTarget(
+                                  width: cfg.panelWidth,
+                                  height: cfg.panelHeight,
+                                  colorSchemeWire: cfg.colorSchemeWire,
+                                );
+                              },
+                      ),
+                      for (final mode in cfg.driveModes)
                         ChoiceChip(
-                          label: Text(
-                            'Default (${_schemeLabel(cfg.colorSchemeWire)})',
-                          ),
-                          selected: _selectedDriveMode == null,
-                          onSelected: _ble.isUploading
+                          label: Text(_driveModeLabel(mode)),
+                          selected: _selectedDriveMode == mode.modeIndex,
+                          onSelected: (_ble.isUploading || !mode.supported)
                               ? null
                               : (_) {
                                   setState(() {
-                                    _selectedDriveMode = null;
-                                    _colorModeWire = 0xFF;
+                                    _selectedDriveMode = mode.modeIndex;
+                                    _colorModeWire = mode.colorSchemeWire;
                                   });
                                   _intake.setDisplayTarget(
                                     width: cfg.panelWidth,
                                     height: cfg.panelHeight,
-                                    colorSchemeWire: cfg.colorSchemeWire,
+                                    colorSchemeWire: mode.colorSchemeWire,
                                   );
                                 },
                         ),
-                        for (final mode in cfg.driveModes)
-                          ChoiceChip(
-                            label: Text(_driveModeLabel(mode)),
-                            selected: _selectedDriveMode == mode.modeIndex,
-                            onSelected: (_ble.isUploading || !mode.supported)
-                                ? null
-                                : (_) {
-                                    setState(() {
-                                      _selectedDriveMode = mode.modeIndex;
-                                      _colorModeWire = mode.colorSchemeWire;
-                                    });
-                                    _intake.setDisplayTarget(
-                                      width: cfg.panelWidth,
-                                      height: cfg.panelHeight,
-                                      colorSchemeWire: mode.colorSchemeWire,
-                                    );
-                                  },
-                          ),
-                      ],
-                    );
-                  },
-                ),
-                const SizedBox(height: 8),
-                if (_intake.selectedBytes == null)
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final alg in const ['ordered', 'burkes', 'dizzy', 'none'])
-                        ChoiceChip(
-                          label: Text(alg),
-                          selected: _bleAlgorithm == alg,
-                          onSelected: _ble.isUploading
-                              ? null
-                              : (_) => setState(() => _bleAlgorithm = alg),
-                        ),
                     ],
-                  ),
+                  );
+                },
+              ),
+              if (_intake.selectedBytes == null) ...[
                 const SizedBox(height: 10),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    FilledButton(
-                      onPressed: selected == null || _ble.isUploading
-                          ? null
-                          : () => _sendToSelectedTag(),
-                      child: Text(
-                        _intake.selectedBytes != null
-                            ? 'Send Photo'
-                            : 'Send Test Pattern',
+                    for (final alg in const ['ordered', 'burkes', 'dizzy', 'none'])
+                      ChoiceChip(
+                        label: Text(alg),
+                        selected: _bleAlgorithm == alg,
+                        onSelected: _ble.isUploading
+                            ? null
+                            : (_) => setState(() => _bleAlgorithm = alg),
                       ),
-                    ),
-                    OutlinedButton(
-                      onPressed: _ble.isUploading
-                          ? () => unawaited(_ble.cancelUpload())
-                          : null,
-                      child: const Text('Cancel BLE'),
-                    ),
-                    OutlinedButton(
-                      onPressed: selected == null || _ble.isUploading
-                          ? null
-                          : () => _sendToSelectedTag(),
-                      child: const Text('Reconnect & Resend'),
-                    ),
                   ],
                 ),
               ],
-            ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: StudioPrimaryButton(
+                      label: _intake.selectedBytes != null
+                          ? 'Send Photo'
+                          : 'Send Test Pattern',
+                      icon: Icons.send_outlined,
+                      busy: _ble.isUploading,
+                      onPressed: selected == null || _ble.isUploading
+                          ? null
+                          : _sendToSelectedTag,
+                    ),
+                  ),
+                  if (_ble.isUploading) ...[
+                    const SizedBox(width: 8),
+                    StudioSecondaryButton(
+                      label: 'Cancel',
+                      onPressed: () => unawaited(_ble.cancelUpload()),
+                    ),
+                  ],
+                ],
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 12),
@@ -579,6 +514,493 @@ class _StudioShellPageState extends State<StudioShellPage> {
           isUploading: _ble.isUploading,
           report: report,
         ),
+      ],
+    );
+  }
+
+  Widget _buildTagsView({required bool showInlineSearch}) {
+    final query = _mocks.searchQuery.trim().toLowerCase();
+    final tags = query.isEmpty
+        ? _ble.tags
+        : _ble.tags
+              .where(
+                (t) =>
+                    (t.localName ?? '').toLowerCase().contains(query) ||
+                    t.deviceKey.toLowerCase().contains(query),
+              )
+              .toList(growable: false);
+    final selected = _ble.selectedTag;
+    final mockTags = _mocks.filteredTags;
+
+    return ListView(
+      key: const ValueKey('tags_view'),
+      padding: const EdgeInsets.all(16),
+      children: [
+        if (showInlineSearch) ...[
+          TextField(
+            controller: _tagsSearchController,
+            onChanged: _mocks.setSearchQuery,
+            decoration: const InputDecoration(
+              hintText: 'Search your tags...',
+              prefixIcon: Icon(Icons.search, size: 18),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        Card(
+          color: StudioColors.terracottaSoft,
+          child: ListTile(
+            leading: CircleAvatar(
+              backgroundColor: StudioColors.terracotta,
+              child: Icon(
+                _ble.isScanning
+                    ? Icons.bluetooth_searching
+                    : Icons.bluetooth,
+                color: Colors.white,
+                size: 20,
+              ),
+            ),
+            title: Text(
+              _ble.isScanning
+                  ? 'Scanning for OpenDisplay Tags...'
+                  : 'Add & Claim New Tag',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              _ble.isScanning
+                  ? 'Tap to stop BLE scan (${tags.length} found)'
+                  : 'Pair or update a nearby tag · Tap to scan',
+              style: const TextStyle(fontSize: 12),
+            ),
+            trailing: ScanningPulseIndicator(active: _ble.isScanning),
+            onTap: _ble.isScanning
+                ? () => unawaited(_ble.stopScan())
+                : () => unawaited(_ble.startScan()),
+          ),
+        ),
+        if (_ble.lastError != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            _ble.lastError!,
+            style: const TextStyle(fontSize: 12, color: Colors.redAccent),
+          ),
+        ],
+        const SizedBox(height: 16),
+        if (tags.isNotEmpty) ...[
+          const Text(
+            'Nearby BLE Tags',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: StudioColors.mutedInk,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (final tag in tags)
+            Builder(
+              builder: (context) {
+                final cached = _ble.cachedConfigFor(tag.deviceKey);
+                final isProbingThis =
+                    _ble.isProbing && _ble.probingDeviceKey == tag.deviceKey;
+                final isSelected = selected?.deviceKey == tag.deviceKey;
+                String subtitle = '${tag.deviceKey} · RSSI ${tag.rssi ?? "?"}';
+                if (isProbingThis) {
+                  subtitle = 'Reading config...';
+                } else if (cached != null && cached.panelWidth > 0) {
+                  final altModes = cached.driveModes
+                      .where(
+                        (m) =>
+                            m.supported &&
+                            m.colorSchemeWire != cached.colorSchemeWire,
+                      )
+                      .map(
+                        (m) => m.name.isNotEmpty
+                            ? m.name
+                            : _schemeLabel(m.colorSchemeWire),
+                      )
+                      .toList(growable: false);
+                  final altSuffix =
+                      altModes.isEmpty ? '' : ' (+${altModes.join(", ")})';
+                  subtitle =
+                      '${cached.panelWidth}×${cached.panelHeight}'
+                      ' · ${_schemeLabel(cached.colorSchemeWire)}'
+                      '$altSuffix'
+                      '${cached.hasCalibration ? " · calibrated" : ""}';
+                }
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Card(
+                    color: isSelected
+                        ? StudioColors.terracottaSoft
+                        : StudioColors.surfaceCard,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(StudioRadii.card),
+                      side: BorderSide(
+                        color: isSelected
+                            ? StudioColors.terracotta
+                            : StudioColors.hairline,
+                      ),
+                    ),
+                    child: ListTile(
+                      leading: const Icon(
+                        Icons.sell_outlined,
+                        color: StudioColors.terracotta,
+                      ),
+                      title: Text(
+                        tag.localName ?? 'OpenDisplay Tag',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
+                      trailing: isSelected
+                          ? const Icon(
+                              Icons.check_circle,
+                              color: StudioColors.terracotta,
+                            )
+                          : null,
+                      onTap: () => _ble.selectTag(tag),
+                    ),
+                  ),
+                );
+              },
+            ),
+          const SizedBox(height: 8),
+        ],
+        const Text(
+          'Virtual Preview Tags',
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: StudioColors.mutedInk,
+          ),
+        ),
+        const SizedBox(height: 8),
+        for (final m in mockTags)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Card(
+              color: _mocks.selectedTagId == m.id && selected == null
+                  ? StudioColors.terracottaSoft
+                  : StudioColors.surfaceCard,
+              child: ListTile(
+                leading: Icon(
+                  Icons.sell_outlined,
+                  color: m.connected
+                      ? StudioColors.terracotta
+                      : StudioColors.mutedInk,
+                ),
+                title: Text(
+                  m.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  '${m.panelLabel} · ${m.width}×${m.height} px · ${m.batteryPct}% Battery · ${m.lastUpdated}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                trailing: OutlinedButton(
+                  onPressed: () {
+                    _ble.clearSelectedTag();
+                    _mocks.selectTag(m.id);
+                    _intake.setDisplayTarget(
+                      width: m.width,
+                      height: m.height,
+                      colorSchemeWire: m.colorSchemeWire,
+                    );
+                    setState(() => _destination = StudioDestination.studio);
+                  },
+                  child: const Text('Use'),
+                ),
+                onTap: () {
+                  _ble.clearSelectedTag();
+                  _mocks.selectTag(m.id);
+                  _intake.setDisplayTarget(
+                    width: m.width,
+                    height: m.height,
+                    colorSchemeWire: m.colorSchemeWire,
+                  );
+                },
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildNotificationMirrorSection() {
+    final notificationFixtures = kMockMirrorFixtures
+        .where((f) => f.id != 'calendar-widget')
+        .toList(growable: false);
+    return Column(
+      children: [
+        StudioCardSection(
+          title: 'Mirror Notifications',
+          subtitle: 'Show incoming phone alerts on your selected tag',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Enable Notification Mirror',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                ),
+                value: _mocks.mirrorNotificationsEnabled,
+                onChanged: _mocks.setMirrorNotificationsEnabled,
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Privacy Filter',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: StudioColors.mutedInk,
+                ),
+              ),
+              const SizedBox(height: 6),
+              StudioSegmentedPill<MirrorPrivacyFilter>(
+                options: const [
+                  (value: MirrorPrivacyFilter.full, label: 'Show full alert'),
+                  (value: MirrorPrivacyFilter.sender, label: 'Sender only'),
+                  (value: MirrorPrivacyFilter.icon, label: 'App icon only'),
+                ],
+                selected: _mocks.privacyFilter,
+                onChanged: _mocks.setPrivacyFilter,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCardSection(
+          title: 'Active Deep Mirrors',
+          subtitle: 'Structured notification cards',
+          child: Column(
+            children: [
+              for (final fixture in notificationFixtures) ...[
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    fixture.title,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${fixture.headline} · ${fixture.detail}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  value: _mocks.isFixtureActive(fixture.id),
+                  onChanged: (v) => _mocks.toggleFixture(fixture.id, v),
+                ),
+                if (fixture != notificationFixtures.last)
+                  const Divider(height: 12),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildWidgetStudioSection() {
+    final widgetFixture = kMockMirrorFixtures.firstWhere(
+      (f) => f.id == 'calendar-widget',
+    );
+    return Column(
+      children: [
+        StudioCardSection(
+          title: 'Android Widget Mirroring',
+          subtitle: 'Cast home-screen widgets to your e-paper tags',
+          child: Column(
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Enable Widget Mirroring',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                ),
+                value: _mocks.widgetMirrorEnabled,
+                onChanged: _mocks.setWidgetMirrorEnabled,
+              ),
+              const Divider(height: 12),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  widgetFixture.title,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  '${widgetFixture.headline} · ${widgetFixture.detail}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                value: _mocks.isFixtureActive(widgetFixture.id),
+                onChanged: (v) => _mocks.toggleFixture(widgetFixture.id, v),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCardSection(
+          title: 'Rendering Controls',
+          subtitle: 'E-paper contrast & highlight tuning',
+          child: Column(
+            children: [
+              StudioLabeledSlider(
+                label: 'Contrast',
+                valueLabel: '${(_mocks.contrast * 100).round()}%',
+                value: _mocks.contrast,
+                min: 0.4,
+                max: 1.0,
+                divisions: 12,
+                onChanged: _mocks.setContrast,
+              ),
+              StudioLabeledSlider(
+                label: 'Gamma / Midtones',
+                valueLabel: _mocks.gamma.toStringAsFixed(2),
+                value: _mocks.gamma,
+                min: 0.8,
+                max: 1.5,
+                divisions: 14,
+                onChanged: _mocks.setGamma,
+              ),
+              StudioLabeledSlider(
+                label: 'Red / Color Accent Threshold',
+                valueLabel: '${(_mocks.redAccentThreshold * 100).round()}%',
+                value: _mocks.redAccentThreshold,
+                min: 0.2,
+                max: 1.0,
+                divisions: 16,
+                activeTrackColor: StudioColors.crimsonAccent,
+                onChanged: _mocks.setRedAccentThreshold,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildWidgetStudioView() {
+    return ListView(
+      key: const ValueKey('widgets_view'),
+      padding: const EdgeInsets.all(16),
+      children: [_buildWidgetStudioSection()],
+    );
+  }
+
+  Widget _buildNotificationMirrorView() {
+    return ListView(
+      key: const ValueKey('mirror_view'),
+      padding: const EdgeInsets.all(16),
+      children: [_buildNotificationMirrorSection()],
+    );
+  }
+
+  Widget _buildWidgetsAndMirrorView() {
+    return ListView(
+      key: const ValueKey('widgets_and_mirror_view'),
+      padding: const EdgeInsets.all(16),
+      children: [
+        _buildNotificationMirrorSection(),
+        const SizedBox(height: 12),
+        _buildWidgetStudioSection(),
+      ],
+    );
+  }
+
+  Widget _buildPresetsView() {
+    return ListView(
+      key: const ValueKey('presets_view'),
+      padding: const EdgeInsets.all(16),
+      children: [
+        StudioCardSection(
+          title: 'Sample Photo Presets',
+          subtitle: 'Offline reference subjects for dithering evaluation',
+          child: Column(
+            children: [
+              for (final sample in kMockSamplePhotos) ...[
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(
+                    Icons.photo_library_outlined,
+                    color: StudioColors.terracotta,
+                  ),
+                  title: Text(
+                    sample.title,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '${sample.subtitle} · Recommended: ${sample.recommendedAlgorithm}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                if (sample != kMockSamplePhotos.last) const Divider(height: 8),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSettingsView({required bool wide}) {
+    return ListView(
+      key: const ValueKey('settings_view'),
+      padding: const EdgeInsets.all(16),
+      children: [
+        StudioCardSection(
+          title: 'Studio Preferences',
+          child: Column(
+            children: [
+              const ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.palette_outlined),
+                title: Text('Theme'),
+                subtitle: Text('Warm Paper (Material 3 Light)'),
+              ),
+              const Divider(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Android Widget Mirroring'),
+                subtitle: const Text(
+                  'Cast home-screen widgets to paired e-paper tags',
+                ),
+                value: _mocks.widgetMirrorEnabled,
+                onChanged: _mocks.setWidgetMirrorEnabled,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        const Text(
+          'Virtual Scripted Device (Developer)',
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: StudioColors.mutedInk,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (wide)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 3, child: _buildDeviceListCard()),
+              const SizedBox(width: 16),
+              Expanded(flex: 4, child: _buildPreviewCard()),
+              const SizedBox(width: 16),
+              Expanded(flex: 3, child: _buildTransferCard()),
+            ],
+          )
+        else ...[
+          _buildDeviceListCard(),
+          const SizedBox(height: 12),
+          _buildPreviewCard(),
+          const SizedBox(height: 12),
+          _buildTransferCard(),
+        ],
       ],
     );
   }
@@ -623,167 +1045,160 @@ class _StudioShellPageState extends State<StudioShellPage> {
     }
   }
 
-  Widget _buildIntakeCard() {
+  Widget _buildIntakeCard({
+    required ({int width, int height, int colorSchemeWire})? target,
+  }) {
     final items = _intake.items;
     final selected = _intake.selectedItem;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Photo Input (OD-51)',
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-                ),
-                if (items.isNotEmpty)
-                  TextButton(
-                    onPressed: () => unawaited(_intake.clear()),
-                    child: const Text('Clear'),
-                  ),
-              ],
-            ),
+    final fallbackTarget = _mocks.selectedTag;
+    final panelWidth =
+        _intake.preview?.width ?? target?.width ?? fallbackTarget.width;
+    final panelHeight =
+        _intake.preview?.height ?? target?.height ?? fallbackTarget.height;
+    final effectiveScheme = _intake.preview?.colorSchemeWire ??
+        (_colorModeWire == 0xFF
+            ? (target?.colorSchemeWire ?? fallbackTarget.colorSchemeWire)
+            : _colorModeWire);
+
+    return StudioCardSection(
+      title: 'Photo Studio',
+      trailing: items.isNotEmpty
+          ? TextButton(
+              onPressed: () => unawaited(_intake.clear()),
+              child: const Text('Clear'),
+            )
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => unawaited(_intake.pickSingle()),
+                icon: const Icon(Icons.photo_library_outlined, size: 18),
+                label: const Text('Pick Photo'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(_intake.pickMultiple()),
+                icon: const Icon(Icons.collections_outlined, size: 18),
+                label: const Text('Pick Multiple'),
+              ),
+            ],
+          ),
+          if (_intake.intakeError != null) ...[
             const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            Text(
+              _intake.intakeError!,
+              style: const TextStyle(fontSize: 12, color: Colors.redAccent),
+            ),
+          ],
+          if (items.length > 1) ...[
+            const SizedBox(height: 8),
+            Row(
               children: [
-                OutlinedButton.icon(
-                  onPressed: () => unawaited(_intake.pickSingle()),
-                  icon: const Icon(Icons.photo_library_outlined, size: 18),
-                  label: const Text('Pick Photo'),
+                IconButton(
+                  onPressed: _intake.selectedIndex > 0
+                      ? () => unawaited(
+                          _intake.selectIndex(_intake.selectedIndex - 1),
+                        )
+                      : null,
+                  icon: const Icon(Icons.chevron_left),
                 ),
-                OutlinedButton.icon(
-                  onPressed: () => unawaited(_intake.pickMultiple()),
-                  icon: const Icon(Icons.collections_outlined, size: 18),
-                  label: const Text('Pick Multiple'),
+                Text(
+                  'Photo ${_intake.selectedIndex + 1} / ${items.length}'
+                  ' (${selected?.source.name ?? ""})',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                IconButton(
+                  onPressed: _intake.selectedIndex + 1 < items.length
+                      ? () => unawaited(
+                          _intake.selectIndex(_intake.selectedIndex + 1),
+                        )
+                      : null,
+                  icon: const Icon(Icons.chevron_right),
                 ),
               ],
             ),
-            if (_intake.intakeError != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                _intake.intakeError!,
-                style: const TextStyle(fontSize: 12, color: Colors.redAccent),
-              ),
-            ],
-            if (items.length > 1) ...[
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  IconButton(
-                    onPressed: _intake.selectedIndex > 0
-                        ? () => unawaited(
-                            _intake.selectIndex(_intake.selectedIndex - 1),
-                          )
-                        : null,
-                    icon: const Icon(Icons.chevron_left),
-                  ),
-                  Text(
-                    'Photo ${_intake.selectedIndex + 1} / ${items.length}'
-                    ' (${selected?.source.name ?? ""})',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  IconButton(
-                    onPressed: _intake.selectedIndex + 1 < items.length
-                        ? () => unawaited(
-                            _intake.selectIndex(_intake.selectedIndex + 1),
-                          )
-                        : null,
-                    icon: const Icon(Icons.chevron_right),
-                  ),
-                ],
-              ),
-            ],
-            if (_intake.selectedBytes != null) ...[
-              const SizedBox(height: 10),
-              Builder(
-                builder: (context) {
-                  final target = _resolvedBleTarget();
-                  final effectiveScheme = _intake.preview?.colorSchemeWire ??
-                      (_colorModeWire == 0xFF
-                          ? (target?.colorSchemeWire ?? 0)
-                          : _colorModeWire);
-                  final isColorPanel = const {1, 2, 3, 4, 7}.contains(
-                    effectiveScheme,
-                  );
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      PhysicalEpaperPreview(
-                        image: _decodedBlePreview,
-                        panelWidth:
-                            _intake.preview?.width ?? (target?.width ?? 800),
-                        panelHeight:
-                            _intake.preview?.height ?? (target?.height ?? 480),
-                        colorSchemeWire: effectiveScheme,
-                        algorithmLabel: _intake.algorithm,
-                        paletteLabel: _intake.preview?.paletteId,
-                        waveform: EpaperRefreshWaveform.forScheme(
-                          effectiveScheme,
-                          'full',
-                        ),
-                        isRefreshing:
-                            _ble.latestProgress?.stage == 'refreshing',
-                        maxHeight: 220,
-                        emptyText: _intake.previewBusy
-                            ? 'Decoding & dithering in Rust...'
-                            : 'Preparing preview...',
-                        errorText: _intake.previewError,
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          ActionChip(
-                            avatar: const Icon(Icons.rotate_right, size: 16),
-                            label: Text('${_intake.rotationDeg}°'),
-                            onPressed: () =>
-                                unawaited(_intake.rotateClockwise()),
-                          ),
-                          ChoiceChip(
-                            label: Text(_intake.fitMode),
-                            selected: true,
-                            onSelected: (_) => unawaited(
-                              _intake.setFitMode(
-                                _intake.fitMode == 'cover'
-                                    ? 'contain'
-                                    : 'cover',
-                              ),
-                            ),
-                          ),
-                          if (!isColorPanel)
-                            FilterChip(
-                              label: const Text('Auto contrast'),
-                              selected: _intake.autoContrast,
-                              onSelected: (v) =>
-                                  unawaited(_intake.setAutoContrast(v)),
-                            ),
-                          for (final alg in const [
-                            'dizzy',
-                            'burkes',
-                            'ordered',
-                            'none',
-                          ])
-                            ChoiceChip(
-                              label: Text(alg),
-                              selected: _intake.algorithm == alg,
-                              onSelected: (_) =>
-                                  unawaited(_intake.setAlgorithm(alg)),
-                            ),
-                        ],
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ],
           ],
-        ),
+          if (_intake.selectedBytes != null) ...[
+            const SizedBox(height: 10),
+            Builder(
+              builder: (context) {
+                final isColorPanel = const {1, 2, 3, 4, 7}.contains(
+                  effectiveScheme,
+                );
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    PhysicalEpaperPreview(
+                      image: _decodedBlePreview,
+                      panelWidth: panelWidth,
+                      panelHeight: panelHeight,
+                      colorSchemeWire: effectiveScheme,
+                      algorithmLabel: _intake.algorithm,
+                      paletteLabel: _intake.preview?.paletteId,
+                      waveform: EpaperRefreshWaveform.forScheme(
+                        effectiveScheme,
+                        'full',
+                      ),
+                      isRefreshing: _ble.latestProgress?.stage == 'refreshing',
+                      maxHeight: 220,
+                      emptyText: _intake.previewBusy
+                          ? 'Decoding & dithering in Rust...'
+                          : 'Preparing preview...',
+                      errorText: _intake.previewError,
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ActionChip(
+                          avatar: const Icon(Icons.rotate_right, size: 16),
+                          label: Text('${_intake.rotationDeg}°'),
+                          onPressed: () =>
+                              unawaited(_intake.rotateClockwise()),
+                        ),
+                        ChoiceChip(
+                          label: Text(_intake.fitMode),
+                          selected: true,
+                          onSelected: (_) => unawaited(
+                            _intake.setFitMode(
+                              _intake.fitMode == 'cover'
+                                  ? 'contain'
+                                  : 'cover',
+                            ),
+                          ),
+                        ),
+                        if (!isColorPanel)
+                          FilterChip(
+                            label: const Text('Auto contrast'),
+                            selected: _intake.autoContrast,
+                            onSelected: (v) =>
+                                unawaited(_intake.setAutoContrast(v)),
+                          ),
+                        for (final alg in const [
+                          'dizzy',
+                          'burkes',
+                          'ordered',
+                          'none',
+                        ])
+                          ChoiceChip(
+                            label: Text(alg),
+                            selected: _intake.algorithm == alg,
+                            onSelected: (_) =>
+                                unawaited(_intake.setAlgorithm(alg)),
+                          ),
+                      ],
+                    ),
+                  ],
+                );
+              },
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -907,8 +1322,10 @@ class _StudioShellPageState extends State<StudioShellPage> {
             const SizedBox(height: 12),
             PhysicalEpaperPreview(
               image: _decodedPreview,
-              panelWidth: preview?.width ?? (_controller.selectedDevice?.width ?? 400),
-              panelHeight: preview?.height ?? (_controller.selectedDevice?.height ?? 300),
+              panelWidth:
+                  preview?.width ?? (_controller.selectedDevice?.width ?? 400),
+              panelHeight:
+                  preview?.height ?? (_controller.selectedDevice?.height ?? 300),
               colorSchemeWire: preview?.colorSchemeWire ??
                   (_controller.selectedDevice?.colorSchemeWire ?? 0),
               algorithmLabel: _controller.algorithm,

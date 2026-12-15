@@ -471,6 +471,16 @@ class BleBridgeController extends ChangeNotifier {
     }
   }
 
+  void clearSelectedTag() {
+    if (_disposed || _selectedTag == null) return;
+    _selectedTag = null;
+    _lastError = null;
+    if (_probing) {
+      unawaited(_cancelInFlightProbe());
+    }
+    _safeNotify();
+  }
+
   Future<frb_ble.BleProbedTagConfig?> probeSelectedTag({
     bool force = false,
   }) async {

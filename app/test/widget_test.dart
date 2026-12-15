@@ -200,6 +200,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('OpenDisplay Studio'), findsOneWidget);
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+
     expect(find.text('scripted-mono-odd (9×3)'), findsOneWidget);
     expect(find.text('Send'), findsOneWidget);
     expect(find.text('Resend'), findsOneWidget);
