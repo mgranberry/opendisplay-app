@@ -79,6 +79,8 @@ void main() {
 
       expect(find.byType(NavigationBar), findsOneWidget);
       expect(find.text('Studio'), findsOneWidget);
+      expect(find.text('Send Photo'), findsOneWidget);
+      expect(find.text('Send Test Pattern'), findsNothing);
       expect(find.text('My Tags'), findsOneWidget);
       expect(find.text('Widgets & Mirror'), findsOneWidget);
       expect(find.text('Settings'), findsOneWidget);

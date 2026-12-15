@@ -69,6 +69,24 @@ class StudioShellPage extends StatefulWidget {
   State<StudioShellPage> createState() => _StudioShellPageState();
 }
 
+class _LastSentPreview {
+  const _LastSentPreview({
+    required this.image,
+    required this.width,
+    required this.height,
+    required this.colorSchemeWire,
+    required this.algorithm,
+    this.paletteId,
+  });
+
+  final ui.Image image;
+  final int width;
+  final int height;
+  final int colorSchemeWire;
+  final String algorithm;
+  final String? paletteId;
+}
+
 class _StudioShellPageState extends State<StudioShellPage> {
   late final StudioUploadController _controller;
   late final BleBridgeController _ble;
@@ -81,7 +99,6 @@ class _StudioShellPageState extends State<StudioShellPage> {
   StudioDestination _destination = StudioDestination.studio;
   late final TextEditingController _tagsSearchController =
       TextEditingController();
-  String _bleAlgorithm = 'ordered';
   int _colorModeWire = 0xFF;
   int? _selectedDriveMode;
   String? _lastSelectedTagKey;
@@ -89,6 +106,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
   BigInt? _decodedGeneration;
   ui.Image? _decodedBlePreview;
   BigInt? _decodedBleGeneration;
+  final Map<String, _LastSentPreview> _lastSentPreviews = {};
 
   @override
   void initState() {
@@ -273,6 +291,10 @@ class _StudioShellPageState extends State<StudioShellPage> {
     _decodedPreview = null;
     _decodedBlePreview?.dispose();
     _decodedBlePreview = null;
+    for (final entry in _lastSentPreviews.values) {
+      entry.image.dispose();
+    }
+    _lastSentPreviews.clear();
     super.dispose();
   }
 
@@ -464,36 +486,20 @@ class _StudioShellPageState extends State<StudioShellPage> {
                   );
                 },
               ),
-              if (_intake.selectedBytes == null) ...[
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final alg in const ['ordered', 'burkes', 'dizzy', 'none'])
-                      ChoiceChip(
-                        label: Text(alg),
-                        selected: _bleAlgorithm == alg,
-                        onSelected: _ble.isUploading
-                            ? null
-                            : (_) => setState(() => _bleAlgorithm = alg),
-                      ),
-                  ],
-                ),
-              ],
               const SizedBox(height: 12),
               Row(
                 children: [
                   Expanded(
                     child: StudioPrimaryButton(
-                      label: _intake.selectedBytes != null
-                          ? 'Send Photo'
-                          : 'Send Test Pattern',
+                      label: 'Send Photo',
                       icon: Icons.send_outlined,
                       busy: _ble.isUploading,
-                      onPressed: selected == null || _ble.isUploading
+                      onPressed:
+                          selected == null ||
+                              _intake.selectedBytes == null ||
+                              _ble.isUploading
                           ? null
-                          : _sendToSelectedTag,
+                          : () => unawaited(_sendToSelectedTag()),
                     ),
                   ),
                   if (_ble.isUploading) ...[
@@ -642,10 +648,22 @@ class _StudioShellPageState extends State<StudioShellPage> {
                       ),
                     ),
                     child: ListTile(
-                      leading: const Icon(
-                        Icons.sell_outlined,
-                        color: StudioColors.terracotta,
-                      ),
+                      leading: _lastSentPreviews[tag.deviceKey] != null
+                          ? ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: SizedBox(
+                                width: 48,
+                                height: 36,
+                                child: RawImage(
+                                  image: _lastSentPreviews[tag.deviceKey]!.image,
+                                  fit: BoxFit.cover,
+                                ),
+                              ),
+                            )
+                          : const Icon(
+                              Icons.sell_outlined,
+                              color: StudioColors.terracotta,
+                            ),
                       title: Text(
                         tag.localName ?? 'OpenDisplay Tag',
                         style: const TextStyle(fontWeight: FontWeight.w600),
@@ -1019,29 +1037,55 @@ class _StudioShellPageState extends State<StudioShellPage> {
         : '$base (unsupported)';
   }
 
-  void _sendToSelectedTag() {
+  Future<void> _sendToSelectedTag() async {
     final photo = _intake.selectedBytes;
-    if (photo != null) {
-      unawaited(
-        _ble.sendTestPattern(
-          algorithm: _intake.algorithm,
-          colorSchemeWire: _colorModeWire,
-          driveMode: _selectedDriveMode,
-          encodedImage: photo,
-          rotationDeg: _intake.rotationDeg,
-          fitMode: _intake.fitMode,
-          contrast: _intake.contrast,
-          autoContrast: _intake.autoContrast,
-        ),
+    final tag = _ble.selectedTag;
+    if (photo == null || tag == null) return;
+
+    final deviceKey = tag.deviceKey;
+    final capturedImage = _decodedBlePreview?.clone();
+    final capturedPreview = _intake.preview;
+    final capturedAlgorithm = _intake.algorithm;
+    final target = _resolvedBleTarget();
+
+    try {
+      final report = await _ble.sendTestPattern(
+        algorithm: capturedAlgorithm,
+        colorSchemeWire: _colorModeWire,
+        driveMode: _selectedDriveMode,
+        encodedImage: photo,
+        rotationDeg: _intake.rotationDeg,
+        fitMode: _intake.fitMode,
+        contrast: _intake.contrast,
+        autoContrast: _intake.autoContrast,
       );
-    } else {
-      unawaited(
-        _ble.sendTestPattern(
-          algorithm: _bleAlgorithm,
-          colorSchemeWire: _colorModeWire,
-          driveMode: _selectedDriveMode,
-        ),
-      );
+      if (mounted &&
+          report != null &&
+          report.outcome == 'completed' &&
+          capturedImage != null) {
+        final prev = _lastSentPreviews.remove(deviceKey);
+        prev?.image.dispose();
+        _lastSentPreviews[deviceKey] = _LastSentPreview(
+          image: capturedImage,
+          width:
+              capturedPreview?.width ??
+              (report.panelWidth > 0 ? report.panelWidth : target?.width ?? 800),
+          height:
+              capturedPreview?.height ??
+              (report.panelHeight > 0
+                  ? report.panelHeight
+                  : target?.height ?? 480),
+          colorSchemeWire:
+              capturedPreview?.colorSchemeWire ?? report.colorSchemeWire,
+          algorithm: capturedAlgorithm,
+          paletteId: capturedPreview?.paletteId,
+        );
+        setState(() {});
+      } else {
+        capturedImage?.dispose();
+      }
+    } catch (_) {
+      capturedImage?.dispose();
     }
   }
 
@@ -1050,15 +1094,28 @@ class _StudioShellPageState extends State<StudioShellPage> {
   }) {
     final items = _intake.items;
     final selected = _intake.selectedItem;
+    final selectedBle = _ble.selectedTag;
+    final lastSent = selectedBle != null
+        ? _lastSentPreviews[selectedBle.deviceKey]
+        : null;
     final fallbackTarget = _mocks.selectedTag;
-    final panelWidth =
-        _intake.preview?.width ?? target?.width ?? fallbackTarget.width;
-    final panelHeight =
-        _intake.preview?.height ?? target?.height ?? fallbackTarget.height;
-    final effectiveScheme = _intake.preview?.colorSchemeWire ??
-        (_colorModeWire == 0xFF
-            ? (target?.colorSchemeWire ?? fallbackTarget.colorSchemeWire)
-            : _colorModeWire);
+    final hasPhoto = _intake.selectedBytes != null;
+    final panelWidth = hasPhoto
+        ? (_intake.preview?.width ?? target?.width ?? fallbackTarget.width)
+        : (lastSent?.width ?? target?.width ?? fallbackTarget.width);
+    final panelHeight = hasPhoto
+        ? (_intake.preview?.height ?? target?.height ?? fallbackTarget.height)
+        : (lastSent?.height ?? target?.height ?? fallbackTarget.height);
+    final effectiveScheme = hasPhoto
+        ? (_intake.preview?.colorSchemeWire ??
+              (_colorModeWire == 0xFF
+                  ? (target?.colorSchemeWire ?? fallbackTarget.colorSchemeWire)
+                  : _colorModeWire))
+        : (lastSent?.colorSchemeWire ??
+              (_colorModeWire == 0xFF
+                  ? (target?.colorSchemeWire ?? fallbackTarget.colorSchemeWire)
+                  : _colorModeWire));
+    final isColorPanel = const {1, 2, 3, 4, 7}.contains(effectiveScheme);
 
     return StudioCardSection(
       title: 'Photo Studio',
@@ -1069,8 +1126,32 @@ class _StudioShellPageState extends State<StudioShellPage> {
             )
           : null,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          PhysicalEpaperPreview(
+            image: hasPhoto ? _decodedBlePreview : lastSent?.image,
+            panelWidth: panelWidth,
+            panelHeight: panelHeight,
+            colorSchemeWire: effectiveScheme,
+            algorithmLabel: hasPhoto
+                ? _intake.algorithm
+                : (lastSent != null
+                      ? 'Last sent · ${lastSent.algorithm}'
+                      : null),
+            paletteLabel: hasPhoto
+                ? _intake.preview?.paletteId
+                : lastSent?.paletteId,
+            waveform: EpaperRefreshWaveform.forScheme(effectiveScheme, 'full'),
+            isRefreshing: _ble.latestProgress?.stage == 'refreshing',
+            maxHeight: 220,
+            emptyText: hasPhoto
+                ? (_intake.previewBusy
+                      ? 'Decoding & dithering in Rust...'
+                      : 'Preparing preview...')
+                : 'Pick a photo to preview on $panelWidth×$panelHeight e-paper',
+            errorText: hasPhoto ? _intake.previewError : null,
+          ),
+          const SizedBox(height: 12),
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -1122,80 +1203,39 @@ class _StudioShellPageState extends State<StudioShellPage> {
               ],
             ),
           ],
-          if (_intake.selectedBytes != null) ...[
+          if (hasPhoto) ...[
             const SizedBox(height: 10),
-            Builder(
-              builder: (context) {
-                final isColorPanel = const {1, 2, 3, 4, 7}.contains(
-                  effectiveScheme,
-                );
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    PhysicalEpaperPreview(
-                      image: _decodedBlePreview,
-                      panelWidth: panelWidth,
-                      panelHeight: panelHeight,
-                      colorSchemeWire: effectiveScheme,
-                      algorithmLabel: _intake.algorithm,
-                      paletteLabel: _intake.preview?.paletteId,
-                      waveform: EpaperRefreshWaveform.forScheme(
-                        effectiveScheme,
-                        'full',
-                      ),
-                      isRefreshing: _ble.latestProgress?.stage == 'refreshing',
-                      maxHeight: 220,
-                      emptyText: _intake.previewBusy
-                          ? 'Decoding & dithering in Rust...'
-                          : 'Preparing preview...',
-                      errorText: _intake.previewError,
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ActionChip(
+                  avatar: const Icon(Icons.rotate_right, size: 16),
+                  label: Text('${_intake.rotationDeg}°'),
+                  onPressed: () => unawaited(_intake.rotateClockwise()),
+                ),
+                ChoiceChip(
+                  label: Text(_intake.fitMode),
+                  selected: true,
+                  onSelected: (_) => unawaited(
+                    _intake.setFitMode(
+                      _intake.fitMode == 'cover' ? 'contain' : 'cover',
                     ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        ActionChip(
-                          avatar: const Icon(Icons.rotate_right, size: 16),
-                          label: Text('${_intake.rotationDeg}°'),
-                          onPressed: () =>
-                              unawaited(_intake.rotateClockwise()),
-                        ),
-                        ChoiceChip(
-                          label: Text(_intake.fitMode),
-                          selected: true,
-                          onSelected: (_) => unawaited(
-                            _intake.setFitMode(
-                              _intake.fitMode == 'cover'
-                                  ? 'contain'
-                                  : 'cover',
-                            ),
-                          ),
-                        ),
-                        if (!isColorPanel)
-                          FilterChip(
-                            label: const Text('Auto contrast'),
-                            selected: _intake.autoContrast,
-                            onSelected: (v) =>
-                                unawaited(_intake.setAutoContrast(v)),
-                          ),
-                        for (final alg in const [
-                          'dizzy',
-                          'burkes',
-                          'ordered',
-                          'none',
-                        ])
-                          ChoiceChip(
-                            label: Text(alg),
-                            selected: _intake.algorithm == alg,
-                            onSelected: (_) =>
-                                unawaited(_intake.setAlgorithm(alg)),
-                          ),
-                      ],
-                    ),
-                  ],
-                );
-              },
+                  ),
+                ),
+                if (!isColorPanel)
+                  FilterChip(
+                    label: const Text('Auto contrast'),
+                    selected: _intake.autoContrast,
+                    onSelected: (v) => unawaited(_intake.setAutoContrast(v)),
+                  ),
+                for (final alg in const ['dizzy', 'burkes', 'ordered', 'none'])
+                  ChoiceChip(
+                    label: Text(alg),
+                    selected: _intake.algorithm == alg,
+                    onSelected: (_) => unawaited(_intake.setAlgorithm(alg)),
+                  ),
+              ],
             ),
           ],
         ],
