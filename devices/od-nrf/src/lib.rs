@@ -7,20 +7,201 @@ pub mod power {
     use embassy_nrf::config::{Config, DcdcConfig};
     use embassy_nrf::gpio::{Level, Output, OutputDrive, Pin};
     use embassy_nrf::interrupt::Priority;
+    use embassy_nrf::pac;
+    use embassy_nrf::pac::gpio::vals::{Dir, Drive, Input as InputBuf, Pull as PacPull, Sense};
+    use embassy_nrf::pac::power::vals::Mainregstatus;
     use embassy_nrf::Peri;
+    use od_device::config::{PowerLatchMode, SleepHoldPin};
+    use od_device::power::SleepPinPlan;
 
-    /// Build a low-power `embassy_nrf::Config` with DC/DC buck regulators enabled
-    /// and interrupt priorities placed below `nrf-mpsl` high-priority radio IRQs.
-    pub fn init_low_power_config() -> Config {
+    /// Highest valid nRF52840 GPIO number (`P0.00..=P0.31` = `0..=31`, `P1.00..=P1.15` = `32..=47`).
+    pub const NRF52840_MAX_PIN: u8 = 47;
+
+    /// JEDEC Deep Power-Down opcode for external QSPI/SPI NOR flash (e.g., XIAO Sense `P25Q16H`).
+    const JEDEC_CMD_DEEP_POWER_DOWN: u8 = 0xB9;
+
+    /// Returns `true` when the nRF52840 is powered in high-voltage mode (`VDDH`,
+    /// `POWER.MAINREGSTATUS == High`), indicating REG0 (`DCDCEN0`) is active.
+    pub fn is_high_voltage_vddh() -> bool {
+        pac::POWER.mainregstatus().read().mainregstatus() == Mainregstatus::High
+    }
+
+    /// Build a low-power `embassy_nrf::Config` with `DCDCEN` (`reg1`) enabled,
+    /// caller-selected `DCDCEN0` (`reg0`), and interrupt priorities placed below
+    /// `nrf-mpsl` high-priority radio IRQs.
+    pub fn init_low_power_config_with_reg0(enable_reg0: bool) -> Config {
         let mut cfg = Config::default();
         cfg.dcdc = DcdcConfig {
-            reg0: true,
+            reg0: enable_reg0,
             reg0_voltage: None,
             reg1: true,
         };
         cfg.time_interrupt_priority = Priority::P3;
         cfg.gpiote_interrupt_priority = Priority::P3;
         cfg
+    }
+
+    /// Build a low-power `embassy_nrf::Config`, enabling `DCDCEN0` (`reg0`) only
+    /// when `POWER.MAINREGSTATUS` reports high-voltage `VDDH` mode.
+    pub fn init_low_power_config() -> Config {
+        init_low_power_config_with_reg0(is_high_voltage_vddh())
+    }
+
+    fn gpio_port_and_index(pin: u8) -> Option<(pac::gpio::Gpio, usize)> {
+        if pin < 32 {
+            Some((pac::P0, pin as usize))
+        } else if pin <= NRF52840_MAX_PIN {
+            Some((pac::P1, (pin - 32) as usize))
+        } else {
+            None
+        }
+    }
+
+    /// Drive an nRF52840 GPIO (`0..=47`) as a standard push-pull output at `high`.
+    pub fn drive_pin_level(pin: u8, high: bool) {
+        let Some((port, idx)) = gpio_port_and_index(pin) else {
+            return;
+        };
+        let bit = 1u32 << idx;
+        if high {
+            port.outset().write(|w| w.0 = bit);
+        } else {
+            port.outclr().write(|w| w.0 = bit);
+        }
+        port.pin_cnf(idx).write(|w| {
+            w.set_dir(Dir::Output);
+            w.set_input(InputBuf::Disconnect);
+            w.set_pull(PacPull::Disabled);
+            w.set_drive(Drive::S0s1);
+            w.set_sense(Sense::Disabled);
+        });
+    }
+
+    /// Arm GPIO `DETECT`/`SENSE` wakeup on either `P0` (`0..32`) or `P1` (`32..48`)
+    /// before entering System OFF.
+    pub fn arm_gpio_sense_wake(pin: u8, active_low: bool) {
+        let Some((port, idx)) = gpio_port_and_index(pin) else {
+            return;
+        };
+        let sense = if active_low { Sense::Low } else { Sense::High };
+        port.pin_cnf(idx).modify(|w| {
+            w.set_dir(Dir::Input);
+            w.set_input(InputBuf::Connect);
+            w.set_sense(sense);
+        });
+    }
+
+    /// Drive every configured `SystemConfig.sleep_hold_pins` entry to its target
+    /// level before entering System OFF.
+    pub fn apply_sleep_hold_pins(holds: &[Option<SleepHoldPin>]) {
+        for hold in holds.iter().flatten() {
+            drive_pin_level(hold.pin, hold.high);
+        }
+    }
+
+    /// Release an external power-latch circuit (`HoldPin` or `Dff`) before System OFF.
+    pub fn release_power_latch(mode: PowerLatchMode) {
+        match mode {
+            PowerLatchMode::None => {}
+            PowerLatchMode::HoldPin { enable_pin, .. } => {
+                drive_pin_level(enable_pin, false);
+            }
+            PowerLatchMode::Dff {
+                data_pin,
+                clock_pin,
+            } => {
+                // Clock D=0 into a rising-edge D-flip-flop (e.g., 74AHC1G79).
+                drive_pin_level(data_pin, false);
+                drive_pin_level(clock_pin, false);
+                cortex_m::asm::delay(640); // ~10 µs at 64 MHz
+                drive_pin_level(clock_pin, true);
+                cortex_m::asm::delay(640);
+                drive_pin_level(clock_pin, false);
+            }
+        }
+    }
+
+    /// Disconnect input buffers and disable pulls/sense on every nRF52840 GPIO not
+    /// present in `retained_mask` to eliminate floating-pin leakage in System OFF.
+    pub fn disconnect_unused_gpio_buffers(retained_mask: u64) {
+        for pin in 0..=NRF52840_MAX_PIN {
+            if (retained_mask & (1u64 << pin)) != 0 {
+                continue;
+            }
+            if let Some((port, idx)) = gpio_port_and_index(pin) {
+                port.pin_cnf(idx).write(|w| {
+                    w.set_dir(Dir::Input);
+                    w.set_input(InputBuf::Disconnect);
+                    w.set_pull(PacPull::Disabled);
+                    w.set_sense(Sense::Disabled);
+                });
+            }
+        }
+    }
+
+    /// Issue JEDEC Deep Power-Down (`0xB9`) to an external SPI/QSPI NOR flash
+    /// (such as the `P25Q16H` on Seeed XIAO nRF52840 Sense) and park `CSN` HIGH.
+    ///
+    /// Pass `csn` in `extra_preserved_pins` when calling `enter_system_off_with_plan`
+    /// so `CSN` stays driven HIGH through System OFF.
+    pub fn qspi_flash_deep_power_down(
+        sck: u8,
+        csn: u8,
+        io0_mosi: u8,
+        io1_miso: u8,
+        io2_wp: u8,
+        io3_hold: u8,
+    ) {
+        drive_pin_level(csn, true);
+        drive_pin_level(sck, false);
+        drive_pin_level(io0_mosi, false);
+        drive_pin_level(io2_wp, true);
+        drive_pin_level(io3_hold, true);
+        if let Some((port, idx)) = gpio_port_and_index(io1_miso) {
+            port.pin_cnf(idx).write(|w| {
+                w.set_dir(Dir::Input);
+                w.set_input(InputBuf::Disconnect);
+                w.set_pull(PacPull::Disabled);
+                w.set_sense(Sense::Disabled);
+            });
+        }
+        cortex_m::asm::delay(64);
+        drive_pin_level(csn, false);
+        for bit in (0..8).rev() {
+            let high = ((JEDEC_CMD_DEEP_POWER_DOWN >> bit) & 1) != 0;
+            drive_pin_level(io0_mosi, high);
+            cortex_m::asm::delay(16);
+            drive_pin_level(sck, true);
+            cortex_m::asm::delay(16);
+            drive_pin_level(sck, false);
+        }
+        cortex_m::asm::delay(16);
+        drive_pin_level(csn, true);
+        // tDP <= 3 µs on P25Q16H.
+        cortex_m::asm::delay(320);
+    }
+
+    /// Execute a hardware-agnostic [`SleepPinPlan`] and enter nRF52840 System OFF
+    /// inside an interrupt-free critical section.
+    ///
+    /// Returns immediately without sleeping if USB VBUS is present or if `plan` has
+    /// no wake source / power latch configured.
+    pub fn enter_system_off_with_plan(plan: &SleepPinPlan, extra_preserved_pins: &[u8]) {
+        cortex_m::interrupt::free(|_| {
+            if usb_vbus_present() || !plan.can_enter_deep_sleep() {
+                return;
+            }
+            if let Some(rail) = plan.power_rail {
+                drive_pin_level(rail.pin, rail.active_low);
+            }
+            apply_sleep_hold_pins(&plan.sleep_holds[..plan.sleep_hold_count]);
+            for input in plan.wake_inputs[..plan.wake_input_count].iter().flatten() {
+                arm_gpio_sense_wake(input.pin, input.inverted);
+            }
+            release_power_latch(plan.power_latch);
+            disconnect_unused_gpio_buffers(plan.retained_pin_mask(extra_preserved_pins));
+            enter_system_off();
+        });
     }
 
     /// Park an output pin driven HIGH (e.g., EPD `CS` / `RST`).
@@ -35,7 +216,7 @@ pub mod power {
 
     /// Returns `true` when USB VBUS is detected on nRF52840 (`POWER.USBREGSTATUS`).
     pub fn usb_vbus_present() -> bool {
-        embassy_nrf::pac::POWER.usbregstatus().read().vbusdetect()
+        pac::POWER.usbregstatus().read().vbusdetect()
     }
 
     /// Enter nRF52840 System OFF deep sleep (~0.3–1 µA). Does not return.
@@ -212,8 +393,25 @@ pub mod adc {
     /// Number of SAADC samples averaged per battery reading.
     pub const SAADC_AVG_SAMPLES: usize = 8;
 
+    /// Map an nRF52840 GPIO pin number (`0..=47`) to its SAADC/LPCOMP analog
+    /// channel index (`AIN0..=AIN7`), or `None` if the pin is not an analog input.
+    pub const fn pin_to_ain(pin: u8) -> Option<u8> {
+        match pin {
+            2 => Some(0),  // P0.02 = AIN0
+            3 => Some(1),  // P0.03 = AIN1
+            4 => Some(2),  // P0.04 = AIN2
+            5 => Some(3),  // P0.05 = AIN3
+            28 => Some(4), // P0.28 = AIN4
+            29 => Some(5), // P0.29 = AIN5
+            30 => Some(6), // P0.30 = AIN6
+            31 => Some(7), // P0.31 = AIN7
+            _ => None,
+        }
+    }
+
     /// Convert a 12-bit SAADC sample (0..=4095) with `GAIN1_6` + internal `0.6 V`
-    /// reference (`3.6 V` full-scale) into millivolts at the ADC pin.
+    /// reference (`3.6 V` full-scale) into millivolts (works for both external pins
+    /// and internal `VddInput`).
     pub const fn raw_12bit_gain1_6_to_mv(raw: i16) -> u16 {
         if raw <= 0 {
             return 0;
@@ -221,7 +419,7 @@ pub mod adc {
         ((raw as u32) * 3600 / 4096) as u16
     }
 
-    /// Sample a 1-channel SAADC `SAADC_AVG_SAMPLES` times and return averaged pin mV.
+    /// Sample a 1-channel SAADC `SAADC_AVG_SAMPLES` times and return averaged mV.
     pub async fn read_pin_mv(saadc: &mut Saadc<'_, 1>) -> u16 {
         let mut sum: i32 = 0;
         let mut buf = [0i16; 1];
@@ -249,6 +447,135 @@ pub mod adc {
         let mv = read_pin_mv(saadc).await;
         enable_pin.set_level(off);
         mv
+    }
+
+    /// Sample a 1-channel SAADC with an optional switched divider enable pin.
+    pub async fn read_pin_mv_with_optional_enable(
+        saadc: &mut Saadc<'_, 1>,
+        enable_pin: Option<&mut Output<'_>>,
+        enable_inverted: bool,
+    ) -> u16 {
+        match enable_pin {
+            Some(en) => read_pin_mv_with_enable(saadc, en, enable_inverted).await,
+            None => read_pin_mv(saadc).await,
+        }
+    }
+}
+
+pub mod lpcomp {
+    use core::future::poll_fn;
+    use core::task::Poll;
+
+    use embassy_nrf::interrupt::typelevel::{Binding, Handler, Interrupt, COMP_LPCOMP};
+    use embassy_nrf::pac;
+    use embassy_nrf::pac::lpcomp::vals::{Anadetect, Enable, PselPsel, Refsel};
+    use embassy_sync::waitqueue::AtomicWaker;
+    use od_device::power::AnalogWakeTrigger;
+
+    use crate::adc::pin_to_ain;
+
+    static LPCOMP_WAKER: AtomicWaker = AtomicWaker::new();
+
+    /// Interrupt handler for nRF52840 `COMP_LPCOMP` downward-crossing wake events.
+    pub struct InterruptHandler {
+        _private: (),
+    }
+
+    impl Handler<COMP_LPCOMP> for InterruptHandler {
+        unsafe fn on_interrupt() {
+            let lp = pac::LPCOMP;
+            if lp.events_down().read() != 0 {
+                lp.intenclr().write(|w| w.set_down(true));
+                LPCOMP_WAKER.wake();
+            }
+        }
+    }
+
+    /// Low-power analog comparator (`~0.5 µA`) wake trigger for resistor-ladder
+    /// button inputs in both System ON and System OFF sleep.
+    pub struct LpcompWake {
+        ain: u8,
+        refsel: Refsel,
+    }
+
+    impl LpcompWake {
+        /// Create an `LPCOMP` wake trigger on `pin` (must be `AIN0..=AIN7`) with the
+        /// requested reference threshold (e.g., `Refsel::Ref78vdd` ≈ 2.89 V at 3.3 V).
+        pub fn new_for_pin(
+            pin: u8,
+            refsel: Refsel,
+            _irq: impl Binding<COMP_LPCOMP, InterruptHandler>,
+        ) -> Option<Self> {
+            let ain = pin_to_ain(pin)?;
+            COMP_LPCOMP::unpend();
+            unsafe { COMP_LPCOMP::enable() };
+            Some(Self { ain, refsel })
+        }
+
+        /// Create an `LPCOMP` wake trigger configured for resistor-ladder button
+        /// wake (`REFSEL = 7/8 VDD`, `ANADETECT = Down`, 50 mV hysteresis).
+        pub fn new_ladder_default(
+            pin: u8,
+            irq: impl Binding<COMP_LPCOMP, InterruptHandler>,
+        ) -> Option<Self> {
+            Self::new_for_pin(pin, Refsel::Ref78vdd, irq)
+        }
+
+        fn start_configured(&self) {
+            let lp = pac::LPCOMP;
+            lp.enable().write(|w| w.set_enable(Enable::Disabled));
+            lp.psel()
+                .write(|w| w.set_psel(PselPsel::from_bits(self.ain)));
+            lp.refsel().write(|w| w.set_refsel(self.refsel));
+            lp.anadetect().write(|w| w.set_anadetect(Anadetect::Down));
+            lp.hyst().write(|w| w.set_hyst(true));
+            lp.events_ready().write_value(0);
+            lp.events_down().write_value(0);
+            lp.enable().write(|w| w.set_enable(Enable::Enabled));
+            lp.tasks_start().write_value(1);
+            while lp.events_ready().read() == 0 {
+                core::hint::spin_loop();
+            }
+            lp.events_down().write_value(0);
+        }
+
+        /// Stop and disable `LPCOMP` (e.g. before sampling the same pin with `SAADC`).
+        pub fn stop(&mut self) {
+            let lp = pac::LPCOMP;
+            lp.intenclr().write(|w| w.set_down(true));
+            lp.tasks_stop().write_value(1);
+            lp.enable().write(|w| w.set_enable(Enable::Disabled));
+        }
+    }
+
+    impl AnalogWakeTrigger for LpcompWake {
+        async fn wait_for_trigger(&mut self) {
+            self.start_configured();
+            let lp = pac::LPCOMP;
+            poll_fn(|cx| {
+                LPCOMP_WAKER.register(cx.waker());
+                if lp.events_down().read() != 0 {
+                    lp.events_down().write_value(0);
+                    lp.intenclr().write(|w| w.set_down(true));
+                    return Poll::Ready(());
+                }
+                lp.intenset().write(|w| w.set_down(true));
+                if lp.events_down().read() != 0 {
+                    lp.events_down().write_value(0);
+                    lp.intenclr().write(|w| w.set_down(true));
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+
+        fn arm_deep_sleep_wake(&mut self) {
+            self.start_configured();
+            // Leave LPCOMP enabled with ANADETECT=Down for ~0.5 µA System OFF wake.
+            pac::LPCOMP.intenclr().write(|w| w.set_down(true));
+        }
     }
 }
 

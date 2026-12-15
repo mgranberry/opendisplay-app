@@ -4,22 +4,24 @@
 use defmt_rtt as _;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_executor::Spawner;
-use embassy_nrf::gpio::{Input, Output, Pull};
+use embassy_nrf::gpio::{AnyPin, Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::peripherals::{RNG, SPI3};
 use embassy_nrf::saadc::{
-    ChannelConfig, Config as SaadcConfig, Gain, Reference, Resolution, Saadc,
+    AnyInput, ChannelConfig, Config as SaadcConfig, Gain, Input as SaadcInput, Reference,
+    Resolution, Saadc, VddInput,
 };
 use embassy_nrf::spim::{self, Frequency, Spim};
-use embassy_nrf::{bind_interrupts, rng, saadc};
+use embassy_nrf::{bind_interrupts, rng, saadc, Peri};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use nrf_sdc::{self as sdc, mpsl};
-use od_device::config::DevicePowerConfig;
+use od_device::config::{BatterySenseSource, DevicePowerConfig, InputPull, PowerLatchMode};
 use od_device::epd::WRITE_STAGE_LEN;
-use od_device::power::IdleSleepTracker;
+use od_device::power::{IdleSleepTracker, SleepPinPlan};
 use od_nrf::ble::SDC_MEM_SIZE;
+use od_nrf::power::NRF52840_MAX_PIN;
 use od_nrf::storage::NrfFlashRegion;
 use panic_probe as _;
 use static_cell::StaticCell;
@@ -51,7 +53,7 @@ async fn mpsl_task(mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>) -> !
     mpsl.run().await
 }
 
-#[embassy_executor::task(pool_size = 3)]
+#[embassy_executor::task(pool_size = 8)]
 async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
     use od_device::power::{encode_msd_button_byte, MSD_BUTTON_PRESS_COUNT_MASK};
     let mut pressed = false;
@@ -75,33 +77,14 @@ async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
     }
 }
 
-fn sleep_with_button_wake(rail: &mut Output<'_>, active_low: bool, wake: &[Option<bool>; 3]) {
-    use embassy_nrf::pac::{gpio::vals::Sense, P0};
-    // Prevent the GPIOTE handler from clearing SENSE between arming and System OFF.
-    cortex_m::interrupt::free(|_| {
-        if od_nrf::power::usb_vbus_present() || wake.iter().all(Option::is_none) {
-            return;
-        }
-        rail.set_level(active_low.into());
-        for (pin, inverted) in en04::BUTTON_PINS.into_iter().zip(wake) {
-            if let Some(inverted) = inverted {
-                let sense = if *inverted { Sense::Low } else { Sense::High };
-                P0.pin_cnf(pin as usize).modify(|w| w.set_sense(sense));
-            }
-        }
-        od_nrf::power::enter_system_off();
-    });
-}
-
 #[embassy_executor::task]
 async fn board_monitor_task(
     mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
     mut saadc: Saadc<'static, 1>,
-    mut batt_en: Output<'static>,
+    mut batt_en: Option<Output<'static>>,
     batt_inverted: bool,
-    mut rail: Output<'static>,
-    active_low: bool,
-    wake: [Option<bool>; 3],
+    internal_vdd: bool,
+    sleep_plan: SleepPinPlan,
 ) {
     let mut idle_sleep = IdleSleepTracker::new();
     let mut previous = Instant::now();
@@ -111,10 +94,18 @@ async fn board_monitor_task(
         Timer::after(TELEMETRY_SAMPLE_INTERVAL).await;
 
         let usb_vbus = od_nrf::power::usb_vbus_present();
-        let pin_mv =
-            od_nrf::adc::read_pin_mv_with_enable(&mut saadc, &mut batt_en, batt_inverted).await;
+        let measured_mv = od_nrf::adc::read_pin_mv_with_optional_enable(
+            &mut saadc,
+            batt_en.as_mut(),
+            batt_inverted,
+        )
+        .await;
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
-        app::TELEMETRY.update_power_from_nordic_adc_mv(pin_mv, usb_vbus);
+        if internal_vdd {
+            app::TELEMETRY.update_power_direct_mv(measured_mv, usb_vbus);
+        } else {
+            app::TELEMETRY.update_power_from_nordic_adc_mv(measured_mv, usb_vbus);
+        }
         app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
@@ -134,8 +125,16 @@ async fn board_monitor_task(
             app::TELEMETRY.min_wake_time_seconds(),
         );
         if app::TELEMETRY.take_power_off_requested() || timed_out {
-            sleep_with_button_wake(&mut rail, active_low, &wake);
+            od_nrf::power::enter_system_off_with_plan(&sleep_plan, &[]);
         }
+    }
+}
+
+fn to_embassy_pull(pull: InputPull) -> Pull {
+    match pull {
+        InputPull::None => Pull::None,
+        InputPull::Up => Pull::Up,
+        InputPull::Down => Pull::Down,
     }
 }
 
@@ -190,50 +189,175 @@ async fn main(spawner: Spawner) {
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
 
-    let mut wake = [None; 3];
-    for (index, pin) in [
-        p.P0_03.into::<embassy_nrf::gpio::AnyPin>(),
-        p.P0_28.into::<embassy_nrf::gpio::AnyPin>(),
-        p.P0_04.into::<embassy_nrf::gpio::AnyPin>(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let Some(id) = power_cfg
-            .input_pins
-            .iter()
-            .position(|&n| n == en04::BUTTON_PINS[index])
-        else {
-            continue;
-        };
-        let bit = 1 << id;
-        if power_cfg.input_is_used & bit == 0 {
-            continue;
+    // Fixed EN04 EPD/SPI pins and non-GPIO hardware pins (XL1=0, XL2=1, NFC=9/10, nRESET=18)
+    // that cannot be reassigned to battery sense, sleep-hold, or user inputs.
+    // P0.13 (boost select), P1.12 (CS=44), P0.31 (DC), P0.15 (RST), P0.29 (BUSY),
+    // P1.13 (SCK=45), P1.15 (MOSI=47).
+    let mut reserved_pins = [
+        0u8, 1, 9, 10, 18, 13, 44, 31, 15, 29, 45, 47, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+    let mut reserved_len = 12usize;
+    let push_reserved = |list: &mut [u8], len: &mut usize, pin: u8| {
+        if *len < list.len() && !list[..*len].contains(&pin) {
+            list[*len] = pin;
+            *len += 1;
         }
-        let inverted = power_cfg.input_invert & bit != 0;
-        wake[index] = Some(inverted);
-        let pull = if power_cfg.input_pullups & bit != 0 {
-            Pull::Up
-        } else {
-            Pull::None
-        };
-        spawner.spawn(button_task(Input::new(pin, pull), id as u8, inverted).unwrap());
-    }
-    boot_cfg.set_has_wake_source(wake.iter().any(Option::is_some));
-
-    // Firmware_Unified od_display_pin_init: select boost, cold-cycle once, settle.
-    let _boost_select = od_nrf::power::park_pin_low(p.P0_13);
-    let active_low = power_cfg.pwr_pin_active_low();
-    let mut rail = if active_low {
-        od_nrf::power::park_pin_low(p.P1_11)
-    } else {
-        od_nrf::power::park_pin_high(p.P1_11)
     };
-    Timer::after_millis(50).await;
-    rail.set_level(active_low.into());
-    Timer::after_millis(50).await;
-    rail.set_level((!active_low).into());
-    Timer::after_millis(800).await;
+
+    // Reserve configured power rail and power latch pins before resolving battery/inputs.
+    let rail_cfg = power_cfg.power_rail(NRF52840_MAX_PIN);
+    let rail_pin_num = rail_cfg.map(|r| r.pin).unwrap_or(43); // default EN04 P1.11
+    let active_low = rail_cfg.map(|r| r.active_low).unwrap_or(true);
+    push_reserved(&mut reserved_pins, &mut reserved_len, rail_pin_num);
+
+    match power_cfg.power_latch_mode(NRF52840_MAX_PIN) {
+        PowerLatchMode::None => {}
+        PowerLatchMode::HoldPin {
+            enable_pin,
+            button_pin,
+        } => {
+            od_nrf::power::drive_pin_level(enable_pin, true);
+            push_reserved(&mut reserved_pins, &mut reserved_len, enable_pin);
+            if let Some(btn) = button_pin {
+                push_reserved(&mut reserved_pins, &mut reserved_len, btn);
+            }
+        }
+        PowerLatchMode::Dff {
+            data_pin,
+            clock_pin,
+        } => {
+            od_nrf::power::drive_pin_level(data_pin, true);
+            od_nrf::power::drive_pin_level(clock_pin, false);
+            push_reserved(&mut reserved_pins, &mut reserved_len, data_pin);
+            push_reserved(&mut reserved_pins, &mut reserved_len, clock_pin);
+        }
+    }
+
+    // Resolve battery sense source: external AIN pin (with optional enable pin) or internal VDD.
+    let batt_source =
+        power_cfg.battery_sense_source(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
+    let mut p0_02 = Some(p.P0_02);
+    let mut p0_03 = Some(p.P0_03);
+    let mut p0_04 = Some(p.P0_04);
+    let mut p0_05 = Some(p.P0_05);
+    let mut p0_28 = Some(p.P0_28);
+    let mut p0_30 = Some(p.P0_30);
+
+    let (saadc_input, batt_en_pin_num, batt_inverted, internal_vdd): (
+        AnyInput<'static>,
+        Option<u8>,
+        bool,
+        bool,
+    ) = match batt_source {
+        BatterySenseSource::ExternalPin {
+            pin,
+            enable_pin,
+            enable_inverted,
+        } => {
+            let ext: Option<AnyInput<'static>> = match pin {
+                2 => p0_02.take().map(SaadcInput::degrade_saadc),
+                3 => p0_03.take().map(SaadcInput::degrade_saadc),
+                4 => p0_04.take().map(SaadcInput::degrade_saadc),
+                5 => p0_05.take().map(SaadcInput::degrade_saadc),
+                28 => p0_28.take().map(SaadcInput::degrade_saadc),
+                30 => p0_30.take().map(SaadcInput::degrade_saadc),
+                _ => None,
+            };
+            if let Some(input) = ext {
+                push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+                if let Some(en) = enable_pin {
+                    push_reserved(&mut reserved_pins, &mut reserved_len, en);
+                }
+                (input, enable_pin, enable_inverted, false)
+            } else {
+                (VddInput.degrade_saadc(), None, false, true)
+            }
+        }
+        BatterySenseSource::InternalVdd => (VddInput.degrade_saadc(), None, false, true),
+    };
+
+    // Build dynamic AnyPin pool from all remaining free GPIOs for configurable inputs,
+    // battery divider enable pin, and board outputs.
+    let mut pin_pool: [Option<Peri<'static, AnyPin>>; (NRF52840_MAX_PIN as usize) + 1] =
+        [const { None }; (NRF52840_MAX_PIN as usize) + 1];
+    pin_pool[2] = p0_02.map(Peri::into);
+    pin_pool[3] = p0_03.map(Peri::into);
+    pin_pool[4] = p0_04.map(Peri::into);
+    pin_pool[5] = p0_05.map(Peri::into);
+    pin_pool[6] = Some(p.P0_06.into());
+    pin_pool[7] = Some(p.P0_07.into());
+    pin_pool[8] = Some(p.P0_08.into());
+    pin_pool[11] = Some(p.P0_11.into());
+    pin_pool[12] = Some(p.P0_12.into());
+    pin_pool[14] = Some(p.P0_14.into());
+    pin_pool[16] = Some(p.P0_16.into());
+    pin_pool[17] = Some(p.P0_17.into());
+    pin_pool[19] = Some(p.P0_19.into());
+    pin_pool[20] = Some(p.P0_20.into());
+    pin_pool[21] = Some(p.P0_21.into());
+    pin_pool[22] = Some(p.P0_22.into());
+    pin_pool[23] = Some(p.P0_23.into());
+    pin_pool[24] = Some(p.P0_24.into());
+    pin_pool[25] = Some(p.P0_25.into());
+    pin_pool[26] = Some(p.P0_26.into());
+    pin_pool[27] = Some(p.P0_27.into());
+    pin_pool[28] = p0_28.map(Peri::into);
+    pin_pool[30] = p0_30.map(Peri::into);
+    pin_pool[32] = Some(p.P1_00.into());
+    pin_pool[33] = Some(p.P1_01.into());
+    pin_pool[34] = Some(p.P1_02.into());
+    pin_pool[35] = Some(p.P1_03.into());
+    pin_pool[36] = Some(p.P1_04.into());
+    pin_pool[37] = Some(p.P1_05.into());
+    pin_pool[38] = Some(p.P1_06.into());
+    pin_pool[39] = Some(p.P1_07.into());
+    pin_pool[40] = Some(p.P1_08.into());
+    pin_pool[41] = Some(p.P1_09.into());
+    pin_pool[42] = Some(p.P1_10.into());
+    pin_pool[43] = Some(p.P1_11.into());
+    pin_pool[46] = Some(p.P1_14.into());
+
+    // Resolve all 8 logical digital inputs with conflict/duplicate avoidance.
+    let (resolved_inputs, input_count) =
+        power_cfg.resolve_digital_inputs(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
+    for input in resolved_inputs[..input_count].iter().flatten() {
+        if let Some(pin) = pin_pool[input.pin as usize].take() {
+            spawner.spawn(
+                button_task(
+                    Input::new(pin, to_embassy_pull(input.pull)),
+                    input.id,
+                    input.inverted,
+                )
+                .unwrap(),
+            );
+        }
+    }
+
+    let sleep_plan = SleepPinPlan::from_config(
+        &power_cfg,
+        &reserved_pins[..reserved_len],
+        NRF52840_MAX_PIN,
+        false,
+    );
+    boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
+
+    // Firmware_Unified od_display_pin_init: select boost, cold-cycle rail once, settle.
+    let _boost_select = od_nrf::power::park_pin_low(p.P0_13);
+    let mut rail = pin_pool[rail_pin_num as usize].take().map(|pin| {
+        Output::new(
+            pin,
+            if active_low { Level::Low } else { Level::High },
+            OutputDrive::Standard,
+        )
+    });
+    if let Some(rail) = rail.as_mut() {
+        Timer::after_millis(50).await;
+        rail.set_level(active_low.into());
+        Timer::after_millis(50).await;
+        rail.set_level((!active_low).into());
+        Timer::after_millis(800).await;
+    }
+    let _rail_hold = rail;
     let epd_cs = od_nrf::power::park_pin_high(p.P1_12);
     let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
     let epd_rst = od_nrf::power::park_pin_high(p.P0_15);
@@ -249,25 +373,34 @@ async fn main(spawner: Spawner) {
     static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
     let epd_stage = EPD_STAGE.init([0u8; WRITE_STAGE_LEN]);
 
-    // SAADC battery divider sense (P0.02 / AIN0, enable = P0.05).
+    // SAADC battery measurement (external divider or internal VDD fallback).
     // Take the first battery and temperature reading before starting BLE so
     // TELEMETRY.is_safe_for_write() guards any flash/display write from the very first connection.
     let mut saadc_cfg = SaadcConfig::default();
     saadc_cfg.resolution = Resolution::_12bit;
-    let mut ch_cfg = ChannelConfig::single_ended(p.P0_02);
+    let mut ch_cfg = ChannelConfig::single_ended(saadc_input);
     ch_cfg.gain = Gain::Gain1_6;
     ch_cfg.reference = Reference::Internal;
     let mut saadc = Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]);
-    let batt_inverted = power_cfg.battery_sense_enable_inverted();
-    let mut batt_en = if batt_inverted {
-        od_nrf::power::park_pin_high(p.P0_05)
-    } else {
-        od_nrf::power::park_pin_low(p.P0_05)
-    };
+    let mut batt_en = batt_en_pin_num
+        .and_then(|pin| pin_pool[pin as usize].take())
+        .map(|pin| {
+            let idle_level = if batt_inverted {
+                Level::High
+            } else {
+                Level::Low
+            };
+            Output::new(pin, idle_level, OutputDrive::Standard)
+        });
     let initial_usb = od_nrf::power::usb_vbus_present();
-    let initial_pin_mv =
-        od_nrf::adc::read_pin_mv_with_enable(&mut saadc, &mut batt_en, batt_inverted).await;
-    app::TELEMETRY.update_power_from_nordic_adc_mv(initial_pin_mv, initial_usb);
+    let initial_mv =
+        od_nrf::adc::read_pin_mv_with_optional_enable(&mut saadc, batt_en.as_mut(), batt_inverted)
+            .await;
+    if internal_vdd {
+        app::TELEMETRY.update_power_direct_mv(initial_mv, initial_usb);
+    } else {
+        app::TELEMETRY.update_power_from_nordic_adc_mv(initial_mv, initial_usb);
+    }
     app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
 
     let sdc_p = sdc::Peripherals::new(
@@ -288,7 +421,15 @@ async fn main(spawner: Spawner) {
     .unwrap();
 
     spawner.spawn(
-        board_monitor_task(mpsl, saadc, batt_en, batt_inverted, rail, active_low, wake).unwrap(),
+        board_monitor_task(
+            mpsl,
+            saadc,
+            batt_en,
+            batt_inverted,
+            internal_vdd,
+            sleep_plan,
+        )
+        .unwrap(),
     );
 
     defmt::info!("OD-nRF52 EN04 boot ok spi_hz={}", spi_speed_hz);
