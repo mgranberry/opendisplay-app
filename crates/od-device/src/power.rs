@@ -72,10 +72,24 @@ impl Default for PowerLatchButton {
 
 impl PowerLatchButton {
     pub const fn new(debounce_ms: u32, long_press_ms: u32) -> Self {
+        Self::with_initial_pressed(debounce_ms, long_press_ms, true)
+    }
+
+    /// Create a power-latch button seeded with its boot-time pressed state.
+    ///
+    /// When `pressed_at_boot` is `false`, the button is already released at boot
+    /// and armed immediately so the very first press is never swallowed as a boot-hold.
+    /// When `pressed_at_boot` is `true`, the button requires one release before arming
+    /// so holding power through boot cannot trigger a 3-second shutdown.
+    pub const fn with_initial_pressed(
+        debounce_ms: u32,
+        long_press_ms: u32,
+        pressed_at_boot: bool,
+    ) -> Self {
         Self {
             debounce_ms,
             long_press_ms,
-            released_since_boot: false,
+            released_since_boot: !pressed_at_boot,
             pressed_ms: 0,
             shutdown_fired: false,
         }
@@ -83,6 +97,12 @@ impl PowerLatchButton {
 
     pub const fn is_pressed(&self) -> bool {
         self.released_since_boot && self.pressed_ms >= self.debounce_ms
+    }
+
+    /// Returns `true` when the power button is actively being held (even before
+    /// debounce completes), so adaptive pollers immediately boost to fast cadence.
+    pub const fn has_pending_activity(&self) -> bool {
+        self.pressed_ms > 0
     }
 
     pub fn poll(&mut self, pressed: bool, dt_ms: u32) -> PowerButtonAction {
@@ -153,6 +173,13 @@ impl AdcLadderDebouncer {
 
     pub const fn active(&self) -> u8 {
         self.active_button
+    }
+
+    /// Returns `true` when a button is active or a candidate transition is in progress
+    /// (awaiting debounce confirmation), so adaptive pollers boost to fast cadence
+    /// immediately on the first sample instead of waiting a full slow-poll interval.
+    pub const fn has_pending_activity(&self) -> bool {
+        self.active_button != BUTTON_NONE || self.candidate_count > 0
     }
 
     fn classify(&self, raw: u16) -> u8 {
@@ -364,6 +391,10 @@ pub struct BoardPollOutcome<const N: usize> {
     /// OpenDisplay packed MSD `button_data` byte (`id[2:0] | count[6:3] | state[7]`).
     pub msd_button_byte: u8,
     pub pressed_edge: bool,
+    /// `true` when any button is active, pressed, or mid-debounce (candidate sample seen).
+    /// Pass this to [`AdaptivePollCadence::next_interval_ms`] so slow-poll mode immediately
+    /// drops to fast cadence on the first sample of a button press.
+    pub pending_activity: bool,
     pub sample_power_now: bool,
 }
 
@@ -425,9 +456,13 @@ impl<const N: usize> BoardInputPoller<N> {
             self.aux_initialized = true;
         }
         let mut ladder_edges = [None; N];
+        let mut pending_activity = self.power_button.has_pending_activity() || pwr_pressed;
 
         for i in 0..N {
             ladder_edges[i] = self.ladders[i].update(ladder_raws[i]);
+            if self.ladders[i].has_pending_activity() {
+                pending_activity = true;
+            }
             let active = self.ladders[i].active();
             if active != BUTTON_NONE && active < 8 {
                 active_mask |= 1 << active;
@@ -461,6 +496,7 @@ impl<const N: usize> BoardInputPoller<N> {
             active_mask,
             msd_button_byte: self.msd_button_byte,
             pressed_edge,
+            pending_activity: pending_activity || pressed_edge || (active_mask & 0x7F) != 0,
             sample_power_now: self.ticks.is_multiple_of(self.power_sample_every_ticks),
         }
     }
@@ -896,5 +932,56 @@ mod tests {
         assert!(!tel.is_safe_for_write());
         tel.update_power_from_adc_mv(3100, true);
         assert!(tel.is_safe_for_write());
+    }
+
+    #[test]
+    fn boot_armed_power_button_and_pending_debounce_boost_catch_first_press() {
+        static BANDS: [AdcLadderBand; 1] = [AdcLadderBand {
+            min_raw: 0,
+            max_raw: 400,
+            button_id: 1,
+        }];
+
+        // Power button already released at boot fires ShortPress on its very first press
+        // without requiring a dummy idle poll first.
+        let mut armed = PowerLatchButton::with_initial_pressed(50, 3000, false);
+        assert_eq!(armed.poll(true, 25), PowerButtonAction::None);
+        assert!(armed.has_pending_activity());
+        assert_eq!(armed.poll(true, 25), PowerButtonAction::None);
+        assert!(armed.is_pressed());
+        assert_eq!(armed.poll(false, 25), PowerButtonAction::ShortPress);
+
+        // Power button held at boot is still gated until released once.
+        let mut held_at_boot = PowerLatchButton::with_initial_pressed(50, 3000, true);
+        assert_eq!(held_at_boot.poll(true, 3500), PowerButtonAction::None);
+        assert!(!held_at_boot.is_pressed());
+        assert_eq!(held_at_boot.poll(false, 25), PowerButtonAction::None);
+        assert_eq!(held_at_boot.poll(true, 50), PowerButtonAction::None);
+        assert_eq!(held_at_boot.poll(false, 25), PowerButtonAction::ShortPress);
+
+        // First candidate sample on a ladder button sets pending_activity immediately so
+        // AdaptivePollCadence drops from slow poll (100 ms) back to fast poll (25 ms)
+        // before debounce completes.
+        let mut poller = BoardInputPoller::new(
+            PowerLatchButton::with_initial_pressed(50, 3000, false),
+            [AdcLadderDebouncer::new(&BANDS, 100, 2)],
+            20,
+        );
+        let mut cadence = AdaptivePollCadence::new(25, 100, 100);
+        // Relax to slow poll.
+        assert_eq!(cadence.next_interval_ms(false, 100), 100);
+
+        // Sample 1 of ladder press: not debounced yet, but pending_activity must be true.
+        let o1 = poller.poll(true, true, [100], 0, 100);
+        assert_eq!(o1.ladder_edges, [None]);
+        assert_eq!(o1.active_mask & 0x7F, 0);
+        assert!(o1.pending_activity);
+        assert_eq!(cadence.next_interval_ms(o1.pending_activity, 100), 25);
+
+        // Sample 2 arrives 25 ms later and confirms the press.
+        let o2 = poller.poll(true, true, [100], 0, 25);
+        assert_eq!(o2.ladder_edges, [Some(1)]);
+        assert!(o2.pressed_edge);
+        assert!(o2.pending_activity);
     }
 }

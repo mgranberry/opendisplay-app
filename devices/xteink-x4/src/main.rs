@@ -27,9 +27,9 @@ use od_esp32::storage::EspFlashRegion;
 use static_cell::StaticCell;
 
 const CONFIG_FLASH_OFFSET: u32 = 0x003F_0000;
-const BUTTON_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const BUTTON_FAST_POLL_MS: u32 = 50;
-const BUTTON_SLOW_POLL_MS: u32 = 250;
+const BUTTON_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const BUTTON_FAST_POLL_MS: u32 = 25;
+const BUTTON_SLOW_POLL_MS: u32 = 100;
 const BUTTON_BOOST_MS: u32 = 5_000;
 const POWER_SAMPLE_INTERVAL_MS: u32 = 5_000;
 const LADDER_HYSTERESIS: u16 = 100;
@@ -123,8 +123,18 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         deep_sleep,
         mut tsens,
     } = inputs;
+    let pwr_inverted_boot = app::TELEMETRY.input_inverted(0);
+    let pwr_pressed_at_boot = if pwr_inverted_boot {
+        pwr_btn.is_low()
+    } else {
+        pwr_btn.is_high()
+    };
     let mut poller = BoardInputPoller::new(
-        PowerLatchButton::default(),
+        PowerLatchButton::with_initial_pressed(
+            od_device::power::PWR_LATCH_DEBOUNCE_MS,
+            od_device::power::PWR_LATCH_SHUTDOWN_MS,
+            pwr_pressed_at_boot,
+        ),
         [
             AdcLadderDebouncer::new(&LADDER1_BANDS, LADDER_HYSTERESIS, LADDER_DEBOUNCE_SAMPLES),
             AdcLadderDebouncer::new(&LADDER2_BANDS, LADDER_HYSTERESIS, LADDER_DEBOUNCE_SAMPLES),
@@ -136,9 +146,16 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
     let mut poll_ms = BUTTON_FAST_POLL_MS;
     let mut power_sample_ms = 0u32;
+    let mut first_poll = true;
 
     loop {
-        Timer::after(Duration::from_millis(u64::from(poll_ms))).await;
+        let dt_ms = if first_poll {
+            first_poll = false;
+            0
+        } else {
+            Timer::after(Duration::from_millis(u64::from(poll_ms))).await;
+            poll_ms
+        };
 
         let l1_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
         let l2_raw = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
@@ -151,7 +168,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             pwr_inverted,
             [l1_raw, l2_raw],
             usb_aux,
-            poll_ms,
+            dt_ms,
         );
 
         let shutdown_req = app::TELEMETRY.take_power_off_requested();
@@ -185,7 +202,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
         app::TELEMETRY.update_buttons(outcome.msd_button_byte, outcome.pressed_edge);
 
-        power_sample_ms = power_sample_ms.saturating_add(poll_ms);
+        power_sample_ms = power_sample_ms.saturating_add(dt_ms);
         if power_sample_ms >= POWER_SAMPLE_INTERVAL_MS {
             power_sample_ms = 0;
             if let Some(adc_mv) = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin) {
@@ -200,9 +217,9 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         }
 
         let stay_awake = usb_high || outcome.pressed_edge || app::TELEMETRY.is_ble_connected();
-        let active = stay_awake || (outcome.active_mask & 0x7F) != 0;
+        let active = stay_awake || outcome.pending_activity;
         if idle_sleep.tick(
-            poll_ms,
+            dt_ms,
             stay_awake,
             app::TELEMETRY.sleep_timeout_ms(),
             app::TELEMETRY.deep_sleep_time_seconds(),
@@ -218,7 +235,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 app::TELEMETRY.deep_sleep_time_seconds(),
             );
         }
-        poll_ms = cadence.next_interval_ms(active, poll_ms);
+        poll_ms = cadence.next_interval_ms(active, dt_ms);
     }
 }
 
@@ -264,34 +281,34 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
     };
 
-const fn parse_spi_mhz_env() -> u32 {
-    let Some(s) = option_env!("X4_SPI_MHZ") else {
-        return 20;
-    };
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return 20;
-    }
-    let mut val = 0u32;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < b'0' || b > b'9' {
+    const fn parse_spi_mhz_env() -> u32 {
+        let Some(s) = option_env!("X4_SPI_MHZ") else {
+            return 20;
+        };
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
             return 20;
         }
-        val = val * 10 + (b - b'0') as u32;
-        i += 1;
+        let mut val = 0u32;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < b'0' || b > b'9' {
+                return 20;
+            }
+            val = val * 10 + (b - b'0') as u32;
+            i += 1;
+        }
+        if val < 1 {
+            1
+        } else if val > 40 {
+            40
+        } else {
+            val
+        }
     }
-    if val < 1 {
-        1
-    } else if val > 40 {
-        40
-    } else {
-        val
-    }
-}
 
-const DEFAULT_SPI_SPEED_HZ: u32 = parse_spi_mhz_env() * 1_000_000;
+    const DEFAULT_SPI_SPEED_HZ: u32 = parse_spi_mhz_env() * 1_000_000;
 
     let flash_region = match EspFlashRegion::new(peripherals.FLASH, CONFIG_FLASH_OFFSET) {
         Ok(region) => Some(region),
@@ -340,11 +357,10 @@ const DEFAULT_SPI_SPEED_HZ: u32 = parse_spi_mhz_env() * 1_000_000;
         InputConfig::default().with_pull(Pull::Up),
     );
     let mut adc1_cfg = AdcConfig::new();
-    let batt_pin = adc1_cfg
-        .enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(
-            peripherals.GPIO0,
-            Attenuation::_11dB,
-        );
+    let batt_pin = adc1_cfg.enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(
+        peripherals.GPIO0,
+        Attenuation::_11dB,
+    );
     let mut l1_pin = adc1_cfg.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
     let mut l2_pin = adc1_cfg.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
     let power_cfg = app::build_default_power_config();
@@ -382,10 +398,8 @@ const DEFAULT_SPI_SPEED_HZ: u32 = parse_spi_mhz_env() * 1_000_000;
     };
     let initial_temp_half_c = app::TELEMETRY.snapshot().temperature_half_c;
 
-    match od_esp32::ble::init_ble_controller_with_tx_power(
-        peripherals.BT,
-        power_cfg.tx_power_dbm(),
-    ) {
+    match od_esp32::ble::init_ble_controller_with_tx_power(peripherals.BT, power_cfg.tx_power_dbm())
+    {
         Ok(controller) => {
             esp_println::println!(
                 "OD-X4 boot ok cpu_pd={} modem_sleep=true spi_hz={} heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",
@@ -418,7 +432,10 @@ const DEFAULT_SPI_SPEED_HZ: u32 = parse_spi_mhz_env() * 1_000_000;
                     }
                 }
             }
-            app::run(controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg).await;
+            app::run(
+                controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg,
+            )
+            .await;
         }
         Err(err) => esp_println::println!("BLE controller init failed: {:?}", err),
     }
