@@ -162,8 +162,11 @@ void main() {
       await ctrl.selectIndex(1);
       expect(ctrl.intakeError, contains('permission_expired'));
 
+      final beforeClearGen = ctrl.previewGeneration;
       await ctrl.clear();
       expect(driver.clearCalls, 1);
+      expect(ctrl.previewGeneration > beforeClearGen, isTrue);
+      expect(ctrl.previewBusy, isFalse);
 
       ctrl.dispose();
       await driver.dispose();

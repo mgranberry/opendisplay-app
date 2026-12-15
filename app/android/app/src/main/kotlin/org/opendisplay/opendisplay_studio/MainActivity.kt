@@ -35,6 +35,7 @@ class MainActivity : FlutterActivity() {
     private var pendingPickerSource: String = "localPicker"
     private var pendingPickerRetention: String = "transient"
     private var pendingInitialBatch: Map<String, Any?>? = null
+    private var pendingEventBatch: Map<String, Any?>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,7 +53,12 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         extractSharedUris(intent)?.let { (source, uris) ->
             materializeBatchAsync(source, "transient", uris) { batch ->
-                eventSink?.success(batch)
+                val sink = eventSink
+                if (sink != null) {
+                    sink.success(batch)
+                } else {
+                    pendingEventBatch = batch
+                }
             }
         }
     }
@@ -64,6 +70,11 @@ class MainActivity : FlutterActivity() {
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     eventSink = events
+                    val buffered = pendingEventBatch
+                    if (events != null && buffered != null) {
+                        pendingEventBatch = null
+                        events.success(buffered)
+                    }
                 }
 
                 override fun onCancel(arguments: Any?) {

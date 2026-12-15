@@ -4,9 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:universal_ble/universal_ble.dart' as uble;
 
+import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
-import '../rust/frb_generated.dart';
 
 /// Typed adapter states returned to `OD-43` and Studio UI callers.
 enum BleAdapterStatus {
@@ -318,9 +318,7 @@ class BleBridgeController extends ChangeNotifier {
   /// Safe to call repeatedly without creating duplicate listeners.
   Future<void> bind() async {
     if (_disposed || _bound) return;
-    if (!RustLib.instance.initialized) {
-      await RustLib.init(externalLibrary: externalLibrary);
-    }
+    await ensureRustLibInitialized(externalLibrary: externalLibrary);
     if (_disposed || _bound) return;
     _bound = true;
 
@@ -352,7 +350,7 @@ class BleBridgeController extends ChangeNotifier {
 
     _progressSub = frb.bleOpenProgressChannel().listen((ev) {
       if (_disposed) return;
-      if (_activeJobId != null && ev.jobId != _activeJobId) return;
+      if (_activeJobId == null || ev.jobId != _activeJobId) return;
       _latestProgress = ev;
       _safeNotify();
     });
@@ -579,8 +577,9 @@ class BleBridgeController extends ChangeNotifier {
           binding.established = true;
           frb.bleOnConnected(connectionId: cmd.connectionId);
         } catch (err) {
+          final stillPresent = _bindings.containsKey(cmd.connectionId);
           await _cleanupBinding(cmd.connectionId);
-          if (!_disposed && epoch == _lifecycleEpoch) {
+          if (!_disposed && epoch == _lifecycleEpoch && stillPresent) {
             frb.bleOnGattError(
               connectionId: cmd.connectionId,
               reason: err.toString(),
@@ -652,8 +651,9 @@ class BleBridgeController extends ChangeNotifier {
             attMtu: attMtu,
           );
         } catch (err) {
+          final stillPresent = _bindings.containsKey(cmd.connectionId);
           await _cleanupBinding(cmd.connectionId);
-          if (!_disposed && epoch == _lifecycleEpoch) {
+          if (!_disposed && epoch == _lifecycleEpoch && stillPresent) {
             frb.bleOnGattError(
               connectionId: cmd.connectionId,
               reason: err.toString(),

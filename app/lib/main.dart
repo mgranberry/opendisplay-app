@@ -272,25 +272,29 @@ class _StudioShellPageState extends State<StudioShellPage> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Row(
-                      children: [
-                        ScanningPulseIndicator(active: _ble.isScanning),
-                        if (_ble.isScanning) const SizedBox(width: 8),
-                        Text(
-                          'BLE Adapter: ${_ble.status.name}',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ],
+                    Expanded(
+                      child: Row(
+                        children: [
+                          ScanningPulseIndicator(active: _ble.isScanning),
+                          if (_ble.isScanning) const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'BLE Adapter: ${_ble.status.name}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                    Row(
-                      children: [
-                        FilledButton(
-                          onPressed: _ble.isScanning
-                              ? () => unawaited(_ble.stopScan())
-                              : () => unawaited(_ble.startScan()),
-                          child: Text(_ble.isScanning ? 'Stop Scan' : 'Scan BLE'),
-                        ),
-                      ],
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: _ble.isScanning
+                          ? () => unawaited(_ble.stopScan())
+                          : () => unawaited(_ble.startScan()),
+                      child: Text(_ble.isScanning ? 'Stop Scan' : 'Scan BLE'),
                     ),
                   ],
                 ),
@@ -543,61 +547,85 @@ class _StudioShellPageState extends State<StudioShellPage> {
             ],
             if (_intake.selectedBytes != null) ...[
               const SizedBox(height: 10),
-              PhysicalEpaperPreview(
-                image: _decodedBlePreview,
-                panelWidth: _intake.preview?.width ?? (_ble.lastReport?.panelWidth ?? 800),
-                panelHeight: _intake.preview?.height ?? (_ble.lastReport?.panelHeight ?? 480),
-                colorSchemeWire: _intake.preview?.colorSchemeWire ??
-                    (_colorModeWire == 0xFF
-                        ? (_ble.lastReport?.colorSchemeWire ?? 0)
-                        : _colorModeWire),
-                algorithmLabel: _intake.algorithm,
-                paletteLabel: _intake.preview?.paletteId,
-                waveform: EpaperRefreshWaveform.forScheme(
-                  _intake.preview?.colorSchemeWire ??
+              Builder(
+                builder: (context) {
+                  final effectiveScheme = _intake.preview?.colorSchemeWire ??
                       (_colorModeWire == 0xFF
                           ? (_ble.lastReport?.colorSchemeWire ?? 0)
-                          : _colorModeWire),
-                  _ble.selectedTag != null ? 'full' : 'full',
-                ),
-                isRefreshing: _ble.latestProgress?.stage == 'refreshing',
-                maxHeight: 220,
-                emptyText: _intake.previewBusy
-                    ? 'Decoding & dithering in Rust...'
-                    : 'Preparing preview...',
-                errorText: _intake.previewError,
-              ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  ActionChip(
-                    avatar: const Icon(Icons.rotate_right, size: 16),
-                    label: Text('${_intake.rotationDeg}°'),
-                    onPressed: () => unawaited(_intake.rotateClockwise()),
-                  ),
-                  ChoiceChip(
-                    label: Text(_intake.fitMode),
-                    selected: true,
-                    onSelected: (_) => unawaited(
-                      _intake.setFitMode(
-                        _intake.fitMode == 'cover' ? 'contain' : 'cover',
+                          : _colorModeWire);
+                  final isColorPanel = const {1, 2, 3, 4, 7}.contains(
+                    effectiveScheme,
+                  );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      PhysicalEpaperPreview(
+                        image: _decodedBlePreview,
+                        panelWidth: _intake.preview?.width ??
+                            (_ble.lastReport?.panelWidth ?? 800),
+                        panelHeight: _intake.preview?.height ??
+                            (_ble.lastReport?.panelHeight ?? 480),
+                        colorSchemeWire: effectiveScheme,
+                        algorithmLabel: _intake.algorithm,
+                        paletteLabel: _intake.preview?.paletteId,
+                        waveform: EpaperRefreshWaveform.forScheme(
+                          effectiveScheme,
+                          'full',
+                        ),
+                        isRefreshing:
+                            _ble.latestProgress?.stage == 'refreshing',
+                        maxHeight: 220,
+                        emptyText: _intake.previewBusy
+                            ? 'Decoding & dithering in Rust...'
+                            : 'Preparing preview...',
+                        errorText: _intake.previewError,
                       ),
-                    ),
-                  ),
-                  FilterChip(
-                    label: const Text('Auto contrast'),
-                    selected: _intake.autoContrast,
-                    onSelected: (v) => unawaited(_intake.setAutoContrast(v)),
-                  ),
-                  for (final alg in const ['dizzy', 'burkes', 'ordered', 'none'])
-                    ChoiceChip(
-                      label: Text(alg),
-                      selected: _intake.algorithm == alg,
-                      onSelected: (_) => unawaited(_intake.setAlgorithm(alg)),
-                    ),
-                ],
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          ActionChip(
+                            avatar: const Icon(Icons.rotate_right, size: 16),
+                            label: Text('${_intake.rotationDeg}°'),
+                            onPressed: () =>
+                                unawaited(_intake.rotateClockwise()),
+                          ),
+                          ChoiceChip(
+                            label: Text(_intake.fitMode),
+                            selected: true,
+                            onSelected: (_) => unawaited(
+                              _intake.setFitMode(
+                                _intake.fitMode == 'cover'
+                                    ? 'contain'
+                                    : 'cover',
+                              ),
+                            ),
+                          ),
+                          if (!isColorPanel)
+                            FilterChip(
+                              label: const Text('Auto contrast'),
+                              selected: _intake.autoContrast,
+                              onSelected: (v) =>
+                                  unawaited(_intake.setAutoContrast(v)),
+                            ),
+                          for (final alg in const [
+                            'dizzy',
+                            'burkes',
+                            'ordered',
+                            'none',
+                          ])
+                            ChoiceChip(
+                              label: Text(alg),
+                              selected: _intake.algorithm == alg,
+                              onSelected: (_) =>
+                                  unawaited(_intake.setAlgorithm(alg)),
+                            ),
+                        ],
+                      ),
+                    ],
+                  );
+                },
               ),
             ],
           ],

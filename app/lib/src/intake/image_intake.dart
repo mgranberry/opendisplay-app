@@ -4,8 +4,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
-import '../rust/frb_generated.dart';
 
 enum ImageIntakeSource {
   localPicker,
@@ -167,6 +167,26 @@ class AndroidImageIntakeDriver implements ImageIntakeDriver {
       return raw == null ? null : ImageIntakeBatch.fromMap(raw);
     } on MissingPluginException {
       return null;
+    } on PlatformException catch (err) {
+      if (err.code == 'picker_busy') return null;
+      return ImageIntakeBatch(
+        source: allowMultiple
+            ? ImageIntakeSource.cloudPicker
+            : ImageIntakeSource.localPicker,
+        retention: retention,
+        items: [
+          IntakeItem(
+            id: 'picker-error',
+            orderIndex: 0,
+            source: allowMultiple
+                ? ImageIntakeSource.cloudPicker
+                : ImageIntakeSource.localPicker,
+            retention: retention,
+            errorCode: err.code,
+            errorMessage: err.message ?? 'Photo picker failed',
+          ),
+        ],
+      );
     }
   }
 
@@ -202,6 +222,8 @@ class ImageIntakeController extends ChangeNotifier {
 
   bool _disposed = false;
   bool _initialized = false;
+  bool _picking = false;
+  bool _hasReceivedBatch = false;
   List<IntakeItem> _items = const [];
   int _selectedIndex = 0;
   Uint8List? _selectedBytes;
@@ -252,7 +274,7 @@ class ImageIntakeController extends ChangeNotifier {
     final initial = await _driver.getInitialSharedBatch();
     if (!_disposed && initial != null) {
       await _applyBatch(initial);
-    } else if (!_disposed) {
+    } else if (!_disposed && !_hasReceivedBatch && _items.isEmpty) {
       await _driver.clearTransientIntakeCache();
     }
   }
@@ -279,12 +301,18 @@ class ImageIntakeController extends ChangeNotifier {
   Future<void> pickSingle({
     ImageRetentionMode retention = ImageRetentionMode.transient,
   }) async {
-    final batch = await _driver.pickVisualMedia(
-      allowMultiple: false,
-      retention: retention,
-    );
-    if (!_disposed && batch != null) {
-      await _applyBatch(batch);
+    if (_disposed || _picking) return;
+    _picking = true;
+    try {
+      final batch = await _driver.pickVisualMedia(
+        allowMultiple: false,
+        retention: retention,
+      );
+      if (!_disposed && batch != null) {
+        await _applyBatch(batch);
+      }
+    } finally {
+      _picking = false;
     }
   }
 
@@ -292,13 +320,19 @@ class ImageIntakeController extends ChangeNotifier {
     int maxItems = 10,
     ImageRetentionMode retention = ImageRetentionMode.transient,
   }) async {
-    final batch = await _driver.pickVisualMedia(
-      allowMultiple: true,
-      maxItems: maxItems,
-      retention: retention,
-    );
-    if (!_disposed && batch != null) {
-      await _applyBatch(batch);
+    if (_disposed || _picking) return;
+    _picking = true;
+    try {
+      final batch = await _driver.pickVisualMedia(
+        allowMultiple: true,
+        maxItems: maxItems,
+        retention: retention,
+      );
+      if (!_disposed && batch != null) {
+        await _applyBatch(batch);
+      }
+    } finally {
+      _picking = false;
     }
   }
 
@@ -331,12 +365,18 @@ class ImageIntakeController extends ChangeNotifier {
     await _refreshPreview();
   }
 
+  void _invalidatePreviewState() {
+    _previewGeneration = _previewGeneration + BigInt.one;
+    _previewBusy = false;
+    _preview = null;
+    _previewError = null;
+  }
+
   Future<void> clear() async {
+    _invalidatePreviewState();
     _items = const [];
     _selectedIndex = 0;
     _selectedBytes = null;
-    _preview = null;
-    _previewError = null;
     _intakeError = null;
     _safeNotify();
     await _driver.clearTransientIntakeCache();
@@ -344,12 +384,13 @@ class ImageIntakeController extends ChangeNotifier {
 
   Future<void> _applyBatch(ImageIntakeBatch batch) async {
     if (_disposed) return;
+    _hasReceivedBatch = true;
     _items = batch.items;
     _selectedIndex = 0;
     _intakeError = null;
     if (_items.isEmpty) {
+      _invalidatePreviewState();
       _selectedBytes = null;
-      _preview = null;
       _safeNotify();
       return;
     }
@@ -360,8 +401,8 @@ class ImageIntakeController extends ChangeNotifier {
     final item = selectedItem;
     if (_disposed || item == null) return;
     if (!item.isOk) {
+      _invalidatePreviewState();
       _selectedBytes = null;
-      _preview = null;
       _intakeError =
           '${item.errorCode ?? "intake_error"}: ${item.errorMessage ?? "Unable to load image"}';
       _safeNotify();
@@ -375,8 +416,8 @@ class ImageIntakeController extends ChangeNotifier {
       await _refreshPreview();
     } catch (err) {
       if (_disposed) return;
+      _invalidatePreviewState();
       _selectedBytes = null;
-      _preview = null;
       _intakeError = 'materialization_failed: $err';
       _safeNotify();
     }
@@ -395,9 +436,7 @@ class ImageIntakeController extends ChangeNotifier {
     _safeNotify();
 
     try {
-      if (!RustLib.instance.initialized) {
-        await RustLib.init();
-      }
+      await ensureRustLibInitialized();
       final res = await frb.renderPreviewEncoded(
         req: frb.EncodedPreviewRequest(
           generation: gen,

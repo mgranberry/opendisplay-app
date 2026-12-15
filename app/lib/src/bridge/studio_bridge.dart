@@ -20,17 +20,30 @@ abstract class StudioBridge {
   Future<frb.UploadSummary> runScriptedUploadOnce(frb.ScriptedUploadRequest req);
 }
 
+Future<void>? _sharedRustInitFuture;
+
+/// Shared single-flight `RustLib.init` guard so concurrent callers never invoke
+/// `RustLib.init()` twice before initialization completes.
+Future<void> ensureRustLibInitialized({ExternalLibrary? externalLibrary}) {
+  if (RustLib.instance.initialized) {
+    return Future<void>.value();
+  }
+  return _sharedRustInitFuture ??=
+      RustLib.init(externalLibrary: externalLibrary).catchError((Object err) {
+        _sharedRustInitFuture = null;
+        throw err;
+      });
+}
+
 /// Live `flutter_rust_bridge` v2 implementation backed by `od-bridge`.
 class RustStudioBridge implements StudioBridge {
   RustStudioBridge({this.externalLibrary});
 
   final ExternalLibrary? externalLibrary;
-  Future<void>? _initFuture;
 
   @override
-  Future<void> ensureInitialized() {
-    return _initFuture ??= RustLib.init(externalLibrary: externalLibrary);
-  }
+  Future<void> ensureInitialized() =>
+      ensureRustLibInitialized(externalLibrary: externalLibrary);
 
   @override
   List<frb.BridgeDeviceInfo> listScriptedDevices() =>
@@ -204,10 +217,9 @@ class StudioUploadController extends ChangeNotifier {
 
   Future<void> send({String refreshMode = 'full', String? fixtureName}) async {
     final device = _selectedDevice;
-    if (_disposed || device == null) return;
-
-    await _cancelActiveStreamOnly();
-    if (_disposed) return;
+    if (_disposed || device == null || _jobState == UploadJobState.running) {
+      return;
+    }
 
     final jobId = _bridge.allocateJobId();
     _activeJobId = jobId;
@@ -215,6 +227,11 @@ class StudioUploadController extends ChangeNotifier {
     _lastProgress = null;
     _uploadError = null;
     _safeNotify();
+
+    await _cancelActiveStreamOnly();
+    if (_disposed || _activeJobId != jobId || _jobState != UploadJobState.running) {
+      return;
+    }
 
     final pixels = _canonicalPixels ?? Uint8List(0);
     final useFixture =
@@ -275,16 +292,20 @@ class StudioUploadController extends ChangeNotifier {
     String? fixtureName,
   }) async {
     final device = _selectedDevice;
-    if (_disposed || device == null) return null;
-
-    await _cancelActiveStreamOnly();
-    if (_disposed) return null;
+    if (_disposed || device == null || _jobState == UploadJobState.running) {
+      return null;
+    }
 
     final jobId = _bridge.allocateJobId();
     _activeJobId = jobId;
     _jobState = UploadJobState.running;
     _uploadError = null;
     _safeNotify();
+
+    await _cancelActiveStreamOnly();
+    if (_disposed || _activeJobId != jobId || _jobState != UploadJobState.running) {
+      return null;
+    }
 
     final pixels = _canonicalPixels ?? Uint8List(0);
     final useFixture =
@@ -334,7 +355,9 @@ class StudioUploadController extends ChangeNotifier {
       _bridge.cancelUpload(jobId);
     }
     await _cancelActiveStreamOnly();
-    if (_disposed) return;
+    if (_disposed || _activeJobId != jobId || _jobState != UploadJobState.running) {
+      return;
+    }
     _jobState = UploadJobState.cancelled;
     _safeNotify();
   }
@@ -371,6 +394,11 @@ class StudioUploadController extends ChangeNotifier {
     }
     _progressSub?.cancel();
     _progressSub = null;
+    final completer = _activeSendCompleter;
+    _activeSendCompleter = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
     _previewRgba = null;
     _canonicalPixels = null;
     _latestPreview = null;
