@@ -38,7 +38,7 @@ class DisplayStudioCard extends StatefulWidget {
     this.autoContrast = true,
     this.algorithm = 'dizzy',
     this.selectedDriveMode,
-    this.activeColorSchemeWire = 0,
+    this.activeColorSchemeWire = 0xFF,
     this.progress,
     this.report,
     required this.onSelect,
@@ -263,14 +263,64 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     );
   }
 
+  String? _diagonalLabel(frb_ble.BleProbedTagConfig? cfg) {
+    if (cfg == null || cfg.screenDiagonalTenthsInch == 0) return null;
+    final tenths = cfg.screenDiagonalTenthsInch;
+    final whole = tenths ~/ 10;
+    final frac = tenths % 10;
+    return frac == 0 ? '$whole"' : '$whole.$frac"';
+  }
+
+  String _resolvedTitle(
+    frb_ble.BleDiscoveredTag tag,
+    frb_ble.BleProbedTagConfig? cfg,
+  ) {
+    final friendly = cfg?.friendlyName?.trim();
+    if (friendly != null && friendly.isNotEmpty) return friendly;
+
+    final local = tag.localName?.trim();
+    if (local != null && local.isNotEmpty) return local;
+
+    final mfr = cfg?.manufacturerName?.trim();
+    final model = cfg?.modelName?.trim();
+    final diag = _diagonalLabel(cfg);
+    if (mfr != null && mfr.isNotEmpty && model != null && model.isNotEmpty) {
+      return '$mfr $model';
+    }
+    if (model != null && model.isNotEmpty) return model;
+    if (mfr != null && mfr.isNotEmpty && diag != null) {
+      return '$mfr $diag E-Paper';
+    }
+    if (mfr != null && mfr.isNotEmpty) return '$mfr Display';
+    if (cfg != null && cfg.panelWidth > 0) {
+      final scheme = _schemeLabel(cfg.colorSchemeWire);
+      return diag != null ? '$diag $scheme' : '${cfg.panelWidth}×${cfg.panelHeight} $scheme';
+    }
+    return 'OpenDisplay';
+  }
+
+  String? _hardwareDetails(frb_ble.BleProbedTagConfig? cfg) {
+    if (cfg == null) return null;
+    final parts = <String>[
+      if (cfg.manufacturerName != null && cfg.manufacturerName!.trim().isNotEmpty)
+        cfg.manufacturerName!.trim(),
+      if (cfg.modelName != null && cfg.modelName!.trim().isNotEmpty)
+        cfg.modelName!.trim(),
+      if (cfg.deviceLocation != null && cfg.deviceLocation!.trim().isNotEmpty)
+        cfg.deviceLocation!.trim(),
+      if (cfg.displayCount > 1) '${cfg.displayCount} displays',
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
   Widget _buildHeader(
     frb_ble.BleDiscoveredTag tag,
     frb_ble.BleProbedTagConfig? cfg,
     int effectiveWire,
   ) {
-    final name = (tag.localName != null && tag.localName!.trim().isNotEmpty)
-        ? tag.localName!
-        : 'OpenDisplay';
+    final name = _resolvedTitle(tag, cfg);
+    final diag = _diagonalLabel(cfg);
+    final hwDetails = _hardwareDetails(cfg);
 
     Widget subtitleWidget;
     if (widget.isUploadingThis) {
@@ -302,34 +352,56 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
       );
     } else if (cfg != null && cfg.panelWidth > 0) {
       final dots = _paletteDots(effectiveWire);
-      subtitleWidget = Row(
+      final specLine = [
+        ?diag,
+        '${cfg.panelWidth} × ${cfg.panelHeight}',
+        _schemeLabel(effectiveWire),
+      ].join(' · ');
+      subtitleWidget = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Flexible(
-            child: Text(
-              '${cfg.panelWidth} × ${cfg.panelHeight} · ${_schemeLabel(effectiveWire)}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 12,
-                color: StudioColors.mutedInk,
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          for (final c in dots)
-            Container(
-              width: 7,
-              height: 7,
-              margin: const EdgeInsets.only(right: 3),
-              decoration: BoxDecoration(
-                color: c,
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: StudioColors.hairline,
-                  width: 0.7,
+          Row(
+            children: [
+              Flexible(
+                child: Text(
+                  specLine,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: StudioColors.mutedInk,
+                  ),
                 ),
               ),
+              const SizedBox(width: 6),
+              for (final c in dots)
+                Container(
+                  width: 7,
+                  height: 7,
+                  margin: const EdgeInsets.only(right: 3),
+                  decoration: BoxDecoration(
+                    color: c,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: StudioColors.hairline,
+                      width: 0.7,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (hwDetails != null) ...[
+            const SizedBox(height: 1),
+            Text(
+              hwDetails,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                color: StudioColors.mutedInk.withValues(alpha: 0.85),
+              ),
             ),
+          ],
         ],
       );
     } else {
@@ -442,8 +514,13 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
 
     Widget bezelContent;
     if (cfg == null && previewImg == null && !widget.hasPrimedPhoto) {
-      bezelContent = _AnimatedPlaceholderBars(
-        active: widget.isProbing || cfg == null,
+      bezelContent = _EpaperChannelColorBars(
+        channels: _channelBarsForWire(null),
+        aspectRatio: panelW / panelH,
+        label: widget.isProbing
+            ? 'Reading display…'
+            : (widget.isHeard ? 'Waiting for display…' : 'Sleeping display'),
+        busy: widget.isProbing,
       );
     } else if (widget.isSelected &&
         (previewImg != null || widget.hasPrimedPhoto)) {
@@ -503,34 +580,13 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
         ),
       );
     } else {
-      bezelContent = Container(
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: StudioColors.epaperSubstrate,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFFD5CEC0)),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              Icons.add_photo_alternate_outlined,
-              size: 28,
-              color: StudioColors.mutedInk.withValues(alpha: 0.7),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              widget.isSelected
-                  ? 'Tap to choose a photo'
-                  : 'Tap to prime this display',
-              style: const TextStyle(
-                fontSize: 12.5,
-                color: StudioColors.mutedInk,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ],
-        ),
+      bezelContent = _EpaperChannelColorBars(
+        channels: _channelBarsForWire(effectiveWire),
+        aspectRatio: panelW / panelH,
+        label: widget.isSelected
+            ? 'Tap to choose a photo'
+            : 'Tap to prime',
+        busy: false,
       );
     }
 
@@ -1016,6 +1072,42 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
       ),
     );
   }
+  List<Color> _channelBarsForWire(int? wire) {
+    return switch (wire) {
+      0 => const [Color(0xFF23201D), Color(0xFFF2EFE7)],
+      1 => const [Color(0xFF23201D), Color(0xFFF2EFE7), Color(0xFFBA3B2E)],
+      2 => const [Color(0xFF23201D), Color(0xFFF2EFE7), Color(0xFFD9A72B)],
+      3 => const [
+          Color(0xFF23201D),
+          Color(0xFFF2EFE7),
+          Color(0xFFD9A72B),
+          Color(0xFFBA3B2E),
+        ],
+      5 => const [
+          Color(0xFF23201D),
+          Color(0xFF63605A),
+          Color(0xFFADA89F),
+          Color(0xFFF2EFE7),
+        ],
+      6 => const [
+          Color(0xFF23201D),
+          Color(0xFF47443F),
+          Color(0xFF706C65),
+          Color(0xFF9E9990),
+          Color(0xFFCAC5BC),
+          Color(0xFFF2EFE7),
+        ],
+      4 || 7 || null => const [
+          Color(0xFF23201D),
+          Color(0xFFF2EFE7),
+          Color(0xFFD9A72B),
+          Color(0xFFBA3B2E),
+          Color(0xFF2D5C99),
+          Color(0xFF377549),
+        ],
+      _ => const [Color(0xFF23201D), Color(0xFFF2EFE7)],
+    };
+  }
 }
 
 class _FloatingFramePill extends StatelessWidget {
@@ -1097,86 +1189,122 @@ class _SignalBars extends StatelessWidget {
   }
 }
 
-class _AnimatedPlaceholderBars extends StatefulWidget {
-  const _AnimatedPlaceholderBars({required this.active});
+class _EpaperChannelColorBars extends StatelessWidget {
+  const _EpaperChannelColorBars({
+    required this.channels,
+    required this.aspectRatio,
+    required this.label,
+    required this.busy,
+  });
 
-  final bool active;
-
-  @override
-  State<_AnimatedPlaceholderBars> createState() =>
-      _AnimatedPlaceholderBarsState();
-}
-
-class _AnimatedPlaceholderBarsState extends State<_AnimatedPlaceholderBars>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1400),
-  );
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.active) {
-      _controller.repeat(reverse: true);
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant _AnimatedPlaceholderBars oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.active && !_controller.isAnimating) {
-      _controller.repeat(reverse: true);
-    } else if (!widget.active && _controller.isAnimating) {
-      _controller.stop();
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
+  final List<Color> channels;
+  final double aspectRatio;
+  final String label;
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+      padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
-        color: StudioColors.epaperSubstrate,
+        color: const Color(0xFFF4F1EA),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFD5CEC0)),
+        border: Border.all(color: const Color(0xFFDDD6C9)),
       ),
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          final t = _controller.value;
-          return Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
+      child: AspectRatio(
+        aspectRatio: aspectRatio,
+        child: Container(
+          decoration: BoxDecoration(
+            color: StudioColors.epaperSubstrate,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: const Color(0xFFCFC8B9)),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            fit: StackFit.expand,
             children: [
-              _bar(widthFactor: 0.72, phase: t),
-              const SizedBox(height: 10),
-              _bar(widthFactor: 0.48, phase: (t + 0.33) % 1.0),
-              const SizedBox(height: 10),
-              _bar(widthFactor: 0.60, phase: (t + 0.66) % 1.0),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < channels.length; i++)
+                    Expanded(
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: channels[i],
+                          border: i < channels.length - 1
+                              ? Border(
+                                  right: BorderSide(
+                                    color: StudioColors.charcoal.withValues(
+                                      alpha: 0.08,
+                                    ),
+                                    width: 1,
+                                  ),
+                                )
+                              : null,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      const Color(0xFFF4F1EA).withValues(alpha: 0.06),
+                      const Color(0xFF1F1D1A).withValues(alpha: 0.12),
+                    ],
+                  ),
+                ),
+              ),
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFAF7F2).withValues(alpha: 0.90),
+                      borderRadius: BorderRadius.circular(StudioRadii.pill),
+                      border: Border.all(color: StudioColors.hairline),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (busy) ...[
+                          const SizedBox(
+                            width: 11,
+                            height: 11,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.8,
+                              color: StudioColors.terracotta,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        Flexible(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: StudioColors.charcoal,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ],
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _bar({required double widthFactor, required double phase}) {
-    final alpha = 0.25 + 0.35 * (1.0 - (phase - 0.5).abs() * 2.0);
-    return FractionallySizedBox(
-      widthFactor: widthFactor,
-      child: Container(
-        height: 10,
-        decoration: BoxDecoration(
-          color: StudioColors.mutedInk.withValues(alpha: alpha),
-          borderRadius: BorderRadius.circular(5),
+          ),
         ),
       ),
     );

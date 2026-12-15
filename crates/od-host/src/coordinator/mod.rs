@@ -2213,6 +2213,7 @@ impl<S: Storage> Coordinator<S> {
                         dev.drive_modes.clear();
                         dev.calibrations.clear();
                         dev.gray4_code_map = None;
+                        dev.config_metadata = None;
                         dev.drive_pipe_unsupported = false;
                         dev.transfer_caps = state::DEFAULT_TRANSFER_CAPS;
                         dev.partial_state
@@ -2222,6 +2223,7 @@ impl<S: Storage> Coordinator<S> {
                     } else {
                         let mut next_tc =
                             config_transfer_caps.unwrap_or(state::DEFAULT_TRANSFER_CAPS);
+                        dev.config_metadata = parse_config_device_metadata(raw_config);
                         if let Some(caps) = capabilities {
                             dev.drive_caps = Some(*caps);
                             dev.drive_modes =
@@ -2644,4 +2646,160 @@ fn parse_gray4_code_map(raw_config: &[u8]) -> Option<[u8; 4]> {
         break;
     }
     None
+}
+
+fn decode_nul_trimmed_utf8(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let s = core::str::from_utf8(&bytes[..end]).ok()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_owned())
+    }
+}
+
+fn manufacturer_id_display_name(id: u16) -> Option<&'static str> {
+    use od_proto::generated::wire_constants::ManufacturerId;
+    match ManufacturerId::from_wire(u32::from(id))? {
+        ManufacturerId::Diy => Some("DIY"),
+        ManufacturerId::Seeed => Some("Seeed Studio"),
+        ManufacturerId::Waveshare => Some("Waveshare"),
+        ManufacturerId::Sol => Some("Sol"),
+        ManufacturerId::Opendisplay => Some("OpenDisplay"),
+        ManufacturerId::Soldered => Some("Soldered"),
+        ManufacturerId::GoodDisplay => Some("Good Display"),
+        ManufacturerId::Rockbase => Some("Rockbase"),
+        ManufacturerId::Paperlesspaper => Some("paperlesspaper"),
+    }
+}
+
+fn compute_diagonal_tenths_inch(width_mm: u16, height_mm: u16) -> u16 {
+    if width_mm == 0 || height_mm == 0 {
+        return 0;
+    }
+    let diag_mm_sq =
+        u64::from(width_mm) * u64::from(width_mm) + u64::from(height_mm) * u64::from(height_mm);
+    // Compute hundredths of an inch via integer sqrt, then round to nearest tenth.
+    let hundredths_sq = (diag_mm_sq.saturating_mul(1_000_000) + 32_258) / 64_516;
+    let hundredths = hundredths_sq.isqrt();
+    let tenths = (hundredths + 5) / 10;
+    u16::try_from(tenths).unwrap_or(u16::MAX)
+}
+
+pub(crate) fn parse_config_device_metadata(
+    raw_config: &[u8],
+) -> Option<types::ConfigDeviceMetadata> {
+    use od_proto::generated::tlv_schema::{DataExtendedRef, DisplayConfigRef, ManufacturerDataRef};
+
+    let Ok(env) = od_proto::config::FlexEnvelope::parse(raw_config) else {
+        return None;
+    };
+
+    let mut meta = types::ConfigDeviceMetadata::default();
+
+    for item in env.tlvs().iter_of::<DataExtendedRef<'_>>() {
+        let Ok((_, ext)) = item else { continue };
+        meta.manufacturer_name = decode_nul_trimmed_utf8(ext.manufacturer_name());
+        meta.model_name = decode_nul_trimmed_utf8(ext.model_name());
+        meta.friendly_name = decode_nul_trimmed_utf8(ext.friendly_name());
+        meta.device_location = decode_nul_trimmed_utf8(ext.device_location());
+        break;
+    }
+
+    if meta.manufacturer_name.is_none() {
+        for item in env.tlvs().iter_of::<ManufacturerDataRef<'_>>() {
+            let Ok((_, mfr)) = item else { continue };
+            if let Some(name) = manufacturer_id_display_name(mfr.manufacturer_id()) {
+                meta.manufacturer_name = Some(name.to_owned());
+            }
+            break;
+        }
+    }
+
+    let mut primary_dims: Option<(u16, u16)> = None;
+    let mut first_dims: Option<(u16, u16)> = None;
+    let mut display_count: u8 = 0;
+
+    for item in env.tlvs().iter_of::<DisplayConfigRef<'_>>() {
+        let Ok((_, display)) = item else { continue };
+        display_count = display_count.saturating_add(1);
+        let dims = (display.active_width_mm(), display.active_height_mm());
+        if first_dims.is_none() {
+            first_dims = Some(dims);
+        }
+        if display.instance_number() == 0 && primary_dims.is_none() {
+            primary_dims = Some(dims);
+        }
+    }
+
+    meta.display_count = display_count;
+    if let Some((w_mm, h_mm)) = primary_dims.or(first_dims) {
+        meta.active_width_mm = w_mm;
+        meta.active_height_mm = h_mm;
+        meta.screen_diagonal_tenths_inch = compute_diagonal_tenths_inch(w_mm, h_mm);
+    }
+
+    let has_any = meta.friendly_name.is_some()
+        || meta.model_name.is_some()
+        || meta.manufacturer_name.is_some()
+        || meta.device_location.is_some()
+        || meta.active_width_mm > 0
+        || meta.active_height_mm > 0
+        || meta.display_count > 0;
+    if has_any {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod metadata_tests {
+    use super::parse_config_device_metadata;
+    use od_proto::config::FlexBuilder;
+    use od_proto::generated::tlv_schema::{
+        DataExtended, DisplayConfig, ManufacturerData, SystemConfig,
+    };
+
+    #[test]
+    fn parse_config_device_metadata_extracts_names_mfr_diagonal_and_display_count() {
+        let mut buf = [0u8; 512];
+        let mut builder = FlexBuilder::new(&mut buf).expect("builder");
+        builder.push(&SystemConfig::zeroed()).expect("system");
+
+        let mut mfr = ManufacturerData::zeroed();
+        mfr.set_manufacturer_id(2); // Waveshare
+        builder.push(&mfr).expect("mfr");
+
+        let mut disp0 = DisplayConfig::zeroed();
+        disp0.set_instance_number(0);
+        disp0.set_active_width_mm(163);
+        disp0.set_active_height_mm(98);
+        builder.push(&disp0).expect("disp0");
+
+        let mut disp1 = DisplayConfig::zeroed();
+        disp1.set_instance_number(1);
+        builder.push(&disp1).expect("disp1");
+
+        let mut ext = DataExtended::zeroed();
+        let mut friendly = [0u8; 32];
+        friendly[..10].copy_from_slice(b"LivingTag\0");
+        ext.set_friendly_name(&friendly);
+        let mut loc = [0u8; 32];
+        loc[..4].copy_from_slice(b"Desk");
+        ext.set_device_location(&loc);
+        builder.push(&ext).expect("ext");
+
+        let raw = builder.finish().expect("finish");
+        let meta = parse_config_device_metadata(raw).expect("metadata");
+        assert_eq!(meta.friendly_name.as_deref(), Some("LivingTag"));
+        assert_eq!(meta.device_location.as_deref(), Some("Desk"));
+        assert_eq!(meta.manufacturer_name.as_deref(), Some("Waveshare"));
+        assert_eq!(meta.model_name, None);
+        assert_eq!(meta.active_width_mm, 163);
+        assert_eq!(meta.active_height_mm, 98);
+        assert_eq!(meta.screen_diagonal_tenths_inch, 75);
+        assert_eq!(meta.display_count, 2);
+    }
 }

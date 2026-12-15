@@ -10,10 +10,10 @@ use od_proto::identity::{FirmwareTarget, ManufacturerData};
 use super::driver::{DriverDeadlineKind, DriverStep};
 use super::types::{
     AuthRequestId, CalibrationSummary, CallerId, CallerPermissions, CompoundStep,
-    ConnectFailureKind, ConnectionGeneration, ConnectionHandle, ConnectionStateSnapshot,
-    CoordinatorEffect, DeviceId, DeviceSnapshot, DrainToken, DriveModeSummary, JobId, JobSpec,
-    JobStage, RouteId, RouteSelection, RouteSnapshot, StepResult, TerminalOutcome, TimeoutPhase,
-    WriteId,
+    ConfigDeviceMetadata, ConnectFailureKind, ConnectionGeneration, ConnectionHandle,
+    ConnectionStateSnapshot, CoordinatorEffect, DeviceId, DeviceSnapshot, DrainToken,
+    DriveModeSummary, JobId, JobSpec, JobStage, RouteId, RouteSelection, RouteSnapshot, StepResult,
+    TerminalOutcome, TimeoutPhase, WriteId,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -563,6 +563,7 @@ pub(crate) struct DeviceState {
     pub drive_modes: Vec<DriveModeSummary>,
     pub calibrations: Vec<CalibrationSummary>,
     pub gray4_code_map: Option<[u8; 4]>,
+    pub config_metadata: Option<ConfigDeviceMetadata>,
     pub supports_fast_refresh: Option<bool>,
     pub partial_state: PartialState,
     pub drive_pipe_unsupported: bool,
@@ -594,6 +595,7 @@ impl DeviceState {
             drive_modes: Vec::new(),
             calibrations: Vec::new(),
             gray4_code_map: None,
+            config_metadata: None,
             supports_fast_refresh: None,
             partial_state,
             drive_pipe_unsupported: false,
@@ -713,6 +715,7 @@ impl DeviceState {
             drive_modes: self.drive_modes.clone(),
             calibrations: self.calibrations.clone(),
             gray4_code_map: self.gray4_code_map,
+            config_metadata: self.config_metadata.clone(),
             partial_state: self.partial_state,
             needs_reconciliation: self.needs_config_reconciliation,
             needs_display_baseline: self.needs_display_baseline,

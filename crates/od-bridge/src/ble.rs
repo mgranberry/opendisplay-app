@@ -162,6 +162,14 @@ pub struct BleProbedTagConfig {
     pub color_scheme_wire: u8,
     pub has_calibration: bool,
     pub drive_modes: Vec<BleDriveMode>,
+    pub friendly_name: Option<String>,
+    pub model_name: Option<String>,
+    pub manufacturer_name: Option<String>,
+    pub device_location: Option<String>,
+    pub active_width_mm: u16,
+    pub active_height_mm: u16,
+    pub screen_diagonal_tenths_inch: u16,
+    pub display_count: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1537,6 +1545,7 @@ fn build_probed_tag_config(
             supported: m.passes == 1 && ColorScheme::from_display_config(m.color_scheme).is_some(),
         })
         .collect();
+    let meta = snap.config_metadata.as_ref();
     BleProbedTagConfig {
         device_key: device_key.to_owned(),
         config_read_ok,
@@ -1545,6 +1554,14 @@ fn build_probed_tag_config(
         color_scheme_wire: probed_scheme as u8,
         has_calibration: !snap.calibrations.is_empty(),
         drive_modes,
+        friendly_name: meta.and_then(|m| m.friendly_name.clone()),
+        model_name: meta.and_then(|m| m.model_name.clone()),
+        manufacturer_name: meta.and_then(|m| m.manufacturer_name.clone()),
+        device_location: meta.and_then(|m| m.device_location.clone()),
+        active_width_mm: meta.map_or(0, |m| m.active_width_mm),
+        active_height_mm: meta.map_or(0, |m| m.active_height_mm),
+        screen_diagonal_tenths_inch: meta.map_or(0, |m| m.screen_diagonal_tenths_inch),
+        display_count: meta.map_or(0, |m| m.display_count),
     }
 }
 

@@ -1005,8 +1005,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BleProbedTagConfig dco_decode_ble_probed_tag_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return BleProbedTagConfig(
       deviceKey: dco_decode_String(arr[0]),
       configReadOk: dco_decode_bool(arr[1]),
@@ -1015,6 +1015,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       colorSchemeWire: dco_decode_u_8(arr[4]),
       hasCalibration: dco_decode_bool(arr[5]),
       driveModes: dco_decode_list_ble_drive_mode(arr[6]),
+      friendlyName: dco_decode_opt_String(arr[7]),
+      modelName: dco_decode_opt_String(arr[8]),
+      manufacturerName: dco_decode_opt_String(arr[9]),
+      deviceLocation: dco_decode_opt_String(arr[10]),
+      activeWidthMm: dco_decode_u_16(arr[11]),
+      activeHeightMm: dco_decode_u_16(arr[12]),
+      screenDiagonalTenthsInch: dco_decode_u_16(arr[13]),
+      displayCount: dco_decode_u_8(arr[14]),
     );
   }
 
@@ -1637,6 +1645,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_colorSchemeWire = sse_decode_u_8(deserializer);
     var var_hasCalibration = sse_decode_bool(deserializer);
     var var_driveModes = sse_decode_list_ble_drive_mode(deserializer);
+    var var_friendlyName = sse_decode_opt_String(deserializer);
+    var var_modelName = sse_decode_opt_String(deserializer);
+    var var_manufacturerName = sse_decode_opt_String(deserializer);
+    var var_deviceLocation = sse_decode_opt_String(deserializer);
+    var var_activeWidthMm = sse_decode_u_16(deserializer);
+    var var_activeHeightMm = sse_decode_u_16(deserializer);
+    var var_screenDiagonalTenthsInch = sse_decode_u_16(deserializer);
+    var var_displayCount = sse_decode_u_8(deserializer);
     return BleProbedTagConfig(
       deviceKey: var_deviceKey,
       configReadOk: var_configReadOk,
@@ -1645,6 +1661,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       colorSchemeWire: var_colorSchemeWire,
       hasCalibration: var_hasCalibration,
       driveModes: var_driveModes,
+      friendlyName: var_friendlyName,
+      modelName: var_modelName,
+      manufacturerName: var_manufacturerName,
+      deviceLocation: var_deviceLocation,
+      activeWidthMm: var_activeWidthMm,
+      activeHeightMm: var_activeHeightMm,
+      screenDiagonalTenthsInch: var_screenDiagonalTenthsInch,
+      displayCount: var_displayCount,
     );
   }
 
@@ -2439,6 +2463,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_8(self.colorSchemeWire, serializer);
     sse_encode_bool(self.hasCalibration, serializer);
     sse_encode_list_ble_drive_mode(self.driveModes, serializer);
+    sse_encode_opt_String(self.friendlyName, serializer);
+    sse_encode_opt_String(self.modelName, serializer);
+    sse_encode_opt_String(self.manufacturerName, serializer);
+    sse_encode_opt_String(self.deviceLocation, serializer);
+    sse_encode_u_16(self.activeWidthMm, serializer);
+    sse_encode_u_16(self.activeHeightMm, serializer);
+    sse_encode_u_16(self.screenDiagonalTenthsInch, serializer);
+    sse_encode_u_8(self.displayCount, serializer);
   }
 
   @protected

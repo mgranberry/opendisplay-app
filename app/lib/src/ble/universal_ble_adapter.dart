@@ -406,6 +406,14 @@ class BleBridgeController extends ChangeNotifier {
             colorSchemeWire: ev.colorSchemeWire,
             hasCalibration: prev?.hasCalibration ?? false,
             driveModes: prev?.driveModes ?? const [],
+            friendlyName: prev?.friendlyName,
+            modelName: prev?.modelName,
+            manufacturerName: prev?.manufacturerName,
+            deviceLocation: prev?.deviceLocation,
+            activeWidthMm: prev?.activeWidthMm ?? 0,
+            activeHeightMm: prev?.activeHeightMm ?? 0,
+            screenDiagonalTenthsInch: prev?.screenDiagonalTenthsInch ?? 0,
+            displayCount: prev?.displayCount ?? 0,
           );
           _persistRememberedDevices();
         }
@@ -604,6 +612,15 @@ class BleBridgeController extends ChangeNotifier {
                 colorSchemeWire: (cfgJson['colorSchemeWire'] as num?)?.toInt() ?? 0,
                 hasCalibration: cfgJson['hasCalibration'] as bool? ?? false,
                 driveModes: List.unmodifiable(modes),
+                friendlyName: cfgJson['friendlyName'] as String?,
+                modelName: cfgJson['modelName'] as String?,
+                manufacturerName: cfgJson['manufacturerName'] as String?,
+                deviceLocation: cfgJson['deviceLocation'] as String?,
+                activeWidthMm: (cfgJson['activeWidthMm'] as num?)?.toInt() ?? 0,
+                activeHeightMm: (cfgJson['activeHeightMm'] as num?)?.toInt() ?? 0,
+                screenDiagonalTenthsInch:
+                    (cfgJson['screenDiagonalTenthsInch'] as num?)?.toInt() ?? 0,
+                displayCount: (cfgJson['displayCount'] as num?)?.toInt() ?? 0,
               );
             }
           }
@@ -644,6 +661,15 @@ class BleBridgeController extends ChangeNotifier {
                 'panelHeight': _tagConfigs[tag.deviceKey]!.panelHeight,
                 'colorSchemeWire': _tagConfigs[tag.deviceKey]!.colorSchemeWire,
                 'hasCalibration': _tagConfigs[tag.deviceKey]!.hasCalibration,
+                'friendlyName': _tagConfigs[tag.deviceKey]!.friendlyName,
+                'modelName': _tagConfigs[tag.deviceKey]!.modelName,
+                'manufacturerName': _tagConfigs[tag.deviceKey]!.manufacturerName,
+                'deviceLocation': _tagConfigs[tag.deviceKey]!.deviceLocation,
+                'activeWidthMm': _tagConfigs[tag.deviceKey]!.activeWidthMm,
+                'activeHeightMm': _tagConfigs[tag.deviceKey]!.activeHeightMm,
+                'screenDiagonalTenthsInch':
+                    _tagConfigs[tag.deviceKey]!.screenDiagonalTenthsInch,
+                'displayCount': _tagConfigs[tag.deviceKey]!.displayCount,
                 'driveModes': [
                   for (final m in _tagConfigs[tag.deviceKey]!.driveModes)
                     <String, dynamic>{
@@ -897,6 +923,7 @@ class BleBridgeController extends ChangeNotifier {
         final rustCached = frb.bleGetCachedTagConfig(deviceKey: tag.deviceKey);
         if (rustCached != null && rustCached.panelWidth > 0) {
           _tagConfigs[tag.deviceKey] = rustCached;
+          _persistRememberedDevices();
         } else {
           final prev = _tagConfigs[tag.deviceKey];
           _tagConfigs[tag.deviceKey] = frb_ble.BleProbedTagConfig(
@@ -907,7 +934,16 @@ class BleBridgeController extends ChangeNotifier {
             colorSchemeWire: report.colorSchemeWire,
             hasCalibration: prev?.hasCalibration ?? false,
             driveModes: prev?.driveModes ?? const [],
+            friendlyName: prev?.friendlyName,
+            modelName: prev?.modelName,
+            manufacturerName: prev?.manufacturerName,
+            deviceLocation: prev?.deviceLocation,
+            activeWidthMm: prev?.activeWidthMm ?? 0,
+            activeHeightMm: prev?.activeHeightMm ?? 0,
+            screenDiagonalTenthsInch: prev?.screenDiagonalTenthsInch ?? 0,
+            displayCount: prev?.displayCount ?? 0,
           );
+          _persistRememberedDevices();
         }
       }
       _lastError = report.error;

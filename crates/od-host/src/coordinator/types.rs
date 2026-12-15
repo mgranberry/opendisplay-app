@@ -731,6 +731,18 @@ pub struct CalibrationSummary {
     pub entries: Vec<CalibrationEntrySummary>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigDeviceMetadata {
+    pub friendly_name: Option<String>,
+    pub model_name: Option<String>,
+    pub manufacturer_name: Option<String>,
+    pub device_location: Option<String>,
+    pub active_width_mm: u16,
+    pub active_height_mm: u16,
+    pub screen_diagonal_tenths_inch: u16,
+    pub display_count: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceSnapshot {
     pub device_id: DeviceId,
@@ -745,6 +757,7 @@ pub struct DeviceSnapshot {
     pub drive_modes: Vec<DriveModeSummary>,
     pub calibrations: Vec<CalibrationSummary>,
     pub gray4_code_map: Option<[u8; 4]>,
+    pub config_metadata: Option<ConfigDeviceMetadata>,
     pub partial_state: PartialState,
     pub needs_reconciliation: bool,
     pub needs_display_baseline: bool,

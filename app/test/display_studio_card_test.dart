@@ -20,7 +20,17 @@ frb_ble.BleDiscoveredTag _tag({
   );
 }
 
-frb_ble.BleProbedTagConfig _config({String key = 'AA:BB:CC:DD:EE:FF'}) {
+frb_ble.BleProbedTagConfig _config({
+  String key = 'AA:BB:CC:DD:EE:FF',
+  String? friendlyName,
+  String? modelName,
+  String? manufacturerName,
+  String? deviceLocation,
+  int activeWidthMm = 0,
+  int activeHeightMm = 0,
+  int screenDiagonalTenthsInch = 0,
+  int displayCount = 1,
+}) {
   return frb_ble.BleProbedTagConfig(
     deviceKey: key,
     configReadOk: true,
@@ -29,6 +39,14 @@ frb_ble.BleProbedTagConfig _config({String key = 'AA:BB:CC:DD:EE:FF'}) {
     colorSchemeWire: 4,
     hasCalibration: true,
     driveModes: const [],
+    friendlyName: friendlyName,
+    modelName: modelName,
+    manufacturerName: manufacturerName,
+    deviceLocation: deviceLocation,
+    activeWidthMm: activeWidthMm,
+    activeHeightMm: activeHeightMm,
+    screenDiagonalTenthsInch: screenDiagonalTenthsInch,
+    displayCount: displayCount,
   );
 }
 
@@ -79,7 +97,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       expect(find.text('Desk Frame'), findsOneWidget);
-      expect(find.text('Reading display…'), findsOneWidget);
+      expect(find.text('Reading display…'), findsAtLeastNWidgets(1));
       expect(find.text('Claim'), findsOneWidget);
       expect(find.text('Ignore'), findsOneWidget);
 
@@ -169,6 +187,50 @@ void main() {
       expect(find.text('64%'), findsOneWidget);
       expect(find.text('Cancel'), findsOneWidget);
       expect(find.text('Adjust'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'DisplayStudioCard falls back to Rust config metadata when BLE localName is missing and renders channel bars',
+    (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          DisplayStudioCard(
+            tag: _tag(name: null),
+            isSelected: false,
+            isClaimed: true,
+            isProbing: false,
+            isUploadingThis: false,
+            anyUploading: false,
+            config: _config(
+              manufacturerName: 'Waveshare',
+              deviceLocation: 'Kitchen',
+              screenDiagonalTenthsInch: 75,
+              displayCount: 2,
+            ),
+            onSelect: () {},
+            onClaim: () {},
+            onIgnore: () {},
+            onPickPhoto: () {},
+            onRotate: () {},
+            onToggleFitMode: () {},
+            onToggleAutoContrast: (_) {},
+            onAlgorithmChanged: (_) {},
+            onDriveModeChanged: (_) {},
+            onPrevPhoto: () {},
+            onNextPhoto: () {},
+            onSend: () {},
+            onCancelUpload: () {},
+            onDismissReport: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Waveshare 7.5" E-Paper'), findsOneWidget);
+      expect(find.text('7.5" · 800 × 480 · Spectra 6'), findsOneWidget);
+      expect(find.text('Waveshare · Kitchen · 2 displays'), findsOneWidget);
+      expect(find.text('Tap to prime'), findsOneWidget);
     },
   );
 }

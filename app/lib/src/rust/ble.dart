@@ -264,6 +264,14 @@ class BleProbedTagConfig {
   final int colorSchemeWire;
   final bool hasCalibration;
   final List<BleDriveMode> driveModes;
+  final String? friendlyName;
+  final String? modelName;
+  final String? manufacturerName;
+  final String? deviceLocation;
+  final int activeWidthMm;
+  final int activeHeightMm;
+  final int screenDiagonalTenthsInch;
+  final int displayCount;
 
   const BleProbedTagConfig({
     required this.deviceKey,
@@ -273,6 +281,14 @@ class BleProbedTagConfig {
     required this.colorSchemeWire,
     required this.hasCalibration,
     required this.driveModes,
+    this.friendlyName,
+    this.modelName,
+    this.manufacturerName,
+    this.deviceLocation,
+    required this.activeWidthMm,
+    required this.activeHeightMm,
+    required this.screenDiagonalTenthsInch,
+    required this.displayCount,
   });
 
   @override
@@ -283,7 +299,15 @@ class BleProbedTagConfig {
       panelHeight.hashCode ^
       colorSchemeWire.hashCode ^
       hasCalibration.hashCode ^
-      driveModes.hashCode;
+      driveModes.hashCode ^
+      friendlyName.hashCode ^
+      modelName.hashCode ^
+      manufacturerName.hashCode ^
+      deviceLocation.hashCode ^
+      activeWidthMm.hashCode ^
+      activeHeightMm.hashCode ^
+      screenDiagonalTenthsInch.hashCode ^
+      displayCount.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -296,7 +320,15 @@ class BleProbedTagConfig {
           panelHeight == other.panelHeight &&
           colorSchemeWire == other.colorSchemeWire &&
           hasCalibration == other.hasCalibration &&
-          driveModes == other.driveModes;
+          driveModes == other.driveModes &&
+          friendlyName == other.friendlyName &&
+          modelName == other.modelName &&
+          manufacturerName == other.manufacturerName &&
+          deviceLocation == other.deviceLocation &&
+          activeWidthMm == other.activeWidthMm &&
+          activeHeightMm == other.activeHeightMm &&
+          screenDiagonalTenthsInch == other.screenDiagonalTenthsInch &&
+          displayCount == other.displayCount;
 }
 
 class BleProgressEvent {

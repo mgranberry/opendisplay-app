@@ -1006,6 +1006,14 @@ impl SseDecode for crate::ble::BleProbedTagConfig {
         let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
         let mut var_hasCalibration = <bool>::sse_decode(deserializer);
         let mut var_driveModes = <Vec<crate::ble::BleDriveMode>>::sse_decode(deserializer);
+        let mut var_friendlyName = <Option<String>>::sse_decode(deserializer);
+        let mut var_modelName = <Option<String>>::sse_decode(deserializer);
+        let mut var_manufacturerName = <Option<String>>::sse_decode(deserializer);
+        let mut var_deviceLocation = <Option<String>>::sse_decode(deserializer);
+        let mut var_activeWidthMm = <u16>::sse_decode(deserializer);
+        let mut var_activeHeightMm = <u16>::sse_decode(deserializer);
+        let mut var_screenDiagonalTenthsInch = <u16>::sse_decode(deserializer);
+        let mut var_displayCount = <u8>::sse_decode(deserializer);
         return crate::ble::BleProbedTagConfig {
             device_key: var_deviceKey,
             config_read_ok: var_configReadOk,
@@ -1014,6 +1022,14 @@ impl SseDecode for crate::ble::BleProbedTagConfig {
             color_scheme_wire: var_colorSchemeWire,
             has_calibration: var_hasCalibration,
             drive_modes: var_driveModes,
+            friendly_name: var_friendlyName,
+            model_name: var_modelName,
+            manufacturer_name: var_manufacturerName,
+            device_location: var_deviceLocation,
+            active_width_mm: var_activeWidthMm,
+            active_height_mm: var_activeHeightMm,
+            screen_diagonal_tenths_inch: var_screenDiagonalTenthsInch,
+            display_count: var_displayCount,
         };
     }
 }
@@ -1769,6 +1785,16 @@ impl flutter_rust_bridge::IntoDart for crate::ble::BleProbedTagConfig {
             self.color_scheme_wire.into_into_dart().into_dart(),
             self.has_calibration.into_into_dart().into_dart(),
             self.drive_modes.into_into_dart().into_dart(),
+            self.friendly_name.into_into_dart().into_dart(),
+            self.model_name.into_into_dart().into_dart(),
+            self.manufacturer_name.into_into_dart().into_dart(),
+            self.device_location.into_into_dart().into_dart(),
+            self.active_width_mm.into_into_dart().into_dart(),
+            self.active_height_mm.into_into_dart().into_dart(),
+            self.screen_diagonal_tenths_inch
+                .into_into_dart()
+                .into_dart(),
+            self.display_count.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2196,6 +2222,14 @@ impl SseEncode for crate::ble::BleProbedTagConfig {
         <u8>::sse_encode(self.color_scheme_wire, serializer);
         <bool>::sse_encode(self.has_calibration, serializer);
         <Vec<crate::ble::BleDriveMode>>::sse_encode(self.drive_modes, serializer);
+        <Option<String>>::sse_encode(self.friendly_name, serializer);
+        <Option<String>>::sse_encode(self.model_name, serializer);
+        <Option<String>>::sse_encode(self.manufacturer_name, serializer);
+        <Option<String>>::sse_encode(self.device_location, serializer);
+        <u16>::sse_encode(self.active_width_mm, serializer);
+        <u16>::sse_encode(self.active_height_mm, serializer);
+        <u16>::sse_encode(self.screen_diagonal_tenths_inch, serializer);
+        <u8>::sse_encode(self.display_count, serializer);
     }
 }
 
