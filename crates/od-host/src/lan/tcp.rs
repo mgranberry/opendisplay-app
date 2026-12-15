@@ -103,6 +103,12 @@ struct ActiveTcpLink {
     reader: Option<JoinHandle<()>>,
 }
 
+impl Drop for ActiveTcpLink {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
 /// Framed TCP [`AsyncTransport`] connecting to a `<host>:<port>` OpenDisplay endpoint.
 #[derive(Clone)]
 pub struct TcpTransport {

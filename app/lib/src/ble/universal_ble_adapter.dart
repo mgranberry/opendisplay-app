@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:universal_ble/universal_ble.dart' as uble;
 
@@ -10,6 +11,22 @@ import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
 import '../rust/lan.dart' as frb_lan;
 import 'remembered_device_store.dart';
+
+/// Validated LAN display endpoint (`host` non-empty, `port` in `1..65535`).
+class LanEndpoint {
+  final String host;
+  final int port;
+
+  const LanEndpoint._(this.host, this.port);
+
+  static LanEndpoint? tryParse(String rawHost, int port) {
+    final trimmed = rawHost.trim();
+    if (trimmed.isEmpty || port < 1 || port > 65535) {
+      return null;
+    }
+    return LanEndpoint._(trimmed, port);
+  }
+}
 
 /// Typed adapter states returned to `OD-43` and Studio UI callers.
 enum BleAdapterStatus {
@@ -304,7 +321,6 @@ class BleBridgeController extends ChangeNotifier {
   BigInt? _scanGeneration;
   List<frb_ble.BleDiscoveredTag> _tags = const [];
   final Map<String, frb_ble.BleDiscoveredTag> _rememberedTags = {};
-  final Map<String, ({String host, int port})> _lanEndpoints = {};
   final Set<String> _heardInCurrentScan = {};
   final List<DateTime> _recentScanStarts = [];
   final Set<String> _uncertainDeviceKeys = {};
@@ -314,6 +330,10 @@ class BleBridgeController extends ChangeNotifier {
   BigInt? _activeJobId;
   String? _activeUploadDeviceKey;
   bool _uploading = false;
+  static const MethodChannel _deviceStoreChannel = MethodChannel(
+    'org.opendisplay.studio/device_store',
+  );
+  final Map<String, LanEndpoint> _lanEndpoints = {};
   final Map<String, frb_ble.BleProbedTagConfig> _tagConfigs = {};
   final Set<String> _claimedDeviceKeys = {};
   final Set<String> _ignoredDeviceKeys = {};
@@ -321,6 +341,7 @@ class BleBridgeController extends ChangeNotifier {
   String? _probingDeviceKey;
   BigInt? _probingJobId;
   Future<void>? _probeFuture;
+  Future<void>? _loadRememberedFuture;
   frb_ble.BleSessionReport? _lastReport;
   frb_ble.BleProgressEvent? _latestProgress;
   String? _lastError;
@@ -350,8 +371,7 @@ class BleBridgeController extends ChangeNotifier {
   bool isClaimed(String deviceKey) => _claimedDeviceKeys.contains(deviceKey);
   bool isHeard(String deviceKey) => _heardInCurrentScan.contains(deviceKey);
   bool isLanDevice(String deviceKey) => _lanEndpoints.containsKey(deviceKey);
-  ({String host, int port})? lanEndpointFor(String deviceKey) =>
-      _lanEndpoints[deviceKey];
+  LanEndpoint? lanEndpointFor(String deviceKey) => _lanEndpoints[deviceKey];
   bool hasUncertainUpload(String deviceKey) =>
       _uncertainDeviceKeys.contains(deviceKey);
   void acknowledgeUncertainUpload(String deviceKey) {
@@ -438,26 +458,32 @@ class BleBridgeController extends ChangeNotifier {
       if (deviceKey != null && ev.panelWidth > 0 && ev.panelHeight > 0) {
         final rustCached = frb.bleGetCachedTagConfig(deviceKey: deviceKey);
         if (rustCached != null && rustCached.panelWidth > 0) {
-          _tagConfigs[deviceKey] = rustCached;
+          _tagConfigs[deviceKey] = _mergeCachedConfig(
+            _tagConfigs[deviceKey],
+            rustCached,
+          );
           _persistRememberedDevices();
         } else {
           final prev = _tagConfigs[deviceKey];
-          _tagConfigs[deviceKey] = frb_ble.BleProbedTagConfig(
-            deviceKey: deviceKey,
-            configReadOk: true,
-            panelWidth: ev.panelWidth,
-            panelHeight: ev.panelHeight,
-            colorSchemeWire: ev.colorSchemeWire,
-            hasCalibration: prev?.hasCalibration ?? false,
-            driveModes: prev?.driveModes ?? const [],
-            friendlyName: prev?.friendlyName,
-            modelName: prev?.modelName,
-            manufacturerName: prev?.manufacturerName,
-            deviceLocation: prev?.deviceLocation,
-            activeWidthMm: prev?.activeWidthMm ?? 0,
-            activeHeightMm: prev?.activeHeightMm ?? 0,
-            screenDiagonalTenthsInch: prev?.screenDiagonalTenthsInch ?? 0,
-            displayCount: prev?.displayCount ?? 0,
+          _tagConfigs[deviceKey] = _mergeCachedConfig(
+            prev,
+            frb_ble.BleProbedTagConfig(
+              deviceKey: deviceKey,
+              configReadOk: true,
+              panelWidth: ev.panelWidth,
+              panelHeight: ev.panelHeight,
+              colorSchemeWire: ev.colorSchemeWire,
+              hasCalibration: prev?.hasCalibration ?? false,
+              driveModes: prev?.driveModes ?? const [],
+              friendlyName: prev?.friendlyName,
+              modelName: prev?.modelName,
+              manufacturerName: prev?.manufacturerName,
+              deviceLocation: prev?.deviceLocation,
+              activeWidthMm: prev?.activeWidthMm ?? 0,
+              activeHeightMm: prev?.activeHeightMm ?? 0,
+              screenDiagonalTenthsInch: prev?.screenDiagonalTenthsInch ?? 0,
+              displayCount: prev?.displayCount ?? 0,
+            ),
           );
           _persistRememberedDevices();
         }
@@ -504,7 +530,7 @@ class BleBridgeController extends ChangeNotifier {
 
     final scanGen = frb.bleScanStart();
     _scanGeneration = scanGen;
-    _heardInCurrentScan.clear();
+    _heardInCurrentScan.removeWhere((k) => !isLanDevice(k));
     _tags = List.unmodifiable(_rememberedTags.values);
     _status = BleAdapterStatus.scanning;
     _lastError = null;
@@ -594,13 +620,71 @@ class BleBridgeController extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<void> loadRememberedDevices() async {
+  frb_ble.BleProbedTagConfig _mergeCachedConfig(
+    frb_ble.BleProbedTagConfig? prev,
+    frb_ble.BleProbedTagConfig next,
+  ) {
+    if (prev == null) return next;
+    final keepPrevScheme = !next.configReadOk && prev.configReadOk;
+    return frb_ble.BleProbedTagConfig(
+      deviceKey: next.deviceKey,
+      configReadOk: next.configReadOk || prev.configReadOk,
+      panelWidth: next.panelWidth > 0 ? next.panelWidth : prev.panelWidth,
+      panelHeight: next.panelHeight > 0 ? next.panelHeight : prev.panelHeight,
+      colorSchemeWire: keepPrevScheme
+          ? prev.colorSchemeWire
+          : next.colorSchemeWire,
+      hasCalibration: next.hasCalibration || prev.hasCalibration,
+      driveModes: next.driveModes.isNotEmpty ? next.driveModes : prev.driveModes,
+      friendlyName: (next.friendlyName?.isNotEmpty ?? false)
+          ? next.friendlyName
+          : prev.friendlyName,
+      modelName: (next.modelName?.isNotEmpty ?? false)
+          ? next.modelName
+          : prev.modelName,
+      manufacturerName: (next.manufacturerName?.isNotEmpty ?? false)
+          ? next.manufacturerName
+          : prev.manufacturerName,
+      deviceLocation: (next.deviceLocation?.isNotEmpty ?? false)
+          ? next.deviceLocation
+          : prev.deviceLocation,
+      activeWidthMm: next.activeWidthMm > 0
+          ? next.activeWidthMm
+          : prev.activeWidthMm,
+      activeHeightMm: next.activeHeightMm > 0
+          ? next.activeHeightMm
+          : prev.activeHeightMm,
+      screenDiagonalTenthsInch: next.screenDiagonalTenthsInch > 0
+          ? next.screenDiagonalTenthsInch
+          : prev.screenDiagonalTenthsInch,
+      displayCount: next.displayCount > 0
+          ? next.displayCount
+          : prev.displayCount,
+    );
+  }
+
+  /// Loads persisted claimed/unclaimed devices and their probed configs.
+  /// Single-flight: concurrent callers share the same in-flight future.
+  Future<void> loadRememberedDevices() {
+    if (_disposed || _rememberedLoaded) {
+      return _loadRememberedFuture ?? Future<void>.value();
+    }
+    return _loadRememberedFuture ??= _loadRememberedDevicesImpl().whenComplete(() {
+      _loadRememberedFuture = null;
+    });
+  }
+
+  Future<void> _loadRememberedDevicesImpl() async {
     if (_disposed || _rememberedLoaded) return;
-    _rememberedLoaded = true;
     final store = _store;
-    if (store == null) return;
+    if (store == null) {
+      _rememberedLoaded = true;
+      return;
+    }
     final raw = await store.loadJson();
-    if (_disposed || raw == null || raw.isEmpty) return;
+    if (_disposed) return;
+    _rememberedLoaded = true;
+    if (raw == null || raw.isEmpty) return;
 
     try {
       final decoded = jsonDecode(raw);
@@ -644,8 +728,11 @@ class BleBridgeController extends ChangeNotifier {
           );
           final lanHost = item['lanHost'] as String?;
           final lanPort = (item['lanPort'] as num?)?.toInt();
-          if (lanHost != null && lanHost.isNotEmpty && lanPort != null && lanPort > 0) {
-            _lanEndpoints[key] = (host: lanHost, port: lanPort);
+          if (lanHost != null && lanPort != null) {
+            final endpoint = LanEndpoint.tryParse(lanHost, lanPort);
+            if (endpoint != null) {
+              _lanEndpoints[key] = endpoint;
+            }
           }
           final cfgJson = item['config'];
           if (cfgJson is Map<String, dynamic> && !_tagConfigs.containsKey(key)) {
@@ -865,7 +952,7 @@ class BleBridgeController extends ChangeNotifier {
           : await frb.bleProbeTag(jobId: jobId, deviceKey: deviceKey);
       if (_disposed) return null;
       if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
-        _tagConfigs[deviceKey] = cfg;
+        _tagConfigs[deviceKey] = _mergeCachedConfig(_tagConfigs[deviceKey], cfg);
         _persistRememberedDevices();
       }
       return cfg;
@@ -894,12 +981,22 @@ class BleBridgeController extends ChangeNotifier {
     if (_disposed) return;
     await loadRememberedDevices();
     if (_disposed) return;
+    var lockAcquired = false;
     try {
+      try {
+        lockAcquired =
+            await _deviceStoreChannel.invokeMethod<bool>(
+              'acquireMulticastLock',
+            ) ??
+            false;
+      } catch (_) {}
       await bind();
       final found = await frb.lanDiscoverTags(timeoutMs: BigInt.from(timeoutMs));
       if (_disposed) return;
       for (final item in found) {
-        _lanEndpoints[item.deviceKey] = (host: item.host, port: item.port);
+        final endpoint = LanEndpoint.tryParse(item.host, item.port);
+        if (endpoint == null) continue;
+        _lanEndpoints[item.deviceKey] = endpoint;
         final tag = frb_ble.BleDiscoveredTag(
           deviceKey: item.deviceKey,
           scanGeneration: BigInt.zero,
@@ -925,25 +1022,32 @@ class BleBridgeController extends ChangeNotifier {
       }
     } catch (_) {
       // mDNS discovery is best-effort alongside BLE.
+    } finally {
+      if (lockAcquired) {
+        try {
+          await _deviceStoreChannel.invokeMethod<void>('releaseMulticastLock');
+        } catch (_) {}
+      }
     }
   }
 
-  void addLanEndpoint({
+  /// Adds or updates a manual LAN endpoint and returns `false` if invalid.
+  bool addLanEndpoint({
     required String host,
     int port = 2446,
     String? name,
   }) {
-    if (_disposed) return;
-    final cleanHost = host.trim();
-    if (cleanHost.isEmpty || port <= 0) return;
-    final key = 'lan:$cleanHost:$port';
-    _lanEndpoints[key] = (host: cleanHost, port: port);
+    if (_disposed) return false;
+    final endpoint = LanEndpoint.tryParse(host, port);
+    if (endpoint == null) return false;
+    final key = 'lan:${endpoint.host}:${endpoint.port}';
+    _lanEndpoints[key] = endpoint;
     final tag = frb_ble.BleDiscoveredTag(
       deviceKey: key,
       scanGeneration: BigInt.zero,
       localName: (name != null && name.trim().isNotEmpty)
           ? name.trim()
-          : '$cleanHost:$port',
+          : '${endpoint.host}:${endpoint.port}',
       rssi: null,
       hasMsd: false,
     );
@@ -959,6 +1063,7 @@ class BleBridgeController extends ChangeNotifier {
     if (!_uploading) {
       unawaited(probeTagByKey(key, force: true));
     }
+    return true;
   }
 
   Future<void> discoverAndPrefetchConfigs({
@@ -971,17 +1076,19 @@ class BleBridgeController extends ChangeNotifier {
     final lanFuture = discoverLanTags();
     await startScan(requestPermissions: requestPermissions);
     if (_disposed) return;
+    final myScanGen = _scanGeneration;
 
     if (_status == BleAdapterStatus.scanning) {
       await Future<void>.delayed(scanDuration);
-      if (_disposed) return;
+      if (_disposed || _scanGeneration != myScanGen) return;
       await stopScan();
     }
     await lanFuture;
+    if (_disposed || _scanGeneration != myScanGen) return;
 
     final keys = visibleTags.map((t) => t.deviceKey).toList(growable: false);
     for (final key in keys) {
-      if (_disposed || _uploading) break;
+      if (_disposed || _uploading || _scanGeneration != myScanGen) break;
       if (_ignoredDeviceKeys.contains(key)) continue;
       if (!_heardInCurrentScan.contains(key)) continue;
       if (_tagConfigs[key] != null) continue;
@@ -1003,6 +1110,11 @@ class BleBridgeController extends ChangeNotifier {
     }
   }
 
+  /// FFI buffer-lifetime contract:
+  /// `encodedImage` (`Uint8List`) is copied synchronously across the FRB
+  /// boundary into an owned Rust `Vec<u8>` when `bleRunUploadSession` or
+  /// `lanRunUploadSession` is invoked, so caller mutations to the Dart list
+  /// after the call starts do not alias native memory.
   Future<frb_ble.BleSessionReport?> sendTestPattern({
     String refreshMode = 'full',
     String algorithm = 'burkes',
@@ -1105,26 +1217,32 @@ class BleBridgeController extends ChangeNotifier {
       if (report.panelWidth > 0 && report.panelHeight > 0) {
         final rustCached = frb.bleGetCachedTagConfig(deviceKey: tag.deviceKey);
         if (rustCached != null && rustCached.panelWidth > 0) {
-          _tagConfigs[tag.deviceKey] = rustCached;
+          _tagConfigs[tag.deviceKey] = _mergeCachedConfig(
+            _tagConfigs[tag.deviceKey],
+            rustCached,
+          );
           _persistRememberedDevices();
         } else {
           final prev = _tagConfigs[tag.deviceKey];
-          _tagConfigs[tag.deviceKey] = frb_ble.BleProbedTagConfig(
-            deviceKey: tag.deviceKey,
-            configReadOk: report.configReadOk,
-            panelWidth: report.panelWidth,
-            panelHeight: report.panelHeight,
-            colorSchemeWire: report.colorSchemeWire,
-            hasCalibration: prev?.hasCalibration ?? false,
-            driveModes: prev?.driveModes ?? const [],
-            friendlyName: prev?.friendlyName,
-            modelName: prev?.modelName,
-            manufacturerName: prev?.manufacturerName,
-            deviceLocation: prev?.deviceLocation,
-            activeWidthMm: prev?.activeWidthMm ?? 0,
-            activeHeightMm: prev?.activeHeightMm ?? 0,
-            screenDiagonalTenthsInch: prev?.screenDiagonalTenthsInch ?? 0,
-            displayCount: prev?.displayCount ?? 0,
+          _tagConfigs[tag.deviceKey] = _mergeCachedConfig(
+            prev,
+            frb_ble.BleProbedTagConfig(
+              deviceKey: tag.deviceKey,
+              configReadOk: report.configReadOk,
+              panelWidth: report.panelWidth,
+              panelHeight: report.panelHeight,
+              colorSchemeWire: report.colorSchemeWire,
+              hasCalibration: prev?.hasCalibration ?? false,
+              driveModes: prev?.driveModes ?? const [],
+              friendlyName: prev?.friendlyName,
+              modelName: prev?.modelName,
+              manufacturerName: prev?.manufacturerName,
+              deviceLocation: prev?.deviceLocation,
+              activeWidthMm: prev?.activeWidthMm ?? 0,
+              activeHeightMm: prev?.activeHeightMm ?? 0,
+              screenDiagonalTenthsInch: prev?.screenDiagonalTenthsInch ?? 0,
+              displayCount: prev?.displayCount ?? 0,
+            ),
           );
           _persistRememberedDevices();
         }
@@ -1161,7 +1279,7 @@ class BleBridgeController extends ChangeNotifier {
 
   Future<void> retireAll(
     String reason, {
-    BleAdapterStatus newStatus = BleAdapterStatus.ready,
+    BleAdapterStatus? newStatus = BleAdapterStatus.ready,
   }) async {
     _lifecycleEpoch += 1;
     await stopScan();
@@ -1177,7 +1295,9 @@ class BleBridgeController extends ChangeNotifier {
       frb.bleRetireAll(reason: reason);
     }
     if (!_disposed) {
-      _status = newStatus;
+      if (newStatus != null) {
+        _status = newStatus;
+      }
       _safeNotify();
     }
   }
@@ -1372,6 +1492,10 @@ class BleBridgeController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    final activeId = _activeJobId;
+    if (activeId != null && _bound) {
+      frb.cancelUpload(jobId: activeId);
+    }
     final probeId = _probingJobId;
     if (probeId != null && _bound) {
       frb.cancelUpload(jobId: probeId);
@@ -1382,7 +1506,7 @@ class BleBridgeController extends ChangeNotifier {
     _cmdSub = null;
     unawaited(_progressSub?.cancel());
     _progressSub = null;
-    unawaited(retireAll('controller_disposed'));
+    unawaited(retireAll('controller_disposed', newStatus: null));
     super.dispose();
   }
 }

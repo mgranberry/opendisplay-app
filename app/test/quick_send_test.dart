@@ -14,6 +14,7 @@ import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/widgets/display_studio_card.dart';
 
 String? _locateDebugBridgeLib() {
   for (final path in [
@@ -386,4 +387,152 @@ void main() {
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
         : false,
   );
+
+  test('LanEndpoint.tryParse enforces non-empty host and 1..65535 port', () {
+    expect(LanEndpoint.tryParse('', 2446), isNull);
+    expect(LanEndpoint.tryParse('   ', 2446), isNull);
+    expect(LanEndpoint.tryParse('192.168.1.50', 0), isNull);
+    expect(LanEndpoint.tryParse('192.168.1.50', 65536), isNull);
+    final ok = LanEndpoint.tryParse(' 192.168.1.50 ', 2446);
+    expect(ok, isNotNull);
+    expect(ok!.host, '192.168.1.50');
+    expect(ok.port, 2446);
+  });
+
+  test(
+    'loadRememberedDevices is single-flight and retireAll(newStatus: null) preserves permissionDenied',
+    () async {
+      var loadCalls = 0;
+      final delayedStore = _SlowMemoryStore(
+        onLoad: () {
+          loadCalls += 1;
+        },
+      );
+      final driver = _FakeBleDriver()
+        ..nextStatus = BleAdapterStatus.permissionDenied;
+      final controller = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath!),
+        store: delayedStore,
+      );
+
+      await Future.wait([
+        controller.loadRememberedDevices(),
+        controller.loadRememberedDevices(),
+      ]);
+      expect(loadCalls, 1);
+
+      expect(await controller.startScan(), BleAdapterStatus.permissionDenied);
+      await controller.retireAll('engine_detached', newStatus: null);
+      expect(controller.status, BleAdapterStatus.permissionDenied);
+
+      controller.dispose();
+      await driver.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  testWidgets(
+    'DisplayStudioCard shows explicit uncertain report copy and Acknowledge button',
+    (tester) async {
+      var dismissed = false;
+      final tag = frb_ble.BleDiscoveredTag(
+        deviceKey: 'ble:AA:BB:CC:DD:EE:FF',
+        scanGeneration: BigInt.one,
+        localName: 'Studio Tag',
+        rssi: -50,
+        hasMsd: false,
+      );
+      final report = frb_ble.BleSessionReport(
+        jobId: BigInt.from(7),
+        connectionId: BigInt.one,
+        deviceKey: tag.deviceKey,
+        simulated: true,
+        maxWriteValue: 244,
+        maxWriteNrValue: 244,
+        configReadOk: true,
+        panelWidth: 800,
+        panelHeight: 480,
+        colorSchemeWire: 0,
+        compressedUpload: false,
+        outcome: 'uncertain',
+        writes: BigInt.zero,
+        retransmissions: BigInt.zero,
+        rawBytes: BigInt.zero,
+        encodedBytes: BigInt.zero,
+        transferUs: BigInt.zero,
+        refreshUs: BigInt.zero,
+        e2EUs: BigInt.zero,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: DisplayStudioCard(
+                tag: tag,
+                isSelected: true,
+                isClaimed: true,
+                isProbing: false,
+                isUploadingThis: false,
+                anyUploading: false,
+                hasPrimedPhoto: false,
+                previewLoading: false,
+                photoCount: 0,
+                selectedPhotoIndex: 0,
+                rotationDeg: 0,
+                fitMode: 'cover',
+                autoContrast: false,
+                algorithm: 'burkes',
+                activeColorSchemeWire: 0,
+                report: report,
+                onSelect: () {},
+                onClaim: () {},
+                onIgnore: () {},
+                onPickPhoto: () {},
+                onRotate: () {},
+                onToggleFitMode: () {},
+                onToggleAutoContrast: (_) {},
+                onAlgorithmChanged: (_) {},
+                onDriveModeChanged: (_) {},
+                onPrevPhoto: () {},
+                onNextPhoto: () {},
+                onSend: () {},
+                onCancelUpload: () {},
+                onDismissReport: () => dismissed = true,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(
+        find.text('Display state uncertain — verify screen before resending'),
+        findsOneWidget,
+      );
+      expect(find.text('Acknowledge'), findsOneWidget);
+      await tester.tap(find.text('Acknowledge'));
+      await tester.pump();
+      expect(dismissed, isTrue);
+    },
+  );
+}
+
+class _SlowMemoryStore implements RememberedDeviceStore {
+  _SlowMemoryStore({required this.onLoad});
+
+  final VoidCallback onLoad;
+
+  @override
+  Future<String?> loadJson() async {
+    onLoad();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    return null;
+  }
+
+  @override
+  Future<void> saveJson(String json) async {}
 }

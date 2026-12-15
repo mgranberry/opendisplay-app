@@ -46,6 +46,7 @@ class DisplayStudioCard extends StatefulWidget {
     required this.onClaim,
     required this.onIgnore,
     required this.onPickPhoto,
+    this.onPickMultiple,
     required this.onRotate,
     required this.onToggleFitMode,
     required this.onToggleAutoContrast,
@@ -87,6 +88,7 @@ class DisplayStudioCard extends StatefulWidget {
   final VoidCallback onClaim;
   final VoidCallback onIgnore;
   final VoidCallback onPickPhoto;
+  final VoidCallback? onPickMultiple;
   final VoidCallback onRotate;
   final VoidCallback onToggleFitMode;
   final ValueChanged<bool> onToggleAutoContrast;
@@ -753,47 +755,52 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
 
   Widget _buildReportStage(frb_ble.BleSessionReport report) {
     final ok = report.outcome == 'completed';
+    final uncertain = report.outcome == 'uncertain';
+    final tone = ok
+        ? StudioColors.sageSuccess
+        : (uncertain ? Colors.amber.shade800 : StudioColors.crimsonAccent);
+    final icon = ok
+        ? Icons.check_circle_rounded
+        : (uncertain ? Icons.warning_amber_rounded : Icons.error_outline_rounded);
+    final message = ok
+        ? 'Sent to ${widget.tag.localName ?? "display"}'
+        : (uncertain
+              ? 'Display state uncertain — verify screen before resending'
+              : (report.error ?? 'Transfer did not complete'));
+    final actionLabel = ok ? 'Done' : (uncertain ? 'Acknowledge' : 'Dismiss');
     return Padding(
       key: const ValueKey('report_stage'),
       padding: const EdgeInsets.only(top: 14),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         decoration: BoxDecoration(
-          color: ok
-              ? StudioColors.sageSuccess.withValues(alpha: 0.1)
-              : StudioColors.crimsonAccent.withValues(alpha: 0.08),
+          color: tone.withValues(alpha: ok ? 0.1 : 0.08),
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
-            color: ok
-                ? StudioColors.sageSuccess.withValues(alpha: 0.35)
-                : StudioColors.crimsonAccent.withValues(alpha: 0.35),
+            color: tone.withValues(alpha: 0.35),
           ),
         ),
         child: Row(
           children: [
             Icon(
-              ok ? Icons.check_circle_rounded : Icons.error_outline_rounded,
-              color: ok ? StudioColors.sageSuccess : StudioColors.crimsonAccent,
+              icon,
+              color: tone,
               size: 20,
             ),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                ok
-                    ? 'Sent to ${widget.tag.localName ?? "display"}'
-                    : (report.error ?? 'Transfer did not complete'),
+                message,
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
-                  color: ok
-                      ? StudioColors.sageSuccess
-                      : StudioColors.crimsonAccent,
+                  color: tone,
                 ),
               ),
             ),
             TextButton(
               onPressed: widget.onDismissReport,
-              child: Text(ok ? 'Done' : 'Dismiss'),
+              child: Text(actionLabel),
             ),
           ],
         ),
@@ -1006,6 +1013,12 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                 label: Text(widget.hasPrimedPhoto ? 'Change Photo' : 'Choose Photo'),
                 onPressed: widget.onPickPhoto,
               ),
+              if (widget.onPickMultiple != null)
+                ActionChip(
+                  avatar: const Icon(Icons.collections_outlined, size: 16),
+                  label: const Text('Pick Multiple'),
+                  onPressed: widget.onPickMultiple,
+                ),
               if (widget.hasPrimedPhoto) ...[
                 ActionChip(
                   avatar: const Icon(Icons.rotate_right, size: 16),

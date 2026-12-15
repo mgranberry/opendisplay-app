@@ -48,15 +48,19 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent?.action == QuickSendTileService.ACTION_QUICK_SEND) {
-            pendingQuickSend = true
-        }
-        extractSharedUris(intent)?.let { (source, uris) ->
-            pendingInitialBatch = mapOf(
-                "source" to source,
-                "retention" to "transient",
-                "uris" to uris,
-            )
+        if (savedInstanceState == null) {
+            if (intent?.action == QuickSendTileService.ACTION_QUICK_SEND) {
+                pendingQuickSend = true
+                intent?.action = Intent.ACTION_MAIN
+            }
+            extractSharedUris(intent)?.let { (source, uris) ->
+                pendingInitialBatch = mapOf(
+                    "source" to source,
+                    "retention" to "transient",
+                    "uris" to uris,
+                )
+                intent?.action = Intent.ACTION_MAIN
+            }
         }
     }
 
@@ -70,8 +74,10 @@ class MainActivity : FlutterActivity() {
             } else {
                 pendingQuickSend = true
             }
+            intent.action = Intent.ACTION_MAIN
         }
         extractSharedUris(intent)?.let { (source, uris) ->
+            intent.action = Intent.ACTION_MAIN
             materializeBatchAsync(source, "transient", uris) { batch ->
                 val sink = eventSink
                 if (sink != null) {
@@ -149,6 +155,13 @@ class MainActivity : FlutterActivity() {
                         prefs.edit().putString(DEVICE_STORE_KEY, json).apply()
                         result.success(true)
                     }
+                    "acquireMulticastLock" -> {
+                        result.success(acquireMulticastLock())
+                    }
+                    "releaseMulticastLock" -> {
+                        releaseMulticastLock()
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -157,6 +170,10 @@ class MainActivity : FlutterActivity() {
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     quickSendEventSink = events
+                    if (pendingQuickSend && events != null) {
+                        pendingQuickSend = false
+                        events.success(true)
+                    }
                 }
 
                 override fun onCancel(arguments: Any?) {
@@ -309,14 +326,16 @@ class MainActivity : FlutterActivity() {
     ) {
         ioExecutor.execute {
             val baseDir = if (retention == "playlist") {
-                File(filesDir, "od_playlists")
+                File(filesDir, "od_playlists").apply { mkdirs() }
             } else {
-                File(cacheDir, "od_intake")
-            }
-            if (!baseDir.exists()) {
-                baseDir.mkdirs()
-            } else if (retention != "playlist") {
-                baseDir.listFiles()?.forEach { it.deleteRecursively() }
+                val root = File(cacheDir, "od_intake").apply { mkdirs() }
+                val cutoff = System.currentTimeMillis() - 60_000L
+                root.listFiles()?.forEach { child ->
+                    if (child.lastModified() < cutoff) {
+                        child.deleteRecursively()
+                    }
+                }
+                File(root, UUID.randomUUID().toString()).apply { mkdirs() }
             }
 
             val items = ArrayList<Map<String, Any?>>(uris.size)
@@ -328,7 +347,11 @@ class MainActivity : FlutterActivity() {
                 "retention" to retention,
                 "items" to items,
             )
-            mainHandler.post { onDone(payload) }
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) {
+                    onDone(payload)
+                }
+            }
         }
     }
 
@@ -458,7 +481,38 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
+
+    private fun acquireMulticastLock(): Boolean {
+        return try {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as? android.net.wifi.WifiManager
+                ?: return false
+            val lock = multicastLock ?: wm.createMulticastLock("od_mdns_discovery").also {
+                it.setReferenceCounted(false)
+                multicastLock = it
+            }
+            if (!lock.isHeld) {
+                lock.acquire()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        try {
+            multicastLock?.let { lock ->
+                if (lock.isHeld) {
+                    lock.release()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onDestroy() {
+        releaseMulticastLock()
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

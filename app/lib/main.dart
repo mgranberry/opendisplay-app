@@ -99,6 +99,106 @@ class _LastSentPreview {
   final String? paletteId;
 }
 
+enum _QuickSendAdmission {
+  admit,
+  busy,
+  noDevice,
+  uncertainUpload,
+  permissionDenied,
+}
+
+class _AddLanDisplayDialog extends StatefulWidget {
+  const _AddLanDisplayDialog();
+
+  @override
+  State<_AddLanDisplayDialog> createState() => _AddLanDisplayDialogState();
+}
+
+class _AddLanDisplayDialogState extends State<_AddLanDisplayDialog> {
+  final _hostCtrl = TextEditingController();
+  final _portCtrl = TextEditingController(text: '2446');
+  final _nameCtrl = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _hostCtrl.dispose();
+    _portCtrl.dispose();
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final port = int.tryParse(_portCtrl.text.trim()) ?? -1;
+    final endpoint = LanEndpoint.tryParse(_hostCtrl.text, port);
+    if (endpoint == null) {
+      setState(() {
+        _errorText = 'Enter a host and port between 1 and 65535';
+      });
+      return;
+    }
+    final name = _nameCtrl.text.trim();
+    Navigator.of(context).pop((
+      host: endpoint.host,
+      port: endpoint.port,
+      name: name.isEmpty ? null : name,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Add LAN Display'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _hostCtrl,
+            decoration: const InputDecoration(
+              labelText: 'Host or IP address',
+              hintText: '192.168.1.50',
+            ),
+            autofocus: true,
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _portCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'TCP Port'),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _nameCtrl,
+            decoration: const InputDecoration(
+              labelText: 'Display name (optional)',
+            ),
+          ),
+          if (_errorText != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _errorText!,
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.error,
+                fontSize: 12,
+              ),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('Add'),
+        ),
+      ],
+    );
+  }
+}
+
 class _StudioShellPageState extends State<StudioShellPage>
     with WidgetsBindingObserver {
   late final StudioUploadController _controller;
@@ -156,7 +256,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (_quickSend != null) {
       _quickSendSub = _quickSend!.quickSendEvents.listen((_) {
         if (mounted) _handleQuickSendTrigger();
-      });
+      }, onError: (_) {});
       unawaited(_checkPendingQuickSend());
     }
     final autoDiscover =
@@ -173,6 +273,8 @@ class _StudioShellPageState extends State<StudioShellPage>
       if (_ble.isScanning) {
         unawaited(_ble.stopScan());
       }
+    } else if (state == AppLifecycleState.detached) {
+      unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
       unawaited(_checkPendingQuickSend());
       _syncQuickSendTile();
@@ -213,29 +315,50 @@ class _StudioShellPageState extends State<StudioShellPage>
     unawaited(driver.updateTileState(targetName: targetName, state: state));
   }
 
-  Future<void> _handleQuickSendTrigger() async {
-    if (_ble.isUploading) {
-      _showSnack('Transfer already in progress');
-      return;
-    }
-    final selected = _ble.selectedTag;
-    if (selected == null) {
-      _showSnack('No display selected — scan or choose a display first');
-      setState(() => _destination = StudioDestination.studio);
-      unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: true));
-      return;
-    }
+  _QuickSendAdmission _checkQuickSendAdmission(frb_ble.BleDiscoveredTag? selected) {
+    if (_ble.isUploading) return _QuickSendAdmission.busy;
+    if (selected == null) return _QuickSendAdmission.noDevice;
     if (_ble.hasUncertainUpload(selected.deviceKey)) {
-      _showSnack(
-        'Previous send may have completed — confirm in Studio before resending',
-      );
-      setState(() => _destination = StudioDestination.studio);
-      return;
+      return _QuickSendAdmission.uncertainUpload;
     }
     if (!_ble.isLanDevice(selected.deviceKey) &&
         _ble.status == BleAdapterStatus.permissionDenied) {
-      _showSnack('Bluetooth permission required for Quick Send');
-      setState(() => _destination = StudioDestination.studio);
+      return _QuickSendAdmission.permissionDenied;
+    }
+    return _QuickSendAdmission.admit;
+  }
+
+  void _reportQuickSendRejection(_QuickSendAdmission admission) {
+    switch (admission) {
+      case _QuickSendAdmission.admit:
+        break;
+      case _QuickSendAdmission.busy:
+        _showSnack('Transfer already in progress');
+        break;
+      case _QuickSendAdmission.noDevice:
+        _showSnack('No display selected — scan or choose a display first');
+        setState(() => _destination = StudioDestination.studio);
+        unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: true));
+        break;
+      case _QuickSendAdmission.uncertainUpload:
+        _showSnack(
+          'Previous send may have completed — confirm in Studio before resending',
+        );
+        setState(() => _destination = StudioDestination.studio);
+        break;
+      case _QuickSendAdmission.permissionDenied:
+        _showSnack('Bluetooth permission required for Quick Send');
+        setState(() => _destination = StudioDestination.studio);
+        break;
+    }
+  }
+
+  Future<void> _handleQuickSendTrigger() async {
+    await _ble.loadRememberedDevices();
+    if (!mounted) return;
+    final initialAdmission = _checkQuickSendAdmission(_ble.selectedTag);
+    if (initialAdmission != _QuickSendAdmission.admit) {
+      _reportQuickSendRejection(initialAdmission);
       return;
     }
     if (_intake.selectedBytes != null) {
@@ -243,11 +366,17 @@ class _StudioShellPageState extends State<StudioShellPage>
     } else {
       final prevGen = _intake.previewGeneration;
       await _intake.pickSingle();
-      if (mounted &&
-          _intake.selectedBytes != null &&
-          _intake.previewGeneration != prevGen) {
-        unawaited(_sendToSelectedTag(trigger: 'quick_send'));
+      if (!mounted ||
+          _intake.selectedBytes == null ||
+          _intake.previewGeneration == prevGen) {
+        return;
       }
+      final postPickAdmission = _checkQuickSendAdmission(_ble.selectedTag);
+      if (postPickAdmission != _QuickSendAdmission.admit) {
+        _reportQuickSendRejection(postPickAdmission);
+        return;
+      }
+      unawaited(_sendToSelectedTag(trigger: 'quick_send'));
     }
   }
 
@@ -559,6 +688,12 @@ class _StudioShellPageState extends State<StudioShellPage>
         }
         unawaited(_intake.pickSingle());
       },
+      onPickMultiple: () {
+        if (!isSelected) {
+          _ble.selectTag(tag);
+        }
+        unawaited(_intake.pickMultiple());
+      },
       onRotate: () => unawaited(_intake.rotateClockwise()),
       onToggleFitMode: () => unawaited(
         _intake.setFitMode(_intake.fitMode == 'cover' ? 'contain' : 'cover'),
@@ -608,6 +743,9 @@ class _StudioShellPageState extends State<StudioShellPage>
       onCancelUpload: () => unawaited(_ble.cancelUpload()),
       onDismissReport: () {
         if (report != null) {
+          if (report.outcome == 'uncertain') {
+            _ble.acknowledgeUncertainUpload(report.deviceKey);
+          }
           setState(() => _dismissedReportJobId = report.jobId);
         }
       },
@@ -777,61 +915,16 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   Future<void> _showAddLanDialog() async {
-    final hostCtrl = TextEditingController();
-    final portCtrl = TextEditingController(text: '2446');
-    final nameCtrl = TextEditingController();
-    final result = await showDialog<bool>(
+    final added = await showDialog<({String host, int port, String? name})>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Add LAN Display'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: hostCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Host or IP address',
-                hintText: '192.168.1.50',
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: portCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'TCP Port'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Display name (optional)',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Add'),
-          ),
-        ],
-      ),
+      builder: (_) => const _AddLanDisplayDialog(),
     );
-    if (result == true && hostCtrl.text.trim().isNotEmpty) {
-      final port = int.tryParse(portCtrl.text.trim()) ?? 2446;
-      _ble.addLanEndpoint(
-        host: hostCtrl.text.trim(),
-        port: port,
-        name: nameCtrl.text,
-      );
-    }
-    hostCtrl.dispose();
-    portCtrl.dispose();
-    nameCtrl.dispose();
+    if (!mounted || added == null) return;
+    _ble.addLanEndpoint(
+      host: added.host,
+      port: added.port,
+      name: added.name,
+    );
   }
 
   Widget _buildStudioView() {

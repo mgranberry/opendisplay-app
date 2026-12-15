@@ -336,10 +336,29 @@ pub(crate) struct BridgeHub {
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
     metrics: TransportMetrics,
-    start_instant: Option<Instant>,
+    pub(crate) start_instant: Option<Instant>,
 }
 
 impl BridgeHub {
+    pub(crate) fn reset_wire_payload_for_start(&mut self) {
+        self.wire_payload_bytes_sent = 0;
+    }
+
+    /// Emits a terminal progress event (`"completed"`, `"cancelled"`, `"error"`).
+    pub(crate) fn emit_terminal_progress(
+        &mut self,
+        stage: &str,
+        bytes_sent: u64,
+        total_bytes: u64,
+    ) {
+        let fraction = if stage == "completed" {
+            1.0
+        } else {
+            self.last_progress_fraction.clamp(0.0, 1.0)
+        };
+        self.emit_progress(stage, fraction, bytes_sent, total_bytes);
+    }
+
     fn alloc_conn_id(&mut self) -> u64 {
         self.next_conn_id += 1;
         self.next_conn_id
@@ -852,9 +871,11 @@ impl AsyncTransport for BridgedBleTransport {
                     let conn_id = handle.0;
                     let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
                     if op == wire::CMD_PIPE_WRITE_START && frame.len() >= 4 {
+                        hub.reset_wire_payload_for_start();
                         hub.actually_compressed =
                             (frame[3] & (wire::PIPE_FLAG_COMPRESSED as u8)) != 0;
                     } else if op == wire::CMD_DIRECT_WRITE_START {
+                        hub.reset_wire_payload_for_start();
                         hub.actually_compressed = frame.len() >= 6;
                     }
                     let is_image_data =
@@ -863,11 +884,7 @@ impl AsyncTransport for BridgedBleTransport {
                         hub.metrics.first_write_us = Some(elapsed_us);
                     }
                     if is_image_data {
-                        let header_len = if op == wire::CMD_PIPE_WRITE_DATA {
-                            4
-                        } else {
-                            2
-                        };
+                        let header_len = wire_data_header_len(op);
                         let payload_len =
                             u64::try_from(frame.len().saturating_sub(header_len)).unwrap_or(0);
                         hub.metrics.image_writes += 1;
@@ -1532,6 +1549,16 @@ async fn disconnect_active_connection(
     }
 }
 
+pub(crate) fn wire_data_header_len(op: u32) -> usize {
+    match op {
+        // Pipe data frame: [0x00, CMD_PIPE_WRITE_DATA (0x81), seq, payload...]
+        wire::CMD_PIPE_WRITE_DATA => 3,
+        // Direct data frame: [0x00, CMD_DIRECT_WRITE_DATA (0x71), payload...]
+        wire::CMD_DIRECT_WRITE_DATA => 2,
+        _ => 0,
+    }
+}
+
 pub(crate) fn resolve_probed_scheme(
     snap: &od_host::coordinator::types::DeviceSnapshot,
     fallback_wire: u8,
@@ -1546,6 +1573,68 @@ pub(crate) fn resolve_probed_scheme(
                 ColorScheme::from_display_config(fallback_wire).unwrap_or(ColorScheme::Mono1Bpp)
             }
         })
+}
+
+pub(crate) fn resolve_upload_scheme_and_mode(
+    snap_opt: Option<&od_host::coordinator::types::DeviceSnapshot>,
+    probed_scheme: ColorScheme,
+    requested_color_scheme_wire: u8,
+    requested_drive_mode: Option<u8>,
+) -> Result<(ColorScheme, Option<u8>), String> {
+    if let Some(mode_idx) = requested_drive_mode {
+        if let Some(snap) = snap_opt {
+            let mode = snap
+                .drive_modes
+                .iter()
+                .find(|m| m.mode_index == mode_idx)
+                .ok_or_else(|| format!("drive mode {mode_idx} not advertised by tag"))?;
+            if mode.passes > 1 {
+                return Err(format!(
+                    "multi-pass drive mode '{}' ({} passes) is not yet supported",
+                    mode.name, mode.passes
+                ));
+            }
+            let mode_scheme =
+                ColorScheme::from_display_config(mode.color_scheme).ok_or_else(|| {
+                    format!(
+                        "drive mode '{}' uses unsupported color scheme {}",
+                        mode.name, mode.color_scheme
+                    )
+                })?;
+            Ok((mode_scheme, Some(mode_idx)))
+        } else {
+            let s = ColorScheme::from_display_config(requested_color_scheme_wire)
+                .unwrap_or(probed_scheme);
+            Ok((s, Some(mode_idx)))
+        }
+    } else {
+        let scheme = if requested_color_scheme_wire == 0xFF {
+            probed_scheme
+        } else {
+            ColorScheme::from_display_config(requested_color_scheme_wire).unwrap_or(probed_scheme)
+        };
+        let mode_idx = if scheme != probed_scheme {
+            if let Some(snap) = snap_opt {
+                let found = snap
+                    .drive_modes
+                    .iter()
+                    .find(|m| m.color_scheme == scheme as u8 && m.passes == 1)
+                    .map(|m| m.mode_index);
+                if found.is_none() && !snap.drive_modes.is_empty() {
+                    return Err(format!(
+                        "tag does not advertise a single-pass drive mode for color scheme {}",
+                        scheme as u8
+                    ));
+                }
+                found
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok((scheme, mode_idx))
+    }
 }
 
 pub(crate) fn build_probed_tag_config(
@@ -1721,49 +1810,12 @@ pub async fn ble_run_upload_session(
 
     let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
     let probed_scheme = resolve_probed_scheme(&snap, req.color_scheme_wire);
-    let (scheme, resolved_drive_mode) = if let Some(mode_idx) = req.drive_mode {
-        let mode = snap
-            .drive_modes
-            .iter()
-            .find(|m| m.mode_index == mode_idx)
-            .ok_or_else(|| format!("drive mode {mode_idx} not advertised by tag"))?;
-        if mode.passes > 1 {
-            return Err(format!(
-                "multi-pass drive mode '{}' ({} passes) is not yet supported",
-                mode.name, mode.passes
-            ));
-        }
-        let mode_scheme = ColorScheme::from_display_config(mode.color_scheme).ok_or_else(|| {
-            format!(
-                "drive mode '{}' uses unsupported color scheme {}",
-                mode.name, mode.color_scheme
-            )
-        })?;
-        (mode_scheme, Some(mode_idx))
-    } else {
-        let scheme = if req.color_scheme_wire == 0xFF {
-            probed_scheme
-        } else {
-            ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme)
-        };
-        let mode_idx = if scheme != probed_scheme {
-            let found = snap
-                .drive_modes
-                .iter()
-                .find(|m| m.color_scheme == scheme as u8 && m.passes == 1)
-                .map(|m| m.mode_index);
-            if found.is_none() && !snap.drive_modes.is_empty() {
-                return Err(format!(
-                    "tag does not advertise a single-pass drive mode for color scheme {}",
-                    scheme as u8
-                ));
-            }
-            found
-        } else {
-            None
-        };
-        (scheme, mode_idx)
-    };
+    let (scheme, resolved_drive_mode) = resolve_upload_scheme_and_mode(
+        Some(&snap),
+        probed_scheme,
+        req.color_scheme_wire,
+        req.drive_mode,
+    )?;
     if panel_w > 0 && panel_h > 0 {
         let probed_cfg = build_probed_tag_config(
             &req.device_key,
@@ -1955,7 +2007,7 @@ pub async fn ble_run_upload_session(
         Ok(out) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_progress("completed", 1.0, metrics.encoded_bytes as u64, raw_bytes);
+                hub.emit_terminal_progress("completed", metrics.encoded_bytes as u64, raw_bytes);
             }
             Ok(BleSessionReport {
                 job_id: req.job_id,
@@ -1984,8 +2036,7 @@ pub async fn ble_run_upload_session(
         Err(UpdateError::Cancelled) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                let frac = hub.last_progress_fraction;
-                hub.emit_progress("cancelled", frac, metrics.encoded_bytes as u64, raw_bytes);
+                hub.emit_terminal_progress("cancelled", metrics.encoded_bytes as u64, raw_bytes);
             }
             Ok(cancelled_ble_report(
                 &req,
@@ -2000,8 +2051,7 @@ pub async fn ble_run_upload_session(
         Err(err) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                let frac = hub.last_progress_fraction;
-                hub.emit_progress("error", frac, metrics.encoded_bytes as u64, raw_bytes);
+                hub.emit_terminal_progress("error", metrics.encoded_bytes as u64, raw_bytes);
             }
             Ok(BleSessionReport {
                 job_id: req.job_id,

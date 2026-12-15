@@ -29,7 +29,7 @@ use od_photo::{
 use crate::api::resolve_render_settings;
 use crate::ble::{
     bridge_hub, build_probed_tag_config, remap_gray4_pixels, resolve_device_palette,
-    resolve_probed_scheme, BleProbedTagConfig, BleSessionReport,
+    resolve_probed_scheme, resolve_upload_scheme_and_mode, BleProbedTagConfig, BleSessionReport,
 };
 
 enum Select2<A, B> {
@@ -113,15 +113,37 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
         .collect())
 }
 
-fn block_on_single<F: Future>(fut: F) -> F::Output {
+fn block_on_cancellable<F: Future>(fut: F, cancel_flag: &AtomicBool) -> Result<F::Output, String> {
     let mut pinned: Pin<Box<F>> = Box::pin(fut);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
         if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
-            return out;
+            return Ok(out);
         }
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+enum LanProbeState {
+    Probed {
+        snap: Box<DeviceSnapshot>,
+        config_read_ok: bool,
+    },
+    FastPath {
+        panel_w: u16,
+        panel_h: u16,
+    },
+}
+
+struct ConnectedLanSession {
+    coord: Coordinator<MemoryStorage>,
+    dev: DeviceId,
+    transport: TcpTransport,
+    clock: SystemAsyncClock,
+    probe_state: LanProbeState,
 }
 
 fn block_on_pair<D: Future, F: Future>(
@@ -159,7 +181,7 @@ async fn run_lan_probe_phase(
     device_key: &str,
     panel_hint: Option<(u16, u16)>,
     cancel_flag: &AtomicBool,
-) -> Result<(Coordinator<MemoryStorage>, DeviceId, DeviceSnapshot, bool), String> {
+) -> Result<ConnectedLanSession, String> {
     let endpoint = format!("{host}:{port}");
     let mut clock = SystemAsyncClock::new();
     let cfg = CoordinatorConfig {
@@ -280,7 +302,16 @@ async fn run_lan_probe_phase(
         .find(|d| d.device_id == dev)
         .ok_or_else(|| "probed LAN device missing from coordinator".to_owned())?;
     let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
-    Ok((coord, dev, snap, config_read_ok))
+    Ok(ConnectedLanSession {
+        coord,
+        dev,
+        transport,
+        clock,
+        probe_state: LanProbeState::Probed {
+            snap: Box::new(snap),
+            config_read_ok,
+        },
+    })
 }
 
 pub fn lan_probe_tag(
@@ -290,13 +321,17 @@ pub fn lan_probe_tag(
     device_key: String,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<BleProbedTagConfig, String> {
-    let (_coord, _dev, snap, config_read_ok) = block_on_single(run_lan_probe_phase(
-        &host,
-        port,
-        &device_key,
-        None,
+    let session = block_on_cancellable(
+        run_lan_probe_phase(&host, port, &device_key, None, &cancel_flag),
         &cancel_flag,
-    ))?;
+    )??;
+    let LanProbeState::Probed {
+        snap,
+        config_read_ok,
+    } = session.probe_state
+    else {
+        return Err("probe did not produce probed state".to_owned());
+    };
 
     let (panel_w, panel_h) = snap.panel.unwrap_or((0, 0));
     let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
@@ -330,11 +365,13 @@ pub fn lan_run_upload_session(
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.active_job_id = req.job_id;
+        hub.start_instant = Some(started);
         hub.emit_progress("connecting", 0.05, 0, 0);
     }
 
     let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
-    let (mut coord, dev, snap_opt, config_read_ok) = if req.width > 0 && req.height > 0 {
+    let mut session = if let Some((panel_w, panel_h)) = panel_hint {
+        let clock = SystemAsyncClock::new();
         let cfg = CoordinatorConfig {
             connect_timeout_ms: 8_000,
             refresh_timeout_ms: 60_000,
@@ -344,7 +381,7 @@ pub fn lan_run_upload_session(
         let mut coord = Coordinator::new(cfg, MemoryStorage::default());
         let dev = coord
             .ingest_discovery_at(
-                0,
+                clock.now_ms(),
                 DiscoveryObservation {
                     route_kind: RouteKind::Lan {
                         host: req.host.clone(),
@@ -358,32 +395,43 @@ pub fn lan_run_upload_session(
                     display_name: Some(req.device_key.clone()),
                     hardware_key: Some(HardwareKey::Serial(req.device_key.clone())),
                     target_hint: None,
-                    panel_hint,
+                    panel_hint: Some((panel_w, panel_h)),
                     payload: DiscoveryPayload::None,
                 },
             )
             .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
-        let snap = coord
-            .snapshot()
-            .devices
-            .into_iter()
-            .find(|d| d.device_id == dev);
-        (coord, dev, snap, false)
+        let endpoint = format!("{}:{}", req.host, req.port);
+        let transport = TcpTransport::new(&endpoint, clock.clone());
+        ConnectedLanSession {
+            coord,
+            dev,
+            transport,
+            clock,
+            probe_state: LanProbeState::FastPath { panel_w, panel_h },
+        }
     } else {
-        let (coord, dev, snap, ok) = block_on_single(run_lan_probe_phase(
-            &req.host,
-            req.port,
-            &req.device_key,
-            panel_hint,
+        block_on_cancellable(
+            run_lan_probe_phase(
+                &req.host,
+                req.port,
+                &req.device_key,
+                panel_hint,
+                &cancel_flag,
+            ),
             &cancel_flag,
-        ))?;
-        (coord, dev, Some(snap), ok)
+        )??
     };
 
-    let (panel_w, panel_h) = snap_opt
-        .as_ref()
-        .and_then(|s| s.panel)
-        .unwrap_or((req.width, req.height));
+    let (panel_w, panel_h, snap_opt, config_read_ok) = match &session.probe_state {
+        LanProbeState::Probed {
+            snap,
+            config_read_ok,
+        } => {
+            let (pw, ph) = snap.panel.unwrap_or((req.width, req.height));
+            (pw, ph, Some(snap.as_ref().clone()), *config_read_ok)
+        }
+        LanProbeState::FastPath { panel_w, panel_h } => (*panel_w, *panel_h, None, false),
+    };
     if panel_w == 0 || panel_h == 0 {
         return Err("panel dimensions unknown after LAN ReadConfig".to_owned());
     }
@@ -393,43 +441,21 @@ pub fn lan_run_upload_session(
         .unwrap_or_else(|| {
             ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(ColorScheme::Mono1Bpp)
         });
-    let (scheme, resolved_drive_mode) = if let Some(mode_idx) = req.drive_mode {
-        if let Some(snap) = snap_opt.as_ref() {
-            let mode = snap
-                .drive_modes
-                .iter()
-                .find(|m| m.mode_index == mode_idx)
-                .ok_or_else(|| format!("drive mode {mode_idx} not advertised"))?;
-            let mode_scheme = ColorScheme::from_display_config(mode.color_scheme)
-                .ok_or_else(|| format!("unsupported drive mode scheme {}", mode.color_scheme))?;
-            (mode_scheme, Some(mode_idx))
-        } else {
-            let s =
-                ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme);
-            (s, Some(mode_idx))
-        }
-    } else if req.color_scheme_wire == 0xFF {
-        (probed_scheme, None)
-    } else {
-        let scheme =
-            ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme);
-        let mode_idx = if scheme != probed_scheme {
-            snap_opt.as_ref().and_then(|snap| {
-                snap.drive_modes
-                    .iter()
-                    .find(|m| m.color_scheme == scheme as u8 && m.passes == 1)
-                    .map(|m| m.mode_index)
-            })
-        } else {
-            None
-        };
-        (scheme, mode_idx)
-    };
+    let (scheme, resolved_drive_mode) = resolve_upload_scheme_and_mode(
+        snap_opt.as_ref(),
+        probed_scheme,
+        req.color_scheme_wire,
+        req.drive_mode,
+    )?;
 
-    if let Some(snap) = snap_opt.as_ref() {
+    if let LanProbeState::Probed {
+        snap,
+        config_read_ok,
+    } = &session.probe_state
+    {
         let probed_cfg = build_probed_tag_config(
             &req.device_key,
-            config_read_ok,
+            *config_read_ok,
             panel_w,
             panel_h,
             probed_scheme,
@@ -437,6 +463,12 @@ pub fn lan_run_upload_session(
         );
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.known_configs.insert(req.device_key.clone(), probed_cfg);
+        hub.active_panel_width = panel_w;
+        hub.active_panel_height = panel_h;
+        hub.active_color_scheme_wire = scheme as u8;
+        hub.emit_progress("dithering", 0.25, 0, 0);
+    } else {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.active_panel_width = panel_w;
         hub.active_panel_height = panel_h;
         hub.active_color_scheme_wire = scheme as u8;
@@ -499,8 +531,8 @@ pub fn lan_run_upload_session(
     }
 
     if !config_read_ok {
-        coord.set_transfer_capabilities(
-            dev,
+        session.coord.set_transfer_capabilities(
+            session.dev,
             od_proto::direct::TransferCapabilities {
                 supports_pipe: false,
                 supports_compression: false,
@@ -510,17 +542,14 @@ pub fn lan_run_upload_session(
         );
     }
 
-    let endpoint = format!("{}:{}", req.host, req.port);
-    let clock = SystemAsyncClock::new();
-    let transport = TcpTransport::new(&endpoint, clock.clone());
     let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
     let (display, driver) = Display::new(
-        dev,
+        session.dev,
         caller,
-        coord,
+        session.coord,
         FakeAuthenticator::always_succeed(None),
-        transport,
-        clock,
+        session.transport,
+        session.clock,
     );
 
     let kind = match req.refresh_mode.as_str() {
@@ -540,16 +569,37 @@ pub fn lan_run_upload_session(
         ..UpdateOptions::default()
     };
 
-    let out = block_on_pair(
+    let out = match block_on_pair(
         driver.run(),
         display.update_with_options(kind, &frame, opts),
         &cancel_flag,
-    )?
-    .map_err(|e| format!("LAN upload failed: {e:?}"))?;
+    ) {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+            let stage = if cancel_flag.load(Ordering::SeqCst) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            hub.emit_terminal_progress(stage, 0, raw_bytes);
+            return Err(format!("LAN upload failed: {e:?}"));
+        }
+        Err(e) => {
+            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+            let stage = if e == "cancelled" || cancel_flag.load(Ordering::SeqCst) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            hub.emit_terminal_progress(stage, 0, raw_bytes);
+            return Err(e);
+        }
+    };
 
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.emit_progress("completed", 1.0, raw_bytes, raw_bytes);
+        hub.emit_terminal_progress("completed", raw_bytes, raw_bytes);
     }
     let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(BleSessionReport {
@@ -628,6 +678,139 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.outcome, "completed");
+        assert_eq!(report.panel_width, 24);
+        assert_eq!(report.panel_height, 8);
+    }
+
+    #[test]
+    fn wire_data_header_len_matches_protocol() {
+        assert_eq!(
+            crate::ble::wire_data_header_len(
+                od_proto::generated::wire_constants::CMD_PIPE_WRITE_DATA
+            ),
+            3
+        );
+        assert_eq!(
+            crate::ble::wire_data_header_len(
+                od_proto::generated::wire_constants::CMD_DIRECT_WRITE_DATA
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn lan_fast_path_preserves_cached_known_config() {
+        let caps = TransferCapabilities {
+            supports_pipe: false,
+            supports_compression: false,
+            supports_partial: true,
+            is_1bpp: true,
+        };
+        let srv = LoopbackLanServer::start(24, 8, 24, caps).unwrap();
+        let endpoint = srv.endpoint();
+        let (host, port_str) = endpoint.split_once(':').unwrap();
+        let port: u16 = port_str.parse().unwrap();
+        let key = "lan:FASTPATH".to_owned();
+        {
+            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+            hub.known_configs.insert(
+                key.clone(),
+                BleProbedTagConfig {
+                    device_key: key.clone(),
+                    config_read_ok: true,
+                    panel_width: 24,
+                    panel_height: 8,
+                    color_scheme_wire: 0,
+                    has_calibration: false,
+                    drive_modes: Vec::new(),
+                    friendly_name: Some("Kitchen".to_owned()),
+                    model_name: None,
+                    manufacturer_name: None,
+                    device_location: None,
+                    active_width_mm: 0,
+                    active_height_mm: 0,
+                    screen_diagonal_tenths_inch: 0,
+                    display_count: 1,
+                },
+            );
+        }
+        let tiny_png = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59,
+            0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let report = lan_run_upload_session(
+            LanUploadRequest {
+                job_id: 102,
+                host: host.to_owned(),
+                port,
+                device_key: key.clone(),
+                encoded_image: tiny_png,
+                width: 24,
+                height: 8,
+                color_scheme_wire: 0,
+                drive_mode: None,
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.0,
+                auto_contrast: false,
+                algorithm: "burkes".to_owned(),
+                refresh_mode: "full".to_owned(),
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(report.outcome, "completed");
+        let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        let cached = hub.known_configs.get(&key).unwrap();
+        assert!(cached.config_read_ok);
+        assert_eq!(cached.friendly_name.as_deref(), Some("Kitchen"));
+    }
+
+    #[test]
+    fn lan_probe_then_upload_reuses_session_over_loopback() {
+        let caps = TransferCapabilities {
+            supports_pipe: false,
+            supports_compression: false,
+            supports_partial: true,
+            is_1bpp: true,
+        };
+        let srv = LoopbackLanServer::start(24, 8, 24, caps).unwrap();
+        let endpoint = srv.endpoint();
+        let (host, port_str) = endpoint.split_once(':').unwrap();
+        let port: u16 = port_str.parse().unwrap();
+        let tiny_png = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59,
+            0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let report = lan_run_upload_session(
+            LanUploadRequest {
+                job_id: 103,
+                host: host.to_owned(),
+                port,
+                device_key: "lan:PROBE_REUSE".to_owned(),
+                encoded_image: tiny_png,
+                width: 0,
+                height: 0,
+                color_scheme_wire: 0xFF,
+                drive_mode: None,
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.0,
+                auto_contrast: false,
+                algorithm: "burkes".to_owned(),
+                refresh_mode: "full".to_owned(),
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(report.outcome, "completed");
+        assert!(report.config_read_ok);
         assert_eq!(report.panel_width, 24);
         assert_eq!(report.panel_height, 8);
     }
