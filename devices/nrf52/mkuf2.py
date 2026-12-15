@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""Convert an nRF52840 ELF or raw binary into an Adafruit UF2 image (family 0xADA52840)."""
+"""Convert an nRF52840 ELF or raw binary into a Seeed XIAO nRF52840 Plus UF2 image (family 0x28860064)."""
 import struct
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 UF2_MAGIC_START0 = 0x0A324655
 UF2_MAGIC_START1 = 0x9E5D5157
 UF2_MAGIC_END = 0x0AB16F30
 UF2_FLAG_FAMILY_ID_PRESENT = 0x00002000
-NRF52840_FAMILY_ID = 0xADA52840
-APP_FLASH_ORIGIN = 0x00027000
+XIAO_NRF52840_PLUS_FAMILY_ID = 0x28860064
+APP_FLASH_ORIGIN = 0x00001000
 PAYLOAD_SIZE = 256
 
 
@@ -66,10 +64,13 @@ def bin_to_uf2(data: bytes, base_addr: int, family_id: int) -> bytes:
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit(f"usage: {sys.argv[0]} <input.elf|input.bin> <output.uf2> [base_hex]")
+        raise SystemExit(
+            f"usage: {sys.argv[0]} <input.elf|input.bin> <output.uf2> [base_hex] [family_hex]"
+        )
     src = Path(sys.argv[1])
     dst = Path(sys.argv[2])
     min_base = int(sys.argv[3], 16) if len(sys.argv) >= 4 else APP_FLASH_ORIGIN
+    family_id = int(sys.argv[4], 16) if len(sys.argv) >= 5 else XIAO_NRF52840_PLUS_FAMILY_ID
 
     raw = src.read_bytes()
     if raw[:4] == b"\x7fELF":
@@ -77,9 +78,12 @@ def main() -> None:
     else:
         base = min_base
 
-    uf2 = bin_to_uf2(raw, base, NRF52840_FAMILY_ID)
+    uf2 = bin_to_uf2(raw, base, family_id)
     dst.write_bytes(uf2)
-    print(f"wrote {dst} ({len(raw)} B binary -> {len(uf2)} B UF2, {len(uf2)//512} blocks @ 0x{base:08X})")
+    print(
+        f"wrote {dst} ({len(raw)} B binary -> {len(uf2)} B UF2, "
+        f"{len(uf2)//512} blocks @ 0x{base:08X}, family=0x{family_id:08X})"
+    )
 
 
 if __name__ == "__main__":

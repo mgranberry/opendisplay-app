@@ -25,10 +25,10 @@ use static_cell::StaticCell;
 
 mod app;
 
-/// Application base address matching `memory.x` (Seeed XIAO nRF52840 Adafruit UF2 layout).
-const APP_FLASH_ORIGIN: u32 = 0x0002_7000;
-/// 3-sector `PersistentConfigStore` (12 KiB) + 4 KiB bond sector below Adafruit bootloader (`0x000F_4000`).
-const CONFIG_FLASH_OFFSET: u32 = 0x000E_8000;
+/// Application base address matching `memory.x` (Seeed XIAO nRF52840 Plus UF2, no SoftDevice).
+const APP_FLASH_ORIGIN: u32 = 0x0000_1000;
+/// 3-sector `PersistentConfigStore` (12 KiB) + 4 KiB bond sector below UF2 end (`0x000E_A000`).
+const CONFIG_FLASH_OFFSET: u32 = 0x000E_4000;
 const TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_SPI_SPEED_HZ: u32 = 8_000_000;
 
