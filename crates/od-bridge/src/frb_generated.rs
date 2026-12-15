@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1275604223;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 75347342;
 
 // Section: executor
 
@@ -421,6 +421,44 @@ fn wire__crate__api__ble_open_progress_channel_impl(
                     })?;
                     std::result::Result::Ok(output_ok)
                 })())
+            }
+        },
+    )
+}
+fn wire__crate__api__ble_probe_tag_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ble_probe_tag",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_job_id = <u64>::sse_decode(&mut deserializer);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::ble_probe_tag(api_job_id, api_device_key).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -910,6 +948,26 @@ impl SseDecode for crate::ble::BleMsdEntry {
     }
 }
 
+impl SseDecode for crate::ble::BleProbedTagConfig {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_configReadOk = <bool>::sse_decode(deserializer);
+        let mut var_panelWidth = <u16>::sse_decode(deserializer);
+        let mut var_panelHeight = <u16>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
+        let mut var_hasCalibration = <bool>::sse_decode(deserializer);
+        return crate::ble::BleProbedTagConfig {
+            device_key: var_deviceKey,
+            config_read_ok: var_configReadOk,
+            panel_width: var_panelWidth,
+            panel_height: var_panelHeight,
+            color_scheme_wire: var_colorSchemeWire,
+            has_calibration: var_hasCalibration,
+        };
+    }
+}
+
 impl SseDecode for crate::ble::BleProgressEvent {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -920,6 +978,9 @@ impl SseDecode for crate::ble::BleProgressEvent {
         let mut var_totalBytes = <u64>::sse_decode(deserializer);
         let mut var_writes = <u64>::sse_decode(deserializer);
         let mut var_elapsedMs = <u64>::sse_decode(deserializer);
+        let mut var_panelWidth = <u16>::sse_decode(deserializer);
+        let mut var_panelHeight = <u16>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
         return crate::ble::BleProgressEvent {
             job_id: var_jobId,
             stage: var_stage,
@@ -928,6 +989,9 @@ impl SseDecode for crate::ble::BleProgressEvent {
             total_bytes: var_totalBytes,
             writes: var_writes,
             elapsed_ms: var_elapsedMs,
+            panel_width: var_panelWidth,
+            panel_height: var_panelHeight,
+            color_scheme_wire: var_colorSchemeWire,
         };
     }
 }
@@ -1422,11 +1486,12 @@ fn pde_ffi_dispatcher_primary_impl(
     match func_id {
         10 => wire__crate__api__ble_open_command_channel_impl(port, ptr, rust_vec_len, data_len),
         11 => wire__crate__api__ble_open_progress_channel_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__ble_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__ble_probe_tag_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__ble_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1448,11 +1513,11 @@ fn pde_ffi_dispatcher_sync_impl(
         7 => wire__crate__api__ble_on_gatt_ready_impl(ptr, rust_vec_len, data_len),
         8 => wire__crate__api__ble_on_notification_impl(ptr, rust_vec_len, data_len),
         9 => wire__crate__api__ble_on_write_complete_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__ble_retire_all_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__ble_retire_all_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1588,6 +1653,31 @@ impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleMsdEntry> for crate::ble::
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ble::BleProbedTagConfig {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.device_key.into_into_dart().into_dart(),
+            self.config_read_ok.into_into_dart().into_dart(),
+            self.panel_width.into_into_dart().into_dart(),
+            self.panel_height.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
+            self.has_calibration.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::ble::BleProbedTagConfig
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::ble::BleProbedTagConfig>
+    for crate::ble::BleProbedTagConfig
+{
+    fn into_into_dart(self) -> crate::ble::BleProbedTagConfig {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::ble::BleProgressEvent {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -1598,6 +1688,9 @@ impl flutter_rust_bridge::IntoDart for crate::ble::BleProgressEvent {
             self.total_bytes.into_into_dart().into_dart(),
             self.writes.into_into_dart().into_dart(),
             self.elapsed_ms.into_into_dart().into_dart(),
+            self.panel_width.into_into_dart().into_dart(),
+            self.panel_height.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -1974,6 +2067,18 @@ impl SseEncode for crate::ble::BleMsdEntry {
     }
 }
 
+impl SseEncode for crate::ble::BleProbedTagConfig {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.device_key, serializer);
+        <bool>::sse_encode(self.config_read_ok, serializer);
+        <u16>::sse_encode(self.panel_width, serializer);
+        <u16>::sse_encode(self.panel_height, serializer);
+        <u8>::sse_encode(self.color_scheme_wire, serializer);
+        <bool>::sse_encode(self.has_calibration, serializer);
+    }
+}
+
 impl SseEncode for crate::ble::BleProgressEvent {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -1984,6 +2089,9 @@ impl SseEncode for crate::ble::BleProgressEvent {
         <u64>::sse_encode(self.total_bytes, serializer);
         <u64>::sse_encode(self.writes, serializer);
         <u64>::sse_encode(self.elapsed_ms, serializer);
+        <u16>::sse_encode(self.panel_width, serializer);
+        <u16>::sse_encode(self.panel_height, serializer);
+        <u8>::sse_encode(self.color_scheme_wire, serializer);
     }
 }
 

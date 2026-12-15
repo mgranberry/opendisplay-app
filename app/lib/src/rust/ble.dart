@@ -221,6 +221,45 @@ class BleMsdEntry {
           payload == other.payload;
 }
 
+class BleProbedTagConfig {
+  final String deviceKey;
+  final bool configReadOk;
+  final int panelWidth;
+  final int panelHeight;
+  final int colorSchemeWire;
+  final bool hasCalibration;
+
+  const BleProbedTagConfig({
+    required this.deviceKey,
+    required this.configReadOk,
+    required this.panelWidth,
+    required this.panelHeight,
+    required this.colorSchemeWire,
+    required this.hasCalibration,
+  });
+
+  @override
+  int get hashCode =>
+      deviceKey.hashCode ^
+      configReadOk.hashCode ^
+      panelWidth.hashCode ^
+      panelHeight.hashCode ^
+      colorSchemeWire.hashCode ^
+      hasCalibration.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BleProbedTagConfig &&
+          runtimeType == other.runtimeType &&
+          deviceKey == other.deviceKey &&
+          configReadOk == other.configReadOk &&
+          panelWidth == other.panelWidth &&
+          panelHeight == other.panelHeight &&
+          colorSchemeWire == other.colorSchemeWire &&
+          hasCalibration == other.hasCalibration;
+}
+
 class BleProgressEvent {
   final BigInt jobId;
   final String stage;
@@ -229,6 +268,9 @@ class BleProgressEvent {
   final BigInt totalBytes;
   final BigInt writes;
   final BigInt elapsedMs;
+  final int panelWidth;
+  final int panelHeight;
+  final int colorSchemeWire;
 
   const BleProgressEvent({
     required this.jobId,
@@ -238,6 +280,9 @@ class BleProgressEvent {
     required this.totalBytes,
     required this.writes,
     required this.elapsedMs,
+    required this.panelWidth,
+    required this.panelHeight,
+    required this.colorSchemeWire,
   });
 
   @override
@@ -248,7 +293,10 @@ class BleProgressEvent {
       bytesSent.hashCode ^
       totalBytes.hashCode ^
       writes.hashCode ^
-      elapsedMs.hashCode;
+      elapsedMs.hashCode ^
+      panelWidth.hashCode ^
+      panelHeight.hashCode ^
+      colorSchemeWire.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -261,7 +309,10 @@ class BleProgressEvent {
           bytesSent == other.bytesSent &&
           totalBytes == other.totalBytes &&
           writes == other.writes &&
-          elapsedMs == other.elapsedMs;
+          elapsedMs == other.elapsedMs &&
+          panelWidth == other.panelWidth &&
+          panelHeight == other.panelHeight &&
+          colorSchemeWire == other.colorSchemeWire;
 }
 
 class BleSessionReport {

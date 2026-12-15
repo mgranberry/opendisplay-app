@@ -93,14 +93,51 @@ class _StudioShellPageState extends State<StudioShellPage> {
     unawaited(_intake.initialize());
   }
 
-  void _onBleChanged() {
+  ({int width, int height, int colorSchemeWire})? _resolvedBleTarget() {
+    final cfg = _ble.selectedTagConfig;
+    if (cfg != null && cfg.panelWidth > 0 && cfg.panelHeight > 0) {
+      return (
+        width: cfg.panelWidth,
+        height: cfg.panelHeight,
+        colorSchemeWire: cfg.colorSchemeWire,
+      );
+    }
     final report = _ble.lastReport;
-    if (report != null && report.panelWidth > 0 && report.panelHeight > 0) {
-      _intake.setDisplayTarget(
+    final selectedKey = _ble.selectedTag?.deviceKey;
+    if (report != null &&
+        report.panelWidth > 0 &&
+        report.panelHeight > 0 &&
+        (selectedKey == null || report.deviceKey == selectedKey)) {
+      return (
         width: report.panelWidth,
         height: report.panelHeight,
+        colorSchemeWire: report.colorSchemeWire,
+      );
+    }
+    return null;
+  }
+
+  static String _schemeLabel(int wire) {
+    return switch (wire) {
+      0 => 'Mono',
+      1 => 'BWR',
+      2 => 'BWY',
+      3 => 'BWRY',
+      4 => 'Spectra 6',
+      5 => 'Gray4',
+      7 => '6-Color',
+      _ => 'Scheme $wire',
+    };
+  }
+
+  void _onBleChanged() {
+    final target = _resolvedBleTarget();
+    if (target != null) {
+      _intake.setDisplayTarget(
+        width: target.width,
+        height: target.height,
         colorSchemeWire: _colorModeWire == 0xFF
-            ? report.colorSchemeWire
+            ? target.colorSchemeWire
             : _colorModeWire,
       );
     }
@@ -313,32 +350,68 @@ class _StudioShellPageState extends State<StudioShellPage> {
                   )
                 else
                   for (final tag in tags)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () => _ble.selectTag(tag),
-                        child: Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: selected?.deviceKey == tag.deviceKey
-                                ? StudioColors.terracottaSoft
-                                : StudioColors.canvas,
+                    Builder(
+                      builder: (context) {
+                        final cached = _ble.cachedConfigFor(tag.deviceKey);
+                        final isProbingThis = _ble.isProbing &&
+                            _ble.probingDeviceKey == tag.deviceKey;
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: InkWell(
                             borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: selected?.deviceKey == tag.deviceKey
-                                  ? StudioColors.terracotta
-                                  : StudioColors.hairline,
+                            onTap: () => _ble.selectTag(tag),
+                            child: Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: selected?.deviceKey == tag.deviceKey
+                                    ? StudioColors.terracottaSoft
+                                    : StudioColors.canvas,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: selected?.deviceKey == tag.deviceKey
+                                      ? StudioColors.terracotta
+                                      : StudioColors.hairline,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${tag.localName ?? "OpenDisplay"} (${tag.deviceKey})'
+                                    '  RSSI: ${tag.rssi ?? "?"}',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  if (isProbingThis) ...[
+                                    const SizedBox(height: 4),
+                                    const Text(
+                                      'Reading config...',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: StudioColors.terracotta,
+                                      ),
+                                    ),
+                                  ] else if (cached != null &&
+                                      cached.panelWidth > 0) ...[
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '${cached.panelWidth}×${cached.panelHeight}'
+                                      ' · ${_schemeLabel(cached.colorSchemeWire)}'
+                                      '${cached.hasCalibration ? " · calibrated" : ""}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: StudioColors.mutedInk,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
                             ),
                           ),
-                          child: Text(
-                            '${tag.localName ?? "OpenDisplay"} (${tag.deviceKey})'
-                            '  RSSI: ${tag.rssi ?? "?"}',
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ),
+                        );
+                      },
                     ),
               ],
             ),
@@ -375,12 +448,12 @@ class _StudioShellPageState extends State<StudioShellPage> {
                             ? null
                             : (_) {
                                 setState(() => _colorModeWire = mode.$1);
-                                final report = _ble.lastReport;
+                                final target = _resolvedBleTarget();
                                 _intake.setDisplayTarget(
-                                  width: report?.panelWidth ?? 800,
-                                  height: report?.panelHeight ?? 480,
+                                  width: target?.width ?? 800,
+                                  height: target?.height ?? 480,
                                   colorSchemeWire: mode.$1 == 0xFF
-                                      ? (report?.colorSchemeWire ?? 0)
+                                      ? (target?.colorSchemeWire ?? 0)
                                       : mode.$1,
                                 );
                               },
@@ -549,9 +622,10 @@ class _StudioShellPageState extends State<StudioShellPage> {
               const SizedBox(height: 10),
               Builder(
                 builder: (context) {
+                  final target = _resolvedBleTarget();
                   final effectiveScheme = _intake.preview?.colorSchemeWire ??
                       (_colorModeWire == 0xFF
-                          ? (_ble.lastReport?.colorSchemeWire ?? 0)
+                          ? (target?.colorSchemeWire ?? 0)
                           : _colorModeWire);
                   final isColorPanel = const {1, 2, 3, 4, 7}.contains(
                     effectiveScheme,
@@ -561,10 +635,10 @@ class _StudioShellPageState extends State<StudioShellPage> {
                     children: [
                       PhysicalEpaperPreview(
                         image: _decodedBlePreview,
-                        panelWidth: _intake.preview?.width ??
-                            (_ble.lastReport?.panelWidth ?? 800),
-                        panelHeight: _intake.preview?.height ??
-                            (_ble.lastReport?.panelHeight ?? 480),
+                        panelWidth:
+                            _intake.preview?.width ?? (target?.width ?? 800),
+                        panelHeight:
+                            _intake.preview?.height ?? (target?.height ?? 480),
                         colorSchemeWire: effectiveScheme,
                         algorithmLabel: _intake.algorithm,
                         paletteLabel: _intake.preview?.paletteId,

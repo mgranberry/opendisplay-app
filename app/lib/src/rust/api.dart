@@ -8,7 +8,7 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_registry`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`
+// These functions are ignored because they are not marked as `pub`: `cancel_registry`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`, `resolve_render_settings`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `JobGuard`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -135,6 +135,16 @@ bool bleOnDisconnected({
 /// Stop scanning and retire all active BLE connections/subscriptions.
 int bleRetireAll({required String reason}) =>
     RustLib.instance.api.crateApiBleRetireAll(reason: reason);
+
+/// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration
+/// metadata in `od-bridge`, and cleanly disconnect without uploading an image.
+Future<BleProbedTagConfig> bleProbeTag({
+  required BigInt jobId,
+  required String deviceKey,
+}) => RustLib.instance.api.crateApiBleProbeTag(
+  jobId: jobId,
+  deviceKey: deviceKey,
+);
 
 /// Run a full `OD-31` + `OD-104` BLE session (`ReadIdent`, `ReadConfig`,
 /// dither/encode, upload, refresh confirmation) over the bridged GATT channel.

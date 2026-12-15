@@ -61,6 +61,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BleMsdEntry dco_decode_ble_msd_entry(dynamic raw);
 
   @protected
+  BleProbedTagConfig dco_decode_ble_probed_tag_config(dynamic raw);
+
+  @protected
   BleProgressEvent dco_decode_ble_progress_event(dynamic raw);
 
   @protected
@@ -231,6 +234,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BleMsdEntry sse_decode_ble_msd_entry(SseDeserializer deserializer);
+
+  @protected
+  BleProbedTagConfig sse_decode_ble_probed_tag_config(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BleProgressEvent sse_decode_ble_progress_event(SseDeserializer deserializer);
@@ -443,6 +451,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ble_msd_entry(BleMsdEntry self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ble_probed_tag_config(
+    BleProbedTagConfig self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_ble_progress_event(

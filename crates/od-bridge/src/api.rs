@@ -19,7 +19,7 @@ use crate::frb_generated::StreamSink;
 
 pub use crate::ble::{
     BleAdvInput, BleBridgeCommand, BleDiscoveredTag, BleEffectiveLimits, BleIngestResult,
-    BleMsdEntry, BleProgressEvent, BleSessionReport, BleUploadSessionRequest,
+    BleMsdEntry, BleProbedTagConfig, BleProgressEvent, BleSessionReport, BleUploadSessionRequest,
 };
 
 /// Device summary returned by Rust discovery (`OD-42`).
@@ -589,6 +589,13 @@ pub fn ble_on_disconnected(connection_id: u64, reason: String) -> bool {
 #[flutter_rust_bridge::frb(sync)]
 pub fn ble_retire_all(reason: String) -> u32 {
     crate::ble::ble_retire_all(reason)
+}
+
+/// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration
+/// metadata in `od-bridge`, and cleanly disconnect without uploading an image.
+pub async fn ble_probe_tag(job_id: u64, device_key: String) -> Result<BleProbedTagConfig, String> {
+    let guard = JobGuard::register(job_id);
+    crate::ble::ble_probe_tag(job_id, device_key, Arc::clone(&guard.cancelled)).await
 }
 
 /// Run a full `OD-31` + `OD-104` BLE session (`ReadIdent`, `ReadConfig`,

@@ -143,6 +143,16 @@ pub struct BleSessionReport {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BleProbedTagConfig {
+    pub device_key: String,
+    pub config_read_ok: bool,
+    pub panel_width: u16,
+    pub panel_height: u16,
+    pub color_scheme_wire: u8,
+    pub has_calibration: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BleProgressEvent {
     pub job_id: u64,
@@ -152,6 +162,9 @@ pub struct BleProgressEvent {
     pub total_bytes: u64,
     pub writes: u64,
     pub elapsed_ms: u64,
+    pub panel_width: u16,
+    pub panel_height: u16,
+    pub color_scheme_wire: u8,
 }
 
 #[derive(Default)]
@@ -292,6 +305,9 @@ struct BridgeHub {
     expected_total_bytes: u64,
     last_progress_emit_ms: u64,
     last_progress_fraction: f64,
+    active_panel_width: u16,
+    active_panel_height: u16,
+    active_color_scheme_wire: u8,
     actually_compressed: bool,
     known_panels: HashMap<String, (u16, u16, ColorScheme)>,
     known_palettes: HashMap<(String, u8), DisplayPalette>,
@@ -333,6 +349,9 @@ impl BridgeHub {
                 total_bytes,
                 writes: self.metrics.image_writes as u64,
                 elapsed_ms,
+                panel_width: self.active_panel_width,
+                panel_height: self.active_panel_height,
+                color_scheme_wire: self.active_color_scheme_wire,
             });
         }
     }
@@ -1249,91 +1268,69 @@ fn spawn_dither_task(
     }
 }
 
-/// Runs a full `OD-31` + `OD-104` BLE session over [`BridgedBleTransport`]:
-/// `ReadIdent` + `ReadConfig`, panel/capability resolution, dithering or fixture load,
-/// compressed/pipelined upload, refresh confirmation, and clean disconnect.
-pub async fn ble_run_upload_session(
-    req: BleUploadSessionRequest,
-    cancel_flag: Arc<AtomicBool>,
-) -> Result<BleSessionReport, String> {
-    let mut transport = BridgedBleTransport::new(req.device_key.clone());
-    let (session_id, spec_dither) = {
-        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        if hub.session_active {
-            return Err("BLE session already in progress".to_owned());
-        }
-        hub.active_session_id += 1;
-        let sid = hub.active_session_id;
-        hub.session_active = true;
-        hub.waker = None;
-        hub.events.clear();
-        let stale_ids: Vec<u64> = hub
-            .connections
-            .iter()
-            .filter(|(_, c)| c.device_key == req.device_key)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in stale_ids {
-            if let Some(mut conn) = hub.connections.remove(&id) {
-                if let Some(mut sess) = conn.session.take() {
-                    let _ = sess.retire("superseded_by_new_session");
-                }
+struct ProbeOutput {
+    coord: Coordinator<MemoryStorage>,
+    dev: DeviceId,
+    caller: CallerId,
+    clock: WallAsyncClock,
+    snap: od_host::coordinator::types::DeviceSnapshot,
+    config_read_ok: bool,
+}
+
+enum ProbeResult {
+    Completed(Box<ProbeOutput>),
+    Cancelled,
+}
+
+fn begin_ble_session(
+    job_id: u64,
+    device_key: &str,
+    initial_stage: Option<&str>,
+) -> Result<u64, String> {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    if hub.session_active {
+        return Err("BLE session already in progress".to_owned());
+    }
+    hub.active_session_id += 1;
+    let sid = hub.active_session_id;
+    hub.session_active = true;
+    hub.waker = None;
+    hub.events.clear();
+    let stale_ids: Vec<u64> = hub
+        .connections
+        .iter()
+        .filter(|(_, c)| c.device_key == device_key)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in stale_ids {
+        if let Some(mut conn) = hub.connections.remove(&id) {
+            if let Some(mut sess) = conn.session.take() {
+                let _ = sess.retire("superseded_by_new_session");
             }
         }
-        hub.active_job_id = req.job_id;
-        hub.expected_total_bytes = 0;
-        hub.last_progress_fraction = 0.0;
-        hub.actually_compressed = false;
-        hub.metrics = TransportMetrics::default();
-        hub.start_instant = Some(Instant::now());
-        hub.emit_progress("connecting", 0.05, 0, 0);
-        let spec = if req.fixture_name.is_none() {
-            let dims = if req.width > 0 && req.height > 0 {
-                let cached = hub.known_panels.get(&req.device_key).copied();
-                let scheme = if req.color_scheme_wire == 0xFF {
-                    cached.map(|c| c.2).unwrap_or(ColorScheme::Mono1Bpp)
-                } else {
-                    ColorScheme::from_display_config(req.color_scheme_wire)
-                        .unwrap_or(ColorScheme::Mono1Bpp)
-                };
-                Some((req.width, req.height, scheme))
-            } else {
-                hub.known_panels.get(&req.device_key).copied()
-            };
-            dims.and_then(|(w, h, scheme)| {
-                let pal = hub
-                    .known_palettes
-                    .get(&(req.device_key.clone(), scheme as u8))
-                    .cloned()
-                    .or_else(|| DisplayPalette::builtin(scheme).ok())?;
-                Some((w, h, scheme, pal))
-            })
-        } else {
-            None
-        };
-        (sid, spec)
-    };
-    let mut session_guard = BleSessionGuard::new(session_id, Arc::clone(&transport.active_conn_id));
-    // Overlap photo dithering on a worker thread while BLE connect + ReadConfig run.
-    let mut speculative_task = spec_dither.map(|(w, h, scheme, palette)| {
-        spawn_dither_task(
-            w,
-            h,
-            scheme,
-            palette,
-            DitherInput {
-                rgba: req.rgba.clone(),
-                encoded_image: req.encoded_image.clone(),
-                rotation_deg: req.rotation_deg,
-                fit_mode: req.fit_mode.clone(),
-                contrast: req.contrast,
-                auto_contrast: req.auto_contrast,
-                algorithm: req.algorithm.clone(),
-            },
-        )
-    });
-    let mut clock = WallAsyncClock::new();
+    }
+    hub.active_job_id = job_id;
+    hub.expected_total_bytes = 0;
+    hub.last_progress_fraction = 0.0;
+    hub.active_panel_width = 0;
+    hub.active_panel_height = 0;
+    hub.active_color_scheme_wire = 0xFF;
+    hub.actually_compressed = false;
+    hub.metrics = TransportMetrics::default();
+    hub.start_instant = Some(Instant::now());
+    if let Some(stage) = initial_stage {
+        hub.emit_progress(stage, 0.05, 0, 0);
+    }
+    Ok(sid)
+}
 
+async fn run_probe_phase(
+    device_key: &str,
+    panel_hint: Option<(u16, u16)>,
+    transport: &mut BridgedBleTransport,
+    cancel_flag: &AtomicBool,
+) -> Result<ProbeResult, String> {
+    let mut clock = WallAsyncClock::new();
     let cfg = CoordinatorConfig {
         connect_timeout_ms: 15_000,
         refresh_timeout_ms: 60_000,
@@ -1346,7 +1343,7 @@ pub async fn ble_run_upload_session(
             clock.now_ms(),
             DiscoveryObservation {
                 route_kind: RouteKind::Ble {
-                    peripheral_id: req.device_key.clone(),
+                    peripheral_id: device_key.to_owned(),
                     address: None,
                 },
                 route_caps: RouteCapabilities {
@@ -1354,10 +1351,10 @@ pub async fn ble_run_upload_session(
                     supports_encryption: true,
                     ..RouteCapabilities::default()
                 },
-                display_name: Some(req.device_key.clone()),
-                hardware_key: Some(HardwareKey::Serial(req.device_key.clone())),
+                display_name: Some(device_key.to_owned()),
+                hardware_key: Some(HardwareKey::Serial(device_key.to_owned())),
                 target_hint: None,
-                panel_hint: (req.width > 0 && req.height > 0).then_some((req.width, req.height)),
+                panel_hint,
                 payload: DiscoveryPayload::None,
             },
         )
@@ -1391,7 +1388,7 @@ pub async fn ble_run_upload_session(
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = ble_retire_all("cancelled_during_probe".to_owned());
-            return Ok(cancelled_ble_report(&req, &transport, false, 0, 0, 0, 0));
+            return Ok(ProbeResult::Cancelled);
         }
         let now_ms = clock.now_ms();
         let eff = coord.poll(now_ms, &mut auth);
@@ -1455,19 +1452,176 @@ pub async fn ble_run_upload_session(
         .find(|d| d.device_id == dev)
         .ok_or_else(|| "probed device missing from coordinator".to_string())?;
     let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
-    let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
-    let probed_scheme = snap
-        .drive_capabilities
+    Ok(ProbeResult::Completed(Box::new(ProbeOutput {
+        coord,
+        dev,
+        caller,
+        clock,
+        snap,
+        config_read_ok,
+    })))
+}
+
+async fn disconnect_active_connection(
+    transport: &mut BridgedBleTransport,
+    session_guard: &mut BleSessionGuard,
+    conn_id: u64,
+) {
+    session_guard.disarm_disconnect();
+    let conn_info = {
+        bridge_hub()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .get(&conn_id)
+            .map(|c| (c.device_id, c.handle, c.generation))
+    };
+    if let Some(conn) = conn_info {
+        transport
+            .dispatch(
+                vec![CoordinatorEffect::Disconnect {
+                    device_id: conn.0,
+                    handle: conn.1,
+                    generation: conn.2,
+                }],
+                0,
+            )
+            .await;
+    }
+}
+
+fn resolve_probed_scheme(
+    snap: &od_host::coordinator::types::DeviceSnapshot,
+    fallback_wire: u8,
+) -> ColorScheme {
+    snap.drive_capabilities
         .as_ref()
         .and_then(|d| ColorScheme::from_display_config(d.color_scheme()))
         .unwrap_or_else(|| {
             if snap.transfer_capabilities.is_1bpp {
                 ColorScheme::Mono1Bpp
             } else {
+                ColorScheme::from_display_config(fallback_wire).unwrap_or(ColorScheme::Mono1Bpp)
+            }
+        })
+}
+
+/// Connects to a BLE tag, runs `ReadIdent` + `ReadConfig`, caches panel and
+/// calibration metadata in `BridgeHub`, and disconnects cleanly.
+pub async fn ble_probe_tag(
+    job_id: u64,
+    device_key: String,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<BleProbedTagConfig, String> {
+    let mut transport = BridgedBleTransport::new(device_key.clone());
+    let session_id = begin_ble_session(job_id, &device_key, None)?;
+    let mut session_guard = BleSessionGuard::new(session_id, Arc::clone(&transport.active_conn_id));
+
+    let ProbeOutput {
+        snap,
+        config_read_ok,
+        ..
+    } = match run_probe_phase(&device_key, None, &mut transport, &cancel_flag).await? {
+        ProbeResult::Completed(out) => *out,
+        ProbeResult::Cancelled => return Err("probe cancelled".to_owned()),
+    };
+
+    let (panel_w, panel_h) = snap.panel.unwrap_or((0, 0));
+    let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
+    let has_calibration = !snap.calibrations.is_empty();
+
+    if panel_w > 0 && panel_h > 0 {
+        let palette = resolve_device_palette(&device_key, probed_scheme, None, &snap.calibrations)?;
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.known_panels
+            .insert(device_key.clone(), (panel_w, panel_h, probed_scheme));
+        hub.known_palettes
+            .insert((device_key.clone(), probed_scheme as u8), palette);
+    }
+
+    let (conn_id, _, _, _) = transport.current_conn_limits();
+    disconnect_active_connection(&mut transport, &mut session_guard, conn_id).await;
+
+    Ok(BleProbedTagConfig {
+        device_key,
+        config_read_ok,
+        panel_width: panel_w,
+        panel_height: panel_h,
+        color_scheme_wire: probed_scheme as u8,
+        has_calibration,
+    })
+}
+
+/// Runs a full `OD-31` + `OD-104` BLE session over [`BridgedBleTransport`]:
+/// `ReadIdent` + `ReadConfig`, panel/capability resolution, dithering or fixture load,
+/// compressed/pipelined upload, refresh confirmation, and clean disconnect.
+pub async fn ble_run_upload_session(
+    req: BleUploadSessionRequest,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<BleSessionReport, String> {
+    let mut transport = BridgedBleTransport::new(req.device_key.clone());
+    let session_id = begin_ble_session(req.job_id, &req.device_key, Some("connecting"))?;
+    let spec_dither = if req.fixture_name.is_none() {
+        let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        let dims = if req.width > 0 && req.height > 0 {
+            let cached = hub.known_panels.get(&req.device_key).copied();
+            let scheme = if req.color_scheme_wire == 0xFF {
+                cached.map(|c| c.2).unwrap_or(ColorScheme::Mono1Bpp)
+            } else {
                 ColorScheme::from_display_config(req.color_scheme_wire)
                     .unwrap_or(ColorScheme::Mono1Bpp)
-            }
-        });
+            };
+            Some((req.width, req.height, scheme))
+        } else {
+            hub.known_panels.get(&req.device_key).copied()
+        };
+        dims.and_then(|(w, h, scheme)| {
+            let pal = hub
+                .known_palettes
+                .get(&(req.device_key.clone(), scheme as u8))
+                .cloned()
+                .or_else(|| DisplayPalette::builtin(scheme).ok())?;
+            Some((w, h, scheme, pal))
+        })
+    } else {
+        None
+    };
+    let mut session_guard = BleSessionGuard::new(session_id, Arc::clone(&transport.active_conn_id));
+    // Overlap photo dithering on a worker thread while BLE connect + ReadConfig run.
+    let mut speculative_task = spec_dither.map(|(w, h, scheme, palette)| {
+        spawn_dither_task(
+            w,
+            h,
+            scheme,
+            palette,
+            DitherInput {
+                rgba: req.rgba.clone(),
+                encoded_image: req.encoded_image.clone(),
+                rotation_deg: req.rotation_deg,
+                fit_mode: req.fit_mode.clone(),
+                contrast: req.contrast,
+                auto_contrast: req.auto_contrast,
+                algorithm: req.algorithm.clone(),
+            },
+        )
+    });
+    let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
+    let ProbeOutput {
+        coord,
+        dev,
+        caller,
+        clock,
+        snap,
+        config_read_ok,
+    } = match run_probe_phase(&req.device_key, panel_hint, &mut transport, &cancel_flag).await? {
+        ProbeResult::Completed(out) => *out,
+        ProbeResult::Cancelled => {
+            return Ok(cancelled_ble_report(&req, &transport, false, 0, 0, 0, 0));
+        }
+    };
+
+    let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
+    let probed_scheme = resolve_probed_scheme(&snap, req.color_scheme_wire);
     let scheme = if req.color_scheme_wire == 0xFF {
         probed_scheme
     } else {
@@ -1481,6 +1635,13 @@ pub async fn ble_run_upload_session(
     } else {
         None
     };
+    if panel_w > 0 && panel_h > 0 {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.active_panel_width = panel_w;
+        hub.active_panel_height = panel_h;
+        hub.active_color_scheme_wire = scheme as u8;
+        hub.emit_progress("probing", 0.20, 0, 0);
+    }
     let (conn_id, att_mtu, max_write_value, max_write_nr_value) = transport.current_conn_limits();
 
     let frame = if let Some(name) = req.fixture_name.as_deref() {
@@ -1599,27 +1760,7 @@ pub async fn ble_run_upload_session(
     };
 
     // Cleanly disconnect the physical/bridged link after the session completes.
-    session_guard.disarm_disconnect();
-    let conn_info = {
-        bridge_hub()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .connections
-            .get(&conn_id)
-            .map(|c| (c.device_id, c.handle, c.generation))
-    };
-    if let Some(conn) = conn_info {
-        transport
-            .dispatch(
-                vec![CoordinatorEffect::Disconnect {
-                    device_id: conn.0,
-                    handle: conn.1,
-                    generation: conn.2,
-                }],
-                0,
-            )
-            .await;
-    }
+    disconnect_active_connection(&mut transport, &mut session_guard, conn_id).await;
 
     let actually_compressed = {
         bridge_hub()
@@ -1885,203 +2026,204 @@ mod tests {
 
     static TEST_HUB_LOCK: Mutex<()> = Mutex::new(());
 
-    #[test]
-    fn bridged_ble_session_replays_od31_fixture_notify_before_write_and_reconnect() {
-        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        futures::executor::block_on(async {
-            let rx = Arc::new(Mutex::new(
-                DirectReceiver::new(DirectReceiverConfig {
-                    panel_width: 9,
-                    panel_height: 3,
-                    expected_frame_bytes: 6,
-                    supports_compression: true,
-                    supports_partial: false,
-                    is_1bpp: true,
-                    initial_etag: None,
-                })
-                .unwrap(),
-            ));
-            let pipe_rx = Arc::new(Mutex::new(
-                PipeReceiver::new(PipeReceiverConfig {
-                    panel_width: 9,
-                    panel_height: 3,
-                    expected_frame_bytes: 6,
-                    max_window: 8,
-                    max_ack_every: 1,
-                    max_frame: 244,
-                    supports_selective_repeat: true,
-                    supports_compression: true,
-                    supports_partial: false,
-                    is_1bpp: true,
-                    initial_etag: None,
-                })
-                .unwrap(),
-            ));
-            let pipe_reorder = Arc::new(Mutex::new(vec![0u8; 8 * 512]));
-            let test_inflater = Arc::new(Mutex::new(TestZlibInflater::default()));
-            let active_sub = Arc::new(Mutex::new(0u64));
-            let active_conn = Arc::new(Mutex::new(0u64));
-            let rx_clone = Arc::clone(&rx);
-            let pipe_clone = Arc::clone(&pipe_rx);
-            let reorder_clone = Arc::clone(&pipe_reorder);
-            let inflater_clone = Arc::clone(&test_inflater);
-            let sub_clone = Arc::clone(&active_sub);
-            let conn_clone = Arc::clone(&active_conn);
+    fn install_sim_device_handler(
+        panel_width: u16,
+        panel_height: u16,
+        color_scheme: u8,
+    ) -> (Arc<Mutex<u64>>, Arc<Mutex<u64>>) {
+        let rx = Arc::new(Mutex::new(
+            DirectReceiver::new(DirectReceiverConfig {
+                panel_width,
+                panel_height,
+                expected_frame_bytes: 6,
+                supports_compression: true,
+                supports_partial: false,
+                is_1bpp: color_scheme == 0,
+                initial_etag: None,
+            })
+            .unwrap(),
+        ));
+        let pipe_rx = Arc::new(Mutex::new(
+            PipeReceiver::new(PipeReceiverConfig {
+                panel_width,
+                panel_height,
+                expected_frame_bytes: 6,
+                max_window: 8,
+                max_ack_every: 1,
+                max_frame: 244,
+                supports_selective_repeat: true,
+                supports_compression: true,
+                supports_partial: false,
+                is_1bpp: color_scheme == 0,
+                initial_etag: None,
+            })
+            .unwrap(),
+        ));
+        let pipe_reorder = Arc::new(Mutex::new(vec![0u8; 8 * 512]));
+        let test_inflater = Arc::new(Mutex::new(TestZlibInflater::default()));
+        let active_sub = Arc::new(Mutex::new(0u64));
+        let active_conn = Arc::new(Mutex::new(0u64));
+        let sub_clone = Arc::clone(&active_sub);
+        let conn_clone = Arc::clone(&active_conn);
 
-            // Simulated peripheral driving BridgedBleTransport callbacks on a background thread.
-            set_test_command_handler(move |cmd| {
-                let rx = Arc::clone(&rx_clone);
-                let pipe_rx = Arc::clone(&pipe_clone);
-                let reorder_buf = Arc::clone(&reorder_clone);
-                let inflater_ref = Arc::clone(&inflater_clone);
-                let sub_ref = Arc::clone(&sub_clone);
-                let conn_ref = Arc::clone(&conn_clone);
-                std::thread::spawn(move || match cmd.kind.as_str() {
-                    "connect" => {
-                        *conn_ref.lock().unwrap() = cmd.connection_id;
-                        assert!(ble_on_connected(cmd.connection_id));
-                    }
-                    "disconnect" => {
-                        rx.lock().unwrap().reset();
-                        pipe_rx.lock().unwrap().reset();
-                    }
-                    "discover_and_subscribe" => {
-                        *sub_ref.lock().unwrap() = cmd.subscription_id;
-                        let limits = ble_on_gatt_ready(
-                            cmd.connection_id,
-                            cmd.subscription_id,
-                            true,
-                            true,
-                            true,
-                            Some(247),
-                            None,
-                            None,
-                        )
-                        .unwrap();
-                        assert_eq!(limits.max_write_value, 244);
-                    }
-                    "write" => {
-                        let sub_id = *sub_ref.lock().unwrap();
-                        let op = cmd.data.get(1).copied().map(u32::from).unwrap_or(0);
-                        if op == wire::CMD_READ_IDENT {
-                            let ident = vec![
-                                wire::RESP_ACK as u8,
-                                wire::CMD_READ_IDENT as u8,
-                                0,
-                                0,
-                                0,
-                                0,
-                                0,
-                                0,
-                            ];
-                            assert!(ble_on_notification(cmd.connection_id, sub_id, ident));
-                            assert!(ble_on_write_complete(
-                                cmd.connection_id,
-                                cmd.write_token,
-                                None
-                            ));
-                            return;
-                        }
-                        if op == wire::CMD_CONFIG_READ {
-                            // Build valid config response: [0x00, 0x40, len_lo, len_hi, version=1, pkt_num=0, pkt_id=0x20, DisplayConfig(46), crc_lo, crc_hi]
-                            let mut disp = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
-                            disp.set_pixel_width(9);
-                            disp.set_pixel_height(3);
-                            disp.set_color_scheme(0);
-                            disp.set_transmission_modes(0);
-                            let mut body = vec![0u8, 0u8, 1u8, 0u8, 0x20u8];
-                            body.extend_from_slice(disp.as_bytes());
-                            let total_len = (body.len() + 2) as u16;
-                            body[0..2].copy_from_slice(&total_len.to_le_bytes());
-                            let crc = od_proto::config::config_crc(&body).unwrap();
-                            body.extend_from_slice(&crc.to_le_bytes());
-                            let mut cfg =
-                                vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
-                            cfg.extend_from_slice(&total_len.to_le_bytes());
-                            cfg.extend_from_slice(&body);
-                            assert!(ble_on_notification(cmd.connection_id, sub_id, cfg));
-                            assert!(ble_on_write_complete(
-                                cmd.connection_id,
-                                cmd.write_token,
-                                None
-                            ));
-                            return;
-                        }
-                        let mut reply = [0u8; 16];
-                        if matches!(
-                            op,
-                            wire::CMD_PIPE_WRITE_START
-                                | wire::CMD_PIPE_WRITE_DATA
-                                | wire::CMD_PIPE_WRITE_END
-                        ) {
-                            let mut pipe_guard = pipe_rx.lock().unwrap();
-                            let mut reorder = reorder_buf.lock().unwrap();
-                            let mut inflater = inflater_ref.lock().unwrap();
-                            if let Ok(res) = pipe_guard.handle_frame(
-                                &cmd.data,
-                                &mut *inflater,
-                                &mut reorder,
-                                &mut reply,
-                                |_, _| Ok::<(), ()>(()),
-                            ) {
-                                if res.reply_len > 0 {
-                                    assert!(ble_on_notification(
-                                        cmd.connection_id,
-                                        sub_id,
-                                        reply[..res.reply_len].to_vec(),
-                                    ));
-                                }
-                                if matches!(
-                                    res.event,
-                                    PipeReceiveEvent::AutoCommitRefreshRequested
-                                        | PipeReceiveEvent::RefreshRequested { .. }
-                                ) {
-                                    if let Ok(fin) = pipe_guard.complete_refresh(true, &mut reply) {
-                                        assert!(ble_on_notification(
-                                            cmd.connection_id,
-                                            sub_id,
-                                            reply[..fin.reply_len].to_vec(),
-                                        ));
-                                    }
-                                }
-                            }
-                        } else {
-                            let mut guard = rx.lock().unwrap();
-                            let mut inflater = inflater_ref.lock().unwrap();
-                            if let Ok(res) =
-                                guard.handle_frame(&cmd.data, &mut *inflater, &mut reply, |_, _| {
-                                    Ok::<(), ()>(())
-                                })
-                            {
-                                if res.reply_len > 0 {
-                                    // Intentionally emit notification BEFORE write completion!
-                                    assert!(ble_on_notification(
-                                        cmd.connection_id,
-                                        sub_id,
-                                        reply[..res.reply_len].to_vec(),
-                                    ));
-                                }
-                                if matches!(res.event, DirectReceiveEvent::RefreshRequested { .. })
-                                {
-                                    if let Ok(fin) = guard.complete_refresh(true, &mut reply) {
-                                        assert!(ble_on_notification(
-                                            cmd.connection_id,
-                                            sub_id,
-                                            reply[..fin.reply_len].to_vec(),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+        set_test_command_handler(move |cmd| {
+            let rx = Arc::clone(&rx);
+            let pipe_rx = Arc::clone(&pipe_rx);
+            let reorder_buf = Arc::clone(&pipe_reorder);
+            let inflater_ref = Arc::clone(&test_inflater);
+            let sub_ref = Arc::clone(&sub_clone);
+            let conn_ref = Arc::clone(&conn_clone);
+            std::thread::spawn(move || match cmd.kind.as_str() {
+                "connect" => {
+                    *conn_ref.lock().unwrap() = cmd.connection_id;
+                    assert!(ble_on_connected(cmd.connection_id));
+                }
+                "disconnect" => {
+                    rx.lock().unwrap().reset();
+                    pipe_rx.lock().unwrap().reset();
+                }
+                "discover_and_subscribe" => {
+                    *sub_ref.lock().unwrap() = cmd.subscription_id;
+                    let limits = ble_on_gatt_ready(
+                        cmd.connection_id,
+                        cmd.subscription_id,
+                        true,
+                        true,
+                        true,
+                        Some(247),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(limits.max_write_value, 244);
+                }
+                "write" => {
+                    let sub_id = *sub_ref.lock().unwrap();
+                    let op = cmd.data.get(1).copied().map(u32::from).unwrap_or(0);
+                    if op == wire::CMD_READ_IDENT {
+                        let ident = vec![
+                            wire::RESP_ACK as u8,
+                            wire::CMD_READ_IDENT as u8,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ];
+                        assert!(ble_on_notification(cmd.connection_id, sub_id, ident));
                         assert!(ble_on_write_complete(
                             cmd.connection_id,
                             cmd.write_token,
                             None
                         ));
+                        return;
                     }
-                    _ => {}
-                });
+                    if op == wire::CMD_CONFIG_READ {
+                        let mut disp = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+                        disp.set_pixel_width(panel_width);
+                        disp.set_pixel_height(panel_height);
+                        disp.set_color_scheme(color_scheme);
+                        disp.set_transmission_modes(0);
+                        let mut body = vec![0u8, 0u8, 1u8, 0u8, 0x20u8];
+                        body.extend_from_slice(disp.as_bytes());
+                        let total_len = (body.len() + 2) as u16;
+                        body[0..2].copy_from_slice(&total_len.to_le_bytes());
+                        let crc = od_proto::config::config_crc(&body).unwrap();
+                        body.extend_from_slice(&crc.to_le_bytes());
+                        let mut cfg = vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
+                        cfg.extend_from_slice(&total_len.to_le_bytes());
+                        cfg.extend_from_slice(&body);
+                        assert!(ble_on_notification(cmd.connection_id, sub_id, cfg));
+                        assert!(ble_on_write_complete(
+                            cmd.connection_id,
+                            cmd.write_token,
+                            None
+                        ));
+                        return;
+                    }
+                    let mut reply = [0u8; 16];
+                    if matches!(
+                        op,
+                        wire::CMD_PIPE_WRITE_START
+                            | wire::CMD_PIPE_WRITE_DATA
+                            | wire::CMD_PIPE_WRITE_END
+                    ) {
+                        let mut pipe_guard = pipe_rx.lock().unwrap();
+                        let mut reorder = reorder_buf.lock().unwrap();
+                        let mut inflater = inflater_ref.lock().unwrap();
+                        if let Ok(res) = pipe_guard.handle_frame(
+                            &cmd.data,
+                            &mut *inflater,
+                            &mut reorder,
+                            &mut reply,
+                            |_, _| Ok::<(), ()>(()),
+                        ) {
+                            if res.reply_len > 0 {
+                                assert!(ble_on_notification(
+                                    cmd.connection_id,
+                                    sub_id,
+                                    reply[..res.reply_len].to_vec(),
+                                ));
+                            }
+                            if matches!(
+                                res.event,
+                                PipeReceiveEvent::AutoCommitRefreshRequested
+                                    | PipeReceiveEvent::RefreshRequested { .. }
+                            ) {
+                                if let Ok(fin) = pipe_guard.complete_refresh(true, &mut reply) {
+                                    assert!(ble_on_notification(
+                                        cmd.connection_id,
+                                        sub_id,
+                                        reply[..fin.reply_len].to_vec(),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let mut guard = rx.lock().unwrap();
+                        let mut inflater = inflater_ref.lock().unwrap();
+                        if let Ok(res) =
+                            guard.handle_frame(&cmd.data, &mut *inflater, &mut reply, |_, _| {
+                                Ok::<(), ()>(())
+                            })
+                        {
+                            if res.reply_len > 0 {
+                                assert!(ble_on_notification(
+                                    cmd.connection_id,
+                                    sub_id,
+                                    reply[..res.reply_len].to_vec(),
+                                ));
+                            }
+                            if matches!(res.event, DirectReceiveEvent::RefreshRequested { .. }) {
+                                if let Ok(fin) = guard.complete_refresh(true, &mut reply) {
+                                    assert!(ble_on_notification(
+                                        cmd.connection_id,
+                                        sub_id,
+                                        reply[..fin.reply_len].to_vec(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    assert!(ble_on_write_complete(
+                        cmd.connection_id,
+                        cmd.write_token,
+                        None
+                    ));
+                }
+                _ => {}
             });
+        });
+
+        (active_conn, active_sub)
+    }
+
+    #[test]
+    fn bridged_ble_session_replays_od31_fixture_notify_before_write_and_reconnect() {
+        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        futures::executor::block_on(async {
+            let (active_conn, active_sub) = install_sim_device_handler(9, 3, 0);
 
             let cancel = Arc::new(AtomicBool::new(false));
             let report = ble_run_upload_session(
@@ -2216,5 +2358,73 @@ mod tests {
         assert!(cmds
             .iter()
             .any(|c| c.kind == "disconnect" && c.connection_id == 777));
+    }
+
+    #[test]
+    fn ble_probe_tag_caches_panel_and_upload_emits_probing_metadata() {
+        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        futures::executor::block_on(async {
+            let progress_events = Arc::new(Mutex::new(Vec::<BleProgressEvent>::new()));
+            {
+                let mut hub = bridge_hub().lock().unwrap();
+                hub.known_panels.remove("probe-x4");
+                hub.known_palettes.remove(&("probe-x4".to_owned(), 0));
+                let pe = Arc::clone(&progress_events);
+                hub.progress_sink = Some(Box::new(move |ev| {
+                    pe.lock().unwrap().push(ev);
+                }));
+            }
+            let _ = install_sim_device_handler(9, 3, 0);
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let probed = ble_probe_tag(10, "probe-x4".to_owned(), Arc::clone(&cancel))
+                .await
+                .unwrap();
+            assert_eq!(probed.device_key, "probe-x4");
+            assert!(probed.config_read_ok);
+            assert_eq!(probed.panel_width, 9);
+            assert_eq!(probed.panel_height, 3);
+            assert_eq!(probed.color_scheme_wire, 0);
+            {
+                let hub = bridge_hub().lock().unwrap();
+                assert_eq!(
+                    hub.known_panels.get("probe-x4").copied(),
+                    Some((9, 3, ColorScheme::Mono1Bpp))
+                );
+            }
+
+            let report = ble_run_upload_session(
+                BleUploadSessionRequest {
+                    job_id: 11,
+                    device_key: "probe-x4".to_owned(),
+                    simulated: true,
+                    fixture_name: Some("mono_odd".to_owned()),
+                    width: 0,
+                    height: 0,
+                    color_scheme_wire: 0xFF,
+                    rgba: Vec::new(),
+                    encoded_image: Vec::new(),
+                    rotation_deg: 0,
+                    fit_mode: "cover".to_owned(),
+                    contrast: 1.0,
+                    auto_contrast: false,
+                    algorithm: "ordered".to_owned(),
+                    refresh_mode: "full".to_owned(),
+                },
+                Arc::clone(&cancel),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.outcome, "completed");
+
+            let events = progress_events.lock().unwrap();
+            assert!(events.iter().any(|ev| {
+                ev.job_id == 11
+                    && ev.stage == "probing"
+                    && ev.panel_width == 9
+                    && ev.panel_height == 3
+                    && ev.color_scheme_wire == 0
+            }));
+        });
     }
 }

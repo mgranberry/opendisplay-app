@@ -68,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1275604223;
+  int get rustContentHash => 75347342;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -124,6 +124,11 @@ abstract class RustLibApi extends BaseApi {
   Stream<BleBridgeCommand> crateApiBleOpenCommandChannel();
 
   Stream<BleProgressEvent> crateApiBleOpenProgressChannel();
+
+  Future<BleProbedTagConfig> crateApiBleProbeTag({
+    required BigInt jobId,
+    required String deviceKey,
+  });
 
   int crateApiBleRetireAll({required String reason});
 
@@ -509,13 +514,47 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<BleProbedTagConfig> crateApiBleProbeTag({
+    required BigInt jobId,
+    required String deviceKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(jobId, serializer);
+          sse_encode_String(deviceKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 12,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_probed_tag_config,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBleProbeTagConstMeta,
+        argValues: [jobId, deviceKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleProbeTagConstMeta => const TaskConstMeta(
+    debugName: "ble_probe_tag",
+    argNames: ["jobId", "deviceKey"],
+  );
+
+  @override
   int crateApiBleRetireAll({required String reason}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(reason, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -543,7 +582,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 14,
             port: port_,
           );
         },
@@ -570,7 +609,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_64,
@@ -593,7 +632,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(scanGen, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -616,7 +655,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -638,7 +677,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_bridge_device_info,
@@ -666,7 +705,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 19,
             port: port_,
           );
         },
@@ -699,7 +738,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 20,
             port: port_,
           );
         },
@@ -732,7 +771,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 20,
+              funcId: 21,
               port: port_,
             );
           },
@@ -766,7 +805,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 22,
             port: port_,
           );
         },
@@ -916,11 +955,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BleProbedTagConfig dco_decode_ble_probed_tag_config(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return BleProbedTagConfig(
+      deviceKey: dco_decode_String(arr[0]),
+      configReadOk: dco_decode_bool(arr[1]),
+      panelWidth: dco_decode_u_16(arr[2]),
+      panelHeight: dco_decode_u_16(arr[3]),
+      colorSchemeWire: dco_decode_u_8(arr[4]),
+      hasCalibration: dco_decode_bool(arr[5]),
+    );
+  }
+
+  @protected
   BleProgressEvent dco_decode_ble_progress_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return BleProgressEvent(
       jobId: dco_decode_u_64(arr[0]),
       stage: dco_decode_String(arr[1]),
@@ -929,6 +984,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       totalBytes: dco_decode_u_64(arr[4]),
       writes: dco_decode_u_64(arr[5]),
       elapsedMs: dco_decode_u_64(arr[6]),
+      panelWidth: dco_decode_u_16(arr[7]),
+      panelHeight: dco_decode_u_16(arr[8]),
+      colorSchemeWire: dco_decode_u_8(arr[9]),
     );
   }
 
@@ -1468,6 +1526,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BleProbedTagConfig sse_decode_ble_probed_tag_config(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_configReadOk = sse_decode_bool(deserializer);
+    var var_panelWidth = sse_decode_u_16(deserializer);
+    var var_panelHeight = sse_decode_u_16(deserializer);
+    var var_colorSchemeWire = sse_decode_u_8(deserializer);
+    var var_hasCalibration = sse_decode_bool(deserializer);
+    return BleProbedTagConfig(
+      deviceKey: var_deviceKey,
+      configReadOk: var_configReadOk,
+      panelWidth: var_panelWidth,
+      panelHeight: var_panelHeight,
+      colorSchemeWire: var_colorSchemeWire,
+      hasCalibration: var_hasCalibration,
+    );
+  }
+
+  @protected
   BleProgressEvent sse_decode_ble_progress_event(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_jobId = sse_decode_u_64(deserializer);
@@ -1477,6 +1556,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_totalBytes = sse_decode_u_64(deserializer);
     var var_writes = sse_decode_u_64(deserializer);
     var var_elapsedMs = sse_decode_u_64(deserializer);
+    var var_panelWidth = sse_decode_u_16(deserializer);
+    var var_panelHeight = sse_decode_u_16(deserializer);
+    var var_colorSchemeWire = sse_decode_u_8(deserializer);
     return BleProgressEvent(
       jobId: var_jobId,
       stage: var_stage,
@@ -1485,6 +1567,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       totalBytes: var_totalBytes,
       writes: var_writes,
       elapsedMs: var_elapsedMs,
+      panelWidth: var_panelWidth,
+      panelHeight: var_panelHeight,
+      colorSchemeWire: var_colorSchemeWire,
     );
   }
 
@@ -2176,6 +2261,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_ble_probed_tag_config(
+    BleProbedTagConfig self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_bool(self.configReadOk, serializer);
+    sse_encode_u_16(self.panelWidth, serializer);
+    sse_encode_u_16(self.panelHeight, serializer);
+    sse_encode_u_8(self.colorSchemeWire, serializer);
+    sse_encode_bool(self.hasCalibration, serializer);
+  }
+
+  @protected
   void sse_encode_ble_progress_event(
     BleProgressEvent self,
     SseSerializer serializer,
@@ -2188,6 +2287,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.totalBytes, serializer);
     sse_encode_u_64(self.writes, serializer);
     sse_encode_u_64(self.elapsedMs, serializer);
+    sse_encode_u_16(self.panelWidth, serializer);
+    sse_encode_u_16(self.panelHeight, serializer);
+    sse_encode_u_8(self.colorSchemeWire, serializer);
   }
 
   @protected

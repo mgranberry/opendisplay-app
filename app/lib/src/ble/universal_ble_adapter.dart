@@ -293,7 +293,13 @@ class BleBridgeController extends ChangeNotifier {
   List<frb_ble.BleDiscoveredTag> _tags = const [];
   frb_ble.BleDiscoveredTag? _selectedTag;
   BigInt? _activeJobId;
+  String? _activeUploadDeviceKey;
   bool _uploading = false;
+  final Map<String, frb_ble.BleProbedTagConfig> _tagConfigs = {};
+  bool _probing = false;
+  String? _probingDeviceKey;
+  BigInt? _probingJobId;
+  Future<void>? _probeFuture;
   frb_ble.BleSessionReport? _lastReport;
   frb_ble.BleProgressEvent? _latestProgress;
   String? _lastError;
@@ -310,6 +316,12 @@ class BleBridgeController extends ChangeNotifier {
   frb_ble.BleDiscoveredTag? get selectedTag => _selectedTag;
   bool get isScanning => _status == BleAdapterStatus.scanning;
   bool get isUploading => _uploading;
+  bool get isProbing => _probing;
+  String? get probingDeviceKey => _probingDeviceKey;
+  frb_ble.BleProbedTagConfig? get selectedTagConfig =>
+      _selectedTag == null ? null : _tagConfigs[_selectedTag!.deviceKey];
+  frb_ble.BleProbedTagConfig? cachedConfigFor(String deviceKey) =>
+      _tagConfigs[deviceKey];
   frb_ble.BleSessionReport? get lastReport => _lastReport;
   frb_ble.BleProgressEvent? get latestProgress => _latestProgress;
   String? get lastError => _lastError;
@@ -352,6 +364,18 @@ class BleBridgeController extends ChangeNotifier {
       if (_disposed) return;
       if (_activeJobId == null || ev.jobId != _activeJobId) return;
       _latestProgress = ev;
+      final deviceKey = _activeUploadDeviceKey;
+      if (deviceKey != null && ev.panelWidth > 0 && ev.panelHeight > 0) {
+        final prev = _tagConfigs[deviceKey];
+        _tagConfigs[deviceKey] = frb_ble.BleProbedTagConfig(
+          deviceKey: deviceKey,
+          configReadOk: true,
+          panelWidth: ev.panelWidth,
+          panelHeight: ev.panelHeight,
+          colorSchemeWire: ev.colorSchemeWire,
+          hasCalibration: prev?.hasCalibration ?? false,
+        );
+      }
       _safeNotify();
     });
   }
@@ -431,10 +455,91 @@ class BleBridgeController extends ChangeNotifier {
     }
   }
 
-  void selectTag(frb_ble.BleDiscoveredTag tag) {
+  void selectTag(frb_ble.BleDiscoveredTag tag, {bool autoProbe = true}) {
     if (_disposed) return;
     _selectedTag = tag;
+    _lastError = null;
     _safeNotify();
+    if (autoProbe && !_uploading && _tagConfigs[tag.deviceKey] == null) {
+      unawaited(probeSelectedTag());
+    }
+  }
+
+  Future<frb_ble.BleProbedTagConfig?> probeSelectedTag({
+    bool force = false,
+  }) async {
+    final tag = _selectedTag;
+    if (_disposed || tag == null || _uploading) return null;
+    if (!force && _tagConfigs[tag.deviceKey] != null) {
+      return _tagConfigs[tag.deviceKey];
+    }
+    if (_probing) {
+      if (_probingDeviceKey == tag.deviceKey && _probeFuture != null) {
+        await _probeFuture;
+        return _tagConfigs[tag.deviceKey];
+      }
+      await _cancelInFlightProbe();
+      if (_disposed || _uploading || _selectedTag?.deviceKey != tag.deviceKey) {
+        return null;
+      }
+    }
+
+    final completer = Completer<void>();
+    _probeFuture = completer.future;
+    _probing = true;
+    _probingDeviceKey = tag.deviceKey;
+    _lastError = null;
+    _safeNotify();
+
+    try {
+      await bind();
+      await stopScan();
+      await _cmdQueue;
+      if (_disposed || _uploading || _selectedTag?.deviceKey != tag.deviceKey) {
+        return null;
+      }
+
+      final jobId = frb.allocateJobId();
+      _probingJobId = jobId;
+      final cfg = await frb.bleProbeTag(jobId: jobId, deviceKey: tag.deviceKey);
+      if (_disposed) return null;
+      if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
+        _tagConfigs[tag.deviceKey] = cfg;
+      }
+      return cfg;
+    } catch (err) {
+      if (!_disposed &&
+          _selectedTag?.deviceKey == tag.deviceKey &&
+          err.toString() != 'probe cancelled') {
+        _lastError = err.toString();
+      }
+      return null;
+    } finally {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await _cmdQueue;
+      _probing = false;
+      _probingDeviceKey = null;
+      _probingJobId = null;
+      _probeFuture = null;
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+      _safeNotify();
+    }
+  }
+
+  Future<void> _cancelInFlightProbe() async {
+    final jobId = _probingJobId;
+    if (jobId != null && _bound) {
+      frb.cancelUpload(jobId: jobId);
+      await retireAll('probe_superseded');
+    }
+    final pending = _probeFuture;
+    if (pending != null) {
+      try {
+        await pending;
+      } catch (_) {}
+    }
   }
 
   Future<frb_ble.BleSessionReport?> sendTestPattern({
@@ -451,11 +556,16 @@ class BleBridgeController extends ChangeNotifier {
     if (_disposed || tag == null || _uploading) return null;
     // Set _uploading synchronously before the first await so double-taps cannot re-enter.
     _uploading = true;
+    _activeUploadDeviceKey = tag.deviceKey;
     _latestProgress = null;
     _lastError = null;
     _safeNotify();
 
     try {
+      if (_probing) {
+        await _cancelInFlightProbe();
+        if (_disposed) return null;
+      }
       await bind();
       await stopScan();
       await _cmdQueue;
@@ -464,20 +574,29 @@ class BleBridgeController extends ChangeNotifier {
       final jobId = frb.allocateJobId();
       _activeJobId = jobId;
 
-      final knownSameTag = _lastReport != null &&
-          _lastReport!.deviceKey == tag.deviceKey &&
-          _lastReport!.panelWidth > 0;
+      final cached = _tagConfigs[tag.deviceKey];
+      final fallbackReport = (_lastReport != null &&
+              _lastReport!.deviceKey == tag.deviceKey &&
+              _lastReport!.panelWidth > 0)
+          ? _lastReport
+          : null;
+      final knownWidth = cached?.panelWidth ?? fallbackReport?.panelWidth ?? 0;
+      final knownHeight =
+          cached?.panelHeight ?? fallbackReport?.panelHeight ?? 0;
+      final knownScheme =
+          cached?.colorSchemeWire ?? fallbackReport?.colorSchemeWire ?? 0xFF;
+
       final report = await frb.bleRunUploadSession(
         req: frb_ble.BleUploadSessionRequest(
           jobId: jobId,
           deviceKey: tag.deviceKey,
           simulated: simulated,
           fixtureName: null,
-          width: knownSameTag ? _lastReport!.panelWidth : 0,
-          height: knownSameTag ? _lastReport!.panelHeight : 0,
+          width: knownWidth,
+          height: knownHeight,
           colorSchemeWire: colorSchemeWire != 0xFF
               ? colorSchemeWire
-              : (knownSameTag ? _lastReport!.colorSchemeWire : 0xFF),
+              : knownScheme,
           rgba: Uint8List(0),
           encodedImage: encodedImage ?? Uint8List(0),
           rotationDeg: rotationDeg,
@@ -490,6 +609,17 @@ class BleBridgeController extends ChangeNotifier {
       );
       if (_disposed) return null;
       _lastReport = report;
+      if (report.panelWidth > 0 && report.panelHeight > 0) {
+        final prev = _tagConfigs[tag.deviceKey];
+        _tagConfigs[tag.deviceKey] = frb_ble.BleProbedTagConfig(
+          deviceKey: tag.deviceKey,
+          configReadOk: report.configReadOk,
+          panelWidth: report.panelWidth,
+          panelHeight: report.panelHeight,
+          colorSchemeWire: report.colorSchemeWire,
+          hasCalibration: prev?.hasCalibration ?? false,
+        );
+      }
       _lastError = report.error;
       return report;
     } catch (err) {
@@ -503,6 +633,7 @@ class BleBridgeController extends ChangeNotifier {
       await Future<void>.delayed(const Duration(milliseconds: 50));
       await _cmdQueue;
       _uploading = false;
+      _activeUploadDeviceKey = null;
       _activeJobId = null;
       _safeNotify();
     }
@@ -729,6 +860,10 @@ class BleBridgeController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    final probeId = _probingJobId;
+    if (probeId != null && _bound) {
+      frb.cancelUpload(jobId: probeId);
+    }
     unawaited(_availSub?.cancel());
     _availSub = null;
     unawaited(_cmdSub?.cancel());
