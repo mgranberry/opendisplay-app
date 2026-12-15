@@ -1,10 +1,11 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import 'src/android/quick_send_bridge.dart';
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/intake/image_intake.dart';
@@ -30,6 +31,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
     this.intakeController,
     this.mockStore,
     this.autoDiscoverOnBoot,
+    this.quickSendDriver,
   });
 
   final StudioBridge? bridge;
@@ -37,6 +39,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
   final ImageIntakeController? intakeController;
   final StudioMockStore? mockStore;
   final bool? autoDiscoverOnBoot;
+  final QuickSendDriver? quickSendDriver;
 
   @override
   Widget build(BuildContext context) {
@@ -50,6 +53,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
         intakeController: intakeController,
         mockStore: mockStore,
         autoDiscoverOnBoot: autoDiscoverOnBoot,
+        quickSendDriver: quickSendDriver,
       ),
     );
   }
@@ -63,6 +67,7 @@ class StudioShellPage extends StatefulWidget {
     this.intakeController,
     this.mockStore,
     this.autoDiscoverOnBoot,
+    this.quickSendDriver,
   });
 
   final StudioBridge? bridge;
@@ -70,6 +75,7 @@ class StudioShellPage extends StatefulWidget {
   final ImageIntakeController? intakeController;
   final StudioMockStore? mockStore;
   final bool? autoDiscoverOnBoot;
+  final QuickSendDriver? quickSendDriver;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -93,7 +99,8 @@ class _LastSentPreview {
   final String? paletteId;
 }
 
-class _StudioShellPageState extends State<StudioShellPage> {
+class _StudioShellPageState extends State<StudioShellPage>
+    with WidgetsBindingObserver {
   late final StudioUploadController _controller;
   late final BleBridgeController _ble;
   late final bool _ownsBle;
@@ -101,6 +108,9 @@ class _StudioShellPageState extends State<StudioShellPage> {
   late final bool _ownsIntake;
   late final StudioMockStore _mocks;
   late final bool _ownsMocks;
+  QuickSendDriver? _quickSend;
+  StreamSubscription<void>? _quickSendSub;
+  bool _autoSendNextPick = false;
 
   StudioDestination _destination = StudioDestination.studio;
   late final TextEditingController _tagsSearchController =
@@ -138,11 +148,102 @@ class _StudioShellPageState extends State<StudioShellPage> {
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
     unawaited(_ble.loadRememberedDevices());
+    WidgetsBinding.instance.addObserver(this);
+    _quickSend =
+        widget.quickSendDriver ??
+        ((widget.bleController == null && widget.bridge == null)
+            ? MethodChannelQuickSendDriver()
+            : null);
+    if (_quickSend != null) {
+      _quickSendSub = _quickSend!.quickSendEvents.listen((_) {
+        if (mounted) _handleQuickSendTrigger();
+      });
+      unawaited(_checkPendingQuickSend());
+    }
     final autoDiscover =
         widget.autoDiscoverOnBoot ??
         (widget.bleController == null && widget.bridge == null);
     if (autoDiscover) {
       unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: false));
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      if (_ble.isScanning) {
+        unawaited(_ble.stopScan());
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(_checkPendingQuickSend());
+      _syncQuickSendTile();
+    }
+  }
+
+  Future<void> _checkPendingQuickSend() async {
+    final driver = _quickSend;
+    if (driver == null) return;
+    final pending = await driver.consumePendingQuickSend();
+    if (pending && mounted) {
+      _handleQuickSendTrigger();
+    }
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _syncQuickSendTile() {
+    final driver = _quickSend;
+    if (driver == null) return;
+    final selected = _ble.selectedTag;
+    final cfg = _ble.selectedTagConfig;
+    final targetName =
+        cfg?.friendlyName ?? selected?.localName ?? selected?.deviceKey;
+    final state = _ble.isUploading
+        ? 'uploading'
+        : (selected == null
+              ? 'no_device'
+              : ((!_ble.isLanDevice(selected.deviceKey) &&
+                        _ble.status == BleAdapterStatus.permissionDenied)
+                    ? 'permission_denied'
+                    : 'idle'));
+    unawaited(driver.updateTileState(targetName: targetName, state: state));
+  }
+
+  void _handleQuickSendTrigger() {
+    if (_ble.isUploading) {
+      _showSnack('Transfer already in progress');
+      return;
+    }
+    final selected = _ble.selectedTag;
+    if (selected == null) {
+      _showSnack('No display selected — scan or choose a display first');
+      setState(() => _destination = StudioDestination.studio);
+      unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: true));
+      return;
+    }
+    if (_ble.hasUncertainUpload(selected.deviceKey)) {
+      _showSnack(
+        'Previous send may have completed — confirm in Studio before resending',
+      );
+      setState(() => _destination = StudioDestination.studio);
+      return;
+    }
+    if (!_ble.isLanDevice(selected.deviceKey) &&
+        _ble.status == BleAdapterStatus.permissionDenied) {
+      _showSnack('Bluetooth permission required for Quick Send');
+      setState(() => _destination = StudioDestination.studio);
+      return;
+    }
+    if (_intake.selectedBytes != null) {
+      unawaited(_sendToSelectedTag(trigger: 'quick_send'));
+    } else {
+      _autoSendNextPick = true;
+      unawaited(_intake.pickSingle());
     }
   }
 
@@ -212,11 +313,16 @@ class _StudioShellPageState extends State<StudioShellPage> {
             : _colorModeWire,
       );
     }
+    _syncQuickSendTile();
     if (mounted) setState(() {});
   }
 
   void _onIntakeChanged() {
     if (!mounted) return;
+    if (_autoSendNextPick && _intake.selectedBytes != null) {
+      _autoSendNextPick = false;
+      unawaited(_sendToSelectedTag(trigger: 'quick_send'));
+    }
     final p = _intake.preview;
     if (p != null) {
       if (_decodedBleGeneration != p.generation) {
@@ -286,6 +392,8 @@ class _StudioShellPageState extends State<StudioShellPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _quickSendSub?.cancel();
     _controller.removeListener(_onControllerChanged);
     _controller.dispose();
     _ble.removeListener(_onBleChanged);
@@ -422,6 +530,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
       isSelected: isSelected,
       isClaimed: _ble.isClaimed(tag.deviceKey),
       isHeard: _ble.isHeard(tag.deviceKey),
+      isLan: _ble.isLanDevice(tag.deviceKey),
       isProbing: isProbingThis,
       isUploadingThis: isUploadingThis,
       anyUploading: _ble.isUploading,
@@ -631,6 +740,100 @@ class _StudioShellPageState extends State<StudioShellPage> {
     );
   }
 
+  Widget _buildPermissionOrLinkBanner() {
+    if (_ble.status != BleAdapterStatus.permissionDenied &&
+        _ble.status != BleAdapterStatus.poweredOff) {
+      return const SizedBox.shrink();
+    }
+    final isPerm = _ble.status == BleAdapterStatus.permissionDenied;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Card(
+        color: StudioColors.terracottaSoft,
+        child: ListTile(
+          leading: Icon(
+            isPerm ? Icons.bluetooth_disabled : Icons.bluetooth_searching,
+            color: StudioColors.crimsonAccent,
+          ),
+          title: Text(
+            isPerm ? 'Bluetooth permission needed' : 'Bluetooth is turned off',
+            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+          ),
+          subtitle: Text(
+            isPerm
+                ? 'Grant nearby devices permission to scan and send over BLE.'
+                : 'Turn on Bluetooth to reach nearby displays, or add a LAN display.',
+            style: const TextStyle(fontSize: 12),
+          ),
+          trailing: TextButton(
+            onPressed: () => unawaited(
+              _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+            ),
+            child: Text(isPerm ? 'Grant' : 'Retry'),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showAddLanDialog() async {
+    final hostCtrl = TextEditingController();
+    final portCtrl = TextEditingController(text: '2446');
+    final nameCtrl = TextEditingController();
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Add LAN Display'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: hostCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Host or IP address',
+                hintText: '192.168.1.50',
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: portCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'TCP Port'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: nameCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Display name (optional)',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Add'),
+          ),
+        ],
+      ),
+    );
+    if (result == true && hostCtrl.text.trim().isNotEmpty) {
+      final port = int.tryParse(portCtrl.text.trim()) ?? 2446;
+      _ble.addLanEndpoint(
+        host: hostCtrl.text.trim(),
+        port: port,
+        name: nameCtrl.text,
+      );
+    }
+    hostCtrl.dispose();
+    portCtrl.dispose();
+    nameCtrl.dispose();
+  }
+
   Widget _buildStudioView() {
     final visible = _ble.visibleTags;
 
@@ -643,6 +846,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: [
+          _buildPermissionOrLinkBanner(),
           if (_ble.lastError != null) ...[
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
@@ -703,6 +907,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
             ),
             const SizedBox(height: 12),
           ],
+          _buildPermissionOrLinkBanner(),
           Card(
             color: StudioColors.terracottaSoft,
             child: ListTile(
@@ -746,7 +951,16 @@ class _StudioShellPageState extends State<StudioShellPage> {
               ),
             ),
           ],
-          const SizedBox(height: 16),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => unawaited(_showAddLanDialog()),
+              icon: const Icon(Icons.lan_outlined, size: 17),
+              label: const Text('Add LAN Display'),
+            ),
+          ),
+          const SizedBox(height: 12),
           if (tags.isEmpty)
             _buildEmptyDisplaysCard()
           else ...[
@@ -1007,6 +1221,31 @@ class _StudioShellPageState extends State<StudioShellPage> {
                 value: _mocks.widgetMirrorEnabled,
                 onChanged: _mocks.setWidgetMirrorEnabled,
               ),
+              if (_ble.lastReport != null) ...[
+                const Divider(height: 8),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(
+                    Icons.copy_all_outlined,
+                    color: StudioColors.terracotta,
+                  ),
+                  title: const Text(
+                    'Copy Last Transfer Report (JSON)',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    'Last upload: ${_ble.lastReport!.outcome} · ${_ble.lastReport!.e2EUs} µs',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onTap: () {
+                    final json = _ble.exportLastReportJson();
+                    if (json != null) {
+                      unawaited(Clipboard.setData(ClipboardData(text: json)));
+                      _showSnack('Transfer report copied to clipboard');
+                    }
+                  },
+                ),
+              ],
             ],
           ),
         ),
@@ -1042,7 +1281,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
     );
   }
 
-  Future<void> _sendToSelectedTag() async {
+  Future<void> _sendToSelectedTag({String trigger = 'foreground'}) async {
     final photo = _intake.selectedBytes;
     final tag = _ble.selectedTag;
     if (photo == null || tag == null) return;
@@ -1064,6 +1303,7 @@ class _StudioShellPageState extends State<StudioShellPage> {
         fitMode: _intake.fitMode,
         contrast: _intake.contrast,
         autoContrast: _intake.autoContrast,
+        trigger: trigger,
       );
       if (mounted &&
           report != null &&

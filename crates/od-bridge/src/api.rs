@@ -22,6 +22,7 @@ pub use crate::ble::{
     BleIngestResult, BleMsdEntry, BleProbedTagConfig, BleProgressEvent, BleSessionReport,
     BleUploadSessionRequest,
 };
+pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 
 /// Device summary returned by Rust discovery (`OD-42`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -613,6 +614,29 @@ pub async fn ble_run_upload_session(
 ) -> Result<BleSessionReport, String> {
     let guard = JobGuard::register(req.job_id);
     crate::ble::ble_run_upload_session(req, Arc::clone(&guard.cancelled)).await
+}
+
+/// Discover OpenDisplay LAN endpoints via mDNS (`_opendisplay._tcp.local.`).
+pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, String> {
+    crate::lan::lan_discover_tags(timeout_ms)
+}
+
+/// Connect to a LAN OpenDisplay endpoint over framed TCP, run `ReadIdent` +
+/// `ReadConfig`, cache panel & calibration metadata, and return `BleProbedTagConfig`.
+pub fn lan_probe_tag(
+    job_id: u64,
+    host: String,
+    port: u16,
+    device_key: String,
+) -> Result<BleProbedTagConfig, String> {
+    let guard = JobGuard::register(job_id);
+    crate::lan::lan_probe_tag(job_id, host, port, device_key, Arc::clone(&guard.cancelled))
+}
+
+/// Run a full LAN upload session (`ReadIdent`, `ReadConfig`, dither, framed TCP upload).
+pub fn lan_run_upload_session(req: LanUploadRequest) -> Result<BleSessionReport, String> {
+    let guard = JobGuard::register(req.job_id);
+    crate::lan::lan_run_upload_session(req, Arc::clone(&guard.cancelled))
 }
 
 #[cfg(test)]

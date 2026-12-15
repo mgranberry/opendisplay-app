@@ -12,6 +12,7 @@ import 'dart:convert';
 import 'frb_generated.dart';
 import 'frb_generated.io.dart'
     if (dart.library.js_interop) 'frb_generated.web.dart';
+import 'lan.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
@@ -68,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -526715566;
+  int get rustContentHash => 1156842843;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -145,6 +146,21 @@ abstract class RustLibApi extends BaseApi {
   void crateApiBleScanStop({required BigInt scanGen});
 
   bool crateApiCancelUpload({required BigInt jobId});
+
+  Future<List<LanDiscoveredTag>> crateApiLanDiscoverTags({
+    required BigInt timeoutMs,
+  });
+
+  Future<BleProbedTagConfig> crateApiLanProbeTag({
+    required BigInt jobId,
+    required String host,
+    required int port,
+    required String deviceKey,
+  });
+
+  Future<BleSessionReport> crateApiLanRunUploadSession({
+    required LanUploadRequest req,
+  });
 
   List<BridgeDeviceInfo> crateApiListScriptedDevices();
 
@@ -704,12 +720,115 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "cancel_upload", argNames: ["jobId"]);
 
   @override
+  Future<List<LanDiscoveredTag>> crateApiLanDiscoverTags({
+    required BigInt timeoutMs,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(timeoutMs, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 19,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_lan_discovered_tag,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiLanDiscoverTagsConstMeta,
+        argValues: [timeoutMs],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLanDiscoverTagsConstMeta => const TaskConstMeta(
+    debugName: "lan_discover_tags",
+    argNames: ["timeoutMs"],
+  );
+
+  @override
+  Future<BleProbedTagConfig> crateApiLanProbeTag({
+    required BigInt jobId,
+    required String host,
+    required int port,
+    required String deviceKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(jobId, serializer);
+          sse_encode_String(host, serializer);
+          sse_encode_u_16(port, serializer);
+          sse_encode_String(deviceKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 20,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_probed_tag_config,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiLanProbeTagConstMeta,
+        argValues: [jobId, host, port, deviceKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLanProbeTagConstMeta => const TaskConstMeta(
+    debugName: "lan_probe_tag",
+    argNames: ["jobId", "host", "port", "deviceKey"],
+  );
+
+  @override
+  Future<BleSessionReport> crateApiLanRunUploadSession({
+    required LanUploadRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_lan_upload_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 21,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_session_report,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiLanRunUploadSessionConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLanRunUploadSessionConstMeta =>
+      const TaskConstMeta(
+        debugName: "lan_run_upload_session",
+        argNames: ["req"],
+      );
+
+  @override
   List<BridgeDeviceInfo> crateApiListScriptedDevices() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_bridge_device_info,
@@ -737,7 +856,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 23,
             port: port_,
           );
         },
@@ -770,7 +889,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 24,
             port: port_,
           );
         },
@@ -803,7 +922,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 22,
+              funcId: 25,
               port: port_,
             );
           },
@@ -837,7 +956,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 26,
             port: port_,
           );
         },
@@ -1156,6 +1275,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  LanUploadRequest dco_decode_box_autoadd_lan_upload_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_lan_upload_request(raw);
+  }
+
+  @protected
   PreviewRequest dco_decode_box_autoadd_preview_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_preview_request(raw);
@@ -1248,6 +1373,47 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  LanDiscoveredTag dco_decode_lan_discovered_tag(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return LanDiscoveredTag(
+      deviceKey: dco_decode_String(arr[0]),
+      instanceName: dco_decode_String(arr[1]),
+      host: dco_decode_String(arr[2]),
+      port: dco_decode_u_16(arr[3]),
+      mac: dco_decode_String(arr[4]),
+      tls: dco_decode_bool(arr[5]),
+    );
+  }
+
+  @protected
+  LanUploadRequest dco_decode_lan_upload_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
+    return LanUploadRequest(
+      jobId: dco_decode_u_64(arr[0]),
+      host: dco_decode_String(arr[1]),
+      port: dco_decode_u_16(arr[2]),
+      deviceKey: dco_decode_String(arr[3]),
+      encodedImage: dco_decode_list_prim_u_8_strict(arr[4]),
+      width: dco_decode_u_16(arr[5]),
+      height: dco_decode_u_16(arr[6]),
+      colorSchemeWire: dco_decode_u_8(arr[7]),
+      driveMode: dco_decode_opt_box_autoadd_u_8(arr[8]),
+      rotationDeg: dco_decode_u_16(arr[9]),
+      fitMode: dco_decode_String(arr[10]),
+      contrast: dco_decode_f_64(arr[11]),
+      autoContrast: dco_decode_bool(arr[12]),
+      algorithm: dco_decode_String(arr[13]),
+      refreshMode: dco_decode_String(arr[14]),
+    );
+  }
+
+  @protected
   List<BleDiscoveredTag> dco_decode_list_ble_discovered_tag(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_ble_discovered_tag).toList();
@@ -1269,6 +1435,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<BridgeDeviceInfo> dco_decode_list_bridge_device_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_bridge_device_info).toList();
+  }
+
+  @protected
+  List<LanDiscoveredTag> dco_decode_list_lan_discovered_tag(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_lan_discovered_tag).toList();
   }
 
   @protected
@@ -1848,6 +2020,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  LanUploadRequest sse_decode_box_autoadd_lan_upload_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_lan_upload_request(deserializer));
+  }
+
+  @protected
   PreviewRequest sse_decode_box_autoadd_preview_request(
     SseDeserializer deserializer,
   ) {
@@ -1960,6 +2140,62 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  LanDiscoveredTag sse_decode_lan_discovered_tag(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_instanceName = sse_decode_String(deserializer);
+    var var_host = sse_decode_String(deserializer);
+    var var_port = sse_decode_u_16(deserializer);
+    var var_mac = sse_decode_String(deserializer);
+    var var_tls = sse_decode_bool(deserializer);
+    return LanDiscoveredTag(
+      deviceKey: var_deviceKey,
+      instanceName: var_instanceName,
+      host: var_host,
+      port: var_port,
+      mac: var_mac,
+      tls: var_tls,
+    );
+  }
+
+  @protected
+  LanUploadRequest sse_decode_lan_upload_request(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_jobId = sse_decode_u_64(deserializer);
+    var var_host = sse_decode_String(deserializer);
+    var var_port = sse_decode_u_16(deserializer);
+    var var_deviceKey = sse_decode_String(deserializer);
+    var var_encodedImage = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_width = sse_decode_u_16(deserializer);
+    var var_height = sse_decode_u_16(deserializer);
+    var var_colorSchemeWire = sse_decode_u_8(deserializer);
+    var var_driveMode = sse_decode_opt_box_autoadd_u_8(deserializer);
+    var var_rotationDeg = sse_decode_u_16(deserializer);
+    var var_fitMode = sse_decode_String(deserializer);
+    var var_contrast = sse_decode_f_64(deserializer);
+    var var_autoContrast = sse_decode_bool(deserializer);
+    var var_algorithm = sse_decode_String(deserializer);
+    var var_refreshMode = sse_decode_String(deserializer);
+    return LanUploadRequest(
+      jobId: var_jobId,
+      host: var_host,
+      port: var_port,
+      deviceKey: var_deviceKey,
+      encodedImage: var_encodedImage,
+      width: var_width,
+      height: var_height,
+      colorSchemeWire: var_colorSchemeWire,
+      driveMode: var_driveMode,
+      rotationDeg: var_rotationDeg,
+      fitMode: var_fitMode,
+      contrast: var_contrast,
+      autoContrast: var_autoContrast,
+      algorithm: var_algorithm,
+      refreshMode: var_refreshMode,
+    );
+  }
+
+  @protected
   List<BleDiscoveredTag> sse_decode_list_ble_discovered_tag(
     SseDeserializer deserializer,
   ) {
@@ -2011,6 +2247,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <BridgeDeviceInfo>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_bridge_device_info(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<LanDiscoveredTag> sse_decode_list_lan_discovered_tag(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <LanDiscoveredTag>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_lan_discovered_tag(deserializer));
     }
     return ans_;
   }
@@ -2608,6 +2858,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_lan_upload_request(
+    LanUploadRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_lan_upload_request(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_preview_request(
     PreviewRequest self,
     SseSerializer serializer,
@@ -2700,6 +2959,43 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_lan_discovered_tag(
+    LanDiscoveredTag self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_String(self.instanceName, serializer);
+    sse_encode_String(self.host, serializer);
+    sse_encode_u_16(self.port, serializer);
+    sse_encode_String(self.mac, serializer);
+    sse_encode_bool(self.tls, serializer);
+  }
+
+  @protected
+  void sse_encode_lan_upload_request(
+    LanUploadRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.jobId, serializer);
+    sse_encode_String(self.host, serializer);
+    sse_encode_u_16(self.port, serializer);
+    sse_encode_String(self.deviceKey, serializer);
+    sse_encode_list_prim_u_8_strict(self.encodedImage, serializer);
+    sse_encode_u_16(self.width, serializer);
+    sse_encode_u_16(self.height, serializer);
+    sse_encode_u_8(self.colorSchemeWire, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.driveMode, serializer);
+    sse_encode_u_16(self.rotationDeg, serializer);
+    sse_encode_String(self.fitMode, serializer);
+    sse_encode_f_64(self.contrast, serializer);
+    sse_encode_bool(self.autoContrast, serializer);
+    sse_encode_String(self.algorithm, serializer);
+    sse_encode_String(self.refreshMode, serializer);
+  }
+
+  @protected
   void sse_encode_list_ble_discovered_tag(
     List<BleDiscoveredTag> self,
     SseSerializer serializer,
@@ -2744,6 +3040,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_bridge_device_info(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_lan_discovered_tag(
+    List<LanDiscoveredTag> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_lan_discovered_tag(item, serializer);
     }
   }
 

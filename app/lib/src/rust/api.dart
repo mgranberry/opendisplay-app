@@ -5,6 +5,7 @@
 
 import 'ble.dart';
 import 'frb_generated.dart';
+import 'lan.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
@@ -156,6 +157,28 @@ Future<BleProbedTagConfig> bleProbeTag({
 Future<BleSessionReport> bleRunUploadSession({
   required BleUploadSessionRequest req,
 }) => RustLib.instance.api.crateApiBleRunUploadSession(req: req);
+
+/// Discover OpenDisplay LAN endpoints via mDNS (`_opendisplay._tcp.local.`).
+Future<List<LanDiscoveredTag>> lanDiscoverTags({required BigInt timeoutMs}) =>
+    RustLib.instance.api.crateApiLanDiscoverTags(timeoutMs: timeoutMs);
+
+/// Connect to a LAN OpenDisplay endpoint over framed TCP, run `ReadIdent` +
+/// `ReadConfig`, cache panel & calibration metadata, and return `BleProbedTagConfig`.
+Future<BleProbedTagConfig> lanProbeTag({
+  required BigInt jobId,
+  required String host,
+  required int port,
+  required String deviceKey,
+}) => RustLib.instance.api.crateApiLanProbeTag(
+  jobId: jobId,
+  host: host,
+  port: port,
+  deviceKey: deviceKey,
+);
+
+/// Run a full LAN upload session (`ReadIdent`, `ReadConfig`, dither, framed TCP upload).
+Future<BleSessionReport> lanRunUploadSession({required LanUploadRequest req}) =>
+    RustLib.instance.api.crateApiLanRunUploadSession(req: req);
 
 /// Device summary returned by Rust discovery (`OD-42`).
 class BridgeDeviceInfo {

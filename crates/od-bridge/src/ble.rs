@@ -313,24 +313,24 @@ struct ActiveConnection {
 }
 
 #[derive(Default)]
-struct BridgeHub {
+pub(crate) struct BridgeHub {
     next_conn_id: u64,
     next_sub_id: u64,
     active_session_id: u64,
     session_active: bool,
     command_sink: Option<Box<dyn Fn(BleBridgeCommand) + Send + Sync>>,
     progress_sink: Option<Box<dyn Fn(BleProgressEvent) + Send + Sync>>,
-    active_job_id: u64,
+    pub(crate) active_job_id: u64,
     expected_total_bytes: u64,
     last_progress_emit_ms: u64,
     last_progress_fraction: f64,
-    active_panel_width: u16,
-    active_panel_height: u16,
-    active_color_scheme_wire: u8,
+    pub(crate) active_panel_width: u16,
+    pub(crate) active_panel_height: u16,
+    pub(crate) active_color_scheme_wire: u8,
     actually_compressed: bool,
-    known_panels: HashMap<String, (u16, u16, ColorScheme)>,
-    known_palettes: HashMap<(String, u8, Option<u8>), DisplayPalette>,
-    known_configs: HashMap<String, BleProbedTagConfig>,
+    pub(crate) known_panels: HashMap<String, (u16, u16, ColorScheme)>,
+    pub(crate) known_palettes: HashMap<(String, u8, Option<u8>), DisplayPalette>,
+    pub(crate) known_configs: HashMap<String, BleProbedTagConfig>,
     connections: HashMap<u64, ActiveConnection>,
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
@@ -355,7 +355,13 @@ impl BridgeHub {
         }
     }
 
-    fn emit_progress(&mut self, stage: &str, fraction: f64, bytes_sent: u64, total_bytes: u64) {
+    pub(crate) fn emit_progress(
+        &mut self,
+        stage: &str,
+        fraction: f64,
+        bytes_sent: u64,
+        total_bytes: u64,
+    ) {
         let elapsed_ms = self.elapsed_us() / 1_000;
         let clamped = fraction.clamp(0.0, 1.0);
         self.last_progress_emit_ms = elapsed_ms;
@@ -423,7 +429,7 @@ impl BridgeHub {
     }
 }
 
-fn bridge_hub() -> &'static Mutex<BridgeHub> {
+pub(crate) fn bridge_hub() -> &'static Mutex<BridgeHub> {
     static HUB: OnceLock<Mutex<BridgeHub>> = OnceLock::new();
     HUB.get_or_init(|| Mutex::new(BridgeHub::default()))
 }
@@ -1161,7 +1167,7 @@ struct DitherInput {
     algorithm: String,
 }
 
-fn resolve_device_palette(
+pub(crate) fn resolve_device_palette(
     device_key: &str,
     scheme: ColorScheme,
     drive_mode: Option<u8>,
@@ -1510,7 +1516,7 @@ async fn disconnect_active_connection(
     }
 }
 
-fn resolve_probed_scheme(
+pub(crate) fn resolve_probed_scheme(
     snap: &od_host::coordinator::types::DeviceSnapshot,
     fallback_wire: u8,
 ) -> ColorScheme {
@@ -1526,7 +1532,7 @@ fn resolve_probed_scheme(
         })
 }
 
-fn build_probed_tag_config(
+pub(crate) fn build_probed_tag_config(
     device_key: &str,
     config_read_ok: bool,
     panel_width: u16,
@@ -1574,7 +1580,7 @@ pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfi
         .cloned()
 }
 
-fn remap_gray4_pixels(pixels: &mut [u8], target_map: [u8; 4]) {
+pub(crate) fn remap_gray4_pixels(pixels: &mut [u8], target_map: [u8; 4]) {
     const INV_DEFAULT: [u8; 4] = [3, 1, 2, 0];
     for p in pixels.iter_mut() {
         let code = target_map[usize::from(*p & 0x03)];

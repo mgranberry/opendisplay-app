@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -526715566;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1156842843;
 
 // Section: executor
 
@@ -650,6 +650,109 @@ fn wire__crate__api__cancel_upload_impl(
         },
     )
 }
+fn wire__crate__api__lan_discover_tags_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "lan_discover_tags",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_timeout_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::lan_discover_tags(api_timeout_ms)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__lan_probe_tag_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "lan_probe_tag",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_job_id = <u64>::sse_decode(&mut deserializer);
+            let api_host = <String>::sse_decode(&mut deserializer);
+            let api_port = <u16>::sse_decode(&mut deserializer);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok =
+                        crate::api::lan_probe_tag(api_job_id, api_host, api_port, api_device_key)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__lan_run_upload_session_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "lan_run_upload_session",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_req = <crate::lan::LanUploadRequest>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::lan_run_upload_session(api_req)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__list_scripted_devices_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -1240,6 +1343,64 @@ impl SseDecode for i8 {
     }
 }
 
+impl SseDecode for crate::lan::LanDiscoveredTag {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_instanceName = <String>::sse_decode(deserializer);
+        let mut var_host = <String>::sse_decode(deserializer);
+        let mut var_port = <u16>::sse_decode(deserializer);
+        let mut var_mac = <String>::sse_decode(deserializer);
+        let mut var_tls = <bool>::sse_decode(deserializer);
+        return crate::lan::LanDiscoveredTag {
+            device_key: var_deviceKey,
+            instance_name: var_instanceName,
+            host: var_host,
+            port: var_port,
+            mac: var_mac,
+            tls: var_tls,
+        };
+    }
+}
+
+impl SseDecode for crate::lan::LanUploadRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_jobId = <u64>::sse_decode(deserializer);
+        let mut var_host = <String>::sse_decode(deserializer);
+        let mut var_port = <u16>::sse_decode(deserializer);
+        let mut var_deviceKey = <String>::sse_decode(deserializer);
+        let mut var_encodedImage = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_width = <u16>::sse_decode(deserializer);
+        let mut var_height = <u16>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
+        let mut var_driveMode = <Option<u8>>::sse_decode(deserializer);
+        let mut var_rotationDeg = <u16>::sse_decode(deserializer);
+        let mut var_fitMode = <String>::sse_decode(deserializer);
+        let mut var_contrast = <f64>::sse_decode(deserializer);
+        let mut var_autoContrast = <bool>::sse_decode(deserializer);
+        let mut var_algorithm = <String>::sse_decode(deserializer);
+        let mut var_refreshMode = <String>::sse_decode(deserializer);
+        return crate::lan::LanUploadRequest {
+            job_id: var_jobId,
+            host: var_host,
+            port: var_port,
+            device_key: var_deviceKey,
+            encoded_image: var_encodedImage,
+            width: var_width,
+            height: var_height,
+            color_scheme_wire: var_colorSchemeWire,
+            drive_mode: var_driveMode,
+            rotation_deg: var_rotationDeg,
+            fit_mode: var_fitMode,
+            contrast: var_contrast,
+            auto_contrast: var_autoContrast,
+            algorithm: var_algorithm,
+            refresh_mode: var_refreshMode,
+        };
+    }
+}
+
 impl SseDecode for Vec<crate::ble::BleDiscoveredTag> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1283,6 +1444,18 @@ impl SseDecode for Vec<crate::api::BridgeDeviceInfo> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::BridgeDeviceInfo>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::lan::LanDiscoveredTag> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::lan::LanDiscoveredTag>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -1590,10 +1763,13 @@ fn pde_ffi_dispatcher_primary_impl(
         12 => wire__crate__api__ble_open_progress_channel_impl(port, ptr, rust_vec_len, data_len),
         13 => wire__crate__api__ble_probe_tag_impl(port, ptr, rust_vec_len, data_len),
         15 => wire__crate__api__ble_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1620,7 +1796,7 @@ fn pde_ffi_dispatcher_sync_impl(
         16 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
         17 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
         18 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1962,6 +2138,59 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::EncodedPreviewRequest>
     for crate::api::EncodedPreviewRequest
 {
     fn into_into_dart(self) -> crate::api::EncodedPreviewRequest {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::lan::LanDiscoveredTag {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.device_key.into_into_dart().into_dart(),
+            self.instance_name.into_into_dart().into_dart(),
+            self.host.into_into_dart().into_dart(),
+            self.port.into_into_dart().into_dart(),
+            self.mac.into_into_dart().into_dart(),
+            self.tls.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::lan::LanDiscoveredTag {}
+impl flutter_rust_bridge::IntoIntoDart<crate::lan::LanDiscoveredTag>
+    for crate::lan::LanDiscoveredTag
+{
+    fn into_into_dart(self) -> crate::lan::LanDiscoveredTag {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::lan::LanUploadRequest {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.job_id.into_into_dart().into_dart(),
+            self.host.into_into_dart().into_dart(),
+            self.port.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.encoded_image.into_into_dart().into_dart(),
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
+            self.drive_mode.into_into_dart().into_dart(),
+            self.rotation_deg.into_into_dart().into_dart(),
+            self.fit_mode.into_into_dart().into_dart(),
+            self.contrast.into_into_dart().into_dart(),
+            self.auto_contrast.into_into_dart().into_dart(),
+            self.algorithm.into_into_dart().into_dart(),
+            self.refresh_mode.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::lan::LanUploadRequest {}
+impl flutter_rust_bridge::IntoIntoDart<crate::lan::LanUploadRequest>
+    for crate::lan::LanUploadRequest
+{
+    fn into_into_dart(self) -> crate::lan::LanUploadRequest {
         self
     }
 }
@@ -2360,6 +2589,39 @@ impl SseEncode for i8 {
     }
 }
 
+impl SseEncode for crate::lan::LanDiscoveredTag {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.device_key, serializer);
+        <String>::sse_encode(self.instance_name, serializer);
+        <String>::sse_encode(self.host, serializer);
+        <u16>::sse_encode(self.port, serializer);
+        <String>::sse_encode(self.mac, serializer);
+        <bool>::sse_encode(self.tls, serializer);
+    }
+}
+
+impl SseEncode for crate::lan::LanUploadRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.job_id, serializer);
+        <String>::sse_encode(self.host, serializer);
+        <u16>::sse_encode(self.port, serializer);
+        <String>::sse_encode(self.device_key, serializer);
+        <Vec<u8>>::sse_encode(self.encoded_image, serializer);
+        <u16>::sse_encode(self.width, serializer);
+        <u16>::sse_encode(self.height, serializer);
+        <u8>::sse_encode(self.color_scheme_wire, serializer);
+        <Option<u8>>::sse_encode(self.drive_mode, serializer);
+        <u16>::sse_encode(self.rotation_deg, serializer);
+        <String>::sse_encode(self.fit_mode, serializer);
+        <f64>::sse_encode(self.contrast, serializer);
+        <bool>::sse_encode(self.auto_contrast, serializer);
+        <String>::sse_encode(self.algorithm, serializer);
+        <String>::sse_encode(self.refresh_mode, serializer);
+    }
+}
+
 impl SseEncode for Vec<crate::ble::BleDiscoveredTag> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2396,6 +2658,16 @@ impl SseEncode for Vec<crate::api::BridgeDeviceInfo> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::BridgeDeviceInfo>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::lan::LanDiscoveredTag> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::lan::LanDiscoveredTag>::sse_encode(item, serializer);
         }
     }
 }

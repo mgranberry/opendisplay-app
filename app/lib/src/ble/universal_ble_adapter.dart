@@ -8,6 +8,7 @@ import 'package:universal_ble/universal_ble.dart' as uble;
 import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import '../rust/lan.dart' as frb_lan;
 import 'remembered_device_store.dart';
 
 /// Typed adapter states returned to `OD-43` and Studio UI callers.
@@ -281,14 +282,19 @@ class BleBridgeController extends ChangeNotifier {
     this.simulated = false,
     this.externalLibrary,
     RememberedDeviceStore? store,
+    DateTime Function()? clock,
     // ignore: prefer_initializing_formals
   }) : _driver = driver,
-       _store = store ?? (simulated ? null : MethodChannelRememberedDeviceStore());
+       _store = store ?? (simulated ? null : MethodChannelRememberedDeviceStore()),
+       _clock = clock ?? DateTime.now;
+
+  static const int maxScansPer30s = 5;
 
   final BlePlatformDriver _driver;
   final bool simulated;
   final ExternalLibrary? externalLibrary;
   final RememberedDeviceStore? _store;
+  final DateTime Function() _clock;
 
   bool _disposed = false;
   bool _bound = false;
@@ -298,7 +304,12 @@ class BleBridgeController extends ChangeNotifier {
   BigInt? _scanGeneration;
   List<frb_ble.BleDiscoveredTag> _tags = const [];
   final Map<String, frb_ble.BleDiscoveredTag> _rememberedTags = {};
+  final Map<String, ({String host, int port})> _lanEndpoints = {};
   final Set<String> _heardInCurrentScan = {};
+  final List<DateTime> _recentScanStarts = [];
+  final Set<String> _uncertainDeviceKeys = {};
+  String _lastUploadTrigger = 'foreground';
+  String _lastUploadTransport = 'ble';
   frb_ble.BleDiscoveredTag? _selectedTag;
   BigInt? _activeJobId;
   String? _activeUploadDeviceKey;
@@ -338,6 +349,39 @@ class BleBridgeController extends ChangeNotifier {
       _tags.where((tag) => _ignoredDeviceKeys.contains(tag.deviceKey)));
   bool isClaimed(String deviceKey) => _claimedDeviceKeys.contains(deviceKey);
   bool isHeard(String deviceKey) => _heardInCurrentScan.contains(deviceKey);
+  bool isLanDevice(String deviceKey) => _lanEndpoints.containsKey(deviceKey);
+  ({String host, int port})? lanEndpointFor(String deviceKey) =>
+      _lanEndpoints[deviceKey];
+  bool hasUncertainUpload(String deviceKey) =>
+      _uncertainDeviceKeys.contains(deviceKey);
+  void acknowledgeUncertainUpload(String deviceKey) {
+    if (_uncertainDeviceKeys.remove(deviceKey)) {
+      _safeNotify();
+    }
+  }
+  String? exportLastReportJson() {
+    final report = _lastReport;
+    if (report == null) return null;
+    return const JsonEncoder.withIndent('  ').convert({
+      'trigger': _lastUploadTrigger,
+      'transport': _lastUploadTransport,
+      'jobId': report.jobId.toString(),
+      'deviceKey': report.deviceKey,
+      'outcome': report.outcome,
+      'panelWidth': report.panelWidth,
+      'panelHeight': report.panelHeight,
+      'colorSchemeWire': report.colorSchemeWire,
+      'compressedUpload': report.compressedUpload,
+      'rawBytes': report.rawBytes.toString(),
+      'encodedBytes': report.encodedBytes.toString(),
+      'writes': report.writes.toString(),
+      'retransmissions': report.retransmissions.toString(),
+      'transferUs': report.transferUs.toString(),
+      'refreshUs': report.refreshUs.toString(),
+      'e2eUs': report.e2EUs.toString(),
+      'error': report.error,
+    });
+  }
   frb_ble.BleDiscoveredTag? get selectedTag => _selectedTag;
   bool get isScanning => _status == BleAdapterStatus.scanning;
   bool get isUploading => _uploading;
@@ -442,6 +486,21 @@ class BleBridgeController extends ChangeNotifier {
 
     await loadRememberedDevices();
     if (_disposed) return BleAdapterStatus.error;
+
+    final now = _clock();
+    _recentScanStarts.removeWhere(
+      (t) => now.difference(t) >= const Duration(seconds: 30),
+    );
+    if (_recentScanStarts.length >= maxScansPer30s) {
+      final oldest = _recentScanStarts.first;
+      final waitSec =
+          (30 - now.difference(oldest).inSeconds).clamp(1, 30);
+      _lastError =
+          'BLE scan paused briefly to respect Android OS discovery limits (try again in ${waitSec}s)';
+      _safeNotify();
+      return _status;
+    }
+    _recentScanStarts.add(now);
 
     final scanGen = frb.bleScanStart();
     _scanGeneration = scanGen;
@@ -583,6 +642,11 @@ class BleBridgeController extends ChangeNotifier {
               temperatureC: (item['temperatureC'] as num?)?.toInt(),
             ),
           );
+          final lanHost = item['lanHost'] as String?;
+          final lanPort = (item['lanPort'] as num?)?.toInt();
+          if (lanHost != null && lanHost.isNotEmpty && lanPort != null && lanPort > 0) {
+            _lanEndpoints[key] = (host: lanHost, port: lanPort);
+          }
           final cfgJson = item['config'];
           if (cfgJson is Map<String, dynamic> && !_tagConfigs.containsKey(key)) {
             final pw = (cfgJson['panelWidth'] as num?)?.toInt() ?? 0;
@@ -654,6 +718,10 @@ class BleBridgeController extends ChangeNotifier {
             'hasMsd': tag.hasMsd,
             'batteryMv': tag.batteryMv,
             'temperatureC': tag.temperatureC,
+            if (_lanEndpoints[tag.deviceKey] != null) ...{
+              'lanHost': _lanEndpoints[tag.deviceKey]!.host,
+              'lanPort': _lanEndpoints[tag.deviceKey]!.port,
+            },
             if (_tagConfigs[tag.deviceKey] != null)
               'config': <String, dynamic>{
                 'configReadOk': _tagConfigs[tag.deviceKey]!.configReadOk,
@@ -776,15 +844,25 @@ class BleBridgeController extends ChangeNotifier {
 
     try {
       await bind();
-      await stopScan();
-      await _cmdQueue;
+      final lanEndpoint = _lanEndpoints[deviceKey];
+      if (lanEndpoint == null) {
+        await stopScan();
+        await _cmdQueue;
+      }
       if (_disposed || _uploading || _ignoredDeviceKeys.contains(deviceKey)) {
         return null;
       }
 
       final jobId = frb.allocateJobId();
       _probingJobId = jobId;
-      final cfg = await frb.bleProbeTag(jobId: jobId, deviceKey: deviceKey);
+      final cfg = lanEndpoint != null
+          ? await frb.lanProbeTag(
+              jobId: jobId,
+              host: lanEndpoint.host,
+              port: lanEndpoint.port,
+              deviceKey: deviceKey,
+            )
+          : await frb.bleProbeTag(jobId: jobId, deviceKey: deviceKey);
       if (_disposed) return null;
       if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
         _tagConfigs[deviceKey] = cfg;
@@ -812,6 +890,77 @@ class BleBridgeController extends ChangeNotifier {
     }
   }
 
+  Future<void> discoverLanTags({int timeoutMs = 1500}) async {
+    if (_disposed) return;
+    await loadRememberedDevices();
+    if (_disposed) return;
+    try {
+      await bind();
+      final found = await frb.lanDiscoverTags(timeoutMs: BigInt.from(timeoutMs));
+      if (_disposed) return;
+      for (final item in found) {
+        _lanEndpoints[item.deviceKey] = (host: item.host, port: item.port);
+        final tag = frb_ble.BleDiscoveredTag(
+          deviceKey: item.deviceKey,
+          scanGeneration: BigInt.zero,
+          localName: item.instanceName.isNotEmpty
+              ? item.instanceName
+              : '${item.host}:${item.port}',
+          rssi: null,
+          hasMsd: false,
+        );
+        _rememberedTags[item.deviceKey] = tag;
+        _heardInCurrentScan.add(item.deviceKey);
+      }
+      if (found.isNotEmpty) {
+        _tags = List.unmodifiable(_rememberedTags.values);
+        if (_selectedTag == null) {
+          final visible = visibleTags;
+          if (visible.isNotEmpty) {
+            _selectedTag = visible.first;
+          }
+        }
+        _persistRememberedDevices();
+        _safeNotify();
+      }
+    } catch (_) {
+      // mDNS discovery is best-effort alongside BLE.
+    }
+  }
+
+  void addLanEndpoint({
+    required String host,
+    int port = 2446,
+    String? name,
+  }) {
+    if (_disposed) return;
+    final cleanHost = host.trim();
+    if (cleanHost.isEmpty || port <= 0) return;
+    final key = 'lan:$cleanHost:$port';
+    _lanEndpoints[key] = (host: cleanHost, port: port);
+    final tag = frb_ble.BleDiscoveredTag(
+      deviceKey: key,
+      scanGeneration: BigInt.zero,
+      localName: (name != null && name.trim().isNotEmpty)
+          ? name.trim()
+          : '$cleanHost:$port',
+      rssi: null,
+      hasMsd: false,
+    );
+    _rememberedTags[key] = tag;
+    _heardInCurrentScan.add(key);
+    _ignoredDeviceKeys.remove(key);
+    _claimedDeviceKeys.add(key);
+    _tags = List.unmodifiable(_rememberedTags.values);
+    _selectedTag = tag;
+    _lastError = null;
+    _persistRememberedDevices();
+    _safeNotify();
+    if (!_uploading) {
+      unawaited(probeTagByKey(key, force: true));
+    }
+  }
+
   Future<void> discoverAndPrefetchConfigs({
     Duration scanDuration = const Duration(seconds: 15),
     bool requestPermissions = false,
@@ -819,6 +968,7 @@ class BleBridgeController extends ChangeNotifier {
     if (_disposed || _uploading) return;
     await loadRememberedDevices();
     if (_disposed || _uploading) return;
+    unawaited(discoverLanTags());
     await startScan(requestPermissions: requestPermissions);
     if (_disposed || _status != BleAdapterStatus.scanning) return;
 
@@ -860,12 +1010,16 @@ class BleBridgeController extends ChangeNotifier {
     String fitMode = 'cover',
     double contrast = 1.0,
     bool autoContrast = false,
+    String trigger = 'foreground',
   }) async {
     final tag = _selectedTag;
     if (_disposed || tag == null || _uploading) return null;
+    final lanEndpoint = _lanEndpoints[tag.deviceKey];
     // Set _uploading synchronously before the first await so double-taps cannot re-enter.
     _uploading = true;
     _activeUploadDeviceKey = tag.deviceKey;
+    _lastUploadTrigger = trigger;
+    _lastUploadTransport = lanEndpoint != null ? 'lan' : 'ble';
     _latestProgress = null;
     _lastError = null;
     _safeNotify();
@@ -876,8 +1030,10 @@ class BleBridgeController extends ChangeNotifier {
         if (_disposed) return null;
       }
       await bind();
-      await stopScan();
-      await _cmdQueue;
+      if (lanEndpoint == null) {
+        await stopScan();
+        await _cmdQueue;
+      }
       if (_disposed) return null;
 
       final jobId = frb.allocateJobId();
@@ -895,30 +1051,54 @@ class BleBridgeController extends ChangeNotifier {
       final knownScheme =
           cached?.colorSchemeWire ?? fallbackReport?.colorSchemeWire ?? 0xFF;
 
-      final report = await frb.bleRunUploadSession(
-        req: frb_ble.BleUploadSessionRequest(
-          jobId: jobId,
-          deviceKey: tag.deviceKey,
-          simulated: simulated,
-          fixtureName: null,
-          width: knownWidth,
-          height: knownHeight,
-          colorSchemeWire: colorSchemeWire != 0xFF
-              ? colorSchemeWire
-              : knownScheme,
-          driveMode: driveMode,
-          rgba: Uint8List(0),
-          encodedImage: encodedImage ?? Uint8List(0),
-          rotationDeg: rotationDeg,
-          fitMode: fitMode,
-          contrast: contrast,
-          autoContrast: autoContrast,
-          algorithm: algorithm,
-          refreshMode: refreshMode,
-        ),
-      );
+      final effectiveWire = colorSchemeWire != 0xFF ? colorSchemeWire : knownScheme;
+      final report = lanEndpoint != null
+          ? await frb.lanRunUploadSession(
+              req: frb_lan.LanUploadRequest(
+                jobId: jobId,
+                host: lanEndpoint.host,
+                port: lanEndpoint.port,
+                deviceKey: tag.deviceKey,
+                encodedImage: encodedImage ?? Uint8List(0),
+                width: knownWidth,
+                height: knownHeight,
+                colorSchemeWire: effectiveWire,
+                driveMode: driveMode,
+                rotationDeg: rotationDeg,
+                fitMode: fitMode,
+                contrast: contrast,
+                autoContrast: autoContrast,
+                algorithm: algorithm,
+                refreshMode: refreshMode,
+              ),
+            )
+          : await frb.bleRunUploadSession(
+              req: frb_ble.BleUploadSessionRequest(
+                jobId: jobId,
+                deviceKey: tag.deviceKey,
+                simulated: simulated,
+                fixtureName: null,
+                width: knownWidth,
+                height: knownHeight,
+                colorSchemeWire: effectiveWire,
+                driveMode: driveMode,
+                rgba: Uint8List(0),
+                encodedImage: encodedImage ?? Uint8List(0),
+                rotationDeg: rotationDeg,
+                fitMode: fitMode,
+                contrast: contrast,
+                autoContrast: autoContrast,
+                algorithm: algorithm,
+                refreshMode: refreshMode,
+              ),
+            );
       if (_disposed) return null;
       _lastReport = report;
+      if (report.outcome == 'uncertain') {
+        _uncertainDeviceKeys.add(tag.deviceKey);
+      } else {
+        _uncertainDeviceKeys.remove(tag.deviceKey);
+      }
       if (report.panelWidth > 0 && report.panelHeight > 0) {
         final rustCached = frb.bleGetCachedTagConfig(deviceKey: tag.deviceKey);
         if (rustCached != null && rustCached.panelWidth > 0) {

@@ -15,3 +15,4 @@ pub mod ble;
     unused_variables
 )]
 mod frb_generated;
+pub mod lan;

@@ -13,6 +13,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'frb_generated.dart';
+import 'lan.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_web.dart';
 
@@ -106,6 +107,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_box_autoadd_i_8(dynamic raw);
 
   @protected
+  LanUploadRequest dco_decode_box_autoadd_lan_upload_request(dynamic raw);
+
+  @protected
   PreviewRequest dco_decode_box_autoadd_preview_request(dynamic raw);
 
   @protected
@@ -138,6 +142,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_i_8(dynamic raw);
 
   @protected
+  LanDiscoveredTag dco_decode_lan_discovered_tag(dynamic raw);
+
+  @protected
+  LanUploadRequest dco_decode_lan_upload_request(dynamic raw);
+
+  @protected
   List<BleDiscoveredTag> dco_decode_list_ble_discovered_tag(dynamic raw);
 
   @protected
@@ -148,6 +158,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<BridgeDeviceInfo> dco_decode_list_bridge_device_info(dynamic raw);
+
+  @protected
+  List<LanDiscoveredTag> dco_decode_list_lan_discovered_tag(dynamic raw);
 
   @protected
   Uint16List dco_decode_list_prim_u_16_strict(dynamic raw);
@@ -311,6 +324,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_box_autoadd_i_8(SseDeserializer deserializer);
 
   @protected
+  LanUploadRequest sse_decode_box_autoadd_lan_upload_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PreviewRequest sse_decode_box_autoadd_preview_request(
     SseDeserializer deserializer,
   );
@@ -347,6 +365,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_i_8(SseDeserializer deserializer);
 
   @protected
+  LanDiscoveredTag sse_decode_lan_discovered_tag(SseDeserializer deserializer);
+
+  @protected
+  LanUploadRequest sse_decode_lan_upload_request(SseDeserializer deserializer);
+
+  @protected
   List<BleDiscoveredTag> sse_decode_list_ble_discovered_tag(
     SseDeserializer deserializer,
   );
@@ -361,6 +385,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<BridgeDeviceInfo> sse_decode_list_bridge_device_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<LanDiscoveredTag> sse_decode_list_lan_discovered_tag(
     SseDeserializer deserializer,
   );
 
@@ -565,6 +594,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_i_8(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_lan_upload_request(
+    LanUploadRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_preview_request(
     PreviewRequest self,
     SseSerializer serializer,
@@ -607,6 +642,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_i_8(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_lan_discovered_tag(
+    LanDiscoveredTag self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_lan_upload_request(
+    LanUploadRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_ble_discovered_tag(
     List<BleDiscoveredTag> self,
     SseSerializer serializer,
@@ -627,6 +674,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_bridge_device_info(
     List<BridgeDeviceInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_lan_discovered_tag(
+    List<LanDiscoveredTag> self,
     SseSerializer serializer,
   );
 

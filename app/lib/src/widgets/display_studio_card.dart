@@ -22,6 +22,7 @@ class DisplayStudioCard extends StatefulWidget {
     required this.isSelected,
     required this.isClaimed,
     this.isHeard = true,
+    this.isLan = false,
     required this.isProbing,
     required this.isUploadingThis,
     required this.anyUploading,
@@ -61,6 +62,7 @@ class DisplayStudioCard extends StatefulWidget {
   final bool isSelected;
   final bool isClaimed;
   final bool isHeard;
+  final bool isLan;
   final bool isProbing;
   final bool isUploadingThis;
   final bool anyUploading;
@@ -433,6 +435,28 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                     ),
                   ),
                   const SizedBox(width: 8),
+                  if (widget.isLan) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: StudioColors.pillSurface,
+                        borderRadius: BorderRadius.circular(StudioRadii.pill),
+                        border: Border.all(color: StudioColors.hairline),
+                      ),
+                      child: const Text(
+                        'LAN',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: StudioColors.charcoal,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
                   if (widget.isClaimed)
                     Container(
                       padding: const EdgeInsets.symmetric(

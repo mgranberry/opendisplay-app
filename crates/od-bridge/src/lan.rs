@@ -1,0 +1,634 @@
+//! OD-43 + OD-32: Native LAN discovery (`_opendisplay._tcp.local.`) and
+//! framed TCP probe/upload bridge over `od_host::lan`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
+use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+use od_host::coordinator::types::{
+    CallerId, CallerPermissions, CoordinatorConfig, DeviceId, DeviceSnapshot, FailureReason,
+    JobSpec, ResultLookup, RouteCapabilities, RouteKind, RouteSelection, TerminalOutcome,
+    TimeoutPhase,
+};
+use od_host::coordinator::Coordinator;
+use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
+use od_host::update::{
+    AsyncClock, AsyncTransport, Display, IndexedFrame, UpdateKind, UpdateOptions,
+};
+use od_imaging::{ColorScheme, FrameLayout};
+use od_photo::{
+    dither_image_bytes, DecodeLimits, DitherAlgorithm, FitMode, Rotation, SourceTransform,
+};
+
+use crate::api::resolve_render_settings;
+use crate::ble::{
+    bridge_hub, build_probed_tag_config, remap_gray4_pixels, resolve_device_palette,
+    resolve_probed_scheme, BleProbedTagConfig, BleSessionReport,
+};
+
+enum Select2<A, B> {
+    First(A),
+    Second(B),
+}
+
+async fn select2<A, B>(
+    a: impl Future<Output = A>,
+    b: Option<impl Future<Output = B>>,
+) -> Select2<A, B> {
+    let mut a = Box::pin(a);
+    let mut b = b.map(Box::pin);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = a.as_mut().poll(cx) {
+            return Poll::Ready(Select2::First(v));
+        }
+        if let Some(b_fut) = b.as_mut() {
+            if let Poll::Ready(v) = b_fut.as_mut().poll(cx) {
+                return Poll::Ready(Select2::Second(v));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LanDiscoveredTag {
+    pub device_key: String,
+    pub instance_name: String,
+    pub host: String,
+    pub port: u16,
+    pub mac: String,
+    pub tls: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LanUploadRequest {
+    pub job_id: u64,
+    pub host: String,
+    pub port: u16,
+    pub device_key: String,
+    pub encoded_image: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub color_scheme_wire: u8,
+    pub drive_mode: Option<u8>,
+    pub rotation_deg: u16,
+    pub fit_mode: String,
+    pub contrast: f64,
+    pub auto_contrast: bool,
+    pub algorithm: String,
+    pub refresh_mode: String,
+}
+
+fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, String> {
+    let clamped = timeout_ms.clamp(250, 10_000);
+    let records =
+        discover_mdns_once(clamped).map_err(|e| format!("LAN mDNS discovery failed: {e}"))?;
+    Ok(records
+        .into_iter()
+        .map(|rec| {
+            let mac_str = format_mac(rec.mac);
+            LanDiscoveredTag {
+                device_key: format!("lan:{mac_str}"),
+                instance_name: rec.instance_name,
+                host: rec.host,
+                port: rec.port,
+                mac: mac_str,
+                tls: rec.tls,
+            }
+        })
+        .collect())
+}
+
+fn block_on_single<F: Future>(fut: F) -> F::Output {
+    let mut pinned: Pin<Box<F>> = Box::pin(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+            return out;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn block_on_pair<D: Future, F: Future>(
+    driver_fut: D,
+    client_fut: F,
+    cancel_flag: &AtomicBool,
+) -> Result<F::Output, String> {
+    let mut drv = Box::pin(driver_fut);
+    let mut cli = Box::pin(client_fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut drv_done = false;
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        if let Poll::Ready(out) = cli.as_mut().poll(&mut cx) {
+            return Ok(out);
+        }
+        if !drv_done && drv.as_mut().poll(&mut cx).is_ready() {
+            drv_done = true;
+        }
+        if let Poll::Ready(out) = cli.as_mut().poll(&mut cx) {
+            return Ok(out);
+        }
+        if drv_done {
+            return Err("LAN transport driver exited unexpectedly".to_owned());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+async fn run_lan_probe_phase(
+    host: &str,
+    port: u16,
+    device_key: &str,
+    panel_hint: Option<(u16, u16)>,
+    cancel_flag: &AtomicBool,
+) -> Result<(Coordinator<MemoryStorage>, DeviceId, DeviceSnapshot, bool), String> {
+    let endpoint = format!("{host}:{port}");
+    let mut clock = SystemAsyncClock::new();
+    let cfg = CoordinatorConfig {
+        connect_timeout_ms: 8_000,
+        refresh_timeout_ms: 30_000,
+        upload_inactivity_timeout_ms: 10_000,
+        ..CoordinatorConfig::default()
+    };
+    let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+    let dev = coord
+        .ingest_discovery_at(
+            clock.now_ms(),
+            DiscoveryObservation {
+                route_kind: RouteKind::Lan {
+                    host: host.to_owned(),
+                    port,
+                },
+                route_caps: RouteCapabilities {
+                    max_payload: LAN_MAX_PAYLOAD,
+                    supports_encryption: false,
+                    ..RouteCapabilities::default()
+                },
+                display_name: Some(device_key.to_owned()),
+                hardware_key: Some(HardwareKey::Serial(device_key.to_owned())),
+                target_hint: None,
+                panel_hint,
+                payload: DiscoveryPayload::None,
+            },
+        )
+        .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
+
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let caller = CallerId::new("od-bridge-lan");
+    let ident_job = coord
+        .submit_job(
+            clock.now_ms(),
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::ReadIdent,
+        )
+        .map_err(|e| format!("ReadIdent submit failed: {e:?}"))?;
+    let cfg_job = coord
+        .submit_job(
+            clock.now_ms(),
+            caller.clone(),
+            CallerPermissions::default(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::ReadConfig,
+        )
+        .map_err(|e| format!("ReadConfig submit failed: {e:?}"))?;
+
+    let mut transport = TcpTransport::new(&endpoint, clock.clone());
+    let mut ident_done: Option<TerminalOutcome> = None;
+    let mut cfg_done: Option<TerminalOutcome> = None;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        let now_ms = clock.now_ms();
+        let eff = coord.poll(now_ms, &mut auth);
+        if !eff.is_empty() {
+            transport.dispatch(eff, now_ms).await;
+        }
+        if ident_done.is_none() {
+            if let ResultLookup::Completed(out) = coord.lookup_result(now_ms, &caller, ident_job) {
+                let connect_failed = matches!(
+                    out,
+                    TerminalOutcome::TimedOut {
+                        phase: TimeoutPhase::Connect,
+                        ..
+                    } | TerminalOutcome::Failed {
+                        reason: FailureReason::Transport(_),
+                        ..
+                    }
+                );
+                if connect_failed {
+                    let _ = coord.cancel_job(now_ms, &caller, cfg_job);
+                    return Err(format!("LAN connect failed: {out:?}"));
+                }
+                ident_done = Some(out);
+            }
+        }
+        if cfg_done.is_none() {
+            if let ResultLookup::Completed(out) = coord.lookup_result(now_ms, &caller, cfg_job) {
+                cfg_done = Some(out);
+            }
+        }
+        if ident_done.is_some() && cfg_done.is_some() {
+            break;
+        }
+        let deadline = coord.next_deadline();
+        match select2(
+            transport.next_event(),
+            deadline.map(|d| clock.sleep_until(d)),
+        )
+        .await
+        {
+            Select2::First(Some(ev)) => {
+                let ev_ms = clock.now_ms();
+                let more = coord.handle_event(ev_ms, ev, &mut auth);
+                if !more.is_empty() {
+                    transport.dispatch(more, ev_ms).await;
+                }
+            }
+            Select2::First(None) => return Err("LAN transport closed during probe".to_owned()),
+            Select2::Second(()) => {}
+        }
+    }
+
+    let snap = coord
+        .snapshot()
+        .devices
+        .into_iter()
+        .find(|d| d.device_id == dev)
+        .ok_or_else(|| "probed LAN device missing from coordinator".to_owned())?;
+    let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
+    Ok((coord, dev, snap, config_read_ok))
+}
+
+pub fn lan_probe_tag(
+    _job_id: u64,
+    host: String,
+    port: u16,
+    device_key: String,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<BleProbedTagConfig, String> {
+    let (_coord, _dev, snap, config_read_ok) = block_on_single(run_lan_probe_phase(
+        &host,
+        port,
+        &device_key,
+        None,
+        &cancel_flag,
+    ))?;
+
+    let (panel_w, panel_h) = snap.panel.unwrap_or((0, 0));
+    let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
+    let probed_cfg = build_probed_tag_config(
+        &device_key,
+        config_read_ok,
+        panel_w,
+        panel_h,
+        probed_scheme,
+        &snap,
+    );
+
+    if panel_w > 0 && panel_h > 0 {
+        let palette = resolve_device_palette(&device_key, probed_scheme, None, &snap.calibrations)?;
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.known_panels
+            .insert(device_key.clone(), (panel_w, panel_h, probed_scheme));
+        hub.known_palettes
+            .insert((device_key.clone(), probed_scheme as u8, None), palette);
+        hub.known_configs.insert(device_key, probed_cfg.clone());
+    }
+
+    Ok(probed_cfg)
+}
+
+pub fn lan_run_upload_session(
+    req: LanUploadRequest,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<BleSessionReport, String> {
+    let started = Instant::now();
+    {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.active_job_id = req.job_id;
+        hub.emit_progress("connecting", 0.05, 0, 0);
+    }
+
+    let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
+    let (mut coord, dev, snap_opt, config_read_ok) = if req.width > 0 && req.height > 0 {
+        let cfg = CoordinatorConfig {
+            connect_timeout_ms: 8_000,
+            refresh_timeout_ms: 60_000,
+            upload_inactivity_timeout_ms: 15_000,
+            ..CoordinatorConfig::default()
+        };
+        let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+        let dev = coord
+            .ingest_discovery_at(
+                0,
+                DiscoveryObservation {
+                    route_kind: RouteKind::Lan {
+                        host: req.host.clone(),
+                        port: req.port,
+                    },
+                    route_caps: RouteCapabilities {
+                        max_payload: LAN_MAX_PAYLOAD,
+                        supports_encryption: false,
+                        ..RouteCapabilities::default()
+                    },
+                    display_name: Some(req.device_key.clone()),
+                    hardware_key: Some(HardwareKey::Serial(req.device_key.clone())),
+                    target_hint: None,
+                    panel_hint,
+                    payload: DiscoveryPayload::None,
+                },
+            )
+            .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
+        let snap = coord
+            .snapshot()
+            .devices
+            .into_iter()
+            .find(|d| d.device_id == dev);
+        (coord, dev, snap, false)
+    } else {
+        let (coord, dev, snap, ok) = block_on_single(run_lan_probe_phase(
+            &req.host,
+            req.port,
+            &req.device_key,
+            panel_hint,
+            &cancel_flag,
+        ))?;
+        (coord, dev, Some(snap), ok)
+    };
+
+    let (panel_w, panel_h) = snap_opt
+        .as_ref()
+        .and_then(|s| s.panel)
+        .unwrap_or((req.width, req.height));
+    if panel_w == 0 || panel_h == 0 {
+        return Err("panel dimensions unknown after LAN ReadConfig".to_owned());
+    }
+    let probed_scheme = snap_opt
+        .as_ref()
+        .map(|s| resolve_probed_scheme(s, req.color_scheme_wire))
+        .unwrap_or_else(|| {
+            ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(ColorScheme::Mono1Bpp)
+        });
+    let (scheme, resolved_drive_mode) = if let Some(mode_idx) = req.drive_mode {
+        if let Some(snap) = snap_opt.as_ref() {
+            let mode = snap
+                .drive_modes
+                .iter()
+                .find(|m| m.mode_index == mode_idx)
+                .ok_or_else(|| format!("drive mode {mode_idx} not advertised"))?;
+            let mode_scheme = ColorScheme::from_display_config(mode.color_scheme)
+                .ok_or_else(|| format!("unsupported drive mode scheme {}", mode.color_scheme))?;
+            (mode_scheme, Some(mode_idx))
+        } else {
+            let s =
+                ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme);
+            (s, Some(mode_idx))
+        }
+    } else if req.color_scheme_wire == 0xFF {
+        (probed_scheme, None)
+    } else {
+        let scheme =
+            ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(probed_scheme);
+        let mode_idx = if scheme != probed_scheme {
+            snap_opt.as_ref().and_then(|snap| {
+                snap.drive_modes
+                    .iter()
+                    .find(|m| m.color_scheme == scheme as u8 && m.passes == 1)
+                    .map(|m| m.mode_index)
+            })
+        } else {
+            None
+        };
+        (scheme, mode_idx)
+    };
+
+    if let Some(snap) = snap_opt.as_ref() {
+        let probed_cfg = build_probed_tag_config(
+            &req.device_key,
+            config_read_ok,
+            panel_w,
+            panel_h,
+            probed_scheme,
+            snap,
+        );
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.known_configs.insert(req.device_key.clone(), probed_cfg);
+        hub.active_panel_width = panel_w;
+        hub.active_panel_height = panel_h;
+        hub.active_color_scheme_wire = scheme as u8;
+        hub.emit_progress("dithering", 0.25, 0, 0);
+    }
+
+    let calibrations = snap_opt
+        .as_ref()
+        .map(|s| s.calibrations.as_slice())
+        .unwrap_or(&[]);
+    let palette =
+        resolve_device_palette(&req.device_key, scheme, resolved_drive_mode, calibrations)?;
+    let algorithm = req
+        .algorithm
+        .parse::<DitherAlgorithm>()
+        .unwrap_or(DitherAlgorithm::Burkes);
+    let contrast = if req.contrast.is_finite() && req.contrast >= 0.0 {
+        req.contrast
+    } else {
+        1.0
+    };
+    let settings =
+        resolve_render_settings(scheme, algorithm, contrast, 1.0, 1.0, req.auto_contrast);
+    let user_rotation = match req.rotation_deg % 360 {
+        90 => Rotation::Deg90,
+        180 => Rotation::Deg180,
+        270 => Rotation::Deg270,
+        _ => Rotation::Deg0,
+    };
+    let fit = req.fit_mode.parse::<FitMode>().unwrap_or(FitMode::Cover);
+    let transform = SourceTransform {
+        device_rotation: Rotation::Deg0,
+        user_rotation,
+        fit,
+        background_rgb: [255, 255, 255],
+    };
+    let (_norm, rendered) = dither_image_bytes(
+        &req.encoded_image,
+        panel_w,
+        panel_h,
+        transform,
+        DecodeLimits::default(),
+        &palette,
+        &settings,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    let mut pixels = rendered.canonical_pixels;
+    if scheme == ColorScheme::Gray4Bpp2 {
+        if let Some(target_map) = snap_opt.as_ref().and_then(|s| s.gray4_code_map) {
+            remap_gray4_pixels(&mut pixels, target_map);
+        }
+    }
+    let raw_bytes = scheme
+        .required_len(panel_w, panel_h)
+        .map_err(|e| format!("invalid frame dimensions: {e:?}"))? as u64;
+    {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.emit_progress("uploading", 0.45, 0, raw_bytes);
+    }
+
+    if !config_read_ok {
+        coord.set_transfer_capabilities(
+            dev,
+            od_proto::direct::TransferCapabilities {
+                supports_pipe: false,
+                supports_compression: false,
+                supports_partial: false,
+                is_1bpp: scheme == ColorScheme::Mono1Bpp,
+            },
+        );
+    }
+
+    let endpoint = format!("{}:{}", req.host, req.port);
+    let clock = SystemAsyncClock::new();
+    let transport = TcpTransport::new(&endpoint, clock.clone());
+    let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
+    let (display, driver) = Display::new(
+        dev,
+        caller,
+        coord,
+        FakeAuthenticator::always_succeed(None),
+        transport,
+        clock,
+    );
+
+    let kind = match req.refresh_mode.as_str() {
+        "fast" => UpdateKind::Fast,
+        "partial" => UpdateKind::Partial,
+        _ => UpdateKind::Full,
+    };
+    let frame = IndexedFrame {
+        width: panel_w,
+        height: panel_h,
+        scheme,
+        layout: FrameLayout::default(),
+        pixels,
+    };
+    let opts = UpdateOptions {
+        drive_mode: resolved_drive_mode,
+        ..UpdateOptions::default()
+    };
+
+    let out = block_on_pair(
+        driver.run(),
+        display.update_with_options(kind, &frame, opts),
+        &cancel_flag,
+    )?
+    .map_err(|e| format!("LAN upload failed: {e:?}"))?;
+
+    {
+        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.emit_progress("completed", 1.0, raw_bytes, raw_bytes);
+    }
+    let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(BleSessionReport {
+        job_id: req.job_id,
+        connection_id: 0,
+        device_key: req.device_key,
+        simulated: false,
+        att_mtu: None,
+        max_write_value: LAN_MAX_PAYLOAD as u32,
+        max_write_nr_value: LAN_MAX_PAYLOAD as u32,
+        config_read_ok,
+        panel_width: panel_w,
+        panel_height: panel_h,
+        color_scheme_wire: scheme as u8,
+        compressed_upload: snap_opt
+            .as_ref()
+            .is_some_and(|s| s.transfer_capabilities.supports_compression),
+        outcome: "completed".to_owned(),
+        writes: 0,
+        retransmissions: u64::from(out.retransmissions),
+        raw_bytes,
+        encoded_bytes: raw_bytes,
+        transfer_us: e2e_us,
+        refresh_us: 0,
+        e2e_us,
+        error: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use od_host::lan::LoopbackLanServer;
+    use od_proto::direct::TransferCapabilities;
+
+    #[test]
+    fn lan_bridge_upload_over_loopback_tcp() {
+        let caps = TransferCapabilities {
+            supports_pipe: false,
+            supports_compression: false,
+            supports_partial: true,
+            is_1bpp: true,
+        };
+        let srv = LoopbackLanServer::start(24, 8, 24, caps).unwrap();
+        let endpoint = srv.endpoint();
+        let (host, port_str) = endpoint.split_once(':').unwrap();
+        let port: u16 = port_str.parse().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let tiny_png = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59,
+            0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let report = lan_run_upload_session(
+            LanUploadRequest {
+                job_id: 101,
+                host: host.to_owned(),
+                port,
+                device_key: "lan:LOOPBACK".to_owned(),
+                encoded_image: tiny_png,
+                width: 24,
+                height: 8,
+                color_scheme_wire: 0,
+                drive_mode: None,
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.0,
+                auto_contrast: false,
+                algorithm: "burkes".to_owned(),
+                refresh_mode: "full".to_owned(),
+            },
+            cancel,
+        )
+        .unwrap();
+        assert_eq!(report.outcome, "completed");
+        assert_eq!(report.panel_width, 24);
+        assert_eq!(report.panel_height, 8);
+    }
+}

@@ -1,6 +1,7 @@
 package org.opendisplay.opendisplay_studio
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -8,6 +9,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.service.quicksettings.TileService
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -25,6 +27,8 @@ class MainActivity : FlutterActivity() {
         private const val DEVICE_STORE_CHANNEL = "org.opendisplay.studio/device_store"
         private const val DEVICE_STORE_PREFS = "opendisplay_studio_devices"
         private const val DEVICE_STORE_KEY = "state_json"
+        private const val QUICK_SEND_METHOD_CHANNEL = "org.opendisplay.studio/quick_send"
+        private const val QUICK_SEND_EVENT_CHANNEL = "org.opendisplay.studio/quick_send_events"
         private const val REQ_PICK_SINGLE = 4101
         private const val REQ_PICK_MULTIPLE = 4102
         private const val MAX_IMAGE_BYTES = 32L * 1024L * 1024L
@@ -39,9 +43,14 @@ class MainActivity : FlutterActivity() {
     private var pendingPickerRetention: String = "transient"
     private var pendingInitialBatch: Map<String, Any?>? = null
     private var pendingEventBatch: Map<String, Any?>? = null
+    private var quickSendEventSink: EventChannel.EventSink? = null
+    private var pendingQuickSend: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.action == QuickSendTileService.ACTION_QUICK_SEND) {
+            pendingQuickSend = true
+        }
         extractSharedUris(intent)?.let { (source, uris) ->
             pendingInitialBatch = mapOf(
                 "source" to source,
@@ -54,6 +63,14 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == QuickSendTileService.ACTION_QUICK_SEND) {
+            val sink = quickSendEventSink
+            if (sink != null) {
+                sink.success(true)
+            } else {
+                pendingQuickSend = true
+            }
+        }
         extractSharedUris(intent)?.let { (source, uris) ->
             materializeBatchAsync(source, "transient", uris) { batch ->
                 val sink = eventSink
@@ -130,6 +147,45 @@ class MainActivity : FlutterActivity() {
                     "save" -> {
                         val json = call.argument<String>("json")
                         prefs.edit().putString(DEVICE_STORE_KEY, json).apply()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, QUICK_SEND_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    quickSendEventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    quickSendEventSink = null
+                }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, QUICK_SEND_METHOD_CHANNEL)
+            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    "consumePendingQuickSend" -> {
+                        val pending = pendingQuickSend
+                        pendingQuickSend = false
+                        result.success(pending)
+                    }
+                    "updateTileState" -> {
+                        val targetName = call.argument<String>("targetName")
+                        val state = call.argument<String>("state") ?: "idle"
+                        getSharedPreferences(DEVICE_STORE_PREFS, MODE_PRIVATE)
+                            .edit()
+                            .putString(QuickSendTileService.KEY_TARGET_NAME, targetName)
+                            .putString(QuickSendTileService.KEY_STATE, state)
+                            .apply()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            TileService.requestListeningState(
+                                this,
+                                ComponentName(this, QuickSendTileService::class.java),
+                            )
+                        }
                         result.success(true)
                     }
                     else -> result.notImplemented()
