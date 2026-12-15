@@ -232,7 +232,7 @@ class ImageIntakeController extends ChangeNotifier {
   int _rotationDeg = 0;
   String _fitMode = 'cover';
   String _algorithm = 'dizzy';
-  final double _contrast = 1.15;
+  static const double _autoContrastBoost = 1.28;
   bool _autoContrast = true;
   int _targetWidth = 800;
   int _targetHeight = 480;
@@ -257,7 +257,7 @@ class ImageIntakeController extends ChangeNotifier {
   int get rotationDeg => _rotationDeg;
   String get fitMode => _fitMode;
   String get algorithm => _algorithm;
-  double get contrast => _contrast;
+  double get contrast => _autoContrast ? _autoContrastBoost : 1.0;
   bool get autoContrast => _autoContrast;
   bool get previewBusy => _previewBusy;
   frb.PreviewResponse? get preview => _preview;
@@ -448,7 +448,7 @@ class ImageIntakeController extends ChangeNotifier {
           algorithm: _algorithm,
           rotationDeg: _rotationDeg,
           fitMode: _fitMode,
-          contrast: _contrast,
+          contrast: contrast,
           exposure: 1.0,
           saturation: 1.0,
           autoContrast: _autoContrast,
