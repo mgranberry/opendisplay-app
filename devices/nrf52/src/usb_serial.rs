@@ -15,7 +15,7 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
 use static_cell::StaticCell;
 
-const LINE_CAP: usize = 160;
+const LINE_CAP: usize = 220;
 const QUEUE_DEPTH: usize = 16;
 
 struct LogLine {
@@ -99,7 +99,11 @@ pub async fn usb_serial_task(driver: Driver<'static, &'static SoftwareVbusDetect
             loop {
                 let line = LOG_QUEUE.receive().await;
                 if !tx.dtr() {
-                    break;
+                    // Wait for host reconnect before draining this line so nothing is lost.
+                    tx.wait_connection().await;
+                    let _ = tx
+                        .write_packet(b"--- OD-nRF52 USB console ready ---\r\n")
+                        .await;
                 }
                 let mut err = false;
                 for chunk in line.buf[..line.len].chunks(64) {
