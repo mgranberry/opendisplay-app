@@ -526,13 +526,13 @@ impl Display {
             .collect()
     }
 
-    /// Returns only events recorded since `*cursor`, advancing `*cursor` to the
-    /// end of the log so polling loops are O(new events) instead of O(N^2).
-    pub fn events_since(&self, cursor: &mut usize) -> Vec<UpdateEvent> {
-        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        let start = (*cursor).min(guard.len());
-        *cursor = guard.len();
-        guard.iter().skip(start).cloned().collect()
+    /// Drains and returns all currently buffered update events in FIFO order.
+    ///
+    /// Streaming consumers should use this instead of [`Display::events`] so
+    /// processed events are discarded immediately and never stall at `MAX_EVENTS`.
+    pub fn drain_events(&self) -> Vec<UpdateEvent> {
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).collect()
     }
 
     /// Submits an update with default [`UpdateOptions`] and awaits terminal confirmation.

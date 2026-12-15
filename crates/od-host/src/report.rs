@@ -178,6 +178,9 @@ pub fn opcode_label(dir: &str, frame: &[u8]) -> &'static str {
     }
 }
 
+/// Maximum number of recent wire command trace entries retained per upload attempt.
+pub const MAX_COMMAND_TRACE_EVENTS: usize = 128;
+
 /// Transport-level counters and timing marks captured for one upload attempt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransportMetrics {
@@ -190,6 +193,18 @@ pub struct TransportMetrics {
     pub encoded_bytes: usize,
     pub delivered_bytes: Vec<u8>,
     pub command_trace: Vec<CommandTimingEvent>,
+}
+
+impl TransportMetrics {
+    /// Records a wire command timing event while bounding `command_trace` to the
+    /// most recent [`MAX_COMMAND_TRACE_EVENTS`] entries.
+    pub fn record_command(&mut self, event: CommandTimingEvent) {
+        if self.command_trace.len() >= MAX_COMMAND_TRACE_EVENTS {
+            let drop_n = self.command_trace.len() + 1 - MAX_COMMAND_TRACE_EVENTS;
+            self.command_trace.drain(..drop_n);
+        }
+        self.command_trace.push(event);
+    }
 }
 
 /// Versioned JSONL attempt record shared across CLI and mobile/Flutter clients.

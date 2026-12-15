@@ -181,16 +181,12 @@ impl TcpTransport {
                             for frame in frames {
                                 let trace_us =
                                     (clock.now_ms() * 1_000).saturating_sub(trace_origin_us);
-                                metrics
-                                    .lock()
-                                    .unwrap()
-                                    .command_trace
-                                    .push(CommandTimingEvent {
-                                        offset_us: trace_us,
-                                        dir: "rx",
-                                        label: opcode_label("rx", &frame),
-                                        bytes: frame.len(),
-                                    });
+                                metrics.lock().unwrap().record_command(CommandTimingEvent {
+                                    offset_us: trace_us,
+                                    dir: "rx",
+                                    label: opcode_label("rx", &frame),
+                                    bytes: frame.len(),
+                                });
                                 if frame.len() >= 2 {
                                     let resp = u32::from(frame[0]);
                                     let op = u32::from(frame[1]);
@@ -336,8 +332,7 @@ impl AsyncTransport for TcpTransport {
                     self.metrics
                         .lock()
                         .unwrap()
-                        .command_trace
-                        .push(CommandTimingEvent {
+                        .record_command(CommandTimingEvent {
                             offset_us: trace_us,
                             dir: "tx",
                             label: opcode_label("tx", &frame),

@@ -545,7 +545,7 @@ impl BridgeHub {
             } else if label == "REFRESH_COMPLETE" {
                 self.metrics.refresh_us = Some(elapsed_us);
             }
-            self.metrics.command_trace.push(CommandTimingEvent {
+            self.metrics.record_command(CommandTimingEvent {
                 offset_us: elapsed_us,
                 dir: "rx",
                 label,
@@ -1012,7 +1012,7 @@ impl AsyncTransport for BridgedBleTransport {
                             hub.emit_progress("uploading", 0.25 + ratio * 0.63, sent, total);
                         }
                     }
-                    hub.metrics.command_trace.push(CommandTimingEvent {
+                    hub.metrics.record_command(CommandTimingEvent {
                         offset_us: elapsed_us,
                         dir: "tx",
                         label: opcode_label("tx", &frame),
@@ -1708,9 +1708,8 @@ async fn await_ble_upload_job(
     job: od_host::update::UpdateJob,
     cancel_flag: &AtomicBool,
 ) -> Result<od_host::update::UpdateOutcome, UpdateError> {
-    let mut seen_events = 0usize;
     loop {
-        let new_events = display.events_since(&mut seen_events);
+        let new_events = display.drain_events();
         if !new_events.is_empty() {
             let mut latest_progress: Option<(u64, u64)> = None;
             for ev in &new_events {

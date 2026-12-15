@@ -319,16 +319,12 @@ impl BtleplugTransport {
         bytes: usize,
     ) {
         let offset_us = (clock.now_ms() * 1_000).saturating_sub(trace_origin_us);
-        metrics
-            .lock()
-            .unwrap()
-            .command_trace
-            .push(CommandTimingEvent {
-                offset_us,
-                dir,
-                label,
-                bytes,
-            });
+        metrics.lock().unwrap().record_command(CommandTimingEvent {
+            offset_us,
+            dir,
+            label,
+            bytes,
+        });
     }
 
     pub fn metrics_snapshot(&self) -> TransportMetrics {
