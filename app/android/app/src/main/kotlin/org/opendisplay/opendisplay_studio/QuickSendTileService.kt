@@ -41,8 +41,8 @@ class QuickSendTileService : TileService() {
         }
         tile.state = when (state) {
             "uploading" -> Tile.STATE_ACTIVE
-            "no_device", "permission_denied" -> Tile.STATE_INACTIVE
-            else -> if (targetName != null) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            "no_device", "permission_denied" -> Tile.STATE_UNAVAILABLE
+            else -> Tile.STATE_INACTIVE
         }
         tile.updateTile()
     }

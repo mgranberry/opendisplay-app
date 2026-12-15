@@ -361,23 +361,19 @@ class _StudioShellPageState extends State<StudioShellPage>
       _reportQuickSendRejection(initialAdmission);
       return;
     }
-    if (_intake.selectedBytes != null) {
-      unawaited(_sendToSelectedTag(trigger: 'quick_send'));
-    } else {
-      final prevGen = _intake.previewGeneration;
-      await _intake.pickSingle();
-      if (!mounted ||
-          _intake.selectedBytes == null ||
-          _intake.previewGeneration == prevGen) {
-        return;
-      }
-      final postPickAdmission = _checkQuickSendAdmission(_ble.selectedTag);
-      if (postPickAdmission != _QuickSendAdmission.admit) {
-        _reportQuickSendRejection(postPickAdmission);
-        return;
-      }
-      unawaited(_sendToSelectedTag(trigger: 'quick_send'));
+    final prevGen = _intake.previewGeneration;
+    await _intake.pickSingle();
+    if (!mounted ||
+        _intake.selectedBytes == null ||
+        _intake.previewGeneration == prevGen) {
+      return;
     }
+    final postPickAdmission = _checkQuickSendAdmission(_ble.selectedTag);
+    if (postPickAdmission != _QuickSendAdmission.admit) {
+      _reportQuickSendRejection(postPickAdmission);
+      return;
+    }
+    unawaited(_sendToSelectedTag(trigger: 'quick_send'));
   }
 
   void _onMocksChanged() {
