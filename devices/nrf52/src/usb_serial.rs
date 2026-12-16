@@ -65,6 +65,10 @@ macro_rules! usb_println {
 /// is connected.
 #[embassy_executor::task]
 pub async fn usb_serial_task(driver: Driver<'static, &'static SoftwareVbusDetect>) -> ! {
+    run_usb_serial(driver).await
+}
+
+pub async fn run_usb_serial(driver: Driver<'static, &'static SoftwareVbusDetect>) -> ! {
     let mut config = Config::new(0x2886, 0x0065);
     config.manufacturer = Some("OpenDisplay");
     config.product = Some("OD-nRF52 Console");

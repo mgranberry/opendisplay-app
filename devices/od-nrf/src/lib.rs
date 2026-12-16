@@ -294,6 +294,8 @@ pub mod power {
         mosi_pin: u8,
         busy_pin: u8,
         powered: bool,
+        mpsl: Option<&'static nrf_mpsl::MultiprotocolServiceLayer<'static>>,
+        hfclk: Option<nrf_mpsl::Hfclk>,
     }
 
     impl NrfPanelPowerGate {
@@ -312,12 +314,28 @@ pub mod power {
                 mosi_pin,
                 busy_pin,
                 powered: initially_powered,
+                mpsl: None,
+                hfclk: None,
             }
+        }
+
+        /// Request `HFXO` via MPSL while the panel is awake and release it on `power_off()`.
+        pub const fn with_hfclk(
+            mut self,
+            mpsl: &'static nrf_mpsl::MultiprotocolServiceLayer<'static>,
+        ) -> Self {
+            self.mpsl = Some(mpsl);
+            self
         }
     }
 
     impl PanelPowerGate for NrfPanelPowerGate {
         async fn power_on(&mut self) {
+            if self.hfclk.is_none() {
+                if let Some(mpsl) = self.mpsl {
+                    self.hfclk = mpsl.request_hfclk().await.ok();
+                }
+            }
             let Some(rail) = self.rail else {
                 return;
             };
@@ -334,16 +352,16 @@ pub mod power {
         }
 
         async fn power_off(&mut self) {
-            let Some(rail) = self.rail else {
-                return;
-            };
-            disconnect_pin_input(self.busy_pin);
-            drive_pin_level(self.cs_pin, false);
-            drive_pin_level(self.sck_pin, false);
-            drive_pin_level(self.mosi_pin, false);
-            Timer::after_millis(1).await;
-            drive_pin_level(rail.pin, rail.active_low);
-            self.powered = false;
+            if let Some(rail) = self.rail {
+                disconnect_pin_input(self.busy_pin);
+                drive_pin_level(self.cs_pin, false);
+                drive_pin_level(self.sck_pin, false);
+                drive_pin_level(self.mosi_pin, false);
+                Timer::after_millis(1).await;
+                drive_pin_level(rail.pin, rail.active_low);
+                self.powered = false;
+            }
+            self.hfclk = None;
         }
     }
 

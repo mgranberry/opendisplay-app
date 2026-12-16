@@ -6,7 +6,7 @@ use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{AnyPin, Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
-use embassy_nrf::peripherals::{RNG, SPI3, USBD};
+use embassy_nrf::peripherals::{RNG, SPI2, USBD};
 use embassy_nrf::saadc::{
     AnyInput, ChannelConfig, Config as SaadcConfig, Gain, Input as SaadcInput, Reference,
     Resolution, Saadc, VddInput,
@@ -64,7 +64,7 @@ const DEFAULT_SPI_SPEED_HZ: u32 = 8_000_000;
 bind_interrupts!(struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
-    SPIM3 => spim::InterruptHandler<SPI3>;
+    SPI2 => spim::InterruptHandler<SPI2>;
     USBD => usb::InterruptHandler<USBD>;
     EGU0_SWI0 => mpsl::LowPrioInterruptHandler;
     CLOCK_POWER => mpsl::ClockInterruptHandler;
@@ -72,6 +72,22 @@ bind_interrupts!(struct Irqs {
     TIMER0 => mpsl::HighPrioInterruptHandler;
     RTC0 => mpsl::HighPrioInterruptHandler;
 });
+
+#[embassy_executor::task]
+async fn usb_console_task(
+    usbd: Peri<'static, USBD>,
+    mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
+) -> ! {
+    // Wait until USB VBUS is present (0 uA USBD draw while on battery).
+    while !od_nrf::power::usb_vbus_present() {
+        Timer::after_secs(1).await;
+    }
+    let _hfclk = mpsl.request_hfclk().await.ok();
+    static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
+    let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
+    let usb_driver = UsbDriver::new(usbd, Irqs, &*vbus);
+    usb_serial::run_usb_serial(usb_driver).await
+}
 
 #[embassy_executor::task]
 async fn mpsl_task(mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>) -> ! {
@@ -157,9 +173,8 @@ fn to_embassy_pull(pull: InputPull) -> Pull {
 }
 
 fn select_spim_frequency(hz: u32) -> Frequency {
-    if hz >= 16_000_000 {
-        Frequency::M16
-    } else if hz >= 8_000_000 {
+    // SPIM2 supports up to 8 MHz EasyDMA cleanly (avoids nRF52840 SPIM3 Errata 195/198).
+    if hz >= 8_000_000 {
         Frequency::M8
     } else if hz >= 4_000_000 {
         Frequency::M4
@@ -173,18 +188,16 @@ fn select_spim_frequency(hz: u32) -> Frequency {
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let mut nrf_cfg = od_nrf::power::init_low_power_config();
-    // Seeed XIAO nRF52840 Plus has an onboard 32.768 kHz crystal (XL1=P0.00, XL2=P0.01).
+    // Seeed XIAO nRF52840 Plus has both 32.768 kHz and 32 MHz crystals; MPSL takes over
+    // CLOCK right after init and powers HFXO down when idle on battery.
     nrf_cfg.lfclk_source = embassy_nrf::config::LfclkSource::ExternalXtal;
+    nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
     let boot_usb = od_nrf::power::usb_vbus_present();
-    if boot_usb {
-        // HFXO is required for nRF52840 USBD enumeration.
-        nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
-    }
     let p = embassy_nrf::init(nrf_cfg);
     for irq in [
         interrupt::RNG,
         interrupt::SAADC,
-        interrupt::SPIM3,
+        interrupt::SPI2,
         interrupt::USBD,
     ] {
         irq.set_priority(Priority::P3);
@@ -202,12 +215,14 @@ async fn main(spawner: Spawner) {
         od_nrf::power::drive_pin_level(6, false); // Blue on: entered main()
     }
 
-    // Start USB CDC-ACM serial console when USB VBUS is present so boot stages,
-    // errors, and transfer timings are visible on /dev/ttyACM* without an SWD probe.
+    // Start USB CDC-ACM serial console immediately when USB VBUS is present at boot;
+    // when booted on battery, defer USBD startup until USB is plugged in later so
+    // battery-boot logs can still be inspected without resetting.
+    let mut deferred_usbd = Some(p.USBD);
     if boot_usb {
         static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
         let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
-        let usb_driver = UsbDriver::new(p.USBD, Irqs, &*vbus);
+        let usb_driver = UsbDriver::new(deferred_usbd.take().unwrap(), Irqs, &*vbus);
         spawner.spawn(usb_serial::usb_serial_task(usb_driver).unwrap());
         // Let Linux enumerate /dev/ttyACM0 and attach before MPSL takes over clocks.
         Timer::after_millis(2500).await;
@@ -267,6 +282,9 @@ async fn main(spawner: Spawner) {
             }
         };
     spawner.spawn(mpsl_task(mpsl).unwrap());
+    if let Some(usbd) = deferred_usbd.take() {
+        spawner.spawn(usb_console_task(usbd, mpsl).unwrap());
+    }
     usb_println!("stage 2: hfclk");
     Timer::after_millis(20).await;
     // Keep HFXO active through MPSL while USB console is running so USBD stays enumerated.
@@ -454,16 +472,18 @@ async fn main(spawner: Spawner) {
 
     // Config-driven switched display power rail (starts OFF; FlexDisplaySink powers it ON
     // for each refresh and parks CS/DC/RST/SCK/MOSI LOW + disconnects BUSY before cutting the rail).
-    let power_gate = od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, 29, false);
+    let power_gate =
+        od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, 29, false).with_hfclk(mpsl);
     let epd_cs = od_nrf::power::park_pin_low(p.P1_12);
     let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
     let epd_rst = od_nrf::power::park_pin_low(p.P0_15);
     let epd_busy = Input::new(p.P0_29, Pull::None);
 
-    // EasyDMA TX-only SPIM3 for EN04 EPD (SCK=P1.13, MOSI=P1.15).
+    // EasyDMA TX-only SPIM2 for EN04 EPD (SCK=P1.13, MOSI=P1.15).
+    // Uses SPIM2 (8 MHz max) rather than SPIM3 to avoid nRF52840 Errata 195 (leakage) & 198 (TX corruption).
     let mut spim_cfg = spim::Config::default();
     spim_cfg.frequency = select_spim_frequency(spi_speed_hz);
-    let spim = Spim::new_txonly(p.SPI3, Irqs, p.P1_13, p.P1_15, spim_cfg);
+    let spim = Spim::new_txonly(p.SPI2, Irqs, p.P1_13, p.P1_15, spim_cfg);
     let spi_bus = Mutex::<NoopRawMutex, _>::new(spim);
     let epd_spi = SpiDevice::new(&spi_bus, epd_cs);
 
