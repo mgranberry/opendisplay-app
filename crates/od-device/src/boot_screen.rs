@@ -1792,12 +1792,14 @@ pub fn sample_pixel(x: u16, y: u16, w: u16, h: u16, info: &BootScreenInfo<'_>, p
     (row[idx] & (0x80u8 >> (x & 7))) == 0
 }
 
-/// Stream one full plane (`phase`, `plane`) row-by-row into `sink` using a tiny stack buffer.
+/// Stream rows `start_y..h` of one plane into `sink` using a tiny stack buffer.
 #[allow(clippy::too_many_arguments)]
-async fn stream_plane<S: DisplaySink>(
+async fn stream_plane_from_row<S: DisplaySink>(
     sink: &mut S,
     w: u16,
     h: u16,
+    start_y: u16,
+    row_bytes: usize,
     lines: &FormattedLines,
     phase: u8,
     show_card: bool,
@@ -1806,9 +1808,9 @@ async fn stream_plane<S: DisplaySink>(
     base_offset: usize,
 ) -> Result<(), S::Error> {
     let mut row_buf = [0xFFu8; MAX_ROW_BYTES];
-    let mut offset = base_offset;
+    let mut offset = base_offset + usize::from(start_y) * row_bytes;
 
-    for y in 0..h {
+    for y in start_y..h {
         let len = render_packed_row(
             &mut row_buf,
             y,
@@ -1824,6 +1826,36 @@ async fn stream_plane<S: DisplaySink>(
         offset += len;
     }
     Ok(())
+}
+
+/// Stream one full plane (`phase`, `plane`) row-by-row into `sink` using a tiny stack buffer.
+#[allow(clippy::too_many_arguments)]
+async fn stream_plane<S: DisplaySink>(
+    sink: &mut S,
+    w: u16,
+    h: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+    scheme: Option<wire::ColorScheme>,
+    plane: usize,
+    base_offset: usize,
+) -> Result<(), S::Error> {
+    let row_bytes = usize::from(w).div_ceil(8).min(MAX_ROW_BYTES);
+    stream_plane_from_row(
+        sink,
+        w,
+        h,
+        0,
+        row_bytes,
+        lines,
+        phase,
+        show_card,
+        scheme,
+        plane,
+        base_offset,
+    )
+    .await
 }
 
 /// Yield once to let a sibling future inside [`join2`] advance (e.g., kick SPI/rail timers).
@@ -1867,6 +1899,33 @@ async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     .await
 }
 
+/// Render rows `0..row_count` into `dst` while yielding every 16 rows so concurrent hardware
+/// waits (`begin_frame` rail/reset/0x04 or `refresh` `BUSY`) overlap with CPU scanline math.
+#[allow(clippy::too_many_arguments)]
+async fn render_rows_into_async(
+    dst: &mut [u8],
+    row_bytes: usize,
+    w: u16,
+    h: u16,
+    row_count: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+    scheme: Option<wire::ColorScheme>,
+    plane: usize,
+) {
+    let limit = row_count.min(h);
+    for y in 0..limit {
+        if (y & 15) == 0 {
+            yield_now().await;
+        }
+        let off = usize::from(y) * row_bytes;
+        if let Some(row_dst) = dst.get_mut(off..off + row_bytes) {
+            render_packed_row(row_dst, y, w, h, lines, phase, show_card, scheme, plane);
+        }
+    }
+}
+
 /// Render an entire plane into `dst` while yielding every 16 rows so concurrent hardware
 /// waits (`begin_frame` rail/reset/0x04 or `refresh` `BUSY`) overlap with CPU scanline math.
 #[allow(clippy::too_many_arguments)]
@@ -1881,15 +1940,10 @@ async fn render_plane_into_async(
     scheme: Option<wire::ColorScheme>,
     plane: usize,
 ) {
-    for y in 0..h {
-        if (y & 15) == 0 {
-            yield_now().await;
-        }
-        let off = usize::from(y) * row_bytes;
-        if let Some(row_dst) = dst.get_mut(off..off + row_bytes) {
-            render_packed_row(row_dst, y, w, h, lines, phase, show_card, scheme, plane);
-        }
-    }
+    render_rows_into_async(
+        dst, row_bytes, w, h, h, lines, phase, show_card, scheme, plane,
+    )
+    .await;
 }
 
 /// Render the shared op-art demoscene OpenDisplay boot screen into any [`DisplaySink`].
@@ -2117,25 +2171,99 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
         return Ok(());
     }
 
+    // Strip-overlapped streaming path (works with any scratch >= 1 row, e.g. 16 KiB = 160 rows):
+    // kicks off `begin_frame()` hardware init BEFORE calculations and pre-renders the leading
+    // strip concurrently with panel rail/reset/0x04 init on every frame.
+    let strip_rows = (scratch.len() / row_bytes).min(usize::from(h)) as u16;
+    let strip_bytes = usize::from(strip_rows) * row_bytes;
+
     // Frame 0: full crisp baseline (hide card only when partial frames will reveal it!).
     // Keep the panel rail awake across consecutive boot frames to avoid redundant rail/sleep cycles.
     let f0_show_card = !animate_partial;
     sink.set_keep_awake(animate_partial);
     sink.select_drive_mode(None);
-    if let Err(err) = sink.begin_frame(display, None).await {
+    if strip_rows > 0 {
+        let strip = &mut scratch[..strip_bytes];
+        let (bf_res, ()) = join2(
+            sink.begin_frame(display, None),
+            render_rows_into_async(
+                strip,
+                row_bytes,
+                w,
+                h,
+                strip_rows,
+                &lines,
+                0,
+                f0_show_card,
+                scheme,
+                0,
+            ),
+        )
+        .await;
+        if let Err(err) = bf_res {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+        if let Err(err) = sink.write_chunk(0, strip).await {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+    } else if let Err(err) = sink.begin_frame(display, None).await {
         sink.set_keep_awake(false);
         return Err(err);
     }
     let f0_stream = match scheme {
         Some(wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4) => {
-            match stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await {
+            match stream_plane_from_row(
+                sink,
+                w,
+                h,
+                strip_rows,
+                row_bytes,
+                &lines,
+                0,
+                f0_show_card,
+                scheme,
+                0,
+                0,
+            )
+            .await
+            {
                 Ok(()) => {
-                    stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 1, plane_len).await
+                    stream_plane_from_row(
+                        sink,
+                        w,
+                        h,
+                        0,
+                        row_bytes,
+                        &lines,
+                        0,
+                        f0_show_card,
+                        scheme,
+                        1,
+                        plane_len,
+                    )
+                    .await
                 }
                 Err(err) => Err(err),
             }
         }
-        _ => stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await,
+        _ => {
+            stream_plane_from_row(
+                sink,
+                w,
+                h,
+                strip_rows,
+                row_bytes,
+                &lines,
+                0,
+                f0_show_card,
+                scheme,
+                0,
+                0,
+            )
+            .await
+        }
     };
     if let Err(err) = f0_stream {
         sink.set_keep_awake(false);
@@ -2155,17 +2283,57 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
             // Allow the final frame's refresh() to run sleep + rail power-off cleanly.
             sink.set_keep_awake(!cur_show_card);
             sink.select_drive_mode(None);
-            if sink.begin_frame(display, Some(full_rect)).await.is_err() {
-                sink.abort().await;
-                break;
-            }
-            if stream_plane(sink, w, h, &lines, frame - 1, prev_show_card, scheme, 0, 0)
-                .await
-                .is_err()
-                || stream_plane(
+            let old_start_y = if strip_rows > 0 {
+                let strip = &mut scratch[..strip_bytes];
+                let (bf_res, ()) = join2(
+                    sink.begin_frame(display, Some(full_rect)),
+                    render_rows_into_async(
+                        strip,
+                        row_bytes,
+                        w,
+                        h,
+                        strip_rows,
+                        &lines,
+                        frame - 1,
+                        prev_show_card,
+                        scheme,
+                        0,
+                    ),
+                )
+                .await;
+                if bf_res.is_err() || sink.write_chunk(0, strip).await.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+                strip_rows
+            } else {
+                if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+                0
+            };
+            if stream_plane_from_row(
+                sink,
+                w,
+                h,
+                old_start_y,
+                row_bytes,
+                &lines,
+                frame - 1,
+                prev_show_card,
+                scheme,
+                0,
+                0,
+            )
+            .await
+            .is_err()
+                || stream_plane_from_row(
                     sink,
                     w,
                     h,
+                    0,
+                    row_bytes,
                     &lines,
                     frame,
                     cur_show_card,
