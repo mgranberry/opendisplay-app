@@ -50,6 +50,17 @@ const SET_PIN_STATE_LOW: u8 = 0;
 const SET_PIN_STATE_HIGH: u8 = 1;
 const SET_PIN_STATE_MAX: u8 = 2;
 
+/// Drive sequence scratchpad capacity (`ReadScratch` / `WriteScratch`, matches `od-proto`).
+const DRIVE_SEQ_SCRATCH_LEN: usize = 16;
+/// Maximum command+arg pairs in `Subst` / `Window` escapes.
+const DRIVE_SEQ_MAX_PAIRS: usize = 32;
+/// `Subst` kind byte for literal byte value.
+const SUBST_KIND_LITERAL: u8 = 0;
+/// `Subst` kind byte for signed integer panel temperature (°C).
+const SUBST_KIND_TEMPERATURE: u8 = wire::OD_DRIVE_TEMP_SUBSTITUTE as u8;
+/// Default ambient temperature (°C) used by `Subst` when caller has not supplied one.
+const DEFAULT_SUBST_TEMP_C: i8 = 25;
+
 struct ScanStep {
     next_pos: usize,
     is_image: bool,
@@ -144,6 +155,8 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
     busy_fixed_delay_ms: u64,
     active_lut_slot: u8,
     selected_mode: Option<u8>,
+    scratch: [u8; DRIVE_SEQ_SCRATCH_LEN],
+    temperature_c: i8,
 }
 
 impl<'a, SPI, DC, RST, BUSY, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, AlwaysOnPowerGate>
@@ -216,7 +229,14 @@ where
             busy_fixed_delay_ms: 0,
             active_lut_slot: LUT_SLOT_NONE,
             selected_mode: None,
+            scratch: [0u8; DRIVE_SEQ_SCRATCH_LEN],
+            temperature_c: DEFAULT_SUBST_TEMP_C,
         }
+    }
+
+    /// Update the ambient temperature (°C) used by `DriveSeqEscape::Subst`.
+    pub fn set_temperature_c(&mut self, temp_c: i8) {
+        self.temperature_c = temp_c;
     }
 
     /// Park `DC`/`RST` LOW and turn the switched panel power rail OFF while idle.
@@ -469,6 +489,13 @@ where
             wire::DriveSeqEscape::End => return Ok(None),
             wire::DriveSeqEscape::Busy | wire::DriveSeqEscape::Lut => (2, false),
             wire::DriveSeqEscape::Image => (2, true),
+            wire::DriveSeqEscape::Subst => {
+                let cnt = usize::from(*seq.get(pos + 2).ok_or(FlexEpdError::InvalidSequence)?);
+                if cnt == 0 || cnt > DRIVE_SEQ_MAX_PAIRS {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
+                (3 + cnt * 2, false)
+            }
             wire::DriveSeqEscape::Delay => (4, false),
             wire::DriveSeqEscape::SetPin => {
                 let state = *seq.get(pos + 3).ok_or(FlexEpdError::InvalidSequence)?;
@@ -478,13 +505,41 @@ where
                 (4, false)
             }
             wire::DriveSeqEscape::ImageSlice => (4, true),
+            wire::DriveSeqEscape::CsSelect => {
+                let sel = *seq.get(pos + 2).ok_or(FlexEpdError::InvalidSequence)?;
+                if sel > 1 {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
+                if sel == 1 {
+                    // UNIMPLEMENTED: dual-CS (`cs_pin_2`) requires a dual-CS SPI adapter.
+                    return Err(FlexEpdError::UnsupportedEscape(esc));
+                }
+                (3, false)
+            }
+            wire::DriveSeqEscape::ReadScratch => {
+                let len = usize::from(*seq.get(pos + 3).ok_or(FlexEpdError::InvalidSequence)?);
+                if len == 0 || len > DRIVE_SEQ_SCRATCH_LEN {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
+                (4, false)
+            }
+            wire::DriveSeqEscape::WriteScratch => {
+                let off = usize::from(*seq.get(pos + 3).ok_or(FlexEpdError::InvalidSequence)?);
+                let len = usize::from(*seq.get(pos + 4).ok_or(FlexEpdError::InvalidSequence)?);
+                if off.saturating_add(len) > DRIVE_SEQ_SCRATCH_LEN {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
+                (5, false)
+            }
             wire::DriveSeqEscape::LutSlice => (6, false),
             wire::DriveSeqEscape::Window => {
-                let cnt = *seq.get(pos + 2).ok_or(FlexEpdError::InvalidSequence)?;
-                (3 + usize::from(cnt) * 2, false)
+                let cnt = usize::from(*seq.get(pos + 2).ok_or(FlexEpdError::InvalidSequence)?);
+                if cnt == 0 || cnt > DRIVE_SEQ_MAX_PAIRS {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
+                (3 + cnt * 2, false)
             }
             wire::DriveSeqEscape::Fill => (5, false),
-            _ => return Err(FlexEpdError::UnsupportedEscape(esc)),
         };
         let next = pos
             .checked_add(consumed)
@@ -690,6 +745,34 @@ where
                     self.seq_cursor += 2;
                     self.wait_busy_idle().await?;
                 }
+                wire::DriveSeqEscape::Subst => {
+                    let count = usize::from(
+                        *seq.get(self.seq_cursor + 2)
+                            .ok_or(FlexEpdError::InvalidSequence)?,
+                    );
+                    let needed = 3 + count * 2;
+                    if self.seq_cursor + needed > seq_len
+                        || count == 0
+                        || count > DRIVE_SEQ_MAX_PAIRS
+                    {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                    let mut buf = [0u8; DRIVE_SEQ_MAX_PAIRS];
+                    for idx in 0..count {
+                        let kind = seq[self.seq_cursor + 3 + idx * 2];
+                        let val = seq[self.seq_cursor + 4 + idx * 2];
+                        buf[idx] = match kind {
+                            SUBST_KIND_LITERAL => val,
+                            SUBST_KIND_TEMPERATURE => self.temperature_c as u8,
+                            _ => return Err(FlexEpdError::InvalidSequence),
+                        };
+                    }
+                    self.seq_cursor += needed;
+                    self.send_command(buf[0]).await?;
+                    if count > 1 {
+                        self.send_data(&buf[1..count]).await?;
+                    }
+                }
                 wire::DriveSeqEscape::Image => {
                     self.seq_cursor += 2;
                     self.dc.set_high().map_err(EpdError::Pin)?;
@@ -837,7 +920,63 @@ where
                         remaining -= n;
                     }
                 }
-                _ => return Err(FlexEpdError::UnsupportedEscape(esc)),
+                wire::DriveSeqEscape::CsSelect => {
+                    let sel = *seq
+                        .get(self.seq_cursor + 2)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    if sel == 0 {
+                        self.seq_cursor += 3;
+                    } else if sel == 1 {
+                        // UNIMPLEMENTED: dual-CS (`cs_pin_2`) requires a dual-CS SPI adapter.
+                        return Err(FlexEpdError::UnsupportedEscape(esc));
+                    } else {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                }
+                wire::DriveSeqEscape::ReadScratch => {
+                    let cmd = *seq
+                        .get(self.seq_cursor + 2)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    let len = usize::from(
+                        *seq.get(self.seq_cursor + 3)
+                            .ok_or(FlexEpdError::InvalidSequence)?,
+                    );
+                    if len == 0 || len > DRIVE_SEQ_SCRATCH_LEN {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                    self.seq_cursor += 4;
+                    self.flush_stage().await?;
+                    self.send_command(cmd).await?;
+                    self.dc.set_high().map_err(EpdError::Pin)?;
+                    self.spi
+                        .read(&mut self.scratch[..len])
+                        .await
+                        .map_err(EpdError::Spi)?;
+                }
+                wire::DriveSeqEscape::WriteScratch => {
+                    let cmd = *seq
+                        .get(self.seq_cursor + 2)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    let off = usize::from(
+                        *seq.get(self.seq_cursor + 3)
+                            .ok_or(FlexEpdError::InvalidSequence)?,
+                    );
+                    let len = usize::from(
+                        *seq.get(self.seq_cursor + 4)
+                            .ok_or(FlexEpdError::InvalidSequence)?,
+                    );
+                    if off.saturating_add(len) > DRIVE_SEQ_SCRATCH_LEN {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                    self.seq_cursor += 5;
+                    self.flush_stage().await?;
+                    self.send_command(cmd).await?;
+                    if len > 0 {
+                        let mut tmp = [0u8; DRIVE_SEQ_SCRATCH_LEN];
+                        tmp[..len].copy_from_slice(&self.scratch[off..off + len]);
+                        self.send_data(&tmp[..len]).await?;
+                    }
+                }
             }
         }
     }
