@@ -212,6 +212,7 @@ pub mod power {
         cs_pin: u8,
         sck_pin: u8,
         mosi_pin: u8,
+        busy_pin: u8,
         powered: bool,
     }
 
@@ -221,6 +222,7 @@ pub mod power {
             cs_pin: u8,
             sck_pin: u8,
             mosi_pin: u8,
+            busy_pin: u8,
             initially_powered: bool,
         ) -> Self {
             Self {
@@ -228,6 +230,7 @@ pub mod power {
                 cs_pin,
                 sck_pin,
                 mosi_pin,
+                busy_pin,
                 powered: initially_powered,
             }
         }
@@ -241,6 +244,7 @@ pub mod power {
             if self.powered {
                 return;
             }
+            let _ = self.busy_pin;
             drive_pin_level(rail.pin, !rail.active_low);
             EmbassyTimer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
             drive_pin_level(self.cs_pin, true);

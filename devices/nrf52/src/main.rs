@@ -16,13 +16,13 @@ use embassy_nrf::usb::{self, vbus_detect::SoftwareVbusDetect, Driver as UsbDrive
 use embassy_nrf::{bind_interrupts, rng, saadc, Peri};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Instant, Timer};
 use nrf_sdc::{self as sdc, mpsl};
 use od_device::config::{
     BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
 };
 use od_device::epd::WRITE_STAGE_LEN;
-use od_device::power::{IdleSleepTracker, SleepPinPlan};
+use od_device::power::{telemetry_sample_interval_ms, IdleSleepTracker, SleepPinPlan};
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::power::NRF52840_MAX_PIN;
 use od_nrf::storage::NrfFlashRegion;
@@ -59,7 +59,6 @@ extern "C" {
     static _od_storage_start: u8;
     static _od_storage_end: u8;
 }
-const TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_SPI_SPEED_HZ: u32 = 8_000_000;
 
 bind_interrupts!(struct Irqs {
@@ -118,7 +117,11 @@ async fn board_monitor_task(
     let mut button_count = app::TELEMETRY.snapshot().loop_counter;
 
     loop {
-        Timer::after(TELEMETRY_SAMPLE_INTERVAL).await;
+        let interval_ms = telemetry_sample_interval_ms(
+            od_nrf::power::usb_vbus_present(),
+            app::TELEMETRY.is_ble_connected(),
+        );
+        Timer::after_millis(u64::from(interval_ms)).await;
 
         let usb_vbus = od_nrf::power::usb_vbus_present();
         if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, usb_vbus) {
@@ -186,6 +189,8 @@ fn select_spim_frequency(hz: u32) -> Frequency {
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let mut nrf_cfg = od_nrf::power::init_low_power_config();
+    // Seeed XIAO nRF52840 Plus has an onboard 32.768 kHz crystal (XL1=P0.00, XL2=P0.01).
+    nrf_cfg.lfclk_source = embassy_nrf::config::LfclkSource::ExternalXtal;
     let boot_usb = od_nrf::power::usb_vbus_present();
     if boot_usb {
         // HFXO is required for nRF52840 USBD enumeration.
@@ -247,16 +252,17 @@ async fn main(spawner: Spawner) {
 
     // Start MPSL with 1 timeslot session before flash boot so nrf_mpsl::Flash
     // can safely schedule erases and writes without stalling BLE radio events.
-    // RC LFCLK requires 500 ppm accuracy per Nordic MPSL specification (`mpsl_clock.h`).
+    // XIAO nRF52840 Plus has an external 32.768 kHz crystal (20 ppm), eliminating
+    // periodic HFXO RC calibration and tightening BLE RX windows.
     // `embassy_nrf::init` already started LFCLK, so skip waiting for a fresh LFCLKSTARTED event.
-    const LFCLK_RC_ACCURACY_PPM: u16 = 500;
+    const LFCLK_XTAL_ACCURACY_PPM: u16 = 20;
     let mpsl_p =
         mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
     let clock = mpsl::raw::mpsl_clock_lfclk_cfg_t {
-        source: mpsl::raw::MPSL_CLOCK_LF_SRC_RC as u8,
-        rc_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_CTIV as u8,
-        rc_temp_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_TEMP_CTIV as u8,
-        accuracy_ppm: LFCLK_RC_ACCURACY_PPM,
+        source: mpsl::raw::MPSL_CLOCK_LF_SRC_XTAL as u8,
+        rc_ctiv: 0,
+        rc_temp_ctiv: 0,
+        accuracy_ppm: LFCLK_XTAL_ACCURACY_PPM,
         skip_wait_lfclk_started: true,
     };
     static MPSL_SESSION_MEM: StaticCell<mpsl::SessionMem<1>> = StaticCell::new();
@@ -461,8 +467,8 @@ async fn main(spawner: Spawner) {
     boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
 
     // Config-driven switched display power rail (starts OFF; FlexDisplaySink powers it ON
-    // for each refresh and parks CS/DC/RST/SCK/MOSI LOW before cutting the rail afterward).
-    let power_gate = od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, false);
+    // for each refresh and parks CS/DC/RST/SCK/MOSI LOW + disconnects BUSY before cutting the rail).
+    let power_gate = od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, 29, false);
     let epd_cs = od_nrf::power::park_pin_low(p.P1_12);
     let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
     let epd_rst = od_nrf::power::park_pin_low(p.P0_15);

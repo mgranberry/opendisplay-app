@@ -59,6 +59,32 @@ pub mod power {
         }
     }
 
+    /// Disconnect a GPIO input buffer and disable pull/sense (zero floating-pin leakage).
+    pub fn disconnect_pin_input(pin: u8) {
+        let Some((port, idx)) = gpio_port_and_index(pin) else {
+            return;
+        };
+        port.pin_cnf(idx).write(|w| {
+            w.set_dir(Dir::Input);
+            w.set_input(InputBuf::Disconnect);
+            w.set_pull(PacPull::Disabled);
+            w.set_sense(Sense::Disabled);
+        });
+    }
+
+    /// Connect a GPIO as a high-impedance input (used when restoring EPD `BUSY` after rail wake).
+    pub fn connect_pin_input(pin: u8) {
+        let Some((port, idx)) = gpio_port_and_index(pin) else {
+            return;
+        };
+        port.pin_cnf(idx).write(|w| {
+            w.set_dir(Dir::Input);
+            w.set_input(InputBuf::Connect);
+            w.set_pull(PacPull::Disabled);
+            w.set_sense(Sense::Disabled);
+        });
+    }
+
     /// Drive an nRF52840 GPIO (`0..=47`) as a standard push-pull output at `high`.
     pub fn drive_pin_level(pin: u8, high: bool) {
         let Some((port, idx)) = gpio_port_and_index(pin) else {
@@ -256,14 +282,17 @@ pub mod power {
     /// Config-driven [`PanelPowerGate`] for nRF52840 boards (`SystemConfig.pwr_pin`).
     ///
     /// When `rail` is `None`, all operations are no-ops. When `Some(rail)`,
-    /// [`power_off`] parks `CS`/`SCK`/`MOSI` LOW before cutting the rail so the
-    /// panel cannot be phantom-powered through ESD clamp diodes, and [`power_on`]
-    /// re-enables the rail, waits [`PANEL_RAIL_WAKE_SETTLE_MS`], and restores `CS` HIGH.
+    /// [`power_off`] parks `CS`/`SCK`/`MOSI` LOW and disconnects `BUSY`'s input
+    /// buffer before cutting the rail so the panel cannot be phantom-powered or
+    /// leak mid-rail CMOS shoot-through current, and [`power_on`] re-enables the
+    /// rail, waits [`PANEL_RAIL_WAKE_SETTLE_MS`], restores `CS` HIGH, and
+    /// reconnects `BUSY`.
     pub struct NrfPanelPowerGate {
         rail: Option<PowerRailConfig>,
         cs_pin: u8,
         sck_pin: u8,
         mosi_pin: u8,
+        busy_pin: u8,
         powered: bool,
     }
 
@@ -273,6 +302,7 @@ pub mod power {
             cs_pin: u8,
             sck_pin: u8,
             mosi_pin: u8,
+            busy_pin: u8,
             initially_powered: bool,
         ) -> Self {
             Self {
@@ -280,6 +310,7 @@ pub mod power {
                 cs_pin,
                 sck_pin,
                 mosi_pin,
+                busy_pin,
                 powered: initially_powered,
             }
         }
@@ -295,6 +326,7 @@ pub mod power {
             }
             drive_pin_level(rail.pin, !rail.active_low);
             Timer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
+            connect_pin_input(self.busy_pin);
             drive_pin_level(self.cs_pin, true);
             drive_pin_level(self.sck_pin, false);
             drive_pin_level(self.mosi_pin, false);
@@ -305,6 +337,7 @@ pub mod power {
             let Some(rail) = self.rail else {
                 return;
             };
+            disconnect_pin_input(self.busy_pin);
             drive_pin_level(self.cs_pin, false);
             drive_pin_level(self.sck_pin, false);
             drive_pin_level(self.mosi_pin, false);
@@ -329,8 +362,22 @@ pub mod power {
         pac::POWER.usbregstatus().read().vbusdetect()
     }
 
-    /// Enter nRF52840 System OFF deep sleep (~0.3–1 µA). Does not return.
+    /// Disable RAM retention across all 9 nRF52840 RAM blocks before System OFF.
+    /// System OFF always wakes via a full chip reset, so retaining RAM wastes ~1.5–2 µA.
+    pub fn disable_system_off_ram_retention() {
+        // Bits 16..22 are S0RETENTION..S5RETENTION in POWER.RAM[n].POWERCLR.
+        const RAM_RETENTION_MASK: u32 = 0x003F_0000;
+        for block in 0..9 {
+            pac::POWER
+                .ram(block)
+                .powerclr()
+                .write(|w| w.0 = RAM_RETENTION_MASK);
+        }
+    }
+
+    /// Enter nRF52840 System OFF deep sleep (~0.4 µA with RAM retention disabled). Does not return.
     pub fn enter_system_off() -> ! {
+        disable_system_off_ram_retention();
         embassy_nrf::power::set_system_off();
         loop {
             cortex_m::asm::wfe();

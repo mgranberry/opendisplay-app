@@ -534,6 +534,21 @@ impl<const N: usize> BoardInputPoller<N> {
     }
 }
 
+/// Telemetry sampling interval (ms) while USB-powered or BLE-connected.
+pub const TELEMETRY_ACTIVE_INTERVAL_MS: u32 = 5_000;
+/// Telemetry sampling interval (ms) while idle on battery to minimize ADC/HFXO wakeups.
+pub const TELEMETRY_IDLE_BATTERY_INTERVAL_MS: u32 = 60_000;
+
+/// Portable telemetry polling cadence: fast while USB-powered or connected,
+/// relaxed on idle battery to avoid waking HFXO/ADC every few seconds.
+pub const fn telemetry_sample_interval_ms(usb_powered: bool, ble_connected: bool) -> u32 {
+    if usb_powered || ble_connected {
+        TELEMETRY_ACTIVE_INTERVAL_MS
+    } else {
+        TELEMETRY_IDLE_BATTERY_INTERVAL_MS
+    }
+}
+
 /// Returns `true` if flash writes / EPD refreshes are safe under current power conditions.
 /// Always allows when USB-powered or when battery voltage has not been measured yet (`0`).
 pub const fn is_battery_safe_for_write(battery_mv: u16, usb_powered: bool) -> bool {
