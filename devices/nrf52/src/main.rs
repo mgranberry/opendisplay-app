@@ -549,7 +549,9 @@ async fn main(spawner: Spawner) {
 
     if boot_usb {
         od_nrf::power::drive_pin_level(6, true); // Blue off
-        od_nrf::power::drive_pin_level(30, false); // Green on: BLE running
+        od_nrf::power::drive_pin_level(30, false); // Brief Green blink: BLE started
+        Timer::after_millis(100).await;
+        od_nrf::power::drive_pin_level(30, true); // All LEDs off for minimal idle draw
     }
 
     spawner.spawn(

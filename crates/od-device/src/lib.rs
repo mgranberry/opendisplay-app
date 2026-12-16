@@ -1440,6 +1440,17 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         }
     }
 
+    /// Negotiated pipelined `ack_every` cadence when a pipe upload is active,
+    /// or `None` for non-pipelined / idle states.
+    pub fn pipe_ack_every(&self) -> Option<u8> {
+        if self.owner.is_some() && self.core.active_protocol == ActiveProtocol::Pipe {
+            let n = self.core.pipe_receiver.effective_ack_every();
+            (n > 0).then_some(n)
+        } else {
+            None
+        }
+    }
+
     pub fn encode_idle_sack(
         &mut self,
         generation: u32,

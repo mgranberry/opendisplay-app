@@ -42,6 +42,12 @@ const OPENDISPLAY_BLE_SERVICE_UUID_16: u16 = 0x2446;
 const MAX_PROBE_REPLY_LEN: usize = 128;
 const MAX_CONFIG_CHUNK_FRAME_LEN: usize = 6 + NEXT_DATA_LEN;
 const ASYNC_INFLATE_CHUNK_LEN: usize = 4096;
+/// Wire-frame staging buffer used ONLY while `DisplaySink::begin_frame()` wakes
+/// the display rail and controller. Stores raw `[len: u16, frame...]` records
+/// (`<= 244 B` each), holding ~48 full-MTU packets (~12 KiB of compressed wire
+/// data) regardless of panel resolution or compression ratio while keeping the
+/// steady-state streaming hot path 100% zero-copy.
+const PRE_INIT_WIRE_STAGE_LEN: usize = 12 * 1024;
 const FW_VERSION_MAJOR: u8 = 3;
 const FW_VERSION_MINOR: u8 = 0;
 const FW_VERSION_SHA: &[u8] = b"rodie-0.1.0";
@@ -660,6 +666,8 @@ async fn run_with_sink_impl<
     };
     static CHUNK_BUF_PLAIN: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
     let chunk_buf = CHUNK_BUF_PLAIN.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
+    static WIRE_STAGE_PLAIN: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
+    let wire_stage = WIRE_STAGE_PLAIN.init([0u8; PRE_INIT_WIRE_STAGE_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
@@ -691,6 +699,7 @@ async fn run_with_sink_impl<
                 &mut persistence,
                 &monitor,
                 chunk_buf,
+                wire_stage,
             )
             .await;
             ready = drain_disconnect(connection, active).await;
@@ -749,6 +758,8 @@ async fn run_with_sink_tuned<
     };
     static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
     let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
+    static WIRE_STAGE_TUNED: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
+    let wire_stage = WIRE_STAGE_TUNED.init([0u8; PRE_INIT_WIRE_STAGE_LEN]);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
@@ -781,6 +792,7 @@ async fn run_with_sink_tuned<
                     &mut persistence,
                     &monitor,
                     chunk_buf,
+                    wire_stage,
                 ),
                 tune_link(connection.raw(), &stack, &monitor),
             )
@@ -1063,6 +1075,61 @@ async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: ConfigPersist
     }
 }
 
+/// Bounded FIFO of raw BLE command frames (`[len: u16 LE, bytes...]`) used
+/// only during `DisplaySink::begin_frame()` so incoming `CMD_PIPE_WRITE_DATA`
+/// packets can be buffered and SACKed live while the panel rail & controller wake.
+struct WireStage<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> WireStage<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    fn has_room(&self) -> bool {
+        self.buf.len().saturating_sub(self.len) >= 2 + CHARACTERISTIC_CAPACITY
+    }
+
+    fn push(&mut self, frame: &[u8]) -> bool {
+        let Ok(frame_len) = u16::try_from(frame.len()) else {
+            return false;
+        };
+        let Some(end) = self
+            .len
+            .checked_add(2)
+            .and_then(|n| n.checked_add(frame.len()))
+        else {
+            return false;
+        };
+        if end > self.buf.len() {
+            return false;
+        }
+        self.buf[self.len..self.len + 2].copy_from_slice(&frame_len.to_le_bytes());
+        self.buf[self.len + 2..end].copy_from_slice(frame);
+        self.len = end;
+        true
+    }
+
+    fn next_frame(&self, cursor: &mut usize) -> Option<&[u8]> {
+        if *cursor + 2 > self.len {
+            return None;
+        }
+        let n = usize::from(u16::from_le_bytes([
+            self.buf[*cursor],
+            self.buf[*cursor + 1],
+        ]));
+        let start = *cursor + 2;
+        let end = start.checked_add(n)?;
+        if end > self.len {
+            return None;
+        }
+        *cursor = end;
+        Some(&self.buf[start..end])
+    }
+}
+
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
 #[allow(clippy::too_many_arguments)]
@@ -1075,6 +1142,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     persistence: &mut P,
     monitor: &LinkMonitor,
     chunk_buf: &mut [u8],
+    wire_stage: &mut [u8],
 ) where
     S: DisplaySink,
     P: ConfigPersistence,
@@ -1786,15 +1854,6 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         upload_start = None;
                     }
                 }
-                if deferred_begin_frame.is_some() {
-                    // Energize any switched panel power rail before ACKing START so the
-                    // rail settle finishes before the host starts its pipe SACK timer,
-                    // while the subsequent reset+init in begin_frame still overlaps BLE RX.
-                    let pre_start = Instant::now();
-                    upload_start = Some(pre_start);
-                    sink.preheat().await;
-                    timings.begin_frame_us = pre_start.elapsed().as_micros();
-                }
                 if has_command
                     && response_len > 0
                     && !notify_or_teardown(
@@ -1813,14 +1872,140 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 }
                 if let Some((bf_display, bf_rect)) = deferred_begin_frame {
                     let bf_start = Instant::now();
-                    if upload_start.is_none() {
-                        upload_start = Some(bf_start);
+                    upload_start = Some(bf_start);
+                    let ack_every = client.pipe_ack_every();
+                    let mut stage = WireStage::new(wire_stage);
+                    let mut next_seq: u8 = 0;
+                    let mut staged_count: usize = 0;
+                    let mut since_ack: u8 = 0;
+                    let mut acked_count: usize = 0;
+                    let mut parked_pkt: Option<DevicePacket> = None;
+                    let mut peer_failed = false;
+
+                    // `bf_fut` holds `&mut sink` for its entire lifetime, so Rust's
+                    // borrow checker proves `write_chunk` and `refresh` cannot run
+                    // before `begin_frame` completes.
+                    let bf_res = {
+                        let mut bf_fut = core::pin::pin!(sink.begin_frame(bf_display, bf_rect));
+                        loop {
+                            let can_rx =
+                                ack_every.is_some() && parked_pkt.is_none() && stage.has_room();
+                            if !can_rx {
+                                break Some(bf_fut.await);
+                            }
+                            match select(
+                                &mut bf_fut,
+                                select(connection.next(), Timer::at(deadline)),
+                            )
+                            .await
+                            {
+                                Either::First(res) => break Some(res),
+                                Either::Second(Either::Second(()))
+                                | Either::Second(Either::First(
+                                    GattConnectionEvent::Disconnected { .. },
+                                )) => {
+                                    peer_failed = true;
+                                    break None;
+                                }
+                                Either::Second(Either::First(GattConnectionEvent::Gatt {
+                                    event: GattEvent::Write(ev),
+                                })) if ev.handle() == command_handle => {
+                                    let mut rx_pkt = None;
+                                    ev.with_data(|_, data| {
+                                        rx_pkt = DevicePacket::copy_from(data).ok();
+                                    });
+                                    if let Ok(reply) = ev.accept_unprocessed() {
+                                        if matches!(
+                                            select(reply.send(), Timer::at(deadline)).await,
+                                            Either::Second(())
+                                        ) {
+                                            peer_failed = true;
+                                            break None;
+                                        }
+                                    }
+                                    if let Some(pkt) = rx_pkt {
+                                        let bytes = pkt.as_slice();
+                                        let is_in_order_pipe_data = bytes.len() >= 4
+                                            && bytes[0] == 0
+                                            && u32::from(bytes[1]) == wire::CMD_PIPE_WRITE_DATA
+                                            && bytes[2] == next_seq;
+                                        if is_in_order_pipe_data && stage.push(bytes) {
+                                            let seq_acked = next_seq;
+                                            next_seq = next_seq.wrapping_add(1);
+                                            staged_count = staged_count.saturating_add(1);
+                                            since_ack = since_ack.saturating_add(1);
+                                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                            if since_ack >= ack_every.unwrap_or(u8::MAX) {
+                                                let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+                                                if let Ok(len) =
+                                                    ResponseEncoder::encode_pipe_data_ack(
+                                                        seq_acked,
+                                                        0,
+                                                        &mut sack_buf,
+                                                    )
+                                                {
+                                                    if !matches!(
+                                                        select(
+                                                            command.notify_raw(
+                                                                connection,
+                                                                &sack_buf[..len],
+                                                                false
+                                                            ),
+                                                            Timer::at(deadline),
+                                                        )
+                                                        .await,
+                                                        Either::First(Ok(()))
+                                                    ) {
+                                                        peer_failed = true;
+                                                        break None;
+                                                    }
+                                                    timings.sacks_tx =
+                                                        timings.sacks_tx.saturating_add(1);
+                                                    acked_count = staged_count;
+                                                    since_ack = 0;
+                                                }
+                                            }
+                                        } else {
+                                            parked_pkt = Some(pkt);
+                                        }
+                                    }
+                                }
+                                Either::Second(Either::First(GattConnectionEvent::Gatt {
+                                    event,
+                                })) => {
+                                    if let Ok(reply) = event.accept() {
+                                        if matches!(
+                                            select(reply.send(), Timer::at(deadline)).await,
+                                            Either::Second(())
+                                        ) {
+                                            peer_failed = true;
+                                            break None;
+                                        }
+                                    }
+                                }
+                                Either::Second(Either::First(
+                                    GattConnectionEvent::PhyUpdated { tx_phy, rx_phy },
+                                )) => {
+                                    monitor.record_phy(tx_phy, rx_phy);
+                                }
+                                _ => {}
+                            }
+                        }
+                    };
+                    timings.begin_frame_us = bf_start.elapsed().as_micros();
+                    if peer_failed {
+                        teardown_session(
+                            &mut client,
+                            sink,
+                            persistence,
+                            &mut timings,
+                            connection,
+                            true,
+                        )
+                        .await;
+                        break;
                     }
-                    let bf_res = sink.begin_frame(bf_display, bf_rect).await;
-                    timings.begin_frame_us = timings
-                        .begin_frame_us
-                        .saturating_add(bf_start.elapsed().as_micros());
-                    if bf_res.is_err() {
+                    if matches!(bf_res, Some(Err(_)) | None) {
                         client.abort_upload();
                         monitor.record_activity(false);
                         sink.abort().await;
@@ -1828,6 +2013,109 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         persistence.on_transfer_timings(&timings);
                         timings.reset();
                         upload_start = None;
+                    } else {
+                        // Replay all wire frames staged during `begin_frame()` (plus any
+                        // single parked packet like `CMD_PIPE_WRITE_END`) through one shared
+                        // inflate -> SPI dispatch site to avoid duplicating monomorphized
+                        // async state machines in flash.
+                        let mut replay_failed = false;
+                        let mut cursor = 0usize;
+                        let mut replay_idx: usize = 0;
+                        let mut parked_slot = parked_pkt;
+                        loop {
+                            let (pkt, is_staged_frame) =
+                                if let Some(frame_bytes) = stage.next_frame(&mut cursor) {
+                                    let Ok(pkt) = DevicePacket::copy_from(frame_bytes) else {
+                                        replay_idx = replay_idx.saturating_add(1);
+                                        continue;
+                                    };
+                                    (pkt, true)
+                                } else if let Some(pkt) = parked_slot.take() {
+                                    (pkt, false)
+                                } else {
+                                    break;
+                                };
+                            let pkt_bytes = pkt.as_slice();
+                            let pkt_len = pkt_bytes.len() as u32;
+                            let pkt_op = pkt_bytes.get(1).copied().map(u32::from).unwrap_or(0);
+                            let is_data_frame = matches!(
+                                pkt_op,
+                                wire::CMD_DIRECT_WRITE_DATA | wire::CMD_PIPE_WRITE_DATA
+                            );
+                            let was_compressed = client.is_upload_compressed();
+                            let pkt_start = Instant::now();
+                            let mut pkt_spi_us = 0u64;
+                            if let Ok(result) = client
+                                .process_packet_with_async_sink(
+                                    &pkt,
+                                    chunk_buf,
+                                    async |offset, packed| {
+                                        let spi_start = Instant::now();
+                                        let res = sink
+                                            .write_chunk(offset as usize, packed)
+                                            .await
+                                            .map_err(|_| ());
+                                        pkt_spi_us = pkt_spi_us
+                                            .saturating_add(spi_start.elapsed().as_micros());
+                                        res
+                                    },
+                                )
+                                .await
+                            {
+                                let dispatch_us = pkt_start.elapsed().as_micros();
+                                let non_spi_us = dispatch_us.saturating_sub(pkt_spi_us);
+                                timings.frames_rx = timings.frames_rx.saturating_add(1);
+                                timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
+                                timings.ble_dispatch_us =
+                                    timings.ble_dispatch_us.saturating_add(dispatch_us);
+                                timings.spi_write_us =
+                                    timings.spi_write_us.saturating_add(pkt_spi_us);
+                                if is_data_frame && was_compressed {
+                                    timings.inflate_us =
+                                        timings.inflate_us.saturating_add(non_spi_us);
+                                } else {
+                                    timings.proto_us = timings.proto_us.saturating_add(non_spi_us);
+                                }
+                                timings.inflate_and_proto_us =
+                                    timings.inflate_us.saturating_add(timings.proto_us);
+                                let already_acked = is_staged_frame && replay_idx < acked_count;
+                                let reply_bytes = result.response();
+                                if !reply_bytes.is_empty() && !(already_acked && result.is_ack()) {
+                                    if !notify_or_teardown(
+                                        command,
+                                        connection,
+                                        reply_bytes,
+                                        deadline,
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                    )
+                                    .await
+                                    {
+                                        replay_failed = true;
+                                        break;
+                                    }
+                                    if reply_bytes.len() > 2 && result.is_ack() {
+                                        timings.sacks_tx = timings.sacks_tx.saturating_add(1);
+                                    }
+                                }
+                                if result.refresh_pending {
+                                    refresh_pending = true;
+                                    refresh_mode = result.refresh_mode;
+                                }
+                                if result.abort_pending {
+                                    monitor.record_activity(false);
+                                    sink.abort().await;
+                                }
+                            }
+                            if is_staged_frame {
+                                replay_idx = replay_idx.saturating_add(1);
+                            }
+                        }
+                        if replay_failed {
+                            break;
+                        }
                     }
                 }
                 if refresh_pending {
@@ -1939,6 +2227,10 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
 
     fn is_upload_compressed(&self) -> bool {
         self.device.borrow().is_upload_compressed()
+    }
+
+    fn pipe_ack_every(&self) -> Option<u8> {
+        self.device.borrow().pipe_ack_every()
     }
 
     fn encode_idle_sack(&self, out: &mut [u8]) -> Result<usize, DeviceError> {

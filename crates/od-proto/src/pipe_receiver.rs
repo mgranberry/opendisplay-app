@@ -235,6 +235,16 @@ impl PipeReceiver {
         self.expected_bytes
     }
 
+    /// Negotiated `ack_every` cadence (`>= 1`) while receiving a pipelined upload,
+    /// or `0` when idle.
+    pub const fn effective_ack_every(&self) -> u8 {
+        if matches!(self.phase, PipeReceivePhase::Receiving) {
+            self.effective_ack_every
+        } else {
+            0
+        }
+    }
+
     pub const fn committed_etag(&self) -> Option<u32> {
         self.committed_etag
     }
