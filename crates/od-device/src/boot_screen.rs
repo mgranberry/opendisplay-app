@@ -176,39 +176,6 @@ const FONT5X7: [[u8; 5]; 95] = [
     [0x10, 0x08, 0x08, 0x10, 0x08], // '~'
 ];
 
-#[inline]
-fn glyph_pixel(ch: u8, col: u16, row: u16) -> bool {
-    if col >= 5 || row >= 7 {
-        return false;
-    }
-    let idx = if (0x20..=0x7E).contains(&ch) {
-        usize::from(ch - 0x20)
-    } else {
-        usize::from(b'?' - 0x20)
-    };
-    ((FONT5X7[idx][usize::from(col)] >> row) & 1) != 0
-}
-
-fn text_pixel(text: &str, x: u16, y: u16, origin_x: u16, origin_y: u16, scale: u16) -> bool {
-    if scale == 0 || x < origin_x || y < origin_y {
-        return false;
-    }
-    let dy = (y - origin_y) / scale;
-    if dy >= 7 {
-        return false;
-    }
-    let dx = (x - origin_x) / scale;
-    let char_idx = usize::from(dx / 6);
-    let col = dx % 6;
-    if col >= 5 {
-        return false;
-    }
-    let Some(&ch) = text.as_bytes().get(char_idx) else {
-        return false;
-    };
-    glyph_pixel(ch, col, dy)
-}
-
 fn text_width(text: &str, scale: u16) -> u16 {
     let chars = text.len() as u16;
     if chars == 0 {
@@ -216,41 +183,6 @@ fn text_width(text: &str, scale: u16) -> u16 {
     } else {
         (chars * 6 - 1) * scale
     }
-}
-
-/// Sine-wave scrolling demoscene ticker text (`phase` shifts both wave and scroll).
-#[allow(clippy::too_many_arguments)]
-fn wave_text_pixel(
-    text: &str,
-    x: u16,
-    y: u16,
-    origin_x: u16,
-    base_y: u16,
-    scale: u16,
-    amp: i16,
-    phase: u8,
-) -> bool {
-    if scale == 0 || x < origin_x {
-        return false;
-    }
-    let dx = (x - origin_x) / scale;
-    let char_idx = usize::from(dx / 6);
-    let col = dx % 6;
-    if col >= 5 {
-        return false;
-    }
-    let Some(&ch) = text.as_bytes().get(char_idx) else {
-        return false;
-    };
-    let angle = (char_idx * 4 + usize::from(phase) * 10) & 63;
-    let offset = (i16::from(SIN64[angle]) * amp) / 64;
-    let char_y = i32::from(base_y) + i32::from(offset);
-    let rel_y = i32::from(y) - char_y;
-    if rel_y < 0 {
-        return false;
-    }
-    let dy = (rel_y as u16) / scale;
-    glyph_pixel(ch, col, dy)
 }
 
 /// Pre-formatted lines for the boot screen so formatting happens once per render.
@@ -320,21 +252,163 @@ impl FormattedLines {
     }
 }
 
-/// Evaluate one pixel of the demoscene boot screen (`true` = black ink, `false` = white paper).
-pub fn sample_pixel(x: u16, y: u16, w: u16, h: u16, info: &BootScreenInfo<'_>, phase: u8) -> bool {
-    let lines = FormattedLines::from_info(info, w, h);
-    sample_pixel_with_lines(x, y, w, h, &lines, phase)
+/// Integer square root (`floor(sqrt(n))`), zero float.
+const fn isqrt_u32(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
 }
 
-fn sample_pixel_with_lines(
-    x: u16,
-    y: u16,
+#[inline]
+fn set_black(row: &mut [u8], x: u16) {
+    let idx = usize::from(x >> 3);
+    if idx < row.len() {
+        row[idx] &= !(0x80u8 >> (x & 7));
+    }
+}
+
+#[inline]
+fn set_white(row: &mut [u8], x: u16) {
+    let idx = usize::from(x >> 3);
+    if idx < row.len() {
+        row[idx] |= 0x80u8 >> (x & 7);
+    }
+}
+
+/// Stamp a single text string onto `row` for scanline `y` (character-oriented, zero division per pixel).
+#[allow(clippy::too_many_arguments)]
+fn draw_text_row(
+    row: &mut [u8],
     w: u16,
-    h: u16,
-    lines: &FormattedLines,
+    text: &str,
+    y: u16,
+    origin_x: u16,
+    origin_y: u16,
+    scale: u16,
+    black_ink: bool,
+) {
+    if scale == 0 || y < origin_y {
+        return;
+    }
+    let dy = (y - origin_y) / scale;
+    if dy >= 7 {
+        return;
+    }
+    let mut cx = origin_x;
+    let advance = 6 * scale;
+    for &ch in text.as_bytes() {
+        if cx >= w {
+            break;
+        }
+        let idx = if (0x20..=0x7E).contains(&ch) {
+            usize::from(ch - 0x20)
+        } else {
+            usize::from(b'?' - 0x20)
+        };
+        let glyph = FONT5X7[idx];
+        for (col, &bits) in glyph.iter().enumerate() {
+            if ((bits >> dy) & 1) != 0 {
+                let px0 = cx + (col as u16) * scale;
+                for s in 0..scale {
+                    let px = px0 + s;
+                    if px < w {
+                        if black_ink {
+                            set_black(row, px);
+                        } else {
+                            set_white(row, px);
+                        }
+                    }
+                }
+            }
+        }
+        cx = cx.saturating_add(advance);
+    }
+}
+
+/// Stamp a sine-wave demoscene ticker onto `row` for scanline `y` (character-oriented).
+#[allow(clippy::too_many_arguments)]
+fn draw_wave_text_row(
+    row: &mut [u8],
+    w: u16,
+    text: &str,
+    y: u16,
+    origin_x: u16,
+    base_y: u16,
+    scale: u16,
+    amp: i16,
     phase: u8,
-) -> bool {
-    let bayer = BAYER4[usize::from(y & 3)][usize::from(x & 3)];
+) {
+    if scale == 0 {
+        return;
+    }
+    let mut cx = origin_x;
+    let advance = 6 * scale;
+    for (char_idx, &ch) in text.as_bytes().iter().enumerate() {
+        if cx >= w {
+            break;
+        }
+        let angle = (char_idx * 4 + usize::from(phase) * 10) & 63;
+        let offset = (i16::from(SIN64[angle]) * amp) / 64;
+        let rel_y = i32::from(y) - (i32::from(base_y) + i32::from(offset));
+        if rel_y >= 0 {
+            let dy = (rel_y as u16) / scale;
+            if dy < 7 {
+                let idx = if (0x20..=0x7E).contains(&ch) {
+                    usize::from(ch - 0x20)
+                } else {
+                    usize::from(b'?' - 0x20)
+                };
+                let glyph = FONT5X7[idx];
+                for (col, &bits) in glyph.iter().enumerate() {
+                    if ((bits >> dy) & 1) != 0 {
+                        let px0 = cx + (col as u16) * scale;
+                        for s in 0..scale {
+                            let px = px0 + s;
+                            if px < w {
+                                set_black(row, px);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx = cx.saturating_add(advance);
+    }
+}
+
+/// Fill horizontal pixel span `[x0, x1]` (inclusive) with black ink.
+fn fill_black_span(row: &mut [u8], x0: u16, x1: u16) {
+    if x0 > x1 {
+        return;
+    }
+    let mut x = x0;
+    while x <= x1 && (x & 7) != 0 {
+        set_black(row, x);
+        x += 1;
+    }
+    let b0 = usize::from(x >> 3);
+    let b1 = usize::from((x1 + 1) >> 3).min(row.len());
+    if b0 < b1 {
+        row[b0..b1].fill(0x00);
+        x = (b1 as u16) << 3;
+    }
+    while x <= x1 {
+        set_black(row, x);
+        x += 1;
+    }
+}
+
+/// Fast row-oriented scanline renderer (zero division in inner pixel loops).
+fn render_row(row: &mut [u8], y: u16, w: u16, h: u16, lines: &FormattedLines, phase: u8) {
+    let row_bytes = usize::from(w).div_ceil(8).min(row.len());
+    let bayer_row = BAYER4[usize::from(y & 3)];
     let title_scale: u16 = if w >= 600 {
         4
     } else if w >= 360 {
@@ -347,113 +421,134 @@ fn sample_pixel_with_lines(
     let ticker_h = (sub_scale * 7 + 26).min(h / 5).max(24);
     let ticker_top = h.saturating_sub(ticker_h);
 
-    // 1. Top demoscene raster-bar banner (inverted: white text on black + dithered gradient edge).
+    // 1. Top demoscene raster-bar banner.
     if y < banner_h {
+        if y + 8 >= banner_h {
+            row[..row_bytes].fill(0xFF);
+            let dist = banner_h - y;
+            let level = ((dist * 2 + u16::from((phase * 3) & 7)) & 15) as u8;
+            let mut pat = 0xFFu8;
+            for bit in 0..8u8 {
+                if level >= bayer_row[usize::from(bit & 3)] {
+                    pat &= !(0x80u8 >> bit);
+                }
+            }
+            row[..row_bytes].fill(pat);
+        } else {
+            row[..row_bytes].fill(0x00);
+        }
         let title = "OPENDISPLAY";
         let tw = text_width(title, title_scale);
         let tx = 20u16.min(w.saturating_sub(tw) / 2);
         let ty = banner_h.saturating_sub(title_scale * 7) / 2;
-        if text_pixel(title, x, y, tx, ty, title_scale) {
-            return false; // crisp white letters
-        }
-        // Right-aligned firmware/target badge inside banner.
+        draw_text_row(row, w, title, y, tx, ty, title_scale, false);
         let sub = lines.header_sub.as_str();
         let sw = text_width(sub, sub_scale);
         if w > tx + tw + sw + 32 {
             let sx = w - sw - 20;
             let sy = banner_h.saturating_sub(sub_scale * 7) / 2;
-            if text_pixel(sub, x, y, sx, sy, sub_scale) {
-                return false;
-            }
+            draw_text_row(row, w, sub, y, sx, sy, sub_scale, false);
         }
-        // Subtle Bayer raster-bar shimmer along the bottom 8 px of the banner.
-        if y + 8 >= banner_h {
-            let dist = banner_h - y;
-            let level = ((dist * 2 + u16::from((phase * 3) & 7)) & 15) as u8;
-            return level >= bayer;
-        }
-        return true;
+        return;
     }
 
-    // 2. Bottom demoscene animated sine-wave ticker bar.
+    row[..row_bytes].fill(0xFF);
+
+    // 2. Bottom animated sine-wave demoscene ticker.
     if y >= ticker_top {
         if y == ticker_top || y == ticker_top + 2 {
-            return true;
+            row[..row_bytes].fill(0x00);
+            return;
         }
         let ticker = "*** RODIE PURE RUST // DEMOSCENE BOOT ***";
         let tw = text_width(ticker, sub_scale);
         let tx = w.saturating_sub(tw) / 2;
         let base_y = ticker_top + ticker_h.saturating_sub(sub_scale * 7) / 2;
         let amp: i16 = if ticker_h >= 36 { 7 } else { 3 };
-        return wave_text_pixel(ticker, x, y, tx, base_y, sub_scale, amp, phase);
+        draw_wave_text_row(row, w, ticker, y, tx, base_y, sub_scale, amp, phase);
+        return;
     }
 
-    // 3. Middle canvas: split horizontally on wide panels (left = synthwave scene, right = pairing card),
-    //    or full-width pairing card on narrow panels.
+    // 3. Middle canvas: left = synthwave scene, right = pairing card.
     let mid_top = banner_h;
     let mid_h = ticker_top.saturating_sub(mid_top);
     let split_x = if w >= 560 { (w * 42) / 100 } else { 0 };
 
-    // Left panel: synthwave demoscene horizon + Bayer-dithered sun + perspective grid!
-    if split_x > 0 && x < split_x {
+    if split_x > 0 {
         let horizon_y = mid_top + (mid_h * 56) / 100;
         let cx = split_x / 2;
         if y < horizon_y {
-            // Sky: crisp starfield + Bayer-dithered retro sun with animated horizontal scanlines!
-            let dx = i32::from(x) - i32::from(cx);
+            // Subtle dithered sky gradient at top 40 px.
+            let sky_rel = y.saturating_sub(mid_top);
+            if sky_rel < 40 {
+                let shade = ((40 - sky_rel) / 10) as u8;
+                let mut pat = 0xFFu8;
+                for bit in 0..8u8 {
+                    if shade > bayer_row[usize::from(bit & 3)] {
+                        pat &= !(0x80u8 >> bit);
+                    }
+                }
+                let b_end = usize::from(split_x >> 3).min(row_bytes);
+                row[..b_end].fill(pat);
+            }
+            // Sparse deterministic starfield (evaluated on 1-in-4 rows).
+            if (y & 3) == 1 {
+                let sy = u32::from(y).wrapping_mul(668_265_263);
+                for x in (0..split_x).step_by(4) {
+                    let hval = u32::from(x).wrapping_mul(374_761_393).wrapping_add(sy)
+                        ^ (u32::from(x) >> 3);
+                    if (hval & 0x3F) == 0 {
+                        set_black(row, x);
+                    }
+                }
+            }
+            // Bayer-dithered synthwave sun with animated horizontal scanline cutouts.
             let sun_cy = i32::from(horizon_y) - i32::from(mid_h / 10);
             let dy = i32::from(y) - sun_cy;
             let r = i32::from((split_x.min(mid_h) * 32) / 100).max(20);
-            let dist2 = dx * dx + dy * dy;
-            if dist2 <= r * r {
-                // Retro synthwave sun cutouts in lower half, animated by phase.
+            if dy.abs() <= r {
                 let from_top = (dy + r).max(0);
                 let cut_zone = from_top > r;
                 let stripe = ((from_top + i32::from(phase) * 3) / 6) & 1;
-                if cut_zone && stripe == 0 {
-                    return false;
+                if !(cut_zone && stripe == 0) {
+                    let half_w = isqrt_u32((r * r - dy * dy) as u32) as u16;
+                    let x0 = cx.saturating_sub(half_w);
+                    let x1 = cx.saturating_add(half_w).min(split_x.saturating_sub(1));
+                    let shade = ((from_top * 14) / (2 * r).max(1)).clamp(2, 15) as u8;
+                    for x in x0..=x1 {
+                        if shade > bayer_row[usize::from(x & 3)] {
+                            set_black(row, x);
+                        } else {
+                            set_white(row, x);
+                        }
+                    }
                 }
-                // Vertical Bayer gradient across the sun disc.
-                let shade = ((from_top * 14) / (2 * r).max(1)).clamp(2, 15) as u8;
-                return shade > bayer;
             }
-            // Deterministic twinkling starfield (pure integer hash).
-            let sx = u32::from(x);
-            let sy = u32::from(y);
-            let hval = sx
-                .wrapping_mul(374_761_393)
-                .wrapping_add(sy.wrapping_mul(668_265_263))
-                ^ (sx >> 3);
-            let star = (hval & 0x3FF) == 0;
-            if star {
-                return true;
-            }
-            // Subtle dithered night-sky top gradient.
-            let sky_rel = y.saturating_sub(mid_top);
-            if sky_rel < 40 {
-                let shade = (40 - sky_rel) / 10;
-                return (shade as u8) > bayer;
-            }
-            return false;
         } else {
-            // Ground: animated 3D perspective synthwave grid!
+            // Ground: animated 3D perspective synthwave grid (zero per-pixel division!).
             let gy = u32::from(y - horizon_y) + 1;
-            if gy <= 2 {
-                return true; // bold horizon line
-            }
-            // Horizontal perspective lines: spacing grows with depth (gy), scrolls with phase.
             let depth = 512 / (gy + 6) + u32::from(phase) * 3;
-            let h_line = (depth % 10) == 0;
-            // Vertical radiating perspective rays from vanishing point (cx, horizon_y).
-            let dx = (i32::from(x) - i32::from(cx)).unsigned_abs();
-            let proj = (dx * 48) / (gy + 12);
-            let v_line = (proj % 24) <= 1;
-            if h_line || v_line {
-                return true;
+            if gy <= 2 || (depth % 10) == 0 {
+                fill_black_span(row, 0, split_x.saturating_sub(1));
+            } else {
+                // Radiating perspective rays: dx = k * (gy + 12) / 2 for k = 0, 1, 2, ...
+                let step_2 = gy + 12;
+                let mut k = 0u32;
+                loop {
+                    let dx = (k * step_2) / 2;
+                    if dx > u32::from(cx) {
+                        break;
+                    }
+                    let d = dx as u16;
+                    if cx >= d {
+                        set_black(row, cx - d);
+                    }
+                    if cx + d < split_x {
+                        set_black(row, cx + d);
+                    }
+                    k += 1;
+                }
             }
-            // Checkerboard Bayer floor tint near horizon.
-            let tile = ((depth / 10) + (proj / 24)) & 1;
-            return tile == 1 && (3u8 > bayer);
         }
     }
 
@@ -463,20 +558,23 @@ fn sample_pixel_with_lines(
     let card_y0 = mid_top + pad;
     let card_x1 = w.saturating_sub(pad + 1);
     let card_y1 = ticker_top.saturating_sub(pad + 1);
-    if x < card_x0 || x > card_x1 || y < card_y0 || y > card_y1 {
-        return false;
+    if y < card_y0 || y > card_y1 || card_x0 >= card_x1 {
+        return;
     }
 
-    // Retro double-line border + drop shadow effect.
-    let on_outer = x == card_x0 || x == card_x1 || y == card_y0 || y == card_y1;
-    let on_inner = (x == card_x0 + 3 || x == card_x1.saturating_sub(3))
-        && y >= card_y0 + 3
-        && y <= card_y1.saturating_sub(3)
-        || (y == card_y0 + 3 || y == card_y1.saturating_sub(3))
-            && x >= card_x0 + 3
-            && x <= card_x1.saturating_sub(3);
-    if on_outer || on_inner {
-        return true;
+    if y == card_y0 || y == card_y1 {
+        fill_black_span(row, card_x0, card_x1);
+        return;
+    }
+    set_black(row, card_x0);
+    set_black(row, card_x1);
+    if y == card_y0 + 3 || y == card_y1.saturating_sub(3) {
+        fill_black_span(row, card_x0 + 3, card_x1.saturating_sub(3));
+        return;
+    }
+    if y > card_y0 + 3 && y < card_y1.saturating_sub(3) {
+        set_black(row, card_x0 + 3);
+        set_black(row, card_x1.saturating_sub(3));
     }
 
     let inner_x = card_x0 + 18;
@@ -486,56 +584,74 @@ fn sample_pixel_with_lines(
     let body_scale: u16 = if card_w >= 360 { 2 } else { 1 };
     let step = body_scale * 7 + 16;
 
-    // Header bar inside card
-    let y0 = inner_y;
-    if text_pixel(lines.name_line.as_str(), x, y, inner_x, y0, body_scale) {
-        return true;
+    draw_text_row(
+        row,
+        card_x1.saturating_sub(6),
+        lines.name_line.as_str(),
+        y,
+        inner_x,
+        inner_y,
+        body_scale,
+        true,
+    );
+    let div_y = inner_y + body_scale * 7 + 10;
+    if y == div_y {
+        fill_black_span(row, inner_x, card_x1.saturating_sub(18));
     }
-    // Horizontal divider under BLE name
-    let div_y = y0 + body_scale * 7 + 10;
-    if y == div_y && x >= inner_x && x <= card_x1.saturating_sub(18) {
-        return true;
-    }
-
-    // Big bold MAC address for instant pairing
     let mac_y = div_y + 14;
-    if text_pixel(lines.mac_line.as_str(), x, y, inner_x, mac_y, mac_scale) {
-        return true;
-    }
-
+    draw_text_row(
+        row,
+        card_x1.saturating_sub(6),
+        lines.mac_line.as_str(),
+        y,
+        inner_x,
+        mac_y,
+        mac_scale,
+        true,
+    );
     let info_y0 = mac_y + mac_scale * 7 + 20;
-    if text_pixel(
+    draw_text_row(
+        row,
+        card_x1.saturating_sub(6),
         lines.board_line.as_str(),
-        x,
         y,
         inner_x,
         info_y0,
         body_scale,
-    ) {
-        return true;
-    }
-    if text_pixel(
+        true,
+    );
+    draw_text_row(
+        row,
+        card_x1.saturating_sub(6),
         lines.power_line.as_str(),
-        x,
         y,
         inner_x,
         info_y0 + step,
         body_scale,
-    ) {
-        return true;
-    }
-    if text_pixel(
+        true,
+    );
+    draw_text_row(
+        row,
+        card_x1.saturating_sub(6),
         lines.pair_line.as_str(),
-        x,
         y,
         inner_x,
         info_y0 + step * 2,
         body_scale,
-    ) {
-        return true;
-    }
+        true,
+    );
+}
 
-    false
+/// Evaluate one pixel of the demoscene boot screen (`true` = black ink, `false` = white paper).
+pub fn sample_pixel(x: u16, y: u16, w: u16, h: u16, info: &BootScreenInfo<'_>, phase: u8) -> bool {
+    let lines = FormattedLines::from_info(info, w, h);
+    let mut row = [0xFFu8; MAX_ROW_BYTES];
+    render_row(&mut row, y, w, h, &lines, phase);
+    let idx = usize::from(x >> 3);
+    if idx >= row.len() {
+        return false;
+    }
+    (row[idx] & (0x80u8 >> (x & 7))) == 0
 }
 
 /// Stream one full plane (`phase`) row-by-row into `sink` using a tiny stack buffer.
@@ -552,16 +668,7 @@ async fn stream_mono_plane<S: DisplaySink>(
     let mut offset = base_offset;
 
     for y in 0..h {
-        row_buf[..row_bytes].fill(0xFF); // 1 = white, 0 = black in OpenDisplay 1bpp
-        for x in 0..w {
-            let byte_idx = usize::from(x / 8);
-            if byte_idx >= row_bytes {
-                break;
-            }
-            if sample_pixel_with_lines(x, y, w, h, lines, phase) {
-                row_buf[byte_idx] &= !(0x80u8 >> (x & 7));
-            }
-        }
+        render_row(&mut row_buf[..row_bytes], y, w, h, lines, phase);
         sink.write_chunk(offset, &row_buf[..row_bytes]).await?;
         offset += row_bytes;
     }
