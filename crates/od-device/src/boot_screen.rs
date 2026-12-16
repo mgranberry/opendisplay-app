@@ -18,6 +18,9 @@
 //! waves, and materialize the floating drop-shadow OpenDisplay pairing card.
 
 use core::fmt::Write as _;
+use core::future::{poll_fn, Future};
+use core::pin::pin;
+use core::task::Poll;
 use od_proto::generated::wire_constants as wire;
 
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
@@ -1823,21 +1826,100 @@ async fn stream_plane<S: DisplaySink>(
     Ok(())
 }
 
+/// Yield once to let a sibling future inside [`join2`] advance (e.g., kick SPI/rail timers).
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Allocation-free 2-way concurrent join (`core::future` only, zero external dependencies).
+async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let mut out_a = None;
+    let mut out_b = None;
+    poll_fn(|cx| {
+        if out_a.is_none() {
+            if let Poll::Ready(v) = a.as_mut().poll(cx) {
+                out_a = Some(v);
+            }
+        }
+        if out_b.is_none() {
+            if let Poll::Ready(v) = b.as_mut().poll(cx) {
+                out_b = Some(v);
+            }
+        }
+        if out_a.is_some() && out_b.is_some() {
+            Poll::Ready((out_a.take().unwrap(), out_b.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Render an entire plane into `dst` while yielding every 16 rows so concurrent hardware
+/// waits (`begin_frame` rail/reset/0x04 or `refresh` `BUSY`) overlap with CPU scanline math.
+#[allow(clippy::too_many_arguments)]
+async fn render_plane_into_async(
+    dst: &mut [u8],
+    row_bytes: usize,
+    w: u16,
+    h: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+    scheme: Option<wire::ColorScheme>,
+    plane: usize,
+) {
+    for y in 0..h {
+        if (y & 15) == 0 {
+            yield_now().await;
+        }
+        let off = usize::from(y) * row_bytes;
+        if let Some(row_dst) = dst.get_mut(off..off + row_bytes) {
+            render_packed_row(row_dst, y, w, h, lines, phase, show_card, scheme, plane);
+        }
+    }
+}
+
 /// Render the shared op-art demoscene OpenDisplay boot screen into any [`DisplaySink`].
 ///
-/// - On non-partial or multi-color panels (including `Bwr`, `Bwy`, `Bwry`, `Bwgbry` Spectra 6,
-///   `SevenColor`, `Gray4`, `Gray16`), renders the complete op-art + floating pairing card in
-///   one native-color `RefreshMode::Full` pass.
-/// - On 1bpp `Mono` panels with `supports_partial == true` and `info.animate_frames > 0`:
-///   - Frame 0 (`RefreshMode::Full`): flashes the full-bleed Moiré + giant centered Vasarely
-///     3D sphere so the full refresh visually pops concave↔convex.
-///   - Frames `1..=animate_frames` (`RefreshMode::Partial`, non-blinking): rolls the sphere
-///     aside, sweeps the Moiré super-waves, and materializes the floating drop-shadow pairing
-///     card (with Ouchi floating-disk medallion) on the final frame.
+/// Streams row-by-row with zero heap and a tiny 512 B stack row buffer. To overlap CPU
+/// rendering with `begin_frame()` / `refresh()` `BUSY` waits and eliminate re-rendering
+/// `OLD` planes on animated Mono panels, call [`render_boot_screen_with_scratch`] with a
+/// caller-owned `2 * plane_len` scratch buffer.
 pub async fn render_boot_screen<S: DisplaySink>(
     sink: &mut S,
     display: DisplayConfiguration,
     info: &BootScreenInfo<'_>,
+) -> Result<(), S::Error> {
+    render_boot_screen_with_scratch(sink, display, info, &mut []).await
+}
+
+/// Render the shared op-art demoscene OpenDisplay boot screen using an optional caller-owned
+/// `scratch` buffer to hide CPU scanline math inside panel `begin_frame()` and `refresh()` waits.
+///
+/// - When `animate_partial == true` and `scratch.len() >= 2 * plane_len`, uses a ping-pong
+///   double-buffer pipeline:
+///   - Frame 0 math overlaps with `begin_frame()` (`power_on` + reset + `0x04` `BUSY`).
+///   - Frame `k` math overlaps with Frame `k - 1`'s `refresh()` `BUSY` wait, and `OLD` planes
+///     are reused directly from the opposite ping-pong buffer (zero re-rendering!).
+/// - Otherwise falls back cleanly to the zero-RAM 512 B scanline streaming path.
+pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
+    sink: &mut S,
+    display: DisplayConfiguration,
+    info: &BootScreenInfo<'_>,
+    scratch: &mut [u8],
 ) -> Result<(), S::Error> {
     let w = display.width;
     let h = display.height;
@@ -1859,6 +1941,98 @@ pub async fn render_boot_screen<S: DisplaySink>(
     let animate_partial = display.supports_partial
         && scheme == Some(wire::ColorScheme::Mono)
         && info.animate_frames > 0;
+
+    // Fast ping-pong overlapped path when caller supplies 2 full planes of scratch RAM.
+    if animate_partial && scratch.len() >= plane_len * 2 {
+        let (buf_a, rest) = scratch.split_at_mut(plane_len);
+        let buf_b = &mut rest[..plane_len];
+
+        // Frame 0: overlap Frame 0 CPU math with begin_frame() (rail settle + reset + 0x04 BUSY).
+        sink.set_keep_awake(true);
+        sink.select_drive_mode(None);
+        let (bf_res, ()) = join2(
+            sink.begin_frame(display, None),
+            render_plane_into_async(buf_a, row_bytes, w, h, &lines, 0, false, scheme, 0),
+        )
+        .await;
+        if let Err(err) = bf_res {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+        if let Err(err) = sink.write_chunk(0, buf_a).await {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+
+        // Overlap Frame 1 CPU math inside Frame 0's ~3.9 s Full refresh BUSY wait!
+        let f1_show_card = info.animate_frames == 1;
+        let (rf_res, ()) = join2(
+            sink.refresh(RefreshMode::Full),
+            render_plane_into_async(buf_b, row_bytes, w, h, &lines, 1, f1_show_card, scheme, 0),
+        )
+        .await;
+        if let Err(err) = rf_res {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+
+        let full_rect = PartialRect { x: 0, y: 0, w, h };
+        // Ping-pong: `a_is_old == true` means `buf_a` holds OLD (frame - 1) and `buf_b` holds NEW (frame).
+        let mut a_is_old = true;
+        for frame in 1..=info.animate_frames {
+            let is_last = frame == info.animate_frames;
+            sink.set_keep_awake(!is_last);
+            sink.select_drive_mode(None);
+            if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+                sink.abort().await;
+                break;
+            }
+            let (old_buf, new_buf): (&[u8], &[u8]) = if a_is_old {
+                (buf_a, buf_b)
+            } else {
+                (buf_b, buf_a)
+            };
+            if sink.write_chunk(0, old_buf).await.is_err()
+                || sink.write_chunk(plane_len, new_buf).await.is_err()
+            {
+                sink.abort().await;
+                break;
+            }
+            if is_last {
+                if sink.refresh(RefreshMode::Partial).await.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+            } else {
+                // Overlap next frame's CPU math inside this frame's ~1.0 s Partial refresh BUSY wait!
+                let next_phase = frame + 1;
+                let next_show_card = next_phase == info.animate_frames;
+                let next_dst = if a_is_old { &mut *buf_a } else { &mut *buf_b };
+                let (rf_res, ()) = join2(
+                    sink.refresh(RefreshMode::Partial),
+                    render_plane_into_async(
+                        next_dst,
+                        row_bytes,
+                        w,
+                        h,
+                        &lines,
+                        next_phase,
+                        next_show_card,
+                        scheme,
+                        0,
+                    ),
+                )
+                .await;
+                if rf_res.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+                a_is_old = !a_is_old;
+            }
+        }
+        sink.set_keep_awake(false);
+        return Ok(());
+    }
 
     // Frame 0: full crisp baseline (hide card only when partial frames will reveal it!).
     // Keep the panel rail awake across consecutive boot frames to avoid redundant rail/sleep cycles.
@@ -2047,10 +2221,49 @@ mod tests {
         let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
         let mut cx = Context::from_waker(&waker);
         let mut fut = core::pin::pin!(fut);
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => out,
-            Poll::Pending => panic!("CountingSink future should complete immediately"),
+        for _ in 0..10_000 {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
         }
+        panic!("CountingSink future did not complete within 10,000 polls");
+    }
+
+    #[test]
+    fn render_boot_screen_with_scratch_matches_streaming_bytes_and_modes() {
+        let info = BootScreenInfo {
+            name: "OD-nRF52",
+            mac: [0xDF, 0xB0, 0x9C, 0xDF, 0x9D, 0x48],
+            board: "en04",
+            target: "nRF52840",
+            fw_version: "3.0",
+            battery_mv: 4100,
+            temperature_half_c: 53,
+            usb_powered: true,
+            charging: false,
+            animate_frames: 2,
+        };
+        let display = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let mut scratch = [0u8; 96_000];
+        let mut sink = CountingSink::new();
+        block_on_ready(render_boot_screen_with_scratch(
+            &mut sink,
+            display,
+            &info,
+            &mut scratch,
+        ))
+        .unwrap();
+        assert_eq!(sink.begins, 3);
+        assert_eq!(sink.refreshes, 3);
+        assert_eq!(sink.modes[0], Some(RefreshMode::Full));
+        assert_eq!(sink.modes[1], Some(RefreshMode::Partial));
+        assert_eq!(sink.modes[2], Some(RefreshMode::Partial));
+        assert_eq!(sink.bytes_written, 48_000 + 2 * 96_000);
     }
 
     #[test]

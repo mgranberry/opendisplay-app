@@ -332,9 +332,15 @@ async fn run_timed_boot_screen<S: DisplaySink>(
         spi_us: 0,
         refresh_us: 0,
     };
-    let ok = od_device::boot_screen::render_boot_screen(&mut timed, display, info)
-        .await
-        .is_ok();
+    let mut scratch = [0u8; FRAME_CAPACITY];
+    let ok = od_device::boot_screen::render_boot_screen_with_scratch(
+        &mut timed,
+        display,
+        info,
+        &mut scratch,
+    )
+    .await
+    .is_ok();
     let total_us = t0.elapsed().as_micros();
     let cpu_us = total_us.saturating_sub(timed.init_us + timed.spi_us + timed.refresh_us);
     crate::usb_println!(
