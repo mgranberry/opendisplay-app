@@ -262,6 +262,10 @@ pub trait DisplaySink {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
+    /// Optional power-rail preheat invoked before ACKing `START` so rail settle
+    /// finishes before the host starts its pipe retransmit timer, while the
+    /// subsequent `begin_frame` reset+init still overlaps with incoming BLE RX.
+    async fn preheat(&mut self) {}
 }
 
 /// Adapter wrapping a [`DeviceLogger`] as an infallible [`DisplaySink`].

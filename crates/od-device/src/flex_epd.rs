@@ -992,6 +992,10 @@ where
         self.selected_mode = mode;
     }
 
+    async fn preheat(&mut self) {
+        self.power_gate.power_on().await;
+    }
+
     fn validate_begin_frame(
         &mut self,
         display: DisplayConfiguration,

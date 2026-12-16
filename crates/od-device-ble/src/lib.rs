@@ -1679,6 +1679,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         upload_start = None;
                     }
                 }
+                if deferred_begin_frame.is_some() {
+                    // Energize any switched panel power rail before ACKing START so the
+                    // rail settle finishes before the host starts its pipe SACK timer,
+                    // while the subsequent reset+init in begin_frame still overlaps BLE RX.
+                    let pre_start = Instant::now();
+                    upload_start = Some(pre_start);
+                    sink.preheat().await;
+                    timings.begin_frame_us = pre_start.elapsed().as_micros();
+                }
                 if has_command
                     && response_len > 0
                     && !matches!(
@@ -1702,9 +1711,13 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 }
                 if let Some((bf_display, bf_rect)) = deferred_begin_frame {
                     let bf_start = Instant::now();
-                    upload_start = Some(bf_start);
+                    if upload_start.is_none() {
+                        upload_start = Some(bf_start);
+                    }
                     let bf_res = sink.begin_frame(bf_display, bf_rect).await;
-                    timings.begin_frame_us = bf_start.elapsed().as_micros();
+                    timings.begin_frame_us = timings
+                        .begin_frame_us
+                        .saturating_add(bf_start.elapsed().as_micros());
                     if bf_res.is_err() {
                         client.abort_upload();
                         monitor.record_activity(false);
