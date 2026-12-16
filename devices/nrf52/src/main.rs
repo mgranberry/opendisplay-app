@@ -538,13 +538,7 @@ async fn main(spawner: Spawner) {
     static RNG_CELL: StaticCell<rng::Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
     let rng = RNG_CELL.init(rng::Rng::new(p.RNG, Irqs));
     static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
-    // Initialize `sdc::Mem` in place in static BSS to avoid a 24 KiB stack temporary.
-    let sdc_mem = SDC_MEM.uninit();
-    // SAFETY: `sdc::Mem<N>` wraps `MaybeUninit<[u8; N]>`; zeroing in place is valid.
-    let sdc_mem: &'static mut sdc::Mem<SDC_MEM_SIZE> = unsafe {
-        core::ptr::write_bytes(sdc_mem.as_mut_ptr(), 0, 1);
-        sdc_mem.assume_init_mut()
-    };
+    let sdc_mem = SDC_MEM.init(sdc::Mem::<SDC_MEM_SIZE>::new());
     let controller = match od_nrf::ble::build_peripheral_controller_with_tx_power(
         sdc_p,
         rng,
