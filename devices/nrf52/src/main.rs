@@ -16,13 +16,13 @@ use embassy_nrf::usb::{self, vbus_detect::SoftwareVbusDetect, Driver as UsbDrive
 use embassy_nrf::{bind_interrupts, rng, saadc, Peri};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Instant, Timer};
+use embassy_time::Timer;
 use nrf_sdc::{self as sdc, mpsl};
 use od_device::config::{
     BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
 };
 use od_device::epd::WRITE_STAGE_LEN;
-use od_device::power::{telemetry_sample_interval_ms, IdleSleepTracker, SleepPinPlan};
+use od_device::power::telemetry_sample_interval_ms;
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::power::NRF52840_MAX_PIN;
 use od_nrf::storage::NrfFlashRegion;
@@ -110,12 +110,7 @@ async fn board_monitor_task(
     batt_inverted: bool,
     internal_vdd: bool,
     charger_cfg: ChargerConfig,
-    sleep_plan: SleepPinPlan,
 ) {
-    let mut idle_sleep = IdleSleepTracker::new();
-    let mut previous = Instant::now();
-    let mut button_count = app::TELEMETRY.snapshot().loop_counter;
-
     loop {
         let interval_ms = telemetry_sample_interval_ms(
             od_nrf::power::usb_vbus_present(),
@@ -142,24 +137,6 @@ async fn board_monitor_task(
         app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
-        }
-
-        let now = Instant::now();
-        let elapsed = (now - previous).as_millis();
-        previous = now;
-        let current_count = app::TELEMETRY.snapshot().loop_counter;
-        let button_activity = current_count != button_count;
-        button_count = current_count;
-        let timed_out = idle_sleep.tick(
-            u32::try_from(elapsed).unwrap_or(u32::MAX),
-            usb_vbus || button_activity || app::TELEMETRY.is_ble_connected(),
-            app::TELEMETRY.sleep_timeout_ms(),
-            app::TELEMETRY.deep_sleep_time_seconds(),
-            app::TELEMETRY.min_wake_time_seconds(),
-        );
-        if app::TELEMETRY.take_power_off_requested() || timed_out {
-            // Keep XIAO QSPI flash CSN (P0.25) driven HIGH across System OFF so P25Q16H stays in <1 uA DPD.
-            od_nrf::power::enter_system_off_with_plan(&sleep_plan, &[25]);
         }
     }
 }
@@ -458,13 +435,9 @@ async fn main(spawner: Spawner) {
         }
     }
 
-    let sleep_plan = SleepPinPlan::from_config(
-        &power_cfg,
-        &reserved_pins[..reserved_len],
-        NRF52840_MAX_PIN,
-        false,
-    );
-    boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
+    // System OFF deep sleep is disabled on nRF52840 EN04 (no RTC timer wake in System OFF;
+    // System ON with 32.768 kHz XTAL + 2 s BLE adv already draws ~16-24 uA).
+    boot_cfg.set_has_wake_source(false);
 
     // Config-driven switched display power rail (starts OFF; FlexDisplaySink powers it ON
     // for each refresh and parks CS/DC/RST/SCK/MOSI LOW + disconnects BUSY before cutting the rail).
@@ -568,7 +541,6 @@ async fn main(spawner: Spawner) {
             batt_inverted,
             internal_vdd,
             charger_cfg,
-            sleep_plan,
         )
         .unwrap(),
     );
