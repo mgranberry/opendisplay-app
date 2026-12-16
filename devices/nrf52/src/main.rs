@@ -22,7 +22,7 @@ use od_device::config::{
     BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
 };
 use od_device::epd::WRITE_STAGE_LEN;
-use od_device::power::telemetry_sample_interval_ms;
+use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::power::NRF52840_MAX_PIN;
 use od_nrf::storage::NrfFlashRegion;
@@ -110,6 +110,7 @@ async fn board_monitor_task(
     batt_inverted: bool,
     internal_vdd: bool,
     charger_cfg: ChargerConfig,
+    sleep_plan: SleepPinPlan,
 ) {
     loop {
         let interval_ms = telemetry_sample_interval_ms(
@@ -137,6 +138,12 @@ async fn board_monitor_task(
         app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
+        }
+
+        // Idle System OFF is disabled (no RTC timer wake on nRF52840), but explicit
+        // CMD_POWER_OFF is still honored when off USB and a button/analog wake exists.
+        if app::TELEMETRY.take_power_off_requested() {
+            od_nrf::power::enter_system_off_with_plan(&sleep_plan, &[25]);
         }
     }
 }
@@ -435,9 +442,15 @@ async fn main(spawner: Spawner) {
         }
     }
 
-    // System OFF deep sleep is disabled on nRF52840 EN04 (no RTC timer wake in System OFF;
-    // System ON with 32.768 kHz XTAL + 2 s BLE adv already draws ~16-24 uA).
-    boot_cfg.set_has_wake_source(false);
+    // Idle System OFF deep sleep is disabled on nRF52840 EN04 (no RTC timer wake in System OFF),
+    // while explicit CMD_POWER_OFF remains armed when a wake source is present.
+    let sleep_plan = SleepPinPlan::from_config(
+        &power_cfg,
+        &reserved_pins[..reserved_len],
+        NRF52840_MAX_PIN,
+        false,
+    );
+    boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
 
     // Config-driven switched display power rail (starts OFF; FlexDisplaySink powers it ON
     // for each refresh and parks CS/DC/RST/SCK/MOSI LOW + disconnects BUSY before cutting the rail).
@@ -541,6 +554,7 @@ async fn main(spawner: Spawner) {
             batt_inverted,
             internal_vdd,
             charger_cfg,
+            sleep_plan,
         )
         .unwrap(),
     );
