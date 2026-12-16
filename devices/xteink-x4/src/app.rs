@@ -355,6 +355,24 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
     static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
     let active_storage = ACTIVE_FLEX_CONFIG.init([0u8; MAX_PERSISTED_CONFIG_LEN]);
 
+    let snap = TELEMETRY.snapshot();
+    // ESP32-C3 BLE MAC = base efuse MAC with LSB + 2 (matches esp-radio BT public address).
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(esp_hal::efuse::base_mac_address().as_bytes());
+    mac[5] = mac[5].wrapping_add(2);
+    let boot_info = od_device::boot_screen::BootScreenInfo {
+        name: app_cfg.name,
+        mac,
+        board: app_cfg.board.unwrap_or("x4"),
+        target: "ESP32-C3",
+        fw_version: "3.0",
+        battery_mv: snap.battery_mv,
+        temperature_half_c: snap.temperature_half_c,
+        usb_powered: snap.usb_powered,
+        charging: snap.charging,
+        animate_frames: 2,
+    };
+
     match boot.persistence {
         Some(persistence) => {
             let active_len = persistence.current_config().len();
@@ -367,8 +385,16 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
                 od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok(),
                 app_cfg.display.color_scheme
             );
-            let sink =
+            let mut sink =
                 FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
+            if TELEMETRY.is_safe_for_write() {
+                let _ = od_device::boot_screen::render_boot_screen(
+                    &mut sink,
+                    app_cfg.display,
+                    &boot_info,
+                )
+                .await;
+            }
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,
                 app_cfg,
@@ -380,7 +406,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
         None => {
             active_storage[..boot.default_len].copy_from_slice(default_blob);
             app_cfg.apply_config(&active_storage[..boot.default_len]);
-            let sink = FlexDisplaySink::new(
+            let mut sink = FlexDisplaySink::new(
                 spi,
                 dc,
                 rst,
@@ -388,6 +414,14 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
                 stage,
                 &active_storage[..boot.default_len],
             );
+            if TELEMETRY.is_safe_for_write() {
+                let _ = od_device::boot_screen::render_boot_screen(
+                    &mut sink,
+                    app_cfg.display,
+                    &boot_info,
+                )
+                .await;
+            }
             let persistence = NoopConfigPersistence::new(default_blob);
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,

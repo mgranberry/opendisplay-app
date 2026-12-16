@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod board_config;
+pub mod boot_screen;
 pub mod config;
 #[cfg(feature = "epd")]
 pub mod epd;

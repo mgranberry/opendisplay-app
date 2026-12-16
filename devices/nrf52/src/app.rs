@@ -308,6 +308,27 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
     let active_storage = ACTIVE_FLEX_CONFIG.init([0u8; MAX_PERSISTED_CONFIG_LEN]);
 
+    let snap = TELEMETRY.snapshot();
+    let boot_info = od_device::boot_screen::BootScreenInfo {
+        name: app_cfg.name,
+        mac: [
+            ble_addr[5],
+            ble_addr[4],
+            ble_addr[3],
+            ble_addr[2],
+            ble_addr[1],
+            ble_addr[0],
+        ],
+        board: app_cfg.board.unwrap_or("nrf52"),
+        target: "nRF52840",
+        fw_version: "3.0",
+        battery_mv: snap.battery_mv,
+        temperature_half_c: snap.temperature_half_c,
+        usb_powered: snap.usb_powered,
+        charging: snap.charging,
+        animate_frames: 2,
+    };
+
     match boot.persistence {
         Some(persistence) => {
             let active_len = persistence.current_config().len();
@@ -322,6 +343,14 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 stage,
                 &active_storage[..active_len],
             );
+            if TELEMETRY.is_safe_for_write() {
+                let _ = od_device::boot_screen::render_boot_screen(
+                    &mut sink,
+                    app_cfg.display,
+                    &boot_info,
+                )
+                .await;
+            }
             sink.power_off_idle().await;
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,
@@ -343,6 +372,14 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 stage,
                 &active_storage[..boot.default_len],
             );
+            if TELEMETRY.is_safe_for_write() {
+                let _ = od_device::boot_screen::render_boot_screen(
+                    &mut sink,
+                    app_cfg.display,
+                    &boot_info,
+                )
+                .await;
+            }
             sink.power_off_idle().await;
             let persistence = NoopConfigPersistence::new(default_blob);
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
