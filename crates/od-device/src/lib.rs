@@ -267,6 +267,9 @@ pub trait DisplaySink {
     /// finishes before the host starts its pipe retransmit timer, while the
     /// subsequent `begin_frame` reset+init still overlaps with incoming BLE RX.
     async fn preheat(&mut self) {}
+    /// Keep the display rail awake across consecutive frames (e.g., multi-frame boot
+    /// animation) so `refresh()` skips sleep and rail power-off until cleared.
+    fn set_keep_awake(&mut self, _keep_awake: bool) {}
 }
 
 /// Adapter wrapping a [`DeviceLogger`] as an infallible [`DisplaySink`].

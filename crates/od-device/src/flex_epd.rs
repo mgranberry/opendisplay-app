@@ -157,6 +157,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
     selected_mode: Option<u8>,
     scratch: [u8; DRIVE_SEQ_SCRATCH_LEN],
     temperature_c: i8,
+    keep_awake: bool,
 }
 
 impl<'a, SPI, DC, RST, BUSY, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, AlwaysOnPowerGate>
@@ -231,6 +232,7 @@ where
             selected_mode: None,
             scratch: [0u8; DRIVE_SEQ_SCRATCH_LEN],
             temperature_c: DEFAULT_SUBST_TEMP_C,
+            keep_awake: false,
         }
     }
 
@@ -1169,8 +1171,10 @@ where
     async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), Self::Error> {
         self.flush_stage().await?;
         while self.step_until_image_or_end().await? {}
-        self.run_sleep_sequence().await;
-        self.power_off_idle().await;
+        if !self.keep_awake {
+            self.run_sleep_sequence().await;
+            self.power_off_idle().await;
+        }
         self.selected_mode = None;
         Ok(())
     }
@@ -1178,6 +1182,7 @@ where
     async fn abort(&mut self) {
         self.stage_len = 0;
         self.selected_mode = None;
+        self.keep_awake = false;
         self.run_sleep_sequence().await;
         self.power_off_idle().await;
     }
@@ -1188,6 +1193,10 @@ where
 
     async fn preheat(&mut self) {
         self.power_gate.power_on().await;
+    }
+
+    fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.keep_awake = keep_awake;
     }
 
     fn validate_begin_frame(

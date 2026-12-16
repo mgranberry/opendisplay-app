@@ -278,6 +278,10 @@ impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
         self.inner.select_drive_mode(mode);
     }
 
+    fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.inner.set_keep_awake(keep_awake);
+    }
+
     async fn begin_frame(
         &mut self,
         display: DisplayConfiguration,

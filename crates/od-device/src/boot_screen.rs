@@ -335,7 +335,11 @@ struct RingStepper {
 
 impl RingStepper {
     fn new(cx: i32, dy: i32) -> Self {
-        let dx = -cx;
+        Self::new_at(0, cx, dy)
+    }
+
+    fn new_at(start_x: i32, cx: i32, dy: i32) -> Self {
+        let dx = start_x - cx;
         let d2 = (dx * dx + dy * dy) as u32;
         let r = isqrt_u32(d2);
         let r2 = r * r;
@@ -1121,6 +1125,624 @@ fn pack_row(
     }
 }
 
+#[inline(always)]
+fn set_black_mono(row: &mut [u8], x: u16) {
+    let idx = usize::from(x >> 3);
+    if idx < row.len() {
+        row[idx] &= !(0x80u8 >> (x & 7));
+    }
+}
+
+#[inline(always)]
+fn set_white_mono(row: &mut [u8], x: u16) {
+    let idx = usize::from(x >> 3);
+    if idx < row.len() {
+        row[idx] |= 0x80u8 >> (x & 7);
+    }
+}
+
+fn fill_mono_span(row: &mut [u8], x0: u16, x1: u16, black: bool) {
+    if x0 > x1 {
+        return;
+    }
+    let fill_byte = if black { 0x00u8 } else { 0xFFu8 };
+    let mut x = x0;
+    while x <= x1 && (x & 7) != 0 {
+        if black {
+            set_black_mono(row, x);
+        } else {
+            set_white_mono(row, x);
+        }
+        x += 1;
+    }
+    let b0 = usize::from(x >> 3);
+    let b1 = usize::from((x1 + 1) >> 3).min(row.len());
+    if b0 < b1 {
+        row[b0..b1].fill(fill_byte);
+        x = (b1 as u16) << 3;
+    }
+    while x <= x1 {
+        if black {
+            set_black_mono(row, x);
+        } else {
+            set_white_mono(row, x);
+        }
+        x += 1;
+    }
+}
+
+/// Fast direct-1bpp Moiré interference span `[x0, x1]` (inclusive, zero sphere check, 8 px/byte).
+#[allow(clippy::too_many_arguments)]
+fn fill_moire_mono_span(
+    row: &mut [u8],
+    x0: u16,
+    x1: u16,
+    cx_a: i32,
+    dy_a: i32,
+    cx_b: i32,
+    dy_b: i32,
+) {
+    if x0 > x1 {
+        return;
+    }
+    let mut step_a = RingStepper::new_at(i32::from(x0), cx_a, dy_a);
+    let mut step_b = RingStepper::new_at(i32::from(x0), cx_b, dy_b);
+    let mut x = x0;
+    while x <= x1 && (x & 7) != 0 {
+        let (_, r_a) = step_a.step();
+        let (_, r_b) = step_b.step();
+        if (((r_a >> 3) ^ (r_b >> 3)) & 1) != 0 {
+            set_black_mono(row, x);
+        } else {
+            set_white_mono(row, x);
+        }
+        x += 1;
+    }
+    let b0 = usize::from(x >> 3);
+    let b1 = usize::from((x1 + 1) >> 3).min(row.len());
+    for byte_slot in &mut row[b0..b1] {
+        let mut byte = 0xFFu8;
+        for bit in 0..8u8 {
+            let (_, r_a) = step_a.step();
+            let (_, r_b) = step_b.step();
+            if (((r_a >> 3) ^ (r_b >> 3)) & 1) != 0 {
+                byte &= !(0x80u8 >> bit);
+            }
+        }
+        *byte_slot = byte;
+    }
+    x = (b1 as u16) << 3;
+    while x <= x1 {
+        let (_, r_a) = step_a.step();
+        let (_, r_b) = step_b.step();
+        if (((r_a >> 3) ^ (r_b >> 3)) & 1) != 0 {
+            set_black_mono(row, x);
+        } else {
+            set_white_mono(row, x);
+        }
+        x += 1;
+    }
+}
+
+/// Fast direct-1bpp Vasarely 3D bulging sphere chord span `[x0, x1]` (inclusive, single `RingStepper`).
+#[allow(clippy::too_many_arguments)]
+fn fill_sphere_mono_span(
+    row: &mut [u8],
+    x0: u16,
+    x1: u16,
+    cx_a: i32,
+    dy_a: i32,
+    radius: u32,
+    inv_r_q16: u32,
+    roll_x: i32,
+    roll_y: i32,
+    bayer_row: [u8; 4],
+) {
+    if x0 > x1 {
+        return;
+    }
+    let mut step_a = RingStepper::new_at(i32::from(x0), cx_a, dy_a);
+    let shadow_r_thresh = radius * 3;
+    let shadow_dot_thresh = (radius as i32) / 3;
+    let eval = |dx: i32, r: u32, x_low: usize| -> bool {
+        if r + 3 >= radius {
+            return true;
+        }
+        let idx = (((r * inv_r_q16) >> 16) as usize).min(63);
+        let warp = i32::from(SPHERE_WARP[idx]);
+        let u = ((dx * warp) >> 8) + roll_x;
+        let v = ((dy_a * warp) >> 8) + roll_y;
+        if r * 4 > shadow_r_thresh && (dx + dy_a) > shadow_dot_thresh && bayer_row[x_low] < 6 {
+            return true;
+        }
+        (((u >> 4) ^ (v >> 4)) & 1) != 0
+    };
+
+    let mut x = x0;
+    while x <= x1 && (x & 7) != 0 {
+        let (dx, r) = step_a.step();
+        if eval(dx, r, usize::from(x & 3)) {
+            set_black_mono(row, x);
+        } else {
+            set_white_mono(row, x);
+        }
+        x += 1;
+    }
+    let b0 = usize::from(x >> 3);
+    let b1 = usize::from((x1 + 1) >> 3).min(row.len());
+    for byte_slot in &mut row[b0..b1] {
+        let mut byte = 0xFFu8;
+        for bit in 0..8u8 {
+            let (dx, r) = step_a.step();
+            if eval(dx, r, usize::from(bit & 3)) {
+                byte &= !(0x80u8 >> bit);
+            }
+        }
+        *byte_slot = byte;
+    }
+    x = (b1 as u16) << 3;
+    while x <= x1 {
+        let (dx, r) = step_a.step();
+        if eval(dx, r, usize::from(x & 3)) {
+            set_black_mono(row, x);
+        } else {
+            set_white_mono(row, x);
+        }
+        x += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_row_mono(
+    row: &mut [u8],
+    limit_x: u16,
+    text: &str,
+    y: u16,
+    origin_x: u16,
+    origin_y: u16,
+    scale: u16,
+    black_ink: bool,
+) {
+    if scale == 0 || y < origin_y {
+        return;
+    }
+    let dy = (y - origin_y) / scale;
+    if dy >= 7 {
+        return;
+    }
+    let mut cx = origin_x;
+    let advance = 6 * scale;
+    for &ch in text.as_bytes() {
+        if cx >= limit_x {
+            break;
+        }
+        let idx = if (0x20..=0x7E).contains(&ch) {
+            usize::from(ch - 0x20)
+        } else {
+            usize::from(b'?' - 0x20)
+        };
+        let glyph = FONT5X7[idx];
+        for (col, &bits) in glyph.iter().enumerate() {
+            if ((bits >> dy) & 1) != 0 {
+                let x0 = cx + (col as u16) * scale;
+                let x1 = (x0 + scale).min(limit_x);
+                for px in x0..x1 {
+                    if black_ink {
+                        set_black_mono(row, px);
+                    } else {
+                        set_white_mono(row, px);
+                    }
+                }
+            }
+        }
+        cx = cx.saturating_add(advance);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wave_text_row_mono(
+    row: &mut [u8],
+    w: u16,
+    text: &str,
+    y: u16,
+    origin_x: u16,
+    base_y: u16,
+    scale: u16,
+    amp: i16,
+    phase: u8,
+) {
+    if scale == 0 {
+        return;
+    }
+    let mut cx = origin_x;
+    let advance = 6 * scale;
+    for (char_idx, &ch) in text.as_bytes().iter().enumerate() {
+        if cx >= w {
+            break;
+        }
+        let angle = (char_idx * 4 + usize::from(phase) * 11) & 63;
+        let offset = (i16::from(SIN64[angle]) * amp) / 64;
+        let rel_y = i32::from(y) - (i32::from(base_y) + i32::from(offset));
+        if rel_y >= 0 {
+            let dy = (rel_y as u16) / scale;
+            if dy < 7 {
+                let idx = if (0x20..=0x7E).contains(&ch) {
+                    usize::from(ch - 0x20)
+                } else {
+                    usize::from(b'?' - 0x20)
+                };
+                let glyph = FONT5X7[idx];
+                for (col, &bits) in glyph.iter().enumerate() {
+                    if ((bits >> dy) & 1) != 0 {
+                        let x0 = cx + (col as u16) * scale;
+                        let x1 = (x0 + scale).min(w);
+                        for px in x0..x1 {
+                            set_black_mono(row, px);
+                        }
+                    }
+                }
+            }
+        }
+        cx = cx.saturating_add(advance);
+    }
+}
+
+fn draw_cafe_wall_row_mono(row: &mut [u8], y: u16, w: u16, local_y: u16, phase: u8) {
+    let row_bytes = usize::from(w).div_ceil(8).min(row.len());
+    if local_y == 0 || local_y == 6 || local_y == 12 {
+        // 50% checkerboard mortar matching `Color::Gray` packing (`((x ^ y) & 1) != 0` = white).
+        let pat = if (y & 1) == 0 { 0x55u8 } else { 0xAAu8 };
+        row[..row_bytes].fill(pat);
+        if (w & 7) != 0 && row_bytes > 0 {
+            let tail_mask = 0xFFu8 >> (w & 7);
+            row[row_bytes - 1] |= tail_mask;
+        }
+        return;
+    }
+    row[..row_bytes].fill(0xFF);
+    let course = if local_y < 6 { 0u16 } else { 1u16 };
+    let shift = course * 9 + u16::from(phase) * 5;
+    let brick_w = 24u16;
+    let mut x = 0u16;
+    while x < w {
+        let cell = (x + shift) / brick_w;
+        let next_edge = ((cell + 1) * brick_w).saturating_sub(shift).min(w);
+        if (cell & 1) == 0 && next_edge > x {
+            fill_mono_span(row, x, next_edge - 1, true);
+        }
+        x = next_edge;
+    }
+}
+
+/// Direct-1bpp fast Mono scanline renderer (zero `[Color; 1024]` buffer, chord-split spans).
+///
+/// Produces pixel-for-pixel identical output to `render_semantic_row` + `pack_row(Mono)`
+/// while skipping Moiré/sphere math under the opaque pairing card and packing 8 px/byte.
+#[allow(clippy::too_many_arguments)]
+fn render_mono_row(
+    out: &mut [u8],
+    y: u16,
+    w: u16,
+    h: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+) -> usize {
+    let row_bytes = usize::from(w).div_ceil(8).min(out.len());
+    let row = &mut out[..row_bytes];
+    let bayer_row = BAYER4[usize::from(y & 3)];
+
+    let title_scale: u16 = if w >= 600 {
+        4
+    } else if w >= 360 {
+        2
+    } else {
+        1
+    };
+    let sub_scale: u16 = if w >= 600 { 2 } else { 1 };
+    let trim_h: u16 = 13;
+    let banner_core = (title_scale * 7 + 16).min(h / 5).max(20);
+    let banner_h = banner_core + trim_h;
+    let ticker_core = (sub_scale * 7 + 18).min(h / 6).max(20);
+    let ticker_h = ticker_core + trim_h;
+    let ticker_top = h.saturating_sub(ticker_h);
+
+    // 1. Top banner + Café Wall trim.
+    if y < banner_h {
+        if y >= banner_core {
+            draw_cafe_wall_row_mono(row, y, w, y - banner_core, phase);
+            return row_bytes;
+        }
+        row.fill(0x00);
+        if (w & 7) != 0 && row_bytes > 0 {
+            row[row_bytes - 1] |= 0xFFu8 >> (w & 7);
+        }
+        let title = "OPENDISPLAY";
+        let tw = text_width(title, title_scale);
+        let tx = 20u16.min(w.saturating_sub(tw) / 2);
+        let ty = banner_core.saturating_sub(title_scale * 7) / 2;
+        draw_text_row_mono(row, w, title, y, tx, ty, title_scale, false);
+
+        let sub = lines.header_sub.as_str();
+        let sw = text_width(sub, sub_scale);
+        if w > tx + tw + sw + 32 {
+            let sx = w - sw - 20;
+            let sy = banner_core.saturating_sub(sub_scale * 7) / 2;
+            draw_text_row_mono(row, w, sub, y, sx, sy, sub_scale, false);
+        }
+        return row_bytes;
+    }
+
+    // 2. Bottom Café Wall trim + animated sine-wave ticker.
+    if y >= ticker_top {
+        let local_y = y - ticker_top;
+        if local_y < trim_h {
+            draw_cafe_wall_row_mono(row, y, w, local_y, phase.wrapping_add(1));
+            return row_bytes;
+        }
+        row.fill(0xFF);
+        let ticker = "*** RODIE PURE RUST // OP-ART DEMOSCENE ***";
+        let tw = text_width(ticker, sub_scale);
+        let tx = w.saturating_sub(tw) / 2;
+        let base_y = ticker_top + trim_h + ticker_core.saturating_sub(sub_scale * 7) / 2;
+        let amp: i16 = if ticker_core >= 30 { 6 } else { 3 };
+        draw_wave_text_row_mono(row, w, ticker, y, tx, base_y, sub_scale, amp, phase);
+        return row_bytes;
+    }
+
+    row.fill(0xFF);
+
+    // 3. Middle canvas geometry.
+    let mid_top = banner_h;
+    let mid_h = ticker_top.saturating_sub(mid_top);
+    let wide = w >= 560;
+    let split_x = if wide { (w * 42) / 100 } else { 0 };
+
+    let pad: u16 = if wide { 18 } else { 10 };
+    let card_x0 = if wide { split_x + pad / 2 } else { pad };
+    let card_y0 = mid_top + pad;
+    let card_x1 = w.saturating_sub(pad + 6);
+    let card_y1 = ticker_top.saturating_sub(pad + 6);
+    let has_card = show_card && card_x0 < card_x1 && card_y0 < card_y1;
+    let in_card_y = has_card && y >= card_y0 && y <= card_y1;
+
+    let (sphere_cx, sphere_cy, sphere_r): (i32, i32, u32) = if !show_card {
+        let cx = if phase == 0 {
+            i32::from(w / 2)
+        } else {
+            i32::from((w * 34) / 100)
+        };
+        let cy = i32::from(mid_top + mid_h / 2);
+        let r = u32::from((w.min(mid_h) * 44) / 100).max(24);
+        (cx, cy, r)
+    } else if wide {
+        let cx = i32::from(split_x / 2);
+        let cy = i32::from(mid_top + mid_h / 2);
+        let r = u32::from((split_x.min(mid_h) * 42) / 100).max(24);
+        (cx, cy, r)
+    } else {
+        let cx = i32::from(w / 2);
+        let cy = i32::from(mid_top + mid_h / 3);
+        let r = u32::from((w.min(mid_h) * 30) / 100).max(20);
+        (cx, cy, r)
+    };
+
+    let (off_bx, off_by): (i32, i32) = match phase % 3 {
+        0 => (46, -28),
+        1 => (22, 38),
+        _ => (-38, 24),
+    };
+    let moire_bx = sphere_cx + off_bx;
+    let moire_by = sphere_cy + off_by;
+    let dy_a = i32::from(y) - sphere_cy;
+    let dy_b = i32::from(y) - moire_by;
+
+    // Exact sphere chord [sx0, sx1] for this scanline (`isqrt(dx^2 + dy^2) < sphere_r` <=> `dx^2 + dy^2 < sphere_r^2`).
+    let dy_a_sq = (dy_a * dy_a) as u32;
+    let r_sq = sphere_r * sphere_r;
+    let sphere_span = if dy_a_sq < r_sq {
+        // Max |dx| with dx^2 <= r_sq - 1 - dy_a_sq.
+        let half_w = isqrt_u32(r_sq - 1 - dy_a_sq) as i32;
+        let sx0 = (sphere_cx - half_w).max(0) as u16;
+        let sx1 = (sphere_cx + half_w).min(i32::from(w) - 1) as u16;
+        if sx0 <= sx1 {
+            Some((sx0, sx1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Helper to render Moiré + Sphere on any visible background interval [bx0, bx1].
+    let inv_r_q16 = (63u32 << 16) / sphere_r.max(1);
+    let roll_x = i32::from(phase) * 9;
+    let roll_y = i32::from(phase) * 5;
+    let mut render_bg_span = |bx0: u16, bx1: u16| {
+        if bx0 > bx1 {
+            return;
+        }
+        match sphere_span {
+            Some((sx0, sx1)) if sx0 <= bx1 && sx1 >= bx0 => {
+                let s0 = sx0.max(bx0);
+                let s1 = sx1.min(bx1);
+                if bx0 < s0 {
+                    fill_moire_mono_span(row, bx0, s0 - 1, sphere_cx, dy_a, moire_bx, dy_b);
+                }
+                fill_sphere_mono_span(
+                    row, s0, s1, sphere_cx, dy_a, sphere_r, inv_r_q16, roll_x, roll_y, bayer_row,
+                );
+                if s1 < bx1 {
+                    fill_moire_mono_span(row, s1 + 1, bx1, sphere_cx, dy_a, moire_bx, dy_b);
+                }
+            }
+            _ => {
+                fill_moire_mono_span(row, bx0, bx1, sphere_cx, dy_a, moire_bx, dy_b);
+            }
+        }
+    };
+
+    if in_card_y {
+        // Skip Moiré/sphere math completely behind the opaque floating card!
+        if card_x0 > 0 {
+            render_bg_span(0, card_x0 - 1);
+        }
+        if card_x1 + 1 < w {
+            render_bg_span(card_x1 + 1, w - 1);
+        }
+    } else {
+        render_bg_span(0, w - 1);
+    }
+
+    if !has_card {
+        return row_bytes;
+    }
+
+    // 4. Floating drop shadow.
+    let shadow_off: u16 = 8;
+    let sh_x0 = card_x0 + shadow_off;
+    let sh_y0 = card_y0 + shadow_off;
+    let sh_x1 = (card_x1 + shadow_off).min(w.saturating_sub(1));
+    let sh_y1 = (card_y1 + shadow_off).min(ticker_top.saturating_sub(1));
+    if y >= sh_y0 && y <= sh_y1 {
+        let x_start = if y > card_y1 { sh_x0 } else { card_x1 + 1 };
+        for x in x_start..=sh_x1 {
+            if bayer_row[usize::from(x & 3)] < 10 {
+                set_black_mono(row, x);
+            }
+        }
+    }
+
+    if !in_card_y {
+        return row_bytes;
+    }
+
+    // Card interior (already white from row.fill(0xFF)).
+    if y < card_y0 + 3 || y + 3 > card_y1 {
+        fill_mono_span(row, card_x0, card_x1, true);
+        return row_bytes;
+    }
+    fill_mono_span(row, card_x0, (card_x0 + 2).min(card_x1), true);
+    fill_mono_span(row, card_x1.saturating_sub(2), card_x1, true);
+
+    if y == card_y0 + 5 || y == card_y1.saturating_sub(5) {
+        let ix0 = (card_x0 + 5).min(card_x1);
+        let ix1 = card_x1.saturating_sub(5);
+        if ix0 <= ix1 {
+            fill_mono_span(row, ix0, ix1, true);
+        }
+        return row_bytes;
+    }
+    if y > card_y0 + 5 && y < card_y1.saturating_sub(5) {
+        if card_x0 + 5 <= card_x1 {
+            set_black_mono(row, card_x0 + 5);
+        }
+        if card_x1 >= 5 {
+            set_black_mono(row, card_x1 - 5);
+        }
+    }
+
+    // Ouchi static floating-disk medallion in the card's top-right corner.
+    let card_w = card_x1.saturating_sub(card_x0);
+    if card_w >= 320 && card_y1.saturating_sub(card_y0) >= 160 {
+        let badge_sz: u16 = 56;
+        let bx0 = card_x1.saturating_sub(badge_sz + 14);
+        let by0 = card_y0 + 14;
+        let bx1 = (bx0 + badge_sz).min(card_x1);
+        let by1 = by0 + badge_sz;
+        if y >= by0 && y <= by1 {
+            let bcx = i32::from(bx0 + badge_sz / 2);
+            let bcy = i32::from(by0 + badge_sz / 2);
+            let inner_r2: i32 = 17 * 17;
+            let bdy = i32::from(y) - bcy;
+            for x in bx0..=bx1 {
+                if y == by0 || y == by1 || x == bx0 || x == bx0 + badge_sz {
+                    set_black_mono(row, x);
+                    continue;
+                }
+                let bdx = i32::from(x) - bcx;
+                let inside_disk = bdx * bdx + bdy * bdy <= inner_r2;
+                let dark = if inside_disk {
+                    (((x / 2) ^ (y / 6)) & 1) == 0
+                } else {
+                    (((x / 6) ^ (y / 2)) & 1) == 0
+                };
+                if dark {
+                    set_black_mono(row, x);
+                }
+            }
+        }
+    }
+
+    // Pairing & telemetry text inside the floating card.
+    let inner_x = card_x0 + 18;
+    let inner_y = card_y0 + 20;
+    let mac_scale: u16 = if card_w >= 360 { 3 } else { 2 };
+    let body_scale: u16 = if card_w >= 360 { 2 } else { 1 };
+    let step = body_scale * 7 + 16;
+    let text_limit = card_x1.saturating_sub(8).min(w);
+
+    draw_text_row_mono(
+        row,
+        text_limit,
+        lines.name_line.as_str(),
+        y,
+        inner_x,
+        inner_y,
+        body_scale,
+        true,
+    );
+    let div_y = inner_y + body_scale * 7 + 12;
+    if y == div_y {
+        let dx1 = card_x1.saturating_sub(80).max(inner_x).min(card_x1);
+        fill_mono_span(row, inner_x, dx1, true);
+    }
+    let mac_y = div_y + 16;
+    draw_text_row_mono(
+        row,
+        text_limit,
+        lines.mac_line.as_str(),
+        y,
+        inner_x,
+        mac_y,
+        mac_scale,
+        true,
+    );
+    let info_y0 = mac_y + mac_scale * 7 + 20;
+    draw_text_row_mono(
+        row,
+        text_limit,
+        lines.board_line.as_str(),
+        y,
+        inner_x,
+        info_y0,
+        body_scale,
+        true,
+    );
+    draw_text_row_mono(
+        row,
+        text_limit,
+        lines.power_line.as_str(),
+        y,
+        inner_x,
+        info_y0 + step,
+        body_scale,
+        true,
+    );
+    draw_text_row_mono(
+        row,
+        text_limit,
+        lines.pair_line.as_str(),
+        y,
+        inner_x,
+        info_y0 + step * 2,
+        body_scale,
+        true,
+    );
+
+    row_bytes
+}
+
 /// Synchronous leaf helper so the temporary `Color` scanline buffer never lives across `.await`.
 #[allow(clippy::too_many_arguments)]
 fn render_packed_row(
@@ -1134,6 +1756,9 @@ fn render_packed_row(
     scheme: Option<wire::ColorScheme>,
     plane: usize,
 ) -> usize {
+    if scheme == Some(wire::ColorScheme::Mono) {
+        return render_mono_row(out, y, w, h, lines, phase, show_card);
+    }
     let mut px = [Color::White; MAX_WIDTH];
     let w_usize = usize::from(w).min(MAX_WIDTH);
     let tier = PaletteTier::from_scheme(scheme);
@@ -1236,19 +1861,33 @@ pub async fn render_boot_screen<S: DisplaySink>(
         && info.animate_frames > 0;
 
     // Frame 0: full crisp baseline (hide card only when partial frames will reveal it!).
+    // Keep the panel rail awake across consecutive boot frames to avoid redundant rail/sleep cycles.
     let f0_show_card = !animate_partial;
+    sink.set_keep_awake(animate_partial);
     sink.select_drive_mode(None);
-    sink.begin_frame(display, None).await?;
-    match scheme {
-        Some(wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4) => {
-            stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await?;
-            stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 1, plane_len).await?;
-        }
-        _ => {
-            stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await?;
-        }
+    if let Err(err) = sink.begin_frame(display, None).await {
+        sink.set_keep_awake(false);
+        return Err(err);
     }
-    sink.refresh(RefreshMode::Full).await?;
+    let f0_stream = match scheme {
+        Some(wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4) => {
+            match stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await {
+                Ok(()) => {
+                    stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 1, plane_len).await
+                }
+                Err(err) => Err(err),
+            }
+        }
+        _ => stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await,
+    };
+    if let Err(err) = f0_stream {
+        sink.set_keep_awake(false);
+        return Err(err);
+    }
+    if let Err(err) = sink.refresh(RefreshMode::Full).await {
+        sink.set_keep_awake(false);
+        return Err(err);
+    }
 
     // Frames 1..=animate_frames: non-blinking 2-plane differential partial animation!
     if animate_partial {
@@ -1256,6 +1895,8 @@ pub async fn render_boot_screen<S: DisplaySink>(
         for frame in 1..=info.animate_frames {
             let prev_show_card = false;
             let cur_show_card = frame == info.animate_frames;
+            // Allow the final frame's refresh() to run sleep + rail power-off cleanly.
+            sink.set_keep_awake(!cur_show_card);
             sink.select_drive_mode(None);
             if sink.begin_frame(display, Some(full_rect)).await.is_err() {
                 sink.abort().await;
@@ -1286,6 +1927,7 @@ pub async fn render_boot_screen<S: DisplaySink>(
                 break;
             }
         }
+        sink.set_keep_awake(false);
     }
 
     Ok(())
@@ -1440,6 +2082,54 @@ mod tests {
         assert_eq!(sink.modes[1], Some(RefreshMode::Partial));
         assert_eq!(sink.modes[2], Some(RefreshMode::Partial));
         assert_eq!(sink.bytes_written, 48_000 + 2 * 96_000);
+    }
+
+    #[test]
+    fn mono_fast_path_matches_semantic_renderer_pixel_for_pixel() {
+        let info = BootScreenInfo {
+            name: "OD-nRF52",
+            mac: [0xDF, 0xB0, 0x9C, 0xDF, 0x9D, 0x48],
+            board: "en04",
+            target: "nRF52840",
+            fw_version: "3.0",
+            battery_mv: 4100,
+            temperature_half_c: 53,
+            usb_powered: true,
+            charging: false,
+            animate_frames: 2,
+        };
+        let lines = FormattedLines::from_info(&info, 800, 480);
+        let mut fast = [0xFFu8; MAX_ROW_BYTES];
+        let mut ref_px = [Color::White; MAX_WIDTH];
+        let mut ref_packed = [0xFFu8; MAX_ROW_BYTES];
+        for (phase, show_card) in [(0u8, false), (1u8, false), (2u8, true)] {
+            for y in 0..480u16 {
+                let n_fast = render_mono_row(&mut fast, y, 800, 480, &lines, phase, show_card);
+                render_semantic_row(
+                    &mut ref_px[..800],
+                    y,
+                    800,
+                    480,
+                    &lines,
+                    phase,
+                    show_card,
+                    PaletteTier::Mono,
+                );
+                let n_ref = pack_row(
+                    Some(wire::ColorScheme::Mono),
+                    0,
+                    y,
+                    &ref_px[..800],
+                    &mut ref_packed,
+                );
+                assert_eq!(n_fast, n_ref);
+                assert_eq!(
+                    &fast[..n_fast],
+                    &ref_packed[..n_ref],
+                    "pixel mismatch at phase={phase} show_card={show_card} y={y}"
+                );
+            }
+        }
     }
 
     #[test]
