@@ -43,6 +43,13 @@ const FILL_BPP_MASK: u8 = 0x03;
 const FILL_RESERVED_MASK: u8 = 0x7C;
 const FILL_FLAG_WINDOW: u8 = 0x80;
 
+/// Logical pin IDs for `DriveSeqEscape::SetPin` (`0x00, 0x06, pin_id, state`).
+const SET_PIN_ID_RST: u8 = 0x10;
+const SET_PIN_ID_DC: u8 = 0x11;
+const SET_PIN_STATE_LOW: u8 = 0;
+const SET_PIN_STATE_HIGH: u8 = 1;
+const SET_PIN_STATE_MAX: u8 = 2;
+
 struct ScanStep {
     next_pos: usize,
     is_image: bool,
@@ -463,6 +470,13 @@ where
             wire::DriveSeqEscape::Busy | wire::DriveSeqEscape::Lut => (2, false),
             wire::DriveSeqEscape::Image => (2, true),
             wire::DriveSeqEscape::Delay => (4, false),
+            wire::DriveSeqEscape::SetPin => {
+                let state = *seq.get(pos + 3).ok_or(FlexEpdError::InvalidSequence)?;
+                if state > SET_PIN_STATE_MAX {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
+                (4, false)
+            }
             wire::DriveSeqEscape::ImageSlice => (4, true),
             wire::DriveSeqEscape::LutSlice => (6, false),
             wire::DriveSeqEscape::Window => {
@@ -696,6 +710,32 @@ where
                     self.seq_cursor += 4;
                     let ms = u16::from_le_bytes([lo, hi]);
                     Timer::after(Duration::from_millis(u64::from(ms))).await;
+                }
+                wire::DriveSeqEscape::SetPin => {
+                    let pin_id = *seq
+                        .get(self.seq_cursor + 2)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    let state = *seq
+                        .get(self.seq_cursor + 3)
+                        .ok_or(FlexEpdError::InvalidSequence)?;
+                    if state > SET_PIN_STATE_MAX {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                    self.seq_cursor += 4;
+                    self.flush_stage().await?;
+                    match pin_id {
+                        SET_PIN_ID_RST => match state {
+                            SET_PIN_STATE_LOW => self.rst.set_low().map_err(EpdError::Pin)?,
+                            SET_PIN_STATE_HIGH => self.rst.set_high().map_err(EpdError::Pin)?,
+                            _ => {}
+                        },
+                        SET_PIN_ID_DC => match state {
+                            SET_PIN_STATE_LOW => self.dc.set_low().map_err(EpdError::Pin)?,
+                            SET_PIN_STATE_HIGH => self.dc.set_high().map_err(EpdError::Pin)?,
+                            _ => {}
+                        },
+                        _ => {}
+                    }
                 }
                 wire::DriveSeqEscape::Lut => {
                     self.seq_cursor += 2;

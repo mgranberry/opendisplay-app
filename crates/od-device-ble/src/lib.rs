@@ -1818,6 +1818,12 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                     timings.dup_frames = timings.dup_frames.saturating_add(1);
                                 }
                             }
+                            if !result.is_ack() && response_len >= 2 {
+                                let code = reply_bytes.get(2).copied().unwrap_or(0);
+                                persistence.on_ble_status(format_args!(
+                                    "nack op={pkt_op:#x} len={pkt_len} code={code:#x}"
+                                ));
+                            }
                             refresh_pending = result.refresh_pending;
                             refresh_mode = result.refresh_mode;
                             abort_pending = result.abort_pending;
@@ -1832,6 +1838,9 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     timings.start_conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
                     if sink.validate_begin_frame(display, partial_rect).is_err() {
+                        persistence.on_ble_status(format_args!(
+                            "validate_begin_frame failed rect={partial_rect:?}"
+                        ));
                         client.abort_upload();
                         monitor.record_activity(false);
                         sink.abort().await;
