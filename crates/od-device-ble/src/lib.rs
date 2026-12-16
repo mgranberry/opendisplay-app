@@ -742,6 +742,7 @@ async fn run_with_sink_impl<
                 chunk_buf,
             )
             .await;
+            drain_disconnect(&connection).await;
             fast_adv = true;
         }
     })
@@ -832,8 +833,9 @@ async fn run_with_sink_tuned<
                     adv
                 }
                 Err(err) => {
+                    adv_logged = false;
                     persistence.on_ble_status(format_args!("advertise failed: {err:?}"));
-                    Timer::after(Duration::from_secs(1)).await;
+                    Timer::after(Duration::from_millis(250)).await;
                     continue;
                 }
             };
@@ -846,7 +848,9 @@ async fn run_with_sink_tuned<
                 .await
                 {
                     Either3::First(Ok(conn)) => conn,
-                    Either3::First(Err(_)) => {
+                    Either3::First(Err(err)) => {
+                        adv_logged = false;
+                        persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                         Timer::after(Duration::from_millis(100)).await;
                         continue;
                     }
@@ -864,7 +868,9 @@ async fn run_with_sink_tuned<
                 .await
                 {
                     Either::First(Ok(conn)) => conn,
-                    Either::First(Err(_)) => {
+                    Either::First(Err(err)) => {
+                        adv_logged = false;
+                        persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                         Timer::after(Duration::from_millis(100)).await;
                         continue;
                     }
@@ -896,8 +902,31 @@ async fn run_with_sink_tuned<
                 tune_link(connection.raw(), &stack, &monitor),
             )
             .await;
+            drain_disconnect(&connection).await;
             persistence.on_ble_connected(false);
             fast_adv = true;
+        }
+    })
+    .await;
+}
+
+/// Wait briefly for `HCI_Disconnection_Complete` after a locally-initiated
+/// `disconnect()` so single-connection controllers (e.g. Nordic SDC with
+/// `peripheral_count(1)`) free the connection slot before re-advertising.
+async fn drain_disconnect<'stack, 'server>(
+    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
+) {
+    if !connection.raw().is_connected() {
+        return;
+    }
+    let _ = with_timeout(Duration::from_secs(2), async {
+        while connection.raw().is_connected() {
+            if matches!(
+                connection.next().await,
+                GattConnectionEvent::Disconnected { .. }
+            ) {
+                break;
+            }
         }
     })
     .await;
