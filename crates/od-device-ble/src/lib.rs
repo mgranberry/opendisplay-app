@@ -663,73 +663,22 @@ async fn run_with_sink_impl<
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
+        persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
         let mut fast_adv = true;
+        let mut adv_logged = false;
         loop {
-            let advertised_telemetry = persistence.msd_telemetry();
-            let mut advertisement = [0; 31];
-            let mut scan_data = [0; 31];
-            let (advertisement_len, scan_data_len) = encode_advertising_data(
+            let connection = accept_next_connection(
+                &mut peripheral,
+                &server,
                 config.name,
-                advertised_telemetry,
-                &mut advertisement,
-                &mut scan_data,
-            );
-            let Ok(advertiser) = peripheral
-                .advertise(
-                    &advertising_params(fast_adv),
-                    Advertisement::ConnectableScannableUndirected {
-                        adv_data: &advertisement[..advertisement_len],
-                        scan_data: &scan_data[..scan_data_len],
-                    },
-                )
-                .await
-            else {
-                Timer::after(Duration::from_millis(100)).await;
-                continue;
-            };
-            let pending_conn = if fast_adv {
-                match select3(
-                    advertiser.accept(),
-                    wait_telemetry_changed(&persistence, advertised_telemetry),
-                    Timer::after(ADV_FAST_WINDOW),
-                )
-                .await
-                {
-                    Either3::First(Ok(conn)) => conn,
-                    Either3::First(Err(_)) => {
-                        Timer::after(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Either3::Second(()) => continue,
-                    Either3::Third(()) => {
-                        fast_adv = false;
-                        continue;
-                    }
-                }
-            } else {
-                match select(
-                    advertiser.accept(),
-                    wait_telemetry_changed(&persistence, advertised_telemetry),
-                )
-                .await
-                {
-                    Either::First(Ok(conn)) => conn,
-                    Either::First(Err(_)) => {
-                        Timer::after(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Either::Second(()) => {
-                        fast_adv = true;
-                        continue;
-                    }
-                }
-            };
-            let Ok(connection) = pending_conn.with_attribute_server(&server) else {
-                Timer::after(Duration::from_millis(100)).await;
-                continue;
-            };
+                &mut persistence,
+                &mut fast_adv,
+                &mut adv_logged,
+            )
+            .await;
             #[cfg(feature = "bonding")]
             let _ = connection.raw().set_bondable(true);
+            persistence.on_ble_connected(true);
             let monitor = LinkMonitor::new(Instant::now());
             serve_client::<_, _, FRAME>(
                 &connection,
@@ -743,6 +692,7 @@ async fn run_with_sink_impl<
             )
             .await;
             drain_disconnect(&connection).await;
+            persistence.on_ble_connected(false);
             fast_adv = true;
         }
     })
@@ -804,86 +754,15 @@ async fn run_with_sink_tuned<
         let mut fast_adv = true;
         let mut adv_logged = false;
         loop {
-            let advertised_telemetry = persistence.msd_telemetry();
-            let mut advertisement = [0; 31];
-            let mut scan_data = [0; 31];
-            let (advertisement_len, scan_data_len) = encode_advertising_data(
+            let connection = accept_next_connection(
+                &mut peripheral,
+                &server,
                 config.name,
-                advertised_telemetry,
-                &mut advertisement,
-                &mut scan_data,
-            );
-            let advertiser = match peripheral
-                .advertise(
-                    &advertising_params(fast_adv),
-                    Advertisement::ConnectableScannableUndirected {
-                        adv_data: &advertisement[..advertisement_len],
-                        scan_data: &scan_data[..scan_data_len],
-                    },
-                )
-                .await
-            {
-                Ok(adv) => {
-                    if !adv_logged {
-                        persistence.on_ble_status(format_args!(
-                            "advertising started adv_len={advertisement_len} scan_len={scan_data_len}"
-                        ));
-                        adv_logged = true;
-                    }
-                    adv
-                }
-                Err(err) => {
-                    adv_logged = false;
-                    persistence.on_ble_status(format_args!("advertise failed: {err:?}"));
-                    Timer::after(Duration::from_millis(250)).await;
-                    continue;
-                }
-            };
-            let pending_conn = if fast_adv {
-                match select3(
-                    advertiser.accept(),
-                    wait_telemetry_changed(&persistence, advertised_telemetry),
-                    Timer::after(ADV_FAST_WINDOW),
-                )
-                .await
-                {
-                    Either3::First(Ok(conn)) => conn,
-                    Either3::First(Err(err)) => {
-                        adv_logged = false;
-                        persistence.on_ble_status(format_args!("accept failed: {err:?}"));
-                        Timer::after(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Either3::Second(()) => continue,
-                    Either3::Third(()) => {
-                        fast_adv = false;
-                        continue;
-                    }
-                }
-            } else {
-                match select(
-                    advertiser.accept(),
-                    wait_telemetry_changed(&persistence, advertised_telemetry),
-                )
-                .await
-                {
-                    Either::First(Ok(conn)) => conn,
-                    Either::First(Err(err)) => {
-                        adv_logged = false;
-                        persistence.on_ble_status(format_args!("accept failed: {err:?}"));
-                        Timer::after(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Either::Second(()) => {
-                        fast_adv = true;
-                        continue;
-                    }
-                }
-            };
-            let Ok(connection) = pending_conn.with_attribute_server(&server) else {
-                Timer::after(Duration::from_millis(100)).await;
-                continue;
-            };
+                &mut persistence,
+                &mut fast_adv,
+                &mut adv_logged,
+            )
+            .await;
             #[cfg(feature = "bonding")]
             let _ = connection.raw().set_bondable(true);
             persistence.on_ble_connected(true);
@@ -908,6 +787,105 @@ async fn run_with_sink_tuned<
         }
     })
     .await;
+}
+
+/// Shared advertising and connection-acceptance state machine used by both
+/// untuned and tuned peripheral loops so telemetry updates, fast/idle backoff,
+/// error logging, and attribute-server setup stay consistent everywhere.
+async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: ConfigPersistence>(
+    peripheral: &mut Peripheral<'stack, C, DefaultPacketPool>,
+    server: &'server Server<'values>,
+    name: &str,
+    persistence: &mut P,
+    fast_adv: &mut bool,
+    adv_logged: &mut bool,
+) -> GattConnection<'stack, 'server, DefaultPacketPool> {
+    loop {
+        let advertised_telemetry = persistence.msd_telemetry();
+        let mut advertisement = [0; 31];
+        let mut scan_data = [0; 31];
+        let (advertisement_len, scan_data_len) = encode_advertising_data(
+            name,
+            advertised_telemetry,
+            &mut advertisement,
+            &mut scan_data,
+        );
+        let advertiser = match peripheral
+            .advertise(
+                &advertising_params(*fast_adv),
+                Advertisement::ConnectableScannableUndirected {
+                    adv_data: &advertisement[..advertisement_len],
+                    scan_data: &scan_data[..scan_data_len],
+                },
+            )
+            .await
+        {
+            Ok(adv) => {
+                if !*adv_logged {
+                    persistence.on_ble_status(format_args!(
+                        "advertising started adv_len={advertisement_len} scan_len={scan_data_len}"
+                    ));
+                    *adv_logged = true;
+                }
+                adv
+            }
+            Err(err) => {
+                *adv_logged = false;
+                persistence.on_ble_status(format_args!("advertise failed: {err:?}"));
+                Timer::after(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        let pending_conn = if *fast_adv {
+            match select3(
+                advertiser.accept(),
+                wait_telemetry_changed(persistence, advertised_telemetry),
+                Timer::after(ADV_FAST_WINDOW),
+            )
+            .await
+            {
+                Either3::First(Ok(conn)) => conn,
+                Either3::First(Err(err)) => {
+                    *adv_logged = false;
+                    persistence.on_ble_status(format_args!("accept failed: {err:?}"));
+                    Timer::after(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Either3::Second(()) => continue,
+                Either3::Third(()) => {
+                    *fast_adv = false;
+                    continue;
+                }
+            }
+        } else {
+            match select(
+                advertiser.accept(),
+                wait_telemetry_changed(persistence, advertised_telemetry),
+            )
+            .await
+            {
+                Either::First(Ok(conn)) => conn,
+                Either::First(Err(err)) => {
+                    *adv_logged = false;
+                    persistence.on_ble_status(format_args!("accept failed: {err:?}"));
+                    Timer::after(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Either::Second(()) => {
+                    *fast_adv = true;
+                    continue;
+                }
+            }
+        };
+        match pending_conn.with_attribute_server(server) {
+            Ok(connection) => return connection,
+            Err(err) => {
+                *adv_logged = false;
+                persistence.on_ble_status(format_args!("gatt server attach failed: {err:?}"));
+                Timer::after(Duration::from_millis(250)).await;
+            }
+        }
+    }
 }
 
 /// Wait briefly for `HCI_Disconnection_Complete` after a locally-initiated
@@ -1004,6 +982,60 @@ async fn tune_link<C: LinkController>(
     }
 }
 
+/// Abort any active upload/panel rail, flush transfer timings, and initiate
+/// a local disconnect when `initiate_disconnect` is `true`.
+///
+/// Centralizing teardown here guarantees no timeout, notify failure, or
+/// control command (`CMD_POWER_OFF`) can leave a switched panel rail energized
+/// or drop transfer telemetry.
+async fn teardown_session<const FRAME: usize, S: DisplaySink, P: ConfigPersistence>(
+    client: &mut Client<'_, FRAME>,
+    sink: &mut S,
+    persistence: &mut P,
+    timings: &mut TransferTimings,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    initiate_disconnect: bool,
+) {
+    if client.disconnect() {
+        sink.abort().await;
+    }
+    if timings.has_activity() {
+        persistence.on_transfer_timings(timings);
+        timings.reset();
+    }
+    if initiate_disconnect {
+        connection.raw().disconnect();
+    }
+}
+
+/// Send a GATT notification bounded by `deadline`, running [`teardown_session`]
+/// and returning `false` if the notification fails or times out.
+#[allow(clippy::too_many_arguments)]
+async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: ConfigPersistence>(
+    command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    payload: &[u8],
+    deadline: Instant,
+    client: &mut Client<'_, FRAME>,
+    sink: &mut S,
+    persistence: &mut P,
+    timings: &mut TransferTimings,
+) -> bool {
+    if matches!(
+        select(
+            command.notify_raw(connection, payload, false),
+            Timer::at(deadline)
+        )
+        .await,
+        Either::First(Ok(()))
+    ) {
+        true
+    } else {
+        teardown_session(client, sink, persistence, timings, connection, true).await;
+        false
+    }
+}
+
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
 #[allow(clippy::too_many_arguments)]
@@ -1032,14 +1064,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
-            if client.disconnect() {
-                sink.abort().await;
-                if timings.has_activity() {
-                    persistence.on_transfer_timings(&timings);
-                    timings.reset();
-                }
-            }
-            connection.raw().disconnect();
+            teardown_session(
+                &mut client,
+                sink,
+                persistence,
+                &mut timings,
+                connection,
+                true,
+            )
+            .await;
             break;
         }
         let wait_start = Instant::now();
@@ -1067,22 +1100,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     if let Ok(len) = client.encode_idle_sack(&mut sack_buf) {
                         if len > 0 {
                             timings.sacks_tx = timings.sacks_tx.saturating_add(1);
-                            if !matches!(
-                                select(
-                                    command.notify_raw(connection, &sack_buf[..len], false),
-                                    Timer::at(deadline),
-                                )
-                                .await,
-                                Either::First(Ok(()))
-                            ) {
-                                if client.disconnect() {
-                                    sink.abort().await;
-                                    if timings.has_activity() {
-                                        persistence.on_transfer_timings(&timings);
-                                        timings.reset();
-                                    }
-                                }
-                                connection.raw().disconnect();
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                &sack_buf[..len],
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
                                 break;
                             }
                         }
@@ -1090,14 +1119,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     continue;
                 }
                 Either3::Third(()) => {
-                    if client.disconnect() {
-                        sink.abort().await;
-                        if timings.has_activity() {
-                            persistence.on_transfer_timings(&timings);
-                            timings.reset();
-                        }
-                    }
-                    connection.raw().disconnect();
+                    teardown_session(
+                        &mut client,
+                        sink,
+                        persistence,
+                        &mut timings,
+                        connection,
+                        true,
+                    )
+                    .await;
                     break;
                 }
             }
@@ -1112,27 +1142,30 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     event
                 }
                 Either::Second(()) => {
-                    if client.disconnect() {
-                        sink.abort().await;
-                        if timings.has_activity() {
-                            persistence.on_transfer_timings(&timings);
-                            timings.reset();
-                        }
-                    }
-                    connection.raw().disconnect();
+                    teardown_session(
+                        &mut client,
+                        sink,
+                        persistence,
+                        &mut timings,
+                        connection,
+                        true,
+                    )
+                    .await;
                     break;
                 }
             }
         };
         match event {
             GattConnectionEvent::Disconnected { .. } => {
-                if client.disconnect() {
-                    sink.abort().await;
-                    if timings.has_activity() {
-                        persistence.on_transfer_timings(&timings);
-                        timings.reset();
-                    }
-                }
+                teardown_session(
+                    &mut client,
+                    sink,
+                    persistence,
+                    &mut timings,
+                    connection,
+                    false,
+                )
+                .await;
                 break;
             }
             GattConnectionEvent::Gatt {
@@ -1155,10 +1188,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         select(reply.send(), Timer::at(deadline)).await,
                         Either::Second(())
                     ) {
-                        if client.disconnect() {
-                            sink.abort().await;
-                        }
-                        connection.raw().disconnect();
+                        teardown_session(
+                            &mut client,
+                            sink,
+                            persistence,
+                            &mut timings,
+                            connection,
+                            true,
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -1173,18 +1211,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                 Ok(len) => &probe_buf[..len],
                                 Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
                             };
-                            if !matches!(
-                                select(
-                                    command.notify_raw(connection, send_slice, false),
-                                    Timer::at(deadline)
-                                )
-                                .await,
-                                Either::First(Ok(()))
-                            ) {
-                                if client.disconnect() {
-                                    sink.abort().await;
-                                }
-                                connection.raw().disconnect();
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                send_slice,
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
                                 break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -1196,18 +1234,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                 Ok(len) => &probe_buf[..len],
                                 Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
                             };
-                            if !matches!(
-                                select(
-                                    command.notify_raw(connection, send_slice, false),
-                                    Timer::at(deadline)
-                                )
-                                .await,
-                                Either::First(Ok(()))
-                            ) {
-                                if client.disconnect() {
-                                    sink.abort().await;
-                                }
-                                connection.raw().disconnect();
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                send_slice,
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
                                 break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -1237,10 +1275,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                 }
                             }
                             if failed {
-                                if client.disconnect() {
-                                    sink.abort().await;
-                                }
-                                connection.raw().disconnect();
+                                teardown_session(
+                                    &mut client,
+                                    sink,
+                                    persistence,
+                                    &mut timings,
+                                    connection,
+                                    true,
+                                )
+                                .await;
                                 break;
                             }
                             persistence.clear_reboot_flag();
@@ -1279,18 +1322,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                     }
                                 }
                             };
-                            if !matches!(
-                                select(
-                                    command.notify_raw(connection, send_slice, false),
-                                    Timer::at(deadline)
-                                )
-                                .await,
-                                Either::First(Ok(()))
-                            ) {
-                                if client.disconnect() {
-                                    sink.abort().await;
-                                }
-                                connection.raw().disconnect();
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                send_slice,
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
                                 break;
                             }
                             if should_reboot {
@@ -1302,18 +1345,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         }
                         if bytes.len() == 2 && cmd_lo == wire::CMD_READ_MSD {
                             let reply = build_read_msd_reply(persistence.msd_telemetry());
-                            if !matches!(
-                                select(
-                                    command.notify_raw(connection, &reply, false),
-                                    Timer::at(deadline),
-                                )
-                                .await,
-                                Either::First(Ok(()))
-                            ) {
-                                if client.disconnect() {
-                                    sink.abort().await;
-                                }
-                                connection.raw().disconnect();
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                &reply,
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
                                 break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -1333,7 +1376,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             .await;
                             if accepted {
                                 Timer::after(REBOOT_FLUSH_DELAY).await;
-                                connection.raw().disconnect();
+                                teardown_session(
+                                    &mut client,
+                                    sink,
+                                    persistence,
+                                    &mut timings,
+                                    connection,
+                                    true,
+                                )
+                                .await;
                                 break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -1719,23 +1770,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 }
                 if has_command
                     && response_len > 0
-                    && !matches!(
-                        select(
-                            command.notify_raw(connection, &response[..response_len], false),
-                            Timer::at(deadline)
-                        )
-                        .await,
-                        Either::First(Ok(()))
+                    && !notify_or_teardown(
+                        command,
+                        connection,
+                        &response[..response_len],
+                        deadline,
+                        &mut client,
+                        sink,
+                        persistence,
+                        &mut timings,
                     )
+                    .await
                 {
-                    if client.disconnect() {
-                        sink.abort().await;
-                        if timings.has_activity() {
-                            persistence.on_transfer_timings(&timings);
-                            timings.reset();
-                        }
-                    }
-                    connection.raw().disconnect();
                     break;
                 }
                 if let Some((bf_display, bf_rect)) = deferred_begin_frame {
@@ -1778,18 +1824,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
                         monitor.record_activity(false);
-                        let refresh =
-                            command.notify_raw(connection, refresh_reply.response(), false);
-                        if !matches!(
-                            select(refresh, Timer::at(deadline)).await,
-                            Either::First(Ok(()))
-                        ) {
-                            if client.disconnect() {
-                                sink.abort().await;
-                            }
-                            persistence.on_transfer_timings(&timings);
-                            timings.reset();
-                            connection.raw().disconnect();
+                        if !notify_or_teardown(
+                            command,
+                            connection,
+                            refresh_reply.response(),
+                            deadline,
+                            &mut client,
+                            sink,
+                            persistence,
+                            &mut timings,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -1804,10 +1850,15 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         select(reply.send(), Timer::at(deadline)).await,
                         Either::Second(())
                     ) {
-                        if client.disconnect() {
-                            sink.abort().await;
-                        }
-                        connection.raw().disconnect();
+                        teardown_session(
+                            &mut client,
+                            sink,
+                            persistence,
+                            &mut timings,
+                            connection,
+                            true,
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -1824,6 +1875,18 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
             _ => {}
         }
     }
+    // Safety net: even if a future branch exits via a bare `break`, always
+    // abort any active upload/panel rail and flush timings before returning
+    // to `drain_disconnect`. Idempotent when `teardown_session` already ran.
+    teardown_session(
+        &mut client,
+        sink,
+        persistence,
+        &mut timings,
+        connection,
+        false,
+    )
+    .await;
 }
 
 /// Transport-independent connection boundary. The generation is captured when
