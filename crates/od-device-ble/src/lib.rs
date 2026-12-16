@@ -666,8 +666,10 @@ async fn run_with_sink_impl<
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
         let mut fast_adv = true;
         let mut adv_logged = false;
+        let mut ready = ReadyToAdvertise::initial();
         loop {
-            let connection = accept_next_connection(
+            let (connection, active) = accept_next_connection(
+                ready,
                 &mut peripheral,
                 &server,
                 config.name,
@@ -691,7 +693,7 @@ async fn run_with_sink_impl<
                 chunk_buf,
             )
             .await;
-            drain_disconnect(&connection).await;
+            ready = drain_disconnect(connection, active).await;
             persistence.on_ble_connected(false);
             fast_adv = true;
         }
@@ -753,8 +755,10 @@ async fn run_with_sink_tuned<
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
         let mut fast_adv = true;
         let mut adv_logged = false;
+        let mut ready = ReadyToAdvertise::initial();
         loop {
-            let connection = accept_next_connection(
+            let (connection, active) = accept_next_connection(
+                ready,
                 &mut peripheral,
                 &server,
                 config.name,
@@ -781,7 +785,7 @@ async fn run_with_sink_tuned<
                 tune_link(connection.raw(), &stack, &monitor),
             )
             .await;
-            drain_disconnect(&connection).await;
+            ready = drain_disconnect(connection, active).await;
             persistence.on_ble_connected(false);
             fast_adv = true;
         }
@@ -789,17 +793,37 @@ async fn run_with_sink_tuned<
     .await;
 }
 
+/// Zero-sized typestate proof that no prior peripheral connection is still
+/// tearing down in the HCI controller. Consumed by [`accept_next_connection`]
+/// and only minted back by [`drain_disconnect`], making it a compile-time
+/// error to re-advertise without draining the previous connection first.
+struct ReadyToAdvertise(());
+
+impl ReadyToAdvertise {
+    const fn initial() -> Self {
+        Self(())
+    }
+}
+
+/// Zero-sized typestate token proving a connection is active and must be
+/// passed to [`drain_disconnect`] to recover [`ReadyToAdvertise`].
+struct ActiveConnection(());
+
 /// Shared advertising and connection-acceptance state machine used by both
 /// untuned and tuned peripheral loops so telemetry updates, fast/idle backoff,
 /// error logging, and attribute-server setup stay consistent everywhere.
 async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: ConfigPersistence>(
+    _ready: ReadyToAdvertise,
     peripheral: &mut Peripheral<'stack, C, DefaultPacketPool>,
     server: &'server Server<'values>,
     name: &str,
     persistence: &mut P,
     fast_adv: &mut bool,
     adv_logged: &mut bool,
-) -> GattConnection<'stack, 'server, DefaultPacketPool> {
+) -> (
+    GattConnection<'stack, 'server, DefaultPacketPool>,
+    ActiveConnection,
+) {
     loop {
         let advertised_telemetry = persistence.msd_telemetry();
         let mut advertisement = [0; 31];
@@ -878,7 +902,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
             }
         };
         match pending_conn.with_attribute_server(server) {
-            Ok(connection) => return connection,
+            Ok(connection) => return (connection, ActiveConnection(())),
             Err(err) => {
                 *adv_logged = false;
                 persistence.on_ble_status(format_args!("gatt server attach failed: {err:?}"));
@@ -888,26 +912,29 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     }
 }
 
-/// Wait briefly for `HCI_Disconnection_Complete` after a locally-initiated
-/// `disconnect()` so single-connection controllers (e.g. Nordic SDC with
-/// `peripheral_count(1)`) free the connection slot before re-advertising.
+/// Consume an active [`GattConnection`] and wait briefly for
+/// `HCI_Disconnection_Complete` after a locally-initiated `disconnect()` so
+/// single-connection controllers (e.g. Nordic SDC with `peripheral_count(1)`)
+/// free the connection slot before returning [`ReadyToAdvertise`].
 async fn drain_disconnect<'stack, 'server>(
-    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
-) {
-    if !connection.raw().is_connected() {
-        return;
-    }
-    let _ = with_timeout(Duration::from_secs(2), async {
-        while connection.raw().is_connected() {
-            if matches!(
-                connection.next().await,
-                GattConnectionEvent::Disconnected { .. }
-            ) {
-                break;
+    connection: GattConnection<'stack, 'server, DefaultPacketPool>,
+    _active: ActiveConnection,
+) -> ReadyToAdvertise {
+    if connection.raw().is_connected() {
+        let _ = with_timeout(Duration::from_secs(2), async {
+            while connection.raw().is_connected() {
+                if matches!(
+                    connection.next().await,
+                    GattConnectionEvent::Disconnected { .. }
+                ) {
+                    break;
+                }
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
+    drop(connection);
+    ReadyToAdvertise(())
 }
 
 async fn tune_link<C: LinkController>(
