@@ -1,23 +1,31 @@
-//! Allocation-free, zero-float demoscene boot screen renderer for any [`DisplaySink`].
+//! Allocation-free, zero-float op-art demoscene boot screen renderer for any [`DisplaySink`].
 //!
-//! Streams scanline-by-scanline into a tiny stack row buffer (no framebuffer in RAM)
-//! and renders:
-//! - A retro demoscene top banner with Bayer-dithered raster bars and `OPENDISPLAY` title
-//! - A synthwave perspective horizon grid + dithered sun + animated sine-wave ticker
-//! - A crisp high-contrast pairing & telemetry card (BLE name, MAC address, service UUID
-//!   `0x2446`, board/target/firmware, battery voltage, temperature, USB/charging state)
+//! Streams scanline-by-scanline into a tiny stack row buffer (zero heap, zero per-pixel
+//! divisions) and combines four classic optical illusions tuned for e-paper — looking sharp
+//! both during full-refresh flashes (including Spectra 6 color sweeps) and at rest:
+//! - **Exact-Euclidean Moiré interference super-waves** across the full canvas (incremental
+//!   integer `RingStepper` with zero per-pixel square roots or divisions)
+//! - **Vasarely 3D bulging checkerboard sphere** that pops concave↔convex during full-refresh
+//!   flashes and rolls smoothly across non-blinking partial frames
+//! - **Café Wall tilted-mortar trim** along the top `OPENDISPLAY` banner and bottom wave ticker
+//! - **Ouchi static floating-disk medallion** tucked inside the floating drop-shadow pairing
+//!   card so the display still subtly shimmers after the MCU goes to sleep
 //!
-//! On 1bpp displays with `supports_partial == true`, renders a crisp `RefreshMode::Full`
-//! baseline followed by `animate_frames` non-blinking 2-plane differential partial frames
-//! where the perspective grid, sun scanlines, and sine-wave ticker animate smoothly.
+//! Supports native color packing for `Mono`, `Bwr`, `Bwy`, `Bwry`, `Bwgbry` (Spectra 6),
+//! `SevenColor`, `Gray4`, and `Gray16`. On 1bpp displays with `supports_partial == true` and
+//! `animate_frames > 0`, Frame 0 flashes the full-bleed op-art canvas + giant centered 3D
+//! sphere, then non-blinking 2-plane partial frames roll the sphere aside, sweep the Moiré
+//! waves, and materialize the floating drop-shadow OpenDisplay pairing card.
 
 use core::fmt::Write as _;
 use od_proto::generated::wire_constants as wire;
 
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
-/// Maximum supported row buffer in bytes (covers up to 2048 px at 1bpp or 512 px at 4bpp).
-const MAX_ROW_BYTES: usize = 256;
+/// Maximum supported panel width in pixels for the scanline renderer.
+const MAX_WIDTH: usize = 1024;
+/// Maximum supported packed row buffer in bytes (up to 1024 px at 4bpp or 4096 px at 1bpp).
+const MAX_ROW_BYTES: usize = 512;
 
 /// Device identity and telemetry rendered on the boot screen.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +43,41 @@ pub struct BootScreenInfo<'a> {
     /// Number of non-blinking partial animation frames after the initial full frame.
     /// Ignored on panels without `supports_partial` or non-mono color schemes.
     pub animate_frames: u8,
+}
+
+/// Semantic pixel color emitted by the scanline renderer before scheme-specific packing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Color {
+    White = 0,
+    Black = 1,
+    Red = 2,
+    Yellow = 3,
+    Blue = 4,
+    Green = 5,
+    Gray = 6,
+}
+
+/// Color capability tier used to pick the most vivid op-art palette for the panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteTier {
+    Mono,
+    Bwr,
+    Bwy,
+    Bwry,
+    Spectra6,
+}
+
+impl PaletteTier {
+    const fn from_scheme(scheme: Option<wire::ColorScheme>) -> Self {
+        match scheme {
+            Some(wire::ColorScheme::Bwr) => Self::Bwr,
+            Some(wire::ColorScheme::Bwy) => Self::Bwy,
+            Some(wire::ColorScheme::Bwry) => Self::Bwry,
+            Some(wire::ColorScheme::Bwgbry | wire::ColorScheme::SevenColor) => Self::Spectra6,
+            _ => Self::Mono,
+        }
+    }
 }
 
 /// Fixed-capacity stack string buffer (`no_std`, zero heap).
@@ -66,11 +109,23 @@ impl<const N: usize> core::fmt::Write for LineBuf<N> {
     }
 }
 
-/// 64-entry quarter/full integer sine table (`sin(i * 2π / 64) * 64`, range `-64..=64`).
+/// 64-entry full integer sine table (`sin(i * 2π / 64) * 64`, range `-64..=64`).
 const SIN64: [i8; 64] = [
     0, 6, 12, 19, 24, 30, 36, 41, 45, 49, 53, 56, 59, 61, 63, 64, 64, 64, 63, 61, 59, 56, 53, 49,
     45, 41, 36, 30, 24, 19, 12, 6, 0, -6, -12, -19, -24, -30, -36, -41, -45, -49, -53, -56, -59,
     -61, -63, -64, -64, -64, -63, -61, -59, -56, -53, -49, -45, -41, -36, -30, -24, -19, -12, -6,
+];
+
+/// 64-entry Vasarely 3D globe radial warp LUT (Q8 fixed-point, `t = idx / 63`).
+///
+/// Maps normalized sphere radius `0..=1` to a radial coordinate multiplier (`192..=448`):
+/// `< 256` magnifies center checkerboard tiles so they bulge toward the viewer, while
+/// `> 256` compresses limb tiles smoothly around the spherical curvature.
+const SPHERE_WARP: [u16; 64] = [
+    192, 192, 192, 192, 192, 192, 193, 193, 193, 194, 194, 194, 195, 195, 196, 196, 197, 198, 198,
+    199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 210, 211, 212, 214, 216, 217, 219, 221, 223,
+    225, 227, 229, 232, 234, 237, 240, 243, 246, 250, 253, 257, 262, 266, 271, 276, 282, 289, 296,
+    304, 313, 324, 337, 354, 378, 448,
 ];
 
 /// 4×4 Bayer ordered dithering threshold matrix (`0..16`).
@@ -266,33 +321,64 @@ const fn isqrt_u32(n: u32) -> u32 {
     x
 }
 
-#[inline]
-fn set_black(row: &mut [u8], x: u16) {
-    let idx = usize::from(x >> 3);
-    if idx < row.len() {
-        row[idx] &= !(0x80u8 >> (x & 7));
+/// Exact incremental Euclidean distance stepper along a horizontal scanline.
+///
+/// Computes `floor(sqrt((x - cx)^2 + dy^2))` for consecutive `x = 0, 1, 2, ...` with
+/// zero per-pixel square roots or divisions (since `r` changes by at most ±1 per pixel).
+struct RingStepper {
+    dx: i32,
+    d2: u32,
+    r: u32,
+    r2: u32,
+    r_next2: u32,
+}
+
+impl RingStepper {
+    fn new(cx: i32, dy: i32) -> Self {
+        let dx = -cx;
+        let d2 = (dx * dx + dy * dy) as u32;
+        let r = isqrt_u32(d2);
+        let r2 = r * r;
+        let r_next2 = (r + 1) * (r + 1);
+        Self {
+            dx,
+            d2,
+            r,
+            r2,
+            r_next2,
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self) -> (i32, u32) {
+        let cur_dx = self.dx;
+        let cur_r = self.r;
+        let delta = 2 * self.dx + 1;
+        self.dx += 1;
+        self.d2 = self.d2.wrapping_add(delta as u32);
+        if self.d2 < self.r2 {
+            self.r -= 1;
+            self.r_next2 = self.r2;
+            self.r2 = self.r * self.r;
+        } else if self.d2 >= self.r_next2 {
+            self.r += 1;
+            self.r2 = self.r_next2;
+            self.r_next2 = (self.r + 1) * (self.r + 1);
+        }
+        (cur_dx, cur_r)
     }
 }
 
-#[inline]
-fn set_white(row: &mut [u8], x: u16) {
-    let idx = usize::from(x >> 3);
-    if idx < row.len() {
-        row[idx] |= 0x80u8 >> (x & 7);
-    }
-}
-
-/// Stamp a single text string onto `row` for scanline `y` (character-oriented, zero division per pixel).
+/// Stamp a single text string onto `px` for scanline `y` (character-oriented, zero per-pixel division).
 #[allow(clippy::too_many_arguments)]
 fn draw_text_row(
-    row: &mut [u8],
-    w: u16,
+    px: &mut [Color],
     text: &str,
     y: u16,
     origin_x: u16,
     origin_y: u16,
     scale: u16,
-    black_ink: bool,
+    ink: Color,
 ) {
     if scale == 0 || y < origin_y {
         return;
@@ -301,10 +387,12 @@ fn draw_text_row(
     if dy >= 7 {
         return;
     }
-    let mut cx = origin_x;
-    let advance = 6 * scale;
+    let limit = px.len();
+    let mut cx = usize::from(origin_x);
+    let advance = usize::from(6 * scale);
+    let s_usize = usize::from(scale);
     for &ch in text.as_bytes() {
-        if cx >= w {
+        if cx >= limit {
             break;
         }
         let idx = if (0x20..=0x7E).contains(&ch) {
@@ -315,16 +403,10 @@ fn draw_text_row(
         let glyph = FONT5X7[idx];
         for (col, &bits) in glyph.iter().enumerate() {
             if ((bits >> dy) & 1) != 0 {
-                let px0 = cx + (col as u16) * scale;
-                for s in 0..scale {
-                    let px = px0 + s;
-                    if px < w {
-                        if black_ink {
-                            set_black(row, px);
-                        } else {
-                            set_white(row, px);
-                        }
-                    }
+                let x0 = cx + col * s_usize;
+                let x1 = (x0 + s_usize).min(limit);
+                if x0 < x1 {
+                    px[x0..x1].fill(ink);
                 }
             }
         }
@@ -332,11 +414,10 @@ fn draw_text_row(
     }
 }
 
-/// Stamp a sine-wave demoscene ticker onto `row` for scanline `y` (character-oriented).
+/// Stamp a sine-wave demoscene ticker onto `px` for scanline `y`.
 #[allow(clippy::too_many_arguments)]
 fn draw_wave_text_row(
-    row: &mut [u8],
-    w: u16,
+    px: &mut [Color],
     text: &str,
     y: u16,
     origin_x: u16,
@@ -344,17 +425,20 @@ fn draw_wave_text_row(
     scale: u16,
     amp: i16,
     phase: u8,
+    tier: PaletteTier,
 ) {
     if scale == 0 {
         return;
     }
-    let mut cx = origin_x;
-    let advance = 6 * scale;
+    let limit = px.len();
+    let mut cx = usize::from(origin_x);
+    let advance = usize::from(6 * scale);
+    let s_usize = usize::from(scale);
     for (char_idx, &ch) in text.as_bytes().iter().enumerate() {
-        if cx >= w {
+        if cx >= limit {
             break;
         }
-        let angle = (char_idx * 4 + usize::from(phase) * 10) & 63;
+        let angle = (char_idx * 4 + usize::from(phase) * 11) & 63;
         let offset = (i16::from(SIN64[angle]) * amp) / 64;
         let rel_y = i32::from(y) - (i32::from(base_y) + i32::from(offset));
         if rel_y >= 0 {
@@ -365,15 +449,29 @@ fn draw_wave_text_row(
                 } else {
                     usize::from(b'?' - 0x20)
                 };
+                let ink = match tier {
+                    PaletteTier::Spectra6 => match (char_idx + usize::from(phase)) % 4 {
+                        0 => Color::Black,
+                        1 => Color::Blue,
+                        2 => Color::Red,
+                        _ => Color::Green,
+                    },
+                    PaletteTier::Bwr => {
+                        if (char_idx & 3) == 0 {
+                            Color::Red
+                        } else {
+                            Color::Black
+                        }
+                    }
+                    _ => Color::Black,
+                };
                 let glyph = FONT5X7[idx];
                 for (col, &bits) in glyph.iter().enumerate() {
                     if ((bits >> dy) & 1) != 0 {
-                        let px0 = cx + (col as u16) * scale;
-                        for s in 0..scale {
-                            let px = px0 + s;
-                            if px < w {
-                                set_black(row, px);
-                            }
+                        let x0 = cx + col * s_usize;
+                        let x1 = (x0 + s_usize).min(limit);
+                        if x0 < x1 {
+                            px[x0..x1].fill(ink);
                         }
                     }
                 }
@@ -383,32 +481,176 @@ fn draw_wave_text_row(
     }
 }
 
-/// Fill horizontal pixel span `[x0, x1]` (inclusive) with black ink.
-fn fill_black_span(row: &mut [u8], x0: u16, x1: u16) {
-    if x0 > x1 {
+/// Render a Café Wall optical-illusion horizontal trim row (`local_y in 0..trim_h`).
+///
+/// Alternating offset dark/light bricks separated by a 1 px gray mortar line create a
+/// strong static illusion that perfectly parallel horizontal lines slope sharply.
+fn draw_cafe_wall_row(px: &mut [Color], local_y: u16, phase: u8, tier: PaletteTier) {
+    // Two 6 px brick courses with a 1 px mortar line at local_y == 0, 6, 12.
+    if local_y == 0 || local_y == 6 || local_y == 12 {
+        px.fill(Color::Gray);
         return;
     }
-    let mut x = x0;
-    while x <= x1 && (x & 7) != 0 {
-        set_black(row, x);
-        x += 1;
-    }
-    let b0 = usize::from(x >> 3);
-    let b1 = usize::from((x1 + 1) >> 3).min(row.len());
-    if b0 < b1 {
-        row[b0..b1].fill(0x00);
-        x = (b1 as u16) << 3;
-    }
-    while x <= x1 {
-        set_black(row, x);
-        x += 1;
+    let course = if local_y < 6 { 0usize } else { 1usize };
+    let shift = course * 9 + usize::from(phase) * 5;
+    let brick_w = 24usize;
+    for (x, slot) in px.iter_mut().enumerate() {
+        let cell = (x + shift) / brick_w;
+        *slot = if (cell & 1) == 0 {
+            match tier {
+                PaletteTier::Spectra6 => {
+                    if course == 0 {
+                        Color::Blue
+                    } else {
+                        Color::Red
+                    }
+                }
+                PaletteTier::Bwr => {
+                    if course == 0 {
+                        Color::Black
+                    } else {
+                        Color::Red
+                    }
+                }
+                PaletteTier::Bwy => {
+                    if course == 0 {
+                        Color::Black
+                    } else {
+                        Color::Yellow
+                    }
+                }
+                PaletteTier::Bwry => {
+                    if course == 0 {
+                        Color::Red
+                    } else {
+                        Color::Black
+                    }
+                }
+                PaletteTier::Mono => Color::Black,
+            }
+        } else {
+            match tier {
+                PaletteTier::Spectra6 if course == 1 && (cell & 2) == 0 => Color::Yellow,
+                _ => Color::White,
+            }
+        };
     }
 }
 
-/// Fast row-oriented scanline renderer (zero division in inner pixel loops).
-fn render_row(row: &mut [u8], y: u16, w: u16, h: u16, lines: &FormattedLines, phase: u8) {
-    let row_bytes = usize::from(w).div_ceil(8).min(row.len());
+/// Choose semantic color for a Moiré interference background pixel.
+#[inline(always)]
+fn moire_color(r_a: u32, r_b: u32, tier: PaletteTier) -> Color {
+    let parity = ((r_a >> 3) ^ (r_b >> 3)) & 1;
+    if parity == 0 {
+        return Color::White;
+    }
+    match tier {
+        PaletteTier::Mono => Color::Black,
+        PaletteTier::Bwr => {
+            if (((r_a + r_b) >> 5) & 1) == 0 {
+                Color::Black
+            } else {
+                Color::Red
+            }
+        }
+        PaletteTier::Bwy => {
+            if (((r_a + r_b) >> 5) & 1) == 0 {
+                Color::Black
+            } else {
+                Color::Yellow
+            }
+        }
+        PaletteTier::Bwry => match ((r_a + r_b) >> 5) % 3 {
+            0 => Color::Black,
+            1 => Color::Red,
+            _ => Color::Yellow,
+        },
+        PaletteTier::Spectra6 => match ((r_a + r_b) >> 5) % 5 {
+            0 => Color::Blue,
+            1 => Color::Red,
+            2 => Color::Green,
+            3 => Color::Yellow,
+            _ => Color::Black,
+        },
+    }
+}
+
+/// Choose semantic color for a Vasarely 3D bulging checkerboard sphere pixel.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sphere_color(
+    u: i32,
+    v: i32,
+    dx: i32,
+    dy: i32,
+    r: u32,
+    radius: u32,
+    bayer: u8,
+    tier: PaletteTier,
+) -> Color {
+    if r + 3 >= radius {
+        return Color::Black;
+    }
+    let tu = u >> 4;
+    let tv = v >> 4;
+    let checker = ((tu ^ tv) & 1) != 0;
+    // Lower-right limb shadow gives unmistakable 3D volume even in 1bpp.
+    let shadow_dot = dx + dy;
+    let rim_shadow = r * 4 > radius * 3 && shadow_dot > (radius as i32 / 3);
+    if rim_shadow && bayer < 6 {
+        return Color::Black;
+    }
+    if !checker {
+        return Color::White;
+    }
+    match tier {
+        PaletteTier::Mono => Color::Black,
+        PaletteTier::Bwr => {
+            if ((tu + tv) & 2) == 0 {
+                Color::Black
+            } else {
+                Color::Red
+            }
+        }
+        PaletteTier::Bwy => {
+            if ((tu + tv) & 2) == 0 {
+                Color::Black
+            } else {
+                Color::Yellow
+            }
+        }
+        PaletteTier::Bwry => match (tu.wrapping_add(tv) & 3) as u8 {
+            0 => Color::Black,
+            1 => Color::Red,
+            2 => Color::Yellow,
+            _ => Color::Black,
+        },
+        PaletteTier::Spectra6 => match (tu.wrapping_mul(3).wrapping_add(tv).rem_euclid(5)) as u8 {
+            0 => Color::Red,
+            1 => Color::Blue,
+            2 => Color::Yellow,
+            3 => Color::Green,
+            _ => Color::Black,
+        },
+    }
+}
+
+/// Render a single semantic scanline (`px[..w]`) of the op-art demoscene boot screen.
+#[allow(clippy::too_many_arguments)]
+fn render_semantic_row(
+    px: &mut [Color],
+    y: u16,
+    w: u16,
+    h: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+    tier: PaletteTier,
+) {
+    let w_usize = usize::from(w).min(px.len());
+    let row = &mut px[..w_usize];
     let bayer_row = BAYER4[usize::from(y & 3)];
+
     let title_scale: u16 = if w >= 600 {
         4
     } else if w >= 360 {
@@ -417,236 +659,504 @@ fn render_row(row: &mut [u8], y: u16, w: u16, h: u16, lines: &FormattedLines, ph
         1
     };
     let sub_scale: u16 = if w >= 600 { 2 } else { 1 };
-    let banner_h = (title_scale * 7 + 24).min(h / 4).max(28);
-    let ticker_h = (sub_scale * 7 + 26).min(h / 5).max(24);
+    let trim_h: u16 = 13;
+    let banner_core = (title_scale * 7 + 16).min(h / 5).max(20);
+    let banner_h = banner_core + trim_h;
+    let ticker_core = (sub_scale * 7 + 18).min(h / 6).max(20);
+    let ticker_h = ticker_core + trim_h;
     let ticker_top = h.saturating_sub(ticker_h);
 
-    // 1. Top demoscene raster-bar banner.
+    // 1. Top banner + Café Wall optical-illusion trim.
     if y < banner_h {
-        if y + 8 >= banner_h {
-            row[..row_bytes].fill(0xFF);
-            let dist = banner_h - y;
-            let level = ((dist * 2 + u16::from((phase * 3) & 7)) & 15) as u8;
-            let mut pat = 0xFFu8;
-            for bit in 0..8u8 {
-                if level >= bayer_row[usize::from(bit & 3)] {
-                    pat &= !(0x80u8 >> bit);
-                }
-            }
-            row[..row_bytes].fill(pat);
-        } else {
-            row[..row_bytes].fill(0x00);
+        if y >= banner_core {
+            draw_cafe_wall_row(row, y - banner_core, phase, tier);
+            return;
         }
+        row.fill(Color::Black);
         let title = "OPENDISPLAY";
         let tw = text_width(title, title_scale);
         let tx = 20u16.min(w.saturating_sub(tw) / 2);
-        let ty = banner_h.saturating_sub(title_scale * 7) / 2;
-        draw_text_row(row, w, title, y, tx, ty, title_scale, false);
+        let ty = banner_core.saturating_sub(title_scale * 7) / 2;
+        draw_text_row(row, title, y, tx, ty, title_scale, Color::White);
+
         let sub = lines.header_sub.as_str();
         let sw = text_width(sub, sub_scale);
         if w > tx + tw + sw + 32 {
             let sx = w - sw - 20;
-            let sy = banner_h.saturating_sub(sub_scale * 7) / 2;
-            draw_text_row(row, w, sub, y, sx, sy, sub_scale, false);
+            let sy = banner_core.saturating_sub(sub_scale * 7) / 2;
+            let sub_ink = match tier {
+                PaletteTier::Spectra6 | PaletteTier::Bwy | PaletteTier::Bwry => Color::Yellow,
+                PaletteTier::Bwr => Color::Red,
+                PaletteTier::Mono => Color::White,
+            };
+            draw_text_row(row, sub, y, sx, sy, sub_scale, sub_ink);
         }
         return;
     }
 
-    row[..row_bytes].fill(0xFF);
-
-    // 2. Bottom animated sine-wave demoscene ticker.
+    // 2. Bottom Café Wall trim + animated sine-wave demoscene ticker.
     if y >= ticker_top {
-        if y == ticker_top || y == ticker_top + 2 {
-            row[..row_bytes].fill(0x00);
+        let local_y = y - ticker_top;
+        if local_y < trim_h {
+            draw_cafe_wall_row(row, local_y, phase.wrapping_add(1), tier);
             return;
         }
-        let ticker = "*** RODIE PURE RUST // DEMOSCENE BOOT ***";
+        row.fill(Color::White);
+        let ticker = "*** RODIE PURE RUST // OP-ART DEMOSCENE ***";
         let tw = text_width(ticker, sub_scale);
         let tx = w.saturating_sub(tw) / 2;
-        let base_y = ticker_top + ticker_h.saturating_sub(sub_scale * 7) / 2;
-        let amp: i16 = if ticker_h >= 36 { 7 } else { 3 };
-        draw_wave_text_row(row, w, ticker, y, tx, base_y, sub_scale, amp, phase);
+        let base_y = ticker_top + trim_h + ticker_core.saturating_sub(sub_scale * 7) / 2;
+        let amp: i16 = if ticker_core >= 30 { 6 } else { 3 };
+        draw_wave_text_row(row, ticker, y, tx, base_y, sub_scale, amp, phase, tier);
         return;
     }
 
-    // 3. Middle canvas: left = synthwave scene, right = pairing card.
+    // 3. Full-bleed op-art canvas: Moiré interference super-waves + Vasarely 3D bulging sphere.
     let mid_top = banner_h;
     let mid_h = ticker_top.saturating_sub(mid_top);
-    let split_x = if w >= 560 { (w * 42) / 100 } else { 0 };
+    let wide = w >= 560;
+    let split_x = if wide { (w * 42) / 100 } else { 0 };
 
-    if split_x > 0 {
-        let horizon_y = mid_top + (mid_h * 56) / 100;
-        let cx = split_x / 2;
-        if y < horizon_y {
-            // Subtle dithered sky gradient at top 40 px.
-            let sky_rel = y.saturating_sub(mid_top);
-            if sky_rel < 40 {
-                let shade = ((40 - sky_rel) / 10) as u8;
-                let mut pat = 0xFFu8;
-                for bit in 0..8u8 {
-                    if shade > bayer_row[usize::from(bit & 3)] {
-                        pat &= !(0x80u8 >> bit);
-                    }
-                }
-                let b_end = usize::from(split_x >> 3).min(row_bytes);
-                row[..b_end].fill(pat);
-            }
-            // Sparse deterministic starfield (evaluated on 1-in-4 rows).
-            if (y & 3) == 1 {
-                let sy = u32::from(y).wrapping_mul(668_265_263);
-                for x in (0..split_x).step_by(4) {
-                    let hval = u32::from(x).wrapping_mul(374_761_393).wrapping_add(sy)
-                        ^ (u32::from(x) >> 3);
-                    if (hval & 0x3F) == 0 {
-                        set_black(row, x);
-                    }
-                }
-            }
-            // Bayer-dithered synthwave sun with animated horizontal scanline cutouts.
-            let sun_cy = i32::from(horizon_y) - i32::from(mid_h / 10);
-            let dy = i32::from(y) - sun_cy;
-            let r = i32::from((split_x.min(mid_h) * 32) / 100).max(20);
-            if dy.abs() <= r {
-                let from_top = (dy + r).max(0);
-                let cut_zone = from_top > r;
-                let stripe = ((from_top + i32::from(phase) * 3) / 6) & 1;
-                if !(cut_zone && stripe == 0) {
-                    let half_w = isqrt_u32((r * r - dy * dy) as u32) as u16;
-                    let x0 = cx.saturating_sub(half_w);
-                    let x1 = cx.saturating_add(half_w).min(split_x.saturating_sub(1));
-                    let shade = ((from_top * 14) / (2 * r).max(1)).clamp(2, 15) as u8;
-                    for x in x0..=x1 {
-                        if shade > bayer_row[usize::from(x & 3)] {
-                            set_black(row, x);
-                        } else {
-                            set_white(row, x);
-                        }
-                    }
-                }
-            }
+    // Sphere glides from dead-center (Frame 0 flash hero) into the left art zone as the card arrives.
+    let (sphere_cx, sphere_cy, sphere_r): (i32, i32, u32) = if !show_card {
+        let cx = if phase == 0 {
+            i32::from(w / 2)
         } else {
-            // Ground: animated 3D perspective synthwave grid (zero per-pixel division!).
-            let gy = u32::from(y - horizon_y) + 1;
-            let depth = 512 / (gy + 6) + u32::from(phase) * 3;
-            if gy <= 2 || (depth % 10) == 0 {
-                fill_black_span(row, 0, split_x.saturating_sub(1));
-            } else {
-                // Radiating perspective rays: dx = k * (gy + 12) / 2 for k = 0, 1, 2, ...
-                let step_2 = gy + 12;
-                let mut k = 0u32;
-                loop {
-                    let dx = (k * step_2) / 2;
-                    if dx > u32::from(cx) {
-                        break;
-                    }
-                    let d = dx as u16;
-                    if cx >= d {
-                        set_black(row, cx - d);
-                    }
-                    if cx + d < split_x {
-                        set_black(row, cx + d);
-                    }
-                    k += 1;
-                }
+            i32::from((w * 34) / 100)
+        };
+        let cy = i32::from(mid_top + mid_h / 2);
+        let r = u32::from((w.min(mid_h) * 44) / 100).max(24);
+        (cx, cy, r)
+    } else if wide {
+        let cx = i32::from(split_x / 2);
+        let cy = i32::from(mid_top + mid_h / 2);
+        let r = u32::from((split_x.min(mid_h) * 42) / 100).max(24);
+        (cx, cy, r)
+    } else {
+        let cx = i32::from(w / 2);
+        let cy = i32::from(mid_top + mid_h / 3);
+        let r = u32::from((w.min(mid_h) * 30) / 100).max(20);
+        (cx, cy, r)
+    };
+
+    // Second Moiré ring center orbits around the sphere center across phases for sweeping super-waves.
+    let (off_bx, off_by): (i32, i32) = match phase % 3 {
+        0 => (46, -28),
+        1 => (22, 38),
+        _ => (-38, 24),
+    };
+    let moire_bx = sphere_cx + off_bx;
+    let moire_by = sphere_cy + off_by;
+
+    let dy_a = i32::from(y) - sphere_cy;
+    let dy_b = i32::from(y) - moire_by;
+    let mut step_a = RingStepper::new(sphere_cx, dy_a);
+    let mut step_b = RingStepper::new(moire_bx, dy_b);
+
+    // Precompute fixed-point inverse radius once per scanline (zero division in pixel loop!).
+    let inv_r_q16 = (63u32 << 16) / sphere_r.max(1);
+    let roll_x = i32::from(phase) * 9;
+    let roll_y = i32::from(phase) * 5;
+
+    for (x, slot) in row.iter_mut().enumerate() {
+        let (dx_a, r_a) = step_a.step();
+        let (_, r_b) = step_b.step();
+        if r_a < sphere_r {
+            let idx = (((r_a * inv_r_q16) >> 16) as usize).min(63);
+            let warp = i32::from(SPHERE_WARP[idx]);
+            let u = ((dx_a * warp) >> 8) + roll_x;
+            let v = ((dy_a * warp) >> 8) + roll_y;
+            *slot = sphere_color(u, v, dx_a, dy_a, r_a, sphere_r, bayer_row[x & 3], tier);
+        } else {
+            *slot = moire_color(r_a, r_b, tier);
+        }
+    }
+
+    if !show_card {
+        return;
+    }
+
+    // 4. Floating drop-shadow OpenDisplay pairing & telemetry card.
+    let pad: u16 = if wide { 18 } else { 10 };
+    let card_x0 = if wide { split_x + pad / 2 } else { pad };
+    let card_y0 = mid_top + pad;
+    let card_x1 = w.saturating_sub(pad + 6);
+    let card_y1 = ticker_top.saturating_sub(pad + 6);
+    if card_x0 >= card_x1 || card_y0 >= card_y1 {
+        return;
+    }
+
+    // Soft 8 px Bayer-dithered drop shadow beneath/right of the floating card.
+    let shadow_off: u16 = 8;
+    let sh_x0 = card_x0 + shadow_off;
+    let sh_y0 = card_y0 + shadow_off;
+    let sh_x1 = (card_x1 + shadow_off).min(w.saturating_sub(1));
+    let sh_y1 = (card_y1 + shadow_off).min(ticker_top.saturating_sub(1));
+    if y >= sh_y0 && y <= sh_y1 {
+        let x_start = if y > card_y1 {
+            usize::from(sh_x0)
+        } else {
+            usize::from(card_x1 + 1)
+        };
+        let x_end = usize::from(sh_x1).min(w_usize.saturating_sub(1));
+        for x in x_start..=x_end {
+            if bayer_row[x & 3] < 10 {
+                row[x] = Color::Black;
             }
         }
     }
 
-    // 4. Right (or full-width) crisp OpenDisplay pairing & telemetry card.
-    let pad: u16 = if w >= 560 { 20 } else { 10 };
-    let card_x0 = split_x + pad;
-    let card_y0 = mid_top + pad;
-    let card_x1 = w.saturating_sub(pad + 1);
-    let card_y1 = ticker_top.saturating_sub(pad + 1);
-    if y < card_y0 || y > card_y1 || card_x0 >= card_x1 {
+    if y < card_y0 || y > card_y1 {
         return;
     }
 
-    if y == card_y0 || y == card_y1 {
-        fill_black_span(row, card_x0, card_x1);
+    let cx0 = usize::from(card_x0);
+    let cx1 = usize::from(card_x1).min(w_usize.saturating_sub(1));
+    if cx0 >= cx1 {
         return;
-    }
-    set_black(row, card_x0);
-    set_black(row, card_x1);
-    if y == card_y0 + 3 || y == card_y1.saturating_sub(3) {
-        fill_black_span(row, card_x0 + 3, card_x1.saturating_sub(3));
-        return;
-    }
-    if y > card_y0 + 3 && y < card_y1.saturating_sub(3) {
-        set_black(row, card_x0 + 3);
-        set_black(row, card_x1.saturating_sub(3));
     }
 
-    let inner_x = card_x0 + 18;
-    let inner_y = card_y0 + 18;
+    // Card exterior: crisp white surface with 3 px black outer border + accented inner frame.
+    row[cx0..=cx1].fill(Color::White);
+    let accent = match tier {
+        PaletteTier::Spectra6 | PaletteTier::Bwr | PaletteTier::Bwry => Color::Red,
+        PaletteTier::Bwy => Color::Yellow,
+        PaletteTier::Mono => Color::Black,
+    };
+
+    if y < card_y0 + 3 || y + 3 > card_y1 {
+        row[cx0..=cx1].fill(Color::Black);
+        return;
+    }
+    row[cx0..=(cx0 + 2).min(cx1)].fill(Color::Black);
+    row[cx1.saturating_sub(2)..=cx1].fill(Color::Black);
+
+    if y == card_y0 + 5 || y == card_y1.saturating_sub(5) {
+        let ix0 = (cx0 + 5).min(cx1);
+        let ix1 = cx1.saturating_sub(5);
+        if ix0 <= ix1 {
+            row[ix0..=ix1].fill(accent);
+        }
+        return;
+    }
+    if y > card_y0 + 5 && y < card_y1.saturating_sub(5) {
+        if cx0 + 5 <= cx1 {
+            row[cx0 + 5] = accent;
+        }
+        if cx1 >= 5 {
+            row[cx1 - 5] = accent;
+        }
+    }
+
+    // Ouchi static "moves while asleep" optical-illusion medallion in the card's top-right corner.
     let card_w = card_x1.saturating_sub(card_x0);
+    if card_w >= 320 && card_y1.saturating_sub(card_y0) >= 160 {
+        let badge_sz: u16 = 56;
+        let bx0 = card_x1.saturating_sub(badge_sz + 14);
+        let by0 = card_y0 + 14;
+        let bx1 = bx0 + badge_sz;
+        let by1 = by0 + badge_sz;
+        if y >= by0 && y <= by1 {
+            let bcx = i32::from(bx0 + badge_sz / 2);
+            let bcy = i32::from(by0 + badge_sz / 2);
+            let inner_r2: i32 = 17 * 17;
+            let bdy = i32::from(y) - bcy;
+            let bx0_u = usize::from(bx0);
+            let bx1_u = usize::from(bx1).min(cx1);
+            for (off, slot) in row[bx0_u..=bx1_u].iter_mut().enumerate() {
+                let x = bx0_u + off;
+                if y == by0 || y == by1 || x == bx0_u || x == usize::from(bx1) {
+                    *slot = Color::Black;
+                    continue;
+                }
+                let bdx = (x as i32) - bcx;
+                let inside_disk = bdx * bdx + bdy * bdy <= inner_r2;
+                // Ouchi: orthogonal 6×2 brick grids (vertical inside disk, horizontal outside).
+                let dark = if inside_disk {
+                    (((x / 2) ^ (usize::from(y) / 6)) & 1) == 0
+                } else {
+                    (((x / 6) ^ (usize::from(y) / 2)) & 1) == 0
+                };
+                *slot = if dark { Color::Black } else { Color::White };
+            }
+        }
+    }
+
+    // Pairing & telemetry text inside the floating card.
+    let inner_x = card_x0 + 18;
+    let inner_y = card_y0 + 20;
     let mac_scale: u16 = if card_w >= 360 { 3 } else { 2 };
     let body_scale: u16 = if card_w >= 360 { 2 } else { 1 };
     let step = body_scale * 7 + 16;
+    let text_limit = usize::from(card_x1.saturating_sub(8)).min(w_usize);
 
     draw_text_row(
-        row,
-        card_x1.saturating_sub(6),
+        &mut row[..text_limit],
         lines.name_line.as_str(),
         y,
         inner_x,
         inner_y,
         body_scale,
-        true,
+        Color::Black,
     );
-    let div_y = inner_y + body_scale * 7 + 10;
+    let div_y = inner_y + body_scale * 7 + 12;
     if y == div_y {
-        fill_black_span(row, inner_x, card_x1.saturating_sub(18));
+        let dx0 = usize::from(inner_x);
+        let dx1 = usize::from(card_x1.saturating_sub(80)).max(dx0).min(cx1);
+        row[dx0..=dx1].fill(accent);
     }
-    let mac_y = div_y + 14;
+    let mac_y = div_y + 16;
     draw_text_row(
-        row,
-        card_x1.saturating_sub(6),
+        &mut row[..text_limit],
         lines.mac_line.as_str(),
         y,
         inner_x,
         mac_y,
         mac_scale,
-        true,
+        match tier {
+            PaletteTier::Spectra6 => Color::Blue,
+            PaletteTier::Bwr => Color::Red,
+            _ => Color::Black,
+        },
     );
     let info_y0 = mac_y + mac_scale * 7 + 20;
     draw_text_row(
-        row,
-        card_x1.saturating_sub(6),
+        &mut row[..text_limit],
         lines.board_line.as_str(),
         y,
         inner_x,
         info_y0,
         body_scale,
-        true,
+        Color::Black,
     );
     draw_text_row(
-        row,
-        card_x1.saturating_sub(6),
+        &mut row[..text_limit],
         lines.power_line.as_str(),
         y,
         inner_x,
         info_y0 + step,
         body_scale,
-        true,
+        Color::Black,
     );
     draw_text_row(
-        row,
-        card_x1.saturating_sub(6),
+        &mut row[..text_limit],
         lines.pair_line.as_str(),
         y,
         inner_x,
         info_y0 + step * 2,
         body_scale,
-        true,
+        accent,
     );
 }
 
-/// Evaluate one pixel of the demoscene boot screen (`true` = black ink, `false` = white paper).
+/// Pack a semantic `Color` scanline into wire bytes for `scheme` / `plane`.
+fn pack_row(
+    scheme: Option<wire::ColorScheme>,
+    plane: usize,
+    y: u16,
+    pixels: &[Color],
+    out: &mut [u8],
+) -> usize {
+    let w = pixels.len();
+    match scheme {
+        Some(wire::ColorScheme::Bwgbry) => {
+            // Spectra 6: 4bpp, 2 px/byte MSB-first: 0=Black, 1=White, 2=Yellow, 3=Red, 5=Blue, 6=Green.
+            let bytes = w.div_ceil(2).min(out.len());
+            out[..bytes].fill(0x11);
+            for (x, &c) in pixels.iter().enumerate() {
+                let nibble = match c {
+                    Color::Black => 0u8,
+                    Color::White => 1u8,
+                    Color::Yellow => 2u8,
+                    Color::Red => 3u8,
+                    Color::Blue => 5u8,
+                    Color::Green => 6u8,
+                    Color::Gray => u8::from(((x ^ usize::from(y)) & 1) != 0),
+                };
+                let idx = x >> 1;
+                if idx < bytes {
+                    if (x & 1) == 0 {
+                        out[idx] = (out[idx] & 0x0F) | (nibble << 4);
+                    } else {
+                        out[idx] = (out[idx] & 0xF0) | nibble;
+                    }
+                }
+            }
+            bytes
+        }
+        Some(wire::ColorScheme::SevenColor) => {
+            // 7-color ACeP: 4bpp, 2 px/byte MSB-first: 0=Black, 1=White, 2=Green, 3=Blue, 4=Red, 5=Yellow.
+            let bytes = w.div_ceil(2).min(out.len());
+            out[..bytes].fill(0x11);
+            for (x, &c) in pixels.iter().enumerate() {
+                let nibble = match c {
+                    Color::Black => 0u8,
+                    Color::White => 1u8,
+                    Color::Green => 2u8,
+                    Color::Blue => 3u8,
+                    Color::Red => 4u8,
+                    Color::Yellow => 5u8,
+                    Color::Gray => u8::from(((x ^ usize::from(y)) & 1) != 0),
+                };
+                let idx = x >> 1;
+                if idx < bytes {
+                    if (x & 1) == 0 {
+                        out[idx] = (out[idx] & 0x0F) | (nibble << 4);
+                    } else {
+                        out[idx] = (out[idx] & 0xF0) | nibble;
+                    }
+                }
+            }
+            bytes
+        }
+        Some(wire::ColorScheme::Gray16) => {
+            let bytes = w.div_ceil(2).min(out.len());
+            out[..bytes].fill(0xFF);
+            for (x, &c) in pixels.iter().enumerate() {
+                let nibble = match c {
+                    Color::Black => 0u8,
+                    Color::Gray => 8u8,
+                    Color::White => 15u8,
+                    _ => 4u8,
+                };
+                let idx = x >> 1;
+                if idx < bytes {
+                    if (x & 1) == 0 {
+                        out[idx] = (out[idx] & 0x0F) | (nibble << 4);
+                    } else {
+                        out[idx] = (out[idx] & 0xF0) | nibble;
+                    }
+                }
+            }
+            bytes
+        }
+        Some(wire::ColorScheme::Bwry) => {
+            // 2bpp, 4 px/byte MSB-first: 0=Black, 1=White, 2=Yellow, 3=Red.
+            let bytes = w.div_ceil(4).min(out.len());
+            out[..bytes].fill(0x55);
+            for (x, &c) in pixels.iter().enumerate() {
+                let code = match c {
+                    Color::Black => 0u8,
+                    Color::White => 1u8,
+                    Color::Yellow => 2u8,
+                    Color::Red => 3u8,
+                    Color::Gray => u8::from(((x ^ usize::from(y)) & 1) != 0),
+                    _ => 0u8,
+                };
+                let idx = x >> 2;
+                let shift = 6 - ((x & 3) * 2);
+                if idx < bytes {
+                    out[idx] = (out[idx] & !(0x03 << shift)) | (code << shift);
+                }
+            }
+            bytes
+        }
+        Some(wire::ColorScheme::Bwr) => {
+            // 2-plane 1bpp: plane 0 (0=Black, 1=White/Red), plane 1 (1=Red, 0=Other).
+            let bytes = w.div_ceil(8).min(out.len());
+            out[..bytes].fill(if plane == 0 { 0xFF } else { 0x00 });
+            for (x, &c) in pixels.iter().enumerate() {
+                let bit = match (plane, c) {
+                    (0, Color::Black) => false,
+                    (0, Color::Gray) => ((x ^ usize::from(y)) & 1) != 0,
+                    (0, _) => true,
+                    (_, Color::Red) => true,
+                    _ => false,
+                };
+                let idx = x >> 3;
+                let mask = 0x80u8 >> (x & 7);
+                if idx < bytes {
+                    if bit {
+                        out[idx] |= mask;
+                    } else {
+                        out[idx] &= !mask;
+                    }
+                }
+            }
+            bytes
+        }
+        Some(wire::ColorScheme::Bwy) => {
+            // 2-plane 1bpp: plane 0 (1=White, 0=Black/Yellow), plane 1 (1=Yellow, 0=Other).
+            let bytes = w.div_ceil(8).min(out.len());
+            out[..bytes].fill(if plane == 0 { 0xFF } else { 0x00 });
+            for (x, &c) in pixels.iter().enumerate() {
+                let bit = match (plane, c) {
+                    (0, Color::White) => true,
+                    (0, Color::Gray) => ((x ^ usize::from(y)) & 1) != 0,
+                    (0, _) => false,
+                    (_, Color::Yellow) => true,
+                    _ => false,
+                };
+                let idx = x >> 3;
+                let mask = 0x80u8 >> (x & 7);
+                if idx < bytes {
+                    if bit {
+                        out[idx] |= mask;
+                    } else {
+                        out[idx] &= !mask;
+                    }
+                }
+            }
+            bytes
+        }
+        _ => {
+            // Mono / Gray4 / fallback: 1bpp (0=Black, 1=White).
+            let bytes = w.div_ceil(8).min(out.len());
+            out[..bytes].fill(0xFF);
+            for (x, &c) in pixels.iter().enumerate() {
+                let white = match c {
+                    Color::White => true,
+                    Color::Gray => ((x ^ usize::from(y)) & 1) != 0,
+                    _ => false,
+                };
+                if !white {
+                    let idx = x >> 3;
+                    if idx < bytes {
+                        out[idx] &= !(0x80u8 >> (x & 7));
+                    }
+                }
+            }
+            bytes
+        }
+    }
+}
+
+/// Synchronous leaf helper so the temporary `Color` scanline buffer never lives across `.await`.
+#[allow(clippy::too_many_arguments)]
+fn render_packed_row(
+    out: &mut [u8],
+    y: u16,
+    w: u16,
+    h: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+    scheme: Option<wire::ColorScheme>,
+    plane: usize,
+) -> usize {
+    let mut px = [Color::White; MAX_WIDTH];
+    let w_usize = usize::from(w).min(MAX_WIDTH);
+    let tier = PaletteTier::from_scheme(scheme);
+    render_semantic_row(&mut px[..w_usize], y, w, h, lines, phase, show_card, tier);
+    pack_row(scheme, plane, y, &px[..w_usize], out)
+}
+
+/// Evaluate one pixel of the mono demoscene boot screen (`true` = black ink, `false` = white paper).
 pub fn sample_pixel(x: u16, y: u16, w: u16, h: u16, info: &BootScreenInfo<'_>, phase: u8) -> bool {
     let lines = FormattedLines::from_info(info, w, h);
     let mut row = [0xFFu8; MAX_ROW_BYTES];
-    render_row(&mut row, y, w, h, &lines, phase);
+    let show_card = info.animate_frames == 0 || phase >= info.animate_frames;
+    render_packed_row(
+        &mut row,
+        y,
+        w,
+        h,
+        &lines,
+        phase,
+        show_card,
+        Some(wire::ColorScheme::Mono),
+        0,
+    );
     let idx = usize::from(x >> 3);
     if idx >= row.len() {
         return false;
@@ -654,51 +1164,51 @@ pub fn sample_pixel(x: u16, y: u16, w: u16, h: u16, info: &BootScreenInfo<'_>, p
     (row[idx] & (0x80u8 >> (x & 7))) == 0
 }
 
-/// Stream one full plane (`phase`) row-by-row into `sink` using a tiny stack buffer.
-async fn stream_mono_plane<S: DisplaySink>(
+/// Stream one full plane (`phase`, `plane`) row-by-row into `sink` using a tiny stack buffer.
+#[allow(clippy::too_many_arguments)]
+async fn stream_plane<S: DisplaySink>(
     sink: &mut S,
     w: u16,
     h: u16,
     lines: &FormattedLines,
     phase: u8,
+    show_card: bool,
+    scheme: Option<wire::ColorScheme>,
+    plane: usize,
     base_offset: usize,
 ) -> Result<(), S::Error> {
-    let row_bytes = usize::from(w).div_ceil(8).min(MAX_ROW_BYTES);
     let mut row_buf = [0xFFu8; MAX_ROW_BYTES];
     let mut offset = base_offset;
 
     for y in 0..h {
-        render_row(&mut row_buf[..row_bytes], y, w, h, lines, phase);
-        sink.write_chunk(offset, &row_buf[..row_bytes]).await?;
-        offset += row_bytes;
+        let len = render_packed_row(
+            &mut row_buf,
+            y,
+            w,
+            h,
+            lines,
+            phase,
+            show_card,
+            scheme,
+            plane,
+        );
+        sink.write_chunk(offset, &row_buf[..len]).await?;
+        offset += len;
     }
     Ok(())
 }
 
-/// Stream a blank (all-white / zero-accent) 1bpp plane for dual-plane color schemes (`Bwr`/`Bwy`/`Gray4`).
-async fn stream_blank_plane<S: DisplaySink>(
-    sink: &mut S,
-    w: u16,
-    h: u16,
-    fill: u8,
-    base_offset: usize,
-) -> Result<(), S::Error> {
-    let row_bytes = usize::from(w).div_ceil(8).min(MAX_ROW_BYTES);
-    let row_buf = [fill; MAX_ROW_BYTES];
-    let mut offset = base_offset;
-    for _ in 0..h {
-        sink.write_chunk(offset, &row_buf[..row_bytes]).await?;
-        offset += row_bytes;
-    }
-    Ok(())
-}
-
-/// Render the shared demoscene OpenDisplay boot screen into any [`DisplaySink`].
+/// Render the shared op-art demoscene OpenDisplay boot screen into any [`DisplaySink`].
 ///
-/// - Renders Frame 0 (`phase = 0`) with `RefreshMode::Full` to establish a crisp baseline.
-/// - When `display.supports_partial` is `true`, `display.color_scheme == Mono`, and
-///   `info.animate_frames > 0`, streams `animate_frames` non-blinking 2-plane differential
-///   partial frames (`OLD = phase - 1`, `NEW = phase`) using `RefreshMode::Partial`.
+/// - On non-partial or multi-color panels (including `Bwr`, `Bwy`, `Bwry`, `Bwgbry` Spectra 6,
+///   `SevenColor`, `Gray4`, `Gray16`), renders the complete op-art + floating pairing card in
+///   one native-color `RefreshMode::Full` pass.
+/// - On 1bpp `Mono` panels with `supports_partial == true` and `info.animate_frames > 0`:
+///   - Frame 0 (`RefreshMode::Full`): flashes the full-bleed Moiré + giant centered Vasarely
+///     3D sphere so the full refresh visually pops concave↔convex.
+///   - Frames `1..=animate_frames` (`RefreshMode::Partial`, non-blinking): rolls the sphere
+///     aside, sweeps the Moiré super-waves, and materializes the floating drop-shadow pairing
+///     card (with Ouchi floating-disk medallion) on the final frame.
 pub async fn render_boot_screen<S: DisplaySink>(
     sink: &mut S,
     display: DisplayConfiguration,
@@ -706,53 +1216,67 @@ pub async fn render_boot_screen<S: DisplaySink>(
 ) -> Result<(), S::Error> {
     let w = display.width;
     let h = display.height;
-    if w == 0 || h == 0 || usize::from(w).div_ceil(8) > MAX_ROW_BYTES {
+    let scheme = wire::ColorScheme::from_wire(u32::from(display.color_scheme));
+    let bits_per_pixel: usize = match scheme {
+        Some(wire::ColorScheme::Bwry) => 2,
+        Some(
+            wire::ColorScheme::Bwgbry | wire::ColorScheme::Gray16 | wire::ColorScheme::SevenColor,
+        ) => 4,
+        _ => 1,
+    };
+    let row_bytes = (usize::from(w) * bits_per_pixel).div_ceil(8);
+    if w == 0 || h == 0 || usize::from(w) > MAX_WIDTH || row_bytes > MAX_ROW_BYTES {
         return Ok(());
     }
-    let lines = FormattedLines::from_info(info, w, h);
-    let plane_len = usize::from(w).div_ceil(8) * usize::from(h);
 
-    // Frame 0: full crisp baseline.
+    let lines = FormattedLines::from_info(info, w, h);
+    let plane_len = row_bytes * usize::from(h);
+    let animate_partial = display.supports_partial
+        && scheme == Some(wire::ColorScheme::Mono)
+        && info.animate_frames > 0;
+
+    // Frame 0: full crisp baseline (hide card only when partial frames will reveal it!).
+    let f0_show_card = !animate_partial;
     sink.select_drive_mode(None);
     sink.begin_frame(display, None).await?;
-    let scheme = wire::ColorScheme::from_wire(u32::from(display.color_scheme));
     match scheme {
-        Some(wire::ColorScheme::Mono) => {
-            stream_mono_plane(sink, w, h, &lines, 0, 0).await?;
-        }
-        Some(wire::ColorScheme::Bwr | wire::ColorScheme::Bwy) => {
-            stream_mono_plane(sink, w, h, &lines, 0, 0).await?;
-            stream_blank_plane(sink, w, h, 0x00, plane_len).await?;
-        }
-        Some(wire::ColorScheme::Gray4) => {
-            stream_mono_plane(sink, w, h, &lines, 0, 0).await?;
-            stream_mono_plane(sink, w, h, &lines, 0, plane_len).await?;
+        Some(wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4) => {
+            stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await?;
+            stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 1, plane_len).await?;
         }
         _ => {
-            // Fallback: 1bpp stream for unsupported multi-bit schemes (abort cleanly on mismatch).
-            stream_mono_plane(sink, w, h, &lines, 0, 0).await?;
+            stream_plane(sink, w, h, &lines, 0, f0_show_card, scheme, 0, 0).await?;
         }
     }
     sink.refresh(RefreshMode::Full).await?;
 
-    // Frames 1..=animate_frames: demoscene non-blinking 2-plane partial animation!
-    if display.supports_partial
-        && display.color_scheme == wire::ColorScheme::Mono as u8
-        && info.animate_frames > 0
-    {
+    // Frames 1..=animate_frames: non-blinking 2-plane differential partial animation!
+    if animate_partial {
         let full_rect = PartialRect { x: 0, y: 0, w, h };
         for frame in 1..=info.animate_frames {
+            let prev_show_card = false;
+            let cur_show_card = frame == info.animate_frames;
             sink.select_drive_mode(None);
             if sink.begin_frame(display, Some(full_rect)).await.is_err() {
                 sink.abort().await;
                 break;
             }
-            if stream_mono_plane(sink, w, h, &lines, frame - 1, 0)
+            if stream_plane(sink, w, h, &lines, frame - 1, prev_show_card, scheme, 0, 0)
                 .await
                 .is_err()
-                || stream_mono_plane(sink, w, h, &lines, frame, plane_len)
-                    .await
-                    .is_err()
+                || stream_plane(
+                    sink,
+                    w,
+                    h,
+                    &lines,
+                    frame,
+                    cur_show_card,
+                    scheme,
+                    0,
+                    plane_len,
+                )
+                .await
+                .is_err()
             {
                 sink.abort().await;
                 break;
@@ -818,6 +1342,19 @@ mod tests {
     }
 
     #[test]
+    fn ring_stepper_matches_exact_isqrt_across_scanline() {
+        for &cy in &[0i32, 17, 137, 240] {
+            let mut stepper = RingStepper::new(313, cy);
+            for x in 0..800i32 {
+                let (dx, r) = stepper.step();
+                assert_eq!(dx, x - 313);
+                let expected = isqrt_u32(((x - 313) * (x - 313) + cy * cy) as u32);
+                assert_eq!(r, expected, "mismatch at x={x}, dy={cy}");
+            }
+        }
+    }
+
+    #[test]
     fn demoscene_pixels_render_and_animate_between_phases() {
         let info = BootScreenInfo {
             name: "OD-nRF52",
@@ -833,22 +1370,31 @@ mod tests {
         };
         let mut black_p0 = 0usize;
         let mut diff_p0_p1 = 0usize;
+        let mut diff_p1_p2 = 0usize;
         for y in (0..480u16).step_by(4) {
             for x in (0..800u16).step_by(4) {
                 let p0 = sample_pixel(x, y, 800, 480, &info, 0);
                 let p1 = sample_pixel(x, y, 800, 480, &info, 1);
+                let p2 = sample_pixel(x, y, 800, 480, &info, 2);
                 if p0 {
                     black_p0 += 1;
                 }
                 if p0 != p1 {
                     diff_p0_p1 += 1;
                 }
+                if p1 != p2 {
+                    diff_p1_p2 += 1;
+                }
             }
         }
-        assert!(black_p0 > 500, "boot screen should draw substantial ink");
+        assert!(black_p0 > 1000, "boot screen should draw substantial ink");
         assert!(
-            diff_p0_p1 > 50,
-            "animated demoscene phases should differ cleanly"
+            diff_p0_p1 > 200,
+            "moiré and rolling sphere should animate between frame 0 and 1"
+        );
+        assert!(
+            diff_p1_p2 > 200,
+            "card reveal and phase 2 should differ cleanly from phase 1"
         );
     }
 
@@ -894,5 +1440,34 @@ mod tests {
         assert_eq!(sink.modes[1], Some(RefreshMode::Partial));
         assert_eq!(sink.modes[2], Some(RefreshMode::Partial));
         assert_eq!(sink.bytes_written, 48_000 + 2 * 96_000);
+    }
+
+    #[test]
+    fn render_boot_screen_emits_full_4bpp_spectra6_frame() {
+        let info = BootScreenInfo {
+            name: "OD-S6",
+            mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+            board: "spectra6",
+            target: "nRF52840",
+            fw_version: "3.0",
+            battery_mv: 4150,
+            temperature_half_c: 48,
+            usb_powered: false,
+            charging: false,
+            animate_frames: 2,
+        };
+        let display = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Bwgbry as u8,
+            supports_partial: false,
+        };
+        let mut sink = CountingSink::new();
+        block_on_ready(render_boot_screen(&mut sink, display, &info)).unwrap();
+        // 800x480 @ 4bpp = 192,000 B in a single Full refresh.
+        assert_eq!(sink.begins, 1);
+        assert_eq!(sink.refreshes, 1);
+        assert_eq!(sink.modes[0], Some(RefreshMode::Full));
+        assert_eq!(sink.bytes_written, 192_000);
     }
 }
