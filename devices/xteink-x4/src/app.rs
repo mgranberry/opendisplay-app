@@ -1,8 +1,9 @@
+use embassy_time::Instant;
 use od_device::config::DevicePowerConfig;
 use od_device::flex_epd::FlexDisplaySink;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
-use od_device::DisplayConfiguration;
+use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 use od_device_ble::offline_erase::OfflineEraseFlash;
 use od_device_ble::{
     ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
@@ -326,6 +327,90 @@ pub fn boot_config<'d>(flash: Option<EspFlashRegion<'d>>) -> BootConfig<'d> {
     }
 }
 
+struct TimedBootSink<'a, S> {
+    inner: &'a mut S,
+    init_us: u64,
+    spi_us: u64,
+    refresh_us: u64,
+}
+
+impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
+    type Error = S::Error;
+
+    fn select_drive_mode(&mut self, mode: Option<u8>) {
+        self.inner.select_drive_mode(mode);
+    }
+
+    fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.inner.set_keep_awake(keep_awake);
+    }
+
+    async fn begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+    ) -> Result<(), Self::Error> {
+        let t0 = Instant::now();
+        let res = self.inner.begin_frame(display, partial_rect).await;
+        self.init_us += t0.elapsed().as_micros();
+        res
+    }
+
+    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error> {
+        let t0 = Instant::now();
+        let res = self.inner.write_chunk(offset, packed).await;
+        self.spi_us += t0.elapsed().as_micros();
+        res
+    }
+
+    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
+        let t0 = Instant::now();
+        let res = self.inner.refresh(mode).await;
+        self.refresh_us += t0.elapsed().as_micros();
+        res
+    }
+
+    async fn abort(&mut self) {
+        self.inner.abort().await;
+    }
+}
+
+async fn run_timed_boot_screen<S: DisplaySink>(
+    sink: &mut S,
+    display: DisplayConfiguration,
+    info: &od_device::boot_screen::BootScreenInfo<'_>,
+) {
+    if !TELEMETRY.is_safe_for_write() {
+        esp_println::println!(
+            "boot_screen skipped: low battery ({}mV, usb={})",
+            info.battery_mv,
+            info.usb_powered
+        );
+        return;
+    }
+    let t0 = Instant::now();
+    let mut timed = TimedBootSink {
+        inner: sink,
+        init_us: 0,
+        spi_us: 0,
+        refresh_us: 0,
+    };
+    let ok = od_device::boot_screen::render_boot_screen(&mut timed, display, info)
+        .await
+        .is_ok();
+    let total_us = t0.elapsed().as_micros();
+    let cpu_us = total_us.saturating_sub(timed.init_us + timed.spi_us + timed.refresh_us);
+    esp_println::println!(
+        "boot_screen ok={} total={}ms (cpu={}ms spi={}ms init={}ms refresh={}ms)",
+        ok,
+        total_us / 1000,
+        cpu_us / 1000,
+        timed.spi_us / 1000,
+        timed.init_us / 1000,
+        timed.refresh_us / 1000,
+    );
+}
+
 pub async fn run<C, SPI, DC, RST, BUSY, P>(
     controller: C,
     spi: SPI,
@@ -387,14 +472,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
             );
             let mut sink =
                 FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
-            if TELEMETRY.is_safe_for_write() {
-                let _ = od_device::boot_screen::render_boot_screen(
-                    &mut sink,
-                    app_cfg.display,
-                    &boot_info,
-                )
-                .await;
-            }
+            run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,
                 app_cfg,
@@ -414,14 +492,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
                 stage,
                 &active_storage[..boot.default_len],
             );
-            if TELEMETRY.is_safe_for_write() {
-                let _ = od_device::boot_screen::render_boot_screen(
-                    &mut sink,
-                    app_cfg.display,
-                    &boot_info,
-                )
-                .await;
-            }
+            run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             let persistence = NoopConfigPersistence::new(default_blob);
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,
