@@ -20,3 +20,7 @@ Host deliverables must be audited using `cargo tree` and build logs for native d
 ## Local quality checks
 
 Install the repository hooks once with `git config core.hooksPath .githooks`. The pre-commit hook checks formatting, Clippy warnings, and generated-spec drift. The pre-push hook also runs locked workspace tests, drift failure cases, the `od-proto` embedded-target check, and Kani proofs. Run the CI-equivalent quality gate manually with `./scripts/quality-gate.sh ci`; Kani is also a dedicated CI job.
+
+## Board notes
+
+- **Seeed EN04 (XIAO nRF52840 Plus + `EP75_800x480_GEN2`)**: `FlexDisplaySink` supports all OpenDisplay `DriveSeqEscape` opcodes in general, including non-blinking full-frame `partial` updates (`SetPin`, `Window`, `Fill`, `LutSlice`, `ImageSlice`, `Subst`, `ReadScratch`, `WriteScratch`). Dual-CS (`DriveSeqEscape::CsSelect(1)` / `cs_pin_2`) is not wired in the single-CS EN04 device setup and fails closed with `UnsupportedEscape(8)` unless a board provides a dual-CS SPI adapter.

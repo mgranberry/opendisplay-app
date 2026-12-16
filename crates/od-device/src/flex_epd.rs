@@ -681,11 +681,26 @@ where
                         let _ =
                             Self::eval_fill_bytes(flags, self.active_display, self.active_rect)?;
                     }
+                    wire::DriveSeqEscape::Subst => {
+                        let count = usize::from(seq[pos + 2]);
+                        if count == 0 || count > DRIVE_SEQ_MAX_PAIRS {
+                            return Err(FlexEpdError::InvalidSequence);
+                        }
+                        for idx in 0..count {
+                            let kind = seq[pos + 3 + idx * 2];
+                            if !matches!(kind, SUBST_KIND_LITERAL | SUBST_KIND_TEMPERATURE) {
+                                return Err(FlexEpdError::InvalidSequence);
+                            }
+                        }
+                    }
                     wire::DriveSeqEscape::End
                     | wire::DriveSeqEscape::Busy
                     | wire::DriveSeqEscape::Image
-                    | wire::DriveSeqEscape::Delay => {}
-                    _ => return Err(FlexEpdError::UnsupportedEscape(esc)),
+                    | wire::DriveSeqEscape::Delay
+                    | wire::DriveSeqEscape::SetPin
+                    | wire::DriveSeqEscape::CsSelect
+                    | wire::DriveSeqEscape::ReadScratch
+                    | wire::DriveSeqEscape::WriteScratch => {}
                 }
             }
             if step.is_image {
