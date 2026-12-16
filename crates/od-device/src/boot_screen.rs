@@ -2034,6 +2034,89 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
         return Ok(());
     }
 
+    // Single-plane overlapped path when caller supplies 1 full plane of scratch RAM (48 KiB on 800x480):
+    // hides Frame 0 math inside `begin_frame()` and every subsequent `NEW` plane inside the previous
+    // frame's `refresh()` BUSY wait while keeping ~87 KiB of stack headroom on nRF52840.
+    if animate_partial && scratch.len() >= plane_len {
+        let buf = &mut scratch[..plane_len];
+
+        sink.set_keep_awake(true);
+        sink.select_drive_mode(None);
+        let (bf_res, ()) = join2(
+            sink.begin_frame(display, None),
+            render_plane_into_async(buf, row_bytes, w, h, &lines, 0, false, scheme, 0),
+        )
+        .await;
+        if let Err(err) = bf_res {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+        if let Err(err) = sink.write_chunk(0, buf).await {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+
+        let f1_show_card = info.animate_frames == 1;
+        let (rf_res, ()) = join2(
+            sink.refresh(RefreshMode::Full),
+            render_plane_into_async(buf, row_bytes, w, h, &lines, 1, f1_show_card, scheme, 0),
+        )
+        .await;
+        if let Err(err) = rf_res {
+            sink.set_keep_awake(false);
+            return Err(err);
+        }
+
+        let full_rect = PartialRect { x: 0, y: 0, w, h };
+        for frame in 1..=info.animate_frames {
+            let is_last = frame == info.animate_frames;
+            sink.set_keep_awake(!is_last);
+            sink.select_drive_mode(None);
+            if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+                sink.abort().await;
+                break;
+            }
+            if stream_plane(sink, w, h, &lines, frame - 1, false, scheme, 0, 0)
+                .await
+                .is_err()
+                || sink.write_chunk(plane_len, buf).await.is_err()
+            {
+                sink.abort().await;
+                break;
+            }
+            if is_last {
+                if sink.refresh(RefreshMode::Partial).await.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+            } else {
+                let next_phase = frame + 1;
+                let next_show_card = next_phase == info.animate_frames;
+                let (rf_res, ()) = join2(
+                    sink.refresh(RefreshMode::Partial),
+                    render_plane_into_async(
+                        buf,
+                        row_bytes,
+                        w,
+                        h,
+                        &lines,
+                        next_phase,
+                        next_show_card,
+                        scheme,
+                        0,
+                    ),
+                )
+                .await;
+                if rf_res.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+            }
+        }
+        sink.set_keep_awake(false);
+        return Ok(());
+    }
+
     // Frame 0: full crisp baseline (hide card only when partial frames will reveal it!).
     // Keep the panel rail awake across consecutive boot frames to avoid redundant rail/sleep cycles.
     let f0_show_card = !animate_partial;

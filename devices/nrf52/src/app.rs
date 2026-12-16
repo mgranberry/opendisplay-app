@@ -332,12 +332,22 @@ async fn run_timed_boot_screen<S: DisplaySink>(
         spi_us: 0,
         refresh_us: 0,
     };
-    let mut scratch = [0u8; FRAME_CAPACITY];
+    // Zero-initialize a 48 KiB (1-plane) boot scratch in-place in static BSS so Frame 0
+    // overlaps with `begin_frame()` and Frames 1..N overlap with `refresh()` BUSY waits
+    // while preserving ~87 KiB of free call-stack headroom for SDC + trouble-host.
+    const BOOT_SCRATCH_LEN: usize = FRAME_CAPACITY / 2;
+    static BOOT_SCRATCH: StaticCell<[u8; BOOT_SCRATCH_LEN]> = StaticCell::new();
+    let scratch = BOOT_SCRATCH.uninit();
+    // SAFETY: every bit pattern (all zeroes) is valid for `[u8; BOOT_SCRATCH_LEN]`.
+    let scratch: &mut [u8; BOOT_SCRATCH_LEN] = unsafe {
+        core::ptr::write_bytes(scratch.as_mut_ptr(), 0, 1);
+        scratch.assume_init_mut()
+    };
     let ok = od_device::boot_screen::render_boot_screen_with_scratch(
         &mut timed,
         display,
         info,
-        &mut scratch,
+        scratch,
     )
     .await
     .is_ok();
