@@ -37,4 +37,7 @@ panic = "abort"
 [profile.release.package.od-proto]
 opt-level = 3
 
+[profile.release.package.od-device]
+opt-level = 3
+
 [workspace]
