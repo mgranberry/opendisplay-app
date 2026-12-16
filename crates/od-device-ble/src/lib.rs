@@ -1937,10 +1937,14 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                                             if since_ack >= ack_every.unwrap_or(u8::MAX) {
                                                 let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+                                                let ack_mask =
+                                                    od_proto::pipe_receiver::contiguous_sack_mask(
+                                                        staged_count as u32,
+                                                    );
                                                 if let Ok(len) =
                                                     ResponseEncoder::encode_pipe_data_ack(
                                                         seq_acked,
-                                                        0,
+                                                        ack_mask,
                                                         &mut sack_buf,
                                                     )
                                                 {

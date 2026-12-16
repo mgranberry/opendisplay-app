@@ -149,6 +149,26 @@ pub struct PipeReceiver {
     committed_etag: Option<u32>,
 }
 
+/// Compute the OpenDisplay PIPE SACK `ack_mask` for `contiguous_count`
+/// consecutively received frames (`seq 0..contiguous_count`).
+///
+/// Bit `k` (`0..32`) represents frame `highest - 1 - k`, so all `prefix_bits`
+/// preceding frames are set to `1`.
+pub const fn contiguous_sack_mask(contiguous_count: u32) -> u32 {
+    let prefix_bits = if contiguous_count == 0 {
+        0
+    } else if contiguous_count > 32 {
+        32
+    } else {
+        contiguous_count - 1
+    };
+    if prefix_bits == 32 {
+        u32::MAX
+    } else {
+        (1u32 << prefix_bits) - 1
+    }
+}
+
 impl PipeReceiver {
     /// Creates a new receiver in [`PipeReceivePhase::Idle`].
     pub const fn new(config: PipeReceiverConfig) -> Result<Self, PipeReceiveError> {
@@ -1530,12 +1550,7 @@ impl PipeReceiver {
     pub(crate) fn build_sack(&self) -> (u8, u32) {
         if self.buffered_mask == 0 {
             let highest = self.logical_base.wrapping_sub(1) as u8;
-            let prefix_bits = self.logical_base.saturating_sub(1).min(32);
-            let mask = if prefix_bits == 32 {
-                u32::MAX
-            } else {
-                (1u32 << prefix_bits) - 1
-            };
+            let mask = contiguous_sack_mask(self.logical_base);
             return (highest, mask);
         }
 
