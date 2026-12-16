@@ -714,15 +714,20 @@ pub mod ble {
     use od_device_ble::{DefaultPacketPool, PacketPool};
 
     /// Recommended static SDC memory pool size for 1 peripheral connection with
-    /// DLE 251 B + 2M PHY + 12 TX/RX buffers + extended connection event length.
-    pub const SDC_MEM_SIZE: usize = 16384;
+    /// DLE 251 B + 2M PHY + 12 TX / 32 RX buffers + extended connection event length.
+    pub const SDC_MEM_SIZE: usize = 24576;
 
     /// Target BLE connection event length (µs) so SoftDevice Controller can exchange
     /// multiple 251-byte PDUs per connection interval instead of closing at the 2.5 ms default.
     const SDC_EVENT_LENGTH_US: u32 = 15_000;
 
-    /// TX and RX LL ACL buffer count (matches `Firmware_Unified` `CONFIG_BT_CTLR_SDC_TX_PACKET_COUNT`).
-    const SDC_ACL_PACKET_COUNT: u8 = 12;
+    /// TX LL ACL buffer count (matches `Firmware_Unified` `CONFIG_BT_CTLR_SDC_TX_PACKET_COUNT`).
+    const SDC_TX_PACKET_COUNT: u8 = 12;
+
+    /// RX LL ACL buffer count — sized to match `trouble-host`'s 32-packet pool so up to
+    /// 64 full-MTU PDUs (~15 KB) can buffer asynchronously across SDC + host while
+    /// `FlexDisplaySink::begin_frame()` wakes the panel on 2M PHY.
+    const SDC_RX_PACKET_COUNT: u8 = 32;
 
     /// Read the factory-unique nRF52840 static random BLE address from `FICR.DEVICEADDR`
     /// in little-endian byte order with the top two bits of the MSB set (`0b11`) per
@@ -767,8 +772,8 @@ pub mod ble {
             .buffer_cfg(
                 DefaultPacketPool::MTU as u16,
                 DefaultPacketPool::MTU as u16,
-                SDC_ACL_PACKET_COUNT,
-                SDC_ACL_PACKET_COUNT,
+                SDC_TX_PACKET_COUNT,
+                SDC_RX_PACKET_COUNT,
             )?
             .default_tx_power(clamped_dbm)?
             .build(sdc_p, rng, mpsl, mem)?;
