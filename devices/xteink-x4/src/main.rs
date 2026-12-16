@@ -11,11 +11,11 @@ mod app;
 use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Output, Pull};
-use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2};
+use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2, TIMG0};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
-use esp_hal::time::Rate;
-use esp_hal::timer::timg::TimerGroup;
+use esp_hal::time::{Duration as HalDuration, Rate};
+use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
 use esp_hal::tsens::{Config as TsensConfig, TemperatureSensor};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 use esp_rtos::sleep::DeepSleep;
@@ -29,6 +29,29 @@ use od_esp32::storage::EspFlashRegion;
 use static_cell::StaticCell;
 
 const CONFIG_FLASH_OFFSET: u32 = 0x003F_0000;
+/// Hardware WDT timeout (120 s covers long full/Spectra refreshes without false resets).
+const WDT_TIMEOUT_SECS: u64 = 120;
+const WDT_FEED_INTERVAL_SECS: u64 = 30;
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    esp_println::println!("\n====================== PANIC ======================");
+    esp_println::println!("{}", info);
+    let bt = esp_backtrace::Backtrace::capture();
+    for frame in bt.frames() {
+        esp_println::println!("  0x{:08x}", frame.program_counter());
+    }
+    esp_println::println!("Rebooting after panic...");
+    esp_hal::system::software_reset()
+}
+
+#[embassy_executor::task]
+async fn watchdog_task(mut wdt: Wdt<TIMG0<'static>>) -> ! {
+    loop {
+        wdt.feed();
+        Timer::after_secs(WDT_FEED_INTERVAL_SECS).await;
+    }
+}
 const BUTTON_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const BUTTON_FAST_POLL_MS: u32 = 25;
 const BUTTON_SLOW_POLL_MS: u32 = 250;
@@ -291,9 +314,14 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut usb_wake_lock = od_esp32::power::UsbWakeLock::new();
     usb_wake_lock.sync(usb_sense.is_high());
 
-    let timer = TimerGroup::new(peripherals.TIMG0);
+    let mut timer = TimerGroup::new(peripherals.TIMG0);
+    timer
+        .wdt
+        .set_timeout(MwdtStage::Stage0, HalDuration::from_secs(WDT_TIMEOUT_SECS));
+    timer.wdt.enable();
     let (deep_sleep, cpu_pd) =
         od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
+    spawner.spawn(watchdog_task(timer.wdt).unwrap());
     // BoundedZlibInflater is allocation-free (~1.9 KiB); 64 KiB heap covers esp-radio (~35 KiB) with generous stack headroom.
     esp_alloc::heap_allocator!(size: 64 * 1024);
 

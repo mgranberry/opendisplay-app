@@ -13,6 +13,7 @@ use embassy_nrf::saadc::{
 };
 use embassy_nrf::spim::{self, Frequency, Spim};
 use embassy_nrf::usb::{self, vbus_detect::SoftwareVbusDetect, Driver as UsbDriver};
+use embassy_nrf::wdt::{Config as WdtConfig, HaltConfig, SleepConfig, Watchdog, WatchdogHandle};
 use embassy_nrf::{bind_interrupts, rng, saadc, Peri};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -30,24 +31,30 @@ use static_cell::StaticCell;
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    // Red LED ON (P0.26 active-low) = Rust panic.
-    od_nrf::power::drive_pin_level(6, true);
-    od_nrf::power::drive_pin_level(30, true);
-    od_nrf::power::drive_pin_level(26, false);
-    loop {
-        cortex_m::asm::wfe();
+    // Brief Red LED flash if USB-powered (P0.26 active-low), then clean system reset
+    // so battery units never sit draining the cell and boot-loop recovery can run.
+    if od_nrf::power::usb_vbus_present() {
+        od_nrf::power::drive_pin_level(6, true);
+        od_nrf::power::drive_pin_level(30, true);
+        od_nrf::power::drive_pin_level(26, false);
+        cortex_m::asm::delay(16_000_000); // ~250 ms at 64 MHz
+        od_nrf::power::drive_pin_level(26, true);
     }
+    cortex_m::peripheral::SCB::sys_reset()
 }
 
 #[cortex_m_rt::exception]
 unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
-    // Magenta (Red + Blue ON, Green OFF) = Cortex-M HardFault.
-    od_nrf::power::drive_pin_level(30, true);
-    od_nrf::power::drive_pin_level(26, false);
-    od_nrf::power::drive_pin_level(6, false);
-    loop {
-        cortex_m::asm::wfe();
+    // Brief Magenta flash if USB-powered, then clean system reset.
+    if od_nrf::power::usb_vbus_present() {
+        od_nrf::power::drive_pin_level(30, true);
+        od_nrf::power::drive_pin_level(26, false);
+        od_nrf::power::drive_pin_level(6, false);
+        cortex_m::asm::delay(16_000_000); // ~250 ms at 64 MHz
+        od_nrf::power::drive_pin_level(26, true);
+        od_nrf::power::drive_pin_level(6, true);
     }
+    cortex_m::peripheral::SCB::sys_reset()
 }
 
 mod app;
@@ -72,6 +79,19 @@ bind_interrupts!(struct Irqs {
     TIMER0 => mpsl::HighPrioInterruptHandler;
     RTC0 => mpsl::HighPrioInterruptHandler;
 });
+
+/// Hardware WDT timeout (120 s covers long Spectra 6 refreshes and UF2 bootloader handoff).
+const WDT_TIMEOUT_SECS: u32 = 120;
+/// Watchdog pet cadence (30 s wakes the CPU for ~5 us, <0.01 uA average).
+const WDT_PET_INTERVAL_SECS: u64 = 30;
+
+#[embassy_executor::task]
+async fn watchdog_task(mut handle: WatchdogHandle) -> ! {
+    loop {
+        handle.pet();
+        Timer::after_secs(WDT_PET_INTERVAL_SECS).await;
+    }
+}
 
 #[embassy_executor::task]
 async fn usb_console_task(
@@ -194,6 +214,15 @@ async fn main(spawner: Spawner) {
     nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
     let boot_usb = od_nrf::power::usb_vbus_present();
     let p = embassy_nrf::init(nrf_cfg);
+    // Arm the 32.768 kHz hardware WDT (120 s timeout, runs in System ON sleep, pauses under debugger).
+    let mut wdt_cfg = WdtConfig::default();
+    wdt_cfg.timeout_ticks = WDT_TIMEOUT_SECS * 32_768;
+    wdt_cfg.action_during_sleep = SleepConfig::Run;
+    wdt_cfg.action_during_debug_halt = HaltConfig::Pause;
+    if let Ok((_wdt, [wdt_handle])) = Watchdog::try_new(p.WDT, wdt_cfg) {
+        core::mem::forget(_wdt);
+        spawner.spawn(watchdog_task(wdt_handle).unwrap());
+    }
     for irq in [
         interrupt::RNG,
         interrupt::SAADC,
