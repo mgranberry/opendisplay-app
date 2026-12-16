@@ -16,9 +16,11 @@ use crate::epd::{plan_staged_write, EpdError, BUSY_ASSERT_SETTLE_MS, DIRECT_WRIT
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
 const MIN_BUSY_TIMEOUT_MS: u64 = 1_000;
-/// Settle delay (ms) after enabling a switched panel power rail before pre-driving signals
+/// Settle delay (ms) after enabling a switched panel power rail on cold boot before pre-driving signals
 /// (matches `Firmware_Unified` `OD_PANEL_RAIL_SETTLE_MS`).
 pub const PANEL_RAIL_SETTLE_MS: u64 = 800;
+/// Settle delay (ms) after re-enabling a switched panel power rail for a refresh.
+pub const PANEL_RAIL_WAKE_SETTLE_MS: u64 = 100;
 /// Settle delay (ms) after pre-driving idle `CS`/`DC`/`RST` levels before the first `RST` toggle
 /// (matches `Firmware_Unified` `OD_PANEL_PIN_SETTLE_MS`).
 pub const PANEL_PIN_SETTLE_MS: u64 = 100;
@@ -84,15 +86,41 @@ impl<S, P> From<EpdError<S, P>> for FlexEpdError<S, P> {
     }
 }
 
+/// Optional switched power-rail controller for [`FlexDisplaySink`].
+///
+/// Implementations gate the display power rail (`SystemConfig.pwr_pin`,
+/// `OD_DEVICE_FLAG_PWR_PIN`, `OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW`) and park
+/// SPI/control pins safely before removing power so the panel cannot be
+/// phantom-powered through ESD clamp diodes.
+pub trait PanelPowerGate {
+    /// Ensure the panel power rail is ON and bus pins are ready for SPI
+    /// communication. Must be idempotent when the rail is already ON.
+    fn power_on(&mut self) -> impl core::future::Future<Output = ()>;
+
+    /// Park SPI bus pins safely (LOW) and turn the panel power rail OFF.
+    /// Called after the panel sleep sequence finishes and `DC`/`RST` are parked LOW.
+    fn power_off(&mut self) -> impl core::future::Future<Output = ()>;
+}
+
+/// Default no-op [`PanelPowerGate`] for boards without a switched display power rail.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AlwaysOnPowerGate;
+
+impl PanelPowerGate for AlwaysOnPowerGate {
+    async fn power_on(&mut self) {}
+    async fn power_off(&mut self) {}
+}
+
 /// Hardware-agnostic Flex-sequence display sink over `embedded-hal-async`.
 ///
 /// Reads `DisplayPanel` (`0xB1`), `DisplayMode` (`0xAE`), and `DisplayLut` (`0xAF`)
 /// directly from `config_blob` in place (zero heap, zero duplicate config buffer).
-pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY> {
+pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
     spi: SPI,
     dc: DC,
     rst: RST,
     busy: BUSY,
+    power_gate: PWR,
     stage: &'a mut [u8],
     stage_len: usize,
     config_blob: &'a [u8],
@@ -111,7 +139,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY> {
     selected_mode: Option<u8>,
 }
 
-impl<'a, SPI, DC, RST, BUSY, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY>
+impl<'a, SPI, DC, RST, BUSY, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, AlwaysOnPowerGate>
 where
     SPI: SpiDevice,
     DC: OutputPin<Error = P>,
@@ -127,11 +155,34 @@ where
         stage: &'a mut [u8],
         config_blob: &'a [u8],
     ) -> Self {
+        Self::with_power_gate(spi, dc, rst, busy, AlwaysOnPowerGate, stage, config_blob)
+    }
+}
+
+impl<'a, SPI, DC, RST, BUSY, PWR, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR>
+where
+    SPI: SpiDevice,
+    DC: OutputPin<Error = P>,
+    RST: OutputPin<Error = P>,
+    BUSY: InputPin<Error = P> + Wait,
+    PWR: PanelPowerGate,
+{
+    /// Create a Flex display sink with a config-driven [`PanelPowerGate`].
+    pub fn with_power_gate(
+        spi: SPI,
+        dc: DC,
+        rst: RST,
+        busy: BUSY,
+        power_gate: PWR,
+        stage: &'a mut [u8],
+        config_blob: &'a [u8],
+    ) -> Self {
         Self {
             spi,
             dc,
             rst,
             busy,
+            power_gate,
             stage,
             stage_len: 0,
             config_blob,
@@ -159,6 +210,13 @@ where
             active_lut_slot: LUT_SLOT_NONE,
             selected_mode: None,
         }
+    }
+
+    /// Park `DC`/`RST` LOW and turn the switched panel power rail OFF while idle.
+    pub async fn power_off_idle(&mut self) {
+        let _ = self.dc.set_low();
+        let _ = self.rst.set_low();
+        self.power_gate.power_off().await;
     }
 
     /// Update the active Flex config slice (e.g. after a runtime config commit).
@@ -806,12 +864,13 @@ where
     }
 }
 
-impl<SPI, DC, RST, BUSY, P> DisplaySink for FlexDisplaySink<'_, SPI, DC, RST, BUSY>
+impl<SPI, DC, RST, BUSY, PWR, P> DisplaySink for FlexDisplaySink<'_, SPI, DC, RST, BUSY, PWR>
 where
     SPI: SpiDevice,
     DC: OutputPin<Error = P>,
     RST: OutputPin<Error = P>,
     BUSY: InputPin<Error = P> + Wait,
+    PWR: PanelPowerGate,
 {
     type Error = FlexEpdError<SPI::Error, P>;
 
@@ -880,6 +939,8 @@ where
         };
         self.plane_remaining = self.plane_bytes;
 
+        self.power_gate.power_on().await;
+        self.dc.set_low().map_err(EpdError::Pin)?;
         self.rst.set_low().map_err(EpdError::Pin)?;
         Timer::after(Duration::from_millis(10)).await;
         self.rst.set_high().map_err(EpdError::Pin)?;
@@ -915,6 +976,7 @@ where
         self.flush_stage().await?;
         while self.step_until_image_or_end().await? {}
         self.run_sleep_sequence().await;
+        self.power_off_idle().await;
         self.selected_mode = None;
         Ok(())
     }
@@ -923,6 +985,7 @@ where
         self.stage_len = 0;
         self.selected_mode = None;
         self.run_sleep_sequence().await;
+        self.power_off_idle().await;
     }
 
     fn select_drive_mode(&mut self, mode: Option<u8>) {

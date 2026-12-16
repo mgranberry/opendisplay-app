@@ -238,6 +238,7 @@ pub struct BoardTelemetrySnapshot {
     pub battery_mv: u16,
     pub temperature_half_c: i16,
     pub usb_powered: bool,
+    pub charging: bool,
     pub button_data: u8,
     pub loop_counter: u8,
 }
@@ -248,6 +249,7 @@ pub struct BoardTelemetry {
     battery_mv: AtomicU16,
     temperature_half_c: AtomicI16,
     usb_powered: AtomicBool,
+    charging: AtomicBool,
     button_data: AtomicU8,
     loop_counter: AtomicU8,
     voltage_scaling_factor: AtomicU16,
@@ -272,6 +274,7 @@ impl BoardTelemetry {
             battery_mv: AtomicU16::new(0),
             temperature_half_c: AtomicI16::new(0),
             usb_powered: AtomicBool::new(false),
+            charging: AtomicBool::new(false),
             button_data: AtomicU8::new(0),
             loop_counter: AtomicU8::new(0),
             voltage_scaling_factor: AtomicU16::new(1000),
@@ -362,6 +365,10 @@ impl BoardTelemetry {
         self.usb_powered.store(usb_powered, Ordering::Relaxed);
     }
 
+    pub fn update_charging(&self, charging: bool) {
+        self.charging.store(charging, Ordering::Relaxed);
+    }
+
     pub fn update_temperature_half_c(&self, temp_half_c: i16) {
         self.temperature_half_c
             .store(temp_half_c, Ordering::Relaxed);
@@ -392,6 +399,7 @@ impl BoardTelemetry {
             battery_mv: self.battery_mv.load(Ordering::Relaxed),
             temperature_half_c: self.temperature_half_c.load(Ordering::Relaxed),
             usb_powered: self.usb_powered.load(Ordering::Relaxed),
+            charging: self.charging.load(Ordering::Relaxed),
             button_data: self.button_data.load(Ordering::Relaxed),
             loop_counter: self.loop_counter.load(Ordering::Relaxed),
         }

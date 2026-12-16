@@ -22,5 +22,5 @@ embassy-time = "0.5"
 embedded-storage = "0.3"
 nrf-mpsl = { version = "=0.4.0", default-features = false }
 nrf-sdc = { version = "=0.4.0", default-features = false, features = ["peripheral"] }
-od-device = { path = "../../crates/od-device" }
+od-device = { path = "../../crates/od-device", features = ["epd"] }
 od-device-ble = { path = "../../crates/od-device-ble" }

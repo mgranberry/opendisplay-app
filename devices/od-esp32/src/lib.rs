@@ -3,6 +3,7 @@
 //! Shared ESP32 platform layer for OpenDisplay devices (`od-esp32`).
 
 pub mod power {
+    use embassy_time::Timer as EmbassyTimer;
     use esp_hal::clock::{ll::BleLpClkConfig, ClockConfig, CpuClock};
     use esp_hal::gpio::{Event, Input, Level, Output, OutputConfig, OutputPin, Pull, WakeupConfig};
     use esp_hal::peripherals::{GPIO, LPWR};
@@ -10,7 +11,10 @@ pub mod power {
     use esp_hal::time::{Duration, Instant};
     use esp_hal::timer::timg::Timer;
     use esp_rtos::sleep::DeepSleep;
-    use od_device::config::{InputPull, PowerLatchMode, SleepHoldPin};
+    use od_device::config::{
+        ChargerConfig, InputPull, PowerLatchMode, PowerRailConfig, SleepHoldPin,
+    };
+    use od_device::flex_epd::{PanelPowerGate, PANEL_RAIL_WAKE_SETTLE_MS};
     use od_device::power::SleepPinPlan;
 
     /// Highest valid ESP32-C3 GPIO number (`GPIO0..=GPIO21`).
@@ -173,6 +177,88 @@ pub mod power {
                 set_pin_pad_hold(data_pin, true);
                 set_pin_pad_hold(clock_pin, true);
             }
+        }
+    }
+
+    /// Drive the config-resolved charger enable / `HICHG` pin (`PowerOption.charge_enable_pin`)
+    /// to its active level when configured.
+    pub fn apply_charger_enable(cfg: ChargerConfig) {
+        if let Some(en) = cfg.enable {
+            drive_pin_level(en.pin, !en.active_low);
+        }
+    }
+
+    /// Sample the config-resolved charger status pin (`PowerOption.charge_state_pin`) on demand.
+    pub fn read_charge_state(cfg: ChargerConfig, usb_powered: bool) -> Option<bool> {
+        let st = cfg.state?;
+        if st.pin > ESP32C3_MAX_PIN {
+            return None;
+        }
+        if !usb_powered {
+            return Some(false);
+        }
+        let high = (GPIO::regs().in_().read().bits() & (1u32 << st.pin)) != 0;
+        Some(if st.active_low { !high } else { high })
+    }
+
+    /// Config-driven [`PanelPowerGate`] for ESP32-C3 boards (`SystemConfig.pwr_pin`).
+    ///
+    /// When `rail` is `None`, all operations are no-ops. When `Some(rail)`,
+    /// [`power_off`] parks `CS`/`SCK`/`MOSI` LOW before cutting the rail so the
+    /// panel cannot be phantom-powered through ESD clamp diodes, and [`power_on`]
+    /// re-enables the rail, waits [`PANEL_RAIL_WAKE_SETTLE_MS`], and restores `CS` HIGH.
+    pub struct EspPanelPowerGate {
+        rail: Option<PowerRailConfig>,
+        cs_pin: u8,
+        sck_pin: u8,
+        mosi_pin: u8,
+        powered: bool,
+    }
+
+    impl EspPanelPowerGate {
+        pub const fn new(
+            rail: Option<PowerRailConfig>,
+            cs_pin: u8,
+            sck_pin: u8,
+            mosi_pin: u8,
+            initially_powered: bool,
+        ) -> Self {
+            Self {
+                rail,
+                cs_pin,
+                sck_pin,
+                mosi_pin,
+                powered: initially_powered,
+            }
+        }
+    }
+
+    impl PanelPowerGate for EspPanelPowerGate {
+        async fn power_on(&mut self) {
+            let Some(rail) = self.rail else {
+                return;
+            };
+            if self.powered {
+                return;
+            }
+            drive_pin_level(rail.pin, !rail.active_low);
+            EmbassyTimer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
+            drive_pin_level(self.cs_pin, true);
+            drive_pin_level(self.sck_pin, false);
+            drive_pin_level(self.mosi_pin, false);
+            self.powered = true;
+        }
+
+        async fn power_off(&mut self) {
+            let Some(rail) = self.rail else {
+                return;
+            };
+            drive_pin_level(self.cs_pin, false);
+            drive_pin_level(self.sck_pin, false);
+            drive_pin_level(self.mosi_pin, false);
+            EmbassyTimer::after_millis(1).await;
+            drive_pin_level(rail.pin, rail.active_low);
+            self.powered = false;
         }
     }
 

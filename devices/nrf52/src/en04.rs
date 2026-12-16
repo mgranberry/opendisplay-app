@@ -10,6 +10,8 @@ pub const BUTTON_PINS: [u8; 3] = [3, 28, 4];
 const PIN_NONE: u8 = 0xFF;
 const PIN_BATTERY_ADC: u8 = 2; // P0.02 (AIN0)
 const PIN_BATTERY_EN: u8 = 5; // P0.05
+const PIN_CHARGE_HICHG: u8 = 13; // P0.13 (XIAO BQ25101 HICHG, active-LOW = 100 mA)
+const PIN_CHARGE_STATE: u8 = 17; // P0.17 (XIAO BQ25101 /CHG, open-drain active-LOW)
 const PIN_EPD_RST: u8 = 15; // P0.15
 const PIN_EPD_BUSY: u8 = 29; // P0.29
 const PIN_EPD_DC: u8 = 31; // P0.31
@@ -43,8 +45,11 @@ pub fn build_en04_config(out: &mut [u8]) -> Result<usize, ConfigError> {
     pwr.set_capacity_estimator(wire::CapacityEstimator::LiIon as u8);
     pwr.set_voltage_scaling_factor(706);
     pwr.set_deep_sleep_current_ua(160);
-    pwr.set_charge_enable_pin(PIN_NONE);
-    pwr.set_charge_state_pin(PIN_NONE);
+    pwr.set_charge_enable_pin(PIN_CHARGE_HICHG);
+    pwr.set_charge_state_pin(PIN_CHARGE_STATE);
+    pwr.set_charger_flags(
+        (wire::OD_CHARGER_FLAG_ENABLE_ACTIVE_LOW | wire::OD_CHARGER_FLAG_STATE_ACTIVE_LOW) as u8,
+    );
 
     let mut disp = DisplayConfig::zeroed();
     disp.set_display_technology(wire::DisplayTechnology::EPaper as u8);

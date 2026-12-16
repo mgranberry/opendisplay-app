@@ -18,7 +18,9 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use nrf_sdc::{self as sdc, mpsl};
-use od_device::config::{BatterySenseSource, DevicePowerConfig, InputPull, PowerLatchMode};
+use od_device::config::{
+    BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
+};
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{IdleSleepTracker, SleepPinPlan};
 use od_nrf::ble::SDC_MEM_SIZE;
@@ -108,6 +110,7 @@ async fn board_monitor_task(
     mut batt_en: Option<Output<'static>>,
     batt_inverted: bool,
     internal_vdd: bool,
+    charger_cfg: ChargerConfig,
     sleep_plan: SleepPinPlan,
 ) {
     let mut idle_sleep = IdleSleepTracker::new();
@@ -118,6 +121,9 @@ async fn board_monitor_task(
         Timer::after(TELEMETRY_SAMPLE_INTERVAL).await;
 
         let usb_vbus = od_nrf::power::usb_vbus_present();
+        if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, usb_vbus) {
+            app::TELEMETRY.update_charging(charging);
+        }
         let measured_mv = od_nrf::adc::read_pin_mv_with_optional_enable(
             &mut saadc,
             batt_en.as_mut(),
@@ -296,13 +302,12 @@ async fn main(spawner: Spawner) {
     app::TELEMETRY.apply_config(&power_cfg);
 
     // Fixed EN04 EPD/SPI pins and non-GPIO hardware pins (XL1=0, XL2=1, NFC=9/10, nRESET=18)
-    // that cannot be reassigned to battery sense, sleep-hold, or user inputs.
-    // P0.13 (boost select), P1.12 (CS=44), P0.31 (DC), P0.15 (RST), P0.29 (BUSY),
-    // P1.13 (SCK=45), P1.15 (MOSI=47).
+    // that cannot be reassigned to battery sense, charger, sleep-hold, or user inputs.
+    // P1.12 (CS=44), P0.31 (DC), P0.15 (RST), P0.29 (BUSY), P1.13 (SCK=45), P1.15 (MOSI=47).
     let mut reserved_pins = [
-        0u8, 1, 9, 10, 18, 13, 44, 31, 15, 29, 45, 47, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0u8, 1, 9, 10, 18, 44, 31, 15, 29, 45, 47, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     ];
-    let mut reserved_len = 12usize;
+    let mut reserved_len = 11usize;
     let push_reserved = |list: &mut [u8], len: &mut usize, pin: u8| {
         if *len < list.len() && !list[..*len].contains(&pin) {
             list[*len] = pin;
@@ -310,11 +315,19 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    // Reserve configured power rail and power latch pins before resolving battery/inputs.
+    // Reserve configured power rail, charger, and power latch pins before resolving battery/inputs.
     let rail_cfg = power_cfg.power_rail(NRF52840_MAX_PIN);
-    let rail_pin_num = rail_cfg.map(|r| r.pin).unwrap_or(43); // default EN04 P1.11
-    let active_low = rail_cfg.map(|r| r.active_low).unwrap_or(true);
-    push_reserved(&mut reserved_pins, &mut reserved_len, rail_pin_num);
+    if let Some(rail) = rail_cfg {
+        push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);
+    }
+    let charger_cfg = power_cfg.charger_config(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
+    if let Some(en) = charger_cfg.enable {
+        push_reserved(&mut reserved_pins, &mut reserved_len, en.pin);
+    }
+    if let Some(st) = charger_cfg.state {
+        push_reserved(&mut reserved_pins, &mut reserved_len, st.pin);
+    }
+    od_nrf::power::apply_charger_enable(charger_cfg);
 
     match power_cfg.power_latch_mode(NRF52840_MAX_PIN) {
         PowerLatchMode::None => {}
@@ -447,28 +460,13 @@ async fn main(spawner: Spawner) {
     );
     boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
 
-    // Firmware_Unified od_display_pin_init: select boost, cold-cycle rail once, settle.
-    let _boost_select = od_nrf::power::park_pin_low(p.P0_13);
-    let mut rail = pin_pool[rail_pin_num as usize].take().map(|pin| {
-        Output::new(
-            pin,
-            if active_low { Level::Low } else { Level::High },
-            OutputDrive::Standard,
-        )
-    });
-    if let Some(rail) = rail.as_mut() {
-        Timer::after_millis(50).await;
-        rail.set_level(active_low.into());
-        Timer::after_millis(50).await;
-        rail.set_level((!active_low).into());
-        Timer::after_millis(od_device::flex_epd::PANEL_RAIL_SETTLE_MS).await;
-    }
-    let _rail_hold = rail;
-    let epd_cs = od_nrf::power::park_pin_high(p.P1_12);
+    // Config-driven switched display power rail (starts OFF; FlexDisplaySink powers it ON
+    // for each refresh and parks CS/DC/RST/SCK/MOSI LOW before cutting the rail afterward).
+    let power_gate = od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, false);
+    let epd_cs = od_nrf::power::park_pin_low(p.P1_12);
     let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
-    let epd_rst = od_nrf::power::park_pin_high(p.P0_15);
+    let epd_rst = od_nrf::power::park_pin_low(p.P0_15);
     let epd_busy = Input::new(p.P0_29, Pull::None);
-    Timer::after_millis(od_device::flex_epd::PANEL_PIN_SETTLE_MS).await;
 
     // EasyDMA TX-only SPIM3 for EN04 EPD (SCK=P1.13, MOSI=P1.15).
     let mut spim_cfg = spim::Config::default();
@@ -502,6 +500,9 @@ async fn main(spawner: Spawner) {
     usb_println!("stage 5: saadc");
     Timer::after_millis(20).await;
     let initial_usb = od_nrf::power::usb_vbus_present();
+    if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, initial_usb) {
+        app::TELEMETRY.update_charging(charging);
+    }
     let initial_mv =
         od_nrf::adc::read_pin_mv_with_optional_enable(&mut saadc, batt_en.as_mut(), batt_inverted)
             .await;
@@ -558,6 +559,7 @@ async fn main(spawner: Spawner) {
             batt_en,
             batt_inverted,
             internal_vdd,
+            charger_cfg,
             sleep_plan,
         )
         .unwrap(),
@@ -566,16 +568,18 @@ async fn main(spawner: Spawner) {
     let snap = app::TELEMETRY.snapshot();
     defmt::info!("OD-nRF52 EN04 boot ok spi_hz={}", spi_speed_hz);
     usb_println!(
-        "OD-nRF52 EN04 boot ok spi_hz={} batt={}mV temp_half_c={} usb={} inputs={} tx_dbm={}",
+        "OD-nRF52 EN04 boot ok spi_hz={} batt={}mV temp_half_c={} usb={} chg={} rail={:?} inputs={} tx_dbm={}",
         spi_speed_hz,
         snap.battery_mv,
         snap.temperature_half_c,
         snap.usb_powered,
+        snap.charging,
+        rail_cfg.map(|r| (r.pin, r.active_low)),
         input_count,
         power_cfg.tx_power_dbm()
     );
     app::run(
-        controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg,
+        controller, epd_spi, epd_dc, epd_rst, epd_busy, power_gate, epd_stage, boot_cfg,
     )
     .await;
 }

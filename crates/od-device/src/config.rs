@@ -110,6 +110,22 @@ pub struct PowerRailConfig {
     pub active_low: bool,
 }
 
+/// Hardware-agnostic charger GPIO pin and polarity resolved from `PowerOption`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChargerPinConfig {
+    pub pin: u8,
+    pub active_low: bool,
+}
+
+/// Hardware-agnostic charger control/status pins resolved from `PowerOption`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChargerConfig {
+    /// Optional charger enable / high-current (`HICHG`) control output.
+    pub enable: Option<ChargerPinConfig>,
+    /// Optional charger status (`/CHG`) input.
+    pub state: Option<ChargerPinConfig>,
+}
+
 /// Hardware-agnostic power, battery, USB-sense, and binary-input settings
 /// extracted from the active OpenDisplay Flex config blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +146,9 @@ pub struct DevicePowerConfig {
     pub battery_sense_enable_pin: u8,
     pub battery_sense_flags: u8,
     pub voltage_scaling_factor: u16,
+    pub charge_enable_pin: u8,
     pub charge_state_pin: u8,
+    pub charger_flags: u8,
     pub input_pins: [u8; MAX_DIGITAL_INPUTS],
     pub input_is_used: u8,
     pub input_invert: u8,
@@ -157,7 +175,9 @@ impl Default for DevicePowerConfig {
             battery_sense_enable_pin: PIN_UNUSED,
             battery_sense_flags: 0,
             voltage_scaling_factor: 1000,
+            charge_enable_pin: PIN_UNUSED,
             charge_state_pin: PIN_UNUSED,
+            charger_flags: 0,
             input_pins: [PIN_UNUSED; MAX_DIGITAL_INPUTS],
             input_is_used: 0,
             input_invert: 0,
@@ -201,7 +221,9 @@ impl DevicePowerConfig {
             cfg.battery_sense_enable_pin = pwr.battery_sense_enable_pin();
             cfg.battery_sense_flags = pwr.battery_sense_flags();
             cfg.voltage_scaling_factor = pwr.voltage_scaling_factor();
+            cfg.charge_enable_pin = pwr.charge_enable_pin();
             cfg.charge_state_pin = pwr.charge_state_pin();
+            cfg.charger_flags = pwr.charger_flags();
         }
 
         if let Ok(Some(bin)) = tlvs.get::<BinaryInputs<&[u8; 30]>>() {
@@ -242,6 +264,50 @@ impl DevicePowerConfig {
     /// Returns `true` when `OD_DEVICE_FLAG_PWR_LATCH_DFF` is enabled in `SystemConfig`.
     pub const fn has_pwr_latch_dff(&self) -> bool {
         (self.device_flags & (wire::OD_DEVICE_FLAG_PWR_LATCH_DFF as u8)) != 0
+    }
+
+    /// Returns `true` when `OD_DEVICE_FLAG_XIAO_INIT` is enabled in `SystemConfig`.
+    pub const fn has_xiao_init(&self) -> bool {
+        (self.device_flags & (wire::OD_DEVICE_FLAG_XIAO_INIT as u8)) != 0
+    }
+
+    /// Returns `true` when `OD_CHARGER_FLAG_ENABLE_ACTIVE_LOW` is set in `PowerOption`.
+    pub const fn charge_enable_active_low(&self) -> bool {
+        (self.charger_flags & (wire::OD_CHARGER_FLAG_ENABLE_ACTIVE_LOW as u8)) != 0
+    }
+
+    /// Returns `true` when `OD_CHARGER_FLAG_STATE_ACTIVE_LOW` is set in `PowerOption`.
+    pub const fn charge_state_active_low(&self) -> bool {
+        (self.charger_flags & (wire::OD_CHARGER_FLAG_STATE_ACTIVE_LOW as u8)) != 0
+    }
+
+    /// Resolve charger enable (`HICHG`) and status (`/CHG`) pins from `PowerOption`,
+    /// skipping unused, out-of-range, reserved, or colliding pin assignments.
+    pub fn charger_config(&self, reserved_pins: &[u8], max_pin: u8) -> ChargerConfig {
+        let enable = if self.charge_enable_pin != PIN_UNUSED
+            && self.charge_enable_pin <= max_pin
+            && !reserved_pins.contains(&self.charge_enable_pin)
+        {
+            Some(ChargerPinConfig {
+                pin: self.charge_enable_pin,
+                active_low: self.charge_enable_active_low(),
+            })
+        } else {
+            None
+        };
+        let state = if self.charge_state_pin != PIN_UNUSED
+            && self.charge_state_pin <= max_pin
+            && !reserved_pins.contains(&self.charge_state_pin)
+            && enable.is_none_or(|e| e.pin != self.charge_state_pin)
+        {
+            Some(ChargerPinConfig {
+                pin: self.charge_state_pin,
+                active_low: self.charge_state_active_low(),
+            })
+        } else {
+            None
+        };
+        ChargerConfig { enable, state }
     }
 
     /// Returns `true` when `battery_sense_enable_pin` is configured.
@@ -724,6 +790,56 @@ mod tests {
             PowerLatchMode::HoldPin {
                 enable_pin: 13,
                 button_pin: Some(3),
+            }
+        );
+
+        // Charger enable (HICHG) + state (/CHG) resolution with polarity & conflict checks.
+        let charger = DevicePowerConfig {
+            device_flags: wire::OD_DEVICE_FLAG_XIAO_INIT as u8,
+            charge_enable_pin: 13,
+            charge_state_pin: 17,
+            charger_flags: (wire::OD_CHARGER_FLAG_ENABLE_ACTIVE_LOW
+                | wire::OD_CHARGER_FLAG_STATE_ACTIVE_LOW) as u8,
+            ..Default::default()
+        };
+        assert!(charger.has_xiao_init());
+        assert_eq!(
+            charger.charger_config(&[], 47),
+            ChargerConfig {
+                enable: Some(ChargerPinConfig {
+                    pin: 13,
+                    active_low: true,
+                }),
+                state: Some(ChargerPinConfig {
+                    pin: 17,
+                    active_low: true,
+                }),
+            }
+        );
+        // Reserved pin drops only the conflicting pin; identical pins drop state.
+        assert_eq!(
+            charger.charger_config(&[13], 47),
+            ChargerConfig {
+                enable: None,
+                state: Some(ChargerPinConfig {
+                    pin: 17,
+                    active_low: true,
+                }),
+            }
+        );
+        let colliding = DevicePowerConfig {
+            charge_enable_pin: 13,
+            charge_state_pin: 13,
+            ..Default::default()
+        };
+        assert_eq!(
+            colliding.charger_config(&[], 47),
+            ChargerConfig {
+                enable: Some(ChargerPinConfig {
+                    pin: 13,
+                    active_low: false,
+                }),
+                state: None,
             }
         );
     }

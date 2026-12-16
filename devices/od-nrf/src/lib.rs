@@ -11,7 +11,9 @@ pub mod power {
     use embassy_nrf::pac::gpio::vals::{Dir, Drive, Input as InputBuf, Pull as PacPull, Sense};
     use embassy_nrf::pac::power::vals::Mainregstatus;
     use embassy_nrf::Peri;
-    use od_device::config::{PowerLatchMode, SleepHoldPin};
+    use embassy_time::Timer;
+    use od_device::config::{ChargerConfig, PowerLatchMode, PowerRailConfig, SleepHoldPin};
+    use od_device::flex_epd::{PanelPowerGate, PANEL_RAIL_WAKE_SETTLE_MS};
     use od_device::power::SleepPinPlan;
 
     /// Highest valid nRF52840 GPIO number (`P0.00..=P0.31` = `0..=31`, `P1.00..=P1.15` = `32..=47`).
@@ -202,6 +204,114 @@ pub mod power {
             disconnect_unused_gpio_buffers(plan.retained_pin_mask(extra_preserved_pins));
             enter_system_off();
         });
+    }
+
+    /// Drive the config-resolved charger enable / `HICHG` pin (`PowerOption.charge_enable_pin`)
+    /// to its active level when configured.
+    pub fn apply_charger_enable(cfg: ChargerConfig) {
+        if let Some(en) = cfg.enable {
+            drive_pin_level(en.pin, !en.active_low);
+        }
+    }
+
+    /// Sample the config-resolved charger status pin (`PowerOption.charge_state_pin`) on demand.
+    ///
+    /// Connects the input buffer + matching pull resistor only during the brief read when
+    /// `usb_powered` is `true`, then disconnects the buffer/pull so there is zero steady-state
+    /// leakage on battery or while charging.
+    pub fn read_charge_state(cfg: ChargerConfig, usb_powered: bool) -> Option<bool> {
+        let st = cfg.state?;
+        let (port, idx) = gpio_port_and_index(st.pin)?;
+        if !usb_powered {
+            port.pin_cnf(idx).write(|w| {
+                w.set_dir(Dir::Input);
+                w.set_input(InputBuf::Disconnect);
+                w.set_pull(PacPull::Disabled);
+                w.set_sense(Sense::Disabled);
+            });
+            return Some(false);
+        }
+        let pull = if st.active_low {
+            PacPull::Pullup
+        } else {
+            PacPull::Pulldown
+        };
+        port.pin_cnf(idx).write(|w| {
+            w.set_dir(Dir::Input);
+            w.set_input(InputBuf::Connect);
+            w.set_pull(pull);
+            w.set_sense(Sense::Disabled);
+        });
+        cortex_m::asm::delay(640); // ~10 µs pull settle at 64 MHz
+        let high = (port.in_().read().0 & (1u32 << idx)) != 0;
+        port.pin_cnf(idx).write(|w| {
+            w.set_dir(Dir::Input);
+            w.set_input(InputBuf::Disconnect);
+            w.set_pull(PacPull::Disabled);
+            w.set_sense(Sense::Disabled);
+        });
+        Some(if st.active_low { !high } else { high })
+    }
+
+    /// Config-driven [`PanelPowerGate`] for nRF52840 boards (`SystemConfig.pwr_pin`).
+    ///
+    /// When `rail` is `None`, all operations are no-ops. When `Some(rail)`,
+    /// [`power_off`] parks `CS`/`SCK`/`MOSI` LOW before cutting the rail so the
+    /// panel cannot be phantom-powered through ESD clamp diodes, and [`power_on`]
+    /// re-enables the rail, waits [`PANEL_RAIL_WAKE_SETTLE_MS`], and restores `CS` HIGH.
+    pub struct NrfPanelPowerGate {
+        rail: Option<PowerRailConfig>,
+        cs_pin: u8,
+        sck_pin: u8,
+        mosi_pin: u8,
+        powered: bool,
+    }
+
+    impl NrfPanelPowerGate {
+        pub const fn new(
+            rail: Option<PowerRailConfig>,
+            cs_pin: u8,
+            sck_pin: u8,
+            mosi_pin: u8,
+            initially_powered: bool,
+        ) -> Self {
+            Self {
+                rail,
+                cs_pin,
+                sck_pin,
+                mosi_pin,
+                powered: initially_powered,
+            }
+        }
+    }
+
+    impl PanelPowerGate for NrfPanelPowerGate {
+        async fn power_on(&mut self) {
+            let Some(rail) = self.rail else {
+                return;
+            };
+            if self.powered {
+                return;
+            }
+            drive_pin_level(rail.pin, !rail.active_low);
+            Timer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
+            drive_pin_level(self.cs_pin, true);
+            drive_pin_level(self.sck_pin, false);
+            drive_pin_level(self.mosi_pin, false);
+            self.powered = true;
+        }
+
+        async fn power_off(&mut self) {
+            let Some(rail) = self.rail else {
+                return;
+            };
+            drive_pin_level(self.cs_pin, false);
+            drive_pin_level(self.sck_pin, false);
+            drive_pin_level(self.mosi_pin, false);
+            Timer::after_millis(1).await;
+            drive_pin_level(rail.pin, rail.active_low);
+            self.powered = false;
+        }
     }
 
     /// Park an output pin driven HIGH (e.g., EPD `CS` / `RST`).

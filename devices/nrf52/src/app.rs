@@ -263,12 +263,13 @@ pub async fn boot_config_async<'d>(flash: Option<NrfFlashRegion<'d>>) -> BootCon
     }
 }
 
-pub async fn run<'d, C, SPI, DC, RST, BUSY, P>(
+pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     controller: C,
     spi: SPI,
     dc: DC,
     rst: RST,
     busy: BUSY,
+    power_gate: PWR,
     stage: &mut [u8],
     boot: BootConfig<'d>,
 ) where
@@ -277,6 +278,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, P>(
     DC: OutputPin<Error = P>,
     RST: OutputPin<Error = P>,
     BUSY: InputPin<Error = P> + Wait,
+    PWR: od_device::flex_epd::PanelPowerGate,
 {
     static DEFAULT_CONFIG: StaticCell<[u8; 2048]> = StaticCell::new();
     let default_storage = DEFAULT_CONFIG.init([0u8; 2048]);
@@ -311,8 +313,16 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, P>(
             let active_len = persistence.current_config().len();
             active_storage[..active_len].copy_from_slice(persistence.current_config());
             app_cfg.apply_config(&active_storage[..active_len]);
-            let sink =
-                FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
+            let mut sink = FlexDisplaySink::with_power_gate(
+                spi,
+                dc,
+                rst,
+                busy,
+                power_gate,
+                stage,
+                &active_storage[..active_len],
+            );
+            sink.power_off_idle().await;
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,
                 app_cfg,
@@ -324,14 +334,16 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, P>(
         None => {
             active_storage[..boot.default_len].copy_from_slice(default_blob);
             app_cfg.apply_config(&active_storage[..boot.default_len]);
-            let sink = FlexDisplaySink::new(
+            let mut sink = FlexDisplaySink::with_power_gate(
                 spi,
                 dc,
                 rst,
                 busy,
+                power_gate,
                 stage,
                 &active_storage[..boot.default_len],
             );
+            sink.power_off_idle().await;
             let persistence = NoopConfigPersistence::new(default_blob);
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
                 controller,

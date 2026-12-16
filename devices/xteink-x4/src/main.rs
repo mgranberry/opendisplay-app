@@ -402,6 +402,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut l2_pin = adc1_cfg.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
     let power_cfg = od_device::config::DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
+    let charger_cfg = power_cfg.charger_config(X4_SLEEP_HOLD_RESERVED_PINS, ESP32C3_MAX_PIN);
+    od_esp32::power::apply_charger_enable(charger_cfg);
     let sleep_plan = SleepPinPlan::from_config(
         &power_cfg,
         X4_SLEEP_HOLD_RESERVED_PINS,
@@ -430,6 +432,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
         };
     let initial_usb = usb_sense.is_high();
+    if let Some(charging) = od_esp32::power::read_charge_state(charger_cfg, initial_usb) {
+        app::TELEMETRY.update_charging(charging);
+    }
     app::TELEMETRY.update_buttons(0, false);
     let mut tsens = match TemperatureSensor::new(peripherals.TSENS, TsensConfig::default()) {
         Ok(mut sensor) => {
