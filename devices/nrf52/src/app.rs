@@ -385,6 +385,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     controller: C,
     panel: PanelIo<'static, SPI, DC, RST, BUSY, PWR>,
     boot: BootConfig<'d>,
+    mpsl: &'static nrf_sdc::mpsl::MultiprotocolServiceLayer<'static>,
 ) where
     C: od_device_ble::LinkController,
     SPI: SpiDevice,
@@ -450,11 +451,13 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             let mut sink = panel.into_sink(&active_storage[..active_len]);
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
-            od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
+            crate::ota::mark_ota_booted(mpsl).await;
+            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
                 sink,
                 persistence,
+                crate::ota::NrfOtaSink::new(mpsl),
             )
             .await;
         }
@@ -465,11 +468,13 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
             let persistence = NoopConfigPersistence::new(default_blob);
-            od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
+            crate::ota::mark_ota_booted(mpsl).await;
+            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
                 sink,
                 persistence,
+                crate::ota::NrfOtaSink::new(mpsl),
             )
             .await;
         }

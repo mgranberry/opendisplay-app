@@ -61,6 +61,7 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
 
 mod app;
 mod en04;
+mod ota;
 mod usb_serial;
 
 // Linker symbols are addresses, never dereferenced.
@@ -674,5 +675,5 @@ async fn main(spawner: Spawner) {
         power_gate,
         stage: epd_stage,
     };
-    app::run(controller, panel, boot_cfg).await;
+    app::run(controller, panel, boot_cfg, mpsl).await;
 }
