@@ -294,6 +294,9 @@ impl UploadImageSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompoundStep {
     ReadConfig,
+    /// Replace the persisted device config (`CMD_CONFIG_WRITE`/`CMD_CONFIG_CHUNK`). The bytes are
+    /// a complete, CRC-valid outer config frame; the device resets after the final ACK.
+    WriteConfig(Vec<u8>),
     ReadIdent,
     UploadImage(UploadImageSpec),
     /// Pause between steps until the caller supplies the next step or advances
@@ -314,6 +317,7 @@ impl CompoundStep {
     pub fn retained_bytes(&self) -> usize {
         match self {
             Self::UploadImage(spec) => spec.retained_bytes(),
+            Self::WriteConfig(config) => config.len(),
             Self::VerifyOrRecover { label } => label.len(),
             Self::PlannedReconnect {
                 new_route: Some(rk),
@@ -330,7 +334,10 @@ impl CompoundStep {
 
     /// Single source of truth for whether a step mutates device state or endpoint binding.
     pub fn is_mutating(&self) -> bool {
-        matches!(self, Self::UploadImage(_) | Self::PlannedReconnect { .. })
+        matches!(
+            self,
+            Self::UploadImage(_) | Self::WriteConfig(_) | Self::PlannedReconnect { .. }
+        )
     }
 
     /// True if this step requests a partial-display mutation (blocked until display baseline is confirmed).
@@ -352,6 +359,7 @@ impl CompoundStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobSpec {
     ReadConfig,
+    WriteConfig(Vec<u8>),
     ReadIdent,
     UploadImage(UploadImageSpec),
     ReconcileState,
@@ -363,6 +371,7 @@ impl JobSpec {
         match self {
             Self::ReadConfig | Self::ReadIdent | Self::ReconcileState => Some(0),
             Self::UploadImage(spec) => Some(spec.retained_bytes()),
+            Self::WriteConfig(config) => Some(config.len()),
             Self::Compound { steps } => {
                 let mut total = 0usize;
                 for step in steps {
@@ -376,7 +385,7 @@ impl JobSpec {
     pub fn is_mutating(&self) -> bool {
         match self {
             Self::ReadConfig | Self::ReadIdent | Self::ReconcileState => false,
-            Self::UploadImage(_) => true,
+            Self::UploadImage(_) | Self::WriteConfig(_) => true,
             Self::Compound { steps } => steps.iter().any(CompoundStep::is_mutating),
         }
     }
@@ -385,6 +394,7 @@ impl JobSpec {
         match self {
             Self::ReadConfig | Self::ReadIdent | Self::ReconcileState => false,
             Self::UploadImage(spec) => spec.want_partial,
+            Self::WriteConfig(_) => false,
             Self::Compound { steps } => steps.iter().any(CompoundStep::is_partial_mutation),
         }
     }
@@ -393,6 +403,7 @@ impl JobSpec {
         match self {
             Self::ReadConfig | Self::ReadIdent | Self::ReconcileState => false,
             Self::UploadImage(spec) => spec.security == DirectSecurity::Encrypted,
+            Self::WriteConfig(_) => false,
             Self::Compound { steps } => steps.iter().any(CompoundStep::requires_encryption),
         }
     }
@@ -415,6 +426,10 @@ impl JobSpec {
                 steps: vec![CompoundStep::UploadImage(spec)],
                 is_reconcile: false,
             },
+            Self::WriteConfig(config) => DecomposedJob {
+                steps: vec![CompoundStep::WriteConfig(config)],
+                is_reconcile: false,
+            },
             Self::Compound { steps } => DecomposedJob {
                 steps,
                 is_reconcile: false,
@@ -433,6 +448,7 @@ pub enum JobStage {
     Connecting,
     Authenticating,
     ReadingConfig,
+    WritingConfig,
     ReadingIdent,
     Uploading,
     AwaitingRefresh,
@@ -469,6 +485,10 @@ pub enum StepResult {
         target: FirmwareTarget,
         panel: Option<(u16, u16)>,
         protocol_minor: u8,
+    },
+    /// Device ACKed the final `CMD_CONFIG_CHUNK`; it resets itself to apply the config.
+    ConfigWritten {
+        bytes: usize,
     },
     ImageUploaded {
         route: TransferRoute,

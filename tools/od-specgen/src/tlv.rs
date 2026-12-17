@@ -14,6 +14,7 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
          use crate::wire::WireWriter;\n\n",
     );
     let mut legacy = Vec::new();
+    let mut field_rows = Vec::new();
     for (section, field_key) in [
         ("packet_types", "fields"),
         ("length_prefixed_types", "head"),
@@ -70,6 +71,17 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
             }
             if !extended {
                 legacy.push((id, offset));
+                for (field_name, index, width, mask, kind) in &members {
+                    field_rows.push((
+                        name.to_owned(),
+                        id,
+                        field_name.to_string(),
+                        *index,
+                        *width,
+                        *mask,
+                        kind.unwrap_or("").to_owned(),
+                    ));
+                }
             }
             let type_name = match name {
                 "display" => "DisplayConfig".into(),
@@ -385,6 +397,30 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
         writeln!(out, "        {id:#04x} => Some({size}),")?;
     }
     writeln!(out, "        _ => None,\n    }}\n}}")?;
+    writeln!(
+        out,
+        "\n/// One named field of a fixed-size config packet, for tools that read or patch config bytes.\n\
+         #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n\
+         pub struct ConfigField {{\n\
+         \x20   pub packet: &'static str,\n\
+         \x20   pub packet_id: u8,\n\
+         \x20   pub field: &'static str,\n\
+         \x20   pub offset: usize,\n\
+         \x20   pub width: usize,\n\
+         \x20   /// Writable bits for one-byte bitfields (`0xff` when every bit is defined).\n\
+         \x20   pub mask: u8,\n\
+         \x20   /// Schema value type (`text`, `bytes`, ...), empty for plain numbers.\n\
+         \x20   pub kind: &'static str,\n\
+         }}\n\n\
+         pub const CONFIG_FIELDS: &[ConfigField] = &["
+    )?;
+    for (packet, id, field, offset, width, mask, kind) in &field_rows {
+        writeln!(
+            out,
+            "    ConfigField {{ packet: \"{packet}\", packet_id: {id:#04x}, field: \"{field}\", offset: {offset}, width: {width}, mask: {mask:#04x}, kind: \"{kind}\" }},"
+        )?;
+    }
+    writeln!(out, "];")?;
     Ok(out)
 }
 

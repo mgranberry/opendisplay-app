@@ -13,10 +13,12 @@
 mod direct;
 mod pipe;
 mod read;
+mod write;
 
 pub(crate) use direct::DirectUploadDriver;
 pub(crate) use pipe::PipeUploadDriver;
 pub(crate) use read::{ConfigReadDriver, ReadIdentDriver};
+pub(crate) use write::ConfigWriteDriver;
 
 use std::collections::VecDeque;
 
@@ -59,6 +61,7 @@ pub(super) fn tx_buf_cap(max_payload: usize) -> usize {
 
 pub(crate) enum DriverStep {
     ConfigRead(Box<ConfigReadDriver>),
+    ConfigWrite(Box<ConfigWriteDriver>),
     ReadIdent(Box<ReadIdentDriver>),
     PipeUpload(Box<PipeUploadDriver>),
     DirectUpload(Box<DirectUploadDriver>),
@@ -68,6 +71,7 @@ impl DriverStep {
     pub(crate) fn stage(&self) -> JobStage {
         match self {
             Self::ConfigRead(_) => JobStage::ReadingConfig,
+            Self::ConfigWrite(_) => JobStage::WritingConfig,
             Self::ReadIdent(_) => JobStage::ReadingIdent,
             Self::PipeUpload(_) | Self::DirectUpload(_) => JobStage::Uploading,
         }
@@ -76,13 +80,17 @@ impl DriverStep {
     pub(crate) fn max_concurrent_writes(&self, cfg_pipe_writes: usize) -> usize {
         match self {
             Self::PipeUpload(_) => cfg_pipe_writes.max(1),
-            Self::ConfigRead(_) | Self::ReadIdent(_) | Self::DirectUpload(_) => 1,
+            Self::ConfigRead(_)
+            | Self::ConfigWrite(_)
+            | Self::ReadIdent(_)
+            | Self::DirectUpload(_) => 1,
         }
     }
 
     pub(crate) fn is_outcome_uncertain(&self) -> bool {
         match self {
             Self::ConfigRead(_) | Self::ReadIdent(_) => false,
+            Self::ConfigWrite(c) => c.is_outcome_uncertain(),
             Self::PipeUpload(p) => p.is_outcome_uncertain(),
             Self::DirectUpload(d) => d.is_outcome_uncertain(),
         }
@@ -91,6 +99,7 @@ impl DriverStep {
     pub(crate) fn poll(&mut self, now_ms: u64, available_write_slots: usize) -> DriverPoll {
         match self {
             Self::ConfigRead(c) => c.poll(now_ms),
+            Self::ConfigWrite(c) => c.poll(now_ms),
             Self::ReadIdent(r) => r.poll(now_ms),
             Self::PipeUpload(p) => p.poll(now_ms, available_write_slots),
             Self::DirectUpload(d) => d.poll(now_ms),
@@ -100,6 +109,7 @@ impl DriverStep {
     pub(crate) fn on_write_completed(&mut self, now_ms: u64, kind: WriteKind) -> DriverProgress {
         match self {
             Self::ConfigRead(c) => c.on_write_completed(now_ms),
+            Self::ConfigWrite(c) => c.on_write_completed(now_ms),
             Self::ReadIdent(r) => r.on_write_completed(now_ms),
             Self::PipeUpload(p) => p.on_write_completed(now_ms, kind),
             Self::DirectUpload(d) => d.on_write_completed(now_ms),
@@ -109,6 +119,7 @@ impl DriverStep {
     pub(crate) fn on_notification(&mut self, now_ms: u64, frame: &[u8]) -> DriverProgress {
         match self {
             Self::ConfigRead(c) => c.on_notification(now_ms, frame),
+            Self::ConfigWrite(c) => c.on_notification(now_ms, frame),
             Self::ReadIdent(r) => r.on_notification(now_ms, frame),
             Self::PipeUpload(p) => p.on_notification(now_ms, frame),
             Self::DirectUpload(d) => d.on_notification(now_ms, frame),
@@ -121,9 +132,10 @@ impl DriverStep {
     ) -> (DriverProgress, Option<(u64, DriverDeadlineKind)>) {
         match self {
             Self::PipeUpload(p) => (p.on_ack_retry_timeout(now_ms), p.next_deadline()),
-            Self::ConfigRead(_) | Self::ReadIdent(_) | Self::DirectUpload(_) => {
-                (DriverProgress::None, None)
-            }
+            Self::ConfigRead(_)
+            | Self::ConfigWrite(_)
+            | Self::ReadIdent(_)
+            | Self::DirectUpload(_) => (DriverProgress::None, None),
         }
     }
 }
@@ -268,7 +280,28 @@ impl SessionBuffers {
         label: &str,
     ) -> Result<Self, FailureReason> {
         let cmd = wire_cmd_frame(cmd_opcode);
-        if cmd.len() > max_payload {
+        Self::start_frame(
+            &cmd,
+            mode,
+            now_ms,
+            timeout_ms,
+            max_payload,
+            early_cap,
+            label,
+        )
+    }
+
+    /// Start one request carrying an already encoded command `frame` (header + payload).
+    pub(super) fn start_frame(
+        frame: &[u8],
+        mode: ReplyMode,
+        now_ms: u64,
+        timeout_ms: u64,
+        max_payload: usize,
+        early_cap: usize,
+        label: &str,
+    ) -> Result<Self, FailureReason> {
+        if frame.len() > max_payload {
             return Err(FailureReason::Protocol(
                 "control frame exceeds route max_payload".into(),
             ));
@@ -279,7 +312,7 @@ impl SessionBuffers {
             let mut session = Session::new(&mut tx_buf, &mut reply_buf);
             let op = session
                 .start(Request {
-                    frame: &cmd,
+                    frame,
                     phase: SessionPhase::Reply,
                     mode,
                     send_at: to_ms(now_ms),

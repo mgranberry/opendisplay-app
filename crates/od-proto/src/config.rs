@@ -224,6 +224,16 @@ pub struct ConfigWriter<'a> {
     failed: bool,
 }
 
+/// Borrow-free snapshot of a [`ConfigWriter`], so a host driver can own the config bytes and the
+/// writer position side by side (the same pause/resume shape as `ConfigReaderState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigWriterState {
+    offset: usize,
+    started: bool,
+    outstanding_opcode: Option<u16>,
+    failed: bool,
+}
+
 #[derive(Clone, Copy)]
 struct WriteFrameShape {
     opcode: u16,
@@ -263,6 +273,31 @@ impl<'a> ConfigWriter<'a> {
     #[cfg(kani)]
     pub(crate) fn from_validated_for_proof(config: &'a [u8]) -> Self {
         Self::initialize(config)
+    }
+
+    /// Snapshot the writer position so `config` can be released and re-borrowed later.
+    pub fn pause(&self) -> ConfigWriterState {
+        ConfigWriterState {
+            offset: self.offset,
+            started: self.started,
+            outstanding_opcode: self.outstanding_opcode,
+            failed: self.failed,
+        }
+    }
+
+    /// Continue a paused writer over the same, already validated `config` bytes.
+    /// Returns `InvalidLength` if the state does not fit `config`.
+    pub fn resume(config: &'a [u8], state: ConfigWriterState) -> Result<Self, ConfigError> {
+        if state.offset > config.len() {
+            return Err(ConfigError::InvalidLength);
+        }
+        Ok(Self {
+            config,
+            offset: state.offset,
+            started: state.started,
+            outstanding_opcode: state.outstanding_opcode,
+            failed: state.failed,
+        })
     }
 
     /// Writes the next command header and payload into `output`.

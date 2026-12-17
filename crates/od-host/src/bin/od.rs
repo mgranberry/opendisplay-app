@@ -3,6 +3,9 @@
 //! Starts with deterministic scripted targets and indexed fixtures (`mono_odd`,
 //! `aligned_24x8_*`) while keeping the shared Rust timing/JSONL report contract.
 
+#[path = "od/config.rs"]
+mod config;
+
 use std::env;
 use std::future::Future;
 use std::pin::pin;
@@ -48,6 +51,7 @@ fn main() -> ExitCode {
         Some("scan") => run_scan(&args[1..]),
         Some("info") => run_info(&args[1..]),
         Some("upload") => run_upload(&args[1..]),
+        Some("config") => config::run(&args[1..]),
         Some("--help") | Some("-h") | None => {
             eprintln!(
                 "usage:\n  \
@@ -60,6 +64,7 @@ fn main() -> ExitCode {
                   [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] [--refine] \
                   [--pipe-ack-every <N>] [--timeout-ms <N>] [--jsonl]"
             );
+            eprintln!("{}", config::usage());
             EXIT_USAGE
         }
         Some(other) => {
@@ -2193,7 +2198,7 @@ fn run_upload_ble(
         }
     };
     let (frame, resolved_drive_mode) =
-        match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
+        match resolve_upload_frame(fixture_name, named_frame, &snap, opts) {
             Ok(f) => f,
             Err(msg) => {
                 transport.disconnect_blocking();

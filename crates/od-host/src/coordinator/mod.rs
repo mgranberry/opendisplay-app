@@ -46,8 +46,8 @@ use od_proto::upload_policy::{
 
 use cache::{CacheLookup, ProgressBroker, ResultCache};
 use driver::{
-    ConfigReadDriver, DirectUploadDriver, DriverDeadlineKind, DriverProgress, DriverStep,
-    PipeUploadDriver, ReadIdentDriver,
+    ConfigReadDriver, ConfigWriteDriver, DirectUploadDriver, DriverDeadlineKind, DriverProgress,
+    DriverStep, PipeUploadDriver, ReadIdentDriver,
 };
 use identity::IdentityRegistry;
 use ports::{AuthOutcome, Authenticator, RecoveryObligation, RecoveryRecord, Storage};
@@ -599,6 +599,10 @@ impl<S: Storage> Coordinator<S> {
                         return Err(RejectReason::InvalidSpec);
                     }
                 }
+            }
+            JobSpec::WriteConfig(config) => {
+                od_proto::config::ConfigWriter::new(config)
+                    .map_err(|_| RejectReason::InvalidSpec)?;
             }
             JobSpec::ReadConfig | JobSpec::ReadIdent | JobSpec::ReconcileState => {}
         }
@@ -1630,6 +1634,25 @@ impl<S: Storage> Coordinator<S> {
                                     RunningStepKind::Normal
                                 },
                                 DriverStep::ConfigRead(Box::new(drv)),
+                            );
+                            Action::StartedDriver
+                        }
+                        Err(r) => Action::Fail(r, uncertain_so_far),
+                    }
+                }
+                CompoundStep::WriteConfig(config) => {
+                    match ConfigWriteDriver::start(
+                        now_ms,
+                        self.config.upload_inactivity_timeout_ms,
+                        max_payload,
+                        self.config.max_pending_early_notifications,
+                        DriverDeadlineKind::UploadInactivity,
+                        config.clone(),
+                    ) {
+                        Ok(drv) => {
+                            active.phase = ActivePhase::running_driver(
+                                RunningStepKind::Normal,
+                                DriverStep::ConfigWrite(Box::new(drv)),
                             );
                             Action::StartedDriver
                         }

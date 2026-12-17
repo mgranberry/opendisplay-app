@@ -15,6 +15,7 @@ od-photo = { path = "../od-photo", optional = true }
 zlib-rs = "=0.6.9"
 
 sha2 = "=0.10.9"
+serde_json = "1"
 btleplug = { version = "0.11", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"], optional = true }
 
@@ -23,7 +24,6 @@ name = "ble_idle_relax_bench"
 required-features = ["ble-btleplug"]
 
 [dev-dependencies]
-serde_json = "1"
 od-device = { path = "../od-device", features = ["epd", "bounded-inflate"] }
 embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 embedded-hal = "1"
