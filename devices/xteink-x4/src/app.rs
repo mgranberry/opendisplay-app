@@ -156,6 +156,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     async fn mark_healthy(&mut self) {
+        crate::ota::mark_ota_valid();
         if !self.allow_write() {
             return;
         }
@@ -473,11 +474,12 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
             let mut sink =
                 FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
-            od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
+            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
                 sink,
                 persistence,
+                crate::ota::EspOtaSink::probe(),
             )
             .await;
         }
@@ -494,11 +496,12 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
             );
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             let persistence = NoopConfigPersistence::new(default_blob);
-            od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
+            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
                 sink,
                 persistence,
+                crate::ota::EspOtaSink::probe(),
             )
             .await;
         }
