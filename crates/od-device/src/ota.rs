@@ -1,0 +1,613 @@
+//! Unified Compressed BLE OTA receiver (`0x00A0`–`0x00A3`).
+//!
+//! Platform crates implement [`OtaSink`] (writing decompressed firmware bytes to
+//! the inactive flash slot and marking it pending on `finish()`). [`OtaReceiver`]
+//! owns the streaming 512 B-window zlib inflater, FIPS 180-4 SHA-256 verifier,
+//! and modulo-256 SACK state machine with zero heap allocation.
+
+use od_ota::sha256::{Sha256, SHA256_LEN};
+use od_ota::wire::{
+    decode_command, encode_abort_ok, encode_data_ack, encode_error_reply, encode_finish_ok,
+    encode_ready_reply, OtaCommand, OtaDataAck, OtaErrorCode, OtaReadyReply, OtaTarget,
+    CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START, OTA_FLAG_ZLIB, OTA_WIRE_VERSION,
+};
+use od_proto::direct_receiver::DirectInflater;
+use od_proto::inflate::BoundedZlibInflater;
+
+/// Default sliding-window size advertised in `OtaReadyReply`.
+pub const OTA_DEFAULT_WINDOW: u8 = 8;
+/// Default SACK cadence (frames per ACK) advertised in `OtaReadyReply`.
+pub const OTA_DEFAULT_ACK_EVERY: u8 = 4;
+/// Default maximum `CMD_OTA_DATA` payload bytes per BLE write.
+pub const OTA_DEFAULT_MAX_FRAME: u16 = 240;
+/// Stack-allocated decompression chunk buffer size.
+const INFLATE_CHUNK_LEN: usize = 256;
+
+/// Platform flash-slot sink for Unified BLE OTA.
+#[allow(async_fn_in_trait)]
+pub trait OtaSink {
+    /// Hardware target accepted by this device (`None` if OTA is unsupported).
+    fn target(&self) -> Option<OtaTarget>;
+
+    /// Maximum firmware image size (bytes) accepted by the inactive slot.
+    fn slot_size(&self) -> u32;
+
+    /// Prepare the inactive slot for a new firmware image of `total_len` bytes.
+    async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode>;
+
+    /// Write a contiguous decompressed chunk at `offset` in the inactive slot.
+    async fn write_chunk(&mut self, offset: u32, data: &[u8]) -> Result<(), OtaErrorCode>;
+
+    /// Finalize, flush, and mark the inactive slot pending for the next boot.
+    async fn finish(&mut self) -> Result<(), OtaErrorCode>;
+
+    /// Abort an in-progress OTA session (best-effort cleanup).
+    async fn abort(&mut self) {}
+}
+
+/// Default no-op OTA sink for targets that have not wired flash-slot updates yet.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopOtaSink;
+
+impl OtaSink for NoopOtaSink {
+    fn target(&self) -> Option<OtaTarget> {
+        None
+    }
+
+    fn slot_size(&self) -> u32 {
+        0
+    }
+
+    async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+
+    async fn write_chunk(&mut self, _offset: u32, _data: &[u8]) -> Result<(), OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+
+    async fn finish(&mut self) -> Result<(), OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+}
+
+/// Action returned by [`OtaReceiver::handle_frame`] for the BLE transport loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtaAction {
+    /// No notification needed for this frame (pipelined `OTA_DATA` frame).
+    None,
+    /// Send `reply_buf[..len]` as a GATT notification.
+    Reply(usize),
+    /// Send `reply_buf[..len]`, wait briefly for BLE TX drain, then reboot.
+    RebootAfterReply(usize),
+}
+
+/// Stateful, allocation-free Unified Compressed BLE OTA receiver.
+pub struct OtaReceiver {
+    active: bool,
+    compressed: bool,
+    total_len: u32,
+    written_len: u32,
+    expected_sha256: [u8; SHA256_LEN],
+    sha256: Sha256,
+    inflater: BoundedZlibInflater,
+    next_seq: u8,
+    ack_every: u8,
+    unacked: u8,
+    max_frame: u16,
+}
+
+impl Default for OtaReceiver {
+    fn default() -> Self {
+        Self::new(OTA_DEFAULT_MAX_FRAME)
+    }
+}
+
+impl OtaReceiver {
+    pub fn new(max_frame: u16) -> Self {
+        Self {
+            active: false,
+            compressed: false,
+            total_len: 0,
+            written_len: 0,
+            expected_sha256: [0u8; SHA256_LEN],
+            sha256: Sha256::new(),
+            inflater: BoundedZlibInflater::new(),
+            next_seq: 0,
+            ack_every: OTA_DEFAULT_ACK_EVERY,
+            unacked: 0,
+            max_frame,
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Abort any in-progress OTA session (e.g. on BLE disconnect).
+    pub async fn abort_if_active<S: OtaSink>(&mut self, sink: &mut S) {
+        if self.active {
+            self.active = false;
+            sink.abort().await;
+        }
+    }
+
+    /// Process one OTA GATT command frame (`0x00A0`–`0x00A3`).
+    pub async fn handle_frame<S: OtaSink>(
+        &mut self,
+        frame: &[u8],
+        sink: &mut S,
+        allow_write: bool,
+        reply_buf: &mut [u8],
+    ) -> OtaAction {
+        let op_lo = frame.get(1).copied().unwrap_or(0);
+        let cmd = match decode_command(frame) {
+            Ok(c) => c,
+            Err(_) => {
+                return Self::err_reply(op_lo, OtaErrorCode::BadState, reply_buf);
+            }
+        };
+
+        match cmd {
+            OtaCommand::Start(req) => {
+                if self.active {
+                    self.active = false;
+                    sink.abort().await;
+                }
+                if !allow_write {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::LowBattery,
+                        reply_buf,
+                    );
+                }
+                let Some(sink_target) = sink.target() else {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::Unsupported,
+                        reply_buf,
+                    );
+                };
+                if sink.slot_size() == 0 {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::Unsupported,
+                        reply_buf,
+                    );
+                }
+                if req.target != sink_target {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::TargetMismatch,
+                        reply_buf,
+                    );
+                }
+                if req.total_len == 0 || req.total_len > sink.slot_size() {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::ImageTooLarge,
+                        reply_buf,
+                    );
+                }
+                if let Err(code) = sink.begin(req.total_len).await {
+                    return Self::err_reply(CMD_OTA_START as u8, code, reply_buf);
+                }
+                let compressed = (req.flags & OTA_FLAG_ZLIB) != 0;
+                if compressed && self.inflater.begin(req.total_len).is_err() {
+                    sink.abort().await;
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::DecompressError,
+                        reply_buf,
+                    );
+                }
+
+                self.active = true;
+                self.compressed = compressed;
+                self.total_len = req.total_len;
+                self.written_len = 0;
+                self.expected_sha256 = req.sha256;
+                self.sha256 = Sha256::new();
+                self.next_seq = 0;
+                self.unacked = 0;
+
+                let ready = OtaReadyReply {
+                    version: OTA_WIRE_VERSION,
+                    max_window: OTA_DEFAULT_WINDOW,
+                    max_ack_every: self.ack_every,
+                    max_frame: self.max_frame,
+                    slot_size: sink.slot_size(),
+                    flags: OTA_FLAG_ZLIB,
+                };
+                match encode_ready_reply(&ready, reply_buf) {
+                    Ok(n) => OtaAction::Reply(n),
+                    Err(_) => OtaAction::None,
+                }
+            }
+
+            OtaCommand::Data { seq, payload } => {
+                if !self.active {
+                    return Self::err_reply(CMD_OTA_DATA as u8, OtaErrorCode::BadState, reply_buf);
+                }
+                if seq != self.next_seq {
+                    // Out-of-order or duplicate frame: emit an immediate SACK for the
+                    // last contiguous frame so the host retransmits from `next_seq`.
+                    let ack = OtaDataAck {
+                        highest_seq: self.next_seq.wrapping_sub(1),
+                        ack_mask: 0,
+                    };
+                    self.unacked = 0;
+                    return match encode_data_ack(&ack, reply_buf) {
+                        Ok(n) => OtaAction::Reply(n),
+                        Err(_) => OtaAction::None,
+                    };
+                }
+
+                let write_res = if self.compressed {
+                    self.push_compressed(payload, sink).await
+                } else {
+                    self.write_decompressed(payload, sink).await
+                };
+                if let Err(code) = write_res {
+                    self.active = false;
+                    sink.abort().await;
+                    return Self::err_reply(CMD_OTA_DATA as u8, code, reply_buf);
+                }
+
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.unacked = self.unacked.saturating_add(1);
+                if self.unacked >= self.ack_every {
+                    self.unacked = 0;
+                    let ack = OtaDataAck {
+                        highest_seq: seq,
+                        ack_mask: 0,
+                    };
+                    match encode_data_ack(&ack, reply_buf) {
+                        Ok(n) => OtaAction::Reply(n),
+                        Err(_) => OtaAction::None,
+                    }
+                } else {
+                    OtaAction::None
+                }
+            }
+
+            OtaCommand::Finish => {
+                if !self.active {
+                    return Self::err_reply(
+                        CMD_OTA_FINISH as u8,
+                        OtaErrorCode::BadState,
+                        reply_buf,
+                    );
+                }
+                if self.compressed {
+                    if let Err(code) = self.flush_compressed(sink).await {
+                        self.active = false;
+                        sink.abort().await;
+                        return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
+                    }
+                }
+                if self.written_len != self.total_len {
+                    self.active = false;
+                    sink.abort().await;
+                    return Self::err_reply(
+                        CMD_OTA_FINISH as u8,
+                        OtaErrorCode::LengthMismatch,
+                        reply_buf,
+                    );
+                }
+                let digest = self.sha256.clone().finalize();
+                if digest != self.expected_sha256 {
+                    self.active = false;
+                    sink.abort().await;
+                    return Self::err_reply(
+                        CMD_OTA_FINISH as u8,
+                        OtaErrorCode::HashMismatch,
+                        reply_buf,
+                    );
+                }
+                self.active = false;
+                if let Err(code) = sink.finish().await {
+                    sink.abort().await;
+                    return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
+                }
+                match encode_finish_ok(reply_buf) {
+                    Ok(n) => OtaAction::RebootAfterReply(n),
+                    Err(_) => OtaAction::None,
+                }
+            }
+
+            OtaCommand::Abort => {
+                self.active = false;
+                sink.abort().await;
+                match encode_abort_ok(reply_buf) {
+                    Ok(n) => OtaAction::Reply(n),
+                    Err(_) => OtaAction::None,
+                }
+            }
+        }
+    }
+
+    async fn write_decompressed<S: OtaSink>(
+        &mut self,
+        data: &[u8],
+        sink: &mut S,
+    ) -> Result<(), OtaErrorCode> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let chunk_len = u32::try_from(data.len()).map_err(|_| OtaErrorCode::LengthMismatch)?;
+        let next_len = self
+            .written_len
+            .checked_add(chunk_len)
+            .ok_or(OtaErrorCode::LengthMismatch)?;
+        if next_len > self.total_len {
+            return Err(OtaErrorCode::LengthMismatch);
+        }
+        self.sha256.update(data);
+        sink.write_chunk(self.written_len, data).await?;
+        self.written_len = next_len;
+        Ok(())
+    }
+
+    async fn push_compressed<S: OtaSink>(
+        &mut self,
+        mut input: &[u8],
+        sink: &mut S,
+    ) -> Result<(), OtaErrorCode> {
+        let mut out = [0u8; INFLATE_CHUNK_LEN];
+        while !input.is_empty() {
+            let res = self
+                .inflater
+                .push_chunk(input, &mut out)
+                .map_err(|_| OtaErrorCode::DecompressError)?;
+            if res.produced > 0 {
+                self.write_decompressed(&out[..res.produced], sink).await?;
+            }
+            if res.consumed == 0 && res.produced == 0 {
+                return Err(OtaErrorCode::DecompressError);
+            }
+            input = &input[res.consumed..];
+        }
+        Ok(())
+    }
+
+    async fn flush_compressed<S: OtaSink>(&mut self, sink: &mut S) -> Result<(), OtaErrorCode> {
+        let mut out = [0u8; INFLATE_CHUNK_LEN];
+        loop {
+            let produced = self
+                .inflater
+                .finish_chunk(&mut out)
+                .map_err(|_| OtaErrorCode::DecompressError)?;
+            if produced == 0 {
+                break;
+            }
+            self.write_decompressed(&out[..produced], sink).await?;
+        }
+        Ok(())
+    }
+
+    fn err_reply(op_lo: u8, code: OtaErrorCode, reply_buf: &mut [u8]) -> OtaAction {
+        match encode_error_reply(op_lo, code, reply_buf) {
+            Ok(n) => OtaAction::Reply(n),
+            Err(_) => OtaAction::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    fn sha256(data: &[u8]) -> [u8; SHA256_LEN] {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finalize()
+    }
+    use od_ota::wire::{
+        decode_reply, encode_abort, encode_data, encode_finish, encode_start, OtaReply,
+        OtaStartRequest,
+    };
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("sync test future returned Pending"),
+        }
+    }
+
+    struct MemOtaSink {
+        target: OtaTarget,
+        buf: [u8; 1024],
+        len: usize,
+        finished: bool,
+        aborted: bool,
+    }
+
+    impl MemOtaSink {
+        fn new(target: OtaTarget) -> Self {
+            Self {
+                target,
+                buf: [0u8; 1024],
+                len: 0,
+                finished: false,
+                aborted: false,
+            }
+        }
+    }
+
+    impl OtaSink for MemOtaSink {
+        fn target(&self) -> Option<OtaTarget> {
+            Some(self.target)
+        }
+
+        fn slot_size(&self) -> u32 {
+            self.buf.len() as u32
+        }
+
+        async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {
+            self.len = total_len as usize;
+            self.buf[..self.len].fill(0xFF);
+            self.finished = false;
+            self.aborted = false;
+            Ok(())
+        }
+
+        async fn write_chunk(&mut self, offset: u32, data: &[u8]) -> Result<(), OtaErrorCode> {
+            let start = offset as usize;
+            let end = start + data.len();
+            self.buf[start..end].copy_from_slice(data);
+            Ok(())
+        }
+
+        async fn finish(&mut self) -> Result<(), OtaErrorCode> {
+            self.finished = true;
+            Ok(())
+        }
+
+        async fn abort(&mut self) {
+            self.aborted = true;
+        }
+    }
+
+    #[test]
+    fn raw_ota_succeeds_and_verifies_sha256() {
+        let image = [0x5Au8; 300];
+        let mut sink = MemOtaSink::new(OtaTarget::Nrf52840);
+        let mut rx = OtaReceiver::default();
+        let mut cmd = [0u8; 128];
+        let mut reply = [0u8; 64];
+
+        let req = OtaStartRequest {
+            total_len: image.len() as u32,
+            sha256: sha256(&image),
+            flags: 0,
+            target: OtaTarget::Nrf52840,
+        };
+        let n = encode_start(&req, &mut cmd).unwrap();
+        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let OtaAction::Reply(rlen) = act else {
+            panic!("expected Ready reply, got {act:?}");
+        };
+        assert!(matches!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Ready(_)
+        ));
+
+        for (seq, chunk) in image.chunks(60).enumerate() {
+            let n = encode_data(seq as u8, chunk, &mut cmd).unwrap();
+            let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+            if seq == 3 {
+                let OtaAction::Reply(rlen) = act else {
+                    panic!("expected SACK on 4th frame");
+                };
+                assert_eq!(
+                    decode_reply(&reply[..rlen]).unwrap(),
+                    OtaReply::DataAck(OtaDataAck {
+                        highest_seq: 3,
+                        ack_mask: 0
+                    })
+                );
+            } else {
+                assert_eq!(act, OtaAction::None);
+            }
+        }
+
+        let n = encode_finish(&mut cmd).unwrap();
+        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let OtaAction::RebootAfterReply(rlen) = act else {
+            panic!("expected RebootAfterReply, got {act:?}");
+        };
+        assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::FinishOk);
+        assert!(sink.finished);
+        assert_eq!(&sink.buf[..image.len()], &image);
+    }
+
+    #[test]
+    fn rejects_low_battery_target_mismatch_and_hash_mismatch() {
+        let image = [0xA5u8; 64];
+        let mut sink = MemOtaSink::new(OtaTarget::Esp32C3);
+        let mut rx = OtaReceiver::default();
+        let mut cmd = [0u8; 128];
+        let mut reply = [0u8; 64];
+
+        // Low battery
+        let req = OtaStartRequest {
+            total_len: image.len() as u32,
+            sha256: sha256(&image),
+            flags: 0,
+            target: OtaTarget::Esp32C3,
+        };
+        let n = encode_start(&req, &mut cmd).unwrap();
+        let OtaAction::Reply(rlen) =
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, false, &mut reply))
+        else {
+            panic!("expected error reply");
+        };
+        assert_eq!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Error {
+                op_lo: CMD_OTA_START as u8,
+                code: OtaErrorCode::LowBattery
+            }
+        );
+
+        // Target mismatch
+        let bad_target = OtaStartRequest {
+            target: OtaTarget::Nrf52840,
+            ..req
+        };
+        let n = encode_start(&bad_target, &mut cmd).unwrap();
+        let OtaAction::Reply(rlen) =
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply))
+        else {
+            panic!("expected error reply");
+        };
+        assert_eq!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Error {
+                op_lo: CMD_OTA_START as u8,
+                code: OtaErrorCode::TargetMismatch
+            }
+        );
+
+        // Hash mismatch
+        let mut bad_hash = sha256(&image);
+        bad_hash[0] ^= 0xFF;
+        let bad_req = OtaStartRequest {
+            sha256: bad_hash,
+            ..req
+        };
+        let n = encode_start(&bad_req, &mut cmd).unwrap();
+        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let n = encode_data(0, &image, &mut cmd).unwrap();
+        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let n = encode_finish(&mut cmd).unwrap();
+        let OtaAction::Reply(rlen) =
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply))
+        else {
+            panic!("expected error reply");
+        };
+        assert_eq!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Error {
+                op_lo: CMD_OTA_FINISH as u8,
+                code: OtaErrorCode::HashMismatch
+            }
+        );
+        assert!(sink.aborted);
+        assert!(!sink.finished);
+
+        // Abort command
+        let n = encode_abort(&mut cmd).unwrap();
+        let OtaAction::Reply(rlen) =
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply))
+        else {
+            panic!("expected abort reply");
+        };
+        assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::AbortOk);
+    }
+}

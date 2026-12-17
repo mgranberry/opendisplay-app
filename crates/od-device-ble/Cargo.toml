@@ -11,6 +11,7 @@ bonding = ["trouble-host/security"]
 [dependencies]
 bt-hci = "0.10.1"
 od-device = { path = "../od-device" }
+od-ota = { path = "../od-ota" }
 od-proto = { path = "../od-proto" }
 embassy-futures = "0.1"
 embassy-sync = "0.8"

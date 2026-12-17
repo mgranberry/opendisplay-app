@@ -15,6 +15,7 @@ pub mod epd;
 #[cfg(feature = "epd")]
 pub mod flex_epd;
 pub mod generated;
+pub mod ota;
 pub mod power;
 pub mod storage;
 

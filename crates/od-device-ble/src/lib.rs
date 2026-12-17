@@ -15,6 +15,7 @@ use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
+use od_device::ota::{NoopOtaSink, OtaAction, OtaReceiver, OtaSink};
 use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use od_device::{
     DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink,
@@ -626,7 +627,26 @@ pub async fn run_with_sink<
     sink: S,
     persistence: P,
 ) {
-    run_with_sink_tuned::<FRAME, _, _, _>(controller, config, sink, persistence).await;
+    run_with_sink_tuned::<FRAME, _, _, _, _>(controller, config, sink, persistence, NoopOtaSink)
+        .await;
+}
+
+/// Run the shared BLE peripheral application with a fallible async [`DisplaySink`],
+/// persistent config/reboot handler, fast BLE link tuning, and Unified BLE OTA [`OtaSink`].
+pub async fn run_with_sink_and_ota<
+    const FRAME: usize,
+    C: LinkController,
+    S: DisplaySink,
+    P: ConfigPersistence,
+    O: OtaSink,
+>(
+    controller: C,
+    config: ApplicationConfiguration<'_>,
+    sink: S,
+    persistence: P,
+    ota_sink: O,
+) {
+    run_with_sink_tuned::<FRAME, _, _, _, _>(controller, config, sink, persistence, ota_sink).await;
 }
 
 async fn run_with_sink_impl<
@@ -694,13 +714,18 @@ async fn run_with_sink_impl<
             let _ = connection.raw().set_bondable(true);
             persistence.on_ble_connected(true);
             let monitor = LinkMonitor::new(Instant::now());
-            serve_client::<_, _, FRAME>(
+            static OTA_RX_PLAIN: StaticCell<OtaReceiver> = StaticCell::new();
+            let ota_rx = OTA_RX_PLAIN.init_with(OtaReceiver::default);
+            let mut ota_sink = NoopOtaSink;
+            serve_client::<_, _, _, FRAME>(
                 &connection,
                 &server.display.command,
                 config,
                 &device,
                 &mut sink,
                 &mut persistence,
+                &mut ota_sink,
+                ota_rx,
                 &monitor,
                 chunk_buf,
                 wire_stage,
@@ -719,11 +744,13 @@ async fn run_with_sink_tuned<
     C: LinkController,
     S: DisplaySink,
     P: ConfigPersistence,
+    O: OtaSink,
 >(
     controller: C,
     config: ApplicationConfiguration<'_>,
     mut sink: S,
     mut persistence: P,
+    mut ota_sink: O,
 ) {
     static HOST_RESOURCES_TUNED: StaticCell<
         HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
@@ -764,6 +791,8 @@ async fn run_with_sink_tuned<
     let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     static WIRE_STAGE_TUNED: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
     let wire_stage = WIRE_STAGE_TUNED.init([0u8; PRE_INIT_WIRE_STAGE_LEN]);
+    static OTA_RX_TUNED: StaticCell<OtaReceiver> = StaticCell::new();
+    let ota_rx = OTA_RX_TUNED.init_with(OtaReceiver::default);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
@@ -787,13 +816,15 @@ async fn run_with_sink_tuned<
             persistence.on_ble_connected(true);
             let monitor = LinkMonitor::new(Instant::now());
             let _ = select(
-                serve_client::<_, _, FRAME>(
+                serve_client::<_, _, _, FRAME>(
                     &connection,
                     &server.display.command,
                     config,
                     &device,
                     &mut sink,
                     &mut persistence,
+                    &mut ota_sink,
+                    ota_rx,
                     &monitor,
                     chunk_buf,
                     wire_stage,
@@ -1137,19 +1168,22 @@ impl<'a> WireStage<'a> {
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
 #[allow(clippy::too_many_arguments)]
-async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
+async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     config: ApplicationConfiguration<'_>,
     device: &RefCell<SharedDevice<FRAME>>,
     sink: &mut S,
     persistence: &mut P,
+    ota_sink: &mut O,
+    ota_rx: &mut OtaReceiver,
     monitor: &LinkMonitor,
     chunk_buf: &mut [u8],
     wire_stage: &mut [u8],
 ) where
     S: DisplaySink,
     P: ConfigPersistence,
+    O: OtaSink,
 {
     let display = config.display;
     let command_handle = command.handle;
@@ -1163,6 +1197,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
+            ota_rx.abort_if_active(ota_sink).await;
             teardown_session(
                 &mut client,
                 sink,
@@ -1218,6 +1253,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     continue;
                 }
                 Either3::Third(()) => {
+                    ota_rx.abort_if_active(ota_sink).await;
                     teardown_session(
                         &mut client,
                         sink,
@@ -1241,6 +1277,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     event
                 }
                 Either::Second(()) => {
+                    ota_rx.abort_if_active(ota_sink).await;
                     teardown_session(
                         &mut client,
                         sink,
@@ -1256,6 +1293,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
         };
         match event {
             GattConnectionEvent::Disconnected { .. } => {
+                ota_rx.abort_if_active(ota_sink).await;
                 teardown_session(
                     &mut client,
                     sink,
@@ -1287,6 +1325,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         select(reply.send(), Timer::at(deadline)).await,
                         Either::Second(())
                     ) {
+                        ota_rx.abort_if_active(ota_sink).await;
                         teardown_session(
                             &mut client,
                             sink,
@@ -1303,6 +1342,48 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
+                        if od_ota::wire::is_ota_command_frame(bytes) {
+                            let mut ota_reply = [0u8; 32];
+                            let action = ota_rx
+                                .handle_frame(
+                                    bytes,
+                                    ota_sink,
+                                    persistence.allow_write(),
+                                    &mut ota_reply,
+                                )
+                                .await;
+                            monitor.record_activity(ota_rx.is_active());
+                            match action {
+                                OtaAction::None => {}
+                                OtaAction::Reply(n) => {
+                                    if !notify_or_teardown(
+                                        command,
+                                        connection,
+                                        &ota_reply[..n],
+                                        deadline,
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                }
+                                OtaAction::RebootAfterReply(n) => {
+                                    let _ = select(
+                                        command.notify_raw(connection, &ota_reply[..n], false),
+                                        Timer::at(deadline),
+                                    )
+                                    .await;
+                                    Timer::after(REBOOT_FLUSH_DELAY).await;
+                                    persistence.reboot();
+                                }
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
                         let cmd_lo = u32::from(bytes[1]);
                         if bytes.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
                             let mut probe_buf = [0u8; MAX_PROBE_REPLY_LEN];
@@ -1374,6 +1455,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                                 }
                             }
                             if failed {
+                                ota_rx.abort_if_active(ota_sink).await;
                                 teardown_session(
                                     &mut client,
                                     sink,
@@ -1475,6 +1557,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                             .await;
                             if accepted {
                                 Timer::after(REBOOT_FLUSH_DELAY).await;
+                                ota_rx.abort_if_active(ota_sink).await;
                                 teardown_session(
                                     &mut client,
                                     sink,
@@ -2011,6 +2094,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                     };
                     timings.begin_frame_us = bf_start.elapsed().as_micros();
                     if peer_failed {
+                        ota_rx.abort_if_active(ota_sink).await;
                         teardown_session(
                             &mut client,
                             sink,
@@ -2182,6 +2266,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
                         select(reply.send(), Timer::at(deadline)).await,
                         Either::Second(())
                     ) {
+                        ota_rx.abort_if_active(ota_sink).await;
                         teardown_session(
                             &mut client,
                             sink,
@@ -2210,6 +2295,7 @@ async fn serve_client<'stack, 'server, S, P, const FRAME: usize>(
     // Safety net: even if a future branch exits via a bare `break`, always
     // abort any active upload/panel rail and flush timings before returning
     // to `drain_disconnect`. Idempotent when `teardown_session` already ran.
+    ota_rx.abort_if_active(ota_sink).await;
     teardown_session(
         &mut client,
         sink,

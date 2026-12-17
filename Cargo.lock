@@ -1345,6 +1345,7 @@ dependencies = [
  "embassy-time",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
+ "od-ota",
  "od-proto",
  "zlib-rs",
 ]
@@ -1359,6 +1360,7 @@ dependencies = [
  "embassy-time",
  "heapless",
  "od-device",
+ "od-ota",
  "od-proto",
  "static_cell",
  "trouble-host",
