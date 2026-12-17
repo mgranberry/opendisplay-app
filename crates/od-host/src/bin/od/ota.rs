@@ -1,0 +1,453 @@
+//! `od ota`: Unified Compressed BLE OTA uploader (`0x00A0`–`0x00A3`) over the
+//! OpenDisplay `0x2446` GATT characteristic.
+
+use od_host::zlib::ZlibRsEncoder;
+use od_ota::sha256::Sha256;
+use od_ota::wire::{
+    encode_abort, encode_data, encode_finish, encode_start, OtaStartRequest, OtaTarget,
+    OTA_FLAG_ZLIB,
+};
+use od_proto::compress::{EncodeStatus, ZlibEncoder};
+
+use super::{EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
+
+#[cfg(feature = "ble-btleplug")]
+const DEFAULT_OTA_TIMEOUT_MS: u64 = 60_000;
+#[cfg(feature = "ble-btleplug")]
+const OTA_ACK_TIMEOUT_MS: u64 = 3_000;
+#[cfg(feature = "ble-btleplug")]
+const OTA_MAX_RETRIES: u32 = 8;
+
+pub(super) fn usage() -> &'static str {
+    "  od ota --device <MAC> --target nrf52840|esp32c3 <IMAGE.bin> [--no-compress] [--adapter <ID>] [--timeout-ms <N>]"
+}
+
+#[cfg_attr(not(feature = "ble-btleplug"), allow(dead_code))]
+struct OtaArgs {
+    device: String,
+    target: OtaTarget,
+    image_path: String,
+    compress: bool,
+    adapter: Option<String>,
+    timeout_ms: u64,
+}
+
+fn parse_target(val: &str) -> Result<OtaTarget, String> {
+    match val {
+        "nrf52840" | "nrf52" => Ok(OtaTarget::Nrf52840),
+        "esp32c3" | "x4" => Ok(OtaTarget::Esp32C3),
+        "esp32s3" => Ok(OtaTarget::Esp32S3),
+        "esp32c6" => Ok(OtaTarget::Esp32C6),
+        "nrf54l15" => Ok(OtaTarget::Nrf54L15),
+        other => Err(format!(
+            "unknown --target '{other}' (expected nrf52840, esp32c3, esp32s3, esp32c6, nrf54l15)"
+        )),
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
+    let mut device = String::new();
+    let mut target: Option<OtaTarget> = None;
+    let mut image_path = String::new();
+    let mut compress = true;
+    let mut adapter: Option<String> = None;
+    let mut timeout_ms = 60_000u64;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let mut next_val = || -> Result<String, String> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match flag {
+            "--device" => device = next_val()?,
+            "--target" => target = Some(parse_target(&next_val()?)?),
+            "--adapter" => adapter = Some(next_val()?),
+            "--timeout-ms" => {
+                let v = next_val()?;
+                timeout_ms = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| format!("invalid --timeout-ms '{v}'"))?;
+            }
+            "--no-compress" => compress = false,
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            other => {
+                if !image_path.is_empty() {
+                    return Err(format!("unexpected extra argument '{other}'"));
+                }
+                image_path = other.to_string();
+            }
+        }
+        i += 1;
+    }
+    if device.is_empty() {
+        return Err("--device <MAC> is required".into());
+    }
+    let target = target.ok_or("--target nrf52840|esp32c3 is required")?;
+    if image_path.is_empty() {
+        return Err("<IMAGE.bin> path is required".into());
+    }
+    Ok(OtaArgs {
+        device,
+        target,
+        image_path,
+        compress,
+        adapter,
+        timeout_ms,
+    })
+}
+
+fn compress_512b_zlib(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut enc = ZlibRsEncoder::new();
+    let mut out = Vec::with_capacity(raw.len().max(64));
+    let mut consumed = 0usize;
+    let mut scratch = [0u8; 4096];
+    loop {
+        let p = enc
+            .encode(&raw[consumed..], &mut scratch, true)
+            .map_err(|e| format!("zlib encode: {e:?}"))?;
+        consumed += p.consumed;
+        out.extend_from_slice(&scratch[..p.written]);
+        if p.status == EncodeStatus::Finished {
+            break;
+        }
+        if p.consumed == 0 && p.written == 0 {
+            return Err("zlib encoder stalled without progress".into());
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn run(args: &[String]) -> u8 {
+    let parsed = match parse_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}\nusage:\n{}", usage());
+            return EXIT_USAGE;
+        }
+    };
+    let raw = match std::fs::read(&parsed.image_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: read {}: {e}", parsed.image_path);
+            return EXIT_RUNTIME;
+        }
+    };
+    if raw.is_empty() {
+        eprintln!("error: {} is empty", parsed.image_path);
+        return EXIT_USAGE;
+    }
+    let Ok(total_len) = u32::try_from(raw.len()) else {
+        eprintln!("error: image exceeds 4 GiB");
+        return EXIT_USAGE;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(&raw);
+    let digest = hasher.finalize();
+
+    let (payload, flags) = if parsed.compress {
+        match compress_512b_zlib(&raw) {
+            Ok(z) if z.len() < raw.len() => {
+                eprintln!(
+                    "compressed {} B -> {} B ({:.1}%) with 512B-window zlib",
+                    raw.len(),
+                    z.len(),
+                    (z.len() as f64 * 100.0) / (raw.len() as f64)
+                );
+                (z, OTA_FLAG_ZLIB)
+            }
+            Ok(_) => {
+                eprintln!("zlib did not shrink {} B image; sending raw", raw.len());
+                (raw, 0)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return EXIT_RUNTIME;
+            }
+        }
+    } else {
+        (raw, 0)
+    };
+
+    let req = OtaStartRequest {
+        total_len,
+        sha256: digest,
+        flags,
+        target: parsed.target,
+    };
+    let _ = (encode_start, encode_data, encode_finish, encode_abort);
+    match run_ble_ota(&parsed, &req, &payload) {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            eprintln!("error: {e}");
+            EXIT_RUNTIME
+        }
+    }
+}
+
+#[cfg(not(feature = "ble-btleplug"))]
+fn run_ble_ota(_args: &OtaArgs, _req: &OtaStartRequest, _payload: &[u8]) -> Result<(), String> {
+    Err("BLE OTA requires building od with --features ble-btleplug".into())
+}
+
+#[cfg(feature = "ble-btleplug")]
+fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<(), String> {
+    use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
+    use btleplug::platform::Manager;
+    use od_host::ble::{OPENDISPLAY_CHAR_UUID_16, OPENDISPLAY_SERVICE_UUID_16};
+    use od_ota::wire::{decode_reply, is_ota_reply_frame, OtaReply};
+    use std::time::{Duration, Instant};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let manager = Manager::new()
+            .await
+            .map_err(|e| format!("ble manager: {e}"))?;
+        let adapters = manager
+            .adapters()
+            .await
+            .map_err(|e| format!("ble adapters: {e}"))?;
+        let adapter = match &args.adapter {
+            Some(want) => adapters
+                .into_iter()
+                .find(|a| format!("{a:?}").contains(want))
+                .ok_or_else(|| format!("adapter '{want}' not found"))?,
+            None => adapters
+                .into_iter()
+                .next()
+                .ok_or_else(|| "no BLE adapter found".to_string())?,
+        };
+
+        let target_mac = args.device.to_ascii_uppercase();
+        adapter
+            .start_scan(ScanFilter::default())
+            .await
+            .map_err(|e| format!("ble scan: {e}"))?;
+
+        let deadline =
+            Instant::now() + Duration::from_millis(args.timeout_ms.max(DEFAULT_OTA_TIMEOUT_MS));
+        let peripheral = loop {
+            let peripherals = adapter
+                .peripherals()
+                .await
+                .map_err(|e| format!("peripherals: {e}"))?;
+            let mut found = None;
+            for p in peripherals {
+                if let Ok(Some(props)) = p.properties().await {
+                    let addr = props.address.to_string().to_ascii_uppercase();
+                    let name = props.local_name.unwrap_or_default();
+                    if addr == target_mac || name.eq_ignore_ascii_case(&args.device) {
+                        found = Some(p);
+                        break;
+                    }
+                }
+            }
+            if let Some(p) = found {
+                break p;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timed out scanning for {}", args.device));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        let _ = adapter.stop_scan().await;
+
+        eprintln!("connecting to {}...", args.device);
+        tokio::time::timeout(Duration::from_millis(args.timeout_ms), peripheral.connect())
+            .await
+            .map_err(|_| "BLE connect timed out".to_string())?
+            .map_err(|e| format!("BLE connect: {e}"))?;
+
+        peripheral
+            .discover_services()
+            .await
+            .map_err(|e| format!("discover services: {e}"))?;
+
+        let uuid_to_16 = |bytes: &[u8; 16]| -> Option<u16> {
+            const BASE_TAIL: [u8; 12] = [
+                0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB,
+            ];
+            if bytes[0..2] == [0, 0] && bytes[4..16] == BASE_TAIL {
+                Some(u16::from_be_bytes([bytes[2], bytes[3]]))
+            } else {
+                None
+            }
+        };
+
+        let ch = peripheral
+            .characteristics()
+            .into_iter()
+            .find(|c| {
+                uuid_to_16(c.service_uuid.as_bytes()) == Some(OPENDISPLAY_SERVICE_UUID_16)
+                    && uuid_to_16(c.uuid.as_bytes()) == Some(OPENDISPLAY_CHAR_UUID_16)
+            })
+            .ok_or_else(|| "device missing OpenDisplay 0x2446 characteristic".to_string())?;
+
+        peripheral
+            .subscribe(&ch)
+            .await
+            .map_err(|e| format!("subscribe 0x2446: {e}"))?;
+        let mut stream = peripheral
+            .notifications()
+            .await
+            .map_err(|e| format!("notifications: {e}"))?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(n) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                if is_ota_reply_frame(&n.value) && tx.send(n.value).is_err() {
+                    break;
+                }
+            }
+        });
+
+        async fn wait_reply(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+            timeout_ms: u64,
+        ) -> Result<OtaReply, String> {
+            let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), rx.recv())
+                .await
+                .map_err(|_| "OTA reply timed out".to_string())?
+                .ok_or_else(|| "BLE notification stream closed".to_string())?;
+            decode_reply(&raw).map_err(|e| format!("invalid OTA reply {raw:02x?}: {e:?}"))
+        }
+
+        // 1. Send CMD_OTA_START
+        let mut frame = [0u8; 256];
+        let n = encode_start(req, &mut frame).map_err(|e| format!("encode start: {e:?}"))?;
+        peripheral
+            .write(&ch, &frame[..n], WriteType::WithResponse)
+            .await
+            .map_err(|e| format!("write OTA_START: {e}"))?;
+
+        let ready = match wait_reply(&mut rx, 10_000).await? {
+            OtaReply::Ready(r) => r,
+            OtaReply::Error { op_lo, code } => {
+                let _ = peripheral.disconnect().await;
+                return Err(format!(
+                    "device rejected OTA_START (op={op_lo:#04x}): {code:?}"
+                ));
+            }
+            other => {
+                let _ = peripheral.disconnect().await;
+                return Err(format!("unexpected OTA_START reply: {other:?}"));
+            }
+        };
+
+        let chunk_len = usize::from(ready.max_frame).clamp(20, 240);
+        let ack_every = usize::from(ready.max_ack_every).max(1);
+        let chunks: Vec<&[u8]> = payload.chunks(chunk_len).collect();
+        eprintln!(
+            "OTA ready: slot={} B, window={}, ack_every={}, max_frame={} B ({} frames)",
+            ready.slot_size,
+            ready.max_window,
+            ack_every,
+            chunk_len,
+            chunks.len()
+        );
+
+        // 2. Stream CMD_OTA_DATA with SACK recovery
+        let t0 = Instant::now();
+        let mut base = 0usize;
+        let mut retries = 0u32;
+        while base < chunks.len() {
+            let batch_end = (base + ack_every).min(chunks.len());
+            for (idx, data) in chunks[base..batch_end].iter().enumerate() {
+                let seq = ((base + idx) & 0xFF) as u8;
+                let n = encode_data(seq, data, &mut frame)
+                    .map_err(|e| format!("encode data: {e:?}"))?;
+                peripheral
+                    .write(&ch, &frame[..n], WriteType::WithoutResponse)
+                    .await
+                    .map_err(|e| format!("write OTA_DATA seq={seq}: {e}"))?;
+            }
+
+            // On the final partial batch (< ack_every frames), we can proceed directly to
+            // CMD_OTA_FINISH; otherwise wait for the SACK.
+            if batch_end - base < ack_every && batch_end == chunks.len() {
+                break;
+            }
+
+            match wait_reply(&mut rx, OTA_ACK_TIMEOUT_MS).await {
+                Ok(OtaReply::DataAck(ack)) => {
+                    let expected_last = ((batch_end - 1) & 0xFF) as u8;
+                    if ack.highest_seq == expected_last {
+                        base = batch_end;
+                        retries = 0;
+                        let sent_bytes = (base * chunk_len).min(payload.len());
+                        let elapsed = t0.elapsed().as_secs_f64().max(0.001);
+                        eprint!(
+                            "\rOTA {}/{} B ({:.1}%) — {:.1} KB/s   ",
+                            sent_bytes,
+                            payload.len(),
+                            (sent_bytes as f64 * 100.0) / (payload.len() as f64),
+                            (sent_bytes as f64 / 1024.0) / elapsed
+                        );
+                    } else {
+                        // Rewind base to highest_seq + 1 within the current window.
+                        let next_seq = ack.highest_seq.wrapping_add(1);
+                        let delta = next_seq.wrapping_sub((base & 0xFF) as u8) as usize;
+                        base = (base + delta).min(batch_end);
+                        retries += 1;
+                    }
+                }
+                Ok(OtaReply::Error { op_lo, code }) => {
+                    let _ = peripheral.disconnect().await;
+                    return Err(format!(
+                        "device error during OTA_DATA (op={op_lo:#04x}): {code:?}"
+                    ));
+                }
+                Ok(other) => {
+                    let _ = peripheral.disconnect().await;
+                    return Err(format!("unexpected OTA_DATA reply: {other:?}"));
+                }
+                Err(_) => {
+                    retries += 1;
+                    if retries > OTA_MAX_RETRIES {
+                        let _ = peripheral.disconnect().await;
+                        return Err("OTA_DATA timed out after max retries".into());
+                    }
+                }
+            }
+        }
+        eprintln!();
+
+        // 3. Send CMD_OTA_FINISH
+        let n = encode_finish(&mut frame).map_err(|e| format!("encode finish: {e:?}"))?;
+        peripheral
+            .write(&ch, &frame[..n], WriteType::WithResponse)
+            .await
+            .map_err(|e| format!("write OTA_FINISH: {e}"))?;
+
+        match wait_reply(&mut rx, 15_000).await? {
+            OtaReply::FinishOk => {
+                let elapsed = t0.elapsed().as_secs_f64().max(0.001);
+                eprintln!(
+                    "OTA complete in {:.2}s ({:.1} KB/s wire, {:.1} KB/s raw); device rebooting!",
+                    elapsed,
+                    (payload.len() as f64 / 1024.0) / elapsed,
+                    (req.total_len as f64 / 1024.0) / elapsed,
+                );
+                let _ = peripheral.disconnect().await;
+                Ok(())
+            }
+            OtaReply::Error { op_lo, code } => {
+                let _ = peripheral.disconnect().await;
+                Err(format!(
+                    "device rejected OTA_FINISH (op={op_lo:#04x}): {code:?}"
+                ))
+            }
+            other => {
+                let _ = peripheral.disconnect().await;
+                Err(format!("unexpected OTA_FINISH reply: {other:?}"))
+            }
+        }
+    })
+}

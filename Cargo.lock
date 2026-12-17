@@ -1376,6 +1376,7 @@ dependencies = [
  "embedded-hal-async",
  "od-device",
  "od-imaging",
+ "od-ota",
  "od-photo",
  "od-proto",
  "serde_json",

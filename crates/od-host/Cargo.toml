@@ -9,6 +9,7 @@ photo-decode = ["dep:od-photo", "od-photo/decode"]
 ble-btleplug = ["dep:btleplug", "dep:tokio"]
 
 [dependencies]
+od-ota = { path = "../od-ota" }
 od-proto = { path = "../od-proto" }
 od-imaging = { path = "../od-imaging" }
 od-photo = { path = "../od-photo", optional = true }

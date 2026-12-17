@@ -5,6 +5,8 @@
 
 #[path = "od/config.rs"]
 mod config;
+#[path = "od/ota.rs"]
+mod ota;
 
 use std::env;
 use std::future::Future;
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
         Some("info") => run_info(&args[1..]),
         Some("upload") => run_upload(&args[1..]),
         Some("config") => config::run(&args[1..]),
+        Some("ota") => ota::run(&args[1..]),
         Some("--help") | Some("-h") | None => {
             eprintln!(
                 "usage:\n  \
@@ -65,6 +68,7 @@ fn main() -> ExitCode {
                   [--pipe-ack-every <N>] [--timeout-ms <N>] [--jsonl]"
             );
             eprintln!("{}", config::usage());
+            eprintln!("{}", ota::usage());
             EXIT_USAGE
         }
         Some(other) => {
