@@ -30,11 +30,12 @@ esp-radio = { version = "=1.0.0-rc.0", features = ["esp32c3", "ble", "unstable"]
 static_cell = "2"
 
 [profile.release]
-opt-level = "s"
-lto = true
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 debug = 2
 panic = "abort"
+overflow-checks = false # Default in release, keep false so hot loops omit branch checks
 
 [profile.release.package.od-proto]
 opt-level = 3

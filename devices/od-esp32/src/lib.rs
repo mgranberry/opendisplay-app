@@ -388,9 +388,12 @@ pub mod ble {
     use esp_hal::peripherals::BT;
     use esp_radio::ble::{
         controller::{BleConnector, BleInitError},
-        Config as BleConfig, TxPower,
+        install_retention_memory, Config as BleConfig, RetentionStorage, TxPower,
     };
     use od_device_ble::ExternalController;
+
+    #[esp_hal::ram(reclaimed, unstable(zeroed))]
+    static BLE_RETENTION_MEMORY: RetentionStorage = RetentionStorage::new();
 
     /// Map a signed dBm value to the nearest ESP32-C3 BLE `TxPower` preset.
     pub const fn tx_power_from_dbm(dbm: i8) -> TxPower {
@@ -416,10 +419,12 @@ pub mod ble {
         bt: BT<'d>,
         tx_power_dbm: i8,
     ) -> Result<ExternalController<BleConnector<'d>, 20>, BleInitError> {
+        install_retention_memory(BLE_RETENTION_MEMORY.take()).unwrap();
         let cfg = BleConfig::default()
             .with_modem_sleep(true)
             .with_default_tx_power(tx_power_from_dbm(tx_power_dbm));
         let connector = BleConnector::new(bt, cfg)?;
+
         Ok(ExternalController::new(connector))
     }
 
@@ -454,8 +459,8 @@ pub mod storage {
             let region_bytes = TOTAL_RESERVED_SECTORS * (SECTOR_SIZE as u32);
             if !base_offset.is_multiple_of(SECTOR_SIZE as u32)
                 || base_offset
-                    .checked_add(region_bytes)
-                    .is_none_or(|end| (end as usize) > flash.capacity())
+                .checked_add(region_bytes)
+                .is_none_or(|end| (end as usize) > flash.capacity())
             {
                 return Err(FlashError::OutOfBounds);
             }

@@ -3,4 +3,18 @@ target = "riscv32imc-unknown-none-elf"
 
 [target.riscv32imc-unknown-none-elf]
 rustflags = ["-C", "link-arg=-Tlinkall.x"]
-runner = "espflash flash --monitor"
+# Powers `cargo run --release` -> builds, flashes at DIO/80MHz/16MB, and attaches monitor
+runner = "espflash flash --flash-mode dio --flash-freq 80mhz --flash-size 16mb --monitor"
+
+[alias]
+# `cargo flash-install` -> build release & flash over /dev/ttyACM0 (no monitor)
+flash-install = "espflash flash --release --flash-mode dio --flash-freq 80mhz --flash-size 16mb"
+
+# `cargo flash-monitor` -> build release, flash, and open serial monitor
+flash-monitor = "run --release"
+
+# `cargo flash-image` -> build release & emit merged 0x0 image (xteink-x4-merged.bin)
+flash-image = "espflash save-image --release --chip esp32c3 --merge --flash-mode dio --flash-freq 80mhz --flash-size 16mb xteink-x4-merged.bin"
+
+# `cargo app-image` -> build release & emit app-only OTA/partition image (xteink-x4-app.bin)
+app-image = "espflash save-image --release --chip esp32c3 --flash-mode dio --flash-freq 80mhz --flash-size 16mb xteink-x4-app.bin"
