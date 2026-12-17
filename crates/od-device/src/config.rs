@@ -430,18 +430,23 @@ impl DevicePowerConfig {
             {
                 continue;
             }
+            let inverted = (self.input_invert & bit) != 0;
+            // Unset pulls bias toward the idle level (active-low inputs idle high) so a
+            // button without an external resistor never floats with SENSE armed.
             let pull = if (self.input_pullups & bit) != 0 {
                 InputPull::Up
             } else if (self.input_pulldowns & bit) != 0 {
                 InputPull::Down
+            } else if inverted {
+                InputPull::Up
             } else {
-                InputPull::None
+                InputPull::Down
             };
             out[count] = Some(ResolvedDigitalInput {
                 id: id as u8,
                 pin,
                 pull,
-                inverted: (self.input_invert & bit) != 0,
+                inverted,
                 wake_enabled,
             });
             count += 1;
@@ -621,6 +626,26 @@ mod tests {
             spi_speed_hz_from_blob(&out[..len3], 20_000_000),
             MIN_SPI_SPEED_HZ
         );
+    }
+
+    #[test]
+    fn unset_input_pull_biases_toward_idle_level() {
+        let cfg = DevicePowerConfig {
+            input_pins: [
+                3, 28, 4, PIN_UNUSED, PIN_UNUSED, PIN_UNUSED, PIN_UNUSED, PIN_UNUSED,
+            ],
+            input_is_used: 0b0000_0111,
+            input_invert: 0b0000_0001,
+            input_pullups: 0,
+            input_pulldowns: 0b0000_0100,
+            ..Default::default()
+        };
+        let (inputs, count) = cfg.resolve_digital_inputs(&[], 47);
+        assert_eq!(count, 3);
+        // Active-low (inverted) idles high; active-high idles low; explicit pulldown is kept.
+        assert_eq!(inputs[0].unwrap().pull, InputPull::Up);
+        assert_eq!(inputs[1].unwrap().pull, InputPull::Down);
+        assert_eq!(inputs[2].unwrap().pull, InputPull::Down);
     }
 
     #[test]

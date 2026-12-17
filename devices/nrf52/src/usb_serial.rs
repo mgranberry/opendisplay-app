@@ -129,16 +129,10 @@ pub async fn run_usb_serial(driver: Driver<'static, &'static SoftwareVbusDetect>
             if rx.line_coding().data_rate() == 1200 {
                 od_nrf::power::enter_uf2_bootloader();
             }
-            loop {
-                match rx.read_packet(&mut buf).await {
-                    Ok(n) => {
-                        if rx.line_coding().data_rate() == 1200
-                            || buf[..n].windows(4).any(|w| w == b"BOOT")
-                        {
-                            od_nrf::power::enter_uf2_bootloader();
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok(n) = rx.read_packet(&mut buf).await {
+                if rx.line_coding().data_rate() == 1200 || buf[..n].windows(4).any(|w| w == b"BOOT")
+                {
+                    od_nrf::power::enter_uf2_bootloader();
                 }
             }
         }

@@ -534,15 +534,15 @@ impl<const N: usize> BoardInputPoller<N> {
     }
 }
 
-/// Telemetry sampling interval (ms) while USB-powered or BLE-connected.
+/// Telemetry sampling interval (ms) while USB-powered.
 pub const TELEMETRY_ACTIVE_INTERVAL_MS: u32 = 5_000;
-/// Telemetry sampling interval (ms) while idle on battery to minimize ADC/HFXO wakeups.
-pub const TELEMETRY_IDLE_BATTERY_INTERVAL_MS: u32 = 60_000;
+/// Telemetry sampling interval (ms) on battery (connected or not) to minimize ADC/HFXO wakeups.
+pub const TELEMETRY_IDLE_BATTERY_INTERVAL_MS: u32 = 300_000;
 
-/// Portable telemetry polling cadence: fast while USB-powered or connected,
-/// relaxed on idle battery to avoid waking HFXO/ADC every few seconds.
-pub const fn telemetry_sample_interval_ms(usb_powered: bool, ble_connected: bool) -> u32 {
-    if usb_powered || ble_connected {
+/// Portable telemetry polling cadence: fast while USB-powered, relaxed on battery to avoid
+/// waking HFXO/ADC every few seconds. Platforms also sample immediately on a VBUS change.
+pub const fn telemetry_sample_interval_ms(usb_powered: bool) -> u32 {
+    if usb_powered {
         TELEMETRY_ACTIVE_INTERVAL_MS
     } else {
         TELEMETRY_IDLE_BATTERY_INTERVAL_MS

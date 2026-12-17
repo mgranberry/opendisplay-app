@@ -115,12 +115,16 @@ fn active_conn_params() -> RequestedConnParams {
 
 fn idle_conn_params() -> RequestedConnParams {
     RequestedConnParams {
-        min_connection_interval: Duration::from_millis(30),
-        max_connection_interval: Duration::from_millis(50),
-        max_latency: 4,
+        // Idle links wake the radio about every 1.95 s: max interval x (1 + latency). The limits
+        // stay inside Apple's accessory rules so iOS centrals accept the update rather than
+        // leaving the link at the fast upload interval: interval_max x (latency + 1) <= 2 s,
+        // interval_min + 15 ms <= interval_max, and 3 x that product < supervision timeout <= 6 s.
+        min_connection_interval: Duration::from_millis(500),
+        max_connection_interval: Duration::from_millis(650),
+        max_latency: 2,
         min_event_length: Duration::from_millis(0),
         max_event_length: Duration::from_millis(0),
-        supervision_timeout: Duration::from_secs(4),
+        supervision_timeout: Duration::from_secs(6),
     }
 }
 

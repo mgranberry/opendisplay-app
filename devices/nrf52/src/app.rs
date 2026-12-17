@@ -116,6 +116,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             return false;
         }
         TELEMETRY.request_power_off();
+        crate::POWER_OFF_WAKE.signal(());
         true
     }
 
@@ -348,14 +349,41 @@ async fn run_timed_boot_screen<S: DisplaySink>(
     );
 }
 
+/// EN04 panel bus, control pins, switched rail, and SPI staging buffer, handed to [`run`] as one
+/// unit and turned into a [`FlexDisplaySink`] once the active config is known.
+pub struct PanelIo<'s, SPI, DC, RST, BUSY, PWR> {
+    pub spi: SPI,
+    pub dc: DC,
+    pub rst: RST,
+    pub busy: BUSY,
+    pub power_gate: PWR,
+    pub stage: &'s mut [u8],
+}
+
+impl<'s, SPI, DC, RST, BUSY, PWR, P> PanelIo<'s, SPI, DC, RST, BUSY, PWR>
+where
+    SPI: SpiDevice,
+    DC: OutputPin<Error = P>,
+    RST: OutputPin<Error = P>,
+    BUSY: InputPin<Error = P> + Wait,
+    PWR: od_device::flex_epd::PanelPowerGate,
+{
+    fn into_sink(self, config: &'s [u8]) -> FlexDisplaySink<'s, SPI, DC, RST, BUSY, PWR> {
+        FlexDisplaySink::with_power_gate(
+            self.spi,
+            self.dc,
+            self.rst,
+            self.busy,
+            self.power_gate,
+            self.stage,
+            config,
+        )
+    }
+}
+
 pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     controller: C,
-    spi: SPI,
-    dc: DC,
-    rst: RST,
-    busy: BUSY,
-    power_gate: PWR,
-    stage: &mut [u8],
+    panel: PanelIo<'static, SPI, DC, RST, BUSY, PWR>,
     boot: BootConfig<'d>,
 ) where
     C: od_device_ble::LinkController,
@@ -419,15 +447,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             let active_len = persistence.current_config().len();
             active_storage[..active_len].copy_from_slice(persistence.current_config());
             app_cfg.apply_config(&active_storage[..active_len]);
-            let mut sink = FlexDisplaySink::with_power_gate(
-                spi,
-                dc,
-                rst,
-                busy,
-                power_gate,
-                stage,
-                &active_storage[..active_len],
-            );
+            let mut sink = panel.into_sink(&active_storage[..active_len]);
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
             od_device_ble::run_with_sink::<FRAME_CAPACITY, _, _, _>(
@@ -441,15 +461,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         None => {
             active_storage[..boot.default_len].copy_from_slice(default_blob);
             app_cfg.apply_config(&active_storage[..boot.default_len]);
-            let mut sink = FlexDisplaySink::with_power_gate(
-                spi,
-                dc,
-                rst,
-                busy,
-                power_gate,
-                stage,
-                &active_storage[..boot.default_len],
-            );
+            let mut sink = panel.into_sink(&active_storage[..boot.default_len]);
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
             let persistence = NoopConfigPersistence::new(default_blob);

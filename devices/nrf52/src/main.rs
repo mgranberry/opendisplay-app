@@ -15,8 +15,10 @@ use embassy_nrf::spim::{self, Frequency, Spim};
 use embassy_nrf::usb::{self, vbus_detect::SoftwareVbusDetect, Driver as UsbDriver};
 use embassy_nrf::wdt::{Config as WdtConfig, HaltConfig, SleepConfig, Watchdog, WatchdogHandle};
 use embassy_nrf::{bind_interrupts, rng, saadc, Peri};
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
 use embassy_sync::mutex::Mutex;
+use embassy_sync::signal::Signal;
+use embassy_sync::watch::Watch;
 use embassy_time::Timer;
 use nrf_sdc::{self as sdc, mpsl};
 use od_device::config::{
@@ -68,13 +70,50 @@ extern "C" {
 }
 const DEFAULT_SPI_SPEED_HZ: u32 = 8_000_000;
 
+/// Latest USB VBUS state, published from the shared `CLOCK_POWER` IRQ on `USBDETECTED`/`USBREMOVED`
+/// so the board monitor and USB console never poll VBUS.
+static VBUS_PRESENT: Watch<CriticalSectionRawMutex, bool, 2> = Watch::new();
+
+/// Wakes the board monitor for an accepted `CMD_POWER_OFF` instead of waiting out the slow
+/// battery sampling interval.
+pub(crate) static POWER_OFF_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Runs alongside MPSL's clock handler; only consumes the two USB VBUS events it enabled.
+struct VbusInterruptHandler;
+
+impl interrupt::typelevel::Handler<interrupt::typelevel::CLOCK_POWER> for VbusInterruptHandler {
+    unsafe fn on_interrupt() {
+        let pwr = embassy_nrf::pac::POWER;
+        let detected = pwr.events_usbdetected().read() != 0;
+        let removed = pwr.events_usbremoved().read() != 0;
+        pwr.events_usbdetected().write_value(0);
+        pwr.events_usbremoved().write_value(0);
+        if detected || removed {
+            VBUS_PRESENT
+                .sender()
+                .send(od_nrf::power::usb_vbus_present());
+        }
+    }
+}
+
+/// Enable `USBDETECTED`/`USBREMOVED` interrupts (call after MPSL owns `CLOCK_POWER`).
+fn enable_vbus_interrupts() {
+    let pwr = embassy_nrf::pac::POWER;
+    pwr.events_usbdetected().write_value(0);
+    pwr.events_usbremoved().write_value(0);
+    pwr.intenset().write(|w| {
+        w.set_usbdetected(true);
+        w.set_usbremoved(true);
+    });
+}
+
 bind_interrupts!(struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
     SPI2 => spim::InterruptHandler<SPI2>;
     USBD => usb::InterruptHandler<USBD>;
     EGU0_SWI0 => mpsl::LowPrioInterruptHandler;
-    CLOCK_POWER => mpsl::ClockInterruptHandler;
+    CLOCK_POWER => mpsl::ClockInterruptHandler, VbusInterruptHandler;
     RADIO => mpsl::HighPrioInterruptHandler;
     TIMER0 => mpsl::HighPrioInterruptHandler;
     RTC0 => mpsl::HighPrioInterruptHandler;
@@ -99,8 +138,9 @@ async fn usb_console_task(
     mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
 ) -> ! {
     // Wait until USB VBUS is present (0 uA USBD draw while on battery).
+    let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
     while !od_nrf::power::usb_vbus_present() {
-        Timer::after_secs(1).await;
+        vbus_rx.changed().await;
     }
     let _hfclk = mpsl.request_hfclk().await.ok();
     static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
@@ -148,12 +188,16 @@ async fn board_monitor_task(
     charger_cfg: ChargerConfig,
     sleep_plan: SleepPinPlan,
 ) {
+    let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
     loop {
-        let interval_ms = telemetry_sample_interval_ms(
-            od_nrf::power::usb_vbus_present(),
-            app::TELEMETRY.is_ble_connected(),
-        );
-        Timer::after_millis(u64::from(interval_ms)).await;
+        let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
+        // Sample on the slow battery cadence, but immediately on a VBUS plug/unplug or power-off.
+        embassy_futures::select::select3(
+            Timer::after_millis(u64::from(interval_ms)),
+            vbus_rx.changed(),
+            POWER_OFF_WAKE.wait(),
+        )
+        .await;
 
         let usb_vbus = od_nrf::power::usb_vbus_present();
         if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, usb_vbus) {
@@ -219,8 +263,8 @@ async fn main(spawner: Spawner) {
     wdt_cfg.timeout_ticks = WDT_TIMEOUT_SECS * 32_768;
     wdt_cfg.action_during_sleep = SleepConfig::Run;
     wdt_cfg.action_during_debug_halt = HaltConfig::Pause;
+    // Once started, the nRF52 WDT cannot be stopped; dropping the `Watchdog` leaves it running.
     if let Ok((_wdt, [wdt_handle])) = Watchdog::try_new(p.WDT, wdt_cfg) {
-        core::mem::forget(_wdt);
         spawner.spawn(watchdog_task(wdt_handle).unwrap());
     }
     for irq in [
@@ -311,6 +355,7 @@ async fn main(spawner: Spawner) {
             }
         };
     spawner.spawn(mpsl_task(mpsl).unwrap());
+    enable_vbus_interrupts();
     if let Some(usbd) = deferred_usbd.take() {
         spawner.spawn(usb_console_task(usbd, mpsl).unwrap());
     }
@@ -621,8 +666,13 @@ async fn main(spawner: Spawner) {
         input_count,
         power_cfg.tx_power_dbm()
     );
-    app::run(
-        controller, epd_spi, epd_dc, epd_rst, epd_busy, power_gate, epd_stage, boot_cfg,
-    )
-    .await;
+    let panel = app::PanelIo {
+        spi: epd_spi,
+        dc: epd_dc,
+        rst: epd_rst,
+        busy: epd_busy,
+        power_gate,
+        stage: epd_stage,
+    };
+    app::run(controller, panel, boot_cfg).await;
 }
