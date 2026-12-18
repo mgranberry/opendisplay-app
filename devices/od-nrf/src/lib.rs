@@ -330,6 +330,10 @@ pub mod power {
     }
 
     impl PanelPowerGate for NrfPanelPowerGate {
+        fn switches_power_rail(&self) -> bool {
+            self.rail.is_some()
+        }
+
         async fn power_on(&mut self) {
             if self.hfclk.is_none() {
                 if let Some(mpsl) = self.mpsl {

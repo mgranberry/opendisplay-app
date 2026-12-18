@@ -237,6 +237,10 @@ pub mod power {
     }
 
     impl PanelPowerGate for EspPanelPowerGate {
+        fn switches_power_rail(&self) -> bool {
+            self.rail.is_some()
+        }
+
         async fn power_on(&mut self) {
             let Some(rail) = self.rail else {
                 return;

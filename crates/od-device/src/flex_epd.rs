@@ -111,12 +111,15 @@ impl<S, P> From<EpdError<S, P>> for FlexEpdError<S, P> {
 /// SPI/control pins safely before removing power so the panel cannot be
 /// phantom-powered through ESD clamp diodes.
 pub trait PanelPowerGate {
+    /// Whether this gate removes power from the panel while idle.
+    fn switches_power_rail(&self) -> bool;
+
     /// Ensure the panel power rail is ON and bus pins are ready for SPI
     /// communication. Must be idempotent when the rail is already ON.
     fn power_on(&mut self) -> impl core::future::Future<Output = ()>;
 
     /// Park SPI bus pins safely (LOW) and turn the panel power rail OFF.
-    /// Called after the panel sleep sequence finishes and `DC`/`RST` are parked LOW.
+    /// For a switched rail, called after `DC` and `RST` are parked LOW.
     fn power_off(&mut self) -> impl core::future::Future<Output = ()>;
 }
 
@@ -125,6 +128,10 @@ pub trait PanelPowerGate {
 pub struct AlwaysOnPowerGate;
 
 impl PanelPowerGate for AlwaysOnPowerGate {
+    fn switches_power_rail(&self) -> bool {
+        false
+    }
+
     async fn power_on(&mut self) {}
     async fn power_off(&mut self) {}
 }
@@ -241,10 +248,14 @@ where
         self.temperature_c = temp_c;
     }
 
-    /// Park `DC`/`RST` LOW and turn the switched panel power rail OFF while idle.
+    /// Park the control pins and turn off the panel rail when it is switched.
     pub async fn power_off_idle(&mut self) {
         let _ = self.dc.set_low();
-        let _ = self.rst.set_low();
+        if self.power_gate.switches_power_rail() {
+            let _ = self.rst.set_low();
+        } else {
+            let _ = self.rst.set_high();
+        }
         self.power_gate.power_off().await;
     }
 
@@ -1351,6 +1362,41 @@ mod tests {
         let mut out = [0u8; 1024];
         let len = encode_config(&pkts, &mut out).unwrap();
         out[..len].to_vec()
+    }
+
+    #[test]
+    fn always_powered_panel_releases_reset_while_idle() {
+        struct ResetPin(bool);
+
+        impl DigitalErrorType for ResetPin {
+            type Error = core::convert::Infallible;
+        }
+
+        impl OutputPin for ResetPin {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                self.0 = false;
+                Ok(())
+            }
+
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                self.0 = true;
+                Ok(())
+            }
+        }
+
+        let mut stage = [];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            ResetPin(false),
+            MockPin,
+            &mut stage,
+            &[],
+        );
+
+        block_on_ready(sink.power_off_idle());
+
+        assert!(sink.rst.0, "an always-powered panel must leave reset high");
     }
 
     #[test]
