@@ -59,11 +59,14 @@ const PIPE_IDLE_SACK_DELAY: Duration = Duration::from_millis(75);
 /// Delay before resetting after `CMD_CONFIG_WRITE` or `CMD_REBOOT` so BLE ACK flushes.
 const REBOOT_FLUSH_DELAY: Duration = Duration::from_millis(150);
 const MSD_PAYLOAD_LEN: usize = 14;
+const MSD_CHIP_TEMPERATURE_INDEX: usize = 11;
+/// Dynamic return bytes after the button byte in OpenDisplay v1.
+pub const MSD_EXTRA_DYNAMIC_LEN: usize = MSD_CHIP_TEMPERATURE_INDEX - 1;
 const MSD_STATUS_BYTE_INDEX: usize = 13;
 /// Minimum RSSI (dBm) required before requesting 2M PHY so marginal proxy links stay on 1M.
 const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 /// Idle time without GATT command writes or an active upload before relaxing connection interval.
-const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
+const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(10);
 /// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
 const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(600);
 /// Fast BLE advertising interval (160 ms) during post-boot, post-disconnect, and button-press windows.
@@ -116,16 +119,17 @@ fn active_conn_params() -> RequestedConnParams {
 
 fn idle_conn_params() -> RequestedConnParams {
     RequestedConnParams {
-        // Idle links wake the radio about every 1.95 s: max interval x (1 + latency). The limits
-        // stay inside Apple's accessory rules so iOS centrals accept the update rather than
-        // leaving the link at the fast upload interval: interval_max x (latency + 1) <= 2 s,
+        // Idle links wake the radio about every 0.75 s: max interval x (1 + latency). A 150 ms
+        // interval keeps each GATT round trip short enough for discovery and commands to finish
+        // promptly (a ~1 s interval made new connections time out in service discovery), while
+        // staying inside Apple's accessory rules: interval_max x (latency + 1) <= 2 s,
         // interval_min + 15 ms <= interval_max, and 3 x that product < supervision timeout <= 6 s.
-        min_connection_interval: Duration::from_millis(500),
-        max_connection_interval: Duration::from_millis(650),
-        max_latency: 2,
+        min_connection_interval: Duration::from_millis(100),
+        max_connection_interval: Duration::from_millis(150),
+        max_latency: 4,
         min_event_length: Duration::from_millis(0),
         max_event_length: Duration::from_millis(0),
-        supervision_timeout: Duration::from_secs(6),
+        supervision_timeout: Duration::from_secs(5),
     }
 }
 
@@ -372,6 +376,7 @@ pub struct MsdTelemetry {
     /// Signed temperature in 0.5 °C units (`0` = 0.0 °C).
     pub temperature_half_c: i16,
     pub button_data: u8,
+    pub extra_dynamic_data: [u8; MSD_EXTRA_DYNAMIC_LEN],
     pub loop_counter: u8,
     pub reboot_flag: bool,
 }
@@ -379,7 +384,8 @@ pub struct MsdTelemetry {
 pub fn build_msd_payload_from(telemetry: MsdTelemetry) -> [u8; MSD_PAYLOAD_LEN] {
     let mut payload = [0u8; MSD_PAYLOAD_LEN];
     payload[0] = telemetry.button_data;
-    payload[11] = (telemetry.temperature_half_c + 80).clamp(0, 255) as u8;
+    payload[1..MSD_CHIP_TEMPERATURE_INDEX].copy_from_slice(&telemetry.extra_dynamic_data);
+    payload[MSD_CHIP_TEMPERATURE_INDEX] = (telemetry.temperature_half_c + 80).clamp(0, 255) as u8;
     let batt_10mv = (telemetry.battery_mv / 10).min(0x1FF);
     payload[12] = (batt_10mv & 0xFF) as u8;
     let mut status = ((batt_10mv >> 8) & 1) as u8;
@@ -545,6 +551,19 @@ impl<T> LinkController for T where
 {
 }
 
+fn advertising_deadline(
+    deadline: Instant,
+    previous_press: u8,
+    telemetry: MsdTelemetry,
+    now: Instant,
+) -> Instant {
+    if telemetry.loop_counter != previous_press {
+        now + ADV_FAST_WINDOW
+    } else {
+        deadline
+    }
+}
+
 async fn wait_telemetry_changed<P: ConfigPersistence>(persistence: &P, initial: MsdTelemetry) {
     let initial_payload = build_msd_payload_from(initial);
     loop {
@@ -555,6 +574,8 @@ async fn wait_telemetry_changed<P: ConfigPersistence>(persistence: &P, initial: 
     }
 }
 
+/// Flags (3 B) + manufacturer data (2 B header + 2 B company + payload) leave this much of the
+/// 31-byte advertising packet for the name's AD structure (2 B header + name bytes).
 fn encode_advertising_data(
     name: &str,
     telemetry: MsdTelemetry,
@@ -562,39 +583,70 @@ fn encode_advertising_data(
     scan_out: &mut [u8; 31],
 ) -> (usize, usize) {
     let msd = build_msd_payload_from(telemetry);
-    let adv_with_name = AdStructure::encode_slice(
+    let flags = AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED);
+    let manufacturer = AdStructure::ManufacturerSpecificData {
+        company_identifier: od_proto::identity::MANUFACTURER_ID,
+        payload: &msd,
+    };
+    // The complete name goes in the advertisement when it fits (passive scanners see it).
+    // Otherwise the advertisement carries as much of it as fits, flagged as shortened, and the
+    // scan response (always) carries the complete name for active scanners.
+    let adv_len = match AdStructure::encode_slice(
         &[
-            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-            AdStructure::ManufacturerSpecificData {
-                company_identifier: od_proto::identity::MANUFACTURER_ID,
-                payload: &msd,
-            },
+            flags,
+            manufacturer,
             AdStructure::CompleteLocalName(name.as_bytes()),
         ],
         adv_out,
-    );
-    let adv_len = match adv_with_name {
+    ) {
         Ok(len) => len,
-        Err(_) => AdStructure::encode_slice(
-            &[
-                AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-                AdStructure::ManufacturerSpecificData {
-                    company_identifier: od_proto::identity::MANUFACTURER_ID,
-                    payload: &msd,
-                },
-            ],
-            adv_out,
-        )
-        .unwrap_or(0),
+        Err(_) => {
+            let bare = AdStructure::encode_slice(&[flags, manufacturer], adv_out).unwrap_or(0);
+            let room = adv_out
+                .len()
+                .saturating_sub(bare)
+                .saturating_sub(AD_HEADER_LEN);
+            let shortened = &name.as_bytes()[..floor_char_boundary(name, room)];
+            if shortened.is_empty() {
+                bare
+            } else {
+                AdStructure::encode_slice(
+                    &[
+                        flags,
+                        manufacturer,
+                        AdStructure::ShortenedLocalName(shortened),
+                    ],
+                    adv_out,
+                )
+                .unwrap_or(bare)
+            }
+        }
     };
+    let services = [OPENDISPLAY_BLE_SERVICE_UUID_16.to_le_bytes()];
     let scan_len = AdStructure::encode_slice(
-        &[AdStructure::CompleteServiceUuids16(&[
-            OPENDISPLAY_BLE_SERVICE_UUID_16.to_le_bytes(),
-        ])],
+        &[
+            AdStructure::CompleteServiceUuids16(&services),
+            AdStructure::CompleteLocalName(name.as_bytes()),
+        ],
         scan_out,
     )
+    .or_else(|_| {
+        AdStructure::encode_slice(&[AdStructure::CompleteServiceUuids16(&services)], scan_out)
+    })
     .unwrap_or(0);
     (adv_len, scan_len)
+}
+
+/// Length byte plus AD type byte in front of every AD structure.
+const AD_HEADER_LEN: usize = 2;
+
+/// Largest prefix length `<= max` that ends on a UTF-8 character boundary.
+fn floor_char_boundary(text: &str, max: usize) -> usize {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 /// Run the shared BLE peripheral application using a [`DeviceLogger`] and read-only config.
@@ -665,13 +717,7 @@ async fn run_with_sink_impl<
         HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
     > = StaticCell::new();
     let resources = HOST_RESOURCES_PLAIN.init_with(HostResources::new);
-    let builder = trouble_host::new(controller, resources);
-    let stack = match config.random_address {
-        Some(addr) => builder
-            .set_random_address(trouble_host::Address::random(addr))
-            .build(),
-        None => builder.build(),
-    };
+    let stack = build_ble_stack(controller, resources, config.random_address);
     #[cfg(feature = "bonding")]
     if let Some(bond) = persistence.load_bond() {
         let _ = stack.add_bond_information(bond);
@@ -696,7 +742,6 @@ async fn run_with_sink_impl<
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
-        let mut fast_adv = true;
         let mut adv_logged = false;
         let mut ready = ReadyToAdvertise::initial();
         loop {
@@ -706,7 +751,6 @@ async fn run_with_sink_impl<
                 &server,
                 config.name,
                 &mut persistence,
-                &mut fast_adv,
                 &mut adv_logged,
             )
             .await;
@@ -733,10 +777,26 @@ async fn run_with_sink_impl<
             .await;
             ready = drain_disconnect(connection, active).await;
             persistence.on_ble_connected(false);
-            fast_adv = true;
         }
     })
     .await;
+}
+
+// Keep Trouble's synchronous initialization, including its P-256 temporaries,
+// out of the larger async application poll frame on embedded targets.
+#[inline(never)]
+fn build_ble_stack<C: Controller>(
+    controller: C,
+    resources: &mut HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
+    random_address: Option<[u8; 6]>,
+) -> Stack<'_, C, DefaultPacketPool> {
+    let builder = trouble_host::new(controller, resources);
+    match random_address {
+        Some(addr) => builder
+            .set_random_address(trouble_host::Address::random(addr))
+            .build(),
+        None => builder.build(),
+    }
 }
 
 async fn run_with_sink_tuned<
@@ -756,13 +816,7 @@ async fn run_with_sink_tuned<
         HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
     > = StaticCell::new();
     let resources = HOST_RESOURCES_TUNED.init_with(HostResources::new);
-    let builder = trouble_host::new(controller, resources);
-    let stack = match config.random_address {
-        Some(addr) => builder
-            .set_random_address(trouble_host::Address::random(addr))
-            .build(),
-        None => builder.build(),
-    };
+    let stack = build_ble_stack(controller, resources, config.random_address);
     #[cfg(feature = "bonding")]
     if let Some(bond) = persistence.load_bond() {
         let _ = stack.add_bond_information(bond);
@@ -797,7 +851,6 @@ async fn run_with_sink_tuned<
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
-        let mut fast_adv = true;
         let mut adv_logged = false;
         let mut ready = ReadyToAdvertise::initial();
         loop {
@@ -807,7 +860,6 @@ async fn run_with_sink_tuned<
                 &server,
                 config.name,
                 &mut persistence,
-                &mut fast_adv,
                 &mut adv_logged,
             )
             .await;
@@ -834,7 +886,6 @@ async fn run_with_sink_tuned<
             .await;
             ready = drain_disconnect(connection, active).await;
             persistence.on_ble_connected(false);
-            fast_adv = true;
         }
     })
     .await;
@@ -865,14 +916,21 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     server: &'server Server<'values>,
     name: &str,
     persistence: &mut P,
-    fast_adv: &mut bool,
     adv_logged: &mut bool,
 ) -> (
     GattConnection<'stack, 'server, DefaultPacketPool>,
     ActiveConnection,
 ) {
+    // Each connection attempt starts at boot or after a disconnect. Refreshing
+    // the advertisement for sensor changes must preserve the original deadline.
+    let mut fast_until = Instant::now() + ADV_FAST_WINDOW;
+    let mut previous_press = persistence.msd_telemetry().loop_counter;
     loop {
         let advertised_telemetry = persistence.msd_telemetry();
+        let now = Instant::now();
+        fast_until = advertising_deadline(fast_until, previous_press, advertised_telemetry, now);
+        previous_press = advertised_telemetry.loop_counter;
+        let fast_adv = now < fast_until;
         let mut advertisement = [0; 31];
         let mut scan_data = [0; 31];
         let (advertisement_len, scan_data_len) = encode_advertising_data(
@@ -883,7 +941,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
         );
         let advertiser = match peripheral
             .advertise(
-                &advertising_params(*fast_adv),
+                &advertising_params(fast_adv),
                 Advertisement::ConnectableScannableUndirected {
                     adv_data: &advertisement[..advertisement_len],
                     scan_data: &scan_data[..scan_data_len],
@@ -907,11 +965,11 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                 continue;
             }
         };
-        let pending_conn = if *fast_adv {
+        let pending_conn = if fast_adv {
             match select3(
                 advertiser.accept(),
                 wait_telemetry_changed(persistence, advertised_telemetry),
-                Timer::after(ADV_FAST_WINDOW),
+                Timer::at(fast_until),
             )
             .await
             {
@@ -924,7 +982,6 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                 }
                 Either3::Second(()) => continue,
                 Either3::Third(()) => {
-                    *fast_adv = false;
                     continue;
                 }
             }
@@ -943,7 +1000,6 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                     continue;
                 }
                 Either::Second(()) => {
-                    *fast_adv = true;
                     continue;
                 }
             }
@@ -1338,7 +1394,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         break;
                     }
                 }
-                monitor.record_activity(client.is_upload_active());
+                monitor.record_activity(client.is_upload_active() || ota_rx.is_active());
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
@@ -2419,6 +2475,75 @@ impl<const FRAME: usize> Drop for Client<'_, FRAME> {
 
 #[cfg(test)]
 mod tests {
+    /// Value of the first AD structure of `ad_type` in `data`.
+    fn ad_value(data: &[u8], ad_type: u8) -> Option<&[u8]> {
+        let mut rest = data;
+        while let [len, tail @ ..] = rest {
+            let len = usize::from(*len);
+            if len == 0 || tail.len() < len {
+                return None;
+            }
+            let (structure, next) = tail.split_at(len);
+            if structure[0] == ad_type {
+                return Some(&structure[1..]);
+            }
+            rest = next;
+        }
+        None
+    }
+
+    #[test]
+    fn only_button_presses_renew_fast_advertising() {
+        let deadline = Instant::from_secs(10);
+        let mut sample = MsdTelemetry {
+            battery_mv: 3970,
+            temperature_half_c: 52,
+            ..Default::default()
+        };
+        sample.extra_dynamic_data[0] = 1;
+        for seconds in [5, 10, 15] {
+            assert_eq!(
+                advertising_deadline(deadline, 0, sample, Instant::from_secs(seconds)),
+                deadline
+            );
+        }
+        let now = Instant::from_secs(16);
+        sample.loop_counter = 1;
+        assert_eq!(
+            advertising_deadline(deadline, 0, sample, now),
+            now + ADV_FAST_WINDOW
+        );
+        sample.loop_counter = 0;
+        assert_eq!(
+            advertising_deadline(deadline, u8::MAX, sample, now),
+            now + ADV_FAST_WINDOW
+        );
+    }
+
+    #[test]
+    fn long_names_use_scan_response_and_shortened_advertised_name() {
+        const SHORTENED_LOCAL_NAME: u8 = 0x08;
+        const COMPLETE_LOCAL_NAME: u8 = 0x09;
+        for (name, adv_complete) in [("OD-nRF52", true), ("Bedroom Mono", false)] {
+            let (mut adv, mut scan) = ([0u8; 31], [0u8; 31]);
+            let (adv_len, scan_len) =
+                encode_advertising_data(name, MsdTelemetry::default(), &mut adv, &mut scan);
+            let (adv, scan) = (&adv[..adv_len], &scan[..scan_len]);
+            assert_eq!(ad_value(scan, COMPLETE_LOCAL_NAME), Some(name.as_bytes()));
+            if adv_complete {
+                assert_eq!(ad_value(adv, COMPLETE_LOCAL_NAME), Some(name.as_bytes()));
+            } else {
+                let short = ad_value(adv, SHORTENED_LOCAL_NAME).expect("shortened name");
+                assert!(!short.is_empty() && name.as_bytes().starts_with(short));
+                assert_eq!(ad_value(adv, COMPLETE_LOCAL_NAME), None);
+            }
+            assert!(
+                ad_value(adv, 0xFF).is_some(),
+                "manufacturer data stays in the advert"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2599,6 +2724,7 @@ mod tests {
             battery_mv: 3850,
             temperature_half_c: 47,
             button_data: 0x05,
+            extra_dynamic_data: [0x42; MSD_EXTRA_DYNAMIC_LEN],
             loop_counter: 9,
             reboot_flag: true,
         };
@@ -2617,6 +2743,7 @@ mod tests {
                 flags,
             } => {
                 assert_eq!(dynamic_data[0], 0x05);
+                assert_eq!(dynamic_data[1..], [0x42; MSD_EXTRA_DYNAMIC_LEN]);
                 assert!(flags.reboot_flag());
             }
             _ => panic!("expected V1 MSD"),

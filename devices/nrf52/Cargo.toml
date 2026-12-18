@@ -25,6 +25,7 @@ embassy-time = "0.5"
 embassy-usb = "0.6"
 embedded-hal = "1"
 embedded-hal-async = "1"
+embedded-storage-async = "0.4"
 nrf-mpsl = { version = "=0.4.0", features = ["nrf52840", "critical-section-impl"] }
 nrf-sdc = { version = "=0.4.0", features = ["nrf52840", "peripheral"] }
 static_cell = "2"

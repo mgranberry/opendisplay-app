@@ -137,10 +137,7 @@ impl OtaSink for EspOtaSink {
         let mut updater =
             OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
         updater
-            .activate_next_partition()
-            .map_err(|_| OtaErrorCode::FlashError)?;
-        updater
-            .set_current_ota_state(OtaImageState::New)
+            .activate_next_partition_with_state(OtaImageState::New)
             .map_err(|_| OtaErrorCode::FlashError)?;
         Ok(())
     }

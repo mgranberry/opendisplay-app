@@ -498,6 +498,53 @@ impl DevicePowerConfig {
     }
 }
 
+/// Longest `friendly_name` used as the BLE device name (fits the scan response with MSD).
+pub const MAX_ADVERTISED_NAME_LEN: usize = 24;
+
+/// Owned copy of a validated `DataExtended.friendly_name` (the generated view only lends the
+/// bytes for the duration of the call).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FriendlyName {
+    bytes: [u8; MAX_ADVERTISED_NAME_LEN],
+    len: usize,
+}
+
+impl FriendlyName {
+    pub fn as_str(&self) -> &str {
+        // Validated as UTF-8 when constructed.
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+/// Operator-chosen BLE/boot-screen name: `DataExtended.friendly_name`, when present as a non-empty
+/// UTF-8 string of at most [`MAX_ADVERTISED_NAME_LEN`] bytes. Anything else yields `None` so the
+/// firmware keeps its built-in default.
+pub fn friendly_name(blob: &[u8]) -> Option<FriendlyName> {
+    use od_proto::config::{decode_config, PacketReader};
+    use od_proto::generated::tlv_schema::{DataExtended, DataExtendedRef};
+
+    let mut reader = PacketReader::new(decode_config(blob).ok()?);
+    while let Ok(Some(packet)) = reader.next_packet() {
+        if packet.id != DataExtended::<()>::ID {
+            continue;
+        }
+        let view = DataExtendedRef::decode_ref(packet.body).ok()?;
+        let field = view.friendly_name();
+        let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+        let name = core::str::from_utf8(&field[..end]).ok()?;
+        if name.is_empty() || name.len() > MAX_ADVERTISED_NAME_LEN {
+            return None;
+        }
+        let mut bytes = [0u8; MAX_ADVERTISED_NAME_LEN];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        return Some(FriendlyName {
+            bytes,
+            len: name.len(),
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,6 +673,36 @@ mod tests {
             spi_speed_hz_from_blob(&out[..len3], 20_000_000),
             MIN_SPI_SPEED_HZ
         );
+    }
+
+    /// Outer config holding one `DataExtended` packet whose `friendly_name` is `name`.
+    fn config_with_friendly_name(name: &[u8]) -> ([u8; 512], usize) {
+        use od_proto::config::encode_config;
+        const FRIENDLY_NAME_OFFSET: usize = 96;
+        const HEAD: usize = 2; // packet number, DataExtended id
+        let mut packets = [0u8; HEAD + 288];
+        packets[1] = 0x2c;
+        packets[HEAD + FRIENDLY_NAME_OFFSET..HEAD + FRIENDLY_NAME_OFFSET + name.len()]
+            .copy_from_slice(name);
+        let mut out = [0u8; 512];
+        let len = encode_config(&packets, &mut out).unwrap();
+        (out, len)
+    }
+
+    fn name_of(name: &[u8]) -> Option<([u8; MAX_ADVERTISED_NAME_LEN], usize)> {
+        let (cfg, len) = config_with_friendly_name(name);
+        friendly_name(&cfg[..len]).map(|n| (n.bytes, n.len))
+    }
+
+    #[test]
+    fn friendly_name_is_read_only_when_valid() {
+        let (cfg, len) = config_with_friendly_name(b"Bedroom Mono");
+        assert_eq!(friendly_name(&cfg[..len]).unwrap().as_str(), "Bedroom Mono");
+        assert_eq!(name_of(b""), None);
+        assert_eq!(name_of(&[0xff, 0xfe]), None);
+        assert_eq!(name_of(&[b'x'; MAX_ADVERTISED_NAME_LEN + 1]), None);
+        assert!(name_of(&[b'x'; MAX_ADVERTISED_NAME_LEN]).is_some());
+        assert_eq!(friendly_name(&[1, 2, 3]), None);
     }
 
     #[test]

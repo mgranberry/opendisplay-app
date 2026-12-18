@@ -426,6 +426,8 @@ pub mod power {
 
 pub mod storage {
     use embassy_nrf::nvmc::FLASH_SIZE;
+    use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+    use embassy_sync::mutex::Mutex;
     use nrf_mpsl::Flash;
     use od_device::storage::{AsyncNorFlashRegion, SECTOR_SIZE, STORE_SECTORS};
 
@@ -435,9 +437,13 @@ pub mod storage {
     /// remain serviced, and handles 4-byte NVMC alignment with erased-bit padding for
     /// unaligned/sub-word writes (such as 1-byte `BootLog` entries).
     pub struct NrfFlashRegion<'d> {
-        flash: Flash<'d>,
+        flash: &'d SharedFlash,
         base_offset: u32,
     }
+
+    /// The one `nrf_mpsl::Flash` (it can only be taken once) shared by config storage and the
+    /// OTA staging writer. Everything runs on one executor thread, so no critical section needed.
+    pub type SharedFlash = Mutex<NoopRawMutex, Flash<'static>>;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum NrfFlashError {
@@ -452,7 +458,7 @@ pub mod storage {
         /// An adjacent 4 KiB bond sector is reserved at `reserved.start + 12 KiB`.
         /// Validates the entire reserved range before permitting an erase.
         pub fn new(
-            flash: Flash<'d>,
+            flash: &'d SharedFlash,
             reserved: core::ops::Range<u32>,
         ) -> Result<Self, NrfFlashError> {
             let base_offset = reserved.start;
@@ -481,7 +487,13 @@ pub mod storage {
                 return Err(NrfFlashError::OutOfBounds);
             }
             let addr = self.bond_addr()?;
-            self.flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
+            self.read_flash(addr, buf)
+        }
+
+        /// Reads do not need a radio timeslot; fail instead of waiting if a write holds the flash.
+        fn read_flash(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), NrfFlashError> {
+            let mut flash = self.flash.try_lock().map_err(|_| NrfFlashError::Flash)?;
+            flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
         }
 
         /// Erase and write the BLE bond record in the reserved 4 KiB bond sector
@@ -494,11 +506,12 @@ pub mod storage {
             let end = addr
                 .checked_add(SECTOR_SIZE as u32)
                 .ok_or(NrfFlashError::OutOfBounds)?;
-            self.flash
+            let mut flash = self.flash.lock().await;
+            flash
                 .erase(addr, end)
                 .await
                 .map_err(|_| NrfFlashError::Flash)?;
-            self.flash
+            flash
                 .write(addr, data)
                 .await
                 .map_err(|_| NrfFlashError::Flash)
@@ -526,7 +539,7 @@ pub mod storage {
                 return Ok(());
             }
             let addr = self.checked_addr(offset, buf.len())?;
-            self.flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
+            self.read_flash(addr, buf)
         }
 
         async fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error> {
@@ -536,12 +549,13 @@ pub mod storage {
             let mut addr = self.checked_addr(offset, data.len())?;
             let mut remaining = data;
             let mut scratch = [0; 4];
+            let mut flash = self.flash.lock().await;
             // Each Flash::write opens a session. Let MPSL split a contiguous
             // payload across timeslots instead of opening one session per word.
             while let Some(chunk) =
                 od_device::storage::WordProgram::first(addr, remaining, &mut scratch)
             {
-                self.flash
+                flash
                     .write(chunk.address, chunk.bytes)
                     .await
                     .map_err(|_| NrfFlashError::Flash)?;
@@ -563,6 +577,8 @@ pub mod storage {
                 .checked_add(SECTOR_SIZE as u32)
                 .ok_or(NrfFlashError::OutOfBounds)?;
             self.flash
+                .lock()
+                .await
                 .erase(start, end)
                 .await
                 .map_err(|_| NrfFlashError::Flash)

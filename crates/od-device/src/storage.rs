@@ -21,6 +21,27 @@ const BOOT_ENTRY_UNCONFIRMED: u8 = 0xFE;
 const BOOT_ENTRY_HEALTHY: u8 = 0x00;
 const BOOT_ENTRY_ERASED: u8 = 0xFF;
 
+/// First word of a formatted boot-log sector.
+const BOOT_LOG_MAGIC: [u8; 4] = *b"ODB1";
+/// Every boot entry owns a whole 32-bit flash word, `[state, 0xFF, 0xFF, 0xFF]`. The nRF52 NVMC
+/// allows a word to be programmed twice between erases (`nWRITE`); an entry is programmed exactly
+/// twice (unconfirmed, then healthy). Byte-packed entries would program each word eight times.
+const BOOT_ENTRY_STRIDE: usize = 4;
+/// Byte offset of the first entry, right after [`BOOT_LOG_MAGIC`].
+const BOOT_LOG_FIRST_ENTRY: usize = BOOT_LOG_MAGIC.len();
+/// Entries per boot-log sector.
+pub const BOOT_LOG_ENTRIES: usize = (SECTOR_SIZE - BOOT_LOG_FIRST_ENTRY) / BOOT_ENTRY_STRIDE;
+
+/// One boot-log entry word carrying `state` in its first byte.
+const fn boot_entry_word(state: u8) -> [u8; BOOT_ENTRY_STRIDE] {
+    [
+        state,
+        BOOT_ENTRY_ERASED,
+        BOOT_ENTRY_ERASED,
+        BOOT_ENTRY_ERASED,
+    ]
+}
+
 const SECTOR_SLOT_A: u32 = 0;
 const SECTOR_SLOT_B: u32 = 1;
 const SECTOR_BOOT_LOG: u32 = 2;
@@ -256,7 +277,7 @@ impl PersistentConfigStore {
         };
         let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (index as u32);
         flash
-            .write(offset, &[BOOT_ENTRY_HEALTHY])
+            .write(offset, &boot_entry_word(BOOT_ENTRY_HEALTHY))
             .map_err(StorageError::Flash)?;
         self.current_boot_index = None;
         Ok(())
@@ -272,7 +293,7 @@ impl PersistentConfigStore {
         };
         let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (index as u32);
         flash
-            .write(offset, &[BOOT_ENTRY_HEALTHY])
+            .write(offset, &boot_entry_word(BOOT_ENTRY_HEALTHY))
             .await
             .map_err(StorageError::Flash)?;
         self.current_boot_index = None;
@@ -369,29 +390,41 @@ impl PersistentConfigStore {
             .read(SECTOR_BOOT_LOG * (SECTOR_SIZE as u32), &mut log)
             .map_err(StorageError::Flash)?;
 
-        let (first_erased, streak) = scan_boot_log(&log);
-        let write_index = if first_erased >= SECTOR_SIZE {
-            flash
-                .erase_sector(SECTOR_BOOT_LOG)
-                .map_err(StorageError::Flash)?;
-            let carry = usize::from(streak.min(BOOT_LOOP_THRESHOLD));
-            if carry > 0 {
-                let carry_bytes = [BOOT_ENTRY_UNCONFIRMED; BOOT_LOOP_THRESHOLD as usize];
+        let base = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32);
+        let (streak, write_index) = match scan_boot_log(&log) {
+            BootLogScan::Entries {
+                first_erased,
+                streak,
+            } if first_erased < SECTOR_SIZE => (streak, first_erased),
+            scan => {
+                // Unformatted (first boot or pre-word-entry layout) or full: start a fresh
+                // sector, carrying a crash streak across so boot-loop detection survives.
+                let streak = match scan {
+                    BootLogScan::Entries { streak, .. } => streak,
+                    BootLogScan::Unformatted => 0,
+                };
                 flash
-                    .write(
-                        SECTOR_BOOT_LOG * (SECTOR_SIZE as u32),
-                        &carry_bytes[..carry],
-                    )
+                    .erase_sector(SECTOR_BOOT_LOG)
                     .map_err(StorageError::Flash)?;
+                flash
+                    .write(base, &BOOT_LOG_MAGIC)
+                    .map_err(StorageError::Flash)?;
+                let carry = usize::from(streak.min(BOOT_LOOP_THRESHOLD));
+                for i in 0..carry {
+                    let at = base + (BOOT_LOG_FIRST_ENTRY + i * BOOT_ENTRY_STRIDE) as u32;
+                    flash
+                        .write(at, &boot_entry_word(BOOT_ENTRY_UNCONFIRMED))
+                        .map_err(StorageError::Flash)?;
+                }
+                (streak, BOOT_LOG_FIRST_ENTRY + carry * BOOT_ENTRY_STRIDE)
             }
-            carry
-        } else {
-            first_erased
         };
 
-        let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (write_index as u32);
         flash
-            .write(offset, &[BOOT_ENTRY_UNCONFIRMED])
+            .write(
+                base + (write_index as u32),
+                &boot_entry_word(BOOT_ENTRY_UNCONFIRMED),
+            )
             .map_err(StorageError::Flash)?;
 
         Ok((streak, write_index))
@@ -406,31 +439,42 @@ impl PersistentConfigStore {
             .read(SECTOR_BOOT_LOG * (SECTOR_SIZE as u32), &mut log)
             .map_err(StorageError::Flash)?;
 
-        let (first_erased, streak) = scan_boot_log(&log);
-        let write_index = if first_erased >= SECTOR_SIZE {
-            flash
-                .erase_sector(SECTOR_BOOT_LOG)
-                .await
-                .map_err(StorageError::Flash)?;
-            let carry = usize::from(streak.min(BOOT_LOOP_THRESHOLD));
-            if carry > 0 {
-                let carry_bytes = [BOOT_ENTRY_UNCONFIRMED; BOOT_LOOP_THRESHOLD as usize];
+        let base = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32);
+        let (streak, write_index) = match scan_boot_log(&log) {
+            BootLogScan::Entries {
+                first_erased,
+                streak,
+            } if first_erased < SECTOR_SIZE => (streak, first_erased),
+            scan => {
+                let streak = match scan {
+                    BootLogScan::Entries { streak, .. } => streak,
+                    BootLogScan::Unformatted => 0,
+                };
                 flash
-                    .write(
-                        SECTOR_BOOT_LOG * (SECTOR_SIZE as u32),
-                        &carry_bytes[..carry],
-                    )
+                    .erase_sector(SECTOR_BOOT_LOG)
                     .await
                     .map_err(StorageError::Flash)?;
+                flash
+                    .write(base, &BOOT_LOG_MAGIC)
+                    .await
+                    .map_err(StorageError::Flash)?;
+                let carry = usize::from(streak.min(BOOT_LOOP_THRESHOLD));
+                for i in 0..carry {
+                    let at = base + (BOOT_LOG_FIRST_ENTRY + i * BOOT_ENTRY_STRIDE) as u32;
+                    flash
+                        .write(at, &boot_entry_word(BOOT_ENTRY_UNCONFIRMED))
+                        .await
+                        .map_err(StorageError::Flash)?;
+                }
+                (streak, BOOT_LOG_FIRST_ENTRY + carry * BOOT_ENTRY_STRIDE)
             }
-            carry
-        } else {
-            first_erased
         };
 
-        let offset = SECTOR_BOOT_LOG * (SECTOR_SIZE as u32) + (write_index as u32);
         flash
-            .write(offset, &[BOOT_ENTRY_UNCONFIRMED])
+            .write(
+                base + (write_index as u32),
+                &boot_entry_word(BOOT_ENTRY_UNCONFIRMED),
+            )
             .await
             .map_err(StorageError::Flash)?;
 
@@ -460,21 +504,39 @@ fn encode_slot_header(
     header
 }
 
-fn scan_boot_log(log: &[u8; SECTOR_SIZE]) -> (usize, u16) {
-    let first_erased = log
-        .iter()
-        .position(|&b| b == BOOT_ENTRY_ERASED)
+/// What [`scan_boot_log`] found in the boot-log sector.
+enum BootLogScan {
+    /// No [`BOOT_LOG_MAGIC`]: erased, or written by the older byte-packed layout.
+    Unformatted,
+    /// `first_erased` is the byte offset of the first erased entry word (`SECTOR_SIZE` if full).
+    Entries { first_erased: usize, streak: u16 },
+}
+
+fn scan_boot_log(log: &[u8; SECTOR_SIZE]) -> BootLogScan {
+    if log[..BOOT_LOG_FIRST_ENTRY] != BOOT_LOG_MAGIC {
+        return BootLogScan::Unformatted;
+    }
+    let state_at = |offset: usize| log[offset];
+    let first_erased = (BOOT_LOG_FIRST_ENTRY..SECTOR_SIZE)
+        .step_by(BOOT_ENTRY_STRIDE)
+        .find(|&offset| state_at(offset) == BOOT_ENTRY_ERASED)
         .unwrap_or(SECTOR_SIZE);
 
     let mut streak = 0u16;
-    for &byte in log[..first_erased].iter().rev() {
-        if byte == BOOT_ENTRY_UNCONFIRMED {
+    for offset in (BOOT_LOG_FIRST_ENTRY..first_erased)
+        .step_by(BOOT_ENTRY_STRIDE)
+        .rev()
+    {
+        if state_at(offset) == BOOT_ENTRY_UNCONFIRMED {
             streak = streak.saturating_add(1);
         } else {
             break;
         }
     }
-    (first_erased, streak)
+    BootLogScan::Entries {
+        first_erased,
+        streak,
+    }
 }
 
 fn choose_boot_slot(
@@ -687,6 +749,10 @@ mod tests {
         data: [u8; (STORE_SECTORS as usize) * SECTOR_SIZE],
         fail_on: Option<FaultAction>,
         write_ops: usize,
+        /// Programs of each 32-bit word since its sector was last erased.
+        word_writes: [u8; (STORE_SECTORS as usize) * SECTOR_SIZE / 4],
+        /// Most programs any word has received between erases.
+        max_word_writes: u8,
     }
 
     impl MockFlash {
@@ -695,6 +761,8 @@ mod tests {
                 data: [0xFF; (STORE_SECTORS as usize) * SECTOR_SIZE],
                 fail_on: None,
                 write_ops: 0,
+                word_writes: [0; (STORE_SECTORS as usize) * SECTOR_SIZE / 4],
+                max_word_writes: 0,
             }
         }
     }
@@ -715,6 +783,10 @@ mod tests {
             }
             self.write_ops += 1;
             let start = offset as usize;
+            for word in (start / 4)..=((start + data.len() - 1) / 4) {
+                self.word_writes[word] += 1;
+                self.max_word_writes = self.max_word_writes.max(self.word_writes[word]);
+            }
             for (dst, &src) in self.data[start..start + data.len()].iter_mut().zip(data) {
                 *dst &= src;
             }
@@ -727,6 +799,7 @@ mod tests {
             }
             let start = (sector_index as usize) * SECTOR_SIZE;
             self.data[start..start + SECTOR_SIZE].fill(0xFF);
+            self.word_writes[start / 4..(start + SECTOR_SIZE) / 4].fill(0);
             Ok(())
         }
     }
@@ -890,7 +963,7 @@ mod tests {
         let (def_cfg, def_len) = make_config(3, 0);
         let mut flash = MockFlash::new();
         let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
-        for _ in 0..(SECTOR_SIZE + 5) {
+        for _ in 0..(BOOT_LOG_ENTRIES + 5) {
             let mut s = PersistentConfigStore::new();
             let outcome = s
                 .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
@@ -939,14 +1012,14 @@ mod tests {
         store.mark_boot_healthy(&mut flash).unwrap();
         store.commit(&mut flash, &cfg1[..len1]).unwrap();
 
-        // Advance BootLog to SECTOR_SIZE - 2 healthy entries, then 2 crashes.
-        for _ in 0..(SECTOR_SIZE - 3) {
+        // Advance BootLog to BOOT_LOG_ENTRIES - 2 healthy entries, then 2 crashes.
+        for _ in 0..(BOOT_LOG_ENTRIES - 3) {
             let mut s = PersistentConfigStore::new();
             s.boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
                 .unwrap();
             s.mark_boot_healthy(&mut flash).unwrap();
         }
-        // Crash 1 (at index SECTOR_SIZE - 2) and Crash 2 (at index SECTOR_SIZE - 1).
+        // Crash 1 and Crash 2 take the last two entry words of the sector.
         for crash in 0..2 {
             let mut s = PersistentConfigStore::new();
             let o = s
@@ -969,6 +1042,51 @@ mod tests {
             .unwrap();
         assert_eq!(o4.unconfirmed_boots, 3);
         assert_eq!(o4.recovery, BootRecovery::FellBackToDefaults);
+    }
+
+    /// Each 32-bit word of the store is programmed at most twice between erases (the nRF52840
+    /// `nWRITE` limit): boot entries (unconfirmed, then healthy), config headers, and payloads.
+    #[test]
+    fn flash_words_are_never_programmed_more_than_twice_between_erases() {
+        let (def_cfg, def_len) = make_config(3, 0);
+        let (cfg1, len1) = make_config(4, 0);
+        let (cfg2, len2) = make_config(5, 288);
+        let mut flash = MockFlash::new();
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        for boot in 0..(3 * BOOT_LOG_ENTRIES) {
+            let mut s = PersistentConfigStore::new();
+            s.boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            s.mark_boot_healthy(&mut flash).unwrap();
+            if boot % 700 == 0 {
+                s.commit(&mut flash, &cfg1[..len1]).unwrap();
+                s.commit(&mut flash, &cfg2[..len2]).unwrap();
+            }
+        }
+        assert!(
+            flash.max_word_writes <= 2,
+            "a flash word was programmed {} times between erases",
+            flash.max_word_writes
+        );
+    }
+
+    /// A boot-log sector written by the older byte-packed layout is reformatted, not misread as
+    /// a crash streak (which would fall back to default config).
+    #[test]
+    fn legacy_byte_packed_boot_log_is_reformatted_without_false_boot_loop() {
+        let (def_cfg, def_len) = make_config(3, 0);
+        let mut flash = MockFlash::new();
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        let log = SECTOR_BOOT_LOG as usize * SECTOR_SIZE;
+        // Old layout: a crash streak of unconfirmed bytes right at the end of the entries.
+        flash.data[log..log + 6].copy_from_slice(&[0x00, 0x00, 0xFE, 0xFE, 0xFE, 0xFE]);
+        let mut store = PersistentConfigStore::new();
+        let outcome = store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(outcome.unconfirmed_boots, 0);
+        assert_eq!(outcome.recovery, BootRecovery::DefaultInitial);
+        assert_eq!(&flash.data[log..log + 4], &BOOT_LOG_MAGIC);
     }
 
     struct AsyncMemFlash {

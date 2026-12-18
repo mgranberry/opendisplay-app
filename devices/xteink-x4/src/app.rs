@@ -48,6 +48,16 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
         battery_mv: snap.battery_mv,
         temperature_half_c: snap.temperature_half_c,
         button_data: snap.button_data,
+        extra_dynamic_data: {
+            #[cfg(feature = "sleep-diagnostics")]
+            {
+                crate::sleep_diagnostics::payload()
+            }
+            #[cfg(not(feature = "sleep-diagnostics"))]
+            {
+                [0; od_device_ble::MSD_EXTRA_DYNAMIC_LEN]
+            }
+        },
         loop_counter: snap.loop_counter,
         reboot_flag,
     }
@@ -141,6 +151,8 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
     fn on_ble_connected(&mut self, connected: bool) {
         TELEMETRY.set_ble_connected(connected);
+        #[cfg(feature = "sleep-diagnostics")]
+        crate::sleep_diagnostics::ble_connection_changed(connected);
     }
 
     fn allow_write(&self) -> bool {

@@ -780,8 +780,6 @@ dependencies = [
 [[package]]
 name = "esp-bootloader-esp-idf"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab29fbac6e381319df12f943869c98846be35face209e3cbac2cc1aa7333ab2"
 dependencies = [
  "document-features",
  "esp-config",
@@ -1617,6 +1615,7 @@ dependencies = [
  "embassy-time",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
+ "od-ota",
  "od-proto",
 ]
 
@@ -1630,6 +1629,7 @@ dependencies = [
  "embassy-time",
  "heapless",
  "od-device",
+ "od-ota",
  "od-proto",
  "static_cell",
  "trouble-host",
@@ -1656,6 +1656,7 @@ dependencies = [
  "od-device",
  "od-device-ble",
  "od-esp32",
+ "od-ota",
  "od-proto",
  "static_cell",
 ]
@@ -1673,6 +1674,13 @@ dependencies = [
  "nb 1.1.0",
  "od-device",
  "od-device-ble",
+ "od-proto",
+]
+
+[[package]]
+name = "od-ota"
+version = "0.1.0"
+dependencies = [
  "od-proto",
 ]
 

@@ -19,7 +19,7 @@ use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use nrf_sdc::{self as sdc, mpsl};
 use od_device::config::{
     BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
@@ -28,7 +28,7 @@ use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::power::NRF52840_MAX_PIN;
-use od_nrf::storage::NrfFlashRegion;
+use od_nrf::storage::{NrfFlashRegion, SharedFlash};
 use static_cell::StaticCell;
 
 #[panic_handler]
@@ -190,6 +190,7 @@ async fn board_monitor_task(
     sleep_plan: SleepPinPlan,
 ) {
     let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
+    let mut last_temperature = Instant::now();
     loop {
         let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
         // Sample on the slow battery cadence, but immediately on a VBUS plug/unplug or power-off.
@@ -216,7 +217,10 @@ async fn board_monitor_task(
         } else {
             app::TELEMETRY.update_power_from_nordic_adc_mv(measured_mv, usb_vbus);
         }
-        app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
+        if last_temperature.elapsed().as_secs() >= od_device::power::TEMPERATURE_INTERVAL_SECS {
+            app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
+            last_temperature = Instant::now();
+        }
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
         }
@@ -371,9 +375,9 @@ async fn main(spawner: Spawner) {
     usb_println!("stage 3: flash");
     Timer::after_millis(20).await;
 
-    let mpsl_flash = mpsl::Flash::take(mpsl, p.NVMC);
+    let shared_flash = SharedFlash::new(mpsl::Flash::take(mpsl, p.NVMC));
     let flash_region = NrfFlashRegion::new(
-        mpsl_flash,
+        &shared_flash,
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
@@ -675,5 +679,5 @@ async fn main(spawner: Spawner) {
         power_gate,
         stage: epd_stage,
     };
-    app::run(controller, panel, boot_cfg, mpsl).await;
+    app::run(controller, panel, boot_cfg, &shared_flash).await;
 }

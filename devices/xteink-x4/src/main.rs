@@ -9,10 +9,12 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_alloc as _;
 mod app;
 mod ota;
+#[cfg(feature = "sleep-diagnostics")]
+mod sleep_diagnostics;
 use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Output, Pull};
-use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2, TIMG0};
+use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2, TIMG0, TSENS};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::{Duration as HalDuration, Rate};
@@ -125,6 +127,17 @@ fn ladder_btn_name(id: u8) -> &'static str {
     }
 }
 
+// The HAL powers TSENS down when the driver drops. Keep only the peripheral
+// handle between readings so the sensor does not stay enabled for a minute.
+fn sample_temperature(tsens: TSENS<'_>) {
+    match TemperatureSensor::new(tsens, TsensConfig::default()) {
+        Ok(mut sensor) => {
+            app::TELEMETRY.update_temperature_half_c(od_esp32::tsens::read_half_c(&mut sensor));
+        }
+        Err(err) => esp_println::println!("TSENS init failed: {:?}", err),
+    }
+}
+
 struct BoardMonitorInputs {
     adc1: Adc<'static, ADC1<'static>, Blocking>,
     batt_pin: AdcPin<GPIO0<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
@@ -137,7 +150,7 @@ struct BoardMonitorInputs {
     sd_cs: Output<'static>,
     sleep_plan: SleepPinPlan,
     deep_sleep: DeepSleep,
-    tsens: Option<TemperatureSensor<'static>>,
+    tsens: TSENS<'static>,
 }
 
 #[embassy_executor::task]
@@ -179,6 +192,9 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
     let mut poll_ms = BUTTON_FAST_POLL_MS;
     let mut power_sample_ms = 0u32;
+    let mut last_temperature = Instant::now();
+    #[cfg(feature = "sleep-diagnostics")]
+    let mut sleep_reporter = sleep_diagnostics::Reporter::new();
     let mut first_poll = true;
     let mut last_tick = Instant::now();
 
@@ -261,6 +277,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
 
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
         app::TELEMETRY.update_buttons(outcome.msd_button_byte, outcome.pressed_edge);
+        #[cfg(feature = "sleep-diagnostics")]
+        sleep_reporter.update();
 
         power_sample_ms = power_sample_ms.saturating_add(dt_ms);
         if power_sample_ms >= POWER_SAMPLE_INTERVAL_MS {
@@ -268,9 +286,10 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             if let Some(adc_mv) = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin) {
                 app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_high);
             }
-            if let Some(sensor) = tsens.as_mut() {
-                app::TELEMETRY.update_temperature_half_c(od_esp32::tsens::read_half_c(sensor));
-            }
+        }
+        if last_temperature.elapsed().as_secs() >= od_device::power::TEMPERATURE_INTERVAL_SECS {
+            sample_temperature(tsens.reborrow());
+            last_temperature = Instant::now();
         }
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
@@ -324,7 +343,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
     spawner.spawn(watchdog_task(timer.wdt).unwrap());
     // BoundedZlibInflater is allocation-free (~1.9 KiB); 64 KiB heap covers esp-radio (~35 KiB) with generous stack headroom.
-    esp_alloc::heap_allocator!(size: 64 * 1024);
+    // Leave another 8 KiB for the main stack during BLE startup and OTA verification.
+    esp_alloc::heap_allocator!(size: 56 * 1024);
 
     #[allow(clippy::manual_div_ceil)]
     let dma_rx_buf = match dma_rx_buffer!(512) {
@@ -465,17 +485,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         app::TELEMETRY.update_charging(charging);
     }
     app::TELEMETRY.update_buttons(0, false);
-    let mut tsens = match TemperatureSensor::new(peripherals.TSENS, TsensConfig::default()) {
-        Ok(mut sensor) => {
-            let half_c = od_esp32::tsens::read_half_c(&mut sensor);
-            app::TELEMETRY.update_temperature_half_c(half_c);
-            Some(sensor)
-        }
-        Err(err) => {
-            esp_println::println!("TSENS init failed: {:?}", err);
-            None
-        }
-    };
+    let mut tsens = peripherals.TSENS;
+    sample_temperature(tsens.reborrow());
     let initial_temp_half_c = app::TELEMETRY.snapshot().temperature_half_c;
 
     match od_esp32::ble::init_ble_controller_with_tx_power(peripherals.BT, power_cfg.tx_power_dbm())
@@ -505,7 +516,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     sd_cs,
                     sleep_plan,
                     deep_sleep,
-                    tsens: tsens.take(),
+                    tsens,
                 }) {
                     Ok(token) => spawner.spawn(token),
                     Err(err) => {

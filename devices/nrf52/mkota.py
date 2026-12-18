@@ -20,6 +20,14 @@ from mkuf2 import (
 
 BOOT_ORIGIN = 0x00001000
 APP_ORIGIN = 0x00003000
+ACTIVE_SLOT_END = 0x00072000
+
+
+def pad_to_payload(data: bytes, size: int | None = None) -> bytes:
+    """Pad with erased-flash 0xFF to `size` (or the next 256 B multiple): the UF2 bootloader
+    only accepts full 256-byte payload blocks."""
+    target = size if size is not None else -(-len(data) // PAYLOAD_SIZE) * PAYLOAD_SIZE
+    return data.ljust(target, b"\xff")
 
 
 def make_uf2_blocks(images: list[tuple[int, bytes]]) -> bytes:
@@ -60,8 +68,18 @@ def main() -> None:
             f"unexpected bases: boot={boot_base:#x} (want {BOOT_ORIGIN:#x}), "
             f"app={app_base:#x} (want {APP_ORIGIN:#x})"
         )
+    if len(boot_data) > APP_ORIGIN - BOOT_ORIGIN:
+        raise SystemExit("stage-2 bootloader exceeds its flash slot")
+    if len(app_data) > ACTIVE_SLOT_END - APP_ORIGIN:
+        raise SystemExit("application exceeds the active flash slot")
     out_bin.write_bytes(app_data)
-    uf2 = make_uf2_blocks([(boot_base, boot_data), (app_base, app_data)])
+    # The stage-2 image fills its whole slot so no stale bytes of the previous app remain there.
+    uf2 = make_uf2_blocks(
+        [
+            (boot_base, pad_to_payload(boot_data, APP_ORIGIN - BOOT_ORIGIN)),
+            (app_base, pad_to_payload(app_data)),
+        ]
+    )
     out_uf2.write_bytes(uf2)
     print(
         f"wrote {out_bin} ({len(app_data)} B app @ {app_base:#010x}) and "

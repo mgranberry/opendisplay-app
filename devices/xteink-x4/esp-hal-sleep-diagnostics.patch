@@ -1,0 +1,25 @@
+--- a/src/rtc_cntl/sleep/mod.rs
++++ b/src/rtc_cntl/sleep/mod.rs
+@@ -583,6 +583,8 @@
+         // https://github.com/espressif/esp-idf/blob/a45d713b03fd96d8805d1cc116f02a4415b360c7/components/esp_hw_support/sleep_modes.c#L2158
+         if !config.is_deep_sleep() && !rejected {
+             super::LIGHT_SLEEP_WAKEUP.store(true, portable_atomic::Ordering::Relaxed);
++            // The LP timer spans hardware sleep and its entry/restore overhead.
++            OD_LIGHT_SLEEP_US.store(OD_LIGHT_SLEEP_US.load(Ordering::Relaxed).wrapping_add(slept_us as u32), Ordering::Relaxed);
+         }
+
+         // Last, because this call reads the wakeup cause, and after a light sleep the cause is
+@@ -616,6 +618,13 @@
+
+         false
+     }
++}
++
++static OD_LIGHT_SLEEP_US: AtomicU32 = AtomicU32::new(0);
++
++/// Cumulative time around successful hardware light sleeps, modulo 2^32 microseconds.
++pub fn od_light_sleep_elapsed_us() -> u32 {
++    OD_LIGHT_SLEEP_US.load(Ordering::Relaxed)
+ }
+
+ /// The time from the end of the sleep transition to the return of the sleep function, as the last

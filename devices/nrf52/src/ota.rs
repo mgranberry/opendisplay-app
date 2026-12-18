@@ -1,45 +1,67 @@
 //! nRF52840 Unified Compressed BLE OTA sink backed by `embassy-boot` + `nrf_mpsl::Flash`
 //! (timeslot-safe NOR flash writes while BLE is connected).
 
-use embassy_boot::{AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig};
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::mutex::Mutex;
-use nrf_sdc::mpsl;
+use embassy_boot::{AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig, State};
+use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use od_device::ota::OtaSink;
+use od_nrf::storage::SharedFlash;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
+use static_cell::ConstStaticCell;
 
 /// Active application slot size (444 KiB = `0x0000_3000..0x0007_2000`).
 const ACTIVE_SLOT_SIZE: u32 = 444 * 1024;
-/// 256-byte 4-byte-aligned staging buffer for `FirmwareUpdater::write_firmware`.
-const STAGE_LEN: usize = 256;
+/// NVMC page size; the DFU slot is erased one page at a time, ahead of the writes.
+const ERASE_SIZE: u32 = 4096;
+/// Batch one flash page per write so MPSL can reuse a session across its radio timeslots.
+const STAGE_LEN: usize = ERASE_SIZE as usize;
+const READBACK_LEN: usize = 256;
 
 /// Mark the currently booted image as healthy in `BOOTLOADER_STATE` (cancels rollback).
-pub async fn mark_ota_booted(mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>) {
-    let flash = Mutex::<NoopRawMutex, _>::new(mpsl::Flash::take(mpsl, unsafe {
-        embassy_nrf::peripherals::NVMC::steal()
-    }));
-    let config = FirmwareUpdaterConfig::from_linkerfile(&flash, &flash);
+pub async fn mark_ota_booted(flash: &SharedFlash) {
+    let config = FirmwareUpdaterConfig::from_linkerfile(flash, flash);
     let mut aligned = AlignedBuffer([0u8; 4]);
     let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
-    let _ = updater.mark_booted().await;
+    if updater.mark_booted().await.is_err() {
+        crate::usb_println!("ota: failed to confirm boot");
+    }
 }
 
 /// Timeslot-safe `embassy-boot` OTA sink for nRF52840.
-pub struct NrfOtaSink {
-    mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
-    stage: [u8; STAGE_LEN],
+pub struct NrfOtaSink<'a> {
+    flash: &'a SharedFlash,
+    stage: &'static mut [u8; STAGE_LEN],
     stage_len: usize,
     stage_base: u32,
+    image_len: u32,
+    /// First DFU byte offset that has not been erased yet (always page aligned).
+    next_erase: u32,
 }
 
-impl NrfOtaSink {
-    pub fn new(mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>) -> Self {
+impl<'a> NrfOtaSink<'a> {
+    pub fn new(flash: &'a SharedFlash) -> Self {
+        // Only one OTA sink is created per boot. Keep the page out of the async task's
+        // by-value state so entering the BLE service doesn't copy it through the stack.
+        static STAGE: ConstStaticCell<[u8; STAGE_LEN]> = ConstStaticCell::new([0; STAGE_LEN]);
         Self {
-            mpsl,
-            stage: [0xFFu8; STAGE_LEN],
+            flash,
+            stage: STAGE.take(),
             stage_len: 0,
             stage_base: 0,
+            image_len: 0,
+            next_erase: 0,
         }
+    }
+
+    async fn erase_next_page(&mut self) -> Result<(), OtaErrorCode> {
+        if self.next_erase < self.image_len {
+            let mut dfu = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash).dfu;
+            let end = self.next_erase + ERASE_SIZE;
+            dfu.erase(self.next_erase, end)
+                .await
+                .map_err(|_| OtaErrorCode::FlashError)?;
+            self.next_erase = end;
+        }
+        Ok(())
     }
 
     async fn flush_stage(&mut self) -> Result<(), OtaErrorCode> {
@@ -49,16 +71,24 @@ impl NrfOtaSink {
         let aligned_len = self.stage_len.next_multiple_of(4);
         self.stage[self.stage_len..aligned_len].fill(0xFF);
 
-        let flash = Mutex::<NoopRawMutex, _>::new(mpsl::Flash::take(self.mpsl, unsafe {
-            embassy_nrf::peripherals::NVMC::steal()
-        }));
-        let config = FirmwareUpdaterConfig::from_linkerfile(&flash, &flash);
-        let mut aligned = AlignedBuffer([0u8; 4]);
-        let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
-        updater
-            .write_firmware(self.stage_base as usize, &self.stage[..aligned_len])
+        if self.next_erase <= self.stage_base {
+            self.erase_next_page().await?;
+        }
+        let mut dfu = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash).dfu;
+        dfu.write(self.stage_base, &self.stage[..aligned_len])
             .await
             .map_err(|_| OtaErrorCode::FlashError)?;
+        let mut written = [0u8; READBACK_LEN];
+        for (index, expected) in self.stage[..aligned_len].chunks(READBACK_LEN).enumerate() {
+            let offset = self.stage_base + (index * READBACK_LEN) as u32;
+            let readback = &mut written[..expected.len()];
+            dfu.read(offset, readback)
+                .await
+                .map_err(|_| OtaErrorCode::FlashError)?;
+            if readback != expected {
+                return Err(OtaErrorCode::FlashError);
+            }
+        }
 
         self.stage_base += self.stage_len as u32;
         self.stage_len = 0;
@@ -66,7 +96,7 @@ impl NrfOtaSink {
     }
 }
 
-impl OtaSink for NrfOtaSink {
+impl OtaSink for NrfOtaSink<'_> {
     fn target(&self) -> Option<OtaTarget> {
         Some(OtaTarget::Nrf52840)
     }
@@ -79,14 +109,37 @@ impl OtaSink for NrfOtaSink {
         if total_len > ACTIVE_SLOT_SIZE {
             return Err(OtaErrorCode::ImageTooLarge);
         }
+        if total_len == 0 {
+            return Err(OtaErrorCode::LengthMismatch);
+        }
+        // A trial image still needs the previous image in DFU for rollback.
+        let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
+        let mut aligned = AlignedBuffer([0u8; 4]);
+        let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
+        if updater
+            .get_state()
+            .await
+            .map_err(|_| OtaErrorCode::FlashError)?
+            != State::Boot
+        {
+            return Err(OtaErrorCode::BadState);
+        }
         self.stage_len = 0;
         self.stage_base = 0;
+        self.image_len = total_len;
+        self.next_erase = 0;
         Ok(())
     }
 
     async fn write_chunk(&mut self, offset: u32, mut data: &[u8]) -> Result<(), OtaErrorCode> {
         if offset != self.stage_base + self.stage_len as u32 {
             return Err(OtaErrorCode::BadState);
+        }
+        if self.image_len == 0 {
+            return Err(OtaErrorCode::BadState);
+        }
+        if data.len() > (self.image_len - offset) as usize {
+            return Err(OtaErrorCode::LengthMismatch);
         }
         while !data.is_empty() {
             let take = (STAGE_LEN - self.stage_len).min(data.len());
@@ -95,28 +148,34 @@ impl OtaSink for NrfOtaSink {
             data = &data[take..];
             if self.stage_len == STAGE_LEN {
                 self.flush_stage().await?;
+                // Give the controller a chance to receive the next frames while
+                // MPSL schedules the erase for the next page in the DFU slot.
+                self.erase_next_page().await?;
             }
         }
         Ok(())
     }
 
     async fn finish(&mut self) -> Result<(), OtaErrorCode> {
+        if self.image_len == 0 || self.stage_base + self.stage_len as u32 != self.image_len {
+            return Err(OtaErrorCode::LengthMismatch);
+        }
         self.flush_stage().await?;
-        let flash = Mutex::<NoopRawMutex, _>::new(mpsl::Flash::take(self.mpsl, unsafe {
-            embassy_nrf::peripherals::NVMC::steal()
-        }));
-        let config = FirmwareUpdaterConfig::from_linkerfile(&flash, &flash);
+        let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
         let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
         updater
             .mark_updated()
             .await
             .map_err(|_| OtaErrorCode::FlashError)?;
+        self.image_len = 0;
         Ok(())
     }
 
     async fn abort(&mut self) {
         self.stage_len = 0;
         self.stage_base = 0;
+        self.image_len = 0;
+        self.next_erase = 0;
     }
 }

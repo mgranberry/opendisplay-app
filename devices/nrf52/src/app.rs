@@ -11,7 +11,7 @@ use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LE
 use od_device_ble::{
     ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
 };
-use od_nrf::storage::NrfFlashRegion;
+use od_nrf::storage::{NrfFlashRegion, SharedFlash};
 use od_proto::identity::FirmwareTarget;
 use static_cell::StaticCell;
 
@@ -26,6 +26,7 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
         battery_mv: snap.battery_mv,
         temperature_half_c: snap.temperature_half_c,
         button_data: snap.button_data,
+        extra_dynamic_data: [0; od_device_ble::MSD_EXTRA_DYNAMIC_LEN],
         loop_counter: snap.loop_counter,
         reboot_flag,
     }
@@ -381,11 +382,25 @@ where
     }
 }
 
+/// Use `DataExtended.friendly_name` from the active config as the BLE and boot-screen name.
+fn apply_friendly_name(
+    app_cfg: &mut od_device_ble::ApplicationConfiguration<'static>,
+    boot_info: &mut od_device::boot_screen::BootScreenInfo<'static>,
+    blob: &'static [u8],
+) {
+    static NAME: StaticCell<od_device::config::FriendlyName> = StaticCell::new();
+    if let Some(name) = od_device::config::friendly_name(blob) {
+        let name: &'static str = NAME.init(name).as_str();
+        app_cfg.name = name;
+        boot_info.name = name;
+    }
+}
+
 pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     controller: C,
     panel: PanelIo<'static, SPI, DC, RST, BUSY, PWR>,
     boot: BootConfig<'d>,
-    mpsl: &'static nrf_sdc::mpsl::MultiprotocolServiceLayer<'static>,
+    shared_flash: &SharedFlash,
 ) where
     C: od_device_ble::LinkController,
     SPI: SpiDevice,
@@ -423,7 +438,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     let active_storage = ACTIVE_FLEX_CONFIG.init([0u8; MAX_PERSISTED_CONFIG_LEN]);
 
     let snap = TELEMETRY.snapshot();
-    let boot_info = od_device::boot_screen::BootScreenInfo {
+    let mut boot_info = od_device::boot_screen::BootScreenInfo {
         name: app_cfg.name,
         mac: [
             ble_addr[5],
@@ -447,34 +462,42 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         Some(persistence) => {
             let active_len = persistence.current_config().len();
             active_storage[..active_len].copy_from_slice(persistence.current_config());
+            let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
             app_cfg.apply_config(&active_storage[..active_len]);
+            apply_friendly_name(&mut app_cfg, &mut boot_info, &active_storage[..active_len]);
             let mut sink = panel.into_sink(&active_storage[..active_len]);
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
-            crate::ota::mark_ota_booted(mpsl).await;
+            crate::ota::mark_ota_booted(shared_flash).await;
             od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
                 sink,
                 persistence,
-                crate::ota::NrfOtaSink::new(mpsl),
+                crate::ota::NrfOtaSink::new(shared_flash),
             )
             .await;
         }
         None => {
             active_storage[..boot.default_len].copy_from_slice(default_blob);
+            let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
             app_cfg.apply_config(&active_storage[..boot.default_len]);
+            apply_friendly_name(
+                &mut app_cfg,
+                &mut boot_info,
+                &active_storage[..boot.default_len],
+            );
             let mut sink = panel.into_sink(&active_storage[..boot.default_len]);
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
             let persistence = NoopConfigPersistence::new(default_blob);
-            crate::ota::mark_ota_booted(mpsl).await;
+            crate::ota::mark_ota_booted(shared_flash).await;
             od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
                 sink,
                 persistence,
-                crate::ota::NrfOtaSink::new(mpsl),
+                crate::ota::NrfOtaSink::new(shared_flash),
             )
             .await;
         }
