@@ -2,6 +2,7 @@
 //! (timeslot-safe NOR flash writes while BLE is connected).
 
 use embassy_boot::{AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig, State};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use od_device::ota::OtaSink;
 use od_nrf::storage::SharedFlash;
@@ -15,6 +16,23 @@ const ERASE_SIZE: u32 = 4096;
 /// Batch one flash page per write so MPSL can reuse a session across its radio timeslots.
 const STAGE_LEN: usize = ERASE_SIZE as usize;
 const READBACK_LEN: usize = 256;
+
+static ERASE_REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+static ERASE_RESULT: Signal<CriticalSectionRawMutex, Result<(), OtaErrorCode>> = Signal::new();
+
+/// Erase one page while the BLE receiver fills its RAM staging buffer.
+#[embassy_executor::task]
+pub async fn erase_worker(flash: &'static SharedFlash) {
+    loop {
+        let start = ERASE_REQUEST.wait().await;
+        let mut dfu = FirmwareUpdaterConfig::from_linkerfile(flash, flash).dfu;
+        let result = dfu
+            .erase(start, start + ERASE_SIZE)
+            .await
+            .map_err(|_| OtaErrorCode::FlashError);
+        ERASE_RESULT.signal(result);
+    }
+}
 
 /// Mark the currently booted image as healthy in `BOOTLOADER_STATE` (cancels rollback).
 pub async fn mark_ota_booted(flash: &SharedFlash) {
@@ -35,6 +53,7 @@ pub struct NrfOtaSink<'a> {
     image_len: u32,
     /// First DFU byte offset that has not been erased yet (always page aligned).
     next_erase: u32,
+    erase_pending: bool,
 }
 
 impl<'a> NrfOtaSink<'a> {
@@ -49,17 +68,23 @@ impl<'a> NrfOtaSink<'a> {
             stage_base: 0,
             image_len: 0,
             next_erase: 0,
+            erase_pending: false,
         }
     }
 
-    async fn erase_next_page(&mut self) -> Result<(), OtaErrorCode> {
-        if self.next_erase < self.image_len {
-            let mut dfu = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash).dfu;
-            let end = self.next_erase + ERASE_SIZE;
-            dfu.erase(self.next_erase, end)
-                .await
-                .map_err(|_| OtaErrorCode::FlashError)?;
-            self.next_erase = end;
+    fn schedule_erase(&mut self) {
+        if self.next_erase < self.image_len && !self.erase_pending {
+            self.erase_pending = true;
+            ERASE_REQUEST.signal(self.next_erase);
+        }
+    }
+
+    async fn wait_for_erase(&mut self) -> Result<(), OtaErrorCode> {
+        if self.erase_pending {
+            let result = ERASE_RESULT.wait().await;
+            self.erase_pending = false;
+            result?;
+            self.next_erase += ERASE_SIZE;
         }
         Ok(())
     }
@@ -72,7 +97,7 @@ impl<'a> NrfOtaSink<'a> {
         self.stage[self.stage_len..aligned_len].fill(0xFF);
 
         if self.next_erase <= self.stage_base {
-            self.erase_next_page().await?;
+            self.wait_for_erase().await?;
         }
         let mut dfu = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash).dfu;
         dfu.write(self.stage_base, &self.stage[..aligned_len])
@@ -112,6 +137,8 @@ impl OtaSink for NrfOtaSink<'_> {
         if total_len == 0 {
             return Err(OtaErrorCode::LengthMismatch);
         }
+        // Drain an erase left in flight by an aborted transfer before reusing DFU.
+        let _ = self.wait_for_erase().await;
         // A trial image still needs the previous image in DFU for rollback.
         let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
@@ -128,6 +155,7 @@ impl OtaSink for NrfOtaSink<'_> {
         self.stage_base = 0;
         self.image_len = total_len;
         self.next_erase = 0;
+        self.schedule_erase();
         Ok(())
     }
 
@@ -150,7 +178,7 @@ impl OtaSink for NrfOtaSink<'_> {
                 self.flush_stage().await?;
                 // Give the controller a chance to receive the next frames while
                 // MPSL schedules the erase for the next page in the DFU slot.
-                self.erase_next_page().await?;
+                self.schedule_erase();
             }
         }
         Ok(())
@@ -176,6 +204,5 @@ impl OtaSink for NrfOtaSink<'_> {
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = 0;
-        self.next_erase = 0;
     }
 }

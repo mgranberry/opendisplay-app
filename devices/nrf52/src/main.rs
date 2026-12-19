@@ -375,9 +375,11 @@ async fn main(spawner: Spawner) {
     usb_println!("stage 3: flash");
     Timer::after_millis(20).await;
 
-    let shared_flash = SharedFlash::new(mpsl::Flash::take(mpsl, p.NVMC));
+    static SHARED_FLASH: StaticCell<SharedFlash> = StaticCell::new();
+    let shared_flash = SHARED_FLASH.init(SharedFlash::new(mpsl::Flash::take(mpsl, p.NVMC)));
+    spawner.spawn(ota::erase_worker(shared_flash).unwrap());
     let flash_region = NrfFlashRegion::new(
-        &shared_flash,
+        shared_flash,
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
@@ -679,5 +681,5 @@ async fn main(spawner: Spawner) {
         power_gate,
         stage: epd_stage,
     };
-    app::run(controller, panel, boot_cfg, &shared_flash).await;
+    app::run(controller, panel, boot_cfg, shared_flash).await;
 }
