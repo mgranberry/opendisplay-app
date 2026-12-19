@@ -1670,6 +1670,7 @@ dependencies = [
  "embedded-hal-async",
  "esp-hal",
  "esp-radio",
+ "esp-rom-sys",
  "esp-rtos",
  "nb 1.1.0",
  "od-device",

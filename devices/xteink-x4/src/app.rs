@@ -151,6 +151,11 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
     fn on_ble_connected(&mut self, connected: bool) {
         TELEMETRY.set_ble_connected(connected);
+        #[cfg(feature = "dynamic-cpu-clock")]
+        if connected {
+            od_esp32::power::set_awake_cpu_speed(true);
+        }
+
         #[cfg(feature = "sleep-diagnostics")]
         crate::sleep_diagnostics::ble_connection_changed(connected);
     }

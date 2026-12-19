@@ -40,6 +40,29 @@ pub mod power {
         cfg
     }
 
+    /// Switch the CPU divider while keeping the 480 MHz PLL and 80 MHz APB clock.
+    pub fn set_awake_cpu_speed(fast: bool) {
+        use esp_hal::clock::ll::{
+            configure_cpu_pll_div_out, cpu_pll_div_out_config, ClockTree, CpuPllDivOutConfig,
+        };
+        let divider = if fast {
+            CpuPllDivOutConfig::_160
+        } else {
+            CpuPllDivOutConfig::_80
+        };
+        ClockTree::with(|clocks| {
+            if cpu_pll_div_out_config(clocks) != Some(divider) {
+                // Keep the CPU on the running PLL. Re-selecting PLL through the
+                // clock tree releases the previous PLL request on this HAL.
+                esp_hal::peripherals::SYSTEM::regs()
+                    .cpu_per_conf()
+                    .modify(|_, w| unsafe { w.cpuperiod_sel().bits(u8::from(fast)) });
+                configure_cpu_pll_div_out(clocks, divider);
+                esp_rom_sys::rom::ets_update_cpu_frequency_rom(if fast { 160 } else { 80 });
+            }
+        });
+    }
+
     /// Initialize `esp-hal` with [`low_power_clock_config`].
     pub fn init_low_power() -> esp_hal::peripherals::Peripherals {
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(low_power_clock_config()))
@@ -463,8 +486,8 @@ pub mod storage {
             let region_bytes = TOTAL_RESERVED_SECTORS * (SECTOR_SIZE as u32);
             if !base_offset.is_multiple_of(SECTOR_SIZE as u32)
                 || base_offset
-                .checked_add(region_bytes)
-                .is_none_or(|end| (end as usize) > flash.capacity())
+                    .checked_add(region_bytes)
+                    .is_none_or(|end| (end as usize) > flash.capacity())
             {
                 return Err(FlashError::OutOfBounds);
             }
@@ -614,40 +637,48 @@ pub mod adc {
         Some((sum / ADC_AVG_SAMPLES as u32) as u16)
     }
 
-    /// Low-power resistor-ladder read: takes a single oneshot sample first and
-    /// returns immediately when `sample >= idle_threshold` (no button pressed),
-    /// only averaging the remaining `ADC_AVG_SAMPLES - 1` samples when a button
-    /// is actively pulling the ladder below `idle_threshold`.
-    pub fn read_ladder_fast<'a, ADCX, PIN, CS>(
-        adc: &mut Adc<'a, ADCX, Blocking>,
-        pin: &mut AdcPin<PIN, ADCX, CS>,
+    /// Average interrupt-driven ADC samples. The SAR must remain powered until conversion ends.
+    pub async fn read_averaged_async<'d, PIN, CS>(
+        adc: &mut Adc<'d, esp_hal::peripherals::ADC1<'d>, esp_hal::Async>,
+        pin: &mut AdcPin<PIN, esp_hal::peripherals::ADC1<'d>, CS>,
+    ) -> Option<u16>
+    where
+        PIN: AdcChannel,
+        CS: AdcCalScheme<esp_hal::peripherals::ADC1<'d>>,
+    {
+        sample_async(adc, pin, None).await
+    }
+
+    /// Sample an idle ladder once. Average additional readings when it may be pressed.
+    pub async fn read_ladder_async<'d, PIN, CS>(
+        adc: &mut Adc<'d, esp_hal::peripherals::ADC1<'d>, esp_hal::Async>,
+        pin: &mut AdcPin<PIN, esp_hal::peripherals::ADC1<'d>, CS>,
         idle_threshold: u16,
     ) -> Option<u16>
     where
-        ADCX: esp_hal::analog::adc::RegisterAccess + 'a,
         PIN: AdcChannel,
-        CS: AdcCalScheme<ADCX>,
+        CS: AdcCalScheme<esp_hal::peripherals::ADC1<'d>>,
     {
-        let first = loop {
-            match adc.read_oneshot(pin) {
-                Ok(v) => break v,
-                Err(nb::Error::WouldBlock) => core::hint::spin_loop(),
-                Err(_) => return None,
-            }
-        };
-        if first >= idle_threshold {
+        sample_async(adc, pin, Some(idle_threshold)).await
+    }
+
+    async fn sample_async<'d, PIN, CS>(
+        adc: &mut Adc<'d, esp_hal::peripherals::ADC1<'d>, esp_hal::Async>,
+        pin: &mut AdcPin<PIN, esp_hal::peripherals::ADC1<'d>, CS>,
+        idle_threshold: Option<u16>,
+    ) -> Option<u16>
+    where
+        PIN: AdcChannel,
+        CS: AdcCalScheme<esp_hal::peripherals::ADC1<'d>>,
+    {
+        let _wake = esp_hal::rtc_cntl::WakeLock::new();
+        let first = adc.read_oneshot(pin).await.ok()?;
+        if idle_threshold.is_some_and(|threshold| first >= threshold) {
             return Some(first);
         }
         let mut sum = u32::from(first);
         for _ in 1..ADC_AVG_SAMPLES {
-            let sample = loop {
-                match adc.read_oneshot(pin) {
-                    Ok(v) => break v,
-                    Err(nb::Error::WouldBlock) => core::hint::spin_loop(),
-                    Err(_) => return None,
-                }
-            };
-            sum += u32::from(sample);
+            sum += u32::from(adc.read_oneshot(pin).await.ok()?);
         }
         Some((sum / ADC_AVG_SAMPLES as u32) as u16)
     }

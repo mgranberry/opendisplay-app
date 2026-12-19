@@ -20,7 +20,7 @@ use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::{Duration as HalDuration, Rate};
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
 use esp_hal::tsens::{Config as TsensConfig, TemperatureSensor};
-use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
+use esp_hal::{dma_rx_buffer, dma_tx_buffer};
 use esp_rtos::sleep::DeepSleep;
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{
@@ -139,7 +139,7 @@ fn sample_temperature(tsens: TSENS<'_>) {
 }
 
 struct BoardMonitorInputs {
-    adc1: Adc<'static, ADC1<'static>, Blocking>,
+    adc1: Adc<'static, ADC1<'static>, esp_hal::Async>,
     batt_pin: AdcPin<GPIO0<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
     l1_pin: AdcPin<GPIO1<'static>, ADC1<'static>>,
     l2_pin: AdcPin<GPIO2<'static>, ADC1<'static>>,
@@ -217,11 +217,15 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             elapsed
         };
 
+        #[cfg(feature = "sleep-diagnostics")]
+        let probe_start = Instant::now();
         let l1_raw =
-            od_esp32::adc::read_ladder_fast(&mut adc1, &mut l1_pin, LADDER_IDLE_FAST_THRESHOLD)
+            od_esp32::adc::read_ladder_async(&mut adc1, &mut l1_pin, LADDER_IDLE_FAST_THRESHOLD)
+                .await
                 .unwrap_or(4095);
         let l2_raw =
-            od_esp32::adc::read_ladder_fast(&mut adc1, &mut l2_pin, LADDER_IDLE_FAST_THRESHOLD)
+            od_esp32::adc::read_ladder_async(&mut adc1, &mut l2_pin, LADDER_IDLE_FAST_THRESHOLD)
+                .await
                 .unwrap_or(4095);
         let pwr_inverted = app::TELEMETRY.input_inverted(0);
         let usb_high = usb_sense.is_high();
@@ -235,6 +239,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             dt_ms,
         );
 
+        #[cfg(feature = "sleep-diagnostics")]
+        sleep_reporter.record(sleep_diagnostics::Probe::Button, probe_start);
         let shutdown_req = app::TELEMETRY.take_power_off_requested();
         match outcome.power_action {
             PowerButtonAction::ShortPress => esp_println::println!("btn=Power(short)"),
@@ -278,17 +284,26 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
         app::TELEMETRY.update_buttons(outcome.msd_button_byte, outcome.pressed_edge);
         #[cfg(feature = "sleep-diagnostics")]
-        sleep_reporter.update();
+        sleep_reporter.update(poll_ms == BUTTON_FAST_POLL_MS);
 
         power_sample_ms = power_sample_ms.saturating_add(dt_ms);
         if power_sample_ms >= POWER_SAMPLE_INTERVAL_MS {
             power_sample_ms = 0;
-            if let Some(adc_mv) = od_esp32::adc::read_averaged(&mut adc1, &mut batt_pin) {
+            #[cfg(feature = "sleep-diagnostics")]
+            let probe_start = Instant::now();
+            if let Some(adc_mv) = od_esp32::adc::read_averaged_async(&mut adc1, &mut batt_pin).await
+            {
                 app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_high);
             }
+            #[cfg(feature = "sleep-diagnostics")]
+            sleep_reporter.record(sleep_diagnostics::Probe::Battery, probe_start);
         }
         if last_temperature.elapsed().as_secs() >= od_device::power::TEMPERATURE_INTERVAL_SECS {
+            #[cfg(feature = "sleep-diagnostics")]
+            let probe_start = Instant::now();
             sample_temperature(tsens.reborrow());
+            #[cfg(feature = "sleep-diagnostics")]
+            sleep_reporter.record(sleep_diagnostics::Probe::Temperature, probe_start);
             last_temperature = Instant::now();
         }
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
@@ -297,6 +312,9 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
 
         let stay_awake = usb_high || outcome.pressed_edge || app::TELEMETRY.is_ble_connected();
         let active = stay_awake || outcome.pending_activity;
+        #[cfg(feature = "dynamic-cpu-clock")]
+        od_esp32::power::set_awake_cpu_speed(active);
+
         if idle_sleep.tick(
             dt_ms,
             stay_awake,
@@ -464,11 +482,18 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     );
     let (mut adc1_opt, mut batt_pin, initial_batt_mv, l1_idle, l2_idle) =
         match (Adc::new(peripherals.ADC1, adc1_cfg), batt_pin) {
-            (Ok(mut adc1), Ok(mut pin)) => {
-                let adc_mv = od_esp32::adc::read_averaged(&mut adc1, &mut pin).unwrap_or(0);
+            (Ok(adc1), Ok(mut pin)) => {
+                let mut adc1 = adc1.into_async();
+                let adc_mv = od_esp32::adc::read_averaged_async(&mut adc1, &mut pin)
+                    .await
+                    .unwrap_or(0);
                 let mv = app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_sense.is_high());
-                let l1 = od_esp32::adc::read_averaged(&mut adc1, &mut l1_pin).unwrap_or(4095);
-                let l2 = od_esp32::adc::read_averaged(&mut adc1, &mut l2_pin).unwrap_or(4095);
+                let l1 = od_esp32::adc::read_averaged_async(&mut adc1, &mut l1_pin)
+                    .await
+                    .unwrap_or(4095);
+                let l2 = od_esp32::adc::read_averaged_async(&mut adc1, &mut l2_pin)
+                    .await
+                    .unwrap_or(4095);
                 (Some(adc1), Some(pin), mv, l1, l2)
             }
             (Err(err), _) => {

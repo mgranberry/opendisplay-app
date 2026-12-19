@@ -50,7 +50,21 @@ pub fn payload() -> [u8; MSD_EXTRA_DYNAMIC_LEN] {
     PAYLOAD.lock(Cell::get)
 }
 
+#[repr(usize)]
+pub enum Probe {
+    Button,
+    Battery,
+    Temperature,
+}
+
 pub struct Reporter {
+    probe_us: [u32; 3],
+    peak_cpu_mhz: u8,
+    probe_frame: [u8; 10],
+    counters: [u32; 8],
+    wake: [u8; 10],
+    fast: u16,
+    detail: [u8; 10],
     boot: Instant,
     last_report: Instant,
     last_light_sleep_us: u32,
@@ -61,6 +75,13 @@ impl Reporter {
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
+            probe_us: [0; 3],
+            peak_cpu_mhz: 0,
+            probe_frame: [0; 10],
+            counters: [0; 8],
+            wake: [0; 10],
+            fast: 0,
+            detail: [0; 10],
             boot: now,
             last_report: now,
             last_light_sleep_us: od_light_sleep_elapsed_us(),
@@ -68,19 +89,81 @@ impl Reporter {
         }
     }
 
-    pub fn update(&mut self) {
+    pub fn record(&mut self, probe: Probe, start: Instant) {
+        let elapsed = Instant::now().saturating_duration_since(start).as_micros();
+        let total = &mut self.probe_us[probe as usize];
+        *total = total.saturating_add(elapsed.min(u32::MAX as u64) as u32);
+    }
+
+    pub fn update(&mut self, fast: bool) {
+        self.fast += fast as u16;
+        let cpu_mhz = esp_hal::clock::cpu_clock().as_mhz() as u8;
+        self.peak_cpu_mhz = self.peak_cpu_mhz.max(cpu_mhz);
         let now = Instant::now();
         let current_light_sleep_us = od_light_sleep_elapsed_us();
         self.light_sleep_us +=
             u64::from(current_light_sleep_us.wrapping_sub(self.last_light_sleep_us));
         self.last_light_sleep_us = current_light_sleep_us;
 
+        if self.probe_frame[0] != 0
+            && now.saturating_duration_since(self.last_report).as_secs() >= 10
+        {
+            PAYLOAD.lock(|p| p.set(self.probe_frame));
+            self.probe_frame[0] = 0;
+        }
+        if self.detail[0] != 0 && now.saturating_duration_since(self.last_report).as_secs() >= 20 {
+            PAYLOAD.lock(|p| p.set(self.detail));
+            self.detail[0] = 0;
+        }
+        if self.wake[0] != 0 && now.saturating_duration_since(self.last_report).as_secs() >= 40 {
+            PAYLOAD.lock(|p| p.set(self.wake));
+            self.wake[0] = 0;
+        }
         if now.saturating_duration_since(self.last_report) < REPORT_INTERVAL {
             return;
         }
         self.last_report = now;
 
         let observed = now.saturating_duration_since(self.boot).as_secs();
+        self.probe_frame = [b'P', (observed / 60) as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (field, total) in self.probe_frame[2..8]
+            .chunks_exact_mut(2)
+            .zip(self.probe_us)
+        {
+            let tenths_ms = (total / 100).min(u16::MAX as u32) as u16;
+            field.copy_from_slice(&tenths_ms.to_le_bytes());
+        }
+        self.probe_frame[8] = cpu_mhz;
+        self.probe_frame[9] = self.peak_cpu_mhz;
+        self.peak_cpu_mhz = 0;
+        self.probe_us = [0; 3];
+        let counts = esp_hal::rtc_cntl::sleep::od_counts();
+        let [entries, refused, rejected, ble, timer, bt, gpio, other]: [u32; 8] =
+            core::array::from_fn(|i| counts[i].wrapping_sub(self.counters[i]));
+        self.counters = counts;
+        let [a, b] = (entries as u16).to_le_bytes();
+        let [c, d] = (refused as u16).to_le_bytes();
+        let [e, f] = (ble as u16).to_le_bytes();
+        self.detail = [
+            b'E',
+            (observed / 60) as u8,
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            rejected.min(255) as u8,
+            self.fast.min(255) as u8,
+        ];
+        self.wake = [b'M', (observed / 60) as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (dst, n) in self.wake[2..]
+            .chunks_exact_mut(2)
+            .zip([timer, bt, gpio, other])
+        {
+            dst.copy_from_slice(&((n / 1000).min(u16::MAX as u32) as u16).to_le_bytes());
+        }
+        self.fast = 0;
         let slept = (self.light_sleep_us / 1_000_000).min(observed);
         // Four-second units give the 16-bit connected-time counter a three-day range.
         let connected = (connected_us(now) / 4_000_000).min(u64::from(u16::MAX)) as u16;

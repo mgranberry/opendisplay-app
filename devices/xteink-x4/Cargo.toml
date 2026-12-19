@@ -8,6 +8,7 @@ publish = false
 default = []
 gray4 = []
 sleep-diagnostics = []
+dynamic-cpu-clock = []
 
 [dependencies]
 od-device = { path = "../../crates/od-device", features = ["bounded-inflate"] }
