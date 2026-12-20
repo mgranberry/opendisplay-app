@@ -252,6 +252,13 @@ struct Trial {
     summary: [u16; 8],
 }
 
+/// Continuity gap threshold for `rtc_margin::Estimator::observe_at` (65 s).
+/// Covers the 25 s steady-state refresh cadence plus normal BLE connections /
+/// image uploads / trace drains (~3–35 s) without needlessly resetting learned
+/// drift statistics back to a 75 s warmup at 70 ms guard.
+#[cfg(feature = "margin-shadow")]
+const MARGIN_OBSERVE_MAX_GAP_MS: u32 = 65_000;
+
 #[cfg(feature = "calibrated-guard")]
 type Guard = od_device::rtc_margin::CalibratedGuardState;
 
@@ -284,7 +291,7 @@ impl Reporter {
             esp_hal::rtc_cntl::sleep::od_trace::millis(),
             _old,
             period,
-            32_000,
+            MARGIN_OBSERVE_MAX_GAP_MS,
         );
     }
 
@@ -303,11 +310,16 @@ impl Reporter {
     }
 
     pub fn idle_delay(&mut self, normal: u32, busy: bool) -> u32 {
+        #[cfg(feature = "sleep-trial")]
         let idle = !busy && normal == super::BUTTON_SLOW_POLL_MS;
         #[cfg(feature = "sleep-trial")]
         let idle_guard = idle && matches!(self.trial.minute, 4 | 5);
+        // Outside sleep-trial, start post-disconnect RC calibration immediately
+        // when `!busy` instead of waiting 5 s for `AdaptivePollCadence` boost
+        // decay; that installs the fresh calibration during the 3 s fast-adv
+        // window before 1 s idle advertising begins.
         #[cfg(not(feature = "sleep-trial"))]
-        let idle_guard = idle;
+        let idle_guard = !busy;
         let remaining = self.guard.sync(
             Instant::now().as_micros(),
             esp_hal::rtc_cntl::sleep::od_rtc_generation(),
