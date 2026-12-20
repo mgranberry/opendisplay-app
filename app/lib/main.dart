@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'src/android/mirror_rules.dart';
 import 'src/android/notification_mirror_bridge.dart';
 import 'src/android/quick_send_bridge.dart';
 import 'src/android/widget_mirror_bridge.dart';
@@ -36,6 +37,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
     this.quickSendDriver,
     this.notificationMirrorDriver,
     this.widgetMirrorDriver,
+    this.mirrorRuleStore,
   });
 
   final StudioBridge? bridge;
@@ -46,6 +48,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
   final QuickSendDriver? quickSendDriver;
   final NotificationMirrorDriver? notificationMirrorDriver;
   final WidgetMirrorDriver? widgetMirrorDriver;
+  final MirrorRuleStore? mirrorRuleStore;
 
   @override
   Widget build(BuildContext context) {
@@ -62,6 +65,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
         quickSendDriver: quickSendDriver,
         notificationMirrorDriver: notificationMirrorDriver,
         widgetMirrorDriver: widgetMirrorDriver,
+        mirrorRuleStore: mirrorRuleStore,
       ),
     );
   }
@@ -78,6 +82,7 @@ class StudioShellPage extends StatefulWidget {
     this.quickSendDriver,
     this.notificationMirrorDriver,
     this.widgetMirrorDriver,
+    this.mirrorRuleStore,
   });
 
   final StudioBridge? bridge;
@@ -88,6 +93,7 @@ class StudioShellPage extends StatefulWidget {
   final QuickSendDriver? quickSendDriver;
   final NotificationMirrorDriver? notificationMirrorDriver;
   final WidgetMirrorDriver? widgetMirrorDriver;
+  final MirrorRuleStore? mirrorRuleStore;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -224,6 +230,10 @@ class _StudioShellPageState extends State<StudioShellPage>
   StreamSubscription<void>? _quickSendSub;
   late final NotificationMirrorController _notificationMirror;
   late final WidgetMirrorController _widgetMirror;
+  late final MirrorRuleStore _mirrorRules;
+  late final bool _ownsMirrorRules;
+  Timer? _autoMirrorTimer;
+  bool _autoMirrorBusy = false;
   Uint8List? _lastMirrorPreviewPng;
   String? _lastMirrorPreviewLabel;
   String? _lastMirrorPreviewId;
@@ -272,10 +282,16 @@ class _StudioShellPageState extends State<StudioShellPage>
     _widgetMirror = WidgetMirrorController(
       driver: widget.widgetMirrorDriver ?? MethodChannelWidgetMirrorDriver(),
     )..addListener(_onMirrorChanged);
+    _ownsMirrorRules = widget.mirrorRuleStore == null;
+    _mirrorRules = (widget.mirrorRuleStore ?? MirrorRuleStore())
+      ..addListener(_onMirrorChanged);
 
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
     unawaited(_ble.loadRememberedDevices());
+    if (widget.mirrorRuleStore == null) {
+      unawaited(_mirrorRules.load());
+    }
     if (widget.notificationMirrorDriver != null ||
         (widget.bleController == null && widget.bridge == null)) {
       unawaited(_notificationMirror.initialize());
@@ -283,6 +299,13 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (widget.widgetMirrorDriver != null ||
         (widget.bleController == null && widget.bridge == null)) {
       unawaited(_widgetMirror.refresh());
+    }
+    if (widget.bleController == null && widget.bridge == null) {
+      _autoMirrorTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+        if (mounted) {
+          unawaited(_runDueAutoMirrorRules());
+        }
+      });
     }
     WidgetsBinding.instance.addObserver(this);
     _quickSend =
@@ -580,10 +603,15 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (_ownsMocks) {
       _mocks.dispose();
     }
+    _autoMirrorTimer?.cancel();
     _notificationMirror.removeListener(_onMirrorChanged);
     _notificationMirror.dispose();
     _widgetMirror.removeListener(_onMirrorChanged);
     _widgetMirror.dispose();
+    _mirrorRules.removeListener(_onMirrorChanged);
+    if (_ownsMirrorRules) {
+      _mirrorRules.dispose();
+    }
     _tagsSearchController.dispose();
     _decodedPreview?.dispose();
     _decodedPreview = null;
@@ -1134,6 +1162,234 @@ class _StudioShellPageState extends State<StudioShellPage>
         _clearMirrorPreview(onlyNotification: true);
       }
     });
+    if (_mirrorRules.isLoaded &&
+        !_autoMirrorBusy &&
+        !_ble.isUploading &&
+        _mocks.mirrorNotificationsEnabled) {
+      unawaited(_runDueAutoMirrorRules());
+    }
+  }
+
+  static String _formatInterval(int seconds) {
+    final mins = seconds ~/ 60;
+    return mins >= 1 ? '${mins}m' : '${seconds}s';
+  }
+
+  static String _formatLastSent(int? lastSentAtMs) {
+    if (lastSentAtMs == null) return 'Not sent yet';
+    final deltaSec =
+        ((DateTime.now().millisecondsSinceEpoch - lastSentAtMs) / 1000)
+            .floor()
+            .clamp(0, 86400 * 30);
+    if (deltaSec < 60) return 'Sent ${deltaSec}s ago';
+    final mins = deltaSec ~/ 60;
+    if (mins < 60) return 'Sent ${mins}m ago';
+    return 'Sent ${mins ~/ 60}h ago';
+  }
+
+  Future<void> _toggleNotificationAutoRule(
+    CapturedNotification item,
+    bool enable,
+  ) async {
+    final id = MirrorRule.notificationId(item.packageName);
+    if (!enable) {
+      await _mirrorRules.setEnabled(id, false);
+      return;
+    }
+    final targetKey = _ble.selectedTag?.deviceKey;
+    if (targetKey == null) {
+      _showSnack('Select a target e-paper tag first');
+      return;
+    }
+    final existing = _mirrorRules.ruleForId(id);
+    final rule = (existing ??
+            MirrorRule(
+              id: id,
+              kind: MirrorRuleKind.notification,
+              sourceId: item.packageName,
+              label: item.appLabel,
+              targetDeviceKey: targetKey,
+              minIntervalSeconds: 300,
+              privacyFilter: _mocks.privacyFilter,
+              autoContrast: false,
+            ))
+        .copyWith(
+          label: item.appLabel,
+          targetDeviceKey: targetKey,
+          enabled: true,
+          privacyFilter: _mocks.privacyFilter,
+        );
+    await _mirrorRules.upsert(rule);
+    _showSnack(
+      'Auto-updating ${item.appLabel} every ${_formatInterval(rule.minIntervalSeconds)}',
+    );
+    unawaited(_runDueAutoMirrorRules());
+  }
+
+  Future<void> _toggleWidgetAutoRule(
+    BoundAndroidWidget bound,
+    bool enable,
+  ) async {
+    final id = MirrorRule.widgetId(bound.appWidgetId);
+    if (!enable) {
+      await _mirrorRules.setEnabled(id, false);
+      return;
+    }
+    final targetKey = _ble.selectedTag?.deviceKey;
+    if (targetKey == null) {
+      _showSnack('Select a target e-paper tag first');
+      return;
+    }
+    final existing = _mirrorRules.ruleForId(id);
+    final rule = (existing ??
+            MirrorRule(
+              id: id,
+              kind: MirrorRuleKind.widget,
+              sourceId: bound.appWidgetId.toString(),
+              label: bound.label,
+              targetDeviceKey: targetKey,
+              minIntervalSeconds: 300,
+              autoContrast: false,
+            ))
+        .copyWith(label: bound.label, targetDeviceKey: targetKey, enabled: true);
+    await _mirrorRules.upsert(rule);
+    _showSnack(
+      'Auto-updating ${bound.label} every ${_formatInterval(rule.minIntervalSeconds)}',
+    );
+    unawaited(_runDueAutoMirrorRules());
+  }
+
+  Future<void> _cycleRuleInterval(MirrorRule rule) async {
+    const options = [60, 300, 900, 1800];
+    final idx = options.indexOf(rule.minIntervalSeconds);
+    final next = options[(idx + 1) % options.length];
+    await _mirrorRules.upsert(rule.copyWith(minIntervalSeconds: next));
+  }
+
+  Future<void> _runDueAutoMirrorRules() async {
+    if (_autoMirrorBusy || _ble.isUploading || !mounted) return;
+    final target = _ble.selectedTag;
+    if (target == null) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+    for (final rule in _mirrorRules.rules) {
+      if (!rule.isDue(nowMs) || rule.targetDeviceKey != target.deviceKey) {
+        continue;
+      }
+      _autoMirrorBusy = true;
+      try {
+        final dims = _activeMirrorDimensions();
+        Uint8List? png;
+        if (rule.kind == MirrorRuleKind.notification &&
+            _mocks.mirrorNotificationsEnabled &&
+            _notificationMirror.accessEnabled) {
+          final match = _notificationMirror.notifications
+              .where((n) => n.packageName == rule.sourceId)
+              .firstOrNull;
+          if (match == null) continue;
+          NotificationAssets? assets;
+          if (rule.privacyFilter == MirrorPrivacyFilter.full &&
+              (match.hasVisuals || match.hasLargeIcon)) {
+            assets = await _notificationMirror.getAssets(match.key);
+          }
+          png = await renderNotificationCardPng(
+            match,
+            width: dims.width,
+            height: dims.height,
+            privacyFilter: rule.privacyFilter,
+            assets: assets,
+          );
+        } else if (rule.kind == MirrorRuleKind.widget &&
+            _mocks.widgetMirrorEnabled) {
+          final appWidgetId = int.tryParse(rule.sourceId);
+          if (appWidgetId == null) continue;
+          png = await _widgetMirror.captureSnapshot(
+            appWidgetId: appWidgetId,
+            width: dims.width,
+            height: dims.height,
+          );
+        }
+        if (png == null || png.isEmpty || !mounted || _ble.isUploading) {
+          continue;
+        }
+        await _intake.setAutoContrast(rule.autoContrast);
+        await _intake.setAlgorithm(rule.algorithm);
+        await _intake.loadInMemoryImage(png, id: 'auto-${rule.id}-$nowMs');
+        await _mirrorRules.recordSent(rule.id, nowMs);
+        await _sendToSelectedTag(trigger: 'auto_mirror');
+        break; // Push at most one due rule per tick.
+      } finally {
+        _autoMirrorBusy = false;
+      }
+    }
+  }
+
+  Widget _buildSavedMirrorRulesCard() {
+    final rules = _mirrorRules.rules;
+    if (rules.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: StudioCardSection(
+        title: 'Saved Auto-Mirror Rules',
+        subtitle: 'Remembered across restarts with debounce intervals',
+        child: Column(
+          children: [
+            for (final rule in rules) ...[
+              Row(
+                children: [
+                  Icon(
+                    rule.kind == MirrorRuleKind.notification
+                        ? Icons.notifications_active_outlined
+                        : Icons.widgets_outlined,
+                    size: 18,
+                    color: rule.enabled
+                        ? StudioColors.terracotta
+                        : StudioColors.mutedInk,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          rule.label,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          'Every ${_formatInterval(rule.minIntervalSeconds)} · ${_formatLastSent(rule.lastSentAtMs)}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: StudioColors.mutedInk,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => unawaited(_cycleRuleInterval(rule)),
+                    child: Text(_formatInterval(rule.minIntervalSeconds)),
+                  ),
+                  Switch(
+                    value: rule.enabled,
+                    onChanged: (v) =>
+                        unawaited(_mirrorRules.setEnabled(rule.id, v)),
+                  ),
+                  IconButton(
+                    tooltip: 'Delete rule',
+                    icon: const Icon(Icons.close, size: 16),
+                    onPressed: () => unawaited(_mirrorRules.remove(rule.id)),
+                  ),
+                ],
+              ),
+              if (rule != rules.last) const Divider(height: 8),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   ({int width, int height}) _activeMirrorDimensions() {
@@ -1542,28 +1798,64 @@ class _StudioShellPageState extends State<StudioShellPage>
                             final view = item.applyPrivacy(
                               _mocks.privacyFilter,
                             );
-                            return ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(
-                                '${item.appLabel} · ${view.headline}',
-                                style: const TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
+                            final rule = _mirrorRules.ruleForNotification(
+                              item.packageName,
+                            );
+                            final autoOn = rule?.enabled ?? false;
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  title: Text(
+                                    '${item.appLabel} · ${view.headline}',
+                                    style: const TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    view.body,
+                                    style: const TextStyle(fontSize: 12),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  trailing: FilledButton.tonal(
+                                    onPressed: () => unawaited(
+                                      _previewCapturedNotification(item),
+                                    ),
+                                    child: const Text('Preview'),
+                                  ),
                                 ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                view.body,
-                                style: const TextStyle(fontSize: 12),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              trailing: FilledButton.tonal(
-                                onPressed: () =>
-                                    unawaited(_previewCapturedNotification(item)),
-                                child: const Text('Preview'),
-                              ),
+                                Row(
+                                  children: [
+                                    const Text(
+                                      'Auto-update',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: StudioColors.mutedInk,
+                                      ),
+                                    ),
+                                    Switch(
+                                      value: autoOn,
+                                      onChanged: (v) => unawaited(
+                                        _toggleNotificationAutoRule(item, v),
+                                      ),
+                                    ),
+                                    if (rule != null && autoOn)
+                                      ActionChip(
+                                        label: Text(
+                                          'Every ${_formatInterval(rule.minIntervalSeconds)}',
+                                          style: const TextStyle(fontSize: 11),
+                                        ),
+                                        onPressed: () =>
+                                            unawaited(_cycleRuleInterval(rule)),
+                                      ),
+                                  ],
+                                ),
+                              ],
                             );
                           },
                         ),
@@ -1652,44 +1944,98 @@ class _StudioShellPageState extends State<StudioShellPage>
               if (boundWidgets.isNotEmpty) ...[
                 const Divider(height: 16),
                 for (final bound in boundWidgets) ...[
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(
-                      Icons.widgets_outlined,
-                      color: StudioColors.terracotta,
-                    ),
-                    title: Text(
-                      bound.label,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    subtitle: Text(
-                      bound.packageName,
-                      style: const TextStyle(fontSize: 12),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: Wrap(
-                      spacing: 4,
-                      children: [
-                        FilledButton.tonal(
-                          onPressed: (!_mocks.widgetMirrorEnabled ||
-                                  _widgetMirror.isCapturing)
-                              ? null
-                              : () => unawaited(_snapshotAndroidWidget(bound)),
-                          child: const Text('Snapshot'),
-                        ),
-                        IconButton(
-                          tooltip: 'Remove widget',
-                          icon: const Icon(Icons.delete_outline, size: 18),
-                          onPressed: () => unawaited(
-                            _widgetMirror.removeWidget(bound.appWidgetId),
+                  Builder(
+                    builder: (context) {
+                      final rule = _mirrorRules.ruleForWidget(
+                        bound.appWidgetId,
+                      );
+                      final autoOn = rule?.enabled ?? false;
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(
+                              Icons.widgets_outlined,
+                              color: StudioColors.terracotta,
+                            ),
+                            title: Text(
+                              bound.label,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              bound.packageName,
+                              style: const TextStyle(fontSize: 12),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            trailing: Wrap(
+                              spacing: 4,
+                              children: [
+                                FilledButton.tonal(
+                                  onPressed:
+                                      (!_mocks.widgetMirrorEnabled ||
+                                          _widgetMirror.isCapturing)
+                                      ? null
+                                      : () => unawaited(
+                                          _snapshotAndroidWidget(bound),
+                                        ),
+                                  child: const Text('Snapshot'),
+                                ),
+                                IconButton(
+                                  tooltip: 'Remove widget',
+                                  icon: const Icon(
+                                    Icons.delete_outline,
+                                    size: 18,
+                                  ),
+                                  onPressed: () {
+                                    unawaited(
+                                      _mirrorRules.remove(
+                                        MirrorRule.widgetId(bound.appWidgetId),
+                                      ),
+                                    );
+                                    unawaited(
+                                      _widgetMirror.removeWidget(
+                                        bound.appWidgetId,
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
+                          Row(
+                            children: [
+                              const Text(
+                                'Auto-update',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: StudioColors.mutedInk,
+                                ),
+                              ),
+                              Switch(
+                                value: autoOn,
+                                onChanged: (v) => unawaited(
+                                  _toggleWidgetAutoRule(bound, v),
+                                ),
+                              ),
+                              if (rule != null && autoOn)
+                                ActionChip(
+                                  label: Text(
+                                    'Every ${_formatInterval(rule.minIntervalSeconds)}',
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                  onPressed: () =>
+                                      unawaited(_cycleRuleInterval(rule)),
+                                ),
+                            ],
+                          ),
+                        ],
+                      );
+                    },
                   ),
                   if (bound != boundWidgets.last) const Divider(height: 8),
                 ],
@@ -1779,6 +2125,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       key: const ValueKey('widgets_and_mirror_view'),
       padding: const EdgeInsets.all(16),
       children: [
+        _buildSavedMirrorRulesCard(),
         _buildInlineMirrorPreviewCard(),
         _buildNotificationMirrorSection(),
         const SizedBox(height: 12),

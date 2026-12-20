@@ -29,6 +29,7 @@ class MainActivity : FlutterActivity() {
         private const val DEVICE_STORE_CHANNEL = "org.opendisplay.studio/device_store"
         private const val DEVICE_STORE_PREFS = "opendisplay_studio_devices"
         private const val DEVICE_STORE_KEY = "state_json"
+        private const val MIRROR_RULES_KEY = "mirror_rules_json"
         private const val QUICK_SEND_METHOD_CHANNEL = "org.opendisplay.studio/quick_send"
         private const val QUICK_SEND_EVENT_CHANNEL = "org.opendisplay.studio/quick_send_events"
         private const val NOTIFICATION_MIRROR_METHOD_CHANNEL =
@@ -192,6 +193,12 @@ class MainActivity : FlutterActivity() {
                     "save" -> {
                         val json = call.argument<String>("json")
                         prefs.edit().putString(DEVICE_STORE_KEY, json).apply()
+                        result.success(true)
+                    }
+                    "loadMirrorRules" -> result.success(prefs.getString(MIRROR_RULES_KEY, null))
+                    "saveMirrorRules" -> {
+                        val json = call.argument<String>("json")
+                        prefs.edit().putString(MIRROR_RULES_KEY, json).apply()
                         result.success(true)
                     }
                     "acquireMulticastLock" -> {
