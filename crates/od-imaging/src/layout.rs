@@ -61,8 +61,8 @@ pub struct PlanePackOptions {
 }
 
 pub(crate) const COLUMN_MAJOR: u8 = 1;
-const MIRROR_X: u8 = 2;
-const MIRROR_Y: u8 = 4;
+pub(crate) const MIRROR_X: u8 = 2;
+pub(crate) const MIRROR_Y: u8 = 4;
 const LSB_FIRST: u8 = 8;
 const FRAME_SPLIT_NONE: u8 = 0;
 const FRAME_SPLIT_HALVES: u8 = 1;

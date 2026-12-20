@@ -764,44 +764,55 @@ fn scene_baseline_lifecycle_guards_abort_disjoint_and_external_change() {
     assert!(base.has_prior_pixels());
 
     // Timeout/abort keeps the confirmed revision and ETag stable.
-    base.begin_update();
+    let attempt_a = base.begin_update();
     assert!(base.is_in_flight());
-    base.abort_refresh();
+    assert!(base.abort_refresh(attempt_a));
     assert!(!base.is_in_flight());
     assert_eq!(base.etag(), Some(0x1111));
     assert_eq!(base.revision(), Some(1));
     assert!(base.has_prior_pixels());
 
+    // Stale completion from aborted attempt A cannot consume newer attempt B.
+    let attempt_b = base.begin_update();
+    assert!(!base.commit_refresh(attempt_a, Some(0x9999), 99, true, true));
+    assert!(base.is_in_flight());
+    assert_eq!(base.etag(), Some(0x1111));
+    assert_eq!(base.revision(), Some(1));
+
     // Refresh where outside pixels match AND prior pixels are available advances both.
-    base.begin_update();
-    assert!(base.commit_refresh(Some(0x2222), 2, true, true));
+    assert!(base.commit_refresh(attempt_b, Some(0x2222), 2, true, true));
     assert_eq!(base.etag(), Some(0x2222));
     assert_eq!(base.revision(), Some(2));
     assert!(base.has_prior_pixels());
 
     // Refresh where outside matches but prior pixels are NOT retained advances revision only.
-    base.begin_update();
-    assert!(base.commit_refresh(Some(0x2223), 3, true, false));
+    let attempt_c = base.begin_update();
+    assert!(base.commit_refresh(attempt_c, Some(0x2223), 3, true, false));
     assert_eq!(base.etag(), Some(0x2223));
     assert_eq!(base.revision(), Some(3));
     assert!(!base.has_prior_pixels());
 
-    // Stale completion after abort / outside in-flight state is ignored.
-    assert!(!base.commit_refresh(Some(0x9999), 99, true, true));
+    // Stale completion when idle is ignored.
+    assert!(!base.commit_refresh(attempt_c, Some(0x9999), 99, true, true));
     assert_eq!(base.etag(), Some(0x2223));
     assert_eq!(base.revision(), Some(3));
 
     // Partial refresh where outside pixels may differ keeps new ETag only and
     // clears stale whole-scene pixel knowledge.
-    base.begin_update();
-    assert!(base.commit_refresh(Some(0x3333), 4, false, true));
+    let attempt_d = base.begin_update();
+    assert!(base.commit_refresh(attempt_d, Some(0x3333), 4, false, true));
     assert_eq!(base.etag(), Some(0x3333));
     assert_eq!(base.revision(), None);
     assert!(!base.has_prior_pixels());
 
-    // External modification/reconnect clears everything.
+    // External modification/reconnect clears everything while preserving monotonic attempt IDs.
+    let attempt_e = base.begin_update();
     base.invalidate();
-    assert_eq!(base, SceneBaseline::empty());
+    assert_eq!(base.etag(), None);
+    assert_eq!(base.revision(), None);
+    assert!(!base.has_prior_pixels());
+    assert!(!base.is_in_flight());
+    assert!(!base.commit_refresh(attempt_e, Some(0x4444), 5, true, true));
 }
 
 #[test]
@@ -995,6 +1006,27 @@ fn short_destination_buffers_are_rejected_across_patch_adapters() {
             available: 7
         })
     );
+
+    // ReplayDrawTargetSource also rejects short buffers in both debug and release
+    // before invoking the draw closure or mutating destination bytes.
+    use embedded_graphics_core::{pixelcolor::BinaryColor, prelude::DrawTarget};
+    let mut replay_called = false;
+    let map_color = |c: BinaryColor| -> Result<u8, ()> { Ok(u8::from(c == BinaryColor::On)) };
+    let mut replay = ReplayDrawTargetSource::new(0, map_color, |target| {
+        replay_called = true;
+        target.clear(BinaryColor::On)
+    });
+    let mut short_replay = [9u8; 7];
+    assert_eq!(
+        replay.render_block(&plan, req, &mut short_replay),
+        Err(UpdateSourceError::ScratchTooSmall {
+            required: 8,
+            available: 7
+        })
+    );
+    assert_eq!(short_replay, [9u8; 7]);
+    let _ = replay;
+    assert!(!replay_called);
 }
 
 #[test]
@@ -1153,5 +1185,5 @@ fn replay_column_major_mirror_xy_matches_oracle() {
 #[test]
 fn od117_type_sizes_stay_compact_and_allocation_free() {
     assert!(core::mem::size_of::<DisplayRect>() == 8);
-    assert!(core::mem::size_of::<SceneBaseline>() <= 16);
+    assert!(core::mem::size_of::<SceneBaseline>() <= 20);
 }

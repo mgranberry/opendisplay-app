@@ -268,22 +268,28 @@ where
 /// Tracks confirmed scene revision identity separately from prior-pixel
 /// availability so partial refreshes never advance a whole-scene baseline
 /// unless outside-region pixels remain valid.
+///
+/// Each [`Self::begin_update`] issues a monotonic attempt identifier so a
+/// delayed completion from an aborted attempt cannot consume a newer attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SceneBaseline {
     etag: u32,
     revision: u32,
+    active_attempt: u32,
+    next_attempt: u32,
     flags: u8,
 }
 
 const BASELINE_HAS_REVISION: u8 = 1 << 0;
 const BASELINE_HAS_PRIOR_PIXELS: u8 = 1 << 1;
-const BASELINE_IN_FLIGHT: u8 = 1 << 2;
 
 impl SceneBaseline {
     pub const fn empty() -> Self {
         Self {
             etag: 0,
             revision: 0,
+            active_attempt: 0,
+            next_attempt: 1,
             flags: 0,
         }
     }
@@ -296,6 +302,8 @@ impl SceneBaseline {
         Self {
             etag,
             revision,
+            active_attempt: 0,
+            next_attempt: 1,
             flags,
         }
     }
@@ -321,44 +329,65 @@ impl SceneBaseline {
     }
 
     pub const fn is_in_flight(&self) -> bool {
-        self.flags & BASELINE_IN_FLIGHT != 0
+        self.active_attempt != 0
     }
 
-    /// Marks an update attempt as started without mutating the confirmed baseline.
-    pub fn begin_update(&mut self) {
-        self.flags |= BASELINE_IN_FLIGHT;
+    /// Starts an update attempt and returns its unique attempt ID without
+    /// mutating the confirmed baseline.
+    pub fn begin_update(&mut self) -> u32 {
+        let id = if self.next_attempt == 0 {
+            1
+        } else {
+            self.next_attempt
+        };
+        self.next_attempt = id.wrapping_add(1);
+        if self.next_attempt == 0 {
+            self.next_attempt = 1;
+        }
+        self.active_attempt = id;
+        id
     }
 
-    /// Aborts an in-flight update (e.g., timeout/disconnect), leaving the last
-    /// confirmed revision and ETag intact.
-    pub fn abort_refresh(&mut self) {
-        self.flags &= !BASELINE_IN_FLIGHT;
+    /// Aborts the matching in-flight update (e.g., timeout/disconnect), leaving
+    /// the last confirmed revision and ETag intact. Stale attempt IDs are ignored.
+    pub fn abort_refresh(&mut self, attempt_id: u32) -> bool {
+        if attempt_id == 0 || self.active_attempt != attempt_id {
+            return false;
+        }
+        self.active_attempt = 0;
+        true
     }
 
-    /// Invalidates baseline knowledge after an external modification or reconnect.
+    /// Invalidates baseline knowledge after an external modification or reconnect,
+    /// while preserving `next_attempt` so older completions stay unmatchable.
     pub fn invalidate(&mut self) {
-        *self = Self::empty();
+        self.etag = 0;
+        self.revision = 0;
+        self.active_attempt = 0;
+        self.flags = 0;
     }
 
-    /// Commits a successful refresh if an update is currently in flight.
+    /// Commits a successful refresh only if `attempt_id` matches the active
+    /// in-flight update.
     ///
-    /// Returns `false` (leaving state unchanged) if called when no update is
-    /// in flight, preventing stale completions after abort or invalidation.
+    /// Returns `false` (leaving state unchanged) for stale completions after
+    /// abort, invalidation, or when a newer attempt has already started.
     ///
     /// A whole-scene baseline (`revision`) advances only when `outside_matches`
     /// is true; `has_prior_pixels` is set only when both `outside_matches` and
-    /// `prior_available` are true (a matching revision alone does not guarantee
-    /// retained or replayable pixels).
+    /// `prior_available` are true.
     pub fn commit_refresh(
         &mut self,
+        attempt_id: u32,
         new_etag: Option<u32>,
         new_revision: u32,
         outside_matches: bool,
         prior_available: bool,
     ) -> bool {
-        if !self.is_in_flight() {
+        if attempt_id == 0 || self.active_attempt != attempt_id {
             return false;
         }
+        self.active_attempt = 0;
         self.etag = new_etag.unwrap_or(0);
         if outside_matches {
             self.revision = new_revision;
@@ -824,8 +853,8 @@ where
             && target_x < geom.part_width
         {
             let h = usize::from(self.plan.height());
-            let mirror_x = (layout.frame_scan & 0b0010) != 0;
-            let mirror_y = (layout.frame_scan & 0b0100) != 0;
+            let mirror_x = (layout.frame_scan & crate::layout::MIRROR_X) != 0;
+            let mirror_y = (layout.frame_scan & crate::layout::MIRROR_Y) != 0;
             let stream_col = if mirror_x {
                 geom.part_width - 1 - target_x
             } else {
@@ -965,7 +994,7 @@ where
     M: Fn(C) -> Result<u8, E>,
     F: FnMut(&mut ClippedStripeTarget<'_, '_, C, M, E>) -> Result<(), E>,
 {
-    type Error = E;
+    type Error = UpdateSourceError<E, E>;
 
     fn render_block(
         &mut self,
@@ -973,19 +1002,15 @@ where
         request: ScanlineRequest,
         pixels: &mut [u8],
     ) -> Result<(), Self::Error> {
-        let count = request.pixel_count();
-        debug_assert!(
-            pixels.len() >= count,
-            "ReplayDrawTargetSource requires pixels.len() >= request.pixel_count()"
-        );
-        let count = count.min(pixels.len());
+        let count = require_exact_pixels(request, pixels)?;
         for (offset, dst) in pixels[..count].iter_mut().enumerate() {
             if request.source_pixel(plan, offset).is_some() {
                 *dst = self.background;
             }
         }
-        let mut target = ClippedStripeTarget::new(plan, request, pixels, &self.color_to_index);
+        let mut target =
+            ClippedStripeTarget::new(plan, request, &mut pixels[..count], &self.color_to_index);
         self.replay_count += 1;
-        (self.draw)(&mut target)
+        (self.draw)(&mut target).map_err(UpdateSourceError::New)
     }
 }
