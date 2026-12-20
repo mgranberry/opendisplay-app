@@ -139,6 +139,30 @@ struct SequenceSummary {
     has_window: bool,
 }
 
+impl SequenceSummary {
+    // Config acceptance, transfer preflight and execution must agree on how
+    // many bytes can be streamed into each image escape.
+    fn plane_bytes(
+        self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+        mode: ModeSpan,
+    ) -> Option<usize> {
+        let region = match partial_rect {
+            Some(rect) => DisplayConfiguration {
+                width: rect.w,
+                height: rect.h,
+                ..display
+            },
+            None => display,
+        };
+        let differential = display.color_scheme == wire::ColorScheme::Mono as u8
+            && self.image_count == 2
+            && (partial_rect.is_some() || self.has_window || mode.is_fast_ext);
+        compute_plane_bytes(region.frame_len()?, self.image_count, differential)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PreparedMode {
     summary: SequenceSummary,
@@ -1774,25 +1798,8 @@ where
         self.seq_cursor = 0;
         self.active_display = display;
         self.active_rect = resolved_rect;
-        if summary.image_count == 0 {
-            return Err(FlexEpdError::InvalidSequence);
-        }
-        let image_count = summary.image_count;
-        let frame_bytes = if let Some(rect) = partial_rect {
-            let rect_disp = DisplayConfiguration {
-                width: rect.w,
-                height: rect.h,
-                color_scheme: display.color_scheme,
-                supports_partial: display.supports_partial,
-            };
-            rect_disp.frame_len().ok_or(FlexEpdError::InvalidSequence)?
-        } else {
-            display.frame_len().ok_or(FlexEpdError::InvalidSequence)?
-        };
-        let is_differential_2plane = display.color_scheme == wire::ColorScheme::Mono as u8
-            && image_count == 2
-            && (partial_rect.is_some() || summary.has_window || mode_span.is_fast_ext);
-        self.plane_bytes = compute_plane_bytes(frame_bytes, image_count, is_differential_2plane)
+        self.plane_bytes = summary
+            .plane_bytes(display, partial_rect, mode_span)
             .ok_or(FlexEpdError::InvalidSequence)?;
         self.plane_remaining = self.plane_bytes;
 
@@ -1934,7 +1941,7 @@ where
                 Err(_) => return false,
             }
         };
-        summary.image_count > 0
+        summary.plane_bytes(display, None, mode_span).is_some()
     }
 
     fn validate_begin_frame(
@@ -1966,24 +1973,8 @@ where
         let summary = self
             .prepare_and_validate_mode(mode_span, display, resolved_rect)?
             .summary;
-        if summary.image_count == 0 {
-            return Err(FlexEpdError::InvalidSequence);
-        }
-        let frame_bytes = if let Some(rect) = partial_rect {
-            let rect_disp = DisplayConfiguration {
-                width: rect.w,
-                height: rect.h,
-                color_scheme: display.color_scheme,
-                supports_partial: display.supports_partial,
-            };
-            rect_disp.frame_len().ok_or(FlexEpdError::InvalidSequence)?
-        } else {
-            display.frame_len().ok_or(FlexEpdError::InvalidSequence)?
-        };
-        let is_differential_2plane = display.color_scheme == wire::ColorScheme::Mono as u8
-            && summary.image_count == 2
-            && (partial_rect.is_some() || summary.has_window || mode_span.is_fast_ext);
-        compute_plane_bytes(frame_bytes, summary.image_count, is_differential_2plane)
+        summary
+            .plane_bytes(display, partial_rect, mode_span)
             .ok_or(FlexEpdError::InvalidSequence)?;
         Ok(())
     }
@@ -3369,6 +3360,30 @@ mod tests {
         let good_slice = [0, esc_slice, 0, 2, 0, esc_slice, 1, 2, 0, esc_end];
         let (cfg, len) = build_cfg(&[(b"full", &good_slice)]);
         assert!(sink.validate_config_commit(&cfg[..len]));
+
+        // Three ordered slices are structurally valid, but the 8-byte frame
+        // cannot be divided into three equal parts.
+        let thirds = [
+            0, esc_slice, 0, 3, 0, esc_slice, 1, 3, 0, esc_slice, 2, 3, 0, esc_end,
+        ];
+        let (cfg, len) = build_cfg(&[(b"full", &thirds)]);
+        let candidate = &cfg[..len];
+        let display = crate::DisplayProfile::validate_for_commit(candidate, 48_000)
+            .unwrap()
+            .display;
+        assert!(!sink.validate_config_commit(candidate));
+        let mut scratch = [0u8; 64];
+        let mut probe = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut scratch,
+            candidate,
+        );
+        assert!(probe.validate_begin_frame(display, None).is_err());
+        assert!(block_on_ready(probe.begin_frame(display, None)).is_err());
+        assert!(probe.spi.writes.is_empty());
 
         // 3. try_switch_to_fast_tail retains validated full tail when fast tail contains CsSelect(1) on single-CS sink.
         let full_seq = [1, 0x10, 0, esc_img, 1, 0x20, 0, esc_end];

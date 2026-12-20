@@ -991,11 +991,9 @@ async fn run_with_sink_impl<
                 wire_stage,
             )
             .await;
-            let (next_ready, confirmed_offline) =
-                drain_disconnect(connection, active, disconnect_state).await;
-            ready = next_ready;
+            ready = drain_disconnect(connection, active, disconnect_state).await;
             persistence.on_ble_connected(false);
-            if confirmed_offline {
+            if ready.confirmed_offline {
                 persistence.on_ble_offline().await;
             }
         }
@@ -1168,25 +1166,33 @@ async fn run_peripheral_loop<
             Either::First(state) => state,
             Either::Second(()) => DisconnectState::Pending,
         };
-        let (next_ready, confirmed_offline) =
-            drain_disconnect(connection, active, disconnect_state).await;
-        ready = next_ready;
+        ready = drain_disconnect(connection, active, disconnect_state).await;
         persistence.on_ble_connected(false);
-        if confirmed_offline {
+        if ready.confirmed_offline {
             persistence.on_ble_offline().await;
         }
     }
 }
 
-/// Zero-sized typestate proof that no prior peripheral connection is still
-/// tearing down in the HCI controller. Consumed by [`accept_next_connection`]
-/// and only minted back by [`drain_disconnect`], making it a compile-time
-/// error to re-advertise without draining the previous connection first.
-struct ReadyToAdvertise(());
+/// Permission to retry advertising after a drain attempt. A timeout permits
+/// retrying but cannot authorize offline flash work.
+struct ReadyToAdvertise {
+    confirmed_offline: bool,
+}
 
 impl ReadyToAdvertise {
     const fn initial() -> Self {
-        Self(())
+        Self {
+            confirmed_offline: true,
+        }
+    }
+
+    fn prepare_advertising(self, startup: &mut AdvStartupSupervisor) {
+        // An overdue confirmation may otherwise run before the first new
+        // advertise attempt, even though we skipped on_ble_offline().
+        if !self.confirmed_offline {
+            startup.invalidate_stable_window();
+        }
     }
 }
 
@@ -1299,7 +1305,7 @@ impl AdvStartupSupervisor {
         }
     }
 
-    fn on_accept_err(&mut self) {
+    fn invalidate_stable_window(&mut self) {
         self.last_adv_ok = false;
         if !self.confirmed {
             self.next_confirm_at = None;
@@ -1344,7 +1350,7 @@ impl AdvStartupSupervisor {
 /// untuned and tuned peripheral loops so telemetry updates, fast/idle backoff,
 /// error logging, and attribute-server setup stay consistent everywhere.
 async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: ConfigPersistence>(
-    _ready: ReadyToAdvertise,
+    ready: ReadyToAdvertise,
     peripheral: &mut Peripheral<'stack, C, DefaultPacketPool>,
     server: &'server Server<'values>,
     name: &str,
@@ -1355,6 +1361,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     GattConnection<'stack, 'server, DefaultPacketPool>,
     ActiveConnection,
 ) {
+    ready.prepare_advertising(startup);
     // Each connection attempt starts at boot or after a disconnect. Refreshing
     // the advertisement for sensor changes must preserve the original deadline.
     let mut fast_until = Instant::now() + ADV_FAST_WINDOW;
@@ -1461,7 +1468,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                 Either3::First(Err(err)) => {
                     *adv_logged = false;
                     advertiser_stop_pending = false;
-                    startup.on_accept_err();
+                    startup.invalidate_stable_window();
                     persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                     Timer::after(Duration::from_millis(100)).await;
                     continue;
@@ -1489,7 +1496,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                 Either::First(Err(err)) => {
                     *adv_logged = false;
                     advertiser_stop_pending = false;
-                    startup.on_accept_err();
+                    startup.invalidate_stable_window();
                     persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                     Timer::after(Duration::from_millis(100)).await;
                     continue;
@@ -1504,7 +1511,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
             Ok(connection) => return (connection, ActiveConnection(())),
             Err(err) => {
                 *adv_logged = false;
-                startup.on_accept_err();
+                startup.invalidate_stable_window();
                 persistence.on_ble_status(format_args!("gatt server attach failed: {err:?}"));
                 Timer::after(Duration::from_millis(250)).await;
             }
@@ -1586,11 +1593,13 @@ async fn drain_disconnect<'stack, 'server>(
     connection: GattConnection<'stack, 'server, DefaultPacketPool>,
     _active: ActiveConnection,
     disconnect_state: DisconnectState,
-) -> (ReadyToAdvertise, bool) {
+) -> ReadyToAdvertise {
     let confirmed =
         wait_for_disconnect(&connection, disconnect_state, Duration::from_secs(2)).await;
     drop(connection);
-    (ReadyToAdvertise(()), confirmed)
+    ReadyToAdvertise {
+        confirmed_offline: confirmed,
+    }
 }
 
 async fn tune_link<C: LinkController>(
@@ -3716,7 +3725,7 @@ mod tests {
         assert!(!sup.confirm_due(t0 + Duration::from_secs(1)));
         // An accept/advertise error clears last_adv_ok AND resets next_confirm_at so
         // confirmation requires a full fresh HEALTHY_STABLE_WINDOW of clean advertising.
-        sup.on_accept_err();
+        sup.invalidate_stable_window();
         assert_eq!(sup.confirm_deadline(), None);
         assert!(!sup.confirm_due(t_stable));
         sup.on_advertise_ok(t_stable);
@@ -3819,6 +3828,28 @@ mod tests {
             None,
         ));
         assert_eq!(ready, Ok(Ok(7)));
+    }
+
+    #[test]
+    fn disconnect_timeout_invalidates_due_confirmation_until_advertising_is_stable_again() {
+        let start = Instant::from_secs(100);
+        let due = start + HEALTHY_STABLE_WINDOW;
+        let mut startup = AdvStartupSupervisor::new(start);
+        startup.on_advertise_ok(start);
+        ReadyToAdvertise {
+            confirmed_offline: true,
+        }
+        .prepare_advertising(&mut startup);
+        assert!(startup.confirm_due(due));
+        ReadyToAdvertise {
+            confirmed_offline: false,
+        }
+        .prepare_advertising(&mut startup);
+        assert!(!startup.confirm_due(due));
+        assert_eq!(startup.confirm_deadline(), None);
+        startup.on_advertise_ok(due);
+        assert!(!startup.confirm_due(due));
+        assert!(startup.confirm_due(due + HEALTHY_STABLE_WINDOW));
     }
 
     #[test]
