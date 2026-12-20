@@ -27,6 +27,7 @@ use od_device::config::{
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
 use od_nrf::ble::SDC_MEM_SIZE;
+use od_nrf::hfclk::SharedHfclk;
 use od_nrf::power::NRF52840_MAX_PIN;
 use od_nrf::storage::{NrfFlashRegion, SharedFlash};
 use static_cell::StaticCell;
@@ -75,11 +76,13 @@ const DEFAULT_SPI_SPEED_HZ: u32 = 8_000_000;
 /// so the board monitor and USB console never poll VBUS.
 static VBUS_PRESENT: Watch<CriticalSectionRawMutex, bool, 2> = Watch::new();
 
+static USB_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
 /// Wakes the board monitor for an accepted `CMD_POWER_OFF` instead of waiting out the slow
 /// battery sampling interval.
 pub(crate) static POWER_OFF_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Runs alongside MPSL's clock handler; only consumes the two USB VBUS events it enabled.
+/// Runs alongside MPSL's clock handler; only consumes USB power events.
 struct VbusInterruptHandler;
 
 impl interrupt::typelevel::Handler<interrupt::typelevel::CLOCK_POWER> for VbusInterruptHandler {
@@ -87,8 +90,16 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::CLOCK_POWER> for VbusIn
         let pwr = embassy_nrf::pac::POWER;
         let detected = pwr.events_usbdetected().read() != 0;
         let removed = pwr.events_usbremoved().read() != 0;
-        pwr.events_usbdetected().write_value(0);
-        pwr.events_usbremoved().write_value(0);
+        if detected {
+            pwr.events_usbdetected().write_value(0);
+        }
+        if removed {
+            pwr.events_usbremoved().write_value(0);
+        }
+        if pwr.events_usbpwrrdy().read() != 0 {
+            pwr.events_usbpwrrdy().write_value(0);
+            USB_READY.signal(());
+        }
         if detected || removed {
             VBUS_PRESENT
                 .sender()
@@ -97,14 +108,16 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::CLOCK_POWER> for VbusIn
     }
 }
 
-/// Enable `USBDETECTED`/`USBREMOVED` interrupts (call after MPSL owns `CLOCK_POWER`).
+/// Enable USB VBUS and regulator-ready interrupts (call after MPSL owns `CLOCK_POWER`).
 fn enable_vbus_interrupts() {
     let pwr = embassy_nrf::pac::POWER;
     pwr.events_usbdetected().write_value(0);
     pwr.events_usbremoved().write_value(0);
+    pwr.events_usbpwrrdy().write_value(0);
     pwr.intenset().write(|w| {
         w.set_usbdetected(true);
         w.set_usbremoved(true);
+        w.set_usbpwrrdy(true);
     });
 }
 
@@ -133,21 +146,57 @@ async fn watchdog_task(mut handle: WatchdogHandle) -> ! {
     }
 }
 
-#[embassy_executor::task]
-async fn usb_console_task(
-    usbd: Peri<'static, USBD>,
-    mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
-) -> ! {
-    // Wait until USB VBUS is present (0 uA USBD draw while on battery).
-    let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
-    while !od_nrf::power::usb_vbus_present() {
-        vbus_rx.changed().await;
+/// Allow up to ten seconds for USB diagnostics before resetting a failed
+/// trial image. On battery, reset without waiting for a host.
+async fn report_startup_failure(stage: &str, err: &impl core::fmt::Debug) {
+    for _ in 0..5 {
+        if !od_nrf::power::usb_vbus_present() {
+            break;
+        }
+        usb_println!("{} failed: {:?}, rebooting", stage, err);
+        Timer::after_secs(2).await;
     }
-    let _hfclk = mpsl.request_hfclk().await.ok();
-    static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
-    let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
-    let usb_driver = UsbDriver::new(usbd, Irqs, &*vbus);
-    usb_serial::run_usb_serial(usb_driver).await
+}
+
+#[embassy_executor::task]
+async fn usb_console_task(mut usbd: Peri<'static, USBD>, clock: &'static SharedHfclk) -> ! {
+    use embassy_futures::select::{select, Either};
+    let mut edges = VBUS_PRESENT.receiver().unwrap();
+    loop {
+        // Consume any old edge before sampling the physical level. Even a fast
+        // unplug/replug that coalesces to "present" starts a fresh session.
+        edges.try_get();
+        if !od_nrf::power::usb_vbus_present() {
+            edges.changed().await;
+            continue;
+        }
+        let _lease = match select(edges.changed(), clock.acquire()).await {
+            Either::First(_) => continue,
+            Either::Second(Ok(lease)) => lease,
+            Either::Second(Err(_)) => {
+                // Never enumerate on an unconfirmed crystal.
+                select(edges.changed(), Timer::after_millis(100)).await;
+                continue;
+            }
+        };
+        let vbus = SoftwareVbusDetect::new(true, false);
+        let driver = UsbDriver::new(usbd.reborrow(), Irqs, &vbus);
+        let detached = async {
+            while !embassy_nrf::pac::POWER.usbregstatus().read().outputrdy() {
+                if matches!(
+                    select(edges.changed(), USB_READY.wait()).await,
+                    Either::First(_)
+                ) {
+                    vbus.detected(false);
+                    return;
+                }
+            }
+            vbus.ready();
+            edges.changed().await;
+            vbus.detected(false);
+        };
+        usb_serial::run_usb_serial(driver, detached).await;
+    }
 }
 
 #[embassy_executor::task]
@@ -268,10 +317,9 @@ async fn main(spawner: Spawner) {
     wdt_cfg.timeout_ticks = WDT_TIMEOUT_SECS * 32_768;
     wdt_cfg.action_during_sleep = SleepConfig::Run;
     wdt_cfg.action_during_debug_halt = HaltConfig::Pause;
-    // Once started, the nRF52 WDT cannot be stopped; dropping the `Watchdog` leaves it running.
-    if let Ok((_wdt, [wdt_handle])) = Watchdog::try_new(p.WDT, wdt_cfg) {
-        spawner.spawn(watchdog_task(wdt_handle).unwrap());
-    }
+    // Arm now, but start feeding only after both MPSL and SDC have initialized.
+    // The watchdog remains armed if startup or the diagnostic console stalls.
+    let watchdog = Watchdog::try_new(p.WDT, wdt_cfg);
     for irq in [
         interrupt::RNG,
         interrupt::SAADC,
@@ -293,18 +341,6 @@ async fn main(spawner: Spawner) {
         od_nrf::power::drive_pin_level(6, false); // Blue on: entered main()
     }
 
-    // Start USB CDC-ACM serial console immediately when USB VBUS is present at boot;
-    // when booted on battery, defer USBD startup until USB is plugged in later so
-    // battery-boot logs can still be inspected without resetting.
-    let mut deferred_usbd = Some(p.USBD);
-    if boot_usb {
-        static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
-        let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
-        let usb_driver = UsbDriver::new(deferred_usbd.take().unwrap(), Irqs, &*vbus);
-        spawner.spawn(usb_serial::usb_serial_task(usb_driver).unwrap());
-        // Let Linux enumerate /dev/ttyACM0 and attach before MPSL takes over clocks.
-        Timer::after_millis(2500).await;
-    }
     {
         let pwr = embassy_nrf::pac::POWER;
         let clk = embassy_nrf::pac::CLOCK;
@@ -351,27 +387,26 @@ async fn main(spawner: Spawner) {
             Err(err) => {
                 if boot_usb {
                     od_nrf::power::drive_pin_level(6, true);
-                    od_nrf::power::drive_pin_level(26, false); // Red on
+                    od_nrf::power::drive_pin_level(26, false);
+
+                    // Preserve diagnostics on the initial Embassy crystal if MPSL fails.
+                    let vbus = SoftwareVbusDetect::new(true, true);
+                    let driver = UsbDriver::new(p.USBD, Irqs, &vbus);
+                    usb_serial::run_usb_serial(driver, report_startup_failure("MPSL init", &err))
+                        .await;
                 }
-                loop {
-                    usb_println!("MPSL init failed: {:?}", err);
-                    Timer::after_secs(2).await;
-                }
+                od_nrf::power::reboot();
             }
         };
     spawner.spawn(mpsl_task(mpsl).unwrap());
     enable_vbus_interrupts();
-    if let Some(usbd) = deferred_usbd.take() {
-        spawner.spawn(usb_console_task(usbd, mpsl).unwrap());
+    static HFXO: StaticCell<SharedHfclk> = StaticCell::new();
+    let clock = HFXO.init(SharedHfclk::new(mpsl));
+    spawner.spawn(usb_console_task(p.USBD, clock).unwrap());
+    if boot_usb {
+        // Let the host attach for the queued boot log before display startup.
+        Timer::after_millis(2500).await;
     }
-    usb_println!("stage 2: hfclk");
-    Timer::after_millis(20).await;
-    // Keep HFXO active through MPSL while USB console is running so USBD stays enumerated.
-    let _usb_hfclk = if boot_usb {
-        mpsl.request_hfclk().await.ok()
-    } else {
-        None
-    };
     usb_println!("stage 3: flash");
     Timer::after_millis(20).await;
 
@@ -554,7 +589,7 @@ async fn main(spawner: Spawner) {
     // Config-driven switched display power rail (starts OFF; FlexDisplaySink powers it ON
     // for each refresh and parks CS/DC/RST/SCK/MOSI LOW + disconnects BUSY before cutting the rail).
     let power_gate =
-        od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, 29, false).with_hfclk(mpsl);
+        od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, 29, false).with_hfclk(clock);
     let epd_cs = od_nrf::power::park_pin_low(p.P1_12);
     let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
     let epd_rst = od_nrf::power::park_pin_low(p.P0_15);
@@ -633,12 +668,13 @@ async fn main(spawner: Spawner) {
                 od_nrf::power::drive_pin_level(6, true);
                 od_nrf::power::drive_pin_level(26, false); // Red on
             }
-            loop {
-                usb_println!("SDC build failed: {:?}", err);
-                Timer::after_secs(2).await;
-            }
+            report_startup_failure("SDC build", &err).await;
+            od_nrf::power::reboot();
         }
     };
+    if let Ok((_wdt, [wdt_handle])) = watchdog {
+        spawner.spawn(watchdog_task(wdt_handle).unwrap());
+    }
 
     if boot_usb {
         od_nrf::power::drive_pin_level(6, true); // Blue off

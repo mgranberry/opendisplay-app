@@ -3,6 +3,8 @@
 
 #![no_std]
 
+pub mod hfclk;
+
 pub mod power {
     use embassy_nrf::config::{Config, DcdcConfig};
     use embassy_nrf::gpio::{Level, Output, OutputDrive, Pin};
@@ -294,8 +296,8 @@ pub mod power {
         mosi_pin: u8,
         busy_pin: u8,
         powered: bool,
-        mpsl: Option<&'static nrf_mpsl::MultiprotocolServiceLayer<'static>>,
-        hfclk: Option<nrf_mpsl::Hfclk>,
+        clock: Option<&'static crate::hfclk::SharedHfclk>,
+        hfclk: Option<crate::hfclk::HfclkLease<'static>>,
     }
 
     impl NrfPanelPowerGate {
@@ -314,17 +316,14 @@ pub mod power {
                 mosi_pin,
                 busy_pin,
                 powered: initially_powered,
-                mpsl: None,
+                clock: None,
                 hfclk: None,
             }
         }
 
         /// Request `HFXO` via MPSL while the panel is awake and release it on `power_off()`.
-        pub const fn with_hfclk(
-            mut self,
-            mpsl: &'static nrf_mpsl::MultiprotocolServiceLayer<'static>,
-        ) -> Self {
-            self.mpsl = Some(mpsl);
+        pub const fn with_hfclk(mut self, clock: &'static crate::hfclk::SharedHfclk) -> Self {
+            self.clock = Some(clock);
             self
         }
     }
@@ -336,8 +335,8 @@ pub mod power {
 
         async fn power_on(&mut self) {
             if self.hfclk.is_none() {
-                if let Some(mpsl) = self.mpsl {
-                    self.hfclk = mpsl.request_hfclk().await.ok();
+                if let Some(clock) = self.clock {
+                    self.hfclk = clock.acquire().await.ok();
                 }
             }
             let Some(rail) = self.rail else {

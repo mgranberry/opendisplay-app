@@ -7,13 +7,13 @@
 use core::fmt::Write as _;
 
 use embassy_futures::join::join3;
+use embassy_futures::select::select;
 use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
 use embassy_nrf::usb::Driver;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
-use static_cell::StaticCell;
 
 const LINE_CAP: usize = 220;
 const QUEUE_DEPTH: usize = 16;
@@ -61,14 +61,12 @@ macro_rules! usb_println {
     };
 }
 
-/// Run the USB CDC-ACM device and drain queued log lines whenever a host terminal
-/// is connected.
-#[embassy_executor::task]
-pub async fn usb_serial_task(driver: Driver<'static, &'static SoftwareVbusDetect>) -> ! {
-    run_usb_serial(driver).await
-}
-
-pub async fn run_usb_serial(driver: Driver<'static, &'static SoftwareVbusDetect>) -> ! {
+/// Run one attachment. Rebuild endpoint and CDC state on each new connection.
+/// The caller keeps the oscillator leased until the bus has been disabled.
+pub async fn run_usb_serial(
+    driver: Driver<'_, &SoftwareVbusDetect>,
+    detached: impl core::future::Future<Output = ()>,
+) {
     let mut config = Config::new(0x2886, 0x0065);
     config.manufacturer = Some("OpenDisplay");
     config.product = Some("OD-nRF52 Console");
@@ -76,20 +74,20 @@ pub async fn run_usb_serial(driver: Driver<'static, &'static SoftwareVbusDetect>
     config.max_power = 100;
     config.max_packet_size_0 = 64;
 
-    static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
-    static CDC_STATE: StaticCell<State<'static>> = StaticCell::new();
+    let mut config_desc = [0; 256];
+    let mut bos_desc = [0; 256];
+    let mut control_buf = [0; 64];
+    let mut state = State::new();
 
     let mut builder = Builder::new(
         driver,
         config,
-        CONFIG_DESC.init([0; 256]),
-        BOS_DESC.init([0; 256]),
+        &mut config_desc,
+        &mut bos_desc,
         &mut [],
-        CONTROL_BUF.init([0; 64]),
+        &mut control_buf,
     );
-    let class = CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), 64);
+    let class = CdcAcmClass::new(&mut builder, &mut state, 64);
     let (mut tx, mut rx) = class.split();
     let mut usb = builder.build();
 
@@ -137,6 +135,7 @@ pub async fn run_usb_serial(driver: Driver<'static, &'static SoftwareVbusDetect>
             }
         }
     };
-    join3(usb_fut, tx_fut, rx_fut).await;
-    unreachable!()
+    select(detached, join3(usb_fut, tx_fut, rx_fut)).await;
+    // Embassy requires disable after cancellation of run(), including mid-setup.
+    usb.disable().await;
 }
