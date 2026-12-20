@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -7,10 +8,7 @@ import '../mock/studio_mocks.dart';
 
 enum MirrorRuleKind { notification, widget, layout }
 
-/// Fast, deterministic FNV-1a 32-bit digest hex string for rendered PNG bytes.
-///
-/// Used for content-change gating instead of Android's `sbn.postTime`, because
-/// apps like Dexcom G7 bump `postTime` on identical ongoing refreshes.
+/// Fast, deterministic FNV-1a 32-bit digest hex string for raw bytes.
 String mirrorContentHash(Uint8List bytes) {
   var hash = 0x811c9dc5;
   for (var i = 0; i < bytes.length; i++) {
@@ -18,6 +16,61 @@ String mirrorContentHash(Uint8List bytes) {
     hash = (hash * 0x01000193) & 0xFFFFFFFF;
   }
   return '${bytes.length}:${hash.toRadixString(16).padLeft(8, '0')}';
+}
+
+/// Computes a compact perceptual 2-bit grayscale signature (`48×30` = 1440 chars)
+/// from rendered PNG bytes so compression noise, anti-aliasing jitter, and
+/// `sbn.postTime` bumps never trigger redundant e-paper refreshes.
+Future<String> mirrorVisualSignature(Uint8List pngBytes) async {
+  ui.Codec? codec;
+  ui.Image? image;
+  try {
+    codec = await ui.instantiateImageCodec(
+      pngBytes,
+      targetWidth: 48,
+      targetHeight: 30,
+    );
+    final frame = await codec.getNextFrame();
+    image = frame.image;
+    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (data == null) return mirrorContentHash(pngBytes);
+    final rgba = data.buffer.asUint8List();
+    final buf = StringBuffer();
+    for (var i = 0; i + 3 < rgba.length; i += 4) {
+      final luma = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
+      // 2-bit bucket (0..3) ignores minor anti-aliasing/noise while keeping
+      // text, icons, and chart lines sharply distinct.
+      buf.write(luma >> 6);
+    }
+    return 'vsig:$buf';
+  } catch (_) {
+    return mirrorContentHash(pngBytes);
+  } finally {
+    image?.dispose();
+    codec?.dispose();
+  }
+}
+
+/// Returns true if two visual signatures differ meaningfully (>= [minDiffCells]
+/// quantized cells out of 1440, ~0.35%), filtering out 1-pixel jitter.
+bool mirrorSignaturesDiffer(
+  String? previous,
+  String current, {
+  int minDiffCells = 5,
+}) {
+  if (previous == null || previous.isEmpty) return true;
+  if (!previous.startsWith('vsig:') || !current.startsWith('vsig:')) {
+    return previous != current;
+  }
+  if (previous.length != current.length) return true;
+  var diffs = 0;
+  for (var i = 5; i < current.length; i++) {
+    if (previous.codeUnitAt(i) != current.codeUnitAt(i)) {
+      diffs++;
+      if (diffs >= minDiffCells) return true;
+    }
+  }
+  return false;
 }
 
 /// Persisted auto-mirror rule for either an Android notification package
@@ -136,10 +189,14 @@ class MirrorRule {
     return soonest;
   }
 
-  /// Checks whether [contentKey] differs from the last sent value for [targetKey].
+  /// Checks whether [contentKey] differs meaningfully from the last sent value
+  /// for [targetKey] (using perceptual diff for `vsig:` signatures).
   bool hasNewContentFor(String targetKey, String? contentKey) {
     if (!onlyOnUpdate || contentKey == null || contentKey.isEmpty) return true;
-    return lastContentKeyByTarget[targetKey] != contentKey;
+    return mirrorSignaturesDiffer(
+      lastContentKeyByTarget[targetKey],
+      contentKey,
+    );
   }
 
   /// Returns all configured target keys whose debounce interval has elapsed at [nowMs].

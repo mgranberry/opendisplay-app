@@ -123,10 +123,10 @@ Future<void> runBackgroundMirror() async {
           );
           // Hash rendered pixels instead of sbn.postTime so identical ongoing
           // refreshes (e.g. Dexcom G7 touching id=36) never trigger a send.
-          contentKey = mirrorContentHash(png);
+          contentKey = await mirrorVisualSignature(png);
           if (!rule.hasNewContentFor(targetKey, contentKey)) {
             debugPrint(
-              '[bg_mirror] rule=${rule.id} target=$targetKey skipped: identical pixels ($contentKey)',
+              '[bg_mirror] rule=${rule.id} target=$targetKey skipped: visually unchanged',
             );
             skippedCount++;
             continue;
@@ -135,7 +135,7 @@ Future<void> runBackgroundMirror() async {
             '[bg_mirror] rule=${rule.id} picked key=${match.key} '
             'rv=${match.hasRemoteView}(${assets?.remoteViewPng?.length ?? 0}B) '
             'pic=${match.hasPicture}(${assets?.picturePng?.length ?? 0}B) '
-            'hash=$contentKey mode=${rule.refreshMode}',
+            'mode=${rule.refreshMode}',
           );
         } else if (rule.kind == MirrorRuleKind.widget) {
           final appWidgetId = int.tryParse(rule.sourceId);
@@ -208,10 +208,10 @@ Future<void> runBackgroundMirror() async {
           skippedCount++;
           continue;
         }
-        contentKey ??= mirrorContentHash(png);
+        contentKey ??= await mirrorVisualSignature(png);
         if (!rule.hasNewContentFor(targetKey, contentKey)) {
           debugPrint(
-            '[bg_mirror] rule=${rule.id} target=$targetKey skipped: identical pixels ($contentKey)',
+            '[bg_mirror] rule=${rule.id} target=$targetKey skipped: visually unchanged',
           );
           skippedCount++;
           continue;

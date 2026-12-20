@@ -1849,7 +1849,7 @@ class _StudioShellPageState extends State<StudioShellPage>
             );
             // Hash rendered pixels instead of sbn.postTime so identical ongoing
             // refreshes never flash the display.
-            contentKey = mirrorContentHash(png);
+            contentKey = await mirrorVisualSignature(png);
             if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
               continue;
             }
@@ -1875,20 +1875,14 @@ class _StudioShellPageState extends State<StudioShellPage>
           if (png == null || png.isEmpty || !mounted || _ble.isUploading) {
             continue;
           }
-          contentKey ??= mirrorContentHash(png);
+          contentKey ??= await mirrorVisualSignature(png);
           if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
             continue;
           }
           await _intake.setAutoContrast(rule.autoContrast);
           await _intake.setAlgorithm(rule.algorithm);
           await _intake.loadInMemoryImage(png, id: 'auto-${rule.id}-$nowMs');
-          await _mirrorRules.recordSent(
-            rule.id,
-            targetKey,
-            DateTime.now().millisecondsSinceEpoch,
-            contentKey: contentKey,
-          );
-          await _sendToSelectedTag(
+          final sentOk = await _sendToSelectedTag(
             trigger: force ? 'manual_mirror_now' : 'auto_mirror',
             refreshModeOverride:
                 rule.lastSentByTargetMs[targetKey] == null
@@ -1897,7 +1891,15 @@ class _StudioShellPageState extends State<StudioShellPage>
             fitModeOverride: 'contain',
             contrastOverride: 1.0,
           );
-          sentAny++;
+          if (sentOk) {
+            await _mirrorRules.recordSent(
+              rule.id,
+              targetKey,
+              DateTime.now().millisecondsSinceEpoch,
+              contentKey: contentKey,
+            );
+            sentAny++;
+          }
         }
       }
       if (force && mounted) {
@@ -3062,7 +3064,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
-  Future<void> _sendToSelectedTag({
+  Future<bool> _sendToSelectedTag({
     String trigger = 'foreground',
     String refreshModeOverride = 'full',
     String? fitModeOverride,
@@ -3070,7 +3072,7 @@ class _StudioShellPageState extends State<StudioShellPage>
   }) async {
     final photo = _intake.selectedBytes;
     final tag = _ble.selectedTag;
-    if (photo == null || tag == null) return;
+    if (photo == null || tag == null) return false;
 
     setState(() => _dismissedReportJobId = null);
     final deviceKey = tag.deviceKey;
@@ -3122,11 +3124,14 @@ class _StudioShellPageState extends State<StudioShellPage>
           paletteId: capturedPreview?.paletteId,
         );
         setState(() {});
+        return true;
       } else {
         capturedImage?.dispose();
+        return false;
       }
     } catch (_) {
       capturedImage?.dispose();
+      return false;
     }
   }
 

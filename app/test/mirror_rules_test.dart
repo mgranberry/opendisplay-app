@@ -212,4 +212,14 @@ void main() {
     expect(mirrorContentHash(a), mirrorContentHash(b));
     expect(mirrorContentHash(a), isNot(mirrorContentHash(c)));
   });
+
+  test('mirrorSignaturesDiffer ignores minor jitter and detects real changes', () {
+    final base = 'vsig:${'0' * 1440}';
+    final tinyJitter = 'vsig:111${'0' * 1437}';
+    final realChange = 'vsig:${'3' * 12}${'0' * 1428}';
+    expect(mirrorSignaturesDiffer(null, base), isTrue);
+    expect(mirrorSignaturesDiffer(base, base), isFalse);
+    expect(mirrorSignaturesDiffer(base, tinyJitter), isFalse);
+    expect(mirrorSignaturesDiffer(base, realChange), isTrue);
+  });
 }
