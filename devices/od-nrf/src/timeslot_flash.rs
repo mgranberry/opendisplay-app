@@ -9,8 +9,8 @@
 //! `SWI0_EGU0` and panics with `core::cell::panic_already_borrowed`.
 //!
 //! This module implements the exact same nRF52 MPSL timeslot flash driver with:
-//! 1. `op.perform(...)` moved *outside* `STATE.with_inner()`, reducing every
-//!    lock hold to < 1 us so `cortex_m::interrupt::free` (`PRIMASK`) safely
+//! 1. `op.perform(...)` moved *outside* `STATE.with_inner()`, keeping the flash loop
+//!    outside the metadata lock so `cortex_m::interrupt::free` (`PRIMASK`) safely
 //!    excludes `RTC0`, `TIMER0`, `RADIO`, and any low-priority `SWI`/`EGU` IRQ
 //!    without stalling MPSL radio timing.
 //! 2. Unconditional `flash_enable_read()` (`NVMC.CONFIG = Ren`) on both
@@ -36,7 +36,7 @@ use embassy_sync::waitqueue::WakerRegistration;
 use embedded_storage::nor_flash::{ErrorType, NorFlashError, NorFlashErrorKind};
 use nrf_mpsl::{raw, Error as MpslError, MultiprotocolServiceLayer, RetVal};
 
-/// Masks all configurable exceptions (`PRIMASK`) for the sub-microsecond
+/// Masks all configurable exceptions (`PRIMASK`) for the
 /// `InnerState` metadata swaps. Never held across `FlashOp::perform()`.
 struct IrqFreeRawMutex;
 
@@ -184,9 +184,10 @@ impl State {
                 return_param: raw::mpsl_timeslot_signal_return_param_t {
                     callback_action: 0,
                     params: raw::mpsl_timeslot_signal_return_param_t__bindgen_ty_1 {
-                        request: raw::mpsl_timeslot_signal_return_param_t__bindgen_ty_1__bindgen_ty_1 {
-                            p_next: core::ptr::null_mut(),
-                        },
+                        request:
+                            raw::mpsl_timeslot_signal_return_param_t__bindgen_ty_1__bindgen_ty_1 {
+                                p_next: core::ptr::null_mut(),
+                            },
                     },
                 },
             })),
@@ -318,13 +319,16 @@ unsafe extern "C" fn timeslot_session_callback(
     match signal {
         raw::MPSL_TIMESLOT_SIGNAL_START => {
             // Take the active operation out of `STATE` before running the flash loop
-            // so the `PRIMASK` critical section is held for < 1 us rather than 7.5 ms.
+            // so the flash loop runs outside the PRIMASK critical section.
             // `SIGNAL_START` executes at P0, so neither thread mode nor `SWI0_EGU0`
             // can preempt while `op.perform()` runs.
             let taken = STATE.with_inner(|state| {
-                if state.active_session != Some(session_id) {
-                    state.return_param.callback_action =
-                        raw::MPSL_TIMESLOT_SIGNAL_ACTION_END as u8;
+                // A failed re-request can leave a result pending until the
+                // caller polls again. An idle START must not replace it with Ok.
+                if state.active_session != Some(session_id)
+                    || matches!(state.operation, FlashOp::None)
+                {
+                    state.return_param.callback_action = raw::MPSL_TIMESLOT_SIGNAL_ACTION_END as u8;
                     return Err(&mut state.return_param as *mut _);
                 }
                 Ok((
@@ -338,8 +342,8 @@ unsafe extern "C" fn timeslot_session_callback(
                 Err(ret_ptr) => return ret_ptr,
             };
             // SAFETY: `write_buf` lives in static `STATE` and is only overwritten
-            // when `state.operation` is `FlashOp::None`, which cannot happen until
-            // `SIGNAL_START` (at P0) completes and either finishes or re-arms `op`.
+            // after the active session closes. The P0 callback cannot be
+            // preempted by the thread-mode staging code.
             let flow = op.perform(
                 unsafe { &*write_buf_ptr },
                 get_timeslot_time_us,
