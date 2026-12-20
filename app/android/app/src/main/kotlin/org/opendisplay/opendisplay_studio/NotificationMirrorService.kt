@@ -1,31 +1,56 @@
 package org.opendisplay.opendisplay_studio
 
 import android.app.Notification
+import android.app.Person
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.RemoteViews
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 /**
- * Captures posted Android notifications in a bounded in-memory ring buffer
- * and notifies listeners (e.g. `MainActivity`'s EventChannel) with
- * monotonically sequenced snapshots so out-of-order binder threads cannot
- * overwrite newer state.
+ * Captures posted Android notifications in a bounded in-memory ring buffer.
+ *
+ * - Metadata emitted over the EventChannel stays small (no large bitmaps in
+ *   the event stream, avoiding `TransactionTooLargeException`).
+ * - Rich visual assets (`bigContentView` / `contentView` custom RemoteViews
+ *   like Dexcom G7's BG history card, `EXTRA_PICTURE`, and large icon) are
+ *   cached per notification key and fetched on demand via [getAssets].
  */
 class NotificationMirrorService : NotificationListenerService() {
+    data class NotificationAssets(
+        val remoteViewPng: ByteArray?,
+        val picturePng: ByteArray?,
+        val largeIconPng: ByteArray?,
+    )
+
     companion object {
         private const val MAX_CAPTURED = 25
         private const val MAX_TITLE_CHARS = 256
         private const val MAX_BODY_CHARS = 1024
         private const val MAX_SUBTEXT_CHARS = 256
+        private const val MAX_SENDER_CHARS = 128
+        private const val MAX_PICTURE_WIDTH = 800
+        private const val MAX_PICTURE_HEIGHT = 600
+        private const val MAX_ICON_SIZE = 96
 
         private val lock = Any()
         private val seq = AtomicLong(0L)
         private val captured = ArrayDeque<Map<String, Any?>>()
+        private val assetsByKey = ConcurrentHashMap<String, NotificationAssets>()
         private val listeners = CopyOnWriteArraySet<(Long, List<Map<String, Any?>>) -> Unit>()
 
         fun isAccessEnabled(context: Context): Boolean {
@@ -44,9 +69,19 @@ class NotificationMirrorService : NotificationListenerService() {
             captured.toList()
         }
 
+        fun getAssets(key: String): Map<String, ByteArray?>? {
+            val assets = assetsByKey[key] ?: return null
+            return mapOf(
+                "remoteViewPng" to assets.remoteViewPng,
+                "picturePng" to assets.picturePng,
+                "largeIconPng" to assets.largeIconPng,
+            )
+        }
+
         fun clearCaptured() {
             val (version, snapshot) = synchronized(lock) {
                 captured.clear()
+                assetsByKey.clear()
                 seq.incrementAndGet() to emptyList<Map<String, Any?>>()
             }
             notifyListeners(version, snapshot)
@@ -60,26 +95,39 @@ class NotificationMirrorService : NotificationListenerService() {
             listeners.remove(listener)
         }
 
-        private fun replaceAll(items: List<Map<String, Any?>>) {
+        private fun replaceAll(items: List<Pair<Map<String, Any?>, NotificationAssets?>>) {
             val (version, snapshot) = synchronized(lock) {
                 captured.clear()
-                for (item in items.take(MAX_CAPTURED)) {
-                    captured.addLast(item)
+                assetsByKey.clear()
+                for ((meta, assets) in items.take(MAX_CAPTURED)) {
+                    captured.addLast(meta)
+                    val key = meta["key"] as? String
+                    if (key != null && assets != null) {
+                        assetsByKey[key] = assets
+                    }
                 }
                 seq.incrementAndGet() to captured.toList()
             }
             notifyListeners(version, snapshot)
         }
 
-        private fun push(item: Map<String, Any?>) {
+        private fun push(item: Map<String, Any?>, assets: NotificationAssets?) {
             val key = item["key"] as? String
             val (version, snapshot) = synchronized(lock) {
                 if (key != null) {
                     captured.removeAll { it["key"] == key }
+                    assetsByKey.remove(key)
                 }
                 captured.addFirst(item)
+                if (key != null && assets != null) {
+                    assetsByKey[key] = assets
+                }
                 while (captured.size > MAX_CAPTURED) {
-                    captured.removeLast()
+                    val evicted = captured.removeLast()
+                    val evictedKey = evicted["key"] as? String
+                    if (evictedKey != null) {
+                        assetsByKey.remove(evictedKey)
+                    }
                 }
                 seq.incrementAndGet() to captured.toList()
             }
@@ -89,8 +137,9 @@ class NotificationMirrorService : NotificationListenerService() {
         private fun removeByKey(key: String?) {
             if (key == null) return
             val (version, snapshot) = synchronized(lock) {
-                val removed = captured.removeAll { it["key"] == key }
-                if (!removed) return
+                val removedMeta = captured.removeAll { it["key"] == key }
+                val removedAssets = assetsByKey.remove(key) != null
+                if (!removedMeta && !removedAssets) return
                 seq.incrementAndGet() to captured.toList()
             }
             notifyListeners(version, snapshot)
@@ -109,7 +158,7 @@ class NotificationMirrorService : NotificationListenerService() {
             val active = activeNotifications ?: return
             val encoded = active
                 .mapNotNull { encodeNotification(it) }
-                .sortedByDescending { (it["postTimeMs"] as? Long) ?: 0L }
+                .sortedByDescending { (it.first["postTimeMs"] as? Long) ?: 0L }
                 .take(MAX_CAPTURED)
             replaceAll(encoded)
         } catch (_: SecurityException) {
@@ -124,19 +173,25 @@ class NotificationMirrorService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
-        encodeNotification(sbn)?.let { push(it) }
+        val encoded = encodeNotification(sbn)
+        if (encoded == null) {
+            // Finding #3: if an existing key is replaced by a secret, group-summary,
+            // or ineligible alert, remove the stale prior alert immediately.
+            removeByKey(sbn.key)
+            return
+        }
+        push(encoded.first, encoded.second)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         removeByKey(sbn?.key)
     }
 
-    private fun encodeNotification(sbn: StatusBarNotification): Map<String, Any?>? {
+    private fun encodeNotification(sbn: StatusBarNotification): Pair<Map<String, Any?>, NotificationAssets?>? {
         if (sbn.packageName == applicationContext.packageName) {
             return null
         }
         val notification = sbn.notification ?: return null
-        // Skip duplicate group summaries and lock-screen-secret alerts.
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) {
             return null
         }
@@ -153,29 +208,183 @@ class NotificationMirrorService : NotificationListenerService() {
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)
             ?.toString()?.trim()?.take(MAX_SUBTEXT_CHARS).orEmpty()
         val body = if (bigText.isNotEmpty()) bigText else text
-        if (title.isEmpty() && body.isEmpty()) {
+
+        // Finding #1: extract a genuine structured sender from MessagingStyle
+        // Person metadata rather than assuming EXTRA_TITLE is a safe identity.
+        val sender = extractStructuredSender(notification)
+
+        val remoteViewPng = extractRemoteViewPng(notification)
+        val picturePng = extractPicturePng(notification)
+        val largeIconPng = extractLargeIconPng(notification)
+
+        if (title.isEmpty() && body.isEmpty() && remoteViewPng == null && picturePng == null) {
             return null
         }
+
         val appLabel = try {
             val appInfo = packageManager.getApplicationInfo(sbn.packageName, 0)
             packageManager.getApplicationLabel(appInfo).toString()
         } catch (_: Exception) {
             sbn.packageName
         }
-        val hasPicture = extras.containsKey(Notification.EXTRA_PICTURE) ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                extras.containsKey(Notification.EXTRA_PICTURE_ICON))
-        return mapOf(
+
+        val assets = if (remoteViewPng != null || picturePng != null || largeIconPng != null) {
+            NotificationAssets(
+                remoteViewPng = remoteViewPng,
+                picturePng = picturePng,
+                largeIconPng = largeIconPng,
+            )
+        } else {
+            null
+        }
+
+        val meta = mapOf(
             "key" to sbn.key,
             "packageName" to sbn.packageName,
             "appLabel" to appLabel,
+            "sender" to sender,
             "title" to title,
             "text" to body,
             "subText" to subText,
             "postTimeMs" to sbn.postTime,
             "category" to notification.category,
             "isOngoing" to sbn.isOngoing,
-            "hasPicture" to hasPicture,
+            "hasPicture" to (picturePng != null),
+            "hasRemoteView" to (remoteViewPng != null),
+            "hasLargeIcon" to (largeIconPng != null),
         )
+        return meta to assets
+    }
+
+    private fun extractStructuredSender(notification: Notification): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val extras = notification.extras ?: return null
+        val person = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON, Person::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON)
+        }
+        val personName = person?.name?.toString()?.trim()?.take(MAX_SENDER_CHARS)
+        if (!personName.isNullOrEmpty()) return personName
+        return null
+    }
+
+    private fun extractPicturePng(notification: Notification): ByteArray? {
+        val extras = notification.extras ?: return null
+        val bitmap: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(Notification.EXTRA_PICTURE, Bitmap::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            extras.getParcelable(Notification.EXTRA_PICTURE)
+        }
+        if (bitmap != null) {
+            return encodeScaledPng(bitmap, MAX_PICTURE_WIDTH, MAX_PICTURE_HEIGHT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val icon = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelable(Notification.EXTRA_PICTURE_ICON, Icon::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                extras.getParcelable(Notification.EXTRA_PICTURE_ICON)
+            }
+            if (icon != null) {
+                return encodeIconPng(icon, MAX_PICTURE_WIDTH, MAX_PICTURE_HEIGHT)
+            }
+        }
+        return null
+    }
+
+    private fun extractLargeIconPng(notification: Notification): ByteArray? {
+        val icon = notification.getLargeIcon()
+        if (icon != null) {
+            return encodeIconPng(icon, MAX_ICON_SIZE, MAX_ICON_SIZE)
+        }
+        val extras = notification.extras ?: return null
+        @Suppress("DEPRECATION")
+        val legacy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(Notification.EXTRA_LARGE_ICON, Bitmap::class.java)
+        } else {
+            extras.getParcelable(Notification.EXTRA_LARGE_ICON)
+        }
+        return legacy?.let { encodeScaledPng(it, MAX_ICON_SIZE, MAX_ICON_SIZE) }
+    }
+
+    /**
+     * Renders custom notification `RemoteViews` (`bigContentView` preferred,
+     * falling back to `contentView`) such as Dexcom G7's blood glucose readout,
+     * warning icon, and trend graph into a crisp PNG on a white background.
+     */
+    @Suppress("DEPRECATION")
+    private fun extractRemoteViewPng(notification: Notification): ByteArray? {
+        val rv: RemoteViews = notification.bigContentView ?: notification.contentView ?: return null
+        return try {
+            val parent = FrameLayout(applicationContext)
+            val view = rv.apply(applicationContext, parent)
+            val widthPx = MAX_PICTURE_WIDTH
+            val widthSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
+            val heightSpec = View.MeasureSpec.makeMeasureSpec(MAX_PICTURE_HEIGHT, View.MeasureSpec.AT_MOST)
+            view.measure(widthSpec, heightSpec)
+            val measuredW = view.measuredWidth.coerceIn(1, MAX_PICTURE_WIDTH)
+            val measuredH = view.measuredHeight.coerceIn(1, MAX_PICTURE_HEIGHT)
+            view.layout(0, 0, measuredW, measuredH)
+
+            val bitmap = Bitmap.createBitmap(measuredW, measuredH, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bitmap)
+                canvas.drawColor(Color.WHITE)
+                view.draw(canvas)
+                val out = ByteArrayOutputStream()
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
+            } finally {
+                bitmap.recycle()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encodeIconPng(icon: Icon, maxW: Int, maxH: Int): ByteArray? {
+        return try {
+            val drawable = icon.loadDrawable(applicationContext) ?: return null
+            val intrinsicW = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else maxW.coerceAtMost(96)
+            val intrinsicH = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else maxH.coerceAtMost(96)
+            val scale = minOf(1f, maxW.toFloat() / intrinsicW, maxH.toFloat() / intrinsicH)
+            val w = (intrinsicW * scale).roundToInt().coerceIn(1, maxW)
+            val h = (intrinsicH * scale).roundToInt().coerceIn(1, maxH)
+            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bitmap)
+                canvas.drawColor(Color.WHITE)
+                drawable.setBounds(0, 0, w, h)
+                drawable.draw(canvas)
+                val out = ByteArrayOutputStream()
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
+            } finally {
+                bitmap.recycle()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encodeScaledPng(src: Bitmap, maxW: Int, maxH: Int): ByteArray? {
+        if (src.width <= 0 || src.height <= 0) return null
+        val scale = minOf(1f, maxW.toFloat() / src.width, maxH.toFloat() / src.height)
+        val w = (src.width * scale).roundToInt().coerceIn(1, maxW)
+        val h = (src.height * scale).roundToInt().coerceIn(1, maxH)
+        val bitmap = if (w == src.width && h == src.height) {
+            src
+        } else {
+            Bitmap.createScaledBitmap(src, w, h, true)
+        }
+        return try {
+            val out = ByteArrayOutputStream()
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
+        } finally {
+            if (bitmap !== src) {
+                bitmap.recycle()
+            }
+        }
     }
 }

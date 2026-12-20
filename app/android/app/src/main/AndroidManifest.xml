@@ -90,11 +90,10 @@
 
         <receiver
             android:name=".OpenDisplayWidgetProvider"
-            android:exported="true"
+            android:exported="false"
             android:label="OpenDisplay Studio">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="org.opendisplay.opendisplay_studio.ACTION_WIDGET_REFRESH" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

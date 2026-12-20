@@ -3,9 +3,9 @@
     android:description="@string/od_widget_description"
     android:initialLayout="@layout/od_studio_widget"
     android:minWidth="220dp"
-    android:minHeight="110dp"
+    android:minHeight="144dp"
     android:resizeMode="horizontal|vertical"
     android:targetCellWidth="4"
-    android:targetCellHeight="2"
+    android:targetCellHeight="3"
     android:updatePeriodMillis="1800000"
     android:widgetCategory="home_screen" />

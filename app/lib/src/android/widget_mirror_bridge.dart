@@ -88,8 +88,6 @@ class MethodChannelWidgetMirrorDriver implements WidgetMirrorDriver {
           .toList(growable: false);
     } on MissingPluginException {
       return const [];
-    } on PlatformException {
-      return const [];
     }
   }
 
@@ -176,7 +174,14 @@ class WidgetMirrorController extends ChangeNotifier {
   }
 
   Future<List<InstalledWidgetProvider>> listInstalledWidgets() async {
-    return driver.listInstalledWidgets();
+    _lastError = null;
+    try {
+      return await driver.listInstalledWidgets();
+    } on PlatformException catch (err) {
+      _lastError = err.message ?? err.code;
+      _safeNotify();
+      return const [];
+    }
   }
 
   Future<void> refresh() async {

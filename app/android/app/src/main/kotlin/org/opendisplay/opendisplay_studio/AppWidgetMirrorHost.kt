@@ -8,7 +8,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.util.SizeF
 import android.view.View
 import org.json.JSONArray
 import org.json.JSONObject
@@ -166,21 +168,21 @@ class AppWidgetMirrorHost(context: Context) {
     /**
      * Renders [appWidgetId]'s `AppWidgetHostView` off-screen at exact pixel
      * dimensions ([widthPx] x [heightPx], clamped to `1..MAX_SNAPSHOT_DIM`) on a
-     * white e-paper background and encodes the result as PNG bytes.
+     * white e-paper background and returns the rendered [Bitmap] for off-main
+     * PNG compression.
      *
-     * Note: remote collection widgets (`ListView`/`StackView`) and async image
-     * views may render placeholders when drawn synchronously off-screen.
-     *
-     * Must be invoked on the main/UI thread.
+     * Must be invoked on the main/UI thread. Caller owns and must recycle the
+     * returned [Bitmap].
      */
-    fun captureSnapshotPng(appWidgetId: Int, widthPx: Int, heightPx: Int): ByteArray {
+    fun renderSnapshotBitmap(appWidgetId: Int, widthPx: Int, heightPx: Int): Bitmap {
         require(widthPx in 1..MAX_SNAPSHOT_DIM && heightPx in 1..MAX_SNAPSHOT_DIM) {
             "Snapshot dimensions must be between 1 and $MAX_SNAPSHOT_DIM px"
         }
         val info = widgetManager.getAppWidgetInfo(appWidgetId)
             ?: throw IllegalStateException("Widget $appWidgetId is no longer bound")
 
-        // Supply dp dimensions so responsive/size-aware RemoteViews adapt to the tag.
+        // Supply dp dimensions (and API 31+ OPTION_APPWIDGET_SIZES) so responsive
+        // RemoteViews adapt to the exact e-paper target dimensions.
         val density = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
         val widthDp = (widthPx / density).roundToInt().coerceAtLeast(1)
         val heightDp = (heightPx / density).roundToInt().coerceAtLeast(1)
@@ -189,11 +191,17 @@ class AppWidgetMirrorHost(context: Context) {
             putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, widthDp)
             putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, heightDp)
             putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, heightDp)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                putParcelableArrayList(
+                    AppWidgetManager.OPTION_APPWIDGET_SIZES,
+                    arrayListOf(SizeF(widthDp.toFloat(), heightDp.toFloat())),
+                )
+            }
         }
         try {
             widgetManager.updateAppWidgetOptions(appWidgetId, options)
         } catch (_: Exception) {
-            // Some OEM widgets ignore option updates when unbound/restricted.
+            // Some OEM widgets ignore option updates when restricted.
         }
 
         val hostView = widgetHost.createView(appContext, appWidgetId, info)
@@ -205,13 +213,19 @@ class AppWidgetMirrorHost(context: Context) {
         hostView.layout(0, 0, widthPx, heightPx)
 
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
-        try {
-            val canvas = Canvas(bitmap)
-            canvas.drawColor(Color.WHITE)
-            hostView.draw(canvas)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        hostView.draw(canvas)
+        return bitmap
+    }
 
+    /** Compresses [bitmap] to PNG bytes and recycles [bitmap]. Safe off the main thread. */
+    fun encodeAndRecyclePng(bitmap: Bitmap): ByteArray {
+        try {
             val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                throw IllegalStateException("PNG compression failed")
+            }
             return out.toByteArray()
         } finally {
             bitmap.recycle()

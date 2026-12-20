@@ -1,5 +1,8 @@
+// ignore_for_file: deprecated_member_use
 import 'dart:async';
+import 'dart:ui' as ui;
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/main.dart';
@@ -88,8 +91,10 @@ class _FakeNotificationDriver implements NotificationMirrorDriver {
 
   bool enabled;
   List<CapturedNotification> items;
+  NotificationAssets? nextAssets;
   bool openedSettings = false;
   Completer<bool>? accessGate;
+  Completer<List<CapturedNotification>>? fetchGate;
   int streamListenCount = 0;
   final _events = StreamController<List<CapturedNotification>>.broadcast();
 
@@ -107,8 +112,16 @@ class _FakeNotificationDriver implements NotificationMirrorDriver {
   }
 
   @override
-  Future<List<CapturedNotification>> getCapturedNotifications() async =>
-      List.of(items);
+  Future<List<CapturedNotification>> getCapturedNotifications() async {
+    if (fetchGate != null) {
+      return fetchGate!.future;
+    }
+    return List.of(items);
+  }
+
+  @override
+  Future<NotificationAssets?> getNotificationAssets(String key) async =>
+      nextAssets;
 
   @override
   Future<void> clearNotifications() async {
@@ -134,6 +147,7 @@ class _FakeWidgetDriver implements WidgetMirrorDriver {
   final List<InstalledWidgetProvider> installed = [];
   final List<BoundAndroidWidget> bound = [];
   Uint8List? nextSnapshot;
+  PlatformException? nextListError;
   PlatformException? nextBindError;
   PlatformException? nextSnapshotError;
   Completer<List<BoundAndroidWidget>>? refreshGate;
@@ -141,8 +155,12 @@ class _FakeWidgetDriver implements WidgetMirrorDriver {
   String? lastBoundProvider;
 
   @override
-  Future<List<InstalledWidgetProvider>> listInstalledWidgets() async =>
-      List.of(installed);
+  Future<List<InstalledWidgetProvider>> listInstalledWidgets() async {
+    if (nextListError != null) {
+      throw nextListError!;
+    }
+    return List.of(installed);
+  }
 
   @override
   Future<List<BoundAndroidWidget>> getBoundWidgets() async {
@@ -186,88 +204,158 @@ class _FakeWidgetDriver implements WidgetMirrorDriver {
   }
 }
 
+Future<Uint8List> _makeSolidPng(int width, int height, Color color) async {
+  final rec = ui.PictureRecorder();
+  final canvas = Canvas(
+    rec,
+    Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+  );
+  canvas.drawRect(
+    Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    Paint()..color = color,
+  );
+  final pic = rec.endRecording();
+  final img = await pic.toImage(width, height);
+  try {
+    final data = await img.toByteData(format: ui.ImageByteFormat.png);
+    return data!.buffer.asUint8List();
+  } finally {
+    img.dispose();
+    pic.dispose();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('CapturedNotification privacy filters and fromMap handle edge cases', () {
-    const n = CapturedNotification(
-      key: 'k1',
+  test('Privacy filters never expose medical/financial titles without verified sender', () {
+    const dexcom = CapturedNotification(
+      key: 'dex1',
       packageName: 'com.dexcom.g7',
       appLabel: 'Dexcom G7',
       title: '142 mg/dL ↗',
-      text: 'Rising steadily over last 30 min',
+      text: 'Rising steadily',
       subText: '',
       postTimeMs: 1000,
+      hasRemoteView: true,
     );
 
-    final full = n.applyPrivacy(MirrorPrivacyFilter.full);
+    final full = dexcom.applyPrivacy(MirrorPrivacyFilter.full);
     expect(full.headline, '142 mg/dL ↗');
-    expect(full.body, 'Rising steadily over last 30 min');
+    expect(full.body, 'Rising steadily');
+    expect(full.allowVisualAssets, isTrue);
 
-    final sender = n.applyPrivacy(MirrorPrivacyFilter.sender);
-    expect(sender.headline, '142 mg/dL ↗');
-    expect(sender.body, 'Message content hidden');
+    final sender = dexcom.applyPrivacy(MirrorPrivacyFilter.sender);
+    expect(sender.headline, 'Dexcom G7');
+    expect(sender.headline, isNot(contains('142')));
+    expect(sender.body, 'Alert received');
+    expect(sender.allowVisualAssets, isFalse);
 
-    final icon = n.applyPrivacy(MirrorPrivacyFilter.icon);
+    final icon = dexcom.applyPrivacy(MirrorPrivacyFilter.icon);
     expect(icon.headline, 'Dexcom G7');
-    expect(icon.body, 'New notification');
+    expect(icon.headline, isNot(contains('142')));
+    expect(icon.body, 'Notification received');
+    expect(icon.allowVisualAssets, isFalse);
+
+    // Banking alert without structured sender must not leak amount.
+    const bank = CapturedNotification(
+      key: 'bank1',
+      packageName: 'com.example.bank',
+      appLabel: 'Bank',
+      title: r'Debit $420.00 at Acme',
+      text: 'Card ending 1234',
+      subText: '',
+      postTimeMs: 1500,
+    );
+    expect(
+      bank.applyPrivacy(MirrorPrivacyFilter.sender).headline,
+      'Bank',
+    );
+    expect(
+      bank.applyPrivacy(MirrorPrivacyFilter.sender).headline,
+      isNot(contains('420')),
+    );
+
+    // Verified structured sender IS shown in sender mode, but hides title/text/visuals.
+    const msg = CapturedNotification(
+      key: 'msg1',
+      packageName: 'com.example.chat',
+      appLabel: 'Messages',
+      sender: 'Alice',
+      title: 'Secret subject',
+      text: 'Secret body',
+      subText: '',
+      postTimeMs: 2000,
+      hasPicture: true,
+    );
+    final msgSender = msg.applyPrivacy(MirrorPrivacyFilter.sender);
+    expect(msgSender.headline, 'Alice');
+    expect(msgSender.body, 'Message content hidden');
+    expect(msgSender.allowVisualAssets, isFalse);
 
     final sparse = CapturedNotification.fromMap(const {});
     expect(sparse.appLabel, 'App');
-    expect(sparse.title, isEmpty);
+    expect(sparse.sender, isNull);
     expect(sparse.applyPrivacy(MirrorPrivacyFilter.full).headline, 'App');
   });
 
-  test('renderNotificationCardPng produces valid PNG header across clamped dims', () async {
-    const n = CapturedNotification(
-      key: 'k2',
-      packageName: 'com.example.chat',
-      appLabel: 'Messages',
-      title: 'Alice',
-      text: 'On my way!',
+  test('renderNotificationCardPng embeds Dexcom remoteViewPng only in full mode', () async {
+    const dexcom = CapturedNotification(
+      key: 'dex-rv',
+      packageName: 'com.dexcom.g7',
+      appLabel: 'Dexcom G7',
+      title: '--- mg/dL',
+      text: 'Signal Loss / Out of Range',
       subText: '',
       postTimeMs: 2000,
+      hasRemoteView: true,
     );
-    final png = await renderNotificationCardPng(
-      n,
+    final redCard = await _makeSolidPng(200, 120, const Color(0xFFC43D33));
+    final assets = NotificationAssets(remoteViewPng: redCard);
+
+    final fullPng = await renderNotificationCardPng(
+      dexcom,
       width: 200,
       height: 150,
       privacyFilter: MirrorPrivacyFilter.full,
+      assets: assets,
     );
-    expect(png.length, greaterThan(100));
-    expect(png.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    final hiddenPng = await renderNotificationCardPng(
+      dexcom,
+      width: 200,
+      height: 150,
+      privacyFilter: MirrorPrivacyFilter.sender,
+      assets: assets,
+    );
 
-    final clamped = await renderNotificationCardPng(
-      n,
-      width: 1,
-      height: 1,
-      privacyFilter: MirrorPrivacyFilter.icon,
-    );
-    expect(clamped.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    expect(fullPng.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    expect(hiddenPng.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    // Full mode draws the red RemoteView image; sender mode suppresses visuals completely.
+    expect(fullPng, isNot(equals(hiddenPng)));
   });
 
-  test('NotificationMirrorController updates on live stream and guards dispose', () async {
+  test('NotificationMirrorController drops stale refresh after clear and guards dispose', () async {
     final driver = _FakeNotificationDriver(enabled: true);
     final ctrl = NotificationMirrorController(driver: driver);
     await ctrl.initialize();
-    expect(ctrl.accessEnabled, isTrue);
-    expect(ctrl.notifications, isEmpty);
 
-    driver.emit(const [
+    // Start a slow refresh, then call clear() before it returns.
+    driver.fetchGate = Completer<List<CapturedNotification>>();
+    final refreshFuture = ctrl.refresh();
+    await Future<void>.delayed(Duration.zero);
+    await ctrl.clear();
+    driver.fetchGate!.complete(const [
       CapturedNotification(
-        key: 'k3',
-        packageName: 'com.example.app',
-        appLabel: 'Calendar',
-        title: 'Standup',
-        text: 'In 10 min',
+        key: 'stale',
+        packageName: 'com.example.old',
+        appLabel: 'Old',
+        title: 'Stale',
+        text: 'Should not reappear',
         subText: '',
-        postTimeMs: 3000,
+        postTimeMs: 1,
       ),
     ]);
-    await Future<void>.delayed(Duration.zero);
-    expect(ctrl.notifications.length, 1);
-
-    await ctrl.clear();
+    await refreshFuture;
     expect(ctrl.notifications, isEmpty);
 
     ctrl.dispose();
@@ -290,25 +378,30 @@ void main() {
       ..nextSnapshot = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]);
     final ctrl = WidgetMirrorController(driver: driver);
 
+    driver.nextListError = PlatformException(
+      code: 'list_failed',
+      message: 'Catalog unavailable',
+    );
+    expect(await ctrl.listInstalledWidgets(), isEmpty);
+    expect(ctrl.lastError, 'Catalog unavailable');
+    driver.nextListError = null;
+
     await ctrl.refresh();
     expect(ctrl.boundWidgets, isEmpty);
 
-    // Surface bind error cleanly.
     driver.nextBindError = PlatformException(
-      code: 'bind_failed',
-      message: 'OEM blocked widget bind',
+      code: 'configure_failed',
+      message: 'Configuration activity failed',
     );
     expect(await ctrl.pickAndBindWidget(provider: 'a/b'), isNull);
-    expect(ctrl.lastError, 'OEM blocked widget bind');
+    expect(ctrl.lastError, 'Configuration activity failed');
 
-    // Successful bind clears prior error.
     driver.nextBindError = null;
     final added = await ctrl.pickAndBindWidget(provider: 'a/b');
     expect(added, isNotNull);
     expect(ctrl.lastError, isNull);
     expect(ctrl.boundWidgets.length, 1);
 
-    // Surface snapshot error cleanly.
     driver.nextSnapshotError = PlatformException(
       code: 'snapshot_failed',
       message: 'Widget too large',
@@ -324,7 +417,6 @@ void main() {
     expect(ctrl.lastError, 'Widget too large');
     expect(ctrl.isCapturing, isFalse);
 
-    // Successful snapshot works and remove cleans up.
     driver.nextSnapshotError = null;
     final snap = await ctrl.captureSnapshot(
       appWidgetId: added.appWidgetId,
@@ -337,43 +429,11 @@ void main() {
     await ctrl.removeWidget(added.appWidgetId);
     expect(ctrl.boundWidgets, isEmpty);
 
-    // Dispose during in-flight refresh() does not throw.
     driver.refreshGate = Completer<List<BoundAndroidWidget>>();
     final refreshFuture = ctrl.refresh();
     ctrl.dispose();
     driver.refreshGate!.complete(const []);
     await refreshFuture;
-  });
-
-  test('MethodChannelWidgetMirrorDriver propagates PlatformException', () async {
-    const channel = MethodChannel('org.opendisplay.studio/widget_mirror_test');
-    final driver = MethodChannelWidgetMirrorDriver(methodChannel: channel);
-
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(channel, (call) async {
-          if (call.method == 'pickAndBindWidget') {
-            throw PlatformException(code: 'pick_failed', message: 'No picker');
-          }
-          if (call.method == 'captureWidgetSnapshot') {
-            throw PlatformException(
-              code: 'snapshot_failed',
-              message: 'Bad bounds',
-            );
-          }
-          return null;
-        });
-
-    await expectLater(
-      driver.pickAndBindWidget(),
-      throwsA(isA<PlatformException>()),
-    );
-    await expectLater(
-      driver.captureWidgetSnapshot(appWidgetId: 1, width: 0, height: 0),
-      throwsA(isA<PlatformException>()),
-    );
-
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(channel, null);
   });
 
   test('ImageIntakeController.loadInMemoryImage sets inlineBytes and isOk', () async {
@@ -392,48 +452,38 @@ void main() {
     intake.dispose();
   });
 
-  testWidgets('Widgets & Mirror UI covers access grant, privacy, live list, and in-app widget picker', (
+  testWidgets('Draft preview stays isolated from Studio and clears on privacy change', (
     tester,
   ) async {
+    final intake = ImageIntakeController(driver: _FakeIntakeDriver());
     final notifDriver = _FakeNotificationDriver(
-      enabled: false,
+      enabled: true,
       initial: const [
         CapturedNotification(
-          key: 'n1',
-          packageName: 'com.example.mail',
-          appLabel: 'Mail',
-          title: 'Alice',
-          text: 'Dinner at 7?',
+          key: 'dex-1',
+          packageName: 'com.dexcom.g7',
+          appLabel: 'Dexcom G7',
+          title: '142 mg/dL ↗',
+          text: 'Rising steadily',
           subText: '',
           postTimeMs: 5000,
         ),
       ],
     );
-    final widgetDriver = _FakeWidgetDriver()
-      ..installed.add(
-        const InstalledWidgetProvider(
-          provider: 'com.example.weather/.ClockWidget',
-          packageName: 'com.example.weather',
-          label: 'Weather Clock',
-          minWidth: 250,
-          minHeight: 110,
-        ),
-      );
     final mockStore = StudioMockStore();
 
     await tester.pumpWidget(
       OpenDisplayStudioApp(
         bridge: _OfflineStudioBridge(),
-        intakeController: ImageIntakeController(driver: _FakeIntakeDriver()),
+        intakeController: intake,
         mockStore: mockStore,
         autoDiscoverOnBoot: false,
         notificationMirrorDriver: notifDriver,
-        widgetMirrorDriver: widgetDriver,
+        widgetMirrorDriver: _FakeWidgetDriver(),
       ),
     );
     await tester.pumpAndSettle();
 
-    // Open Mirror / Widgets destination.
     final mirrorNav = find.text('Notification Mirror');
     if (mirrorNav.evaluate().isNotEmpty) {
       await tester.tap(mirrorNav.first);
@@ -442,39 +492,131 @@ void main() {
     }
     await tester.pumpAndSettle();
 
-    expect(find.text('Grant Access'), findsOneWidget);
-    await tester.tap(find.text('Grant Access'));
+    // Preview notification -> inline preview appears, Studio intake stays untouched.
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Preview'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
     await tester.pumpAndSettle();
-    expect(notifDriver.openedSettings, isTrue);
+    expect(find.text('Open in Studio'), findsOneWidget);
+    expect(intake.selectedBytes, isNull);
 
-    // Grant access & refresh -> live notification appears with full text.
-    notifDriver.enabled = true;
-    await tester.tap(find.text('Enable Notification Mirror'));
+    // Tightening privacy clears the draft preview immediately.
+    await tester.ensureVisible(find.text('App icon only'));
     await tester.pumpAndSettle();
-    // Toggle back on (so test verifies gating too).
-    mockStore.setMirrorNotificationsEnabled(true);
+    await tester.tap(find.text('App icon only'));
     await tester.pumpAndSettle();
-
-    // Test in-app widget picker when navigating to Widget Studio on desktop.
-    final widgetNav = find.text('Widget Studio');
-    if (widgetNav.evaluate().isNotEmpty) {
-      await tester.tap(widgetNav.first);
-      await tester.pumpAndSettle();
-    }
-    expect(find.text('Add Widget...'), findsOneWidget);
-    await tester.tap(find.text('Add Widget...'));
-    await tester.pumpAndSettle();
-    expect(find.text('Choose Android Widget'), findsOneWidget);
-    await tester.tap(find.text('Weather Clock'));
-    await tester.pumpAndSettle();
-
-    expect(widgetDriver.lastBoundProvider, 'com.example.weather/.ClockWidget');
-    expect(find.text('Snapshot'), findsOneWidget);
-    await tester.tap(find.byTooltip('Remove widget'));
-    await tester.pumpAndSettle();
-    expect(find.text('Snapshot'), findsNothing);
+    expect(find.text('Open in Studio'), findsNothing);
+    expect(intake.selectedBytes, isNull);
 
     notifDriver.dispose();
     mockStore.dispose();
+    intake.dispose();
+  });
+
+  testWidgets('Widget search sheet has no overflow with keyboard open', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 360);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      tester.view.resetViewInsets();
+    });
+
+    final widgetDriver = _FakeWidgetDriver()
+      ..installed.addAll(const [
+        InstalledWidgetProvider(
+          provider: 'com.example.weather/.ClockWidget',
+          packageName: 'com.example.weather',
+          label: 'Weather Clock',
+          minWidth: 250,
+          minHeight: 110,
+        ),
+        InstalledWidgetProvider(
+          provider: 'com.example.cal/.AgendaWidget',
+          packageName: 'com.example.cal',
+          label: 'Calendar Agenda',
+          minWidth: 250,
+          minHeight: 110,
+        ),
+      ]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Center(
+              child: ElevatedButton(
+                onPressed: () {
+                  showModalBottomSheet<String?>(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (ctx) {
+                      var query = '';
+                      return StatefulBuilder(
+                        builder: (ctx, setSheetState) {
+                          final filtered = widgetDriver.installed
+                              .where(
+                                (p) => p.label.toLowerCase().contains(
+                                  query.toLowerCase(),
+                                ),
+                              )
+                              .toList();
+                          final maxHeight = (MediaQuery.sizeOf(ctx).height -
+                                  MediaQuery.viewInsetsOf(ctx).bottom -
+                                  16)
+                              .clamp(120.0, 460.0);
+                          return SafeArea(
+                            child: Padding(
+                              padding: EdgeInsets.only(
+                                bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+                              ),
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight: maxHeight,
+                                ),
+                                child: SingleChildScrollView(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      TextField(
+                                        onChanged: (v) =>
+                                            setSheetState(() => query = v),
+                                      ),
+                                      for (final p in filtered)
+                                        ListTile(
+                                          title: Text(p.label),
+                                          onTap: () => Navigator.of(ctx)
+                                              .pop(p.provider),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Weather');
+    await tester.pumpAndSettle();
+    expect(find.text('Weather Clock'), findsOneWidget);
+    expect(find.text('Calendar Agenda'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

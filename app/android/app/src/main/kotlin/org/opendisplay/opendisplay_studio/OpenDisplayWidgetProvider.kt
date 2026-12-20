@@ -34,17 +34,18 @@ class OpenDisplayWidgetProvider : AppWidgetProvider() {
             val state = prefs.getString(QuickSendTileService.KEY_STATE, "idle") ?: "idle"
 
             val views = RemoteViews(context.packageName, R.layout.od_studio_widget)
+            val hasTarget = !targetName.isNullOrBlank()
             views.setTextViewText(
                 R.id.od_widget_tag,
-                if (targetName.isNullOrBlank()) "No active tag selected" else targetName,
+                if (hasTarget) targetName else "No active tag selected",
             )
             views.setTextViewText(
                 R.id.od_widget_status,
-                when (state) {
-                    "uploading" -> "Uploading frame…"
-                    "no_device" -> "Open app to select a display"
-                    "permission_denied" -> "Bluetooth permission required"
-                    else -> "Ready · Tap below to push"
+                when {
+                    !hasTarget || state == "no_device" -> "Open app to select a display"
+                    state == "uploading" -> "Uploading frame…"
+                    state == "permission_denied" -> "Bluetooth permission required"
+                    else -> "Ready · Tap to pick & send"
                 },
             )
 

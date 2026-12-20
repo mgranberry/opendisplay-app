@@ -281,6 +281,11 @@ class MainActivity : FlutterActivity() {
                     "getCapturedNotifications" -> {
                         result.success(NotificationMirrorService.getCaptured())
                     }
+                    "getNotificationAssets" -> {
+                        val key = call.argument<String>("key")
+                            ?: return@setMethodCallHandler result.error("bad_args", "Missing notification key", null)
+                        result.success(NotificationMirrorService.getAssets(key))
+                    }
                     "clearNotifications" -> {
                         NotificationMirrorService.clearCaptured()
                         result.success(true)
@@ -294,10 +299,18 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "listInstalledWidgets" -> {
                         ioExecutor.execute {
-                            val list = widgetMirrorHost.listInstalledWidgets()
-                            mainHandler.post {
-                                if (!isDestroyed && !isFinishing) {
-                                    result.success(list)
+                            try {
+                                val list = widgetMirrorHost.listInstalledWidgets()
+                                mainHandler.post {
+                                    if (!isDestroyed && !isFinishing) {
+                                        result.success(list)
+                                    }
+                                }
+                            } catch (err: Exception) {
+                                mainHandler.post {
+                                    if (!isDestroyed && !isFinishing) {
+                                        result.error("list_failed", err.message ?: "Unable to list widgets", null)
+                                    }
                                 }
                             }
                         }
@@ -317,11 +330,27 @@ class MainActivity : FlutterActivity() {
                         val height = call.argument<Int>("height")
                             ?: return@setMethodCallHandler result.error("bad_args", "Missing height", null)
                         mainHandler.post {
-                            try {
-                                val png = widgetMirrorHost.captureSnapshotPng(appWidgetId, width, height)
-                                result.success(png)
+                            val bitmap = try {
+                                widgetMirrorHost.renderSnapshotBitmap(appWidgetId, width, height)
                             } catch (err: Exception) {
                                 result.error("snapshot_failed", err.message, null)
+                                return@post
+                            }
+                            ioExecutor.execute {
+                                try {
+                                    val png = widgetMirrorHost.encodeAndRecyclePng(bitmap)
+                                    mainHandler.post {
+                                        if (!isDestroyed && !isFinishing) {
+                                            result.success(png)
+                                        }
+                                    }
+                                } catch (err: Exception) {
+                                    mainHandler.post {
+                                        if (!isDestroyed && !isFinishing) {
+                                            result.error("snapshot_failed", err.message, null)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -397,8 +426,15 @@ class MainActivity : FlutterActivity() {
                     startActivityForResult(cfgIntent, REQ_CONFIGURE_WIDGET)
                 }
                 return
-            } catch (_: Exception) {
-                // Fall through and record widget even if OEM configure intent fails.
+            } catch (err: Exception) {
+                // Finding #4: mandatory configuration launch failure must NOT
+                // silently save an unconfigured/unusable widget binding.
+                finishPendingWidgetError(
+                    appWidgetId,
+                    "configure_failed",
+                    err.message ?: "Failed to launch widget configuration",
+                )
+                return
             }
         }
         finishPendingWidgetSuccess(appWidgetId)
@@ -495,22 +531,28 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_PICK_WIDGET || requestCode == REQ_BIND_WIDGET) {
-            val widgetId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pendingWidgetId)
-                ?: pendingWidgetId
-            if (resultCode == Activity.RESULT_OK && widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                maybeConfigureWidget(widgetId)
+            val activeId = pendingWidgetId
+            if (pendingWidgetResult == null || activeId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+                return
+            }
+            val returnedId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, activeId) ?: activeId
+            if (resultCode == Activity.RESULT_OK && returnedId == activeId) {
+                maybeConfigureWidget(activeId)
             } else {
-                cancelPendingWidget(widgetId)
+                cancelPendingWidget(activeId)
             }
             return
         }
         if (requestCode == REQ_CONFIGURE_WIDGET) {
-            val widgetId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pendingWidgetId)
-                ?: pendingWidgetId
-            if (resultCode == Activity.RESULT_OK && widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                finishPendingWidgetSuccess(widgetId)
+            val activeId = pendingWidgetId
+            if (pendingWidgetResult == null || activeId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+                return
+            }
+            val returnedId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, activeId) ?: activeId
+            if (resultCode == Activity.RESULT_OK && returnedId == activeId) {
+                finishPendingWidgetSuccess(activeId)
             } else {
-                cancelPendingWidget(widgetId)
+                cancelPendingWidget(activeId)
             }
             return
         }

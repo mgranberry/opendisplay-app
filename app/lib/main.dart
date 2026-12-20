@@ -226,6 +226,11 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final WidgetMirrorController _widgetMirror;
   Uint8List? _lastMirrorPreviewPng;
   String? _lastMirrorPreviewLabel;
+  String? _lastMirrorPreviewId;
+  int _lastMirrorPreviewWidth = 0;
+  int _lastMirrorPreviewHeight = 0;
+  bool _lastMirrorPreviewIsNotification = false;
+  int _mirrorPreviewGeneration = 0;
 
   StudioDestination _destination = StudioDestination.studio;
   late final TextEditingController _tagsSearchController =
@@ -1111,10 +1116,24 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
+  void _clearMirrorPreview({bool onlyNotification = false}) {
+    if (onlyNotification && !_lastMirrorPreviewIsNotification) return;
+    _mirrorPreviewGeneration++;
+    _lastMirrorPreviewPng = null;
+    _lastMirrorPreviewLabel = null;
+    _lastMirrorPreviewId = null;
+    _lastMirrorPreviewWidth = 0;
+    _lastMirrorPreviewHeight = 0;
+    _lastMirrorPreviewIsNotification = false;
+  }
+
   void _onMirrorChanged() {
-    if (mounted) {
-      setState(() {});
-    }
+    if (!mounted) return;
+    setState(() {
+      if (!_notificationMirror.accessEnabled) {
+        _clearMirrorPreview(onlyNotification: true);
+      }
+    });
   }
 
   ({int width, int height}) _activeMirrorDimensions() {
@@ -1128,25 +1147,36 @@ class _StudioShellPageState extends State<StudioShellPage>
   Future<void> _previewCapturedNotification(
     CapturedNotification notification,
   ) async {
+    final gen = ++_mirrorPreviewGeneration;
     final dims = _activeMirrorDimensions();
+    final filter = _mocks.privacyFilter;
     try {
+      NotificationAssets? assets;
+      if (filter == MirrorPrivacyFilter.full &&
+          (notification.hasVisuals || notification.hasLargeIcon)) {
+        assets = await _notificationMirror.getAssets(notification.key);
+        if (!mounted || gen != _mirrorPreviewGeneration) return;
+      }
       final png = await renderNotificationCardPng(
         notification,
         width: dims.width,
         height: dims.height,
-        privacyFilter: _mocks.privacyFilter,
+        privacyFilter: filter,
+        assets: assets,
       );
-      if (!mounted) return;
+      if (!mounted || gen != _mirrorPreviewGeneration) return;
       setState(() {
         _lastMirrorPreviewPng = png;
         _lastMirrorPreviewLabel = '${notification.appLabel} notification';
+        _lastMirrorPreviewId =
+            'notif-${notification.key.hashCode}-${notification.postTimeMs}';
+        _lastMirrorPreviewWidth = dims.width;
+        _lastMirrorPreviewHeight = dims.height;
+        _lastMirrorPreviewIsNotification = true;
       });
-      await _intake.loadInMemoryImage(
-        png,
-        id: 'notif-${notification.key.hashCode}-${notification.postTimeMs}',
-      );
       _showSnack('Preview updated for ${notification.appLabel}');
     } catch (err) {
+      if (!mounted || gen != _mirrorPreviewGeneration) return;
       _showSnack('Failed to render notification: $err');
     }
   }
@@ -1154,6 +1184,10 @@ class _StudioShellPageState extends State<StudioShellPage>
   Future<void> _pickAndBindAndroidWidget() async {
     final providers = await _widgetMirror.listInstalledWidgets();
     if (!mounted) return;
+    if (providers.isEmpty && _widgetMirror.lastError != null) {
+      _showSnack('Unable to list widgets: ${_widgetMirror.lastError}');
+      return;
+    }
     if (providers.isEmpty) {
       final added = await _widgetMirror.pickAndBindWidget();
       if (added != null) {
@@ -1181,83 +1215,92 @@ class _StudioShellPageState extends State<StudioShellPage>
                             p.packageName.toLowerCase().contains(needle),
                       )
                       .toList(growable: false);
+            final maxHeight = (MediaQuery.sizeOf(ctx).height -
+                    MediaQuery.viewInsetsOf(ctx).bottom -
+                    16)
+                .clamp(120.0, 460.0);
             return SafeArea(
               child: Padding(
                 padding: EdgeInsets.only(
                   bottom: MediaQuery.viewInsetsOf(ctx).bottom,
                 ),
-                child: SizedBox(
-                  height: 460,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-                        child: Row(
-                          children: [
-                            const Expanded(
-                              child: Text(
-                                'Choose Android Widget',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            TextButton(
-                              onPressed: () => Navigator.of(ctx).pop(''),
-                              child: const Text('System picker'),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                        child: TextField(
-                          decoration: const InputDecoration(
-                            hintText: 'Search widgets or apps…',
-                            prefixIcon: Icon(Icons.search, size: 20),
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                          onChanged: (v) => setSheetState(() => query = v),
-                        ),
-                      ),
-                      const Divider(height: 1),
-                      Expanded(
-                        child: filtered.isEmpty
-                            ? const Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: maxHeight),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                          child: Row(
+                            children: [
+                              const Expanded(
                                 child: Text(
-                                  'No matching widgets found',
+                                  'Choose Android Widget',
                                   style: TextStyle(
-                                    color: StudioColors.mutedInk,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
                                   ),
                                 ),
-                              )
-                            : ListView.separated(
-                                itemCount: filtered.length,
-                                separatorBuilder: (_, _) =>
-                                    const Divider(height: 1),
-                                itemBuilder: (_, index) {
-                                  final p = filtered[index];
-                                  return ListTile(
-                                    leading: const Icon(
-                                      Icons.widgets_outlined,
-                                      color: StudioColors.terracotta,
-                                    ),
-                                    title: Text(p.label),
-                                    subtitle: Text(
-                                      '${p.packageName} · ${p.minWidth}×${p.minHeight} dp',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    onTap: () =>
-                                        Navigator.of(ctx).pop(p.provider),
-                                  );
-                                },
                               ),
-                      ),
-                    ],
+                              TextButton(
+                                onPressed: () => Navigator.of(ctx).pop(''),
+                                child: const Text('System picker'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                          child: TextField(
+                            decoration: const InputDecoration(
+                              hintText: 'Search widgets or apps…',
+                              prefixIcon: Icon(Icons.search, size: 20),
+                              isDense: true,
+                              border: OutlineInputBorder(),
+                            ),
+                            onChanged: (v) => setSheetState(() => query = v),
+                          ),
+                        ),
+                        const Divider(height: 1),
+                        if (filtered.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.all(24),
+                            child: Center(
+                              child: Text(
+                                'No matching widgets found',
+                                style: TextStyle(color: StudioColors.mutedInk),
+                              ),
+                            ),
+                          )
+                        else
+                          ListView.separated(
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            itemCount: filtered.length,
+                            separatorBuilder: (_, _) =>
+                                const Divider(height: 1),
+                            itemBuilder: (_, index) {
+                              final p = filtered[index];
+                              return ListTile(
+                                leading: const Icon(
+                                  Icons.widgets_outlined,
+                                  color: StudioColors.terracotta,
+                                ),
+                                title: Text(p.label),
+                                subtitle: Text(
+                                  '${p.packageName} · ${p.minWidth}×${p.minHeight} dp',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                onTap: () =>
+                                    Navigator.of(ctx).pop(p.provider),
+                              );
+                            },
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -1278,12 +1321,14 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   Future<void> _snapshotAndroidWidget(BoundAndroidWidget bound) async {
+    final gen = ++_mirrorPreviewGeneration;
     final dims = _activeMirrorDimensions();
     final png = await _widgetMirror.captureSnapshot(
       appWidgetId: bound.appWidgetId,
       width: dims.width,
       height: dims.height,
     );
+    if (!mounted || gen != _mirrorPreviewGeneration) return;
     if (png == null || png.isEmpty) {
       final reason = _widgetMirror.lastError;
       _showSnack(
@@ -1293,24 +1338,39 @@ class _StudioShellPageState extends State<StudioShellPage>
       );
       return;
     }
-    if (!mounted) return;
     setState(() {
       _lastMirrorPreviewPng = png;
       _lastMirrorPreviewLabel = '${bound.label} snapshot';
+      _lastMirrorPreviewId = 'widget-${bound.appWidgetId}';
+      _lastMirrorPreviewWidth = dims.width;
+      _lastMirrorPreviewHeight = dims.height;
+      _lastMirrorPreviewIsNotification = false;
     });
-    await _intake.loadInMemoryImage(png, id: 'widget-${bound.appWidgetId}');
     _showSnack('Snapshot updated for ${bound.label}');
+  }
+
+  Future<void> _openMirrorPreviewInStudio() async {
+    final png = _lastMirrorPreviewPng;
+    final id = _lastMirrorPreviewId;
+    if (png == null || id == null) return;
+    await _intake.loadInMemoryImage(png, id: id);
+    if (mounted) {
+      setState(() => _destination = StudioDestination.studio);
+    }
   }
 
   Widget _buildInlineMirrorPreviewCard() {
     final png = _lastMirrorPreviewPng;
     if (png == null) return const SizedBox.shrink();
-    final dims = _activeMirrorDimensions();
+    final capW = _lastMirrorPreviewWidth;
+    final capH = _lastMirrorPreviewHeight;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: StudioCardSection(
         title: _lastMirrorPreviewLabel ?? 'Live Preview',
-        subtitle: 'Rendered at ${dims.width}×${dims.height} px',
+        subtitle: capW > 0 && capH > 0
+            ? 'Rendered at $capW×$capH px'
+            : 'Draft preview',
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1326,6 +1386,7 @@ class _StudioShellPageState extends State<StudioShellPage>
                   png,
                   fit: BoxFit.contain,
                   height: 180,
+                  cacheWidth: 600,
                   gaplessPlayback: true,
                 ),
               ),
@@ -1335,9 +1396,7 @@ class _StudioShellPageState extends State<StudioShellPage>
               children: [
                 Expanded(
                   child: FilledButton.icon(
-                    onPressed: () {
-                      setState(() => _destination = StudioDestination.studio);
-                    },
+                    onPressed: () => unawaited(_openMirrorPreviewInStudio()),
                     icon: const Icon(Icons.send_outlined, size: 18),
                     label: const Text('Open in Studio'),
                   ),
@@ -1345,10 +1404,7 @@ class _StudioShellPageState extends State<StudioShellPage>
                 const SizedBox(width: 8),
                 OutlinedButton(
                   onPressed: () {
-                    setState(() {
-                      _lastMirrorPreviewPng = null;
-                      _lastMirrorPreviewLabel = null;
-                    });
+                    setState(() => _clearMirrorPreview());
                   },
                   child: const Text('Clear'),
                 ),
@@ -1380,7 +1436,12 @@ class _StudioShellPageState extends State<StudioShellPage>
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
                 ),
                 value: _mocks.mirrorNotificationsEnabled,
-                onChanged: _mocks.setMirrorNotificationsEnabled,
+                onChanged: (enabled) {
+                  _mocks.setMirrorNotificationsEnabled(enabled);
+                  if (!enabled) {
+                    setState(() => _clearMirrorPreview(onlyNotification: true));
+                  }
+                },
               ),
               const SizedBox(height: 4),
               Row(
@@ -1414,7 +1475,12 @@ class _StudioShellPageState extends State<StudioShellPage>
                       IconButton(
                         tooltip: 'Clear captured notifications',
                         icon: const Icon(Icons.clear_all, size: 18),
-                        onPressed: () => unawaited(_notificationMirror.clear()),
+                        onPressed: () {
+                          setState(
+                            () => _clearMirrorPreview(onlyNotification: true),
+                          );
+                          unawaited(_notificationMirror.clear());
+                        },
                       ),
                   ] else
                     OutlinedButton(
@@ -1441,7 +1507,12 @@ class _StudioShellPageState extends State<StudioShellPage>
                   (value: MirrorPrivacyFilter.icon, label: 'App icon only'),
                 ],
                 selected: _mocks.privacyFilter,
-                onChanged: _mocks.setPrivacyFilter,
+                onChanged: (filter) {
+                  _mocks.setPrivacyFilter(filter);
+                  // Finding #2: invalidate notification draft preview whenever
+                  // privacy policy changes so stale full-content images cannot persist.
+                  setState(() => _clearMirrorPreview(onlyNotification: true));
+                },
               ),
             ],
           ),

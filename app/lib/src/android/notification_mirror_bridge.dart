@@ -8,6 +8,37 @@ import 'package:flutter/services.dart';
 import '../mock/studio_mocks.dart';
 import '../theme/studio_theme.dart';
 
+/// Visual assets fetched on demand for one captured notification key.
+@immutable
+class NotificationAssets {
+  const NotificationAssets({
+    this.remoteViewPng,
+    this.picturePng,
+    this.largeIconPng,
+  });
+
+  /// Rendered `bigContentView` / `contentView` (e.g., Dexcom G7 card with
+  /// reading, warning icon, and BG trend chart).
+  final Uint8List? remoteViewPng;
+
+  /// `Notification.EXTRA_PICTURE` / `EXTRA_PICTURE_ICON` chart or photo.
+  final Uint8List? picturePng;
+
+  /// Large notification icon (e.g., app/warning icon).
+  final Uint8List? largeIconPng;
+
+  bool get isEmpty =>
+      remoteViewPng == null && picturePng == null && largeIconPng == null;
+
+  factory NotificationAssets.fromMap(Map<Object?, Object?> map) {
+    return NotificationAssets(
+      remoteViewPng: map['remoteViewPng'] as Uint8List?,
+      picturePng: map['picturePng'] as Uint8List?,
+      largeIconPng: map['largeIconPng'] as Uint8List?,
+    );
+  }
+}
+
 /// Structured notification captured by Android `NotificationMirrorService`.
 @immutable
 class CapturedNotification {
@@ -19,14 +50,21 @@ class CapturedNotification {
     required this.text,
     required this.subText,
     required this.postTimeMs,
+    this.sender,
     this.category,
     this.isOngoing = false,
     this.hasPicture = false,
+    this.hasRemoteView = false,
+    this.hasLargeIcon = false,
   });
 
   final String key;
   final String packageName;
   final String appLabel;
+
+  /// Verified structured sender (e.g., `MessagingStyle` `Person.name`).
+  /// Never populated from arbitrary `EXTRA_TITLE`.
+  final String? sender;
   final String title;
   final String text;
   final String subText;
@@ -34,12 +72,18 @@ class CapturedNotification {
   final String? category;
   final bool isOngoing;
   final bool hasPicture;
+  final bool hasRemoteView;
+  final bool hasLargeIcon;
+
+  bool get hasVisuals => hasPicture || hasRemoteView;
 
   factory CapturedNotification.fromMap(Map<Object?, Object?> map) {
+    final rawSender = (map['sender'] as String?)?.trim();
     return CapturedNotification(
       key: (map['key'] as String?) ?? '',
       packageName: (map['packageName'] as String?) ?? '',
       appLabel: (map['appLabel'] as String?) ?? 'App',
+      sender: (rawSender == null || rawSender.isEmpty) ? null : rawSender,
       title: (map['title'] as String?) ?? '',
       text: (map['text'] as String?) ?? '',
       subText: (map['subText'] as String?) ?? '',
@@ -47,23 +91,32 @@ class CapturedNotification {
       category: map['category'] as String?,
       isOngoing: (map['isOngoing'] as bool?) ?? false,
       hasPicture: (map['hasPicture'] as bool?) ?? false,
+      hasRemoteView: (map['hasRemoteView'] as bool?) ?? false,
+      hasLargeIcon: (map['hasLargeIcon'] as bool?) ?? false,
     );
   }
 
-  /// Formats headline/body respecting the active [MirrorPrivacyFilter].
-  ({String headline, String body}) applyPrivacy(MirrorPrivacyFilter filter) {
+  /// Formats headline/body and visual-asset permission strictly respecting
+  /// [MirrorPrivacyFilter]. Never leaks arbitrary medical/financial `title`
+  /// strings under `sender` or `icon`.
+  ({String headline, String body, bool allowVisualAssets}) applyPrivacy(
+    MirrorPrivacyFilter filter,
+  ) {
     return switch (filter) {
       MirrorPrivacyFilter.full => (
         headline: title.isNotEmpty ? title : appLabel,
         body: text,
+        allowVisualAssets: true,
       ),
       MirrorPrivacyFilter.sender => (
-        headline: title.isNotEmpty ? title : appLabel,
-        body: 'Message content hidden',
+        headline: sender ?? appLabel,
+        body: sender != null ? 'Message content hidden' : 'Alert received',
+        allowVisualAssets: false,
       ),
       MirrorPrivacyFilter.icon => (
         headline: appLabel,
-        body: 'New notification',
+        body: 'Notification received',
+        allowVisualAssets: false,
       ),
     };
   }
@@ -74,6 +127,7 @@ abstract class NotificationMirrorDriver {
   Future<bool> isAccessEnabled();
   Future<void> openAccessSettings();
   Future<List<CapturedNotification>> getCapturedNotifications();
+  Future<NotificationAssets?> getNotificationAssets(String key);
   Future<void> clearNotifications();
   Stream<List<CapturedNotification>> get notificationEvents;
 }
@@ -137,6 +191,22 @@ class MethodChannelNotificationMirrorDriver
   }
 
   @override
+  Future<NotificationAssets?> getNotificationAssets(String key) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'getNotificationAssets',
+        {'key': key},
+      );
+      if (raw == null) return null;
+      return NotificationAssets.fromMap(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
   Future<void> clearNotifications() async {
     try {
       await _methodChannel.invokeMethod<bool>('clearNotifications');
@@ -167,6 +237,7 @@ class NotificationMirrorController extends ChangeNotifier {
   StreamSubscription<List<CapturedNotification>>? _sub;
   bool _accessEnabled = false;
   bool _disposed = false;
+  int _generation = 0;
   List<CapturedNotification> _notifications = const [];
 
   bool get accessEnabled => _accessEnabled;
@@ -186,6 +257,7 @@ class NotificationMirrorController extends ChangeNotifier {
       _sub = driver.notificationEvents.listen(
         (items) {
           if (_disposed) return;
+          _generation++;
           _notifications = items;
           _safeNotify();
         },
@@ -197,12 +269,13 @@ class NotificationMirrorController extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
+    final gen = ++_generation;
     final enabled = await driver.isAccessEnabled();
-    if (_disposed) return;
+    if (_disposed || gen != _generation) return;
     _accessEnabled = enabled;
     if (enabled) {
       final items = await driver.getCapturedNotifications();
-      if (_disposed) return;
+      if (_disposed || gen != _generation) return;
       _notifications = items;
     } else {
       _notifications = const [];
@@ -210,11 +283,17 @@ class NotificationMirrorController extends ChangeNotifier {
     _safeNotify();
   }
 
+  Future<NotificationAssets?> getAssets(String key) async {
+    if (_disposed) return null;
+    return driver.getNotificationAssets(key);
+  }
+
   Future<void> openAccessSettings() async {
     await driver.openAccessSettings();
   }
 
   Future<void> clear() async {
+    _generation++;
     await driver.clearNotifications();
     if (_disposed) return;
     _notifications = const [];
@@ -230,19 +309,64 @@ class NotificationMirrorController extends ChangeNotifier {
   }
 }
 
+Future<ui.Image?> _decodePng(Uint8List? bytes) async {
+  if (bytes == null || bytes.isEmpty) return null;
+  ui.Codec? codec;
+  try {
+    codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    return frame.image;
+  } catch (_) {
+    return null;
+  } finally {
+    codec?.dispose();
+  }
+}
+
+void _drawContain(Canvas canvas, ui.Image image, Rect dst) {
+  final srcW = image.width.toDouble();
+  final srcH = image.height.toDouble();
+  if (srcW <= 0 || srcH <= 0 || dst.width <= 0 || dst.height <= 0) return;
+  final scale = (dst.width / srcW).clamp(0.0, double.infinity);
+  final scaleH = (dst.height / srcH).clamp(0.0, double.infinity);
+  final fit = scale < scaleH ? scale : scaleH;
+  final drawW = srcW * fit;
+  final drawH = srcH * fit;
+  final left = dst.left + (dst.width - drawW) / 2.0;
+  final top = dst.top + (dst.height - drawH) / 2.0;
+  canvas.drawImageRect(
+    image,
+    Rect.fromLTWH(0, 0, srcW, srcH),
+    Rect.fromLTWH(left, top, drawW, drawH),
+    Paint()..filterQuality = FilterQuality.high,
+  );
+}
+
 /// Renders a high-contrast e-paper notification card at exact pixel dimensions
 /// and returns PNG bytes ready for OpenDisplay's Rust dithering pipeline.
+///
+/// - Under [MirrorPrivacyFilter.full], if [assets] contains a captured
+///   `remoteViewPng` (such as Dexcom G7's custom reading + warning icon + BG
+///   history graph), it is fitted directly onto the white e-paper canvas.
+/// - Otherwise, if [assets] contains `picturePng` (`BigPictureStyle`), the
+///   header, metric/headline, and embedded chart image are composed together.
+/// - Under `sender` or `icon` privacy modes, NO visual assets and NO arbitrary
+///   `title` text are rendered.
 Future<Uint8List> renderNotificationCardPng(
   CapturedNotification notification, {
   required int width,
   required int height,
   required MirrorPrivacyFilter privacyFilter,
+  NotificationAssets? assets,
 }) async {
   final w = width.clamp(64, 1600);
   final h = height.clamp(64, 1600);
   final formatted = notification.applyPrivacy(privacyFilter);
   final recorder = ui.PictureRecorder();
-  final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  final canvas = Canvas(
+    recorder,
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+  );
 
   // Crisp paper background.
   canvas.drawRect(
@@ -250,92 +374,152 @@ Future<Uint8List> renderNotificationCardPng(
     Paint()..color = const Color(0xFFFFFFFF),
   );
 
-  final pad = (w * 0.05).clamp(8.0, 28.0);
-  final headerHeight = (h * 0.18).clamp(24.0, 56.0);
+  ui.Image? remoteViewImage;
+  ui.Image? pictureImage;
+  ui.Image? iconImage;
+  TextPainter? appPainter;
+  TextPainter? titlePainter;
+  TextPainter? bodyPainter;
 
-  // Accent header strip.
-  canvas.drawRect(
-    Rect.fromLTWH(0, 0, w.toDouble(), headerHeight),
-    Paint()..color = const Color(0xFF000000),
-  );
-
-  final appPainter = TextPainter(
-    text: TextSpan(
-      text: notification.appLabel.toUpperCase(),
-      style: TextStyle(
-        color: const Color(0xFFFFFFFF),
-        fontSize: (headerHeight * 0.44).clamp(11.0, 22.0),
-        fontWeight: FontWeight.w700,
-        letterSpacing: 1.0,
-      ),
-    ),
-    maxLines: 1,
-    ellipsis: '…',
-    textDirection: TextDirection.ltr,
-  )..layout(maxWidth: w - pad * 2);
-  appPainter.paint(
-    canvas,
-    Offset(pad, (headerHeight - appPainter.height) / 2),
-  );
-
-  // Headline.
-  var cursorY = headerHeight + pad * 0.8;
-  final titleFontSize = (h * 0.13).clamp(14.0, 38.0);
-  final titlePainter = TextPainter(
-    text: TextSpan(
-      text: formatted.headline,
-      style: TextStyle(
-        color: const Color(0xFF000000),
-        fontSize: titleFontSize,
-        fontWeight: FontWeight.w800,
-        height: 1.15,
-      ),
-    ),
-    maxLines: 2,
-    ellipsis: '…',
-    textDirection: TextDirection.ltr,
-  )..layout(maxWidth: w - pad * 2);
-  titlePainter.paint(canvas, Offset(pad, cursorY));
-  cursorY += titlePainter.height + pad * 0.5;
-
-  // Accent divider bar (dithers cleanly as solid dark or crimson on BWR).
-  canvas.drawRect(
-    Rect.fromLTWH(pad, cursorY, (w - pad * 2) * 0.35, 3.0),
-    Paint()..color = StudioColors.terracotta,
-  );
-  cursorY += 3.0 + pad * 0.6;
-
-  // Body text.
-  if (formatted.body.isNotEmpty && cursorY < h - pad) {
-    final bodyFontSize = (h * 0.09).clamp(11.0, 24.0);
-    final bodyPainter = TextPainter(
-      text: TextSpan(
-        text: formatted.body,
-        style: TextStyle(
-          color: const Color(0xFF1A1A1A),
-          fontSize: bodyFontSize,
-          fontWeight: FontWeight.w500,
-          height: 1.3,
-        ),
-      ),
-      maxLines: ((h - cursorY - pad) / (bodyFontSize * 1.3)).floor().clamp(1, 8),
-      ellipsis: '…',
-      textDirection: TextDirection.ltr,
-    )..layout(maxWidth: w - pad * 2);
-    bodyPainter.paint(canvas, Offset(pad, cursorY));
-  }
-
-  final picture = recorder.endRecording();
-  ui.Image? image;
+  ui.Picture? recorded;
+  ui.Image? renderedImage;
   try {
-    image = await picture.toImage(w, h);
-    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    if (formatted.allowVisualAssets && assets != null) {
+      remoteViewImage = await _decodePng(assets.remoteViewPng);
+      if (remoteViewImage == null) {
+        pictureImage = await _decodePng(assets.picturePng);
+        iconImage = await _decodePng(assets.largeIconPng);
+      }
+    }
+
+    if (remoteViewImage != null) {
+      // Exact custom notification layout (e.g., Dexcom G7: header, red
+      // warning icon, "--- mg/dL", and BG trend chart).
+      final margin = (w * 0.02).clamp(4.0, 12.0);
+      _drawContain(
+        canvas,
+        remoteViewImage,
+        Rect.fromLTWH(margin, margin, w - margin * 2, h - margin * 2),
+      );
+    } else {
+      final pad = (w * 0.05).clamp(8.0, 28.0);
+      final headerHeight = (h * 0.16).clamp(24.0, 52.0);
+
+      // Accent header strip.
+      canvas.drawRect(
+        Rect.fromLTWH(0, 0, w.toDouble(), headerHeight),
+        Paint()..color = const Color(0xFF000000),
+      );
+
+      var headerTextLeft = pad;
+      if (iconImage != null) {
+        final iconSize = (headerHeight - 8.0).clamp(16.0, 40.0);
+        _drawContain(
+          canvas,
+          iconImage,
+          Rect.fromLTWH(
+            pad,
+            (headerHeight - iconSize) / 2,
+            iconSize,
+            iconSize,
+          ),
+        );
+        headerTextLeft += iconSize + 8.0;
+      }
+
+      appPainter = TextPainter(
+        text: TextSpan(
+          text: notification.appLabel.toUpperCase(),
+          style: TextStyle(
+            color: const Color(0xFFFFFFFF),
+            fontSize: (headerHeight * 0.44).clamp(11.0, 22.0),
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.0,
+          ),
+        ),
+        maxLines: 1,
+        ellipsis: '…',
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: (w - headerTextLeft - pad).clamp(1.0, w.toDouble()));
+      appPainter.paint(
+        canvas,
+        Offset(headerTextLeft, (headerHeight - appPainter.height) / 2),
+      );
+
+      // Headline / reading.
+      var cursorY = headerHeight + pad * 0.6;
+      final titleFontSize = pictureImage != null
+          ? (h * 0.11).clamp(14.0, 32.0)
+          : (h * 0.13).clamp(14.0, 38.0);
+      titlePainter = TextPainter(
+        text: TextSpan(
+          text: formatted.headline,
+          style: TextStyle(
+            color: const Color(0xFF000000),
+            fontSize: titleFontSize,
+            fontWeight: FontWeight.w800,
+            height: 1.12,
+          ),
+        ),
+        maxLines: pictureImage != null ? 1 : 2,
+        ellipsis: '…',
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: w - pad * 2);
+      titlePainter.paint(canvas, Offset(pad, cursorY));
+      cursorY += titlePainter.height + pad * 0.4;
+
+      // Accent divider bar.
+      canvas.drawRect(
+        Rect.fromLTWH(pad, cursorY, (w - pad * 2) * 0.35, 3.0),
+        Paint()..color = StudioColors.terracotta,
+      );
+      cursorY += 3.0 + pad * 0.45;
+
+      // Embedded chart / picture fills remaining height when present.
+      if (pictureImage != null && cursorY < h - pad) {
+        _drawContain(
+          canvas,
+          pictureImage,
+          Rect.fromLTWH(pad, cursorY, w - pad * 2, h - cursorY - pad),
+        );
+      } else if (formatted.body.isNotEmpty && cursorY < h - pad) {
+        final bodyFontSize = (h * 0.09).clamp(11.0, 24.0);
+        bodyPainter = TextPainter(
+          text: TextSpan(
+            text: formatted.body,
+            style: TextStyle(
+              color: const Color(0xFF1A1A1A),
+              fontSize: bodyFontSize,
+              fontWeight: FontWeight.w500,
+              height: 1.3,
+            ),
+          ),
+          maxLines: ((h - cursorY - pad) / (bodyFontSize * 1.3)).floor().clamp(
+            1,
+            8,
+          ),
+          ellipsis: '…',
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: w - pad * 2);
+        bodyPainter.paint(canvas, Offset(pad, cursorY));
+      }
+    }
+
+    recorded = recorder.endRecording();
+    renderedImage = await recorded.toImage(w, h);
+    final bytes = await renderedImage.toByteData(format: ui.ImageByteFormat.png);
     if (bytes == null) {
       throw StateError('Failed to encode notification card PNG');
     }
     return bytes.buffer.asUint8List();
   } finally {
-    image?.dispose();
-    picture.dispose();
+    appPainter?.dispose();
+    titlePainter?.dispose();
+    bodyPainter?.dispose();
+    remoteViewImage?.dispose();
+    pictureImage?.dispose();
+    iconImage?.dispose();
+    renderedImage?.dispose();
+    recorded?.dispose();
   }
 }
