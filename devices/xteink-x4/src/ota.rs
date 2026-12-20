@@ -2,11 +2,15 @@
 
 use esp_bootloader_esp_idf::ota::OtaImageState;
 use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
-use esp_bootloader_esp_idf::partitions::{Error as PartitionError, PARTITION_TABLE_MAX_LEN};
+use esp_bootloader_esp_idf::partitions::{
+    read_partition_table, AppPartitionSubType, DataPartitionSubType, PartitionType,
+    PARTITION_TABLE_MAX_LEN,
+};
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
 use od_device::ota::{
-    confirm_ota_with_retries, OtaConfirmOutcome, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
+    classify_ota_partition_layout, confirm_partitioned_ota_with_retries, OtaConfirmOutcome,
+    OtaPartitionLayout, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
@@ -14,31 +18,58 @@ const SECTOR_SIZE: u32 = 4096;
 /// Write-staging buffer (256 B = 64 words, always 4-byte aligned for ROM flash writes).
 const STAGE_LEN: usize = 256;
 
-/// Mark the currently booted OTA partition as valid (cancels automatic rollback),
-/// retrying transient flash errors up to [`OTA_CONFIRM_MAX_ATTEMPTS`] times and
-/// distinguishing confirmed, already-valid, factory-only, and failed outcomes.
-pub fn mark_ota_valid() -> OtaConfirmOutcome {
-    confirm_ota_with_retries(OTA_CONFIRM_MAX_ATTEMPTS, || {
-        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-        let Ok(mut flash) = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()) else {
-            return OtaConfirmOutcome::Failed;
-        };
-        let mut updater = match OtaUpdater::new(&mut flash, &mut pt_buf) {
-            Ok(updater) => updater,
-            Err(PartitionError::Invalid) => return OtaConfirmOutcome::FactoryOnly,
-            Err(_) => return OtaConfirmOutcome::Failed,
-        };
-        match updater.current_ota_state() {
-            Ok(OtaImageState::PendingVerify) => {
-                match updater.set_current_ota_state(OtaImageState::Valid) {
-                    Ok(()) => OtaConfirmOutcome::Confirmed,
-                    Err(_) => OtaConfirmOutcome::Failed,
-                }
+fn inspect_partition_layout() -> Result<OtaPartitionLayout, ()> {
+    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()).map_err(|_| ())?;
+    // Validate partition table magic + MD5 checksum before classifying the OTA layout,
+    // so a corrupted table read returns Err(()) (retryable Failed) rather than FactoryOnly.
+    let pt = read_partition_table(&mut flash, &mut pt_buf).map_err(|_| ())?;
+    let mut has_ota_data = false;
+    let mut ota_app_count = 0usize;
+    for part in pt.iter() {
+        match part.partition_type() {
+            PartitionType::App(sub)
+                if (AppPartitionSubType::Ota0 as u8..=AppPartitionSubType::Ota15 as u8)
+                    .contains(&(sub as u8)) =>
+            {
+                ota_app_count += 1
             }
-            Ok(OtaImageState::Valid) => OtaConfirmOutcome::AlreadyValid,
-            Ok(_) | Err(_) => OtaConfirmOutcome::Failed,
+            PartitionType::Data(DataPartitionSubType::Ota) => has_ota_data = true,
+            _ => {}
         }
-    })
+    }
+    Ok(classify_ota_partition_layout(has_ota_data, ota_app_count))
+}
+
+fn confirm_dual_slot_once() -> OtaConfirmOutcome {
+    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let Ok(mut flash) = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()) else {
+        return OtaConfirmOutcome::Failed;
+    };
+    let Ok(mut updater) = OtaUpdater::new(&mut flash, &mut pt_buf) else {
+        return OtaConfirmOutcome::Failed;
+    };
+    match updater.current_ota_state() {
+        Ok(OtaImageState::PendingVerify) => {
+            match updater.set_current_ota_state(OtaImageState::Valid) {
+                Ok(()) => OtaConfirmOutcome::Confirmed,
+                Err(_) => OtaConfirmOutcome::Failed,
+            }
+        }
+        Ok(OtaImageState::Valid) => OtaConfirmOutcome::AlreadyValid,
+        Ok(_) | Err(_) => OtaConfirmOutcome::Failed,
+    }
+}
+
+/// Mark the currently booted OTA partition as valid (cancels automatic rollback),
+/// retrying transient flash or table-checksum errors up to [`OTA_CONFIRM_MAX_ATTEMPTS`]
+/// times and distinguishing confirmed, already-valid, factory-only, and failed outcomes.
+pub fn mark_ota_valid() -> OtaConfirmOutcome {
+    confirm_partitioned_ota_with_retries(
+        OTA_CONFIRM_MAX_ATTEMPTS,
+        inspect_partition_layout,
+        confirm_dual_slot_once,
+    )
 }
 
 /// Unified BLE OTA sink for ESP32-C3 (`ota_0` / `ota_1` dual-slot with rollback).

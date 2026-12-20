@@ -43,6 +43,49 @@ impl OtaConfirmOutcome {
     }
 }
 
+/// Classification of a successfully parsed and checksum-verified partition table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtaPartitionLayout {
+    /// Valid table with no OTA data partition and no OTA app slots.
+    FactoryOnly,
+    /// Valid dual-slot (or multi-slot) OTA layout with an OTA data partition.
+    DualSlot,
+    /// Incomplete or inconsistent OTA layout (e.g. OTA data without >=2 slots,
+    /// or OTA slots without an OTA data partition).
+    Malformed,
+}
+
+/// Classify a verified partition table's OTA layout from its partition counts.
+pub const fn classify_ota_partition_layout(
+    has_ota_data: bool,
+    ota_app_count: usize,
+) -> OtaPartitionLayout {
+    if !has_ota_data && ota_app_count == 0 {
+        OtaPartitionLayout::FactoryOnly
+    } else if has_ota_data && ota_app_count >= 2 {
+        OtaPartitionLayout::DualSlot
+    } else {
+        OtaPartitionLayout::Malformed
+    }
+}
+
+/// Confirm OTA rollback state across a partitioned flash layout with bounded retries.
+///
+/// Only a validly parsed [`OtaPartitionLayout::FactoryOnly`] table settles as
+/// [`OtaConfirmOutcome::FactoryOnly`]; table parse/checksum errors (`Err`) and
+/// [`OtaPartitionLayout::Malformed`] layouts fail and remain retryable.
+pub fn confirm_partitioned_ota_with_retries(
+    max_attempts: u8,
+    mut inspect_table: impl FnMut() -> Result<OtaPartitionLayout, ()>,
+    mut confirm_dual_slot: impl FnMut() -> OtaConfirmOutcome,
+) -> OtaConfirmOutcome {
+    confirm_ota_with_retries(max_attempts, || match inspect_table() {
+        Ok(OtaPartitionLayout::FactoryOnly) => OtaConfirmOutcome::FactoryOnly,
+        Ok(OtaPartitionLayout::DualSlot) => confirm_dual_slot(),
+        Ok(OtaPartitionLayout::Malformed) | Err(()) => OtaConfirmOutcome::Failed,
+    })
+}
+
 /// Default bounded retry count for transient flash errors during OTA boot confirmation.
 pub const OTA_CONFIRM_MAX_ATTEMPTS: u8 = 3;
 
@@ -814,5 +857,86 @@ mod tests {
         ));
         assert_eq!(out, OtaConfirmOutcome::AlreadyValid);
         assert_eq!(async_calls, 2);
+    }
+
+    #[test]
+    fn partitioned_ota_confirmation_distinguishes_factory_only_from_corrupt_or_malformed_tables() {
+        // 1. Valid factory-only table settles immediately without calling confirm_dual_slot.
+        let mut inspect_calls = 0u8;
+        let mut confirm_calls = 0u8;
+        let out = confirm_partitioned_ota_with_retries(
+            OTA_CONFIRM_MAX_ATTEMPTS,
+            || {
+                inspect_calls += 1;
+                Ok(classify_ota_partition_layout(false, 0))
+            },
+            || {
+                confirm_calls += 1;
+                OtaConfirmOutcome::Confirmed
+            },
+        );
+        assert_eq!(out, OtaConfirmOutcome::FactoryOnly);
+        assert!(out.is_settled());
+        assert_eq!(inspect_calls, 1);
+        assert_eq!(confirm_calls, 0);
+
+        // 2. Transient invalid checksum (Err) followed by valid pending dual-slot table
+        //    retries and confirms the image.
+        let mut inspect_calls = 0u8;
+        let mut confirm_calls = 0u8;
+        let out = confirm_partitioned_ota_with_retries(
+            OTA_CONFIRM_MAX_ATTEMPTS,
+            || {
+                inspect_calls += 1;
+                if inspect_calls == 1 {
+                    Err(())
+                } else {
+                    Ok(classify_ota_partition_layout(true, 2))
+                }
+            },
+            || {
+                confirm_calls += 1;
+                OtaConfirmOutcome::Confirmed
+            },
+        );
+        assert_eq!(out, OtaConfirmOutcome::Confirmed);
+        assert!(out.is_settled());
+        assert_eq!(inspect_calls, 2);
+        assert_eq!(confirm_calls, 1);
+
+        // 3. Persistent invalid table checksum exhausts retries and remains unsettled (retryable).
+        let mut inspect_calls = 0u8;
+        let out = confirm_partitioned_ota_with_retries(
+            OTA_CONFIRM_MAX_ATTEMPTS,
+            || {
+                inspect_calls += 1;
+                Err(())
+            },
+            || OtaConfirmOutcome::Confirmed,
+        );
+        assert_eq!(out, OtaConfirmOutcome::Failed);
+        assert!(!out.is_settled());
+        assert_eq!(inspect_calls, OTA_CONFIRM_MAX_ATTEMPTS);
+
+        // 4. Incomplete / malformed OTA layouts (1 slot with OTA data, or slots without OTA data)
+        //    are treated as failures and never misclassified as FactoryOnly.
+        for (has_ota_data, ota_app_count) in [(true, 0), (true, 1), (false, 1), (false, 2)] {
+            assert_eq!(
+                classify_ota_partition_layout(has_ota_data, ota_app_count),
+                OtaPartitionLayout::Malformed
+            );
+            let mut calls = 0u8;
+            let out = confirm_partitioned_ota_with_retries(
+                OTA_CONFIRM_MAX_ATTEMPTS,
+                || {
+                    calls += 1;
+                    Ok(classify_ota_partition_layout(has_ota_data, ota_app_count))
+                },
+                || OtaConfirmOutcome::Confirmed,
+            );
+            assert_eq!(out, OtaConfirmOutcome::Failed);
+            assert!(!out.is_settled());
+            assert_eq!(calls, OTA_CONFIRM_MAX_ATTEMPTS);
+        }
     }
 }
