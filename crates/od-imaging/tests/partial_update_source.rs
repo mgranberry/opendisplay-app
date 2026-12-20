@@ -5,8 +5,8 @@
 
 use od_imaging::{
     diff_scanline_sources, ColorScheme, DisplayRect, FrameLayout, Framebuffer,
-    PatchedScanlineSource, RegionScope, ScanlinePacker, ScanlinePlan, ScanlineRequest,
-    ScanlineShape, ScanlineSource, UpdatePlanError, UpdateSourceError,
+    PatchedScanlineSource, RegionScope, ReplayDrawTargetSource, ScanlinePacker, ScanlinePlan,
+    ScanlineRequest, ScanlineShape, ScanlineSource, UpdatePlanError, UpdateSourceError,
 };
 
 const W: u16 = 24;
@@ -372,4 +372,209 @@ fn diff_detects_unchanged_opposite_edges_and_preserves_bounds_on_hint_overflow()
     let bounds = diff.bounds.unwrap();
     assert!(bounds.x == 0);
     assert!(bounds.x_end() > 16);
+}
+
+#[test]
+fn replay_draw_target_matches_framebuffer_oracle_on_odd_width_and_rotated_layout() {
+    use embedded_graphics_core::{
+        geometry::{Point, Size},
+        pixelcolor::BinaryColor,
+        prelude::DrawTarget,
+        primitives::Rectangle,
+        Pixel,
+    };
+
+    const ODD_W: u16 = 13;
+    const ODD_H: u16 = 5;
+    let layout = FrameLayout {
+        frame_scan: 0b0110, // mirror X + mirror Y
+        ..FrameLayout::default()
+    };
+    let map_color = |c: BinaryColor| -> Result<u8, ()> {
+        Ok(match c {
+            BinaryColor::Off => 0,
+            BinaryColor::On => 1,
+        })
+    };
+
+    // Deterministic draw sequence exercising clear, out-of-bounds clipping,
+    // fill_contiguous across stripe boundaries, and draw order overwrite.
+    fn draw_scene<T: DrawTarget<Color = BinaryColor, Error = ()>>(
+        target: &mut T,
+    ) -> Result<(), ()> {
+        target.clear(BinaryColor::Off)?;
+        let area = Rectangle::new(Point::new(2, 1), Size::new(9, 3));
+        let pattern = (0..27u32).map(|i| {
+            if i % 2 == 0 {
+                BinaryColor::On
+            } else {
+                BinaryColor::Off
+            }
+        });
+        target.fill_contiguous(&area, pattern)?;
+        // Out-of-bounds pixel must clip cleanly without error.
+        target.draw_iter([
+            Pixel(Point::new(-1, 2), BinaryColor::On),
+            Pixel(Point::new(ODD_W as i32, 0), BinaryColor::On),
+            // Overwrite one pixel drawn by fill_contiguous (draw order check).
+            Pixel(Point::new(2, 1), BinaryColor::Off),
+        ])?;
+        Ok(())
+    }
+
+    // Framebuffer oracle packed with the same layout.
+    let fb_row_bytes = usize::from(ODD_W).div_ceil(8);
+    let mut fb_bytes = vec![0u8; fb_row_bytes * usize::from(ODD_H)];
+    let mut oracle = vec![0u8; fb_bytes.len()];
+    {
+        let mut fb = Framebuffer::new(&mut fb_bytes, ODD_W, ODD_H, ColorScheme::Mono1Bpp).unwrap();
+        let mut target = fb.draw_target_with(|c: BinaryColor| match c {
+            BinaryColor::Off => 0,
+            BinaryColor::On => 1,
+        });
+        let mut adapter = ErrorMapTarget(&mut target);
+        draw_scene(&mut adapter).unwrap();
+        let written = fb.pack_layout(layout, &mut oracle).unwrap();
+        assert_eq!(written, oracle.len());
+    }
+
+    struct ErrorMapTarget<'a, T>(&'a mut T);
+    impl<
+            T: DrawTarget<Color = BinaryColor> + embedded_graphics_core::geometry::OriginDimensions,
+        > embedded_graphics_core::geometry::OriginDimensions for ErrorMapTarget<'_, T>
+    {
+        fn size(&self) -> Size {
+            self.0.size()
+        }
+    }
+    impl<
+            T: DrawTarget<Color = BinaryColor> + embedded_graphics_core::geometry::OriginDimensions,
+        > DrawTarget for ErrorMapTarget<'_, T>
+    {
+        type Color = BinaryColor;
+        type Error = ();
+        fn draw_iter<I>(&mut self, pixels: I) -> Result<(), ()>
+        where
+            I: IntoIterator<Item = Pixel<BinaryColor>>,
+        {
+            self.0.draw_iter(pixels).map_err(|_| ())
+        }
+    }
+
+    for shape in [
+        ScanlineShape {
+            byte_columns: 1,
+            rows: 1,
+        },
+        ScanlineShape {
+            byte_columns: 2,
+            rows: 1,
+        },
+        ScanlineShape {
+            byte_columns: 2,
+            rows: 5,
+        },
+    ] {
+        let mut packer = ScanlinePacker::new(ODD_W, ODD_H, ColorScheme::Mono1Bpp, layout).unwrap();
+        let mut source = ReplayDrawTargetSource::new(0, map_color, |target| draw_scene(target));
+        let mut pixels = [0u8; 16 * 5];
+        let mut out = vec![0u8; oracle.len()];
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let n = packer
+                .write_next(&mut source, shape, &mut pixels, &mut out[cursor..])
+                .unwrap();
+            assert!(n > 0);
+            cursor += n;
+        }
+        assert_eq!(out, oracle, "replay mismatch for shape {shape:?}");
+        assert!(source.replay_count() > 0);
+    }
+}
+
+#[test]
+fn diff_on_odd_width_rotated_layout_excludes_padding() {
+    const ODD_W: u16 = 13;
+    const ODD_H: u16 = 5;
+    let layout = FrameLayout {
+        frame_scan: 0b0110, // mirror X + mirror Y
+        ..FrameLayout::default()
+    };
+    let packer = ScanlinePacker::new(ODD_W, ODD_H, ColorScheme::Mono1Bpp, layout).unwrap();
+    let plan = packer.plan();
+
+    struct SingleDot {
+        dot: Option<(u16, u16)>,
+    }
+    impl ScanlineSource for SingleDot {
+        type Error = ();
+        fn render_block(
+            &mut self,
+            plan: &ScanlinePlan,
+            request: ScanlineRequest,
+            pixels: &mut [u8],
+        ) -> Result<(), ()> {
+            for (offset, dst) in pixels[..request.pixel_count()].iter_mut().enumerate() {
+                if let Some((x, y)) = request.source_pixel(plan, offset) {
+                    *dst = u8::from(self.dot == Some((x as u16, y as u16)));
+                } else {
+                    // Deliberately poison padding slots differently across sources.
+                    *dst = if self.dot.is_some() { 1 } else { 0 };
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut before = SingleDot { dot: None };
+    let mut after = SingleDot { dot: None };
+    let mut bp = [0u8; 16];
+    let mut ap = [0u8; 16];
+    let mut hints = [DisplayRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; 4];
+    let shape = ScanlineShape {
+        byte_columns: 1,
+        rows: 1,
+    };
+
+    // Padding poison alone must report Unchanged.
+    let same = diff_scanline_sources(
+        &plan,
+        shape,
+        &mut before,
+        &mut after,
+        &mut bp,
+        &mut ap,
+        &mut hints,
+    )
+    .unwrap();
+    assert!(same.is_unchanged());
+
+    // Single changed pixel at (12, 4) reports exact 1x1 bounds.
+    after.dot = Some((12, 4));
+    let diff = diff_scanline_sources(
+        &plan,
+        shape,
+        &mut before,
+        &mut after,
+        &mut bp,
+        &mut ap,
+        &mut hints,
+    )
+    .unwrap();
+    assert_eq!(
+        diff.bounds,
+        Some(DisplayRect {
+            x: 12,
+            y: 4,
+            w: 1,
+            h: 1
+        })
+    );
+    assert_eq!(diff.detail_len, 1);
+    assert!(!diff.overflowed);
 }

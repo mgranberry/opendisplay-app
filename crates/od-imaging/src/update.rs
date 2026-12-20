@@ -4,6 +4,16 @@
 //! Keeps region normalization, prior-pixel fallback, and diff comparison
 //! separate from transport encoding and photo dithering dependencies.
 
+use core::marker::PhantomData;
+
+use embedded_graphics_core::{
+    geometry::{OriginDimensions, Size},
+    pixelcolor::PixelColor,
+    prelude::{DrawTarget, Point, PointsIter},
+    primitives::Rectangle,
+    Pixel,
+};
+
 use crate::scanline::{ScanlinePlan, ScanlineRequest, ScanlineShape, ScanlineSource};
 
 /// An axis-aligned rectangle in logical display coordinates.
@@ -483,4 +493,180 @@ where
         detail_len,
         overflowed,
     })
+}
+
+/// Clipped `embedded-graphics` [`DrawTarget`] backed by a single pull-request
+/// pixel buffer while reporting full-display dimensions.
+///
+/// Replaying a deterministic draw function against `ClippedStripeTarget`
+/// preserves full-display coordinates, draw order, clipping, and
+/// `fill_contiguous` iterator consumption without allocating a framebuffer.
+pub struct ClippedStripeTarget<'a, 'b, C, M, E> {
+    plan: &'a ScanlinePlan,
+    request: ScanlineRequest,
+    pixels: &'b mut [u8],
+    count: usize,
+    color_to_index: &'a M,
+    _marker: PhantomData<(C, E)>,
+}
+
+impl<'a, 'b, C, M, E> ClippedStripeTarget<'a, 'b, C, M, E>
+where
+    C: PixelColor,
+    M: Fn(C) -> Result<u8, E>,
+{
+    fn new(
+        plan: &'a ScanlinePlan,
+        request: ScanlineRequest,
+        pixels: &'b mut [u8],
+        color_to_index: &'a M,
+    ) -> Self {
+        let count = request.pixel_count().min(pixels.len());
+        Self {
+            plan,
+            request,
+            pixels,
+            count,
+            color_to_index,
+            _marker: PhantomData,
+        }
+    }
+
+    fn write_matching_pixel(&mut self, point: Point, color: C) -> Result<(), E> {
+        let (Ok(px), Ok(py)) = (u16::try_from(point.x), u16::try_from(point.y)) else {
+            return Ok(());
+        };
+        if px >= self.plan.width() || py >= self.plan.height() {
+            return Ok(());
+        }
+        let target_x = usize::from(px);
+        let target_y = usize::from(py);
+        let mut mapped: Option<u8> = None;
+        for offset in 0..self.count {
+            let Some((x, y)) = self.request.source_pixel(self.plan, offset) else {
+                continue;
+            };
+            if x == target_x && y == target_y {
+                let index = match mapped {
+                    Some(v) => v,
+                    None => {
+                        let v = (self.color_to_index)(color)?;
+                        mapped = Some(v);
+                        v
+                    }
+                };
+                self.pixels[offset] = index;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<C, M, E> OriginDimensions for ClippedStripeTarget<'_, '_, C, M, E>
+where
+    C: PixelColor,
+    M: Fn(C) -> Result<u8, E>,
+{
+    fn size(&self) -> Size {
+        Size::new(u32::from(self.plan.width()), u32::from(self.plan.height()))
+    }
+}
+
+impl<C, M, E> DrawTarget for ClippedStripeTarget<'_, '_, C, M, E>
+where
+    C: PixelColor,
+    M: Fn(C) -> Result<u8, E>,
+{
+    type Color = C;
+    type Error = E;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        for Pixel(point, color) in pixels {
+            self.write_matching_pixel(point, color)?;
+        }
+        Ok(())
+    }
+
+    fn fill_contiguous<I>(&mut self, area: &Rectangle, colors: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Self::Color>,
+    {
+        // Consume points and colors in exact `Rectangle::points` order so
+        // stateful iterators behave identically to a full framebuffer target.
+        for (point, color) in area.points().zip(colors) {
+            self.write_matching_pixel(point, color)?;
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self, color: Self::Color) -> Result<(), Self::Error> {
+        let index = (self.color_to_index)(color)?;
+        for offset in 0..self.count {
+            if self.request.source_pixel(self.plan, offset).is_some() {
+                self.pixels[offset] = index;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Adapts a deterministic `embedded-graphics` draw closure into a
+/// [`ScanlineSource`] by replaying it into each requested stripe.
+pub struct ReplayDrawTargetSource<C, M, F, E> {
+    background: u8,
+    color_to_index: M,
+    draw: F,
+    replay_count: usize,
+    _marker: PhantomData<(C, E)>,
+}
+
+impl<C, M, F, E> ReplayDrawTargetSource<C, M, F, E>
+where
+    C: PixelColor,
+    M: Fn(C) -> Result<u8, E>,
+    F: FnMut(&mut ClippedStripeTarget<'_, '_, C, M, E>) -> Result<(), E>,
+{
+    pub const fn new(background: u8, color_to_index: M, draw: F) -> Self {
+        Self {
+            background,
+            color_to_index,
+            draw,
+            replay_count: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Number of stripe replays performed so far.
+    pub const fn replay_count(&self) -> usize {
+        self.replay_count
+    }
+}
+
+impl<C, M, F, E> ScanlineSource for ReplayDrawTargetSource<C, M, F, E>
+where
+    C: PixelColor,
+    M: Fn(C) -> Result<u8, E>,
+    F: FnMut(&mut ClippedStripeTarget<'_, '_, C, M, E>) -> Result<(), E>,
+{
+    type Error = E;
+
+    fn render_block(
+        &mut self,
+        plan: &ScanlinePlan,
+        request: ScanlineRequest,
+        pixels: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        let count = request.pixel_count().min(pixels.len());
+        for (offset, dst) in pixels[..count].iter_mut().enumerate() {
+            if request.source_pixel(plan, offset).is_some() {
+                *dst = self.background;
+            }
+        }
+        let mut target = ClippedStripeTarget::new(plan, request, pixels, &self.color_to_index);
+        self.replay_count += 1;
+        (self.draw)(&mut target)
+    }
 }
