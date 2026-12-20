@@ -1,0 +1,234 @@
+// ignore_for_file: deprecated_member_use
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:opendisplay_studio/src/android/mirror_rules.dart';
+import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
+import 'package:opendisplay_studio/src/widgets/widget_layout_editor.dart';
+
+class _InMemoryLayoutPersistence implements WidgetLayoutPersistence {
+  String? stored;
+
+  @override
+  Future<String?> loadJson() async => stored;
+
+  @override
+  Future<void> saveJson(String json) async {
+    stored = json;
+  }
+}
+
+Future<Uint8List> _solidPng(int w, int h, Color color) async {
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder);
+  canvas.drawRect(
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+    Paint()..color = color,
+  );
+  final pic = recorder.endRecording();
+  final img = await pic.toImage(w, h);
+  final bytes = await img.toByteData(format: ui.ImageByteFormat.png);
+  img.dispose();
+  pic.dispose();
+  return bytes!.buffer.asUint8List();
+}
+
+void main() {
+  test('WidgetLayoutItem clamps move, resize, and pixelRect bounds', () {
+    const item = WidgetLayoutItem(
+      id: 'w1',
+      kind: LayoutItemKind.widget,
+      sourceId: '7',
+      label: 'Clock',
+      x: 0.1,
+      y: 0.2,
+      w: 0.5,
+      h: 0.4,
+    );
+
+    final movedFar = item.moveBy(10.0, -10.0);
+    expect(movedFar.x, closeTo(0.5, 1e-6));
+    expect(movedFar.y, closeTo(0.0, 1e-6));
+
+    final shrunk = item.resizeBy(-1.0, -1.0);
+    expect(shrunk.w, closeTo(WidgetLayoutItem.minWidth, 1e-6));
+    expect(shrunk.h, closeTo(WidgetLayoutItem.minHeight, 1e-6));
+
+    final expanded = item.resizeBy(2.0, 2.0);
+    expect(expanded.w, closeTo(0.9, 1e-6));
+    expect(expanded.h, closeTo(0.8, 1e-6));
+
+    final px = item.pixelRect(800, 480);
+    expect(px.left, 80);
+    expect(px.top, 96);
+    expect(px.width, 400);
+    expect(px.height, 192);
+  });
+
+  test('WidgetLayoutBoard z-order and WidgetLayoutStore persistence', () async {
+    final persistence = _InMemoryLayoutPersistence();
+    final store = WidgetLayoutStore(persistence: persistence);
+    await store.load();
+
+    final a = const WidgetLayoutItem(
+      id: 'a',
+      kind: LayoutItemKind.widget,
+      sourceId: '1',
+      label: 'A',
+      x: 0.0,
+      y: 0.0,
+      w: 0.5,
+      h: 0.5,
+    );
+    final b = const WidgetLayoutItem(
+      id: 'b',
+      kind: LayoutItemKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom',
+      x: 0.4,
+      y: 0.4,
+      w: 0.6,
+      h: 0.6,
+    );
+    var board = store.defaultBoard.upsertItem(a).upsertItem(b);
+    expect(board.items.map((e) => e.id).toList(), ['a', 'b']);
+
+    board = board.bringToFront('a');
+    expect(board.items.map((e) => e.id).toList(), ['b', 'a']);
+
+    board = board.sendToBack('a');
+    expect(board.items.map((e) => e.id).toList(), ['a', 'b']);
+
+    await store.saveBoard(board);
+    final reloaded = WidgetLayoutStore(persistence: persistence);
+    await reloaded.load();
+    expect(reloaded.defaultBoard.items.length, 2);
+    expect(reloaded.defaultBoard.items[1].sourceId, 'com.dexcom.g7');
+
+    store.dispose();
+    reloaded.dispose();
+  });
+
+  test('MirrorRule round-trips layout rule kind', () {
+    final rule = MirrorRule(
+      id: MirrorRule.layoutId('default'),
+      kind: MirrorRuleKind.layout,
+      sourceId: 'default',
+      label: 'Dashboard Layout',
+      targetDeviceKeys: const ['AA:BB:CC:DD:EE:01', 'AA:BB:CC:DD:EE:02'],
+    );
+    final parsed = MirrorRule.fromJson(rule.toJson());
+    expect(parsed.kind, MirrorRuleKind.layout);
+    expect(parsed.targetDeviceKeys.length, 2);
+    expect(parsed.sourceId, 'default');
+  });
+
+  test('composeLayoutPng produces exact dimensions', () async {
+    final redPng = await _solidPng(20, 20, const Color(0xFFFF0000));
+    final board = WidgetLayoutBoard(
+      id: 'default',
+      name: 'Test',
+      items: const [
+        WidgetLayoutItem(
+          id: 'w1',
+          kind: LayoutItemKind.widget,
+          sourceId: '1',
+          label: 'Widget 1',
+          x: 0.0,
+          y: 0.0,
+          w: 0.5,
+          h: 1.0,
+        ),
+      ],
+    );
+    final out = await composeLayoutPng(
+      board,
+      width: 400,
+      height: 300,
+      itemPngs: {'w1': redPng},
+    );
+    expect(out.isNotEmpty, isTrue);
+    final codec = await ui.instantiateImageCodec(out);
+    final frame = await codec.getNextFrame();
+    expect(frame.image.width, 400);
+    expect(frame.image.height, 300);
+    frame.image.dispose();
+    codec.dispose();
+  });
+
+  testWidgets('WidgetLayoutEditorCard supports drag move and corner resize', (
+    tester,
+  ) async {
+    var currentBoard = WidgetLayoutBoard(
+      id: 'default',
+      name: 'Test Board',
+      items: const [
+        WidgetLayoutItem(
+          id: 'w1',
+          kind: LayoutItemKind.widget,
+          sourceId: '1',
+          label: 'Calendar',
+          x: 0.0,
+          y: 0.0,
+          w: 0.4,
+          h: 0.4,
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => SingleChildScrollView(
+              child: WidgetLayoutEditorCard(
+                board: currentBoard,
+                panelWidth: 400,
+                panelHeight: 300,
+                itemPreviews: const {},
+                autoRuleEnabled: false,
+                onBoardChanged: (next) {
+                  setState(() => currentBoard = next);
+                },
+                onAddWidget: () {},
+                onAddNotification: () {},
+                onRefreshPreviews: () {},
+                onSendLayout: () {},
+                onToggleAutoRule: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Calendar'), findsOneWidget);
+    await tester.tap(find.text('Calendar'));
+    await tester.pumpAndSettle();
+
+    // Drag the resize handle in incremental steps (like a real finger drag).
+    final handleCenter = tester.getCenter(
+      find.byKey(const ValueKey('resize-w1')),
+    );
+    final gesture = await tester.startGesture(handleCenter);
+    for (int i = 0; i < 6; i++) {
+      await gesture.moveBy(const Offset(16, 12));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(currentBoard.items.first.w, greaterThan(0.4));
+    expect(currentBoard.items.first.h, greaterThan(0.4));
+
+    // Tap preset chip to snap cleanly to Right ½.
+    await tester.ensureVisible(find.text('Right ½'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Right ½'));
+    await tester.pumpAndSettle();
+    expect(currentBoard.items.first.x, closeTo(0.5, 1e-6));
+    expect(currentBoard.items.first.w, closeTo(0.5, 1e-6));
+    expect(currentBoard.items.first.h, closeTo(1.0, 1e-6));
+  });
+}

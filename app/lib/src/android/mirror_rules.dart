@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../mock/studio_mocks.dart';
 
-enum MirrorRuleKind { notification, widget }
+enum MirrorRuleKind { notification, widget, layout }
 
 /// Persisted auto-mirror rule for either an Android notification package
 /// (e.g., `com.dexcom.g7`) or a bound `AppWidgetHost` widget ID.
@@ -45,6 +45,7 @@ class MirrorRule {
 
   static String notificationId(String packageName) => 'notif:$packageName';
   static String widgetId(int appWidgetId) => 'widget:$appWidgetId';
+  static String layoutId(String boardId) => 'layout:$boardId';
 
   /// Latest send timestamp across all targets, if any.
   int? get lastSentAtMs {
@@ -148,9 +149,11 @@ class MirrorRule {
 
     return MirrorRule(
       id: (json['id'] as String?) ?? '',
-      kind: kindStr == 'widget'
-          ? MirrorRuleKind.widget
-          : MirrorRuleKind.notification,
+      kind: switch (kindStr) {
+        'widget' => MirrorRuleKind.widget,
+        'layout' => MirrorRuleKind.layout,
+        _ => MirrorRuleKind.notification,
+      },
       sourceId: (json['sourceId'] as String?) ?? '',
       label: (json['label'] as String?) ?? 'Rule',
       targetDeviceKeys: targets,

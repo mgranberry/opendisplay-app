@@ -182,6 +182,9 @@ class NotificationMirrorService : NotificationListenerService() {
             return
         }
         push(encoded.first, encoded.second)
+        if (MirrorJobScheduler.hasEnabledNotificationRuleFor(applicationContext, sbn.packageName)) {
+            MirrorJobScheduler.scheduleImmediate(applicationContext)
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

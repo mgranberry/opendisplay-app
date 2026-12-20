@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'src/android/mirror_rules.dart';
 import 'src/android/notification_mirror_bridge.dart';
 import 'src/android/quick_send_bridge.dart';
+import 'src/android/widget_layout_composer.dart';
 import 'src/android/widget_mirror_bridge.dart';
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
@@ -21,6 +22,10 @@ import 'src/widgets/display_studio_card.dart';
 import 'src/widgets/physical_epaper_preview.dart';
 import 'src/widgets/studio_primitives.dart';
 import 'src/widgets/transfer_progress_card.dart';
+import 'src/widgets/widget_layout_editor.dart';
+
+export 'src/android/background_mirror_runner.dart'
+    show backgroundMirrorEntrypoint;
 
 void main() {
   runApp(const OpenDisplayStudioApp());
@@ -232,6 +237,10 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final WidgetMirrorController _widgetMirror;
   late final MirrorRuleStore _mirrorRules;
   late final bool _ownsMirrorRules;
+  late final WidgetLayoutStore _widgetLayouts;
+  final Map<String, Uint8List> _layoutItemPreviews = {};
+  bool _layoutRefreshing = false;
+  Map<String, Object?> _bgMirrorStatus = const {};
   Timer? _autoMirrorTimer;
   bool _autoMirrorBusy = false;
   Uint8List? _lastMirrorPreviewPng;
@@ -285,6 +294,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     _ownsMirrorRules = widget.mirrorRuleStore == null;
     _mirrorRules = (widget.mirrorRuleStore ?? MirrorRuleStore())
       ..addListener(_onMirrorChanged);
+    _widgetLayouts = WidgetLayoutStore()..addListener(_onMirrorChanged);
 
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
@@ -292,6 +302,8 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (widget.mirrorRuleStore == null) {
       unawaited(_mirrorRules.load());
     }
+    unawaited(_widgetLayouts.load());
+    unawaited(_refreshBgMirrorStatus());
     if (widget.notificationMirrorDriver != null ||
         (widget.bleController == null && widget.bridge == null)) {
       unawaited(_notificationMirror.initialize());
@@ -339,6 +351,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       unawaited(_checkPendingQuickSend());
       unawaited(_notificationMirror.refresh());
       unawaited(_widgetMirror.refresh());
+      unawaited(_refreshBgMirrorStatus());
       _syncQuickSendTile();
     }
   }
@@ -612,6 +625,8 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (_ownsMirrorRules) {
       _mirrorRules.dispose();
     }
+    _widgetLayouts.removeListener(_onMirrorChanged);
+    _widgetLayouts.dispose();
     _tagsSearchController.dispose();
     _decodedPreview?.dispose();
     _decodedPreview = null;
@@ -1352,6 +1367,296 @@ class _StudioShellPageState extends State<StudioShellPage>
     await _mirrorRules.upsert(rule.copyWith(minIntervalSeconds: next));
   }
 
+  static const MethodChannel _deviceStoreChannel = MethodChannel(
+    'org.opendisplay.studio/device_store',
+  );
+
+  Future<void> _refreshBgMirrorStatus() async {
+    try {
+      final raw = await _deviceStoreChannel.invokeMethod<Map<Object?, Object?>>(
+        'getBackgroundMirrorStatus',
+      );
+      if (!mounted || raw == null) return;
+      setState(() {
+        _bgMirrorStatus = {
+          for (final entry in raw.entries)
+            if (entry.key is String) entry.key as String: entry.value,
+        };
+      });
+    } on MissingPluginException {
+      // Non-Android / unit test host.
+    } on PlatformException {
+      // Ignore on unsupported host.
+    }
+  }
+
+  Future<void> _triggerBackgroundMirrorNow() async {
+    try {
+      final ok = await _deviceStoreChannel.invokeMethod<bool>(
+        'triggerBackgroundMirrorNow',
+      );
+      if (!mounted) return;
+      _showSnack(
+        ok == true
+            ? 'Background mirror scheduled'
+            : 'Background mirror unavailable',
+      );
+      unawaited(_refreshBgMirrorStatus());
+    } on MissingPluginException {
+      _showSnack('Background mirror requires Android');
+    } on PlatformException catch (err) {
+      _showSnack('Background mirror failed: ${err.message ?? err.code}');
+    }
+  }
+
+  Future<Uint8List?> _renderLayoutPng(
+    WidgetLayoutBoard board, {
+    required int width,
+    required int height,
+    bool updatePreviewCache = false,
+  }) async {
+    if (board.items.isEmpty) return null;
+    final itemPngs = <String, Uint8List>{};
+    for (final item in board.items) {
+      final rect = item.pixelRect(width, height);
+      Uint8List? snap;
+      if (item.kind == LayoutItemKind.widget) {
+        final wid = int.tryParse(item.sourceId);
+        if (wid == null) continue;
+        snap = await _widgetMirror.captureSnapshot(
+          appWidgetId: wid,
+          width: rect.width,
+          height: rect.height,
+        );
+      } else {
+        final match = _notificationMirror.notifications
+            .where((n) => n.packageName == item.sourceId)
+            .firstOrNull;
+        if (match == null) continue;
+        NotificationAssets? assets;
+        if (item.privacyFilter == MirrorPrivacyFilter.full &&
+            (match.hasVisuals || match.hasLargeIcon)) {
+          assets = await _notificationMirror.getAssets(match.key);
+        }
+        snap = await renderNotificationCardPng(
+          match,
+          width: rect.width,
+          height: rect.height,
+          privacyFilter: item.privacyFilter,
+          assets: assets,
+        );
+      }
+      if (snap != null && snap.isNotEmpty) {
+        itemPngs[item.id] = snap;
+      }
+    }
+    if (updatePreviewCache && mounted) {
+      setState(() {
+        _layoutItemPreviews
+          ..clear()
+          ..addAll(itemPngs);
+      });
+    }
+    if (itemPngs.isEmpty) return null;
+    return composeLayoutPng(
+      board,
+      width: width,
+      height: height,
+      itemPngs: itemPngs,
+    );
+  }
+
+  Future<void> _refreshLayoutPreviews() async {
+    if (_layoutRefreshing) return;
+    setState(() => _layoutRefreshing = true);
+    try {
+      final dims = _activeMirrorDimensions();
+      await _renderLayoutPng(
+        _widgetLayouts.defaultBoard,
+        width: dims.width,
+        height: dims.height,
+        updatePreviewCache: true,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _layoutRefreshing = false);
+      }
+    }
+  }
+
+  Future<void> _addWidgetToLayout() async {
+    final bound = _widgetMirror.boundWidgets;
+    if (bound.isEmpty) {
+      await _pickAndBindAndroidWidget();
+      return;
+    }
+    final picked = await showDialog<BoundAndroidWidget>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Add Widget to Layout'),
+        children: [
+          for (final w in bound)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(ctx).pop(w),
+              child: Text(w.label),
+            ),
+          SimpleDialogOption(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              unawaited(_pickAndBindAndroidWidget());
+            },
+            child: const Text(
+              '+ Bind another Android widget…',
+              style: TextStyle(color: StudioColors.terracotta),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (picked == null) return;
+    final board = _widgetLayouts.defaultBoard;
+    final offset = (board.items.length * 0.08).clamp(0.0, 0.45);
+    final item = WidgetLayoutItem(
+      id: 'w-${picked.appWidgetId}-${DateTime.now().millisecondsSinceEpoch}',
+      kind: LayoutItemKind.widget,
+      sourceId: picked.appWidgetId.toString(),
+      label: picked.label,
+      x: offset,
+      y: offset,
+      w: 0.5,
+      h: 0.5,
+    );
+    await _widgetLayouts.saveBoard(board.upsertItem(item));
+    unawaited(_refreshLayoutPreviews());
+  }
+
+  Future<void> _addNotificationToLayout() async {
+    final notifs = _notificationMirror.notifications;
+    if (notifs.isEmpty) {
+      _showSnack('No captured notifications yet');
+      return;
+    }
+    final picked = await showDialog<CapturedNotification>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Add Notification to Layout'),
+        children: [
+          for (final n in notifs)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(ctx).pop(n),
+              child: Text(
+                n.title.isNotEmpty ? '${n.appLabel}: ${n.title}' : n.appLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+        ],
+      ),
+    );
+    if (picked == null) return;
+    final board = _widgetLayouts.defaultBoard;
+    final offset = (board.items.length * 0.08).clamp(0.0, 0.45);
+    final item = WidgetLayoutItem(
+      id: 'n-${picked.packageName}-${DateTime.now().millisecondsSinceEpoch}',
+      kind: LayoutItemKind.notification,
+      sourceId: picked.packageName,
+      label: picked.appLabel,
+      x: offset,
+      y: offset,
+      w: 0.6,
+      h: 0.45,
+      privacyFilter: _mocks.privacyFilter,
+    );
+    await _widgetLayouts.saveBoard(board.upsertItem(item));
+    unawaited(_refreshLayoutPreviews());
+  }
+
+  Future<void> _sendComposedLayout() async {
+    final dims = _activeMirrorDimensions();
+    final png = await _renderLayoutPng(
+      _widgetLayouts.defaultBoard,
+      width: dims.width,
+      height: dims.height,
+      updatePreviewCache: true,
+    );
+    if (!mounted || png == null || png.isEmpty) {
+      _showSnack('Could not render layout items');
+      return;
+    }
+    setState(() {
+      _lastMirrorPreviewPng = png;
+      _lastMirrorPreviewLabel = 'Composed Layout';
+      _lastMirrorPreviewId = 'layout-${DateTime.now().millisecondsSinceEpoch}';
+      _lastMirrorPreviewWidth = dims.width;
+      _lastMirrorPreviewHeight = dims.height;
+      _lastMirrorPreviewIsNotification = false;
+    });
+    _showSnack('Composed layout ready (${dims.width}×${dims.height} px)');
+  }
+
+  Future<void> _toggleLayoutAutoRule(bool enable) async {
+    final board = _widgetLayouts.defaultBoard;
+    final id = MirrorRule.layoutId(board.id);
+    if (!enable) {
+      await _mirrorRules.setEnabled(id, false);
+      return;
+    }
+    final existing = _mirrorRules.ruleForId(id);
+    final seedTargets = existing != null && existing.targetDeviceKeys.isNotEmpty
+        ? existing.targetDeviceKeys
+        : (_ble.selectedTag != null
+              ? [_ble.selectedTag!.deviceKey]
+              : const <String>[]);
+    if (seedTargets.isEmpty) {
+      _showSnack('Select a target e-paper tag first');
+      return;
+    }
+    final rule = (existing ??
+            MirrorRule(
+              id: id,
+              kind: MirrorRuleKind.layout,
+              sourceId: board.id,
+              label: board.name,
+              targetDeviceKeys: seedTargets,
+              minIntervalSeconds: 300,
+              autoContrast: false,
+            ))
+        .copyWith(
+          label: board.name,
+          targetDeviceKeys: seedTargets,
+          enabled: true,
+        );
+    await _mirrorRules.upsert(rule);
+    _showSnack(
+      'Auto-updating layout → ${rule.targetDeviceKeys.length} tag(s) every ${_formatInterval(rule.minIntervalSeconds)}',
+    );
+  }
+
+  Widget _buildWidgetLayoutEditorCard() {
+    final board = _widgetLayouts.defaultBoard;
+    final dims = _activeMirrorDimensions();
+    final layoutRule = _mirrorRules.ruleForId(MirrorRule.layoutId(board.id));
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: WidgetLayoutEditorCard(
+        board: board,
+        panelWidth: dims.width,
+        panelHeight: dims.height,
+        itemPreviews: _layoutItemPreviews,
+        isRefreshing: _layoutRefreshing,
+        onBoardChanged: (next) {
+          unawaited(_widgetLayouts.saveBoard(next));
+        },
+        onAddWidget: () => unawaited(_addWidgetToLayout()),
+        onAddNotification: () => unawaited(_addNotificationToLayout()),
+        onRefreshPreviews: () => unawaited(_refreshLayoutPreviews()),
+        onSendLayout: () => unawaited(_sendComposedLayout()),
+        autoRuleEnabled: layoutRule?.enabled ?? false,
+        onToggleAutoRule: (v) => unawaited(_toggleLayoutAutoRule(v)),
+      ),
+    );
+  }
+
   Future<void> _runDueAutoMirrorRules() async {
     if (_autoMirrorBusy || _ble.isUploading || !mounted) return;
     final selected = _ble.selectedTag;
@@ -1394,6 +1699,14 @@ class _StudioShellPageState extends State<StudioShellPage>
             width: dims.width,
             height: dims.height,
           );
+        } else if (rule.kind == MirrorRuleKind.layout) {
+          final board = _widgetLayouts.boardForId(rule.sourceId) ??
+              _widgetLayouts.defaultBoard;
+          png = await _renderLayoutPng(
+            board,
+            width: dims.width,
+            height: dims.height,
+          );
         }
         if (png == null || png.isEmpty || !mounted || _ble.isUploading) {
           continue;
@@ -1427,9 +1740,12 @@ class _StudioShellPageState extends State<StudioShellPage>
                   Row(
                     children: [
                       Icon(
-                        rule.kind == MirrorRuleKind.notification
-                            ? Icons.notifications_active_outlined
-                            : Icons.widgets_outlined,
+                        switch (rule.kind) {
+                          MirrorRuleKind.notification =>
+                            Icons.notifications_active_outlined,
+                          MirrorRuleKind.layout => Icons.dashboard_outlined,
+                          MirrorRuleKind.widget => Icons.widgets_outlined,
+                        },
                         size: 18,
                         color: rule.enabled
                             ? StudioColors.terracotta
@@ -1495,6 +1811,32 @@ class _StudioShellPageState extends State<StudioShellPage>
               ),
               if (rule != rules.last) const Divider(height: 12),
             ],
+            const Divider(height: 16),
+            Row(
+              children: [
+                const Icon(
+                  Icons.bolt_outlined,
+                  size: 16,
+                  color: StudioColors.mutedInk,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    _bgMirrorStatus['periodicScheduled'] == true
+                        ? 'Screen-off background sync active · ${_bgMirrorStatus['lastStatus'] ?? 'idle'}'
+                        : 'Screen-off background sync idle',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: StudioColors.mutedInk,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => unawaited(_triggerBackgroundMirrorNow()),
+                  child: const Text('Run Now', style: TextStyle(fontSize: 11)),
+                ),
+              ],
+            ),
           ],
         ),
       ),
@@ -2214,7 +2556,12 @@ class _StudioShellPageState extends State<StudioShellPage>
     return ListView(
       key: const ValueKey('widgets_view'),
       padding: const EdgeInsets.all(16),
-      children: [_buildInlineMirrorPreviewCard(), _buildWidgetStudioSection()],
+      children: [
+        _buildInlineMirrorPreviewCard(),
+        _buildWidgetStudioSection(),
+        const SizedBox(height: 12),
+        _buildWidgetLayoutEditorCard(),
+      ],
     );
   }
 
@@ -2239,6 +2586,8 @@ class _StudioShellPageState extends State<StudioShellPage>
         _buildNotificationMirrorSection(),
         const SizedBox(height: 12),
         _buildWidgetStudioSection(),
+        const SizedBox(height: 12),
+        _buildWidgetLayoutEditorCard(),
       ],
     );
   }

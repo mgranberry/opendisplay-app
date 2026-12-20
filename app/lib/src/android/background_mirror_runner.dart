@@ -1,0 +1,214 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../ble/universal_ble_adapter.dart';
+import '../rust/frb_generated.dart';
+import 'mirror_rules.dart';
+import 'notification_mirror_bridge.dart';
+import 'widget_layout_composer.dart';
+import 'widget_mirror_bridge.dart';
+
+const MethodChannel _bgChannel = MethodChannel(
+  'org.opendisplay.studio/bg_mirror',
+);
+
+/// Headless Flutter entrypoint invoked by Android's `MirrorBackgroundService`
+/// when a periodic `JobScheduler` tick or an incoming notification matches an
+/// enabled auto-mirror rule while the app is closed / screen is off.
+///
+/// Reuses `libod_bridge.so`, `BleBridgeController` (BLE + LAN),
+/// `NotificationMirrorService`, and `AppWidgetMirrorHost` without starting any
+/// UI. Always invokes `finishRun` on exit so the foreground service releases
+/// its wake lock promptly.
+@pragma('vm:entry-point')
+Future<void> backgroundMirrorEntrypoint() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  var sentCount = 0;
+  var failCount = 0;
+  var skippedCount = 0;
+  String status = 'ok';
+  String summary = 'No due rules';
+
+  try {
+    await RustLib.init();
+
+    final ruleStore = MirrorRuleStore();
+    final layoutStore = WidgetLayoutStore();
+    final notifDriver = MethodChannelNotificationMirrorDriver();
+    final widgetDriver = MethodChannelWidgetMirrorDriver();
+    final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
+
+    try {
+      await Future.wait([
+        ruleStore.load(),
+        layoutStore.load(),
+        ble.loadRememberedDevices(),
+      ]);
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final duePairs = <({MirrorRule rule, String targetKey})>[];
+      for (final rule in ruleStore.rules) {
+        for (final targetKey in rule.dueTargets(nowMs)) {
+          duePairs.add((rule: rule, targetKey: targetKey));
+        }
+      }
+
+      if (duePairs.isEmpty) {
+        summary = 'No due targets';
+        return;
+      }
+
+      final notifEnabled = await notifDriver.isAccessEnabled();
+      final capturedNotifs = notifEnabled
+          ? await notifDriver.getCapturedNotifications()
+          : const <CapturedNotification>[];
+
+      for (final pair in duePairs) {
+        final rule = pair.rule;
+        final targetKey = pair.targetKey;
+        final targetTag = ble.visibleTags
+            .where((t) => t.deviceKey == targetKey)
+            .firstOrNull;
+        if (targetTag == null) {
+          skippedCount++;
+          continue;
+        }
+        ble.selectTag(targetTag, autoProbe: false);
+        final cfg = ble.cachedConfigFor(targetKey);
+        final width = (cfg != null && cfg.panelWidth > 0) ? cfg.panelWidth : 800;
+        final height =
+            (cfg != null && cfg.panelHeight > 0) ? cfg.panelHeight : 480;
+        final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
+
+        Uint8List? png;
+        if (rule.kind == MirrorRuleKind.notification) {
+          final match = capturedNotifs
+              .where((n) => n.packageName == rule.sourceId)
+              .firstOrNull;
+          if (match == null) {
+            skippedCount++;
+            continue;
+          }
+          NotificationAssets? assets;
+          if (match.hasVisuals || match.hasLargeIcon) {
+            assets = await notifDriver.getNotificationAssets(match.key);
+          }
+          png = await renderNotificationCardPng(
+            match,
+            width: width,
+            height: height,
+            privacyFilter: rule.privacyFilter,
+            assets: assets,
+          );
+        } else if (rule.kind == MirrorRuleKind.widget) {
+          final appWidgetId = int.tryParse(rule.sourceId);
+          if (appWidgetId == null) {
+            skippedCount++;
+            continue;
+          }
+          png = await widgetDriver.captureWidgetSnapshot(
+            appWidgetId: appWidgetId,
+            width: width,
+            height: height,
+          );
+        } else if (rule.kind == MirrorRuleKind.layout) {
+          final board = layoutStore.boardForId(rule.sourceId) ??
+              layoutStore.defaultBoard;
+          if (board.items.isEmpty) {
+            skippedCount++;
+            continue;
+          }
+          final itemPngs = <String, Uint8List>{};
+          for (final item in board.items) {
+            final rect = item.pixelRect(width, height);
+            if (item.kind == LayoutItemKind.widget) {
+              final wid = int.tryParse(item.sourceId);
+              if (wid == null) continue;
+              final snap = await widgetDriver.captureWidgetSnapshot(
+                appWidgetId: wid,
+                width: rect.width,
+                height: rect.height,
+              );
+              if (snap != null && snap.isNotEmpty) {
+                itemPngs[item.id] = snap;
+              }
+            } else {
+              final match = capturedNotifs
+                  .where((n) => n.packageName == item.sourceId)
+                  .firstOrNull;
+              if (match == null) continue;
+              NotificationAssets? assets;
+              if (match.hasVisuals || match.hasLargeIcon) {
+                assets = await notifDriver.getNotificationAssets(match.key);
+              }
+              itemPngs[item.id] = await renderNotificationCardPng(
+                match,
+                width: rect.width,
+                height: rect.height,
+                privacyFilter: item.privacyFilter,
+                assets: assets,
+              );
+            }
+          }
+          if (itemPngs.isEmpty) {
+            skippedCount++;
+            continue;
+          }
+          png = await composeLayoutPng(
+            board,
+            width: width,
+            height: height,
+            itemPngs: itemPngs,
+          );
+        }
+
+        if (png == null || png.isEmpty) {
+          skippedCount++;
+          continue;
+        }
+
+        final report = await ble.sendTestPattern(
+          algorithm: rule.algorithm,
+          colorSchemeWire: colorSchemeWire,
+          encodedImage: png,
+          rotationDeg: 0,
+          fitMode: 'contain',
+          contrast: 1.0,
+          autoContrast: rule.autoContrast,
+          trigger: 'background_mirror',
+        );
+        if (report != null && report.outcome == 'completed') {
+          sentCount++;
+          await ruleStore.recordSent(
+            rule.id,
+            targetKey,
+            DateTime.now().millisecondsSinceEpoch,
+          );
+        } else {
+          failCount++;
+        }
+      }
+
+      status = failCount > 0 && sentCount == 0 ? 'error' : 'ok';
+      summary = 'sent=$sentCount failed=$failCount skipped=$skippedCount';
+    } finally {
+      ble.dispose();
+      ruleStore.dispose();
+      layoutStore.dispose();
+    }
+  } catch (err) {
+    status = 'error';
+    summary = err.toString();
+  } finally {
+    try {
+      await _bgChannel.invokeMethod<bool>('finishRun', {
+        'status': status,
+        'summary': summary,
+      });
+    } catch (_) {
+      // Service may already be shutting down on safety timeout.
+    }
+  }
+}

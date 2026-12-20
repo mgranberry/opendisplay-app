@@ -199,7 +199,32 @@ class MainActivity : FlutterActivity() {
                     "saveMirrorRules" -> {
                         val json = call.argument<String>("json")
                         prefs.edit().putString(MIRROR_RULES_KEY, json).apply()
+                        MirrorJobScheduler.syncPeriodic(applicationContext)
                         result.success(true)
+                    }
+                    "loadWidgetLayouts" -> result.success(
+                        prefs.getString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, null),
+                    )
+                    "saveWidgetLayouts" -> {
+                        val json = call.argument<String>("json")
+                        prefs.edit()
+                            .putString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, json)
+                            .apply()
+                        result.success(true)
+                    }
+                    "syncBackgroundMirror" -> {
+                        val intervalSeconds = call.argument<Int>("intervalSeconds") ?: 900
+                        result.success(
+                            MirrorJobScheduler.syncPeriodic(applicationContext, intervalSeconds),
+                        )
+                    }
+                    "triggerBackgroundMirrorNow" -> {
+                        result.success(
+                            MirrorJobScheduler.scheduleImmediate(applicationContext, force = true),
+                        )
+                    }
+                    "getBackgroundMirrorStatus" -> {
+                        result.success(MirrorJobScheduler.getStatus(applicationContext))
                     }
                     "acquireMulticastLock" -> {
                         result.success(acquireMulticastLock())
