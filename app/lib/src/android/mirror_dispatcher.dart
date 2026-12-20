@@ -94,60 +94,64 @@ class MirrorDispatcher {
   final bool notificationsEnabled;
   final bool widgetsEnabled;
 
-  /// Dispatches all due (or all enabled when [force] is true) rules across
-  /// every configured target tag, using identical render/upload parameters in
-  /// foreground and background.
+  /// Dispatches all due (or all enabled when [force] is true) rules grouped by
+  /// device: pick a device, run its pending mirror updates, disconnect cleanly
+  /// (handled per session), then pick the next device.
+  ///
+  /// Never mutates `ble.selectedTag` or Studio's image intake state.
   Future<MirrorDispatchReport> dispatchDue({
     bool force = false,
     String trigger = 'auto_mirror',
     bool Function()? shouldContinue,
   }) async {
-    final originalSelected = ble.selectedTag;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     var sent = 0;
     var failed = 0;
     var skipped = 0;
 
-    try {
-      final duePairs = <({MirrorRule rule, String targetKey})>[];
-      for (final rule in ruleStore.rules) {
-        if (!rule.enabled || rule.targetDeviceKeys.isEmpty) continue;
-        final targets = force ? rule.targetDeviceKeys : rule.dueTargets(nowMs);
-        for (final targetKey in targets) {
-          duePairs.add((rule: rule, targetKey: targetKey));
-        }
+    // Group work by target device so we process one device at a time.
+    final byDevice = <String, List<MirrorRule>>{};
+    for (final rule in ruleStore.rules) {
+      if (!rule.enabled || rule.targetDeviceKeys.isEmpty) continue;
+      final targets = force ? rule.targetDeviceKeys : rule.dueTargets(nowMs);
+      for (final targetKey in targets) {
+        (byDevice[targetKey] ??= []).add(rule);
+      }
+    }
+
+    if (byDevice.isEmpty) {
+      return MirrorDispatchReport(
+        sent: 0,
+        failed: 0,
+        skipped: 0,
+        nextPendingDelayMs: _computeSoonestCooldownDelay(
+          DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    }
+
+    final capturedNotifs = notificationsEnabled
+        ? await getCapturedNotifications()
+        : const <CapturedNotification>[];
+
+    for (final entry in byDevice.entries) {
+      final targetKey = entry.key;
+      final rulesForDevice = entry.value;
+      if (shouldContinue != null && !shouldContinue()) break;
+      if (ble.isUploading) break;
+
+      final targetTag = ble.visibleTags
+          .where((t) => t.deviceKey == targetKey)
+          .firstOrNull;
+      if (targetTag == null) {
+        skipped += rulesForDevice.length;
+        continue;
       }
 
-      if (duePairs.isEmpty) {
-        return MirrorDispatchReport(
-          sent: 0,
-          failed: 0,
-          skipped: 0,
-          nextPendingDelayMs: _computeSoonestPendingDelay(
-            DateTime.now().millisecondsSinceEpoch,
-          ),
-        );
-      }
-
-      final capturedNotifs = notificationsEnabled
-          ? await getCapturedNotifications()
-          : const <CapturedNotification>[];
-
-      for (final pair in duePairs) {
+      for (final rule in rulesForDevice) {
         if (shouldContinue != null && !shouldContinue()) break;
         if (ble.isUploading) break;
-
-        final rule = pair.rule;
-        final targetKey = pair.targetKey;
         try {
-          final targetTag = ble.visibleTags
-              .where((t) => t.deviceKey == targetKey)
-              .firstOrNull;
-          if (targetTag == null) {
-            skipped++;
-            continue;
-          }
-
           // Check latest persisted rule state right before rendering/sending.
           final liveRule = ruleStore.ruleForId(rule.id);
           if (liveRule == null ||
@@ -299,13 +303,13 @@ class MirrorDispatcher {
           // Re-verify policy and cancellation immediately before transmission.
           if (shouldContinue != null && !shouldContinue()) break;
           if (ble.isUploading) break;
-          ble.selectTag(targetTag, autoProbe: false);
 
           final matchingMode = cfg?.driveModes
               .where((m) => m.supported && m.name == effectiveRefreshMode)
               .firstOrNull;
 
           final report = await ble.sendTestPattern(
+            deviceKeyOverride: targetKey,
             refreshMode: effectiveRefreshMode,
             algorithm: liveRule.algorithm,
             colorSchemeWire: colorSchemeWire,
@@ -343,28 +347,27 @@ class MirrorDispatcher {
           );
         }
       }
-
-      return MirrorDispatchReport(
-        sent: sent,
-        failed: failed,
-        skipped: skipped,
-        nextPendingDelayMs: _computeSoonestPendingDelay(
-          DateTime.now().millisecondsSinceEpoch,
-        ),
-      );
-    } finally {
-      if (originalSelected != null && !ble.isUploading) {
-        ble.selectTag(originalSelected, autoProbe: false);
-      }
     }
+
+    return MirrorDispatchReport(
+      sent: sent,
+      failed: failed,
+      skipped: skipped,
+      nextPendingDelayMs: _computeSoonestCooldownDelay(
+        DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
   }
 
-  int? _computeSoonestPendingDelay(int nowMs) {
+  int? _computeSoonestCooldownDelay(int nowMs) {
     int? soonest;
     for (final rule in ruleStore.rules) {
-      final rem = rule.nextPendingDelayMs(nowMs);
-      if (rem == null) continue;
-      if (soonest == null || rem < soonest) soonest = rem;
+      if (!rule.enabled) continue;
+      for (final key in rule.targetDeviceKeys) {
+        final rem = rule.remainingCooldownMs(key, nowMs);
+        if (rem <= 0) continue;
+        if (soonest == null || rem < soonest) soonest = rem;
+      }
     }
     return soonest;
   }

@@ -246,8 +246,7 @@ class _StudioShellPageState extends State<StudioShellPage>
   final Set<String> _notifCardLoading = {};
   bool _layoutRefreshing = false;
   Map<String, Object?> _bgMirrorStatus = const {};
-  Timer? _autoMirrorTimer;
-  Timer? _coalesceTimer;
+  Timer? _mirrorWorkTimer;
   String _lastNotifSnapshotSig = '';
   bool _autoMirrorBusy = false;
   Uint8List? _lastMirrorPreviewPng;
@@ -319,7 +318,8 @@ class _StudioShellPageState extends State<StudioShellPage>
         (widget.bleController == null && widget.bridge == null)) {
       unawaited(_widgetMirror.refresh());
     }
-    _startForegroundMirrorTimer();
+    // Let startup BLE discovery & initial notification burst settle first.
+    _scheduleMirrorWork(const Duration(seconds: 3));
     WidgetsBinding.instance.addObserver(this);
     _quickSend =
         widget.quickSendDriver ??
@@ -340,21 +340,26 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
-  void _startForegroundMirrorTimer() {
+  /// Single serialized scheduler for foreground mirror work: waits [delay],
+  /// skips if BLE is still scanning/probing/uploading, then runs one device
+  /// at a time via [MirrorDispatcher].
+  void _scheduleMirrorWork(Duration delay) {
     if (widget.bleController != null || widget.bridge != null) return;
-    _autoMirrorTimer?.cancel();
-    _autoMirrorTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) {
-        unawaited(_runDueAutoMirrorRules());
+    _mirrorWorkTimer?.cancel();
+    _mirrorWorkTimer = Timer(delay, () {
+      _mirrorWorkTimer = null;
+      if (!mounted) return;
+      if (_ble.isScanning || _ble.isProbing || _ble.isUploading) {
+        _scheduleMirrorWork(const Duration(seconds: 3));
+        return;
       }
+      unawaited(_runDueAutoMirrorRules());
     });
   }
 
   void _stopForegroundMirrorTimers() {
-    _autoMirrorTimer?.cancel();
-    _autoMirrorTimer = null;
-    _coalesceTimer?.cancel();
-    _coalesceTimer = null;
+    _mirrorWorkTimer?.cancel();
+    _mirrorWorkTimer = null;
   }
 
   @override
@@ -370,13 +375,13 @@ class _StudioShellPageState extends State<StudioShellPage>
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
       _ble.rebindChannels();
-      _startForegroundMirrorTimer();
       unawaited(_checkPendingQuickSend());
       unawaited(_mirrorRules.load());
       unawaited(_notificationMirror.refresh());
       unawaited(_widgetMirror.refresh());
       unawaited(_refreshBgMirrorStatus());
       _syncQuickSendTile();
+      _scheduleMirrorWork(const Duration(seconds: 2));
     }
   }
 
@@ -643,8 +648,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (_ownsMocks) {
       _mocks.dispose();
     }
-    _autoMirrorTimer?.cancel();
-    _coalesceTimer?.cancel();
+    _stopForegroundMirrorTimers();
     _notificationMirror.removeListener(_onNotificationFeedChanged);
     _notificationMirror.dispose();
     _widgetMirror.removeListener(_onMirrorChanged);
@@ -1411,58 +1415,8 @@ class _StudioShellPageState extends State<StudioShellPage>
       }
     }
 
-    // Push-driven auto-mirror: send immediately if ready, otherwise queue
-    // for the exact remaining minimum-refresh cooldown.
-    _schedulePushMirrorFlush();
-  }
-
-  void _schedulePushMirrorFlush() {
-    if (!mounted || !_mocks.mirrorNotificationsEnabled) return;
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    int? soonestDelay;
-    for (final rule in _mirrorRules.rules) {
-      if (!rule.enabled || rule.kind != MirrorRuleKind.notification) continue;
-      final match = CapturedNotification.selectBestForPackage(
-        _notificationMirror.notifications,
-        rule.sourceId,
-      );
-      if (match == null) continue;
-      final dueNow = rule.dueTargets(nowMs);
-      if (dueNow.isNotEmpty) {
-        soonestDelay = 0;
-        break;
-      }
-      final waiting = <String>[];
-      for (final key in rule.targetDeviceKeys) {
-        final rem = rule.remainingCooldownMs(key, nowMs);
-        if (rem > 0) {
-          waiting.add(key);
-          if (soonestDelay == null || rem < soonestDelay) {
-            soonestDelay = rem;
-          }
-        }
-      }
-      if (waiting.isNotEmpty) {
-        unawaited(_mirrorRules.markPending(rule.id, waiting));
-      }
-    }
-    if (soonestDelay == null) return;
-    if (soonestDelay == 0) {
-      _coalesceTimer?.cancel();
-      _coalesceTimer = null;
-      unawaited(_runDueAutoMirrorRules());
-    } else {
-      _coalesceTimer?.cancel();
-      _coalesceTimer = Timer(
-        Duration(milliseconds: soonestDelay + 150),
-        () {
-          _coalesceTimer = null;
-          if (mounted) {
-            unawaited(_runDueAutoMirrorRules());
-          }
-        },
-      );
-    }
+    // Coalesce rapid updates cleanly through the single serialized timer.
+    _scheduleMirrorWork(const Duration(milliseconds: 1200));
   }
 
   Future<void> _cycleRuleInterval(MirrorRule rule) async {
@@ -1470,7 +1424,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     final idx = options.indexOf(rule.minIntervalSeconds);
     final next = options[(idx + 1) % options.length];
     await _mirrorRules.upsert(rule.copyWith(minIntervalSeconds: next));
-    _schedulePushMirrorFlush();
+    _scheduleMirrorWork(const Duration(milliseconds: 500));
   }
 
   Future<void> _cycleRuleRefreshMode(MirrorRule rule) async {
@@ -1848,16 +1802,16 @@ class _StudioShellPageState extends State<StudioShellPage>
       );
       final nextDelay = report.nextPendingDelayMs;
       if (nextDelay != null && mounted) {
-        _coalesceTimer?.cancel();
-        _coalesceTimer = Timer(
-          Duration(milliseconds: nextDelay + 150),
-          () {
-            _coalesceTimer = null;
-            if (mounted) {
-              unawaited(_runDueAutoMirrorRules());
-            }
-          },
-        );
+        _scheduleMirrorWork(Duration(milliseconds: nextDelay + 250));
+      } else if (mounted &&
+          _mirrorRules.rules.any(
+            (r) =>
+                r.enabled &&
+                (r.kind == MirrorRuleKind.widget ||
+                    r.kind == MirrorRuleKind.layout),
+          )) {
+        // Widgets/layouts don't emit push events, so re-check them periodically.
+        _scheduleMirrorWork(const Duration(seconds: 60));
       }
       if (force && mounted) {
         _showSnack(

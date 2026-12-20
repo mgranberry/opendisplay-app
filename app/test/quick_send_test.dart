@@ -239,6 +239,7 @@ class _FakeBleController extends BleBridgeController {
 
   @override
   Future<frb_ble.BleSessionReport?> sendTestPattern({
+    String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',
     int colorSchemeWire = 0xFF,

@@ -1167,6 +1167,7 @@ class BleBridgeController extends ChangeNotifier {
   /// `lanRunUploadSession` is invoked, so caller mutations to the Dart list
   /// after the call starts do not alias native memory.
   Future<frb_ble.BleSessionReport?> sendTestPattern({
+    String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',
     int colorSchemeWire = 0xFF,
@@ -1178,7 +1179,9 @@ class BleBridgeController extends ChangeNotifier {
     bool autoContrast = false,
     String trigger = 'foreground',
   }) async {
-    final tag = _selectedTag;
+    final tag = deviceKeyOverride != null
+        ? _rememberedTags[deviceKeyOverride]
+        : _selectedTag;
     if (_disposed || tag == null || _uploading) return null;
     final lanEndpoint = _lanEndpoints[tag.deviceKey];
     // Set _uploading synchronously before the first await so double-taps cannot re-enter.
