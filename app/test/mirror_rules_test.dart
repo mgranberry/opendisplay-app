@@ -1,6 +1,9 @@
+// ignore_for_file: deprecated_member_use
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
@@ -251,5 +254,128 @@ void main() {
     uiStore.dispose();
     bgStore.dispose();
     reloaded.dispose();
+  });
+
+  test('WatchRegion ignores bottom-half drift while catching top-half edits', () async {
+    Future<Uint8List> drawCard({
+      required Color topDot,
+      required Color bottomDot,
+    }) async {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, 80, 60));
+      canvas.drawRect(
+        const Rect.fromLTWH(0, 0, 80, 60),
+        Paint()..color = const Color(0xFFFFFFFF),
+      );
+      canvas.drawRect(
+        const Rect.fromLTWH(10, 8, 12, 12),
+        Paint()..color = topDot,
+      );
+      canvas.drawRect(
+        const Rect.fromLTWH(20, 42, 12, 12),
+        Paint()..color = bottomDot,
+      );
+      final pic = recorder.endRecording();
+      final img = await pic.toImage(80, 60);
+      final data = await img.toByteData(format: ui.ImageByteFormat.png);
+      img.dispose();
+      pic.dispose();
+      return data!.buffer.asUint8List();
+    }
+
+    final frameA = await drawCard(
+      topDot: const Color(0xFF000000),
+      bottomDot: const Color(0xFF000000),
+    );
+    final frameBottomDrift = await drawCard(
+      topDot: const Color(0xFF000000),
+      bottomDot: const Color(0xFFCC0000),
+    );
+    final frameTopChanged = await drawCard(
+      topDot: const Color(0xFF00AA00),
+      bottomDot: const Color(0xFF000000),
+    );
+
+    // Full-frame signatures see bottom drift; WatchRegion.topHalf ignores it.
+    final fullA = await mirrorVisualSignature(frameA);
+    final fullDrift = await mirrorVisualSignature(frameBottomDrift);
+    expect(fullA, isNot(fullDrift));
+
+    final wrA = await mirrorVisualSignature(
+      frameA,
+      watchRegion: WatchRegion.topHalf,
+    );
+    final wrDrift = await mirrorVisualSignature(
+      frameBottomDrift,
+      watchRegion: WatchRegion.topHalf,
+    );
+    final wrTopChanged = await mirrorVisualSignature(
+      frameTopChanged,
+      watchRegion: WatchRegion.topHalf,
+    );
+    expect(wrA, wrDrift);
+    expect(wrA, isNot(wrTopChanged));
+  });
+
+  test('MirrorRule supports maxIntervalSeconds heartbeat and fullRefreshEvery promotion', () async {
+    final persistence = _InMemoryRulePersistence();
+    final store = MirrorRuleStore(persistence: persistence);
+    await store.load();
+
+    final rule = MirrorRule(
+      id: MirrorRule.notificationId('com.dexcom.g7'),
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom G7',
+      targetDeviceKeys: const ['TAG-A'],
+      minIntervalSeconds: 30,
+      maxIntervalSeconds: 300,
+      watchRegion: WatchRegion.topHalf,
+      refreshMode: 'partial',
+      fullRefreshEvery: 2,
+    );
+    await store.upsert(rule);
+
+    // Two partial sends, then third promotes to full and resets counter.
+    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+    await store.recordSent(rule.id, 'TAG-A', 1000, contentKey: 'k1', usedFullRefresh: false);
+    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+    await store.recordSent(rule.id, 'TAG-A', 35000, contentKey: 'k2', usedFullRefresh: false);
+    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'full');
+    await store.recordSent(rule.id, 'TAG-A', 70000, contentKey: 'k3', usedFullRefresh: true);
+    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+
+    final live = store.ruleForId(rule.id)!;
+    expect(live.isHeartbeatDue('TAG-A', 70000 + 299000), isFalse);
+    expect(live.isHeartbeatDue('TAG-A', 70000 + 300000), isTrue);
+    expect(live.remainingHeartbeatMs('TAG-A', 70000 + 100000), 200000);
+
+    // Round-trip through JSON persistence.
+    final reloaded = MirrorRuleStore(persistence: persistence);
+    await reloaded.load();
+    final r2 = reloaded.ruleForId(rule.id)!;
+    expect(r2.maxIntervalSeconds, 300);
+    expect(r2.watchRegion, WatchRegion.topHalf);
+    expect(r2.fullRefreshEvery, 2);
+
+    store.dispose();
+    reloaded.dispose();
+  });
+
+  test('CapturedNotification preserves expectsRemoteView from platform map', () {
+    final n = CapturedNotification.fromMap(const {
+      'key': 'k1',
+      'packageName': 'com.dexcom.g7',
+      'appLabel': 'Dexcom G7',
+      'title': '',
+      'text': '',
+      'subText': '',
+      'postTimeMs': 1234,
+      'hasPicture': true,
+      'hasRemoteView': false,
+      'expectsRemoteView': true,
+    });
+    expect(n.expectsRemoteView, isTrue);
+    expect(n.hasRemoteView, isFalse);
   });
 }

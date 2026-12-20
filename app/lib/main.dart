@@ -21,6 +21,7 @@ import 'src/rust/ble.dart' as frb_ble;
 import 'src/shell/studio_shell.dart';
 import 'src/theme/studio_theme.dart';
 import 'src/widgets/display_studio_card.dart';
+import 'src/widgets/mirror_rule_sheet.dart';
 import 'src/widgets/physical_epaper_preview.dart';
 import 'src/widgets/studio_primitives.dart';
 import 'src/widgets/transfer_progress_card.dart';
@@ -1237,21 +1238,43 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
-  static String _formatInterval(int seconds) {
-    final mins = seconds ~/ 60;
-    return mins >= 1 ? '${mins}m' : '${seconds}s';
-  }
+  static String _formatInterval(int seconds) => formatMirrorInterval(seconds);
 
-  static String _formatLastSent(int? lastSentAtMs) {
-    if (lastSentAtMs == null) return 'Not sent yet';
-    final deltaSec =
-        ((DateTime.now().millisecondsSinceEpoch - lastSentAtMs) / 1000)
-            .floor()
-            .clamp(0, 86400 * 30);
-    if (deltaSec < 60) return 'Sent ${deltaSec}s ago';
-    final mins = deltaSec ~/ 60;
-    if (mins < 60) return 'Sent ${mins}m ago';
-    return 'Sent ${mins ~/ 60}h ago';
+  Future<void> _openMirrorRuleConfig(
+    MirrorRule rule, {
+    Uint8List? previewPng,
+  }) async {
+    final dims = _activeMirrorDimensions();
+    final aspect = (dims.width / dims.height.clamp(1, 10000)).clamp(0.6, 2.6);
+    Uint8List? effectivePreview = previewPng;
+    if (effectivePreview == null && rule.kind == MirrorRuleKind.notification) {
+      final match = CapturedNotification.selectBestForPackage(
+        _notificationMirror.notifications,
+        rule.sourceId,
+      );
+      if (match != null) {
+        effectivePreview = _notifCardPreviews[_notifPreviewCacheKey(match)];
+      }
+    }
+    final targets = [
+      for (final t in _ble.visibleTags)
+        MirrorRuleTargetOption(
+          deviceKey: t.deviceKey,
+          friendlyName:
+              _ble.cachedConfigFor(t.deviceKey)?.friendlyName ??
+              ((t.localName ?? '').isNotEmpty ? t.localName! : t.deviceKey),
+        ),
+    ];
+    final updated = await showMirrorRuleConfigSheet(
+      context: context,
+      rule: rule,
+      targets: targets,
+      previewPng: effectivePreview,
+      previewAspectRatio: aspect,
+    );
+    if (updated == null || !mounted) return;
+    await _mirrorRules.upsert(updated);
+    _scheduleMirrorWork(const Duration(milliseconds: 500));
   }
 
   Future<void> _toggleNotificationAutoRule(
@@ -1338,80 +1361,6 @@ class _StudioShellPageState extends State<StudioShellPage>
     unawaited(_runDueAutoMirrorRules());
   }
 
-  Future<void> _editRuleTargets(MirrorRule rule) async {
-    final available = _ble.visibleTags;
-    final selected = Set<String>.of(rule.targetDeviceKeys);
-    final saved = await showDialog<List<String>>(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setDialogState) {
-            final knownKeys = {
-              for (final t in available) t.deviceKey,
-              ...selected,
-            }.toList();
-            return AlertDialog(
-              title: Text('Targets for ${rule.label}'),
-              content: knownKeys.isEmpty
-                  ? const Text('No e-paper tags discovered yet.')
-                  : SizedBox(
-                      width: 320,
-                      child: ListView(
-                        shrinkWrap: true,
-                        children: [
-                          for (final key in knownKeys)
-                            CheckboxListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(
-                                _ble.cachedConfigFor(key)?.friendlyName ??
-                                    available
-                                        .where((t) => t.deviceKey == key)
-                                        .firstOrNull
-                                        ?.localName ??
-                                    key,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                key,
-                                style: const TextStyle(fontSize: 11),
-                              ),
-                              value: selected.contains(key),
-                              onChanged: (checked) {
-                                setDialogState(() {
-                                  if (checked == true) {
-                                    selected.add(key);
-                                  } else {
-                                    selected.remove(key);
-                                  }
-                                });
-                              },
-                            ),
-                        ],
-                      ),
-                    ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('Cancel'),
-                ),
-                FilledButton(
-                  onPressed: () =>
-                      Navigator.of(ctx).pop(selected.toList(growable: false)),
-                  child: const Text('Save'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-    if (saved == null) return;
-    await _mirrorRules.upsert(
-      rule.copyWith(targetDeviceKeys: saved, enabled: saved.isNotEmpty),
-    );
-  }
-
   void _onNotificationFeedChanged() {
     if (!mounted) return;
     setState(() {});
@@ -1435,23 +1384,26 @@ class _StudioShellPageState extends State<StudioShellPage>
       }
     }
 
+    // Mark cooling-down targets of matching notification rules as pending so
+    // coalesced updates flush right when minIntervalSeconds expires.
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final activePackages = _notificationMirror.notifications
+        .map((n) => n.packageName)
+        .toSet();
+    for (final rule in _mirrorRules.rules) {
+      if (!rule.enabled || rule.kind != MirrorRuleKind.notification) continue;
+      if (!activePackages.contains(rule.sourceId)) continue;
+      final cooling = [
+        for (final key in rule.targetDeviceKeys)
+          if (rule.remainingCooldownMs(key, nowMs) > 0) key,
+      ];
+      if (cooling.isNotEmpty) {
+        unawaited(_mirrorRules.markPending(rule.id, cooling));
+      }
+    }
+
     // Coalesce rapid updates cleanly through the single serialized timer.
     _scheduleMirrorWork(const Duration(milliseconds: 1200));
-  }
-
-  Future<void> _cycleRuleInterval(MirrorRule rule) async {
-    const options = [30, 60, 120, 300, 900, 1800];
-    final idx = options.indexOf(rule.minIntervalSeconds);
-    final next = options[(idx + 1) % options.length];
-    await _mirrorRules.upsert(rule.copyWith(minIntervalSeconds: next));
-    _scheduleMirrorWork(const Duration(milliseconds: 500));
-  }
-
-  Future<void> _cycleRuleRefreshMode(MirrorRule rule) async {
-    const options = ['full', 'partial', 'fast'];
-    final idx = options.indexOf(rule.refreshMode);
-    final next = options[(idx + 1) % options.length];
-    await _mirrorRules.upsert(rule.copyWith(refreshMode: next));
   }
 
   static const MethodChannel _deviceStoreChannel = MethodChannel(
@@ -1889,7 +1841,7 @@ class _StudioShellPageState extends State<StudioShellPage>
                               ),
                             ),
                             Text(
-                              '${rule.targetDeviceKeys.length} tag(s) · Every ${_formatInterval(rule.minIntervalSeconds)} · ${_formatLastSent(rule.lastSentAtMs)}',
+                              '${rule.targetDeviceKeys.length} tag(s) · ${formatRuleStatusLine(rule)}',
                               style: const TextStyle(
                                 fontSize: 11,
                                 color: StudioColors.mutedInk,
@@ -1897,6 +1849,12 @@ class _StudioShellPageState extends State<StudioShellPage>
                             ),
                           ],
                         ),
+                      ),
+                      IconButton(
+                        tooltip: 'Configure rule',
+                        icon: const Icon(Icons.tune, size: 18),
+                        onPressed: () =>
+                            unawaited(_openMirrorRuleConfig(rule)),
                       ),
                       Switch(
                         value: rule.enabled,
@@ -1908,48 +1866,6 @@ class _StudioShellPageState extends State<StudioShellPage>
                         icon: const Icon(Icons.close, size: 16),
                         onPressed: () =>
                             unawaited(_mirrorRules.remove(rule.id)),
-                      ),
-                    ],
-                  ),
-                  Wrap(
-                    spacing: 8,
-                    children: [
-                      ActionChip(
-                        avatar: const Icon(Icons.devices_outlined, size: 14),
-                        label: Text(
-                          'Targets (${rule.targetDeviceKeys.length})',
-                          style: const TextStyle(fontSize: 11),
-                        ),
-                        onPressed: () => unawaited(_editRuleTargets(rule)),
-                      ),
-                      ActionChip(
-                        avatar: const Icon(Icons.schedule, size: 14),
-                        label: Text(
-                          'Min ${_formatInterval(rule.minIntervalSeconds)}',
-                          style: const TextStyle(fontSize: 11),
-                        ),
-                        onPressed: () => unawaited(_cycleRuleInterval(rule)),
-                      ),
-                      ActionChip(
-                        avatar: const Icon(Icons.bolt_outlined, size: 14),
-                        label: Text(
-                          rule.refreshMode,
-                          style: const TextStyle(fontSize: 11),
-                        ),
-                        onPressed: () => unawaited(_cycleRuleRefreshMode(rule)),
-                      ),
-                      FilterChip(
-                        label: const Text(
-                          'On update',
-                          style: TextStyle(fontSize: 11),
-                        ),
-                        selected: rule.onlyOnUpdate,
-                        visualDensity: VisualDensity.compact,
-                        onSelected: (v) => unawaited(
-                          _mirrorRules.upsert(
-                            rule.copyWith(onlyOnUpdate: v),
-                          ),
-                        ),
                       ),
                     ],
                   ),
@@ -2555,58 +2471,35 @@ class _StudioShellPageState extends State<StudioShellPage>
                                     ),
                                   ),
                                   const SizedBox(height: 6),
-                                  Wrap(
-                                    spacing: 6,
-                                    runSpacing: 4,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
+                                  Row(
                                     children: [
                                       if (rule != null && autoOn) ...[
-                                        ActionChip(
-                                          avatar: const Icon(
-                                            Icons.devices_outlined,
-                                            size: 13,
-                                          ),
-                                          label: Text(
-                                            '${rule.targetDeviceKeys.length} tag(s)',
+                                        Expanded(
+                                          child: Text(
+                                            '${rule.targetDeviceKeys.length} tag(s) · ${formatRuleStatusLine(rule)}',
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
                                               fontSize: 11,
+                                              color: StudioColors.mutedInk,
                                             ),
-                                          ),
-                                          visualDensity: VisualDensity.compact,
-                                          onPressed: () =>
-                                              unawaited(_editRuleTargets(rule)),
-                                        ),
-                                        ActionChip(
-                                          avatar: const Icon(
-                                            Icons.schedule,
-                                            size: 13,
-                                          ),
-                                          label: Text(
-                                            'Min ${_formatInterval(rule.minIntervalSeconds)}',
-                                            style: const TextStyle(
-                                              fontSize: 11,
-                                            ),
-                                          ),
-                                          visualDensity: VisualDensity.compact,
-                                          onPressed: () => unawaited(
-                                            _cycleRuleInterval(rule),
                                           ),
                                         ),
-                                        ActionChip(
-                                          avatar: const Icon(
-                                            Icons.bolt_outlined,
-                                            size: 13,
-                                          ),
-                                          label: Text(
-                                            rule.refreshMode,
-                                            style: const TextStyle(
-                                              fontSize: 11,
+                                        const SizedBox(width: 6),
+                                        FilledButton.tonalIcon(
+                                          onPressed: () => unawaited(
+                                            _openMirrorRuleConfig(
+                                              rule,
+                                              previewPng: previewPng,
                                             ),
                                           ),
-                                          visualDensity: VisualDensity.compact,
-                                          onPressed: () => unawaited(
-                                            _cycleRuleRefreshMode(rule),
+                                          icon: const Icon(
+                                            Icons.tune,
+                                            size: 15,
+                                          ),
+                                          label: const Text(
+                                            'Configure',
+                                            style: TextStyle(fontSize: 12),
                                           ),
                                         ),
                                       ] else
@@ -2766,12 +2659,13 @@ class _StudioShellPageState extends State<StudioShellPage>
                               ),
                               if (rule != null && autoOn)
                                 ActionChip(
+                                  avatar: const Icon(Icons.tune, size: 14),
                                   label: Text(
                                     'Every ${_formatInterval(rule.minIntervalSeconds)}',
                                     style: const TextStyle(fontSize: 11),
                                   ),
                                   onPressed: () =>
-                                      unawaited(_cycleRuleInterval(rule)),
+                                      unawaited(_openMirrorRuleConfig(rule)),
                                 ),
                             ],
                           ),

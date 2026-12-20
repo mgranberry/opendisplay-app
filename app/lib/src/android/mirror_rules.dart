@@ -18,8 +18,94 @@ String mirrorContentHash(Uint8List bytes) {
   return '${bytes.length}:${hash.toRadixString(16).padLeft(8, '0')}';
 }
 
+/// Normalized `[0.0, 1.0]` crop rectangle within a rendered frame used to
+/// gate mirror updates on a specific area (e.g., Dexcom G7's top reading &
+/// trend-arrow band while ignoring the 30 s 1-px bottom chart scroll).
+@immutable
+class WatchRegion {
+  const WatchRegion({
+    required this.left,
+    required this.top,
+    required this.right,
+    required this.bottom,
+  });
+
+  final double left;
+  final double top;
+  final double right;
+  final double bottom;
+
+  /// Top half / header band (`0%..48%` height), matching Dexcom G7's reading
+  /// and trend arrow band (`y = 0..282` of `600`).
+  static const WatchRegion topHalf = WatchRegion(
+    left: 0.0,
+    top: 0.0,
+    right: 1.0,
+    bottom: 0.48,
+  );
+
+  /// Top third (`0%..34%` height).
+  static const WatchRegion topThird = WatchRegion(
+    left: 0.0,
+    top: 0.0,
+    right: 1.0,
+    bottom: 0.34,
+  );
+
+  double get width => (right - left).clamp(0.05, 1.0);
+  double get height => (bottom - top).clamp(0.05, 1.0);
+
+  WatchRegion normalized() {
+    final l = left.clamp(0.0, 0.95);
+    final t = top.clamp(0.0, 0.95);
+    final r = right.clamp(l + 0.05, 1.0);
+    final b = bottom.clamp(t + 0.05, 1.0);
+    return WatchRegion(left: l, top: t, right: r, bottom: b);
+  }
+
+  String get tag =>
+      '${(left * 1000).round()},${(top * 1000).round()},${(right * 1000).round()},${(bottom * 1000).round()}';
+
+  Map<String, Object?> toJson() => {
+    'left': left,
+    'top': top,
+    'right': right,
+    'bottom': bottom,
+  };
+
+  static WatchRegion? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final l = (raw['left'] as num?)?.toDouble();
+    final t = (raw['top'] as num?)?.toDouble();
+    final r = (raw['right'] as num?)?.toDouble();
+    final b = (raw['bottom'] as num?)?.toDouble();
+    if (l == null || t == null || r == null || b == null) return null;
+    return WatchRegion(left: l, top: t, right: r, bottom: b).normalized();
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is WatchRegion &&
+      (left - other.left).abs() < 1e-4 &&
+      (top - other.top).abs() < 1e-4 &&
+      (right - other.right).abs() < 1e-4 &&
+      (bottom - other.bottom).abs() < 1e-4;
+
+  @override
+  int get hashCode => Object.hash(
+    (left * 1000).round(),
+    (top * 1000).round(),
+    (right * 1000).round(),
+    (bottom * 1000).round(),
+  );
+}
+
 /// Computes an exact FNV-1a 32-bit digest over raw decoded RGBA pixel bytes
 /// plus render-context metadata ([tag]).
+///
+/// When [watchRegion] is provided, hashes only the RGBA pixels inside that
+/// normalized rectangle so scrolling elements outside the region (such as
+/// Dexcom G7's 30 s 1-px chart drift) do not trigger redundant refreshes.
 ///
 /// Unlike compressed PNG hashing, this ignores zlib/metadata differences and
 /// `sbn.postTime` bumps. Unlike a coarse `48×30` thumbnail, this catches
@@ -27,6 +113,7 @@ String mirrorContentHash(Uint8List bytes) {
 Future<String> mirrorVisualSignature(
   Uint8List pngBytes, {
   String tag = '',
+  WatchRegion? watchRegion,
 }) async {
   ui.Codec? codec;
   ui.Image? image;
@@ -37,7 +124,29 @@ Future<String> mirrorVisualSignature(
     final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (data == null) return '${mirrorContentHash(pngBytes)}:$tag';
     final rgba = data.buffer.asUint8List();
-    return 'rgba:${image.width}x${image.height}:${mirrorContentHash(rgba)}:$tag';
+    if (watchRegion == null) {
+      return 'rgba:${image.width}x${image.height}:${mirrorContentHash(rgba)}:$tag';
+    }
+    final r = watchRegion.normalized();
+    final w = image.width;
+    final h = image.height;
+    final x0 = (r.left * w).round().clamp(0, w - 1);
+    final y0 = (r.top * h).round().clamp(0, h - 1);
+    final x1 = (r.right * w).round().clamp(x0 + 1, w);
+    final y1 = (r.bottom * h).round().clamp(y0 + 1, h);
+    var hash = 0x811c9dc5;
+    var count = 0;
+    for (var y = y0; y < y1; y++) {
+      final rowStart = (y * w + x0) * 4;
+      final rowEnd = (y * w + x1) * 4;
+      for (var i = rowStart; i < rowEnd; i++) {
+        hash ^= rgba[i];
+        hash = (hash * 0x01000193) & 0xFFFFFFFF;
+        count++;
+      }
+    }
+    final digest = '$count:${hash.toRadixString(16).padLeft(8, '0')}';
+    return 'rgba:${w}x$h:wr(${r.tag}):$digest:$tag';
   } catch (_) {
     return '${mirrorContentHash(pngBytes)}:$tag';
   } finally {
@@ -67,19 +176,24 @@ class MirrorRule {
     required List<String> targetDeviceKeys,
     this.enabled = true,
     this.minIntervalSeconds = 300,
+    this.maxIntervalSeconds,
+    this.watchRegion,
     this.privacyFilter = MirrorPrivacyFilter.full,
     this.autoContrast = false,
     this.algorithm = 'floyd_steinberg',
     this.refreshMode = 'full',
+    this.fullRefreshEvery = 0,
     this.onlyOnUpdate = true,
     Map<String, int> lastSentByTargetMs = const {},
     Map<String, String> lastContentKeyByTarget = const {},
+    Map<String, int> partialCountByTarget = const {},
     Set<String> pendingTargets = const {},
   }) : targetDeviceKeys = List.unmodifiable(
          targetDeviceKeys.where((k) => k.isNotEmpty).toSet(),
        ),
        lastSentByTargetMs = Map.unmodifiable(lastSentByTargetMs),
        lastContentKeyByTarget = Map.unmodifiable(lastContentKeyByTarget),
+       partialCountByTarget = Map.unmodifiable(partialCountByTarget),
        pendingTargets = Set.unmodifiable(pendingTargets);
 
   final String id;
@@ -89,16 +203,28 @@ class MirrorRule {
   final List<String> targetDeviceKeys;
   final bool enabled;
   final int minIntervalSeconds;
+  /// Optional max-age heartbeat in seconds. When set, pushes a fresh frame
+  /// once this interval elapses even if the watched region did not change
+  /// (e.g., refresh a Dexcom graph every 5m even when the reading stays flat).
+  final int? maxIntervalSeconds;
+  /// Optional normalized crop box whose pixels determine whether content
+  /// changed. When `null`, compares the entire rendered frame.
+  final WatchRegion? watchRegion;
   final MirrorPrivacyFilter privacyFilter;
   final bool autoContrast;
   final String algorithm;
   /// Preferred EPD refresh style (`full`, `fast`, `partial`, etc.).
   final String refreshMode;
+  /// When [refreshMode] is not `'full'` and `fullRefreshEvery > 0`, promotes
+  /// every `(fullRefreshEvery + 1)`-th update on a target to `'full'` to clear
+  /// e-paper ghosting.
+  final int fullRefreshEvery;
   /// When true, only pushes when source content/timestamp has changed since
   /// the last push to that target (avoids redundant e-paper flashes).
   final bool onlyOnUpdate;
   final Map<String, int> lastSentByTargetMs;
   final Map<String, String> lastContentKeyByTarget;
+  final Map<String, int> partialCountByTarget;
   /// Targets that received a push update during cooldown and should send the
   /// latest data as soon as [minIntervalSeconds] elapses.
   final Set<String> pendingTargets;
@@ -118,13 +244,19 @@ class MirrorRule {
     List<String>? targetDeviceKeys,
     bool? enabled,
     int? minIntervalSeconds,
+    int? maxIntervalSeconds,
+    bool clearMaxInterval = false,
+    WatchRegion? watchRegion,
+    bool clearWatchRegion = false,
     MirrorPrivacyFilter? privacyFilter,
     bool? autoContrast,
     String? algorithm,
     String? refreshMode,
+    int? fullRefreshEvery,
     bool? onlyOnUpdate,
     Map<String, int>? lastSentByTargetMs,
     Map<String, String>? lastContentKeyByTarget,
+    Map<String, int>? partialCountByTarget,
     Set<String>? pendingTargets,
   }) {
     return MirrorRule(
@@ -135,16 +267,54 @@ class MirrorRule {
       targetDeviceKeys: targetDeviceKeys ?? this.targetDeviceKeys,
       enabled: enabled ?? this.enabled,
       minIntervalSeconds: minIntervalSeconds ?? this.minIntervalSeconds,
+      maxIntervalSeconds: clearMaxInterval
+          ? null
+          : (maxIntervalSeconds ?? this.maxIntervalSeconds),
+      watchRegion: clearWatchRegion
+          ? null
+          : (watchRegion ?? this.watchRegion),
       privacyFilter: privacyFilter ?? this.privacyFilter,
       autoContrast: autoContrast ?? this.autoContrast,
       algorithm: algorithm ?? this.algorithm,
       refreshMode: refreshMode ?? this.refreshMode,
+      fullRefreshEvery: fullRefreshEvery ?? this.fullRefreshEvery,
       onlyOnUpdate: onlyOnUpdate ?? this.onlyOnUpdate,
       lastSentByTargetMs: lastSentByTargetMs ?? this.lastSentByTargetMs,
       lastContentKeyByTarget:
           lastContentKeyByTarget ?? this.lastContentKeyByTarget,
+      partialCountByTarget: partialCountByTarget ?? this.partialCountByTarget,
       pendingTargets: pendingTargets ?? this.pendingTargets,
     );
+  }
+
+  /// Returns true when [maxIntervalSeconds] is configured and [targetKey] has
+  /// gone at least that long since its last send.
+  bool isHeartbeatDue(String targetKey, int nowMs) {
+    final maxSec = maxIntervalSeconds;
+    if (maxSec == null || maxSec < 30) return false;
+    final last = lastSentByTargetMs[targetKey];
+    if (last == null) return false;
+    return nowMs - last >= maxSec.clamp(30, 86400) * 1000;
+  }
+
+  /// Remaining milliseconds until the next heartbeat for [targetKey], or `null`
+  /// if heartbeat is disabled or [targetKey] has never been sent.
+  int? remainingHeartbeatMs(String targetKey, int nowMs) {
+    final maxSec = maxIntervalSeconds;
+    if (maxSec == null || maxSec < 30) return null;
+    final last = lastSentByTargetMs[targetKey];
+    if (last == null) return null;
+    final maxMs = maxSec.clamp(30, 86400) * 1000;
+    final rem = maxMs - (nowMs - last);
+    return rem > 0 ? rem : 0;
+  }
+
+  /// Effective refresh mode for [targetKey], promoting to `'full'` when
+  /// [fullRefreshEvery] consecutive non-full refreshes have elapsed.
+  String effectiveRefreshModeFor(String targetKey) {
+    if (refreshMode == 'full' || fullRefreshEvery <= 0) return refreshMode;
+    final count = partialCountByTarget[targetKey] ?? 0;
+    return count >= fullRefreshEvery ? 'full' : refreshMode;
   }
 
   /// Returns remaining cooldown milliseconds for [targetKey] at [nowMs] (`0` if ready).
@@ -210,13 +380,18 @@ class MirrorRule {
     'targetDeviceKeys': targetDeviceKeys,
     'enabled': enabled,
     'minIntervalSeconds': minIntervalSeconds,
+    if (maxIntervalSeconds != null) 'maxIntervalSeconds': maxIntervalSeconds,
+    if (watchRegion != null) 'watchRegion': watchRegion!.toJson(),
     'privacyFilter': privacyFilter.name,
     'autoContrast': autoContrast,
     'algorithm': algorithm,
     'refreshMode': refreshMode,
+    if (fullRefreshEvery > 0) 'fullRefreshEvery': fullRefreshEvery,
     'onlyOnUpdate': onlyOnUpdate,
     'lastSentByTargetMs': lastSentByTargetMs,
     'lastContentKeyByTarget': lastContentKeyByTarget,
+    if (partialCountByTarget.isNotEmpty)
+      'partialCountByTarget': partialCountByTarget,
     'pendingTargets': pendingTargets.toList(growable: false),
   };
 
@@ -269,6 +444,21 @@ class MirrorRule {
       }
     }
 
+    final partialMap = <String, int>{};
+    final rawPartial = json['partialCountByTarget'];
+    if (rawPartial is Map<String, Object?>) {
+      for (final entry in rawPartial.entries) {
+        if (entry.value is num) {
+          partialMap[entry.key] = (entry.value as num).toInt().clamp(0, 10000);
+        }
+      }
+    }
+
+    final rawMaxSec = (json['maxIntervalSeconds'] as num?)?.toInt();
+    final maxSec = (rawMaxSec != null && rawMaxSec >= 30)
+        ? rawMaxSec.clamp(30, 86400)
+        : null;
+
     return MirrorRule(
       id: (json['id'] as String?) ?? '',
       kind: switch (kindStr) {
@@ -282,6 +472,8 @@ class MirrorRule {
       enabled: (json['enabled'] as bool?) ?? true,
       minIntervalSeconds: ((json['minIntervalSeconds'] as num?)?.toInt() ?? 300)
           .clamp(10, 86400),
+      maxIntervalSeconds: maxSec,
+      watchRegion: WatchRegion.fromJson(json['watchRegion']),
       privacyFilter: MirrorPrivacyFilter.values.firstWhere(
         (p) => p.name == privacyStr,
         orElse: () => MirrorPrivacyFilter.icon,
@@ -289,9 +481,12 @@ class MirrorRule {
       autoContrast: (json['autoContrast'] as bool?) ?? false,
       algorithm: (json['algorithm'] as String?) ?? 'floyd_steinberg',
       refreshMode: (json['refreshMode'] as String?) ?? 'full',
+      fullRefreshEvery: ((json['fullRefreshEvery'] as num?)?.toInt() ?? 0)
+          .clamp(0, 100),
       onlyOnUpdate: (json['onlyOnUpdate'] as bool?) ?? true,
       lastSentByTargetMs: sentMap,
       lastContentKeyByTarget: contentMap,
+      partialCountByTarget: partialMap,
       pendingTargets: pending,
     );
   }
@@ -430,6 +625,7 @@ class MirrorRuleStore extends ChangeNotifier {
     String targetKey,
     int nowMs, {
     String? contentKey,
+    bool usedFullRefresh = true,
   }) => _mutate(() {
     final existing = _rules[id];
     if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
@@ -445,11 +641,18 @@ class MirrorRuleStore extends ChangeNotifier {
     if (contentKey != null && contentKey.isNotEmpty) {
       nextContent[targetKey] = contentKey;
     }
+    final nextPartial = Map<String, int>.of(existing.partialCountByTarget);
+    if (usedFullRefresh) {
+      nextPartial[targetKey] = 0;
+    } else {
+      nextPartial[targetKey] = (nextPartial[targetKey] ?? 0) + 1;
+    }
     final nextPending = Set<String>.of(existing.pendingTargets)
       ..remove(targetKey);
     _rules[id] = existing.copyWith(
       lastSentByTargetMs: nextMap,
       lastContentKeyByTarget: nextContent,
+      partialCountByTarget: nextPartial,
       pendingTargets: nextPending,
     );
   });

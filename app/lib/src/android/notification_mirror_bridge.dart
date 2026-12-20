@@ -55,6 +55,7 @@ class CapturedNotification {
     this.isOngoing = false,
     this.hasPicture = false,
     this.hasRemoteView = false,
+    this.expectsRemoteView = false,
     this.hasLargeIcon = false,
     this.contentFingerprint = '',
   });
@@ -74,6 +75,11 @@ class CapturedNotification {
   final bool isOngoing;
   final bool hasPicture;
   final bool hasRemoteView;
+  /// True when Android reports a custom `bigContentView` or `contentView`.
+  /// If `expectsRemoteView && !hasRemoteView`, view inflation failed (e.g.,
+  /// transient early connect) and callers should skip instead of falling back
+  /// to a mismatched `picturePng`-only frame.
+  final bool expectsRemoteView;
   final bool hasLargeIcon;
   final String contentFingerprint;
 
@@ -94,7 +100,8 @@ class CapturedNotification {
     for (final n in items) {
       if (n.packageName != packageName) continue;
       final score =
-          (n.hasRemoteView ? 8 : 0) +
+          (n.hasRemoteView ? 16 : 0) +
+          (n.expectsRemoteView ? 8 : 0) +
           (n.hasPicture ? 4 : 0) +
           (n.hasLargeIcon ? 2 : 0) +
           ((n.title.isNotEmpty || n.text.isNotEmpty) ? 1 : 0);
@@ -123,6 +130,7 @@ class CapturedNotification {
       isOngoing: (map['isOngoing'] as bool?) ?? false,
       hasPicture: (map['hasPicture'] as bool?) ?? false,
       hasRemoteView: (map['hasRemoteView'] as bool?) ?? false,
+      expectsRemoteView: (map['expectsRemoteView'] as bool?) ?? false,
       hasLargeIcon: (map['hasLargeIcon'] as bool?) ?? false,
       contentFingerprint: (map['contentFingerprint'] as String?) ?? '',
     );

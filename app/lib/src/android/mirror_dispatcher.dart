@@ -194,6 +194,17 @@ class MirrorDispatcher {
               await ruleStore.clearPending(liveRule.id, targetKey);
               continue;
             }
+            // Never fall back to a mismatched picture-only card when a custom
+            // RemoteViews (e.g., Dexcom G7) temporarily failed to inflate.
+            if (effectivePrivacy == MirrorPrivacyFilter.full &&
+                match.expectsRemoteView &&
+                !match.hasRemoteView) {
+              debugPrint(
+                '[mirror] rule=${liveRule.id} target=$targetKey skipped: waiting for RemoteViews',
+              );
+              skipped++;
+              continue;
+            }
             NotificationAssets? assets;
             if (effectivePrivacy == MirrorPrivacyFilter.full &&
                 (match.hasVisuals || match.hasLargeIcon)) {
@@ -254,6 +265,11 @@ class MirrorDispatcher {
                   globalPrivacyFilter,
                   item.privacyFilter,
                 );
+                if (itemPrivacy == MirrorPrivacyFilter.full &&
+                    match.expectsRemoteView &&
+                    !match.hasRemoteView) {
+                  continue;
+                }
                 NotificationAssets? assets;
                 if (itemPrivacy == MirrorPrivacyFilter.full &&
                     (match.hasVisuals || match.hasLargeIcon)) {
@@ -287,11 +303,20 @@ class MirrorDispatcher {
             continue;
           }
 
-          final effectiveRefreshMode = liveRule.refreshMode;
+          final effectiveRefreshMode = liveRule.effectiveRefreshModeFor(
+            targetKey,
+          );
           final renderTag =
               '${colorSchemeWire}_${liveRule.algorithm}_${effectivePrivacy.name}_${liveRule.autoContrast}';
-          final contentKey = await mirrorVisualSignature(png, tag: renderTag);
-          if (!force && !liveRule.hasNewContentFor(targetKey, contentKey)) {
+          final contentKey = await mirrorVisualSignature(
+            png,
+            tag: renderTag,
+            watchRegion: liveRule.watchRegion,
+          );
+          final heartbeatDue = liveRule.isHeartbeatDue(targetKey, nowMs);
+          if (!force &&
+              !heartbeatDue &&
+              !liveRule.hasNewContentFor(targetKey, contentKey)) {
             debugPrint(
               '[mirror] rule=${liveRule.id} target=$targetKey skipped: unchanged',
             );
@@ -336,6 +361,7 @@ class MirrorDispatcher {
               targetKey,
               DateTime.now().millisecondsSinceEpoch,
               contentKey: contentKey,
+              usedFullRefresh: effectiveRefreshMode == 'full',
             );
           } else {
             failed++;
@@ -361,12 +387,21 @@ class MirrorDispatcher {
 
   int? _computeSoonestCooldownDelay(int nowMs) {
     int? soonest;
+    void consider(int ms) {
+      if (ms <= 0) return;
+      if (soonest == null || ms < soonest!) soonest = ms;
+    }
+
     for (final rule in ruleStore.rules) {
       if (!rule.enabled) continue;
       for (final key in rule.targetDeviceKeys) {
-        final rem = rule.remainingCooldownMs(key, nowMs);
-        if (rem <= 0) continue;
-        if (soonest == null || rem < soonest) soonest = rem;
+        if (rule.pendingTargets.contains(key)) {
+          consider(rule.remainingCooldownMs(key, nowMs));
+        }
+        final hb = rule.remainingHeartbeatMs(key, nowMs);
+        if (hb != null && hb > 0) {
+          consider(hb);
+        }
       }
     }
     return soonest;

@@ -4,25 +4,27 @@ import android.app.Notification
 import android.app.Person
 import android.content.ComponentName
 import android.content.Context
-import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.RemoteViews
-import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
 import kotlin.math.roundToInt
 
@@ -57,10 +59,12 @@ class NotificationMirrorService : NotificationListenerService() {
         private var connectedAtMs: Long = 0L
 
         private val lock = Any()
+        private val mainHandler = Handler(Looper.getMainLooper())
         private val seq = AtomicLong(0L)
         private val captured = ArrayDeque<Map<String, Any?>>()
         private val assetsByKey = ConcurrentHashMap<String, NotificationAssets>()
         private val fingerprintByKey = ConcurrentHashMap<String, String>()
+        private val watchCrcByPackage = ConcurrentHashMap<String, Long>()
         private val listeners = CopyOnWriteArraySet<(Long, List<Map<String, Any?>>) -> Unit>()
 
         fun isAccessEnabled(context: Context): Boolean {
@@ -93,6 +97,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 captured.clear()
                 assetsByKey.clear()
                 fingerprintByKey.clear()
+                watchCrcByPackage.clear()
                 seq.incrementAndGet() to emptyList<Map<String, Any?>>()
             }
             notifyListeners(version, snapshot)
@@ -189,11 +194,7 @@ class NotificationMirrorService : NotificationListenerService() {
         try {
             val active = activeNotifications ?: return
             val encoded = active
-                .mapNotNull { sbn ->
-                    encodeNotification(sbn)?.also { (meta, assets) ->
-                        recordDebugCapture("connected", true, sbn, meta, assets)
-                    }
-                }
+                .mapNotNull { sbn -> encodeNotification(sbn)?.let { it.first to it.second } }
                 .sortedByDescending { (it.first["postTimeMs"] as? Long) ?: 0L }
                 .take(MAX_CAPTURED)
             replaceAll(encoded)
@@ -216,22 +217,34 @@ class NotificationMirrorService : NotificationListenerService() {
             removeByKey(sbn.key)
             return
         }
-        val changed = pushIfChanged(encoded.first, encoded.second)
-        recordDebugCapture("posted", changed, sbn, encoded.first, encoded.second)
+        val (meta, assets, watchCrc) = encoded
+        val changed = pushIfChanged(meta, assets)
         if (!changed) {
             // Identical notification content (e.g. keepalive postTime bump):
             // do not wake Flutter or JobScheduler.
             return
         }
-        val hasVisual = (encoded.first["hasRemoteView"] == true) ||
-            (encoded.first["hasPicture"] == true)
+        // If this notification declares a custom RemoteViews that failed to
+        // inflate, do not wake background sync to send a mismatched fallback.
+        if (meta["expectsRemoteView"] == true && meta["hasRemoteView"] != true) {
+            return
+        }
+        val hasVisual = (meta["hasRemoteView"] == true) ||
+            (meta["hasPicture"] == true)
         val isKeepalive = sbn.isOngoing && !hasVisual
         if (!isKeepalive && !MainActivity.isInForeground) {
+            val watchChanged = if (watchCrc != null) {
+                val prev = watchCrcByPackage.put(sbn.packageName, watchCrc)
+                prev == null || prev != watchCrc
+            } else {
+                true
+            }
             val now = System.currentTimeMillis()
             val settleRem = (connectedAtMs + INITIAL_SETTLE_MS - now).coerceAtLeast(0L)
             val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
                 applicationContext,
                 sbn.packageName,
+                watchRegionChanged = watchChanged,
             )
             if (delayMs != null) {
                 val effectiveDelay = maxOf(delayMs, settleRem)
@@ -249,7 +262,9 @@ class NotificationMirrorService : NotificationListenerService() {
         removeByKey(sbn?.key)
     }
 
-    private fun encodeNotification(sbn: StatusBarNotification): Pair<Map<String, Any?>, NotificationAssets?>? {
+    private fun encodeNotification(
+        sbn: StatusBarNotification,
+    ): Triple<Map<String, Any?>, NotificationAssets?, Long?>? {
         if (sbn.packageName == applicationContext.packageName) {
             return null
         }
@@ -275,7 +290,14 @@ class NotificationMirrorService : NotificationListenerService() {
         // Person metadata rather than assuming EXTRA_TITLE is a safe identity.
         val sender = extractStructuredSender(notification)
 
-        val remoteViewPng = extractRemoteViewPng(notification)
+        @Suppress("DEPRECATION")
+        val expectsRemoteView =
+            notification.bigContentView != null || notification.contentView != null
+        val watchRegion = MirrorJobScheduler.watchRegionForPackage(
+            applicationContext,
+            sbn.packageName,
+        )
+        val (remoteViewPng, watchCrc) = extractRemoteViewPngOnMain(notification, watchRegion)
         val picturePng = extractPicturePng(notification)
         val largeIconPng = extractLargeIconPng(notification)
 
@@ -323,10 +345,11 @@ class NotificationMirrorService : NotificationListenerService() {
             "isOngoing" to sbn.isOngoing,
             "hasPicture" to (picturePng != null),
             "hasRemoteView" to (remoteViewPng != null),
+            "expectsRemoteView" to expectsRemoteView,
             "hasLargeIcon" to (largeIconPng != null),
             "contentFingerprint" to fingerprint,
         )
-        return meta to assets
+        return Triple(meta, assets, watchCrc)
     }
 
     private fun computeContentFingerprint(
@@ -352,71 +375,6 @@ class NotificationMirrorService : NotificationListenerService() {
             crc.update(picturePng, 0, picturePng.size)
         }
         return "${remoteViewPng?.size ?: 0}:${picturePng?.size ?: 0}:${crc.value.toString(16)}"
-    }
-
-    /**
-     * In debug builds, appends full notification metadata and deduplicated PNG
-     * blobs to `filesDir/od_notif_capture/` so traces can be pulled into
-     * Parquet for offline reconstruction and UX analysis.
-     */
-    private fun recordDebugCapture(
-        eventType: String,
-        changed: Boolean,
-        sbn: StatusBarNotification,
-        meta: Map<String, Any?>,
-        assets: NotificationAssets?,
-    ) {
-        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
-        try {
-            val root = File(applicationContext.filesDir, "od_notif_capture")
-            val blobsDir = File(root, "blobs").apply { mkdirs() }
-
-            fun writeBlob(bytes: ByteArray?): String? {
-                if (bytes == null || bytes.isEmpty()) return null
-                val crc = CRC32().apply { update(bytes) }.value.toString(16).padStart(8, '0')
-                val name = "${bytes.size}_$crc.png"
-                val file = File(blobsDir, name)
-                if (!file.exists()) {
-                    file.writeBytes(bytes)
-                }
-                return name
-            }
-
-            val obj = JSONObject().apply {
-                put("capturedAtMs", System.currentTimeMillis())
-                put("eventType", eventType)
-                put("changed", changed)
-                put("key", meta["key"])
-                put("notificationId", meta["notificationId"])
-                put("channelId", meta["channelId"])
-                put("packageName", meta["packageName"])
-                put("appLabel", meta["appLabel"])
-                put("sender", meta["sender"])
-                put("title", meta["title"])
-                put("text", meta["text"])
-                put("subText", meta["subText"])
-                put("postTimeMs", meta["postTimeMs"])
-                put("whenMs", sbn.notification?.`when` ?: 0L)
-                put("category", meta["category"])
-                put("flags", sbn.notification?.flags ?: 0)
-                put("visibility", sbn.notification?.visibility ?: 0)
-                put("isOngoing", meta["isOngoing"])
-                put("hasPicture", meta["hasPicture"])
-                put("hasRemoteView", meta["hasRemoteView"])
-                put("hasLargeIcon", meta["hasLargeIcon"])
-                put("contentFingerprint", meta["contentFingerprint"])
-                put("remoteViewFile", writeBlob(assets?.remoteViewPng))
-                put("pictureFile", writeBlob(assets?.picturePng))
-                put("largeIconFile", writeBlob(assets?.largeIconPng))
-            }
-            val eventsFile = File(root, "events.jsonl")
-            if (eventsFile.exists() && eventsFile.length() > 16L * 1024L * 1024L) {
-                eventsFile.delete()
-            }
-            eventsFile.appendText(obj.toString() + "\n")
-        } catch (_: Exception) {
-            // Never disrupt live notification capture.
-        }
     }
 
     private fun extractStructuredSender(notification: Notification): String? {
@@ -473,20 +431,40 @@ class NotificationMirrorService : NotificationListenerService() {
         return legacy?.let { encodeScaledPng(it, MAX_ICON_SIZE, MAX_ICON_SIZE) }
     }
 
+    private fun extractRemoteViewPngOnMain(
+        notification: Notification,
+        watchRegion: FloatArray?,
+    ): Pair<ByteArray?, Long?> {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return extractRemoteViewPng(notification, watchRegion)
+        }
+        val result = AtomicReference<Pair<ByteArray?, Long?>>(null to null)
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                result.set(extractRemoteViewPng(notification, watchRegion))
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(1_200L, TimeUnit.MILLISECONDS)
+        return result.get()
+    }
+
     /**
      * Renders custom notification `RemoteViews` (`bigContentView` preferred,
      * falling back to `contentView`) such as Dexcom G7's blood glucose readout,
      * warning icon, and trend graph into a crisp, e-paper-ready PNG.
      *
-     * - Forces light mode (`UI_MODE_NIGHT_NO`) so dark-mode notifications do
-     *   not draw invisible white text onto our white e-paper background.
-     * - Cleans near-white low-saturation background shading (e.g., Dexcom's
-     *   gray in-range band) to pure white and darkens neutral text/lines while
-     *   preserving chromatic warning icons (red/amber/green).
+     * Always runs on the Android main `Looper` so view inflation does not fail
+     * on binder threads during `onListenerConnected()`.
      */
     @Suppress("DEPRECATION")
-    private fun extractRemoteViewPng(notification: Notification): ByteArray? {
-        val rv: RemoteViews = notification.bigContentView ?: notification.contentView ?: return null
+    private fun extractRemoteViewPng(
+        notification: Notification,
+        watchRegion: FloatArray?,
+    ): Pair<ByteArray?, Long?> {
+        val rv: RemoteViews = notification.bigContentView ?: notification.contentView ?: return (null to null)
         return try {
             val lightConfig = Configuration(applicationContext.resources.configuration).apply {
                 uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
@@ -509,14 +487,43 @@ class NotificationMirrorService : NotificationListenerService() {
                 canvas.drawColor(Color.WHITE)
                 view.draw(canvas)
                 normalizeForEpaper(bitmap)
+                val watchCrc = if (watchRegion != null && watchRegion.size == 4) {
+                    computeBitmapRegionCrc(bitmap, watchRegion)
+                } else {
+                    null
+                }
                 val out = ByteArrayOutputStream()
-                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
+                val png = if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
+                png to watchCrc
             } finally {
                 bitmap.recycle()
             }
         } catch (_: Exception) {
-            null
+            null to null
         }
+    }
+
+    private fun computeBitmapRegionCrc(bitmap: Bitmap, region: FloatArray): Long {
+        val w = bitmap.width
+        val h = bitmap.height
+        val x0 = (region[0] * w).roundToInt().coerceIn(0, w - 1)
+        val y0 = (region[1] * h).roundToInt().coerceIn(0, h - 1)
+        val x1 = (region[2] * w).roundToInt().coerceIn(x0 + 1, w)
+        val y1 = (region[3] * h).roundToInt().coerceIn(y0 + 1, h)
+        val rw = x1 - x0
+        val rh = y1 - y0
+        val pixels = IntArray(rw * rh)
+        bitmap.getPixels(pixels, 0, rw, x0, y0, rw, rh)
+        val crc = CRC32()
+        val buf = ByteArray(4)
+        for (px in pixels) {
+            buf[0] = (px ushr 24).toByte()
+            buf[1] = (px ushr 16).toByte()
+            buf[2] = (px ushr 8).toByte()
+            buf[3] = px.toByte()
+            crc.update(buf, 0, 4)
+        }
+        return crc.value
     }
 
     /**

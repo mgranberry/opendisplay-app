@@ -56,16 +56,48 @@ object MirrorJobScheduler {
         hasDueNotificationRuleFor(context, packageName, checkDebounce = false)
 
     /**
-     * Returns true when [packageName] matches an enabled notification rule
-     * whose target(s) are currently due (when [checkDebounce] is true),
-     * preventing unnecessary headless Flutter engine wakeups during cooldown.
+     * Returns the normalized `[left, top, right, bottom]` watch region for an
+     * enabled notification rule matching [packageName], or `null` if none.
      */
+    fun watchRegionForPackage(context: Context, packageName: String): FloatArray? {
+        if (packageName.isEmpty()) return null
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_MIRROR_RULES, null) ?: return null
+        return try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (!obj.optBoolean("enabled", true)) continue
+                if (obj.optString("kind") != "notification") continue
+                if (obj.optString("sourceId") != packageName) continue
+                val wr = obj.optJSONObject("watchRegion") ?: continue
+                val left = wr.optDouble("left", 0.0).toFloat().coerceIn(0f, 0.95f)
+                val top = wr.optDouble("top", 0.0).toFloat().coerceIn(0f, 0.95f)
+                val right = wr.optDouble("right", 1.0).toFloat().coerceIn(left + 0.05f, 1f)
+                val bottom = wr.optDouble("bottom", 1.0).toFloat().coerceIn(top + 0.05f, 1f)
+                return floatArrayOf(left, top, right, bottom)
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * Returns the soonest delay in milliseconds before an enabled notification
      * rule matching [packageName] is allowed to fire (`0L` = due now,
-     * `> 0L` = queued until cooldown ends, `null` = no enabled rule matches).
+     * `> 0L` = queued until cooldown/heartbeat ends, `null` = no wake needed).
+     *
+     * When [watchRegionChanged] is false and the rule has a `watchRegion`,
+     * skips waking for non-watch-region noise (e.g., Dexcom's 30 s 1-px graph
+     * scroll) unless a target has never been sent or its `maxIntervalSeconds`
+     * heartbeat is due/scheduled.
      */
-    fun nextNotificationDelayMs(context: Context, packageName: String): Long? {
+    fun nextNotificationDelayMs(
+        context: Context,
+        packageName: String,
+        watchRegionChanged: Boolean = true,
+    ): Long? {
         if (packageName.isEmpty()) return null
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MIRROR_RULES, null) ?: return null
@@ -78,9 +110,27 @@ object MirrorJobScheduler {
                 if (!obj.optBoolean("enabled", true)) continue
                 if (obj.optString("kind") != "notification") continue
                 if (obj.optString("sourceId") != packageName) continue
-                val targets = obj.optJSONArray("targetDeviceKeys")
+                val hasWatchRegion = obj.optJSONObject("watchRegion") != null
                 val minMs = obj.optInt("minIntervalSeconds", 300).coerceIn(10, 86400) * 1000L
+                val maxSec = obj.optInt("maxIntervalSeconds", 0)
+                val maxMs = if (maxSec >= 30) maxSec.coerceIn(30, 86400) * 1000L else 0L
                 val sentMap = obj.optJSONObject("lastSentByTargetMs")
+
+                fun evalTarget(lastMs: Long) {
+                    val rem: Long? = when {
+                        lastMs == 0L -> 0L
+                        !hasWatchRegion || watchRegionChanged ->
+                            (minMs - (nowMs - lastMs)).coerceAtLeast(0L)
+                        maxMs > 0L ->
+                            (maxMs - (nowMs - lastMs)).coerceAtLeast(0L)
+                        else -> null
+                    }
+                    if (rem != null && (soonest == null || rem < soonest!!)) {
+                        soonest = rem
+                    }
+                }
+
+                val targets = obj.optJSONArray("targetDeviceKeys")
                 if (targets != null && targets.length() > 0) {
                     for (t in 0 until targets.length()) {
                         val key = targets.optString(t, "")
@@ -90,15 +140,12 @@ object MirrorJobScheduler {
                         } else {
                             0L
                         }
-                        val rem = if (lastMs == 0L) 0L else (minMs - (nowMs - lastMs)).coerceAtLeast(0L)
-                        if (soonest == null || rem < soonest) soonest = rem
+                        evalTarget(lastMs)
                     }
                 } else {
                     val legacy = obj.optString("targetDeviceKey", "")
                     if (legacy.isNotEmpty()) {
-                        val lastMs = obj.optLong("lastSentAtMs", 0L)
-                        val rem = if (lastMs == 0L) 0L else (minMs - (nowMs - lastMs)).coerceAtLeast(0L)
-                        if (soonest == null || rem < soonest) soonest = rem
+                        evalTarget(obj.optLong("lastSentAtMs", 0L))
                     }
                 }
             }
