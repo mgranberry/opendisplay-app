@@ -7,6 +7,19 @@ import '../mock/studio_mocks.dart';
 
 enum MirrorRuleKind { notification, widget, layout }
 
+/// Fast, deterministic FNV-1a 32-bit digest hex string for rendered PNG bytes.
+///
+/// Used for content-change gating instead of Android's `sbn.postTime`, because
+/// apps like Dexcom G7 bump `postTime` on identical ongoing refreshes.
+String mirrorContentHash(Uint8List bytes) {
+  var hash = 0x811c9dc5;
+  for (var i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i];
+    hash = (hash * 0x01000193) & 0xFFFFFFFF;
+  }
+  return '${bytes.length}:${hash.toRadixString(16).padLeft(8, '0')}';
+}
+
 /// Persisted auto-mirror rule for either an Android notification package
 /// (e.g., `com.dexcom.g7`) or a bound `AppWidgetHost` widget ID.
 ///

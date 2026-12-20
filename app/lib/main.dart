@@ -1840,11 +1840,6 @@ class _StudioShellPageState extends State<StudioShellPage>
                 (match.hasVisuals || match.hasLargeIcon)) {
               assets = await _notificationMirror.getAssets(match.key);
             }
-            contentKey =
-                '${match.key}:${match.postTimeMs}:${match.title}:${match.text}:${assets?.remoteViewPng?.length ?? 0}';
-            if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
-              continue;
-            }
             png = await renderNotificationCardPng(
               match,
               width: metrics.panelWidth,
@@ -1852,6 +1847,12 @@ class _StudioShellPageState extends State<StudioShellPage>
               privacyFilter: rule.privacyFilter,
               assets: assets,
             );
+            // Hash rendered pixels instead of sbn.postTime so identical ongoing
+            // refreshes never flash the display.
+            contentKey = mirrorContentHash(png);
+            if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
+              continue;
+            }
           } else if (rule.kind == MirrorRuleKind.widget &&
               _mocks.widgetMirrorEnabled) {
             final appWidgetId = int.tryParse(rule.sourceId);
@@ -1872,6 +1873,10 @@ class _StudioShellPageState extends State<StudioShellPage>
             );
           }
           if (png == null || png.isEmpty || !mounted || _ble.isUploading) {
+            continue;
+          }
+          contentKey ??= mirrorContentHash(png);
+          if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
             continue;
           }
           await _intake.setAutoContrast(rule.autoContrast);

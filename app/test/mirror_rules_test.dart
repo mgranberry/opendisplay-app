@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
@@ -202,5 +203,13 @@ void main() {
 
     store.dispose();
     reloaded.dispose();
+  });
+
+  test('mirrorContentHash is deterministic and sensitive to pixel changes', () {
+    final a = Uint8List.fromList([1, 2, 3, 4, 5]);
+    final b = Uint8List.fromList([1, 2, 3, 4, 5]);
+    final c = Uint8List.fromList([1, 2, 3, 4, 6]);
+    expect(mirrorContentHash(a), mirrorContentHash(b));
+    expect(mirrorContentHash(a), isNot(mirrorContentHash(c)));
   });
 }

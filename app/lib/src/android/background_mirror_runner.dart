@@ -114,11 +114,19 @@ Future<void> runBackgroundMirror() async {
               (match.hasVisuals || match.hasLargeIcon)) {
             assets = await notifDriver.getNotificationAssets(match.key);
           }
-          contentKey =
-              '${match.key}:${match.postTimeMs}:${match.title}:${match.text}:${assets?.remoteViewPng?.length ?? 0}';
+          png = await renderNotificationCardPng(
+            match,
+            width: width,
+            height: height,
+            privacyFilter: rule.privacyFilter,
+            assets: assets,
+          );
+          // Hash rendered pixels instead of sbn.postTime so identical ongoing
+          // refreshes (e.g. Dexcom G7 touching id=36) never trigger a send.
+          contentKey = mirrorContentHash(png);
           if (!rule.hasNewContentFor(targetKey, contentKey)) {
             debugPrint(
-              '[bg_mirror] rule=${rule.id} target=$targetKey skipped: unchanged',
+              '[bg_mirror] rule=${rule.id} target=$targetKey skipped: identical pixels ($contentKey)',
             );
             skippedCount++;
             continue;
@@ -127,14 +135,7 @@ Future<void> runBackgroundMirror() async {
             '[bg_mirror] rule=${rule.id} picked key=${match.key} '
             'rv=${match.hasRemoteView}(${assets?.remoteViewPng?.length ?? 0}B) '
             'pic=${match.hasPicture}(${assets?.picturePng?.length ?? 0}B) '
-            'mode=${rule.refreshMode} title="${match.title}"',
-          );
-          png = await renderNotificationCardPng(
-            match,
-            width: width,
-            height: height,
-            privacyFilter: rule.privacyFilter,
-            assets: assets,
+            'hash=$contentKey mode=${rule.refreshMode}',
           );
         } else if (rule.kind == MirrorRuleKind.widget) {
           final appWidgetId = int.tryParse(rule.sourceId);
@@ -204,6 +205,14 @@ Future<void> runBackgroundMirror() async {
         }
 
         if (png == null || png.isEmpty) {
+          skippedCount++;
+          continue;
+        }
+        contentKey ??= mirrorContentHash(png);
+        if (!rule.hasNewContentFor(targetKey, contentKey)) {
+          debugPrint(
+            '[bg_mirror] rule=${rule.id} target=$targetKey skipped: identical pixels ($contentKey)',
+          );
           skippedCount++;
           continue;
         }
