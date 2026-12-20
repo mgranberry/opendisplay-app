@@ -910,7 +910,7 @@ impl PipeReceiver {
                 },
             });
         }
-        if cfg.rect.is_some() || (cfg.flags & 0x04) != 0 {
+        if (cfg.flags & 0x04) != 0 {
             let reply_len = ResponseEncoder::encode_drive_start_nack(
                 wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
                 cfg.mode,
@@ -989,9 +989,9 @@ impl PipeReceiver {
         self.payload_cap = payload_cap;
         self.selective_repeat = self.supports_selective_repeat;
         self.compressed = compressed;
-        self.is_partial = false;
+        self.is_partial = cfg.rect.is_some();
         self.drive_pipelined = true;
-        self.active_partial_rect = None;
+        self.active_partial_rect = cfg.rect;
         self.frames_since_ack = 0;
         self.logical_base = 0;
         self.buffered_mask = 0;
@@ -1007,11 +1007,19 @@ impl PipeReceiver {
                 negotiated_ack_every: effective_ack_every,
                 payload_cap: usize::from(payload_cap),
                 selective_repeat: self.selective_repeat,
-                is_partial: false,
+                is_partial: self.is_partial,
                 compressed,
                 expected_bytes,
             },
         })
+    }
+
+    const fn end_opcode(&self) -> CommandOpcode {
+        if self.drive_pipelined {
+            CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16)
+        } else {
+            CommandOpcode(wire::CMD_PIPE_WRITE_END as u16)
+        }
     }
 
     fn handle_end<I: DirectInflater, E>(
@@ -1022,11 +1030,7 @@ impl PipeReceiver {
         out: &mut [u8],
         on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
-        let op = if self.drive_pipelined {
-            CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16)
-        } else {
-            CommandOpcode(wire::CMD_PIPE_WRITE_END as u16)
-        };
+        let op = self.end_opcode();
         if self.buffered_mask != 0 {
             self.phase = PipeReceivePhase::Failed;
             self.pending_etag = None;
@@ -1367,11 +1371,7 @@ impl PipeReceiver {
         I: DirectInflater,
         F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
     {
-        let op = if self.drive_pipelined {
-            CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16)
-        } else {
-            CommandOpcode(wire::CMD_PIPE_WRITE_END as u16)
-        };
+        let op = self.end_opcode();
         if self.buffered_mask != 0 {
             self.phase = PipeReceivePhase::Failed;
             self.pending_etag = None;

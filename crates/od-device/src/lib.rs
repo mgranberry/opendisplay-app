@@ -97,12 +97,12 @@ impl DisplayConfiguration {
             wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4 => (1, 2),
             wire::ColorScheme::Bwry | wire::ColorScheme::Bwry16 => (2, 1),
             wire::ColorScheme::Bwgbry
+            | wire::ColorScheme::BwgbrySplit
             | wire::ColorScheme::Gray16
             | wire::ColorScheme::SevenColor => (4, 1),
             wire::ColorScheme::Rgb565 => (16, 1),
             wire::ColorScheme::Rgb888 => (24, 1),
             wire::ColorScheme::Rgb16bpc => (48, 1),
-            _ => return None,
         };
         let row_bytes = usize::from(self.width)
             .checked_mul(bits_per_cell)?
@@ -630,6 +630,7 @@ pub struct DeviceCore<const CAPACITY: usize> {
     receiver: DirectReceiver,
     pipe_receiver: PipeReceiver,
     active_protocol: ActiveProtocol,
+    temperature_c: i8,
     #[cfg(feature = "zlib-rs")]
     inflater: ZlibRsInflater,
     #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
@@ -674,6 +675,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             receiver,
             pipe_receiver,
             active_protocol: ActiveProtocol::None,
+            temperature_c: 0x7f,
             #[cfg(feature = "zlib-rs")]
             inflater: ZlibRsInflater::default(),
             #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
@@ -681,6 +683,11 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
             inflater: NoInflater,
         })
+    }
+
+    /// Update the live board temperature (°C) reported in `CMD_DRIVE_WRITE_START` ACKs.
+    pub fn set_temperature_c(&mut self, temp_c: i8) {
+        self.temperature_c = temp_c;
     }
 
     fn is_active(&self) -> bool {
@@ -704,6 +711,20 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
     }
 
     /// Processes `CMD_DRIVE_WRITE_START` (`0x0085`) against `config_blob`, returning
+    fn drive_start_nack(
+        code: u32,
+        mode: u8,
+        req_len: usize,
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        let len = ResponseEncoder::encode_drive_start_nack(code as u8, mode, &mut reply_buf)
+            .map_err(|_| DeviceError::InvalidRequest)?;
+        Ok((
+            DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+            req_len,
+        ))
+    }
+
     /// `(reply, initial_data_offset)` where `initial_data_offset` is the byte offset
     /// within `request` where optional inline payload bytes begin.
     pub fn handle_drive_write_start(
@@ -725,44 +746,38 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
 
         let Ok(env) = od_proto::config::FlexEnvelope::parse(config_blob) else {
-            let len = ResponseEncoder::encode_drive_start_nack(
-                wire::OD_ERR_DRIVE_NO_CONFIG as u8,
+            return Self::drive_start_nack(
+                wire::OD_ERR_DRIVE_NO_CONFIG,
                 config.mode,
-                &mut reply_buf,
-            )
-            .map_err(|_| DeviceError::InvalidRequest)?;
-            return Ok((
-                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
                 request.len(),
-            ));
+            );
         };
         let Ok(Some(mode_meta)) =
             od_proto::drive_modes::ConfiguredDriveMode::from_flex(&env, 0, config.mode)
         else {
-            let len = ResponseEncoder::encode_drive_start_nack(
-                wire::OD_ERR_DRIVE_BAD_MODE as u8,
-                config.mode,
-                &mut reply_buf,
-            )
-            .map_err(|_| DeviceError::InvalidRequest)?;
-            return Ok((
-                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
-                request.len(),
-            ));
+            return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_MODE, config.mode, request.len());
         };
+
+        if self.temperature_c != 0x7f
+            && u32::from(mode_meta.temp_policy()) == wire::DriveTempPolicy::Reject as u32
+            && (mode_meta.temp_min_c() != 0 || mode_meta.temp_max_c() != 0)
+            && (self.temperature_c < mode_meta.temp_min_c()
+                || self.temperature_c > mode_meta.temp_max_c())
+        {
+            return Self::drive_start_nack(
+                wire::OD_ERR_DRIVE_TEMP_RANGE,
+                config.mode,
+                request.len(),
+            );
+        }
 
         if let Some(r) = config.rect {
             if !mode_meta.supports_rectangle() || r.w == 0 || r.h == 0 {
-                let len = ResponseEncoder::encode_drive_start_nack(
-                    wire::OD_ERR_DRIVE_BAD_ARGS as u8,
+                return Self::drive_start_nack(
+                    wire::OD_ERR_DRIVE_BAD_ARGS,
                     config.mode,
-                    &mut reply_buf,
-                )
-                .map_err(|_| DeviceError::InvalidRequest)?;
-                return Ok((
-                    DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
                     request.len(),
-                ));
+                );
             }
             let x_end = r.x.checked_add(r.w);
             let y_end = r.y.checked_add(r.h);
@@ -772,24 +787,25 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 || y_end.is_none_or(|e| e > mode_meta.height())
                 || !aligned
             {
-                let len = ResponseEncoder::encode_drive_start_nack(
-                    wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+                return Self::drive_start_nack(
+                    wire::OD_ERR_DRIVE_BAD_SIZE,
                     config.mode,
-                    &mut reply_buf,
-                )
-                .map_err(|_| DeviceError::InvalidRequest)?;
-                return Ok((
-                    DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
                     request.len(),
-                ));
+                );
             }
         }
 
+        let panel_display = DisplayConfiguration {
+            width: mode_meta.width(),
+            height: mode_meta.height(),
+            color_scheme: mode_meta.color_scheme(),
+            supports_partial: mode_meta.supports_rectangle(),
+        };
         let (eff_w, eff_h) = match config.rect {
             Some(r) => (r.w, r.h),
             None => (mode_meta.width(), mode_meta.height()),
         };
-        let effective_display = DisplayConfiguration {
+        let expected_display = DisplayConfiguration {
             width: eff_w,
             height: eff_h,
             color_scheme: mode_meta.color_scheme(),
@@ -800,59 +816,27 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         } else {
             1usize
         };
-        let Some(expected_bytes) = effective_display
+        let Some(expected_bytes) = expected_display
             .frame_len()
             .and_then(|n| n.checked_mul(plane_multiplier))
             .and_then(|n| n.checked_mul(usize::from(mode_meta.passes())))
         else {
-            let len = ResponseEncoder::encode_drive_start_nack(
-                wire::OD_ERR_DRIVE_BAD_SIZE as u8,
-                config.mode,
-                &mut reply_buf,
-            )
-            .map_err(|_| DeviceError::InvalidRequest)?;
-            return Ok((
-                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
-                request.len(),
-            ));
+            return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request.len());
         };
         let Ok(expected_u32) = u32::try_from(expected_bytes) else {
-            let len = ResponseEncoder::encode_drive_start_nack(
-                wire::OD_ERR_DRIVE_BAD_SIZE as u8,
-                config.mode,
-                &mut reply_buf,
-            )
-            .map_err(|_| DeviceError::InvalidRequest)?;
-            return Ok((
-                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
-                request.len(),
-            ));
+            return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request.len());
         };
         if expected_bytes > CAPACITY {
-            let len = ResponseEncoder::encode_drive_start_nack(
-                wire::OD_ERR_DRIVE_BAD_SIZE as u8,
-                config.mode,
-                &mut reply_buf,
-            )
-            .map_err(|_| DeviceError::InvalidRequest)?;
-            return Ok((
-                DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
-                request.len(),
-            ));
+            return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request.len());
         }
 
         if config.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) != 0 {
-            if !initial_data.is_empty() || config.rect.is_some() {
-                let len = ResponseEncoder::encode_drive_start_nack(
-                    wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+            if !initial_data.is_empty() {
+                return Self::drive_start_nack(
+                    wire::OD_ERR_DRIVE_UNSUPPORTED,
                     config.mode,
-                    &mut reply_buf,
-                )
-                .map_err(|_| DeviceError::InvalidRequest)?;
-                return Ok((
-                    DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
                     request.len(),
-                ));
+                );
             }
             let outcome =
                 self.pipe_receiver
@@ -860,7 +844,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                         config,
                         mode_meta.passes(),
                         expected_u32,
-                        0x7f,
+                        self.temperature_c,
                         &mut self.inflater,
                         &mut reply_buf,
                     )
@@ -880,7 +864,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 self.active_protocol = ActiveProtocol::Pipe;
                 begin_frame_pending = true;
                 drive_mode = Some(config.mode);
-                active_display = Some(effective_display);
+                active_display = Some(panel_display);
             }
             if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
                 abort_pending = was_active;
@@ -897,6 +881,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             )?;
             reply.drive_mode = drive_mode;
             reply.active_display = active_display;
+            reply.partial_rect = config.rect;
             return Ok((reply, request.len()));
         }
 
@@ -906,7 +891,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 config,
                 mode_meta.passes(),
                 expected_u32,
-                0x7f,
+                self.temperature_c,
                 &mut self.inflater,
                 &mut reply_buf,
             )
@@ -926,7 +911,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 self.active_protocol = ActiveProtocol::Direct;
                 begin_frame_pending = true;
                 drive_mode = Some(config.mode);
-                active_display = Some(effective_display);
+                active_display = Some(panel_display);
             }
             DirectReceiveEvent::Rejected { .. }
                 if self.receiver.phase() == DirectReceivePhase::Failed =>
@@ -1601,6 +1586,10 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             self.owner = Some(generation);
         }
         Ok(result)
+    }
+
+    pub fn set_temperature_c(&mut self, temp_c: i8) {
+        self.core.set_temperature_c(temp_c);
     }
 
     pub fn handle_drive_write_start(
@@ -2660,7 +2649,228 @@ mod tests {
         let (reply, _) = core
             .handle_drive_write_start(&req[..start_len], &blob[..len])
             .unwrap();
-        assert!(reply.begin_frame_pending);
+        assert!(
+            reply.begin_frame_pending,
+            "unexpected reply={:02x?}",
+            reply.response()
+        );
         assert_eq!(reply.drive_mode, Some(1));
+    }
+
+    #[test]
+    fn committed_etag_syncs_across_direct_and_pipe_and_survives_failed_start() {
+        use od_proto::direct::{DirectRefreshMode, DirectTransfer};
+        use od_proto::pipe::{PipeRefreshMode, PipeStartConfig, PipeTransfer};
+
+        let disp = DisplayConfiguration {
+            width: 16,
+            height: 8,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let mut core = DeviceCore::<64>::new(disp).unwrap();
+        let frame = [0xAAu8; 16];
+        let mut req = [0u8; 64];
+
+        // 1) Full Direct upload with etag = 0x1234_5678.
+        let mut direct = DirectTransfer::new();
+        let n = direct.start_direct(None, &[], &mut req).unwrap();
+        let r = core.on_request(&req[..n]).unwrap();
+        direct.handle_frame(r.response()).unwrap();
+        let n = direct.encode_data(&frame, &mut req).unwrap();
+        core.on_request(&req[..n]).unwrap();
+        let n = direct
+            .encode_end(DirectRefreshMode::Full, Some(0x1234_5678), &mut req)
+            .unwrap();
+        let r = core.on_request(&req[..n]).unwrap();
+        assert!(r.refresh_pending);
+        core.complete_refresh(true).unwrap();
+
+        // 2) Pipe partial upload using the etag committed by Direct MUST succeed.
+        let mut pipe = PipeTransfer::new();
+        let n = pipe
+            .start(
+                PipeStartConfig {
+                    flags: wire::PIPE_FLAG_PARTIAL as u8,
+                    req_window: 4,
+                    req_ack_every: 1,
+                    client_max_frame: 64,
+                    total_size: 16,
+                    partial: Some(od_proto::pipe::PipePartial {
+                        old_etag: 0x1234_5678,
+                        x: 0,
+                        y: 0,
+                        w: 8,
+                        h: 8,
+                    }),
+                },
+                &mut req,
+            )
+            .unwrap();
+        let r = core.on_request(&req[..n]).unwrap();
+        assert!(r.begin_frame_pending);
+        pipe.handle_frame(r.response()).unwrap();
+        let (_idx, n) = pipe.next_data_frame(&[0x55u8; 16], &mut req).unwrap();
+        let r = core.on_request(&req[..n]).unwrap();
+        if !r.response().is_empty() {
+            pipe.handle_frame(r.response()).unwrap();
+        }
+        let n = pipe
+            .encode_end(PipeRefreshMode::Partial, Some(0x9988_7766), &mut req)
+            .unwrap();
+        let r = core.on_request(&req[..n]).unwrap();
+        assert!(r.refresh_pending);
+        core.complete_refresh(true).unwrap();
+
+        // 3) Direct partial start with the etag committed by Pipe MUST succeed.
+        let mut partial_req = [0u8; 19];
+        partial_req[0] = 0x00;
+        partial_req[1] = wire::CMD_PARTIAL_WRITE_START as u8;
+        partial_req[2] = 0; // uncompressed
+        partial_req[3..7].copy_from_slice(&0x9988_7766u32.to_be_bytes());
+        partial_req[7..11].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        partial_req[11..13].copy_from_slice(&0u16.to_be_bytes());
+        partial_req[13..15].copy_from_slice(&0u16.to_be_bytes());
+        partial_req[15..17].copy_from_slice(&8u16.to_be_bytes());
+        partial_req[17..19].copy_from_slice(&8u16.to_be_bytes());
+        let (r, _) = core.handle_direct_or_partial_start(&partial_req).unwrap();
+        assert!(r.begin_frame_pending);
+        core.reset();
+
+        // 4) Invalid partial flags via begin_start_header MUST emit 3-byte scoped PartialNack.
+        partial_req[2] = 0x80; // invalid flag bit
+        let (r, _) = core.handle_direct_or_partial_start(&partial_req).unwrap();
+        assert_eq!(r.response().len(), 3);
+        assert_eq!(r.response()[0], wire::RESP_NACK as u8);
+        assert_eq!(r.response()[1], wire::CMD_PARTIAL_WRITE_START as u8);
+        assert_eq!(r.response()[2], wire::OD_ERR_PARTIAL_FLAGS as u8);
+    }
+
+    #[test]
+    fn drive_write_start_validates_rect_and_temp_range_and_echoes_live_temp() {
+        use od_proto::config::encode_config;
+        use od_proto::direct::{DirectRefreshMode, DriveStartConfig};
+        use od_proto::generated::tlv_schema::DisplayConfig;
+        use od_proto::pipe::PipeTransfer;
+
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_pixel_width(800);
+        disp.set_pixel_height(480);
+        disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+        disp.set_partial_update_support(wire::PartialUpdateSupport::Supported as u8);
+
+        let mut pkts = [0u8; 2048];
+        let mut pos = 0usize;
+        pkts[pos] = 0;
+        pkts[pos + 1] = DisplayConfig::<()>::ID;
+        pkts[pos + 2..pos + 2 + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+        pos += 2 + disp.as_bytes().len();
+        for pkt in crate::generated::drive_presets::EP426_800X480.packets {
+            pkts[pos] = pkt.number;
+            pkts[pos + 1] = pkt.id;
+            pkts[pos + 2..pos + 4].copy_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pkts[pos + 4..pos + 4 + pkt.body.len()].copy_from_slice(pkt.body);
+            // Enable OD_DRIVE_MODE_FLAG_AREA + align=8 on mode 1's 4-byte extension tail
+            // so CMD_DRIVE_WRITE_START rect validation can exercise accepted + OOB + alignment paths.
+            if pkt.id == 0xAE && pkt.body[1] == 1 {
+                let ext_start = pos + 4 + pkt.body.len() - 4;
+                pkts[ext_start + wire::OD_DRIVE_MODE_EXT_OFF_FLAGS as usize] =
+                    (wire::OD_DRIVE_MODE_FLAG_AREA | wire::OD_DRIVE_MODE_FLAG_FAST) as u8;
+            }
+            // Make mode 2 (gray4, temp 15..30°C) use DriveTempPolicy::Reject (2) to test gating.
+            if pkt.id == 0xAE && pkt.body[1] == 2 {
+                pkts[pos + 4 + 18] = wire::DriveTempPolicy::Reject as u8;
+            }
+            pos += 4 + pkt.body.len();
+        }
+        let mut blob = [0u8; 2048];
+        let len = encode_config(&pkts[..pos], &mut blob).unwrap();
+
+        let mut core = DeviceCore::<96_000>::new(DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        })
+        .unwrap();
+        core.set_temperature_c(22);
+
+        let mut req = [0u8; 64];
+        let mut tx = PipeTransfer::new();
+
+        // 1) Valid pipelined rect on mode 1 succeeds and echoes live temp (22°C).
+        let valid_rect = PartialRect {
+            x: 8,
+            y: 0,
+            w: 80,
+            h: 40,
+        };
+        let cfg = DriveStartConfig {
+            mode: 1,
+            refresh: DirectRefreshMode::Partial,
+            flags: (wire::DRIVE_WRITE_FLAG_PIPELINED | wire::DRIVE_WRITE_FLAG_RECT) as u8,
+            reserved: 0,
+            old_etag: None,
+            rect: Some(valid_rect),
+            uncompressed_size: None,
+        };
+        let n = tx.start_drive_pipelined(cfg, 800, 244, &mut req).unwrap();
+        let (reply, _) = core
+            .handle_drive_write_start(&req[..n], &blob[..len])
+            .unwrap();
+        assert!(
+            reply.begin_frame_pending,
+            "unexpected reply={:02x?}",
+            reply.response()
+        );
+        assert_eq!(reply.partial_rect, Some(valid_rect));
+        assert_eq!(
+            reply.active_display.map(|d| (d.width, d.height)),
+            Some((800, 480)),
+            "active_display must retain full panel dimensions for Window mirror/Fill"
+        );
+        assert_eq!(reply.response()[4], 22u8); // live temp_c echoed in ACK
+        core.reset();
+
+        // 2) OOB rect on mode 1 is rejected with OD_ERR_DRIVE_BAD_SIZE.
+        let mut tx_bad = PipeTransfer::new();
+        let mut bad_cfg = cfg;
+        bad_cfg.rect = Some(PartialRect {
+            x: 760,
+            y: 0,
+            w: 80,
+            h: 40,
+        });
+        let n = tx_bad
+            .start_drive_pipelined(bad_cfg, 800, 244, &mut req)
+            .unwrap();
+        let (reply, _) = core
+            .handle_drive_write_start(&req[..n], &blob[..len])
+            .unwrap();
+        assert!(!reply.begin_frame_pending);
+        assert_eq!(reply.response()[0], wire::RESP_NACK as u8);
+        assert_eq!(reply.response()[2], wire::OD_ERR_DRIVE_BAD_SIZE as u8);
+
+        // 3) Out-of-range temperature (10°C < 15°C) on mode 2 with Reject policy returns OD_ERR_DRIVE_TEMP_RANGE.
+        core.set_temperature_c(10);
+        let mut tx_cold = PipeTransfer::new();
+        let cold_cfg = DriveStartConfig {
+            mode: 2,
+            refresh: DirectRefreshMode::Full,
+            flags: wire::DRIVE_WRITE_FLAG_PIPELINED as u8,
+            reserved: 0,
+            old_etag: None,
+            rect: None,
+            uncompressed_size: None,
+        };
+        let n = tx_cold
+            .start_drive_pipelined(cold_cfg, 96_000, 244, &mut req)
+            .unwrap();
+        let (reply, _) = core
+            .handle_drive_write_start(&req[..n], &blob[..len])
+            .unwrap();
+        assert!(!reply.begin_frame_pending);
+        assert_eq!(reply.response()[0], wire::RESP_NACK as u8);
+        assert_eq!(reply.response()[2], wire::OD_ERR_DRIVE_TEMP_RANGE as u8);
     }
 }

@@ -459,7 +459,6 @@ impl PipeTransfer {
     ) -> Result<usize, PipeError> {
         if !cfg.is_valid()
             || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0
-            || cfg.rect.is_some()
             || total_size == 0
             || client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
             || client_max_frame > wire::PIPE_MAX_FRAME as u16
@@ -481,6 +480,12 @@ impl PipeTransfer {
             .map_err(|_| PipeError::BufferTooShort)?;
         if let Some(old_etag) = cfg.old_etag {
             w.u32_be(old_etag).map_err(|_| PipeError::BufferTooShort)?;
+        }
+        if let Some(rect) = cfg.rect {
+            w.u16_le(rect.x).map_err(|_| PipeError::BufferTooShort)?;
+            w.u16_le(rect.y).map_err(|_| PipeError::BufferTooShort)?;
+            w.u16_le(rect.w).map_err(|_| PipeError::BufferTooShort)?;
+            w.u16_le(rect.h).map_err(|_| PipeError::BufferTooShort)?;
         }
         if let Some(size) = cfg.uncompressed_size {
             w.u32_le(size).map_err(|_| PipeError::BufferTooShort)?;
@@ -677,7 +682,7 @@ impl PipeTransfer {
                         max_window: effective_window,
                         max_ack_every: effective_ack_every,
                         max_frame: effective_max_frame,
-                        resp_flags: wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
+                        resp_flags: 0,
                         effective_window,
                         effective_ack_every,
                         effective_max_frame,

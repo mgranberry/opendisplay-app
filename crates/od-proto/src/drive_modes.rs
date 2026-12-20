@@ -87,6 +87,9 @@ pub struct ConfiguredDriveMode {
     rectangle_support: RectangleModeSupport,
     width: u16,
     height: u16,
+    temp_min_c: i8,
+    temp_max_c: i8,
+    temp_policy: u8,
 }
 
 impl ConfiguredDriveMode {
@@ -139,6 +142,15 @@ impl ConfiguredDriveMode {
     }
     pub const fn height(&self) -> u16 {
         self.height
+    }
+    pub const fn temp_min_c(&self) -> i8 {
+        self.temp_min_c
+    }
+    pub const fn temp_max_c(&self) -> i8 {
+        self.temp_max_c
+    }
+    pub const fn temp_policy(&self) -> u8 {
+        self.temp_policy
     }
 
     /// Resolves panel geometry and a specific mode from one parsed config.

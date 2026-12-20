@@ -55,6 +55,9 @@ pub(super) fn configured_mode(
         rectangle_support: assessment.support,
         width: selected.display.pixel_width(),
         height: selected.display.pixel_height(),
+        temp_min_c: selected.mode.temp_min_c(),
+        temp_max_c: selected.mode.temp_max_c(),
+        temp_policy: selected.mode.temp_policy(),
     }
 }
 

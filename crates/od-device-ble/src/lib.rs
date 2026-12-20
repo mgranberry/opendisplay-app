@@ -1745,6 +1745,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     connection.raw().params().conn_interval.as_micros() as u32;
                                 let bf_start = Instant::now();
                                 upload_start = Some(bf_start);
+                                sink.set_temperature_c(live_temp_c(persistence));
                                 let bf_res = sink.begin_frame(display, result.partial_rect).await;
                                 bf_us = bf_start.elapsed().as_micros();
                                 timings.begin_frame_us = bf_us;
@@ -1840,6 +1841,9 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     {
                         let pkt_len = pkt_bytes.len() as u32;
                         let pkt_start = Instant::now();
+                        let temp_c = live_temp_c(persistence);
+                        client.set_temperature_c(temp_c);
+                        sink.set_temperature_c(temp_c);
                         if let Ok((result, initial_offset)) =
                             client.handle_drive_write_start(pkt_bytes, persistence.current_config())
                         {
@@ -1866,13 +1870,14 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                         sink.abort().await;
                                         response[0] = wire::RESP_NACK as u8;
                                         response[1] = wire::CMD_DRIVE_WRITE_START as u8;
-                                        response[2] = wire::OD_ERR_DRIVE_PANEL_BUSY as u8;
+                                        response[2] = wire::OD_ERR_DRIVE_SEQ_UNSUPPORTED as u8;
                                         response[3] = result.drive_mode.unwrap_or(0);
                                         response_len = 4;
                                         persistence.on_transfer_timings(&timings);
                                         timings.reset();
                                         upload_start = None;
                                     } else {
+                                        sink.preheat().await;
                                         deferred_begin_frame =
                                             Some((target_display, result.partial_rect));
                                     }
@@ -2064,6 +2069,8 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         timings.reset();
                         upload_start = None;
                     } else {
+                        sink.set_temperature_c(live_temp_c(persistence));
+                        sink.preheat().await;
                         deferred_begin_frame = Some((display, partial_rect));
                     }
                 }
@@ -2233,6 +2240,30 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         break;
                     }
                     if matches!(bf_res, Some(Err(_)) | None) {
+                        let data_op = if ack_every.is_some() {
+                            wire::CMD_PIPE_WRITE_DATA as u8
+                        } else {
+                            wire::CMD_DIRECT_WRITE_DATA as u8
+                        };
+                        let fail_nack = [
+                            wire::RESP_NACK as u8,
+                            data_op,
+                            wire::OD_ERR_PANEL_BUSY as u8,
+                        ];
+                        if !notify_or_teardown(
+                            command,
+                            connection,
+                            &fail_nack,
+                            deadline,
+                            &mut client,
+                            sink,
+                            persistence,
+                            &mut timings,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                         client.abort_upload();
                         monitor.record_activity(false);
                         sink.abort().await;
@@ -2439,6 +2470,11 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
 
 /// Transport-independent connection boundary. The generation is captured when
 /// the connection is accepted and travels with every request.
+fn live_temp_c<P: ConfigPersistence>(persistence: &P) -> i8 {
+    let half_c = persistence.msd_telemetry().temperature_half_c;
+    (half_c / 2).clamp(i16::from(i8::MIN), 126) as i8
+}
+
 struct Client<'a, const FRAME: usize> {
     device: &'a RefCell<SharedDevice<FRAME>>,
     generation: u32,
@@ -2448,6 +2484,10 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
     fn connect(device: &'a RefCell<SharedDevice<FRAME>>) -> Result<Self, DeviceError> {
         let generation = device.borrow_mut().connect()?;
         Ok(Self { device, generation })
+    }
+
+    fn set_temperature_c(&self, temp_c: i8) {
+        self.device.borrow_mut().set_temperature_c(temp_c);
     }
 
     fn has_pending_sack(&self) -> bool {
@@ -2966,5 +3006,35 @@ mod tests {
         .unwrap();
         assert_eq!(written_len, 4);
         assert_eq!(written, [0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn read_ident_advertises_config_driven_and_escapes() {
+        let cfg = ApplicationConfiguration {
+            name: "OD-TEST",
+            display: DisplayConfiguration {
+                width: 800,
+                height: 480,
+                color_scheme: wire::ColorScheme::Mono as u8,
+                supports_partial: true,
+            },
+            panel_ic_type: 0x0027,
+            target: FirmwareTarget::Esp32,
+            board: Some("xteink-x4"),
+            config_blob: &[],
+            random_address: None,
+        };
+        let mut out = [0u8; 128];
+        let len = encode_ident_reply(&cfg, &mut out).unwrap();
+        assert_eq!(out[0], wire::RESP_ACK as u8);
+        assert_eq!(out[1], wire::CMD_READ_IDENT as u8);
+        let ident = od_proto::identity::DeviceIdentity::decode(&out[..len]).unwrap();
+        let tail = ident.tail.expect("identity tail present");
+        assert_eq!(tail.flags, wire::OD_IDENT_FLAG_CONFIG_DRIVEN as u8);
+        assert_eq!(tail.max_seq_steps, 255);
+        assert_eq!(
+            tail.escapes,
+            (wire::OD_IDENT_ESC_WINDOW | wire::OD_IDENT_ESC_FILL) as u8
+        );
     }
 }
