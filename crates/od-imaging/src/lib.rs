@@ -8,6 +8,7 @@ mod profile;
 mod scanline;
 mod scheme;
 mod stream;
+mod update;
 
 pub use framebuffer::{
     Framebuffer, FramebufferDrawTarget, FramebufferError, FramebufferProfileError,
@@ -24,6 +25,10 @@ pub use scheme::ColorScheme;
 pub use stream::{
     CompressedFrameStream, CompressedStreamError, CompressedStreamInitError,
     CompressedStreamProgress,
+};
+pub use update::{
+    diff_scanline_sources, DiffResult, DisplayRect, PatchedScanlineSource, RegionScope,
+    UpdatePlanError, UpdateSourceError,
 };
 
 #[cfg(test)]

@@ -1,0 +1,486 @@
+//! Bounded, allocation-free partial-update scopes, patched scanline sources,
+//! and canonical pixel diff planning (OD-117).
+//!
+//! Keeps region normalization, prior-pixel fallback, and diff comparison
+//! separate from transport encoding and photo dithering dependencies.
+
+use crate::scanline::{ScanlinePlan, ScanlineRequest, ScanlineShape, ScanlineSource};
+
+/// An axis-aligned rectangle in logical display coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayRect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl DisplayRect {
+    /// Constructs a validated non-empty rectangle contained in `width × height`.
+    pub fn checked_new(
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        display_width: u16,
+        display_height: u16,
+    ) -> Result<Self, UpdatePlanError> {
+        if w == 0 || h == 0 {
+            return Err(UpdatePlanError::EmptyRect);
+        }
+        let x_end = u32::from(x) + u32::from(w);
+        let y_end = u32::from(y) + u32::from(h);
+        if x_end > u32::from(display_width) || y_end > u32::from(display_height) {
+            return Err(UpdatePlanError::OutOfBounds);
+        }
+        Ok(Self { x, y, w, h })
+    }
+
+    pub const fn x_end(self) -> u32 {
+        self.x as u32 + self.w as u32
+    }
+
+    pub const fn y_end(self) -> u32 {
+        self.y as u32 + self.h as u32
+    }
+
+    pub fn contains(self, px: u16, py: u16) -> bool {
+        let px = u32::from(px);
+        let py = u32::from(py);
+        px >= u32::from(self.x) && px < self.x_end() && py >= u32::from(self.y) && py < self.y_end()
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        u32::from(self.x) < other.x_end()
+            && u32::from(other.x) < self.x_end()
+            && u32::from(self.y) < other.y_end()
+            && u32::from(other.y) < self.y_end()
+    }
+
+    /// Returns the smallest rectangle enclosing both `self` and `other`.
+    pub fn bounding_union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.x_end().max(other.x_end());
+        let y1 = self.y_end().max(other.y_end());
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - u32::from(x0)) as u16,
+            h: (y1 - u32::from(y0)) as u16,
+        }
+    }
+
+    /// Expands `x` down and `x + w` up to multiples of `alignment` pixels.
+    ///
+    /// Callers must treat any newly included edge pixels as outside the edited
+    /// region (reconstructed from prior pixels or known background).
+    pub fn align_horizontal(
+        self,
+        alignment: u16,
+        display_width: u16,
+    ) -> Result<Self, UpdatePlanError> {
+        if alignment == 0 {
+            return Err(UpdatePlanError::InvalidAlignment);
+        }
+        let x0 = (self.x / alignment) * alignment;
+        let rem = self.x_end() % u32::from(alignment);
+        let x1 = if rem == 0 {
+            self.x_end()
+        } else {
+            self.x_end() + (u32::from(alignment) - rem)
+        };
+        if x1 > u32::from(display_width) {
+            return Err(UpdatePlanError::OutOfBounds);
+        }
+        Ok(Self {
+            x: x0,
+            y: self.y,
+            w: (x1 - u32::from(x0)) as u16,
+            h: self.h,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdatePlanError {
+    EmptyRect,
+    OutOfBounds,
+    InvalidAlignment,
+    ScratchFull,
+    MismatchedDimensions,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdateSourceError<NewErr, PriorErr = NewErr> {
+    MissingPriorPixels { x: u16, y: u16 },
+    ScratchTooSmall { required: usize, available: usize },
+    New(NewErr),
+    Prior(PriorErr),
+}
+
+/// Exact union of validated display-space rectangles stored in caller memory.
+///
+/// Unlike a single bounding box, `RegionScope` preserves gaps between
+/// disjoint rectangles so unrequested pixels are never overwritten from a
+/// newer scene.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegionScope<'a> {
+    rects: &'a [DisplayRect],
+    bounds: Option<DisplayRect>,
+}
+
+impl<'a> RegionScope<'a> {
+    /// Validates `input`, copies it into `out`, and merges overlapping
+    /// rectangles that share identical vertical or horizontal span.
+    ///
+    /// Returns [`UpdatePlanError::ScratchFull`] instead of widening disjoint
+    /// regions into a bounding box when `out` cannot hold the exact scope.
+    pub fn normalize(
+        input: &[DisplayRect],
+        display_width: u16,
+        display_height: u16,
+        out: &'a mut [DisplayRect],
+    ) -> Result<Self, UpdatePlanError> {
+        let mut count = 0usize;
+        let mut bounds: Option<DisplayRect> = None;
+        for &raw in input {
+            let rect = DisplayRect::checked_new(
+                raw.x,
+                raw.y,
+                raw.w,
+                raw.h,
+                display_width,
+                display_height,
+            )?;
+            bounds = Some(match bounds {
+                Some(b) => b.bounding_union(rect),
+                None => rect,
+            });
+            // Skip rectangles fully covered by an existing entry, or merge
+            // overlapping rectangles that share exact row/column span so we
+            // never introduce unrequested gap pixels.
+            let mut absorbed = false;
+            for existing in out[..count].iter_mut() {
+                if rect.x >= existing.x
+                    && rect.y >= existing.y
+                    && rect.x_end() <= existing.x_end()
+                    && rect.y_end() <= existing.y_end()
+                {
+                    absorbed = true;
+                    break;
+                }
+                if existing.x >= rect.x
+                    && existing.y >= rect.y
+                    && existing.x_end() <= rect.x_end()
+                    && existing.y_end() <= rect.y_end()
+                {
+                    *existing = rect;
+                    absorbed = true;
+                    break;
+                }
+                let same_rows = existing.y == rect.y && existing.h == rect.h;
+                let touch_x =
+                    existing.x_end() >= u32::from(rect.x) && rect.x_end() >= u32::from(existing.x);
+                let same_cols = existing.x == rect.x && existing.w == rect.w;
+                let touch_y =
+                    existing.y_end() >= u32::from(rect.y) && rect.y_end() >= u32::from(existing.y);
+                if (same_rows && touch_x) || (same_cols && touch_y) {
+                    *existing = existing.bounding_union(rect);
+                    absorbed = true;
+                    break;
+                }
+            }
+            if !absorbed {
+                if count >= out.len() {
+                    return Err(UpdatePlanError::ScratchFull);
+                }
+                out[count] = rect;
+                count += 1;
+            }
+        }
+        Ok(Self {
+            rects: &out[..count],
+            bounds,
+        })
+    }
+
+    pub const fn rects(&self) -> &'a [DisplayRect] {
+        self.rects
+    }
+
+    pub const fn bounds(&self) -> Option<DisplayRect> {
+        self.bounds
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    /// Returns `true` if `(x, y)` lies inside at least one exact scope rect.
+    pub fn contains(&self, x: u16, y: u16) -> bool {
+        self.rects.iter().any(|r| r.contains(x, y))
+    }
+}
+
+/// Composes a `new` scene source with an optional `prior` baseline source
+/// under an exact [`RegionScope`], using caller-owned scratch for mixed blocks.
+///
+/// Pixels inside `scope` come from `new`. Pixels outside `scope` (including
+/// gaps between separated regions and alignment padding) come from `prior`,
+/// or fail with [`UpdateSourceError::MissingPriorPixels`] when `prior` is `None`.
+pub struct PatchedScanlineSource<'a, N, P> {
+    scope: RegionScope<'a>,
+    new_source: N,
+    prior_source: Option<P>,
+    scratch: &'a mut [u8],
+}
+
+impl<'a, N, P> PatchedScanlineSource<'a, N, P> {
+    pub fn new(
+        scope: RegionScope<'a>,
+        new_source: N,
+        prior_source: Option<P>,
+        scratch: &'a mut [u8],
+    ) -> Self {
+        Self {
+            scope,
+            new_source,
+            prior_source,
+            scratch,
+        }
+    }
+
+    pub const fn scope(&self) -> RegionScope<'a> {
+        self.scope
+    }
+
+    pub const fn new_source(&self) -> &N {
+        &self.new_source
+    }
+
+    pub fn new_source_mut(&mut self) -> &mut N {
+        &mut self.new_source
+    }
+
+    pub const fn prior_source(&self) -> Option<&P> {
+        self.prior_source.as_ref()
+    }
+}
+
+impl<'a, N, P> ScanlineSource for PatchedScanlineSource<'a, N, P>
+where
+    N: ScanlineSource,
+    P: ScanlineSource,
+{
+    type Error = UpdateSourceError<N::Error, P::Error>;
+
+    fn render_block(
+        &mut self,
+        plan: &ScanlinePlan,
+        request: ScanlineRequest,
+        pixels: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        let count = request.pixel_count().min(pixels.len());
+        let mut need_new = false;
+        let mut need_prior = false;
+        let mut first_missing: Option<(u16, u16)> = None;
+
+        for offset in 0..count {
+            let Some((x, y)) = request.source_pixel(plan, offset) else {
+                continue;
+            };
+            let x16 = x as u16;
+            let y16 = y as u16;
+            if self.scope.contains(x16, y16) {
+                need_new = true;
+            } else {
+                need_prior = true;
+                if first_missing.is_none() {
+                    first_missing = Some((x16, y16));
+                }
+            }
+        }
+
+        if need_prior && self.prior_source.is_none() {
+            let (x, y) = first_missing.unwrap_or((0, 0));
+            return Err(UpdateSourceError::MissingPriorPixels { x, y });
+        }
+
+        if !need_prior {
+            if need_new {
+                self.new_source
+                    .render_block(plan, request, pixels)
+                    .map_err(UpdateSourceError::New)?;
+            }
+            return Ok(());
+        }
+
+        let prior = self
+            .prior_source
+            .as_mut()
+            .ok_or(UpdateSourceError::MissingPriorPixels { x: 0, y: 0 })?;
+        if !need_new {
+            return prior
+                .render_block(plan, request, pixels)
+                .map_err(UpdateSourceError::Prior);
+        }
+
+        if self.scratch.len() < count {
+            return Err(UpdateSourceError::ScratchTooSmall {
+                required: count,
+                available: self.scratch.len(),
+            });
+        }
+
+        // Mixed block: pull prior into `pixels`, pull new into caller scratch,
+        // then overlay only the pixels strictly inside `scope`.
+        prior
+            .render_block(plan, request, &mut pixels[..count])
+            .map_err(UpdateSourceError::Prior)?;
+        self.new_source
+            .render_block(plan, request, &mut self.scratch[..count])
+            .map_err(UpdateSourceError::New)?;
+
+        for offset in 0..count {
+            let Some((x, y)) = request.source_pixel(plan, offset) else {
+                continue;
+            };
+            if self.scope.contains(x as u16, y as u16) {
+                pixels[offset] = self.scratch[offset];
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Result of comparing canonical rendered pixels between two [`ScanlineSource`]s.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiffResult {
+    /// Bounding box enclosing every differing displayed pixel, or `None` when identical.
+    pub bounds: Option<DisplayRect>,
+    /// Number of detailed changed-pixel run rectangles written into caller scratch.
+    pub detail_len: usize,
+    /// `true` when more changed runs existed than caller scratch could store.
+    /// `bounds` remains exact even when `overflowed` is `true`.
+    pub overflowed: bool,
+}
+
+impl DiffResult {
+    pub const fn is_unchanged(self) -> bool {
+        self.bounds.is_none()
+    }
+}
+
+/// Compares final canonical palette indices from `before` and `after` across
+/// `plan` using caller-owned pixel scratch buffers (no heap allocation).
+///
+/// Layout padding slots (`source_pixel == None`) are excluded. Changed runs are
+/// recorded into `hints`; if `hints` fills, `bounds` still stays exact and
+/// `overflowed` is set to `true`.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_scanline_sources<B, A>(
+    plan: &ScanlinePlan,
+    shape: ScanlineShape,
+    before: &mut B,
+    after: &mut A,
+    before_pixels: &mut [u8],
+    after_pixels: &mut [u8],
+    hints: &mut [DisplayRect],
+) -> Result<DiffResult, UpdateSourceError<A::Error, B::Error>>
+where
+    B: ScanlineSource,
+    A: ScanlineSource,
+{
+    let cells_per_byte = 8 / plan.geometry().cell_bits;
+    let max_pixels = before_pixels.len().min(after_pixels.len());
+    if shape.rows == 0 || shape.byte_columns == 0 || max_pixels < cells_per_byte {
+        return Ok(DiffResult {
+            bounds: None,
+            detail_len: 0,
+            overflowed: false,
+        });
+    }
+
+    let col_major = (plan.layout().frame_scan & crate::layout::COLUMN_MAJOR) != 0;
+    let max_rows = plan.geometry().stream_rows;
+    let max_cols = plan.geometry().row_bytes;
+
+    let mut bounds: Option<DisplayRect> = None;
+    let mut detail_len = 0usize;
+    let mut overflowed = false;
+
+    let mut part = 0usize;
+    while part < plan.geometry().parts {
+        let mut stream_row = 0usize;
+        while stream_row < max_rows {
+            let rows_this = shape.rows.min(max_rows - stream_row);
+            let mut packed_col = 0usize;
+            while packed_col < max_cols {
+                let max_bytes = max_pixels / cells_per_byte;
+                let cols_this = shape
+                    .byte_columns
+                    .min(max_cols - packed_col)
+                    .min(max_bytes / rows_this.max(1));
+                if cols_this == 0 {
+                    break;
+                }
+                let req = ScanlineRequest {
+                    plane: 0,
+                    part,
+                    first_stream_row: stream_row,
+                    first_packed_column: packed_col,
+                    rows: rows_this,
+                    byte_columns: cols_this,
+                    cells_per_byte,
+                    column_major: col_major,
+                };
+                let pixel_count = req.pixel_count();
+                before
+                    .render_block(plan, req, &mut before_pixels[..pixel_count])
+                    .map_err(UpdateSourceError::Prior)?;
+                after
+                    .render_block(plan, req, &mut after_pixels[..pixel_count])
+                    .map_err(UpdateSourceError::New)?;
+
+                for offset in 0..pixel_count {
+                    let Some((x, y)) = req.source_pixel(plan, offset) else {
+                        continue;
+                    };
+                    if before_pixels[offset] != after_pixels[offset] {
+                        let px = DisplayRect {
+                            x: x as u16,
+                            y: y as u16,
+                            w: 1,
+                            h: 1,
+                        };
+                        bounds = Some(match bounds {
+                            Some(b) => b.bounding_union(px),
+                            None => px,
+                        });
+                        if detail_len > 0
+                            && hints[detail_len - 1].y == px.y
+                            && hints[detail_len - 1].x_end() == u32::from(px.x)
+                        {
+                            hints[detail_len - 1].w += 1;
+                        } else if detail_len < hints.len() {
+                            hints[detail_len] = px;
+                            detail_len += 1;
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                }
+                packed_col += cols_this;
+            }
+            stream_row += rows_this;
+        }
+        part += 1;
+    }
+
+    Ok(DiffResult {
+        bounds,
+        detail_len,
+        overflowed,
+    })
+}
