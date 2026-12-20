@@ -49,20 +49,56 @@ object MirrorJobScheduler {
         }
     }
 
-    fun hasEnabledNotificationRuleFor(context: Context, packageName: String): Boolean {
+    fun hasEnabledNotificationRuleFor(context: Context, packageName: String): Boolean =
+        hasDueNotificationRuleFor(context, packageName, checkDebounce = false)
+
+    /**
+     * Returns true when [packageName] matches an enabled notification rule
+     * whose target(s) are currently due (when [checkDebounce] is true),
+     * preventing unnecessary headless Flutter engine wakeups during cooldown.
+     */
+    fun hasDueNotificationRuleFor(
+        context: Context,
+        packageName: String,
+        checkDebounce: Boolean = true,
+    ): Boolean {
         if (packageName.isEmpty()) return false
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MIRROR_RULES, null) ?: return false
+        val nowMs = System.currentTimeMillis()
         return try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (!obj.optBoolean("enabled", true)) continue
                 if (obj.optString("kind") != "notification") continue
-                if (obj.optString("sourceId") == packageName) {
-                    val targets = obj.optJSONArray("targetDeviceKeys")
-                    if (targets != null && targets.length() > 0) return true
-                    if (obj.optString("targetDeviceKey", "").isNotEmpty()) return true
+                if (obj.optString("sourceId") != packageName) continue
+                val targets = obj.optJSONArray("targetDeviceKeys")
+                val minMs = obj.optInt("minIntervalSeconds", 300).coerceIn(10, 86400) * 1000L
+                val sentMap = obj.optJSONObject("lastSentByTargetMs")
+                if (targets != null && targets.length() > 0) {
+                    if (!checkDebounce) return true
+                    for (t in 0 until targets.length()) {
+                        val key = targets.optString(t, "")
+                        if (key.isEmpty()) continue
+                        val lastMs = if (sentMap != null && sentMap.has(key)) {
+                            sentMap.optLong(key, 0L)
+                        } else {
+                            0L
+                        }
+                        if (lastMs == 0L || nowMs - lastMs >= minMs) {
+                            return true
+                        }
+                    }
+                } else {
+                    val legacy = obj.optString("targetDeviceKey", "")
+                    if (legacy.isNotEmpty()) {
+                        if (!checkDebounce) return true
+                        val lastMs = obj.optLong("lastSentAtMs", 0L)
+                        if (lastMs == 0L || nowMs - lastMs >= minMs) {
+                            return true
+                        }
+                    }
                 }
             }
             false

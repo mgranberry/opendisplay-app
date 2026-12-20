@@ -350,6 +350,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     } else if (state == AppLifecycleState.detached) {
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
+      _ble.rebindChannels();
       unawaited(_checkPendingQuickSend());
       unawaited(_notificationMirror.refresh());
       unawaited(_widgetMirror.refresh());

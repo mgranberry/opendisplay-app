@@ -436,6 +436,15 @@ class BleBridgeController extends ChangeNotifier {
   Duration get _cmdQueueDrainTimeout =>
       _budgetDuration(_timeoutBudget?.cmdQueueDrainMs, 4000);
 
+  /// Re-subscribes to Rust's process-global command/progress streams after a
+  /// headless background engine may have replaced them while paused/screen-off.
+  void rebindChannels() {
+    if (_disposed || !_bound || _uploading) return;
+    _cmdSub?.cancel();
+    _progressSub?.cancel();
+    _subscribeBridgeStreams();
+  }
+
   /// Safe to call repeatedly without creating duplicate listeners.
   Future<void> bind() async {
     if (_disposed || _bound) return;
@@ -455,6 +464,10 @@ class BleBridgeController extends ChangeNotifier {
       }
     });
 
+    _subscribeBridgeStreams();
+  }
+
+  void _subscribeBridgeStreams() {
     _cmdSub = frb.bleOpenCommandChannel().listen((cmd) {
       if (_disposed) return;
       _cmdQueue = _cmdQueue.then((_) async {

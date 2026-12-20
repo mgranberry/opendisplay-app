@@ -182,7 +182,9 @@ class NotificationMirrorService : NotificationListenerService() {
             return
         }
         push(encoded.first, encoded.second)
-        if (MirrorJobScheduler.hasEnabledNotificationRuleFor(applicationContext, sbn.packageName)) {
+        if (!MainActivity.isInForeground &&
+            MirrorJobScheduler.hasDueNotificationRuleFor(applicationContext, sbn.packageName)
+        ) {
             MirrorJobScheduler.scheduleImmediate(applicationContext)
         }
     }

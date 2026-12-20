@@ -24,6 +24,10 @@ import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     companion object {
+        @Volatile
+        var isInForeground: Boolean = false
+            private set
+
         private const val INTAKE_METHOD_CHANNEL = "org.opendisplay.studio/image_intake"
         private const val INTAKE_EVENT_CHANNEL = "org.opendisplay.studio/image_intake_events"
         private const val DEVICE_STORE_CHANNEL = "org.opendisplay.studio/device_store"
@@ -117,12 +121,14 @@ class MainActivity : FlutterActivity() {
 
     override fun onStart() {
         super.onStart()
+        isInForeground = true
         if (::widgetMirrorHost.isInitialized) {
             widgetMirrorHost.startListening()
         }
     }
 
     override fun onStop() {
+        isInForeground = false
         if (::widgetMirrorHost.isInitialized) {
             widgetMirrorHost.stopListening()
         }
