@@ -5,7 +5,9 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'src/android/notification_mirror_bridge.dart';
 import 'src/android/quick_send_bridge.dart';
+import 'src/android/widget_mirror_bridge.dart';
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/intake/image_intake.dart';
@@ -32,6 +34,8 @@ class OpenDisplayStudioApp extends StatelessWidget {
     this.mockStore,
     this.autoDiscoverOnBoot,
     this.quickSendDriver,
+    this.notificationMirrorDriver,
+    this.widgetMirrorDriver,
   });
 
   final StudioBridge? bridge;
@@ -40,6 +44,8 @@ class OpenDisplayStudioApp extends StatelessWidget {
   final StudioMockStore? mockStore;
   final bool? autoDiscoverOnBoot;
   final QuickSendDriver? quickSendDriver;
+  final NotificationMirrorDriver? notificationMirrorDriver;
+  final WidgetMirrorDriver? widgetMirrorDriver;
 
   @override
   Widget build(BuildContext context) {
@@ -54,6 +60,8 @@ class OpenDisplayStudioApp extends StatelessWidget {
         mockStore: mockStore,
         autoDiscoverOnBoot: autoDiscoverOnBoot,
         quickSendDriver: quickSendDriver,
+        notificationMirrorDriver: notificationMirrorDriver,
+        widgetMirrorDriver: widgetMirrorDriver,
       ),
     );
   }
@@ -68,6 +76,8 @@ class StudioShellPage extends StatefulWidget {
     this.mockStore,
     this.autoDiscoverOnBoot,
     this.quickSendDriver,
+    this.notificationMirrorDriver,
+    this.widgetMirrorDriver,
   });
 
   final StudioBridge? bridge;
@@ -76,6 +86,8 @@ class StudioShellPage extends StatefulWidget {
   final StudioMockStore? mockStore;
   final bool? autoDiscoverOnBoot;
   final QuickSendDriver? quickSendDriver;
+  final NotificationMirrorDriver? notificationMirrorDriver;
+  final WidgetMirrorDriver? widgetMirrorDriver;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -210,6 +222,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final bool _ownsMocks;
   QuickSendDriver? _quickSend;
   StreamSubscription<void>? _quickSendSub;
+  late final NotificationMirrorController _notificationMirror;
+  late final WidgetMirrorController _widgetMirror;
 
   StudioDestination _destination = StudioDestination.studio;
   late final TextEditingController _tagsSearchController =
@@ -243,10 +257,26 @@ class _StudioShellPageState extends State<StudioShellPage>
     _ownsMocks = widget.mockStore == null;
     _mocks = widget.mockStore ?? StudioMockStore();
     _mocks.addListener(_onMocksChanged);
+    _notificationMirror = NotificationMirrorController(
+      driver:
+          widget.notificationMirrorDriver ??
+          MethodChannelNotificationMirrorDriver(),
+    )..addListener(_onMirrorChanged);
+    _widgetMirror = WidgetMirrorController(
+      driver: widget.widgetMirrorDriver ?? MethodChannelWidgetMirrorDriver(),
+    )..addListener(_onMirrorChanged);
 
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
     unawaited(_ble.loadRememberedDevices());
+    if (widget.notificationMirrorDriver != null ||
+        (widget.bleController == null && widget.bridge == null)) {
+      unawaited(_notificationMirror.initialize());
+    }
+    if (widget.widgetMirrorDriver != null ||
+        (widget.bleController == null && widget.bridge == null)) {
+      unawaited(_widgetMirror.refresh());
+    }
     WidgetsBinding.instance.addObserver(this);
     _quickSend =
         widget.quickSendDriver ??
@@ -277,6 +307,8 @@ class _StudioShellPageState extends State<StudioShellPage>
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
       unawaited(_checkPendingQuickSend());
+      unawaited(_notificationMirror.refresh());
+      unawaited(_widgetMirror.refresh());
       _syncQuickSendTile();
     }
   }
@@ -541,6 +573,10 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (_ownsMocks) {
       _mocks.dispose();
     }
+    _notificationMirror.removeListener(_onMirrorChanged);
+    _notificationMirror.dispose();
+    _widgetMirror.removeListener(_onMirrorChanged);
+    _widgetMirror.dispose();
     _tagsSearchController.dispose();
     _decodedPreview?.dispose();
     _decodedPreview = null;
@@ -1073,10 +1109,151 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
+  void _onMirrorChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  ({int width, int height}) _activeMirrorDimensions() {
+    final target = _resolvedBleTarget();
+    if (target != null && target.width > 0 && target.height > 0) {
+      return (width: target.width, height: target.height);
+    }
+    return (width: 400, height: 300);
+  }
+
+  Future<void> _previewCapturedNotification(
+    CapturedNotification notification,
+  ) async {
+    final dims = _activeMirrorDimensions();
+    try {
+      final png = await renderNotificationCardPng(
+        notification,
+        width: dims.width,
+        height: dims.height,
+        privacyFilter: _mocks.privacyFilter,
+      );
+      await _intake.loadInMemoryImage(
+        png,
+        id: 'notif-${notification.key.hashCode}-${notification.postTimeMs}',
+      );
+      if (mounted) {
+        setState(() => _destination = StudioDestination.studio);
+        _showSnack('Loaded ${notification.appLabel} notification into Studio');
+      }
+    } catch (err) {
+      _showSnack('Failed to render notification: $err');
+    }
+  }
+
+  Future<void> _pickAndBindAndroidWidget() async {
+    final providers = await _widgetMirror.listInstalledWidgets();
+    if (!mounted) return;
+    if (providers.isEmpty) {
+      final added = await _widgetMirror.pickAndBindWidget();
+      if (added != null) {
+        _showSnack('Added widget: ${added.label}');
+      } else if (_widgetMirror.lastError != null) {
+        _showSnack('Widget picker failed: ${_widgetMirror.lastError}');
+      }
+      return;
+    }
+
+    final selectedProvider = await showModalBottomSheet<String?>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) {
+        return SafeArea(
+          child: SizedBox(
+            height: 420,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Choose Android Widget',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.of(ctx).pop(''),
+                        child: const Text('System picker'),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: ListView.separated(
+                    itemCount: providers.length,
+                    separatorBuilder: (_, _) => const Divider(height: 1),
+                    itemBuilder: (_, index) {
+                      final p = providers[index];
+                      return ListTile(
+                        title: Text(p.label),
+                        subtitle: Text(
+                          '${p.packageName} · ${p.minWidth}×${p.minHeight} dp',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onTap: () => Navigator.of(ctx).pop(p.provider),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (selectedProvider == null || !mounted) return;
+    final added = await _widgetMirror.pickAndBindWidget(
+      provider: selectedProvider.isEmpty ? null : selectedProvider,
+    );
+    if (added != null) {
+      _showSnack('Added widget: ${added.label}');
+    } else if (_widgetMirror.lastError != null) {
+      _showSnack('Widget bind failed: ${_widgetMirror.lastError}');
+    }
+  }
+
+  Future<void> _snapshotAndroidWidget(BoundAndroidWidget bound) async {
+    final dims = _activeMirrorDimensions();
+    final png = await _widgetMirror.captureSnapshot(
+      appWidgetId: bound.appWidgetId,
+      width: dims.width,
+      height: dims.height,
+    );
+    if (png == null || png.isEmpty) {
+      final reason = _widgetMirror.lastError;
+      _showSnack(
+        reason == null
+            ? 'Could not snapshot ${bound.label}'
+            : 'Snapshot failed: $reason',
+      );
+      return;
+    }
+    await _intake.loadInMemoryImage(png, id: 'widget-${bound.appWidgetId}');
+    if (mounted) {
+      setState(() => _destination = StudioDestination.studio);
+      _showSnack('Loaded ${bound.label} snapshot into Studio');
+    }
+  }
+
   Widget _buildNotificationMirrorSection() {
     final notificationFixtures = kMockMirrorFixtures
         .where((f) => f.id != 'calendar-widget')
         .toList(growable: false);
+    final captured = _notificationMirror.notifications;
     return Column(
       children: [
         StudioCardSection(
@@ -1093,6 +1270,48 @@ class _StudioShellPageState extends State<StudioShellPage>
                 ),
                 value: _mocks.mirrorNotificationsEnabled,
                 onChanged: _mocks.setMirrorNotificationsEnabled,
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Icon(
+                    _notificationMirror.accessEnabled
+                        ? Icons.verified_user_outlined
+                        : Icons.lock_open_outlined,
+                    size: 18,
+                    color: _notificationMirror.accessEnabled
+                        ? StudioColors.terracotta
+                        : StudioColors.mutedInk,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _notificationMirror.accessEnabled
+                          ? 'Notification access granted (${captured.length} captured)'
+                          : 'Notification access required to capture live alerts',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (_notificationMirror.accessEnabled &&
+            _mocks.mirrorNotificationsEnabled) ...[
+                    IconButton(
+                      tooltip: 'Refresh notifications',
+                      icon: const Icon(Icons.refresh, size: 18),
+                      onPressed: () => unawaited(_notificationMirror.refresh()),
+                    ),
+                    if (captured.isNotEmpty)
+                      IconButton(
+                        tooltip: 'Clear captured notifications',
+                        icon: const Icon(Icons.clear_all, size: 18),
+                        onPressed: () => unawaited(_notificationMirror.clear()),
+                      ),
+                  ] else
+                    OutlinedButton(
+                      onPressed: () =>
+                          unawaited(_notificationMirror.openAccessSettings()),
+                      child: const Text('Grant Access'),
+                    ),
+                ],
               ),
               const SizedBox(height: 8),
               const Text(
@@ -1116,6 +1335,62 @@ class _StudioShellPageState extends State<StudioShellPage>
             ],
           ),
         ),
+        if (_notificationMirror.accessEnabled &&
+            _mocks.mirrorNotificationsEnabled) ...[
+          const SizedBox(height: 12),
+          StudioCardSection(
+            title: 'Live Captured Notifications',
+            subtitle: 'Tap Preview to render onto your active tag',
+            child: captured.isEmpty
+                ? const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      'No notifications captured yet. Post a notification and tap refresh.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: StudioColors.mutedInk,
+                      ),
+                    ),
+                  )
+                : Column(
+                    children: [
+                      for (final item in captured) ...[
+                        Builder(
+                          builder: (context) {
+                            final view = item.applyPrivacy(
+                              _mocks.privacyFilter,
+                            );
+                            return ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(
+                                '${item.appLabel} · ${view.headline}',
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                view.body,
+                                style: const TextStyle(fontSize: 12),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: FilledButton.tonal(
+                                onPressed: () =>
+                                    unawaited(_previewCapturedNotification(item)),
+                                child: const Text('Preview'),
+                              ),
+                            );
+                          },
+                        ),
+                        if (item != captured.last) const Divider(height: 12),
+                      ],
+                    ],
+                  ),
+          ),
+        ],
         const SizedBox(height: 12),
         StudioCardSection(
           title: 'Active Deep Mirrors',
@@ -1153,12 +1428,15 @@ class _StudioShellPageState extends State<StudioShellPage>
     final widgetFixture = kMockMirrorFixtures.firstWhere(
       (f) => f.id == 'calendar-widget',
     );
+    final boundWidgets = _widgetMirror.boundWidgets;
+    final dims = _activeMirrorDimensions();
     return Column(
       children: [
         StudioCardSection(
           title: 'Android Widget Mirroring',
           subtitle: 'Cast home-screen widgets to your e-paper tags',
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -1169,6 +1447,71 @@ class _StudioShellPageState extends State<StudioShellPage>
                 value: _mocks.widgetMirrorEnabled,
                 onChanged: _mocks.setWidgetMirrorEnabled,
               ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => unawaited(_pickAndBindAndroidWidget()),
+                    icon: const Icon(Icons.add_box_outlined, size: 18),
+                    label: const Text('Add Widget...'),
+                  ),
+                  Text(
+                    'Target snapshot: ${dims.width}×${dims.height} px',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: StudioColors.mutedInk,
+                    ),
+                  ),
+                ],
+              ),
+              if (boundWidgets.isNotEmpty) ...[
+                const Divider(height: 16),
+                for (final bound in boundWidgets) ...[
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.widgets_outlined,
+                      color: StudioColors.terracotta,
+                    ),
+                    title: Text(
+                      bound.label,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    subtitle: Text(
+                      bound.packageName,
+                      style: const TextStyle(fontSize: 12),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Wrap(
+                      spacing: 4,
+                      children: [
+                        FilledButton.tonal(
+                          onPressed: (!_mocks.widgetMirrorEnabled ||
+                                  _widgetMirror.isCapturing)
+                              ? null
+                              : () => unawaited(_snapshotAndroidWidget(bound)),
+                          child: const Text('Snapshot'),
+                        ),
+                        IconButton(
+                          tooltip: 'Remove widget',
+                          icon: const Icon(Icons.delete_outline, size: 18),
+                          onPressed: () => unawaited(
+                            _widgetMirror.removeWidget(bound.appWidgetId),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (bound != boundWidgets.last) const Divider(height: 8),
+                ],
+              ],
               const Divider(height: 12),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,

@@ -1,6 +1,7 @@
 package org.opendisplay.opendisplay_studio
 
 import android.app.Activity
+import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -9,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
 import android.service.quicksettings.TileService
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -29,8 +31,17 @@ class MainActivity : FlutterActivity() {
         private const val DEVICE_STORE_KEY = "state_json"
         private const val QUICK_SEND_METHOD_CHANNEL = "org.opendisplay.studio/quick_send"
         private const val QUICK_SEND_EVENT_CHANNEL = "org.opendisplay.studio/quick_send_events"
+        private const val NOTIFICATION_MIRROR_METHOD_CHANNEL =
+            "org.opendisplay.studio/notification_mirror"
+        private const val NOTIFICATION_MIRROR_EVENT_CHANNEL =
+            "org.opendisplay.studio/notification_mirror_events"
+        private const val WIDGET_MIRROR_METHOD_CHANNEL =
+            "org.opendisplay.studio/widget_mirror"
         private const val REQ_PICK_SINGLE = 4101
         private const val REQ_PICK_MULTIPLE = 4102
+        private const val REQ_PICK_WIDGET = 4201
+        private const val REQ_BIND_WIDGET = 4202
+        private const val REQ_CONFIGURE_WIDGET = 4203
         private const val MAX_IMAGE_BYTES = 32L * 1024L * 1024L
     }
 
@@ -45,9 +56,23 @@ class MainActivity : FlutterActivity() {
     private var pendingEventBatch: Map<String, Any?>? = null
     private var quickSendEventSink: EventChannel.EventSink? = null
     private var pendingQuickSend: Boolean = false
+    private var notificationEventSink: EventChannel.EventSink? = null
+    private var lastNotificationSeq: Long = -1L
+    private val notificationListener: (Long, List<Map<String, Any?>>) -> Unit = { version, snapshot ->
+        mainHandler.post {
+            if (version >= lastNotificationSeq) {
+                lastNotificationSeq = version
+                notificationEventSink?.success(snapshot)
+            }
+        }
+    }
+    private lateinit var widgetMirrorHost: AppWidgetMirrorHost
+    private var pendingWidgetResult: MethodChannel.Result? = null
+    private var pendingWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        widgetMirrorHost = AppWidgetMirrorHost(this)
         if (savedInstanceState == null) {
             if (intent?.action == QuickSendTileService.ACTION_QUICK_SEND) {
                 pendingQuickSend = true
@@ -87,6 +112,20 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (::widgetMirrorHost.isInitialized) {
+            widgetMirrorHost.startListening()
+        }
+    }
+
+    override fun onStop() {
+        if (::widgetMirrorHost.isInitialized) {
+            widgetMirrorHost.stopListening()
+        }
+        super.onStop()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -208,6 +247,207 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIFICATION_MIRROR_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    NotificationMirrorService.removeListener(notificationListener)
+                    notificationEventSink = events
+                    NotificationMirrorService.addListener(notificationListener)
+                    events?.success(NotificationMirrorService.getCaptured())
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    NotificationMirrorService.removeListener(notificationListener)
+                    notificationEventSink = null
+                }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIFICATION_MIRROR_METHOD_CHANNEL)
+            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    "isAccessEnabled" -> {
+                        result.success(NotificationMirrorService.isAccessEnabled(this))
+                    }
+                    "openAccessSettings" -> {
+                        try {
+                            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            result.success(true)
+                        } catch (err: Exception) {
+                            result.error("settings_failed", err.message, null)
+                        }
+                    }
+                    "getCapturedNotifications" -> {
+                        result.success(NotificationMirrorService.getCaptured())
+                    }
+                    "clearNotifications" -> {
+                        NotificationMirrorService.clearCaptured()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WIDGET_MIRROR_METHOD_CHANNEL)
+            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    "listInstalledWidgets" -> {
+                        ioExecutor.execute {
+                            val list = widgetMirrorHost.listInstalledWidgets()
+                            mainHandler.post {
+                                if (!isDestroyed && !isFinishing) {
+                                    result.success(list)
+                                }
+                            }
+                        }
+                    }
+                    "getBoundWidgets" -> {
+                        result.success(widgetMirrorHost.getBoundWidgets())
+                    }
+                    "pickAndBindWidget" -> {
+                        val providerStr = call.argument<String>("provider")
+                        launchWidgetPickOrBind(providerStr, result)
+                    }
+                    "captureWidgetSnapshot" -> {
+                        val appWidgetId = call.argument<Int>("appWidgetId")
+                            ?: return@setMethodCallHandler result.error("bad_args", "Missing appWidgetId", null)
+                        val width = call.argument<Int>("width")
+                            ?: return@setMethodCallHandler result.error("bad_args", "Missing width", null)
+                        val height = call.argument<Int>("height")
+                            ?: return@setMethodCallHandler result.error("bad_args", "Missing height", null)
+                        mainHandler.post {
+                            try {
+                                val png = widgetMirrorHost.captureSnapshotPng(appWidgetId, width, height)
+                                result.success(png)
+                            } catch (err: Exception) {
+                                result.error("snapshot_failed", err.message, null)
+                            }
+                        }
+                    }
+                    "removeWidget" -> {
+                        val appWidgetId = call.argument<Int>("appWidgetId")
+                            ?: return@setMethodCallHandler result.error("bad_args", "Missing appWidgetId", null)
+                        widgetMirrorHost.deleteWidgetId(appWidgetId)
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun launchWidgetPickOrBind(providerStr: String?, result: MethodChannel.Result) {
+        if (pendingWidgetResult != null) {
+            result.error("widget_picker_busy", "Another widget picker request is active", null)
+            return
+        }
+        val appWidgetId = widgetMirrorHost.allocateWidgetId()
+        pendingWidgetId = appWidgetId
+        pendingWidgetResult = result
+
+        if (!providerStr.isNullOrBlank()) {
+            val cn = ComponentName.unflattenFromString(providerStr)
+            if (cn == null) {
+                finishPendingWidgetError(appWidgetId, "bad_provider", "Invalid widget provider: $providerStr")
+                return
+            }
+            if (widgetMirrorHost.bindProviderIfAllowed(appWidgetId, cn)) {
+                maybeConfigureWidget(appWidgetId)
+            } else {
+                val bindIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, cn)
+                }
+                try {
+                    startActivityForResult(bindIntent, REQ_BIND_WIDGET)
+                } catch (err: Exception) {
+                    finishPendingWidgetError(appWidgetId, "bind_failed", err.message ?: "Failed to bind widget")
+                }
+            }
+            return
+        }
+
+        val pickIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).apply {
+            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+        }
+        try {
+            startActivityForResult(pickIntent, REQ_PICK_WIDGET)
+        } catch (err: Exception) {
+            finishPendingWidgetError(appWidgetId, "pick_failed", err.message ?: "Failed to open widget picker")
+        }
+    }
+
+    private fun maybeConfigureWidget(appWidgetId: Int) {
+        val info = widgetMirrorHost.getProviderInfo(appWidgetId)
+        if (info?.configure != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    widgetMirrorHost.widgetHost.startAppWidgetConfigureActivityForResult(
+                        this,
+                        appWidgetId,
+                        0,
+                        REQ_CONFIGURE_WIDGET,
+                        null,
+                    )
+                } else {
+                    val cfgIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                        component = info.configure
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                    }
+                    startActivityForResult(cfgIntent, REQ_CONFIGURE_WIDGET)
+                }
+                return
+            } catch (_: Exception) {
+                // Fall through and record widget even if OEM configure intent fails.
+            }
+        }
+        finishPendingWidgetSuccess(appWidgetId)
+    }
+
+    private fun finishPendingWidgetSuccess(appWidgetId: Int) {
+        widgetMirrorHost.recordBoundWidget(appWidgetId)
+        val info = widgetMirrorHost.getProviderInfo(appWidgetId)
+        val callback = pendingWidgetResult
+        pendingWidgetResult = null
+        pendingWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID
+        if (info == null) {
+            widgetMirrorHost.deleteWidgetId(appWidgetId)
+            callback?.success(null)
+            return
+        }
+        callback?.success(
+            mapOf(
+                "appWidgetId" to appWidgetId,
+                "label" to info.loadLabel(packageManager),
+                "provider" to info.provider.flattenToString(),
+                "packageName" to info.provider.packageName,
+            ),
+        )
+    }
+
+    private fun finishPendingWidgetError(appWidgetId: Int, code: String, message: String) {
+        if (pendingWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            widgetMirrorHost.deleteWidgetId(pendingWidgetId)
+        }
+        if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID && appWidgetId != pendingWidgetId) {
+            widgetMirrorHost.deleteWidgetId(appWidgetId)
+        }
+        val callback = pendingWidgetResult
+        pendingWidgetResult = null
+        pendingWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID
+        callback?.error(code, message, null)
+    }
+
+    private fun cancelPendingWidget(appWidgetId: Int) {
+        if (pendingWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            widgetMirrorHost.deleteWidgetId(pendingWidgetId)
+        }
+        if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID && appWidgetId != pendingWidgetId) {
+            widgetMirrorHost.deleteWidgetId(appWidgetId)
+        }
+        val callback = pendingWidgetResult
+        pendingWidgetResult = null
+        pendingWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID
+        callback?.success(null)
     }
 
     private fun launchPhotoPicker(
@@ -253,6 +493,26 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_PICK_WIDGET || requestCode == REQ_BIND_WIDGET) {
+            val widgetId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pendingWidgetId)
+                ?: pendingWidgetId
+            if (resultCode == Activity.RESULT_OK && widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                maybeConfigureWidget(widgetId)
+            } else {
+                cancelPendingWidget(widgetId)
+            }
+            return
+        }
+        if (requestCode == REQ_CONFIGURE_WIDGET) {
+            val widgetId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pendingWidgetId)
+                ?: pendingWidgetId
+            if (resultCode == Activity.RESULT_OK && widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                finishPendingWidgetSuccess(widgetId)
+            } else {
+                cancelPendingWidget(widgetId)
+            }
+            return
+        }
         if (requestCode == REQ_PICK_SINGLE || requestCode == REQ_PICK_MULTIPLE) {
             val callback = pendingPickerResult
             pendingPickerResult = null
@@ -512,6 +772,14 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        NotificationMirrorService.removeListener(notificationListener)
+        notificationEventSink = null
+        if (pendingWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            widgetMirrorHost.deleteWidgetId(pendingWidgetId)
+            pendingWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID
+        }
+        pendingWidgetResult?.success(null)
+        pendingWidgetResult = null
         releaseMulticastLock()
         ioExecutor.shutdownNow()
         super.onDestroy()

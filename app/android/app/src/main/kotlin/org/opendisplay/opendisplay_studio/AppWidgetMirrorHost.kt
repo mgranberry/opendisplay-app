@@ -1,0 +1,220 @@
+package org.opendisplay.opendisplay_studio
+
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
+import android.content.ComponentName
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.Bundle
+import android.view.View
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import kotlin.math.roundToInt
+
+/**
+ * Hosts third-party Android home-screen widgets off-screen so OpenDisplay can
+ * snapshot them at the target e-paper tag's exact pixel dimensions.
+ */
+class AppWidgetMirrorHost(context: Context) {
+    companion object {
+        const val HOST_ID = 0x4F44 // "OD"
+        const val MAX_SNAPSHOT_DIM = 2048
+        private const val PREFS_NAME = "opendisplay_widget_mirror"
+        private const val PREFS_BOUND_KEY = "bound_widgets_json"
+    }
+
+    // Retain applicationContext so AppWidgetHost.mViews never pins a destroyed Activity.
+    private val appContext: Context = context.applicationContext
+    val widgetManager: AppWidgetManager = AppWidgetManager.getInstance(appContext)
+    val widgetHost: AppWidgetHost = AppWidgetHost(appContext, HOST_ID)
+
+    fun startListening() {
+        try {
+            widgetHost.startListening()
+        } catch (_: Exception) {
+            // Host may already be listening or blocked by OEM policy.
+        }
+    }
+
+    fun stopListening() {
+        try {
+            widgetHost.stopListening()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun listInstalledWidgets(): List<Map<String, Any?>> {
+        val pm = appContext.packageManager
+        return widgetManager.installedProviders.map { info ->
+            mapOf(
+                "provider" to info.provider.flattenToString(),
+                "packageName" to info.provider.packageName,
+                "label" to info.loadLabel(pm),
+                "minWidth" to info.minWidth,
+                "minHeight" to info.minHeight,
+            )
+        }.sortedBy { (it["label"] as? String ?: "").lowercase() }
+    }
+
+    fun allocateWidgetId(): Int = widgetHost.allocateAppWidgetId()
+
+    fun deleteWidgetId(appWidgetId: Int) {
+        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) return
+        try {
+            widgetHost.deleteAppWidgetId(appWidgetId)
+        } catch (_: Exception) {
+        }
+        removeBoundRecord(appWidgetId)
+    }
+
+    fun bindProviderIfAllowed(appWidgetId: Int, provider: ComponentName): Boolean {
+        return try {
+            widgetManager.bindAppWidgetIdIfAllowed(appWidgetId, provider)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getProviderInfo(appWidgetId: Int): AppWidgetProviderInfo? =
+        widgetManager.getAppWidgetInfo(appWidgetId)
+
+    fun recordBoundWidget(appWidgetId: Int) {
+        val info = widgetManager.getAppWidgetInfo(appWidgetId) ?: return
+        val label = info.loadLabel(appContext.packageManager)
+        val provider = info.provider.flattenToString()
+        val list = getBoundWidgets().toMutableList()
+        list.removeAll { (it["appWidgetId"] as? Int) == appWidgetId }
+        list.add(
+            mapOf(
+                "appWidgetId" to appWidgetId,
+                "label" to label,
+                "provider" to provider,
+                "packageName" to info.provider.packageName,
+            ),
+        )
+        saveBoundWidgets(list)
+    }
+
+    /**
+     * Returns bound widgets still installed on the device and prunes any stale
+     * IDs from SharedPreferences + `AppWidgetHost`.
+     */
+    fun getBoundWidgets(): List<Map<String, Any?>> {
+        val raw = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PREFS_BOUND_KEY, null) ?: return emptyList()
+        val out = ArrayList<Map<String, Any?>>()
+        var pruned = false
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.getInt("appWidgetId")
+                if (widgetManager.getAppWidgetInfo(id) != null) {
+                    out.add(
+                        mapOf(
+                            "appWidgetId" to id,
+                            "label" to obj.optString("label", "Widget"),
+                            "provider" to obj.optString("provider", ""),
+                            "packageName" to obj.optString("packageName", ""),
+                        ),
+                    )
+                } else {
+                    pruned = true
+                    try {
+                        widgetHost.deleteAppWidgetId(id)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (pruned) {
+            saveBoundWidgets(out)
+        }
+        return out
+    }
+
+    private fun removeBoundRecord(appWidgetId: Int) {
+        val list = getBoundWidgets().toMutableList()
+        val removed = list.removeAll { (it["appWidgetId"] as? Int) == appWidgetId }
+        if (removed) {
+            saveBoundWidgets(list)
+        }
+    }
+
+    private fun saveBoundWidgets(list: List<Map<String, Any?>>) {
+        val arr = JSONArray()
+        for (item in list) {
+            val obj = JSONObject()
+            obj.put("appWidgetId", item["appWidgetId"])
+            obj.put("label", item["label"])
+            obj.put("provider", item["provider"])
+            obj.put("packageName", item["packageName"])
+            arr.put(obj)
+        }
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREFS_BOUND_KEY, arr.toString())
+            .apply()
+    }
+
+    /**
+     * Renders [appWidgetId]'s `AppWidgetHostView` off-screen at exact pixel
+     * dimensions ([widthPx] x [heightPx], clamped to `1..MAX_SNAPSHOT_DIM`) on a
+     * white e-paper background and encodes the result as PNG bytes.
+     *
+     * Note: remote collection widgets (`ListView`/`StackView`) and async image
+     * views may render placeholders when drawn synchronously off-screen.
+     *
+     * Must be invoked on the main/UI thread.
+     */
+    fun captureSnapshotPng(appWidgetId: Int, widthPx: Int, heightPx: Int): ByteArray {
+        require(widthPx in 1..MAX_SNAPSHOT_DIM && heightPx in 1..MAX_SNAPSHOT_DIM) {
+            "Snapshot dimensions must be between 1 and $MAX_SNAPSHOT_DIM px"
+        }
+        val info = widgetManager.getAppWidgetInfo(appWidgetId)
+            ?: throw IllegalStateException("Widget $appWidgetId is no longer bound")
+
+        // Supply dp dimensions so responsive/size-aware RemoteViews adapt to the tag.
+        val density = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        val widthDp = (widthPx / density).roundToInt().coerceAtLeast(1)
+        val heightDp = (heightPx / density).roundToInt().coerceAtLeast(1)
+        val options = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, widthDp)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, widthDp)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, heightDp)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, heightDp)
+        }
+        try {
+            widgetManager.updateAppWidgetOptions(appWidgetId, options)
+        } catch (_: Exception) {
+            // Some OEM widgets ignore option updates when unbound/restricted.
+        }
+
+        val hostView = widgetHost.createView(appContext, appWidgetId, info)
+        hostView.setAppWidget(appWidgetId, info)
+
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+        hostView.measure(widthSpec, heightSpec)
+        hostView.layout(0, 0, widthPx, heightPx)
+
+        val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            hostView.draw(canvas)
+
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            return out.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+    }
+}

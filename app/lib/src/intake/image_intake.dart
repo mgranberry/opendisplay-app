@@ -382,6 +382,37 @@ class ImageIntakeController extends ChangeNotifier {
     await _driver.clearTransientIntakeCache();
   }
 
+  /// Loads PNG/JPEG bytes directly from memory (e.g., notification card or
+  /// Android `AppWidgetHost` snapshot) and triggers the Rust preview pipeline.
+  Future<void> loadInMemoryImage(
+    Uint8List bytes, {
+    required String id,
+    String mimeType = 'image/png',
+  }) async {
+    if (_disposed) return;
+    _invalidatePreviewState();
+    _hasReceivedBatch = true;
+    _items = [
+      IntakeItem(
+        id: id,
+        orderIndex: 0,
+        source: ImageIntakeSource.localPicker,
+        retention: ImageRetentionMode.transient,
+        mimeType: mimeType,
+        cachedPath: null,
+        byteLength: bytes.length,
+        inlineBytes: bytes,
+        errorCode: null,
+        errorMessage: null,
+      ),
+    ];
+    _selectedIndex = 0;
+    _selectedBytes = bytes;
+    _intakeError = null;
+    _safeNotify();
+    await _refreshPreview();
+  }
+
   Future<void> _applyBatch(ImageIntakeBatch batch) async {
     if (_disposed) return;
     _hasReceivedBatch = true;
