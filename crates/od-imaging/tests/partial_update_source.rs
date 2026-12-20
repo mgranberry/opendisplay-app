@@ -772,17 +772,29 @@ fn scene_baseline_lifecycle_guards_abort_disjoint_and_external_change() {
     assert_eq!(base.revision(), Some(1));
     assert!(base.has_prior_pixels());
 
-    // Refresh where outside pixels match advances the whole-scene baseline.
+    // Refresh where outside pixels match AND prior pixels are available advances both.
     base.begin_update();
-    base.commit_refresh(Some(0x2222), 2, true);
+    assert!(base.commit_refresh(Some(0x2222), 2, true, true));
     assert_eq!(base.etag(), Some(0x2222));
     assert_eq!(base.revision(), Some(2));
     assert!(base.has_prior_pixels());
 
+    // Refresh where outside matches but prior pixels are NOT retained advances revision only.
+    base.begin_update();
+    assert!(base.commit_refresh(Some(0x2223), 3, true, false));
+    assert_eq!(base.etag(), Some(0x2223));
+    assert_eq!(base.revision(), Some(3));
+    assert!(!base.has_prior_pixels());
+
+    // Stale completion after abort / outside in-flight state is ignored.
+    assert!(!base.commit_refresh(Some(0x9999), 99, true, true));
+    assert_eq!(base.etag(), Some(0x2223));
+    assert_eq!(base.revision(), Some(3));
+
     // Partial refresh where outside pixels may differ keeps new ETag only and
     // clears stale whole-scene pixel knowledge.
     base.begin_update();
-    base.commit_refresh(Some(0x3333), 3, false);
+    assert!(base.commit_refresh(Some(0x3333), 4, false, true));
     assert_eq!(base.etag(), Some(0x3333));
     assert_eq!(base.revision(), None);
     assert!(!base.has_prior_pixels());
@@ -790,6 +802,352 @@ fn scene_baseline_lifecycle_guards_abort_disjoint_and_external_change() {
     // External modification/reconnect clears everything.
     base.invalidate();
     assert_eq!(base, SceneBaseline::empty());
+}
+
+#[test]
+fn diff_rejects_invalid_shape_sub_byte_scratch_and_fits_rows_without_skipping() {
+    let packer = ScanlinePacker::new(8, 3, ColorScheme::Mono1Bpp, FrameLayout::default()).unwrap();
+    let plan = packer.plan();
+    let mut hints = [DisplayRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; 2];
+
+    let full_origin = DisplayRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 3,
+    };
+    let mut before = PatchOriginSource::new(full_origin, |_, _| Ok::<u8, ()>(0));
+    let mut after = PatchOriginSource::new(full_origin, |x, y| {
+        Ok::<u8, ()>(u8::from(x == 0 && (y == 0 || y == 2)))
+    });
+
+    // Zero shape dimension is rejected instead of returning Unchanged.
+    let mut bp = [0u8; 16];
+    let mut ap = [0u8; 16];
+    assert_eq!(
+        diff_scanline_sources(
+            &plan,
+            ScanlineShape {
+                byte_columns: 1,
+                rows: 0
+            },
+            &mut before,
+            &mut after,
+            &mut bp,
+            &mut ap,
+            &mut hints
+        ),
+        Err(UpdateSourceError::InvalidShape)
+    );
+
+    // Sub-byte scratch (< 8 slots for Mono1Bpp) is rejected.
+    assert_eq!(
+        diff_scanline_sources(
+            &plan,
+            ScanlineShape {
+                byte_columns: 1,
+                rows: 1
+            },
+            &mut before,
+            &mut after,
+            &mut bp[..7],
+            &mut ap,
+            &mut hints
+        ),
+        Err(UpdateSourceError::ScratchTooSmall {
+            required: 8,
+            available: 7
+        })
+    );
+
+    // Requested rows=2 with only 8 slots fits rows_this=1 cleanly and visits
+    // BOTH row 0 and row 2 (zero hints still preserves exact bounds!).
+    let res = diff_scanline_sources(
+        &plan,
+        ScanlineShape {
+            byte_columns: 1,
+            rows: 2,
+        },
+        &mut before,
+        &mut after,
+        &mut bp[..8],
+        &mut ap[..16],
+        &mut [],
+    )
+    .unwrap();
+    assert_eq!(
+        res.bounds,
+        Some(DisplayRect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 3
+        })
+    );
+    assert!(res.overflowed);
+    assert_eq!(res.detail_len, 0);
+
+    // Same when `after` is the smaller buffer.
+    let res_after_small = diff_scanline_sources(
+        &plan,
+        ScanlineShape {
+            byte_columns: 1,
+            rows: 2,
+        },
+        &mut before,
+        &mut after,
+        &mut bp[..16],
+        &mut ap[..8],
+        &mut hints,
+    )
+    .unwrap();
+    assert_eq!(res_after_small.bounds, res.bounds);
+    assert!(!res_after_small.overflowed);
+}
+
+#[test]
+fn short_destination_buffers_are_rejected_across_patch_adapters() {
+    let packer = ScanlinePacker::new(8, 3, ColorScheme::Mono1Bpp, FrameLayout::default()).unwrap();
+    let plan = packer.plan();
+    let req = ScanlineRequest {
+        plane: 0,
+        part: 0,
+        first_stream_row: 0,
+        first_packed_column: 0,
+        rows: 1,
+        byte_columns: 1,
+        cells_per_byte: 8,
+        column_major: false,
+    };
+    let origin = DisplayRect {
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
+    let mut one_slot = [9u8; 1];
+    let mut seven_slots = [9u8; 7];
+
+    // PatchOriginSource rejects empty and short buffers before sampling.
+    let mut called = false;
+    let mut src = PatchOriginSource::new(origin, |_, _| -> Result<u8, ()> {
+        called = true;
+        Ok(1)
+    });
+    assert_eq!(
+        src.render_block(&plan, req, &mut []),
+        Err(UpdateSourceError::ScratchTooSmall {
+            required: 8,
+            available: 0
+        })
+    );
+    assert_eq!(
+        src.render_block(&plan, req, &mut one_slot),
+        Err(UpdateSourceError::ScratchTooSmall {
+            required: 8,
+            available: 1
+        })
+    );
+    assert_eq!(
+        src.render_block(&plan, req, &mut seven_slots),
+        Err(UpdateSourceError::ScratchTooSmall {
+            required: 8,
+            available: 7
+        })
+    );
+
+    // ComposedPatchSource rejects short buffers before touching prior or local.
+    let mut composed = src.with_prior(Some(NumericModel::new(0, 0, 0)));
+    assert_eq!(
+        composed.render_block(&plan, req, &mut one_slot),
+        Err(UpdateSourceError::ScratchTooSmall {
+            required: 8,
+            available: 1
+        })
+    );
+    let _ = composed;
+    assert!(!called);
+
+    // PatchedScanlineSource rejects short buffers too.
+    let mut scope_buf = [DisplayRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; 1];
+    let scope = RegionScope::normalize(&[origin], 8, 3, &mut scope_buf).unwrap();
+    let mut scratch = [0u8; 8];
+    let mut patched = PatchedScanlineSource::new(
+        scope,
+        NumericModel::new(1, 0, 0),
+        Some(NumericModel::new(0, 0, 0)),
+        &mut scratch,
+    );
+    assert_eq!(
+        patched.render_block(&plan, req, &mut seven_slots),
+        Err(UpdateSourceError::ScratchTooSmall {
+            required: 8,
+            available: 7
+        })
+    );
+}
+
+#[test]
+fn region_scope_normalize_collapses_bridge_merge_chains() {
+    let mut buf = [DisplayRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; 2];
+
+    // Horizontal bridge order [0, 2, 1, 4] collapses into [0,3) and [4,5).
+    let horiz = RegionScope::normalize(
+        &[
+            DisplayRect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            DisplayRect {
+                x: 2,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            DisplayRect {
+                x: 1,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            DisplayRect {
+                x: 4,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+        ],
+        8,
+        1,
+        &mut buf,
+    )
+    .unwrap();
+    assert_eq!(horiz.rects().len(), 2);
+    assert!(horiz.contains(0, 0) && horiz.contains(1, 0) && horiz.contains(2, 0));
+    assert!(!horiz.contains(3, 0) && horiz.contains(4, 0));
+
+    // Vertical bridge order [0, 2, 1, 4] collapses into y=[0,3) and y=[4,5).
+    let vert = RegionScope::normalize(
+        &[
+            DisplayRect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            DisplayRect {
+                x: 0,
+                y: 2,
+                w: 1,
+                h: 1,
+            },
+            DisplayRect {
+                x: 0,
+                y: 1,
+                w: 1,
+                h: 1,
+            },
+            DisplayRect {
+                x: 0,
+                y: 4,
+                w: 1,
+                h: 1,
+            },
+        ],
+        1,
+        8,
+        &mut buf,
+    )
+    .unwrap();
+    assert_eq!(vert.rects().len(), 2);
+    assert!(vert.contains(0, 0) && vert.contains(0, 1) && vert.contains(0, 2));
+    assert!(!vert.contains(0, 3) && vert.contains(0, 4));
+}
+
+#[test]
+fn replay_column_major_mirror_xy_matches_oracle() {
+    use embedded_graphics_core::{
+        geometry::{Point, Size},
+        pixelcolor::BinaryColor,
+        prelude::DrawTarget,
+        primitives::Rectangle,
+    };
+
+    let layout = FrameLayout {
+        frame_scan: 0b0111, // column-major + mirror X + mirror Y
+        ..FrameLayout::default()
+    };
+    let map_color = |c: BinaryColor| -> Result<u8, ()> { Ok(u8::from(c == BinaryColor::On)) };
+    let area = Rectangle::new(Point::new(-2, -1), Size::new(19, 8));
+    let mut packer = ScanlinePacker::new(16, 6, ColorScheme::Mono1Bpp, layout).unwrap();
+    let mut replay = ReplayDrawTargetSource::new(0, map_color, |target| {
+        let colors = (0..(19 * 8)).map(|i| {
+            if i % 7 < 3 {
+                BinaryColor::On
+            } else {
+                BinaryColor::Off
+            }
+        });
+        target.fill_contiguous(&area, colors)
+    });
+
+    struct DirectCoord;
+    impl ScanlineSource for DirectCoord {
+        type Error = ();
+        fn render_block(
+            &mut self,
+            plan: &ScanlinePlan,
+            request: ScanlineRequest,
+            pixels: &mut [u8],
+        ) -> Result<(), ()> {
+            for (offset, dst) in pixels[..request.pixel_count()].iter_mut().enumerate() {
+                if let Some((x, y)) = request.source_pixel(plan, offset) {
+                    let idx = (y + 1) * 19 + x + 2;
+                    *dst = u8::from(idx % 7 < 3);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut out_replay = [0u8; 12];
+    let mut out_direct = [0u8; 12];
+    let mut pixels = [0u8; 64];
+    let shape = ScanlineShape {
+        byte_columns: 2,
+        rows: 3,
+    };
+    let mut c = 0usize;
+    while c < 12 {
+        c += packer
+            .write_next(&mut replay, shape, &mut pixels, &mut out_replay[c..])
+            .unwrap();
+    }
+    let mut p2 = ScanlinePacker::new(16, 6, ColorScheme::Mono1Bpp, layout).unwrap();
+    let mut c2 = 0usize;
+    while c2 < 12 {
+        c2 += p2
+            .write_next(&mut DirectCoord, shape, &mut pixels, &mut out_direct[c2..])
+            .unwrap();
+    }
+    assert_eq!(out_replay, out_direct);
 }
 
 #[test]

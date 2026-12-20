@@ -123,11 +123,26 @@ pub enum UpdatePlanError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateSourceError<NewErr, PriorErr = NewErr> {
+    InvalidShape,
     MissingPriorPixels { x: u16, y: u16 },
     OutOfPatch { x: u16, y: u16 },
     ScratchTooSmall { required: usize, available: usize },
     New(NewErr),
     Prior(PriorErr),
+}
+
+fn require_exact_pixels<NewErr, PriorErr>(
+    request: ScanlineRequest,
+    pixels: &[u8],
+) -> Result<usize, UpdateSourceError<NewErr, PriorErr>> {
+    let required = request.pixel_count();
+    if pixels.len() < required {
+        return Err(UpdateSourceError::ScratchTooSmall {
+            required,
+            available: pixels.len(),
+        });
+    }
+    Ok(required)
 }
 
 /// Adapts a patch-local pixel provider (`0..origin.w`, `0..origin.h`) to
@@ -182,7 +197,7 @@ where
         request: ScanlineRequest,
         pixels: &mut [u8],
     ) -> Result<(), Self::Error> {
-        let count = request.pixel_count().min(pixels.len());
+        let count = require_exact_pixels(request, pixels)?;
         let mut need_prior = false;
         let mut first_missing: Option<(u16, u16)> = None;
         for offset in 0..count {
@@ -232,7 +247,7 @@ where
         request: ScanlineRequest,
         pixels: &mut [u8],
     ) -> Result<(), Self::Error> {
-        let count = request.pixel_count().min(pixels.len());
+        let count = require_exact_pixels(request, pixels)?;
         for (offset, dst) in pixels[..count].iter_mut().enumerate() {
             let Some((x, y)) = request.source_pixel(plan, offset) else {
                 continue;
@@ -325,25 +340,39 @@ impl SceneBaseline {
         *self = Self::empty();
     }
 
-    /// Commits a successful refresh.
+    /// Commits a successful refresh if an update is currently in flight.
     ///
-    /// A whole-scene baseline (`revision` + `has_prior_pixels`) advances only
-    /// when `outside_matches` is true; otherwise only the new ETag is retained
-    /// and stale whole-scene pixel knowledge is cleared.
+    /// Returns `false` (leaving state unchanged) if called when no update is
+    /// in flight, preventing stale completions after abort or invalidation.
+    ///
+    /// A whole-scene baseline (`revision`) advances only when `outside_matches`
+    /// is true; `has_prior_pixels` is set only when both `outside_matches` and
+    /// `prior_available` are true (a matching revision alone does not guarantee
+    /// retained or replayable pixels).
     pub fn commit_refresh(
         &mut self,
         new_etag: Option<u32>,
         new_revision: u32,
         outside_matches: bool,
-    ) {
+        prior_available: bool,
+    ) -> bool {
+        if !self.is_in_flight() {
+            return false;
+        }
         self.etag = new_etag.unwrap_or(0);
         if outside_matches {
             self.revision = new_revision;
-            self.flags = BASELINE_HAS_REVISION | BASELINE_HAS_PRIOR_PIXELS;
+            self.flags = BASELINE_HAS_REVISION
+                | if prior_available {
+                    BASELINE_HAS_PRIOR_PIXELS
+                } else {
+                    0
+                };
         } else {
             self.revision = 0;
             self.flags = 0;
         }
+        true
     }
 }
 
@@ -358,9 +387,27 @@ pub struct RegionScope<'a> {
     bounds: Option<DisplayRect>,
 }
 
+fn try_merge_exact(a: DisplayRect, b: DisplayRect) -> Option<DisplayRect> {
+    if b.x >= a.x && b.y >= a.y && b.x_end() <= a.x_end() && b.y_end() <= a.y_end() {
+        return Some(a);
+    }
+    if a.x >= b.x && a.y >= b.y && a.x_end() <= b.x_end() && a.y_end() <= b.y_end() {
+        return Some(b);
+    }
+    let same_rows = a.y == b.y && a.h == b.h;
+    let touch_x = a.x_end() >= u32::from(b.x) && b.x_end() >= u32::from(a.x);
+    let same_cols = a.x == b.x && a.w == b.w;
+    let touch_y = a.y_end() >= u32::from(b.y) && b.y_end() >= u32::from(a.y);
+    if (same_rows && touch_x) || (same_cols && touch_y) {
+        return Some(a.bounding_union(b));
+    }
+    None
+}
+
 impl<'a> RegionScope<'a> {
-    /// Validates `input`, copies it into `out`, and merges overlapping
-    /// rectangles that share identical vertical or horizontal span.
+    /// Validates `input`, copies it into `out`, and merges overlapping or
+    /// adjacent rectangles that share identical vertical or horizontal span
+    /// (repeating to a fixed point so bridge rectangles collapse merge chains).
     ///
     /// Returns [`UpdatePlanError::ScratchFull`] instead of widening disjoint
     /// regions into a bounding box when `out` cannot hold the exact scope.
@@ -385,45 +432,44 @@ impl<'a> RegionScope<'a> {
                 Some(b) => b.bounding_union(rect),
                 None => rect,
             });
-            // Skip rectangles fully covered by an existing entry, or merge
-            // overlapping rectangles that share exact row/column span so we
-            // never introduce unrequested gap pixels.
-            let mut absorbed = false;
-            for existing in out[..count].iter_mut() {
-                if rect.x >= existing.x
-                    && rect.y >= existing.y
-                    && rect.x_end() <= existing.x_end()
-                    && rect.y_end() <= existing.y_end()
-                {
-                    absorbed = true;
-                    break;
+            let mut candidate = rect;
+            let mut target: Option<usize> = None;
+            let mut i = 0usize;
+            while i < count {
+                if Some(i) == target {
+                    i += 1;
+                    continue;
                 }
-                if existing.x >= rect.x
-                    && existing.y >= rect.y
-                    && existing.x_end() <= rect.x_end()
-                    && existing.y_end() <= rect.y_end()
-                {
-                    *existing = rect;
-                    absorbed = true;
-                    break;
+                if let Some(merged) = try_merge_exact(out[i], candidate) {
+                    candidate = merged;
+                    if let Some(t) = target {
+                        out[t] = candidate;
+                        // Remove redundant entry `i` via swap-remove and restart
+                        // scan so chained merges continue to a fixed point.
+                        count -= 1;
+                        if i < count {
+                            out[i] = out[count];
+                            if target == Some(count) {
+                                target = Some(i);
+                            }
+                        }
+                        i = 0;
+                        continue;
+                    } else {
+                        out[i] = candidate;
+                        target = Some(i);
+                        // Restart scan so this expanded entry can absorb earlier entries.
+                        i = 0;
+                        continue;
+                    }
                 }
-                let same_rows = existing.y == rect.y && existing.h == rect.h;
-                let touch_x =
-                    existing.x_end() >= u32::from(rect.x) && rect.x_end() >= u32::from(existing.x);
-                let same_cols = existing.x == rect.x && existing.w == rect.w;
-                let touch_y =
-                    existing.y_end() >= u32::from(rect.y) && rect.y_end() >= u32::from(existing.y);
-                if (same_rows && touch_x) || (same_cols && touch_y) {
-                    *existing = existing.bounding_union(rect);
-                    absorbed = true;
-                    break;
-                }
+                i += 1;
             }
-            if !absorbed {
+            if target.is_none() {
                 if count >= out.len() {
                     return Err(UpdatePlanError::ScratchFull);
                 }
-                out[count] = rect;
+                out[count] = candidate;
                 count += 1;
             }
         }
@@ -509,7 +555,7 @@ where
         request: ScanlineRequest,
         pixels: &mut [u8],
     ) -> Result<(), Self::Error> {
-        let count = request.pixel_count().min(pixels.len());
+        let count = require_exact_pixels(request, pixels)?;
         let mut need_new = false;
         let mut need_prior = false;
         let mut first_missing: Option<(u16, u16)> = None;
@@ -538,7 +584,7 @@ where
         if !need_prior {
             if need_new {
                 self.new_source
-                    .render_block(plan, request, pixels)
+                    .render_block(plan, request, &mut pixels[..count])
                     .map_err(UpdateSourceError::New)?;
             }
             return Ok(());
@@ -550,7 +596,7 @@ where
             .ok_or(UpdateSourceError::MissingPriorPixels { x: 0, y: 0 })?;
         if !need_new {
             return prior
-                .render_block(plan, request, pixels)
+                .render_block(plan, request, &mut pixels[..count])
                 .map_err(UpdateSourceError::Prior);
         }
 
@@ -603,9 +649,15 @@ impl DiffResult {
 /// Compares final canonical palette indices from `before` and `after` across
 /// `plan` using caller-owned pixel scratch buffers (no heap allocation).
 ///
-/// Layout padding slots (`source_pixel == None`) are excluded. Changed runs are
-/// recorded into `hints`; if `hints` fills, `bounds` still stays exact and
-/// `overflowed` is set to `true`.
+/// Callers must verify that both sources share matching dimensions, palette /
+/// color profile, and intended revision before trusting `is_unchanged()`.
+///
+/// Returns [`UpdateSourceError::InvalidShape`] for zero-dimension shapes and
+/// [`UpdateSourceError::ScratchTooSmall`] when either buffer cannot hold at
+/// least one packed byte (`cells_per_byte` pixels). Layout padding slots
+/// (`source_pixel == None`) are excluded. Changed runs are recorded into
+/// `hints`; if `hints` fills, `bounds` still stays exact and `overflowed` is
+/// set to `true`.
 #[allow(clippy::too_many_arguments)]
 pub fn diff_scanline_sources<B, A>(
     plan: &ScanlinePlan,
@@ -621,14 +673,17 @@ where
     A: ScanlineSource,
 {
     let cells_per_byte = 8 / plan.geometry().cell_bits;
+    if shape.rows == 0 || shape.byte_columns == 0 {
+        return Err(UpdateSourceError::InvalidShape);
+    }
     let max_pixels = before_pixels.len().min(after_pixels.len());
-    if shape.rows == 0 || shape.byte_columns == 0 || max_pixels < cells_per_byte {
-        return Ok(DiffResult {
-            bounds: None,
-            detail_len: 0,
-            overflowed: false,
+    if max_pixels < cells_per_byte {
+        return Err(UpdateSourceError::ScratchTooSmall {
+            required: cells_per_byte,
+            available: max_pixels,
         });
     }
+    let max_bytes = max_pixels / cells_per_byte;
 
     let col_major = (plan.layout().frame_scan & crate::layout::COLUMN_MAJOR) != 0;
     let max_rows = plan.geometry().stream_rows;
@@ -642,17 +697,16 @@ where
     while part < plan.geometry().parts {
         let mut stream_row = 0usize;
         while stream_row < max_rows {
-            let rows_this = shape.rows.min(max_rows - stream_row);
+            // Fit rows to `max_bytes` BEFORE computing columns so every
+            // iteration guarantees `cols_this >= 1` and never skips rows.
+            let rows_this = shape.rows.min(max_rows - stream_row).min(max_bytes);
             let mut packed_col = 0usize;
             while packed_col < max_cols {
-                let max_bytes = max_pixels / cells_per_byte;
                 let cols_this = shape
                     .byte_columns
                     .min(max_cols - packed_col)
-                    .min(max_bytes / rows_this.max(1));
-                if cols_this == 0 {
-                    break;
-                }
+                    .min(max_bytes / rows_this);
+                debug_assert!(cols_this > 0);
                 let req = ScanlineRequest {
                     plane: 0,
                     part,
@@ -759,6 +813,48 @@ where
         }
         let target_x = usize::from(px);
         let target_y = usize::from(py);
+        let layout = self.plan.layout();
+
+        // O(1) inverse lookup for single-part linear layouts (covers identity,
+        // mirror X/Y, and column-major byte order without scanning the request).
+        let geom = self.plan.geometry();
+        if layout.frame_split == 0
+            && layout.row_order == 0
+            && geom.parts == 1
+            && target_x < geom.part_width
+        {
+            let h = usize::from(self.plan.height());
+            let mirror_x = (layout.frame_scan & 0b0010) != 0;
+            let mirror_y = (layout.frame_scan & 0b0100) != 0;
+            let stream_col = if mirror_x {
+                geom.part_width - 1 - target_x
+            } else {
+                target_x
+            };
+            let stream_row = if mirror_y { h - 1 - target_y } else { target_y };
+            let packed_col = stream_col / self.request.cells_per_byte;
+            let slot = stream_col % self.request.cells_per_byte;
+            if stream_row < self.request.first_stream_row
+                || stream_row >= self.request.first_stream_row + self.request.rows
+                || packed_col < self.request.first_packed_column
+                || packed_col >= self.request.first_packed_column + self.request.byte_columns
+            {
+                return Ok(());
+            }
+            let dr = stream_row - self.request.first_stream_row;
+            let dc = packed_col - self.request.first_packed_column;
+            let byte_offset = if self.request.column_major {
+                dc * self.request.rows + dr
+            } else {
+                dr * self.request.byte_columns + dc
+            };
+            let offset = byte_offset * self.request.cells_per_byte + slot;
+            if offset < self.count {
+                self.pixels[offset] = (self.color_to_index)(color)?;
+            }
+            return Ok(());
+        }
+
         let mut mapped: Option<u8> = None;
         for offset in 0..self.count {
             let Some((x, y)) = self.request.source_pixel(self.plan, offset) else {
@@ -877,7 +973,12 @@ where
         request: ScanlineRequest,
         pixels: &mut [u8],
     ) -> Result<(), Self::Error> {
-        let count = request.pixel_count().min(pixels.len());
+        let count = request.pixel_count();
+        debug_assert!(
+            pixels.len() >= count,
+            "ReplayDrawTargetSource requires pixels.len() >= request.pixel_count()"
+        );
+        let count = count.min(pixels.len());
         for (offset, dst) in pixels[..count].iter_mut().enumerate() {
             if request.source_pixel(plan, offset).is_some() {
                 *dst = self.background;
