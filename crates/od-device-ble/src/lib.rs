@@ -782,6 +782,44 @@ pub fn run_with_sink_and_ota<
     run_with_sink_tuned::<FRAME, _, _, _, _>(controller, config, sink, persistence, ota_sink)
 }
 
+/// Static host packet-pool and connection storage for [`init_ble_stack`].
+pub type BleHostResources = HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>;
+
+/// Built TrouBLE BLE stack handle shared between a runner task and a peripheral task.
+pub type BleStack<'a, C> = Stack<'a, C, DefaultPacketPool>;
+
+/// Build a TrouBLE BLE stack in a non-inlined synchronous helper so its P-256
+/// initialization temporaries stay out of async poll frames on constrained MCUs.
+pub fn init_ble_stack<'a, C: Controller>(
+    controller: C,
+    resources: &'a mut BleHostResources,
+    random_address: Option<[u8; 6]>,
+) -> BleStack<'a, C> {
+    build_ble_stack(controller, resources, random_address)
+}
+
+/// Run only the BLE peripheral accept + GATT service loop against a caller-owned
+/// [`BleStack`] (typically paired with a separate Embassy task polling
+/// `stack.runner().run().await`). Eliminates the combined `join(...)` future copy
+/// on small-RAM MCUs and ESLs.
+pub fn run_peripheral_with_device_and_ota<
+    'a,
+    const FRAME: usize,
+    C: LinkController + 'a,
+    S: DisplaySink + 'a,
+    P: ConfigPersistence + 'a,
+    O: OtaSink + 'a,
+>(
+    stack: &'a BleStack<'a, C>,
+    config: ApplicationConfiguration<'a>,
+    device: &'a RefCell<SharedDevice<FRAME>>,
+    sink: S,
+    persistence: P,
+    ota_sink: O,
+) -> impl core::future::Future<Output = ()> + 'a {
+    run_peripheral_loop::<FRAME, _, _, _, _>(stack, config, device, sink, persistence, ota_sink)
+}
+
 /// Run the shared BLE peripheral application using caller-owned [`SharedDevice`] storage
 /// (e.g. from a `StaticCell`), keeping the receiver and inflater out of the async future
 /// and preventing multi-kilobyte future copies on constrained MCU stacks.
@@ -934,7 +972,7 @@ async fn run_with_sink_tuned<
     controller: C,
     config: ApplicationConfiguration<'_>,
     sink: S,
-    mut persistence: P,
+    #[cfg_attr(not(feature = "bonding"), allow(unused_mut))] mut persistence: P,
     ota_sink: O,
 ) {
     let shared_device = match SharedDevice::<FRAME>::new(config.display) {
@@ -966,13 +1004,11 @@ async fn run_with_device_tuned<
     controller: C,
     config: ApplicationConfiguration<'_>,
     device: &RefCell<SharedDevice<FRAME>>,
-    mut sink: S,
-    mut persistence: P,
-    mut ota_sink: O,
+    sink: S,
+    #[cfg_attr(not(feature = "bonding"), allow(unused_mut))] mut persistence: P,
+    ota_sink: O,
 ) {
-    static HOST_RESOURCES_TUNED: StaticCell<
-        HostResources<DefaultPacketPool, MAX_CONNECTIONS, MAX_BONDS>,
-    > = StaticCell::new();
+    static HOST_RESOURCES_TUNED: StaticCell<BleHostResources> = StaticCell::new();
     let resources = HOST_RESOURCES_TUNED.init_with(HostResources::new);
     let stack = build_ble_stack(controller, resources, config.random_address);
     #[cfg(feature = "bonding")]
@@ -980,16 +1016,49 @@ async fn run_with_device_tuned<
         let _ = stack.add_bond_information(bond);
     }
     let mut runner = stack.runner();
-    let mut peripheral = stack.peripheral();
-    let server = match Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: config.name,
+    let _ = join(
+        runner.run(),
+        run_peripheral_loop::<FRAME, _, _, _, _>(
+            &stack,
+            config,
+            device,
+            sink,
+            persistence,
+            ota_sink,
+        ),
+    )
+    .await;
+}
+
+#[inline(never)]
+fn init_gatt_server(name: &'static str) -> Option<&'static Server<'static>> {
+    static SERVER_TUNED: StaticCell<Server<'static>> = StaticCell::new();
+    let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+        name,
         appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
-    })) {
-        Ok(s) => s,
-        Err(err) => {
-            persistence.on_ble_status(format_args!("server init failed: {err:?}"));
-            return;
-        }
+    }))
+    .ok()?;
+    Some(SERVER_TUNED.init(server))
+}
+
+async fn run_peripheral_loop<
+    const FRAME: usize,
+    C: LinkController,
+    S: DisplaySink,
+    P: ConfigPersistence,
+    O: OtaSink,
+>(
+    stack: &BleStack<'_, C>,
+    config: ApplicationConfiguration<'_>,
+    device: &RefCell<SharedDevice<FRAME>>,
+    mut sink: S,
+    mut persistence: P,
+    mut ota_sink: O,
+) {
+    let mut peripheral = stack.peripheral();
+    let Some(server) = init_gatt_server(config.name) else {
+        persistence.on_ble_status(format_args!("server init failed"));
+        return;
     };
 
     static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
@@ -1000,48 +1069,46 @@ async fn run_with_device_tuned<
     let ota_rx = OTA_RX_TUNED.init_with(OtaReceiver::default);
     static CONFIG_WRITER_TUNED: StaticCell<ConfigWriteReassembler> = StaticCell::new();
     let config_writer = CONFIG_WRITER_TUNED.init_with(ConfigWriteReassembler::new);
-    let _ = join(runner.run(), async {
-        persistence.mark_healthy().await;
-        persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
-        let mut adv_logged = false;
-        let mut ready = ReadyToAdvertise::initial();
-        loop {
-            let (connection, active) = accept_next_connection(
-                ready,
-                &mut peripheral,
-                &server,
-                config.name,
+
+    persistence.mark_healthy().await;
+    persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
+    let mut adv_logged = false;
+    let mut ready = ReadyToAdvertise::initial();
+    loop {
+        let (connection, active) = accept_next_connection(
+            ready,
+            &mut peripheral,
+            server,
+            config.name,
+            &mut persistence,
+            &mut adv_logged,
+        )
+        .await;
+        #[cfg(feature = "bonding")]
+        let _ = connection.raw().set_bondable(true);
+        persistence.on_ble_connected(true);
+        let monitor = LinkMonitor::new(Instant::now());
+        let _ = select(
+            serve_client::<_, _, _, FRAME>(
+                &connection,
+                &server.display.command,
+                config,
+                device,
+                &mut sink,
                 &mut persistence,
-                &mut adv_logged,
-            )
-            .await;
-            #[cfg(feature = "bonding")]
-            let _ = connection.raw().set_bondable(true);
-            persistence.on_ble_connected(true);
-            let monitor = LinkMonitor::new(Instant::now());
-            let _ = select(
-                serve_client::<_, _, _, FRAME>(
-                    &connection,
-                    &server.display.command,
-                    config,
-                    device,
-                    &mut sink,
-                    &mut persistence,
-                    &mut ota_sink,
-                    ota_rx,
-                    config_writer,
-                    &monitor,
-                    chunk_buf,
-                    wire_stage,
-                ),
-                tune_link(connection.raw(), &stack, &monitor),
-            )
-            .await;
-            ready = drain_disconnect(connection, active).await;
-            persistence.on_ble_connected(false);
-        }
-    })
-    .await;
+                &mut ota_sink,
+                ota_rx,
+                config_writer,
+                &monitor,
+                chunk_buf,
+                wire_stage,
+            ),
+            tune_link(connection.raw(), stack, &monitor),
+        )
+        .await;
+        ready = drain_disconnect(connection, active).await;
+        persistence.on_ble_connected(false);
+    }
 }
 
 /// Zero-sized typestate proof that no prior peripheral connection is still

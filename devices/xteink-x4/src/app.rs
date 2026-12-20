@@ -504,21 +504,80 @@ fn init_shared_device(
     }
 }
 
-pub async fn run<C, SPI, DC, RST, BUSY, P>(
-    controller: C,
-    spi: SPI,
-    dc: DC,
-    rst: RST,
-    busy: BUSY,
+pub type X4Controller = od_esp32::ble::BleController<'static>;
+pub type X4SpiDevice = embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice<
+    'static,
+    embassy_sync::blocking_mutex::raw::NoopRawMutex,
+    esp_hal::spi::master::SpiDma<'static, esp_hal::Async>,
+    esp_hal::gpio::Output<'static>,
+>;
+pub type X4DisplaySink = FlexDisplaySink<
+    'static,
+    X4SpiDevice,
+    esp_hal::gpio::Output<'static>,
+    esp_hal::gpio::Output<'static>,
+    esp_hal::gpio::Input<'static>,
+>;
+
+#[embassy_executor::task]
+async fn ble_runner_task(stack: &'static od_device_ble::BleStack<'static, X4Controller>) {
+    let mut runner = stack.runner();
+    let _ = runner.run().await;
+}
+
+struct BlePeripheralInputs {
+    stack: &'static od_device_ble::BleStack<'static, X4Controller>,
+    app_cfg: od_device_ble::ApplicationConfiguration<'static>,
+    device: &'static core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>,
+    sink: X4DisplaySink,
+    persistence: &'static mut X4ConfigPersistence<'static>,
+    ota_sink: crate::ota::EspOtaSink,
+}
+
+#[embassy_executor::task]
+async fn ble_peripheral_task(inputs: BlePeripheralInputs) {
+    od_device_ble::run_peripheral_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+        inputs.stack,
+        inputs.app_cfg,
+        inputs.device,
+        inputs.sink,
+        inputs.persistence,
+        inputs.ota_sink,
+    )
+    .await;
+}
+
+#[inline(never)]
+fn init_ble_stack_static(
+    controller: X4Controller,
+    random_address: Option<[u8; 6]>,
+    persistence: &mut X4ConfigPersistence<'static>,
+) -> &'static od_device_ble::BleStack<'static, X4Controller> {
+    static HOST_RESOURCES: StaticCell<od_device_ble::BleHostResources> = StaticCell::new();
+    let resources = HOST_RESOURCES.init_with(od_device_ble::BleHostResources::new);
+    static BLE_STACK: StaticCell<od_device_ble::BleStack<'static, X4Controller>> =
+        StaticCell::new();
+    let stack = BLE_STACK.init(od_device_ble::init_ble_stack(
+        controller,
+        resources,
+        random_address,
+    ));
+    if let Some(bond) = persistence.load_bond() {
+        let _ = stack.add_bond_information(bond);
+    }
+    stack
+}
+
+pub async fn run(
+    spawner: embassy_executor::Spawner,
+    controller: X4Controller,
+    spi: X4SpiDevice,
+    dc: esp_hal::gpio::Output<'static>,
+    rst: esp_hal::gpio::Output<'static>,
+    busy: esp_hal::gpio::Input<'static>,
     stage: &'static mut [u8],
     boot: &'static mut BootConfig<'static>,
-) where
-    C: od_device_ble::LinkController,
-    SPI: embedded_hal_async::spi::SpiDevice,
-    DC: embedded_hal::digital::OutputPin<Error = P>,
-    RST: embedded_hal::digital::OutputPin<Error = P>,
-    BUSY: embedded_hal::digital::InputPin<Error = P> + embedded_hal_async::digital::Wait,
-{
+) {
     let default_blob = &boot.default_buf[..boot.default_len];
     let mut app_cfg = od_device_ble::ApplicationConfiguration {
         name: "OD-X4",
@@ -561,26 +620,37 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
 
     let active_len = boot.persistence.current_config().len();
     active_storage[..active_len].copy_from_slice(boot.persistence.current_config());
-    app_cfg.apply_config(&active_storage[..active_len]);
+    let active_slice: &'static [u8] = &active_storage[..active_len];
+    app_cfg.apply_config(active_slice);
     esp_println::println!(
         "flex config active_len={} default_len={} parse_ok={} color_scheme={}",
         active_len,
         boot.default_len,
-        od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok(),
+        od_proto::config::FlexEnvelope::parse(active_slice).is_ok(),
         app_cfg.display.color_scheme
     );
-    let mut sink = FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
+    let mut sink = FlexDisplaySink::new(spi, dc, rst, busy, stage, active_slice);
     run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
     let Some(device) = init_shared_device(app_cfg.display) else {
         return;
     };
-    od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
-        controller,
+    let stack = init_ble_stack_static(controller, app_cfg.random_address, &mut boot.persistence);
+    match ble_runner_task(stack) {
+        Ok(token) => spawner.spawn(token),
+        Err(err) => {
+            esp_println::println!("ble: runner task spawn failed: {:?}", err);
+            return;
+        }
+    }
+    match ble_peripheral_task(BlePeripheralInputs {
+        stack,
         app_cfg,
         device,
         sink,
-        &mut boot.persistence,
-        crate::ota::EspOtaSink::probe(),
-    )
-    .await;
+        persistence: &mut boot.persistence,
+        ota_sink: crate::ota::EspOtaSink::probe(),
+    }) {
+        Ok(token) => spawner.spawn(token),
+        Err(err) => esp_println::println!("ble: peripheral task spawn failed: {:?}", err),
+    }
 }

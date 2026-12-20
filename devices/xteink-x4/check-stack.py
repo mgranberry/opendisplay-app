@@ -127,7 +127,13 @@ def analyze_call_chain(disasm: str) -> tuple[list[tuple[str, int]], int]:
     ]
     targets = [
         name for name in prologues
-        if name.startswith("od_device_xteink_x4::app::run::<") and name.endswith("::{closure#0}")
+        if (
+            name == "od_device_xteink_x4::app::run::{closure#0}"
+            or (
+                name.startswith("od_device_xteink_x4::app::run::<")
+                and name.endswith("::{closure#0}")
+            )
+        )
     ]
     if len(roots) != 1 or len(targets) != 1:
         raise ValueError(

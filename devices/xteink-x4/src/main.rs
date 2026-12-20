@@ -627,9 +627,12 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
         }
     };
-    let spi_bus = Mutex::<NoopRawMutex, _>::new(spi);
+    static SPI_BUS: StaticCell<
+        Mutex<NoopRawMutex, esp_hal::spi::master::SpiDma<'static, esp_hal::Async>>,
+    > = StaticCell::new();
+    let spi_bus = SPI_BUS.init(Mutex::<NoopRawMutex, _>::new(spi));
     let epd_cs = od_esp32::power::park_pin_high(peripherals.GPIO21);
-    let epd_spi = SpiDevice::new(&spi_bus, epd_cs);
+    let epd_spi = SpiDevice::new(spi_bus, epd_cs);
     let epd_dc = od_esp32::power::park_pin_low(peripherals.GPIO4);
     let epd_rst = od_esp32::power::park_pin_high(peripherals.GPIO5);
     // OD-139 tests only the X4 EP426 preset, whose BUSY idle level is low.
@@ -744,9 +747,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 wdt.disable();
             }
             app::run(
-                controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg,
+                spawner, controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg,
             )
             .await;
+            core::future::pending::<()>().await;
         }
         Err(err) => esp_println::println!("BLE controller init failed: {:?}", err),
     }

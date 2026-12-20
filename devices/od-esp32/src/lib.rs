@@ -442,10 +442,12 @@ pub mod ble {
 
     /// Initialize the shared `trouble-host` BLE controller for ESP32 with modem sleep
     /// and a configured `default_tx_power`.
+    pub type BleController<'d> = ExternalController<BleConnector<'d>, 20>;
+
     pub fn init_ble_controller_with_tx_power<'d>(
         bt: BT<'d>,
         tx_power_dbm: i8,
-    ) -> Result<ExternalController<BleConnector<'d>, 20>, BleInitError> {
+    ) -> Result<BleController<'d>, BleInitError> {
         install_retention_memory(BLE_RETENTION_MEMORY.take()).unwrap();
         let cfg = BleConfig::default()
             .with_modem_sleep(true)
