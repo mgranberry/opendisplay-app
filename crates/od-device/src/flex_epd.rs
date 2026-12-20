@@ -729,6 +729,22 @@ where
         if cur_seq[..cur_post_image] != fast_seq[..fast_post_image] {
             return;
         }
+        // Semantically preflight the candidate fast sequence before switching so an
+        // unsupported fast-only escape (e.g. CsSelect(1) on a single-CS board, bad
+        // SET_PIN, or missing LUT) retains the already-validated full tail.
+        if Self::validate_sequence_bytes(
+            self.config_blob,
+            self.spi2.is_present(),
+            self.stage,
+            fast_seq,
+            fast,
+            self.active_display,
+            self.active_rect,
+        )
+        .is_err()
+        {
+            return;
+        }
         self.active_mode_offset = fast.offset;
         self.active_mode_len = fast.len;
         self.seq_cursor = fast_post_image;
@@ -1032,17 +1048,48 @@ where
         let mut pos = 0usize;
         let mut image_count = 0usize;
         let mut has_window = false;
+        let mut expected_slice: Option<(u8, u8)> = None;
         while let Some(step) = Self::step_image_escape_scan(seq, pos)? {
             if seq[pos] == 0 {
                 let esc = seq[pos + 1];
                 let escape = wire::DriveSeqEscape::try_from(u32::from(esc))
                     .map_err(|_| FlexEpdError::UnsupportedEscape(esc))?;
                 match escape {
+                    wire::DriveSeqEscape::Image => {
+                        if expected_slice.is_some() {
+                            return Err(FlexEpdError::InvalidSequence);
+                        }
+                    }
                     wire::DriveSeqEscape::ImageSlice => {
                         let part = seq[pos + 2];
                         let of = seq[pos + 3];
                         if of == 0 || part >= of {
                             return Err(FlexEpdError::InvalidSequence);
+                        }
+                        match expected_slice {
+                            None => {
+                                if part != 0 {
+                                    return Err(FlexEpdError::InvalidSequence);
+                                }
+                                expected_slice = (of > 1).then_some((1, of));
+                            }
+                            Some((exp_part, exp_of)) => {
+                                if part != exp_part || of != exp_of {
+                                    return Err(FlexEpdError::InvalidSequence);
+                                }
+                                expected_slice = (part + 1 < of).then_some((part + 1, of));
+                            }
+                        }
+                    }
+                    wire::DriveSeqEscape::SetPin => {
+                        let pin_id = seq[pos + 2];
+                        let state = seq[pos + 3];
+                        if !matches!(pin_id, SET_PIN_ID_RST | SET_PIN_ID_DC)
+                            || !matches!(state, SET_PIN_STATE_LOW | SET_PIN_STATE_HIGH)
+                        {
+                            return Err(FlexEpdError::UnsupportedEscape(
+                                wire::DriveSeqEscape::SetPin as u8,
+                            ));
                         }
                     }
                     wire::DriveSeqEscape::Lut => {
@@ -1146,9 +1193,7 @@ where
                     }
                     wire::DriveSeqEscape::End
                     | wire::DriveSeqEscape::Busy
-                    | wire::DriveSeqEscape::Image
                     | wire::DriveSeqEscape::Delay
-                    | wire::DriveSeqEscape::SetPin
                     | wire::DriveSeqEscape::WriteScratch => {}
                 }
             }
@@ -1156,6 +1201,9 @@ where
                 image_count += 1;
             }
             pos = step.next_pos;
+        }
+        if expected_slice.is_some() {
+            return Err(FlexEpdError::InvalidSequence);
         }
         Ok(SequenceSummary {
             image_count,
@@ -1369,14 +1417,26 @@ where
                         SET_PIN_ID_RST => match state {
                             SET_PIN_STATE_LOW => self.rst.set_low().map_err(EpdError::Pin)?,
                             SET_PIN_STATE_HIGH => self.rst.set_high().map_err(EpdError::Pin)?,
-                            _ => {}
+                            _ => {
+                                return Err(FlexEpdError::UnsupportedEscape(
+                                    wire::DriveSeqEscape::SetPin as u8,
+                                ));
+                            }
                         },
                         SET_PIN_ID_DC => match state {
                             SET_PIN_STATE_LOW => self.dc.set_low().map_err(EpdError::Pin)?,
                             SET_PIN_STATE_HIGH => self.dc.set_high().map_err(EpdError::Pin)?,
-                            _ => {}
+                            _ => {
+                                return Err(FlexEpdError::UnsupportedEscape(
+                                    wire::DriveSeqEscape::SetPin as u8,
+                                ));
+                            }
                         },
-                        _ => {}
+                        _ => {
+                            return Err(FlexEpdError::UnsupportedEscape(
+                                wire::DriveSeqEscape::SetPin as u8,
+                            ));
+                        }
                     }
                 }
                 wire::DriveSeqEscape::Lut => {
@@ -3202,6 +3262,139 @@ mod tests {
         let zero_img = [0x00, wire::DriveSeqEscape::End as u8];
         let (no_img, no_img_len) = build_cfg(Some(b"full"), 0, &zero_img);
         assert!(!dual_cs.validate_config_commit(&no_img[..no_img_len]));
+    }
+
+    #[test]
+    fn set_pin_image_slice_and_fast_tail_preflight_fail_closed() {
+        use od_proto::config::FlexBuilder;
+        use od_proto::generated::tlv_schema::{DisplayConfig, SystemConfig};
+
+        fn encode_mode(name: &[u8], seq: &[u8]) -> Vec<u8> {
+            let mut mode = Vec::new();
+            mode.push(0); // instance_number
+            mode.push(0); // flags
+            let mut padded = [0u8; 12];
+            let n = name.len().min(12);
+            padded[..n].copy_from_slice(&name[..n]);
+            mode.extend_from_slice(&padded);
+            mode.push(wire::ColorScheme::Mono as u8);
+            mode.push(1); // passes = 1
+            mode.extend_from_slice(&[0u8; 3]); // lut_slots
+            mode.extend_from_slice(&[0xFF; 8]); // vsn1
+            mode.extend_from_slice(&[0u8; 8]); // reserved
+            mode.extend_from_slice(&(seq.len() as u16).to_le_bytes());
+            mode.extend_from_slice(seq);
+            let mut rec = std::vec![0u8, 0xAE];
+            rec.extend_from_slice(&(mode.len() as u16).to_le_bytes());
+            rec.extend_from_slice(&mode);
+            rec
+        }
+
+        fn build_cfg(modes: &[(&[u8], &[u8])]) -> ([u8; 512], usize) {
+            let mut sys = SystemConfig::zeroed();
+            sys.set_ic_type(wire::OD_IC_TYPE_ESP32C3 as u16);
+            let mut disp = DisplayConfig::zeroed();
+            disp.set_pixel_width(8);
+            disp.set_pixel_height(8);
+            disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+            let mut tmp = [0u8; 256];
+            let base_len = {
+                let mut b = FlexBuilder::new(&mut tmp).unwrap();
+                b.push(&sys).unwrap();
+                b.push(&disp).unwrap();
+                b.finish().unwrap().len()
+            };
+            let mut pkts = Vec::new();
+            pkts.extend_from_slice(&tmp[3..base_len - 2]);
+            for &(name, seq) in modes {
+                pkts.extend_from_slice(&encode_mode(name, seq));
+            }
+            let mut out = [0u8; 512];
+            let len = encode_config(&pkts, &mut out).unwrap();
+            (out, len)
+        }
+
+        let esc_set_pin = wire::DriveSeqEscape::SetPin as u8;
+        let esc_img = wire::DriveSeqEscape::Image as u8;
+        let esc_slice = wire::DriveSeqEscape::ImageSlice as u8;
+        let esc_cs = wire::DriveSeqEscape::CsSelect as u8;
+        let esc_end = wire::DriveSeqEscape::End as u8;
+
+        let mut stage = [0u8; 64];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &[],
+        );
+
+        // 1. SET_PIN: AUX1 high and DC release-to-input (level 2) rejected; RST/DC low/high accepted.
+        let aux_seq = [0x00, esc_set_pin, 0x00, 0x01, 0x00, esc_img, 0x00, esc_end];
+        let (cfg, len) = build_cfg(&[(b"full", &aux_seq)]);
+        assert!(!sink.validate_config_commit(&cfg[..len]));
+        let dc_rel_seq = [0x00, esc_set_pin, 0x11, 0x02, 0x00, esc_img, 0x00, esc_end];
+        let (cfg, len) = build_cfg(&[(b"full", &dc_rel_seq)]);
+        assert!(!sink.validate_config_commit(&cfg[..len]));
+        let ok_pin_seq = [
+            0x00,
+            esc_set_pin,
+            0x10,
+            0x00,
+            0x00,
+            esc_set_pin,
+            0x11,
+            0x01,
+            0x00,
+            esc_img,
+            0x00,
+            esc_end,
+        ];
+        let (cfg, len) = build_cfg(&[(b"full", &ok_pin_seq)]);
+        assert!(sink.validate_config_commit(&cfg[..len]));
+        assert!(sink.spi.writes.is_empty());
+
+        // 2. IMAGE_SLICE: out-of-order, duplicate, mismatched denom, incomplete rejected; 0/2 then 1/2 accepted.
+        let bad_slices: &[&[u8]] = &[
+            &[0, esc_slice, 1, 2, 0, esc_slice, 0, 2, 0, esc_end],
+            &[0, esc_slice, 0, 2, 0, esc_slice, 0, 2, 0, esc_end],
+            &[0, esc_slice, 0, 2, 0, esc_slice, 1, 3, 0, esc_end],
+            &[0, esc_slice, 0, 2, 0, esc_end],
+        ];
+        for seq in bad_slices {
+            let (cfg, len) = build_cfg(&[(b"full", seq)]);
+            assert!(!sink.validate_config_commit(&cfg[..len]));
+        }
+        let good_slice = [0, esc_slice, 0, 2, 0, esc_slice, 1, 2, 0, esc_end];
+        let (cfg, len) = build_cfg(&[(b"full", &good_slice)]);
+        assert!(sink.validate_config_commit(&cfg[..len]));
+
+        // 3. try_switch_to_fast_tail retains validated full tail when fast tail contains CsSelect(1) on single-CS sink.
+        let full_seq = [1, 0x10, 0, esc_img, 1, 0x20, 0, esc_end];
+        let bad_fast_seq = [1, 0x10, 0, esc_img, 0, esc_cs, 1, 1, 0x22, 0, esc_end];
+        let (cfg, len) = build_cfg(&[(b"full", &full_seq), (b"fast", &bad_fast_seq)]);
+        let disp = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
+        };
+        let mut stage2 = [0u8; 64];
+        let mut sink2 = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage2,
+            &cfg[..len],
+        );
+        block_on_ready(sink2.begin_frame(disp, None)).unwrap();
+        block_on_ready(sink2.write_chunk(0, &[0x5A; 8])).unwrap();
+        block_on_ready(sink2.refresh(RefreshMode::Fast)).unwrap();
+        // Executed full tail (0x20), never fast tail (0x22).
+        assert!(sink2.spi.writes.iter().any(|w| w == &[0x20]));
+        assert!(!sink2.spi.writes.iter().any(|w| w == &[0x22]));
     }
 }
 
