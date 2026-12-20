@@ -252,8 +252,8 @@ impl Reporter {
         }
         #[cfg(feature = "leak-schedule")]
         {
-            let trans_min = (self.leak_schedule.transition_uptime_s() / 60).min(u16::MAX as u64) as u16;
-            let [tm0, tm1] = trans_min.to_le_bytes();
+            let trans_s = self.leak_schedule.transition_uptime_s().min(MAX_U24) as u32;
+            let [ts0, ts1, ts2, _] = trans_s.to_le_bytes();
             let (boot_id, _, _) = esp_hal::rtc_cntl::sleep::od_trace::bounds();
             let [b0, b1] = (boot_id as u16).to_le_bytes();
             self.leak_frame = [
@@ -262,11 +262,11 @@ impl Reporter {
                 self.leak_schedule.current_arm() as u8,
                 self.leak_gpio7_bits,
                 self.leak_gpio6_bits,
-                tm0,
-                tm1,
+                ts0,
+                ts1,
+                ts2,
                 b0,
                 b1,
-                0,
             ];
         }
         #[cfg(feature = "sleep-trial")]

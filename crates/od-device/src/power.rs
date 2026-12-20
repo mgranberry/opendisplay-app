@@ -903,16 +903,17 @@ impl LeakageArm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeakageSchedule {
     step_secs: u64,
-    applied_step: Option<usize>,
+    applied_step: Option<u8>,
     transition_uptime_s: u64,
 }
 
 impl LeakageSchedule {
-    /// 4 hours per arm (`14,400 s`), clearing `leakage.sql`'s 4-hour minimum per arm.
-    pub const DEFAULT_STEP_SECS: u64 = 4 * 3600;
+    /// 5 hours per arm (`18,000 s`), leaving 60 min of allowance above `leakage.sql`'s
+    /// 240-minute (4-hour) minimum for the initial 10-minute boot skip and delayed transitions.
+    pub const DEFAULT_STEP_SECS: u64 = 5 * 3600;
 
     /// Arm order: two controls for repeatability, then MISO, BUSY, and Both each
-    /// flanked by adjacent controls (8 steps = 32 h full cycle).
+    /// flanked by adjacent controls (8 steps = 40 h full cycle).
     pub const SEQUENCE: [LeakageArm; 8] = [
         LeakageArm::Control,
         LeakageArm::Control,
@@ -934,29 +935,39 @@ impl LeakageSchedule {
 
     /// Check whether a new arm should be applied at `uptime_s`. Only transitions
     /// when `idle` is `true` so SPI and panel pins are never modified mid-transfer.
+    /// Measures `step_secs` from the actual previous transition time so a delayed
+    /// transition never shortens the following arm.
     pub fn maybe_advance(&mut self, uptime_s: u64, idle: bool) -> Option<(u8, LeakageArm)> {
         if !idle {
             return None;
         }
-        let target = ((uptime_s / self.step_secs) as usize) % Self::SEQUENCE.len();
-        if self.applied_step == Some(target) {
-            return None;
-        }
-        self.applied_step = Some(target);
+        let next_step = match self.applied_step {
+            None => 0u8,
+            Some(cur) => {
+                if uptime_s.saturating_sub(self.transition_uptime_s) < self.step_secs {
+                    return None;
+                }
+                cur.wrapping_add(1)
+            }
+        };
+        self.applied_step = Some(next_step);
         self.transition_uptime_s = uptime_s;
-        Some((target as u8, Self::SEQUENCE[target]))
+        Some((
+            next_step,
+            Self::SEQUENCE[usize::from(next_step) % Self::SEQUENCE.len()],
+        ))
     }
 
     pub const fn current_step(&self) -> u8 {
         match self.applied_step {
-            Some(s) => s as u8,
+            Some(s) => s,
             None => 0,
         }
     }
 
     pub const fn current_arm(&self) -> LeakageArm {
         match self.applied_step {
-            Some(s) => Self::SEQUENCE[s],
+            Some(s) => Self::SEQUENCE[(s as usize) % Self::SEQUENCE.len()],
             None => LeakageArm::Control,
         }
     }
@@ -1329,26 +1340,29 @@ mod tests {
         let mut sched = LeakageSchedule::new(LeakageSchedule::DEFAULT_STEP_SECS);
         // Never transitions while busy.
         assert_eq!(sched.maybe_advance(0, false), None);
-        // First idle tick applies step 0 (Control).
+        // First idle tick applies step 0 (Control) at t = 10 s.
         assert_eq!(
             sched.maybe_advance(10, true),
             Some((0, LeakageArm::Control))
         );
         assert_eq!(sched.transition_uptime_s(), 10);
-        // Same step does not re-fire.
-        assert_eq!(sched.maybe_advance(100, true), None);
+        // Same step does not re-fire before full step_secs elapses from t = 10 s.
+        let step = LeakageSchedule::DEFAULT_STEP_SECS;
+        assert_eq!(sched.maybe_advance(10 + step - 1, true), None);
 
-        // Crossing into step 1 while busy defers transition until idle.
-        let step1_t = LeakageSchedule::DEFAULT_STEP_SECS;
-        assert_eq!(sched.maybe_advance(step1_t, false), None);
+        // Crossing into step 1 while busy defers transition until idle, and the
+        // following arm gets a full step_secs from the delayed transition time.
+        assert_eq!(sched.maybe_advance(10 + step, false), None);
         assert_eq!(sched.current_step(), 0);
+        let delayed_t1 = 10 + step + 45;
         assert_eq!(
-            sched.maybe_advance(step1_t + 5, true),
+            sched.maybe_advance(delayed_t1, true),
             Some((1, LeakageArm::Control))
         );
-        assert_eq!(sched.transition_uptime_s(), step1_t + 5);
+        assert_eq!(sched.transition_uptime_s(), delayed_t1);
+        assert_eq!(sched.maybe_advance(delayed_t1 + step - 1, true), None);
 
-        // Step through remaining arms and wrap back to 0.
+        // Step through remaining arms and verify monotonic step index across cycle wrap.
         let expected = [
             (2u8, LeakageArm::MisoPullUp, true, false),
             (3, LeakageArm::Control, false, false),
@@ -1356,11 +1370,12 @@ mod tests {
             (5, LeakageArm::Control, false, false),
             (6, LeakageArm::Both, true, true),
             (7, LeakageArm::Control, false, false),
-            (0, LeakageArm::Control, false, false),
+            (8, LeakageArm::Control, false, false),
         ];
-        for (idx, (exp_step, exp_arm, miso_pu, busy_pd)) in expected.into_iter().enumerate() {
-            let t = (idx as u64 + 2) * LeakageSchedule::DEFAULT_STEP_SECS;
-            assert_eq!(sched.maybe_advance(t, true), Some((exp_step, exp_arm)));
+        let mut cur_t = delayed_t1;
+        for (exp_step, exp_arm, miso_pu, busy_pd) in expected {
+            cur_t += step;
+            assert_eq!(sched.maybe_advance(cur_t, true), Some((exp_step, exp_arm)));
             assert_eq!(sched.current_step(), exp_step);
             assert_eq!(sched.current_arm(), exp_arm);
             assert_eq!(exp_arm.miso_pull_up(), miso_pu);
