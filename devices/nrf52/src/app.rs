@@ -290,6 +290,10 @@ impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
         partial_rect: Option<PartialRect>,
     ) -> Result<(), Self::Error> {
         let t0 = Instant::now();
+        self.inner
+            .set_temperature_c(od_device::temp_c_from_half_c(
+                TELEMETRY.snapshot().temperature_half_c,
+            ));
         let res = self.inner.begin_frame(display, partial_rect).await;
         self.init_us += t0.elapsed().as_micros();
         res
@@ -396,6 +400,21 @@ fn apply_friendly_name(
     }
 }
 
+#[inline(never)]
+fn init_shared_device(
+    display: DisplayConfiguration,
+) -> Option<&'static core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> {
+    static SHARED_DEVICE: StaticCell<core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> =
+        StaticCell::new();
+    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
+        Ok(dev) => Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev))),
+        Err(err) => {
+            crate::usb_println!("ble: device init failed: {:?}", err);
+            None
+        }
+    }
+}
+
 pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     controller: C,
     panel: PanelIo<'static, SPI, DC, RST, BUSY, PWR>,
@@ -469,11 +488,16 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
             crate::ota::mark_ota_booted(shared_flash).await;
-            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+            let Some(device) = init_shared_device(app_cfg.display) else {
+                return;
+            };
+            let mut persistence = persistence;
+            od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
+                device,
                 sink,
-                persistence,
+                &mut persistence,
                 crate::ota::NrfOtaSink::new(shared_flash),
             )
             .await;
@@ -490,13 +514,17 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             let mut sink = panel.into_sink(&active_storage[..boot.default_len]);
             run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
             sink.power_off_idle().await;
-            let persistence = NoopConfigPersistence::new(default_blob);
+            let mut persistence = NoopConfigPersistence::new(default_blob);
             crate::ota::mark_ota_booted(shared_flash).await;
-            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+            let Some(device) = init_shared_device(app_cfg.display) else {
+                return;
+            };
+            od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
+                device,
                 sink,
-                persistence,
+                &mut persistence,
                 crate::ota::NrfOtaSink::new(shared_flash),
             )
             .await;
