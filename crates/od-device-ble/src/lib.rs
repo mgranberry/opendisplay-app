@@ -346,6 +346,74 @@ pub trait ConfigPersistence {
     }
 }
 
+impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
+    #[cfg(feature = "sleep-trace")]
+    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
+        (**self).sleep_trace(request, out)
+    }
+
+    fn current_config(&self) -> &[u8] {
+        (**self).current_config()
+    }
+
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
+        (**self).commit_config(blob).await
+    }
+
+    fn reboot(&mut self) -> ! {
+        (**self).reboot()
+    }
+
+    fn power_off(&mut self) -> bool {
+        (**self).power_off()
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        (**self).on_ble_connected(connected)
+    }
+
+    fn allow_write(&self) -> bool {
+        (**self).allow_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        (**self).reboot_flag()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        (**self).clear_reboot_flag()
+    }
+
+    async fn mark_healthy(&mut self) {
+        (**self).mark_healthy().await
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        (**self).msd_telemetry()
+    }
+
+    fn on_transfer_timings(&mut self, timings: &TransferTimings) {
+        (**self).on_transfer_timings(timings)
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        (**self).on_ble_status(msg)
+    }
+
+    #[cfg(feature = "bonding")]
+    fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
+        (**self).load_bond()
+    }
+
+    #[cfg(feature = "bonding")]
+    async fn save_bond(
+        &mut self,
+        bond: &trouble_host::BondInformation,
+    ) -> Result<(), ConfigCommitError> {
+        (**self).save_bond(bond).await
+    }
+}
+
 /// Read-only in-memory persistence stub for bring-up boards without flash storage.
 pub struct NoopConfigPersistence<'a> {
     config_blob: &'a [u8],
@@ -680,37 +748,66 @@ pub async fn run<const FRAME: usize, C: Controller, L: DeviceLogger>(
 
 /// Run the shared BLE peripheral application with a fallible async [`DisplaySink`],
 /// persistent config/reboot handler, and fast BLE link tuning (7.5–15 ms interval + DLE).
-pub async fn run_with_sink<
+pub fn run_with_sink<
+    'a,
     const FRAME: usize,
-    C: LinkController,
-    S: DisplaySink,
-    P: ConfigPersistence,
+    C: LinkController + 'a,
+    S: DisplaySink + 'a,
+    P: ConfigPersistence + 'a,
 >(
     controller: C,
-    config: ApplicationConfiguration<'_>,
+    config: ApplicationConfiguration<'a>,
     sink: S,
     persistence: P,
-) {
+) -> impl core::future::Future<Output = ()> + 'a {
     run_with_sink_tuned::<FRAME, _, _, _, _>(controller, config, sink, persistence, NoopOtaSink)
-        .await;
 }
 
 /// Run the shared BLE peripheral application with a fallible async [`DisplaySink`],
 /// persistent config/reboot handler, fast BLE link tuning, and Unified BLE OTA [`OtaSink`].
-pub async fn run_with_sink_and_ota<
+pub fn run_with_sink_and_ota<
+    'a,
     const FRAME: usize,
-    C: LinkController,
-    S: DisplaySink,
-    P: ConfigPersistence,
-    O: OtaSink,
+    C: LinkController + 'a,
+    S: DisplaySink + 'a,
+    P: ConfigPersistence + 'a,
+    O: OtaSink + 'a,
 >(
     controller: C,
-    config: ApplicationConfiguration<'_>,
+    config: ApplicationConfiguration<'a>,
     sink: S,
     persistence: P,
     ota_sink: O,
-) {
-    run_with_sink_tuned::<FRAME, _, _, _, _>(controller, config, sink, persistence, ota_sink).await;
+) -> impl core::future::Future<Output = ()> + 'a {
+    run_with_sink_tuned::<FRAME, _, _, _, _>(controller, config, sink, persistence, ota_sink)
+}
+
+/// Run the shared BLE peripheral application using caller-owned [`SharedDevice`] storage
+/// (e.g. from a `StaticCell`), keeping the receiver and inflater out of the async future
+/// and preventing multi-kilobyte future copies on constrained MCU stacks.
+pub fn run_with_device_and_ota<
+    'a,
+    const FRAME: usize,
+    C: LinkController + 'a,
+    S: DisplaySink + 'a,
+    P: ConfigPersistence + 'a,
+    O: OtaSink + 'a,
+>(
+    controller: C,
+    config: ApplicationConfiguration<'a>,
+    device: &'a RefCell<SharedDevice<FRAME>>,
+    sink: S,
+    persistence: P,
+    ota_sink: O,
+) -> impl core::future::Future<Output = ()> + 'a {
+    run_with_device_tuned::<FRAME, _, _, _, _>(
+        controller,
+        config,
+        device,
+        sink,
+        persistence,
+        ota_sink,
+    )
 }
 
 async fn run_with_sink_impl<
@@ -820,6 +917,39 @@ async fn run_with_sink_tuned<
 >(
     controller: C,
     config: ApplicationConfiguration<'_>,
+    sink: S,
+    mut persistence: P,
+    ota_sink: O,
+) {
+    let shared_device = match SharedDevice::<FRAME>::new(config.display) {
+        Ok(d) => d,
+        Err(err) => {
+            persistence.on_ble_status(format_args!("device init failed: {err:?}"));
+            return;
+        }
+    };
+    let device = RefCell::new(shared_device);
+    run_with_device_tuned::<FRAME, _, _, _, _>(
+        controller,
+        config,
+        &device,
+        sink,
+        persistence,
+        ota_sink,
+    )
+    .await;
+}
+
+async fn run_with_device_tuned<
+    const FRAME: usize,
+    C: LinkController,
+    S: DisplaySink,
+    P: ConfigPersistence,
+    O: OtaSink,
+>(
+    controller: C,
+    config: ApplicationConfiguration<'_>,
+    device: &RefCell<SharedDevice<FRAME>>,
     mut sink: S,
     mut persistence: P,
     mut ota_sink: O,
@@ -846,20 +976,12 @@ async fn run_with_sink_tuned<
         }
     };
 
-    let shared_device = match SharedDevice::<FRAME>::new(config.display) {
-        Ok(d) => d,
-        Err(err) => {
-            persistence.on_ble_status(format_args!("device init failed: {err:?}"));
-            return;
-        }
-    };
     static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
     let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
     static WIRE_STAGE_TUNED: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
     let wire_stage = WIRE_STAGE_TUNED.init([0u8; PRE_INIT_WIRE_STAGE_LEN]);
     static OTA_RX_TUNED: StaticCell<OtaReceiver> = StaticCell::new();
     let ota_rx = OTA_RX_TUNED.init_with(OtaReceiver::default);
-    let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
@@ -884,7 +1006,7 @@ async fn run_with_sink_tuned<
                     &connection,
                     &server.display.command,
                     config,
-                    &device,
+                    device,
                     &mut sink,
                     &mut persistence,
                     &mut ota_sink,

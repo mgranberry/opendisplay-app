@@ -6,7 +6,7 @@ use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONF
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 use od_device_ble::offline_erase::OfflineEraseFlash;
 use od_device_ble::{
-    ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
+    ConfigCommitError, ConfigPersistence, MsdTelemetry, TransferTimings,
 };
 use od_esp32::storage::EspFlashRegion;
 use od_proto::config::ConfigError;
@@ -112,41 +112,46 @@ struct X4ConfigPersistence<'d> {
 }
 
 impl<'d> X4ConfigPersistence<'d> {
-    fn boot(mut flash: EspFlashRegion<'d>, default_blob: &[u8]) -> Self {
-        let mut store = PersistentConfigStore::new();
-        let mut config_buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
-        let mut journal = None;
-        let config_len = match store.boot_and_load(&mut flash, default_blob, &mut config_buf) {
-            Ok(outcome) => {
-                if !matches!(outcome.recovery, BootRecovery::None) {
-                    esp_println::println!(
-                        "config boot recovery={:?} gen={} unconfirmed={}",
-                        outcome.recovery,
-                        outcome.generation,
-                        outcome.unconfirmed_boots
-                    );
+    fn init_in_place(&mut self, flash: Option<EspFlashRegion<'d>>, default_blob: &[u8]) {
+        self.flash = None;
+        self.store = PersistentConfigStore::new();
+        self.reboot_flag = true;
+        let len = match flash {
+            Some(mut region) => match self.store.boot_and_load(
+                &mut region,
+                default_blob,
+                &mut self.config_buf,
+            ) {
+                Ok(outcome) => {
+                    if !matches!(outcome.recovery, BootRecovery::None) {
+                        esp_println::println!(
+                            "config boot recovery={:?} gen={} unconfirmed={}",
+                            outcome.recovery,
+                            outcome.generation,
+                            outcome.unconfirmed_boots
+                        );
+                    }
+                    match OfflineEraseFlash::open(region, &self.store) {
+                        Ok(driver) => self.flash = Some(driver),
+                        Err(err) => esp_println::println!("bond journal read failed: {:?}", err),
+                    }
+                    outcome.len
                 }
-                match OfflineEraseFlash::open(flash, &store) {
-                    Ok(driver) => journal = Some(driver),
-                    Err(err) => esp_println::println!("bond journal read failed: {:?}", err),
+                Err(err) => {
+                    esp_println::println!("config boot_and_load failed: {:?}", err);
+                    // No known active slot: never guess which sector is safe to erase.
+                    let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
+                    self.config_buf[..len].copy_from_slice(&default_blob[..len]);
+                    len
                 }
-                outcome.len
-            }
-            Err(err) => {
-                esp_println::println!("config boot_and_load failed: {:?}", err);
-                // No known active slot: never guess which sector is safe to erase.
+            },
+            None => {
                 let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
-                config_buf[..len].copy_from_slice(&default_blob[..len]);
+                self.config_buf[..len].copy_from_slice(&default_blob[..len]);
                 len
             }
         };
-        Self {
-            flash: journal,
-            store,
-            config_buf,
-            config_len,
-            reboot_flag: true,
-        }
+        self.config_len = len;
     }
 }
 
@@ -355,17 +360,14 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
 }
 
 pub struct BootConfig<'d> {
-    persistence: Option<X4ConfigPersistence<'d>>,
+    persistence: X4ConfigPersistence<'d>,
     default_buf: [u8; 1280],
     default_len: usize,
 }
 
 impl<'d> BootConfig<'d> {
     pub fn current_config(&self) -> &[u8] {
-        match &self.persistence {
-            Some(p) => p.current_config(),
-            None => &self.default_buf[..self.default_len],
-        }
+        self.persistence.current_config()
     }
 
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
@@ -373,22 +375,30 @@ impl<'d> BootConfig<'d> {
     }
 }
 
-pub fn boot_config<'d>(flash: Option<EspFlashRegion<'d>>) -> BootConfig<'d> {
-    let mut default_buf = [0u8; 1280];
-    let default_len = match build_x4_config(&mut default_buf) {
+#[inline(never)]
+pub fn boot_config(flash: Option<EspFlashRegion<'static>>) -> &'static mut BootConfig<'static> {
+    static BOOT_CONFIG: StaticCell<BootConfig<'static>> = StaticCell::new();
+    let boot = BOOT_CONFIG.init_with(|| BootConfig {
+        persistence: X4ConfigPersistence {
+            flash: None,
+            store: PersistentConfigStore::new(),
+            config_buf: [0u8; MAX_PERSISTED_CONFIG_LEN],
+            config_len: 0,
+            reboot_flag: true,
+        },
+        default_buf: [0u8; 1280],
+        default_len: 0,
+    });
+    boot.default_len = match build_x4_config(&mut boot.default_buf) {
         Ok(len) => len,
         Err(err) => {
             esp_println::println!("config encode error: {:?}", err);
             0
         }
     };
-    let persistence =
-        flash.map(|region| X4ConfigPersistence::boot(region, &default_buf[..default_len]));
-    BootConfig {
-        persistence,
-        default_buf,
-        default_len,
-    }
+    boot.persistence
+        .init_in_place(flash, &boot.default_buf[..boot.default_len]);
+    boot
 }
 
 struct TimedBootSink<'a, S> {
@@ -477,6 +487,21 @@ async fn run_timed_boot_screen<S: DisplaySink>(
     );
 }
 
+#[inline(never)]
+fn init_shared_device(
+    display: DisplayConfiguration,
+) -> Option<&'static core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> {
+    static SHARED_DEVICE: StaticCell<core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> =
+        StaticCell::new();
+    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
+        Ok(dev) => Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev))),
+        Err(err) => {
+            esp_println::println!("ble: device init failed: {:?}", err);
+            None
+        }
+    }
+}
+
 pub async fn run<C, SPI, DC, RST, BUSY, P>(
     controller: C,
     spi: SPI,
@@ -484,7 +509,7 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
     rst: RST,
     busy: BUSY,
     stage: &'static mut [u8],
-    boot: BootConfig<'_>,
+    boot: &'static mut BootConfig<'static>,
 ) where
     C: od_device_ble::LinkController,
     SPI: embedded_hal_async::spi::SpiDevice,
@@ -524,51 +549,28 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
         animate_frames: 2,
     };
 
-    match boot.persistence {
-        Some(persistence) => {
-            let active_len = persistence.current_config().len();
-            active_storage[..active_len].copy_from_slice(persistence.current_config());
-            app_cfg.apply_config(&active_storage[..active_len]);
-            esp_println::println!(
-                "flex config active_len={} default_len={} parse_ok={} color_scheme={}",
-                active_len,
-                boot.default_len,
-                od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok(),
-                app_cfg.display.color_scheme
-            );
-            let mut sink =
-                FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
-            run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
-            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
-                controller,
-                app_cfg,
-                sink,
-                persistence,
-                crate::ota::EspOtaSink::probe(),
-            )
-            .await;
-        }
-        None => {
-            active_storage[..boot.default_len].copy_from_slice(default_blob);
-            app_cfg.apply_config(&active_storage[..boot.default_len]);
-            let mut sink = FlexDisplaySink::new(
-                spi,
-                dc,
-                rst,
-                busy,
-                stage,
-                &active_storage[..boot.default_len],
-            );
-            run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
-            let persistence = NoopConfigPersistence::new(default_blob);
-            od_device_ble::run_with_sink_and_ota::<FRAME_CAPACITY, _, _, _, _>(
-                controller,
-                app_cfg,
-                sink,
-                persistence,
-                crate::ota::EspOtaSink::probe(),
-            )
-            .await;
-        }
-    }
+    let active_len = boot.persistence.current_config().len();
+    active_storage[..active_len].copy_from_slice(boot.persistence.current_config());
+    app_cfg.apply_config(&active_storage[..active_len]);
+    esp_println::println!(
+        "flex config active_len={} default_len={} parse_ok={} color_scheme={}",
+        active_len,
+        boot.default_len,
+        od_proto::config::FlexEnvelope::parse(&active_storage[..active_len]).is_ok(),
+        app_cfg.display.color_scheme
+    );
+    let mut sink = FlexDisplaySink::new(spi, dc, rst, busy, stage, &active_storage[..active_len]);
+    run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
+    let Some(device) = init_shared_device(app_cfg.display) else {
+        return;
+    };
+    od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+        controller,
+        app_cfg,
+        device,
+        sink,
+        &mut boot.persistence,
+        crate::ota::EspOtaSink::probe(),
+    )
+    .await;
 }

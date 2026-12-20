@@ -2,7 +2,7 @@
 use core::cell::RefCell;
 use critical_section::Mutex;
 
-const CAPACITY: usize = 1024;
+const CAPACITY: usize = 256;
 const LONG_US: u32 = 500_000;
 const CONNECT: u16 = 1;
 const DISCONNECT: u16 = 2;
@@ -82,9 +82,9 @@ const EMPTY: Window = Window {
     battery_last: 0,
 };
 
-/// All-zero sentinel for unused ring slots so `TRACE.windows` lives in `.bss`
-/// instead of inflating flash `.data` by 68 KB. Every slot is fully overwritten
-/// in `close()` before `trace.next` advances past it.
+/// All-zero sentinel for unused ring slots so `WINDOWS` lives in `.bss`
+/// instead of inflating flash `.data`. Every slot is fully overwritten in
+/// `close()` before `trace.next` advances past it.
 const ZERO_WINDOW: Window = Window {
     start_ms: 0,
     end_ms: 0,
@@ -118,7 +118,7 @@ struct Trace {
     refreshed: Option<u32>,
 }
 
-/// Separate zero-initialized ring storage so the 68 KB buffer lives in `.bss`
+/// Separate zero-initialized ring storage so the ~17 KB buffer lives in `.bss`
 /// instead of inflating flash `.data`.
 static WINDOWS: Mutex<RefCell<[Window; CAPACITY]>> =
     Mutex::new(RefCell::new([ZERO_WINDOW; CAPACITY]));

@@ -1,3 +1,22 @@
+#[cfg(all(feature = "fast-guard", feature = "sleep-trial"))]
+compile_error!("`fast-guard` and `sleep-trial` are mutually exclusive experimental controls");
+
+#[cfg(all(
+    feature = "fast-guard",
+    any(feature = "leak-miso", feature = "leak-busy")
+))]
+compile_error!(
+    "`fast-guard` cannot be combined with fixed-guard leakage controls (`leak-miso` / `leak-busy`)"
+);
+
+#[cfg(all(
+    feature = "sleep-trial",
+    any(feature = "leak-miso", feature = "leak-busy")
+))]
+compile_error!(
+    "`sleep-trial` cannot be combined with fixed-guard leakage controls (`leak-miso` / `leak-busy`)"
+);
+
 use core::cell::Cell;
 
 use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
@@ -217,6 +236,9 @@ impl Reporter {
 // The first minute includes startup. Compare normal, sparse, guard-aligned,
 // short guard twice and normal again. Restore ordinary diagnostics afterwards.
 #[cfg(feature = "sleep-trial")]
+const SPARSE_TRIAL_POLL_MS: u32 = 5_000;
+
+#[cfg(feature = "sleep-trial")]
 const TRIAL_MINUTES: u8 = 7;
 
 #[cfg(feature = "sleep-trial")]
@@ -321,7 +343,7 @@ impl Reporter {
         #[cfg(feature = "sleep-trial")]
         if idle {
             match self.trial.minute {
-                2 => return super::POWER_SAMPLE_INTERVAL_MS,
+                2 => return SPARSE_TRIAL_POLL_MS,
                 3 => {
                     // Pull a scheduled sample into the guard, never delay inputs.
                     if let Some(until) = esp_radio::ble::od_until_guard_us().map(|us| us / 1000) {

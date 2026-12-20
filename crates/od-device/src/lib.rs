@@ -772,26 +772,27 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         }
 
         if let Some(r) = config.rect {
-            if !mode_meta.supports_rectangle() || r.w == 0 || r.h == 0 {
-                return Self::drive_start_nack(
-                    wire::OD_ERR_DRIVE_BAD_ARGS,
-                    config.mode,
-                    request.len(),
-                );
-            }
-            let x_end = r.x.checked_add(r.w);
-            let y_end = r.y.checked_add(r.h);
-            let align = u16::from(mode_meta.rectangle_alignment());
-            let aligned = align <= 1 || (r.x.is_multiple_of(align) && r.w.is_multiple_of(align));
-            if x_end.is_none_or(|e| e > mode_meta.width())
-                || y_end.is_none_or(|e| e > mode_meta.height())
-                || !aligned
-            {
-                return Self::drive_start_nack(
-                    wire::OD_ERR_DRIVE_BAD_SIZE,
-                    config.mode,
-                    request.len(),
-                );
+            let rect = od_proto::drive_modes::PartialRect {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            };
+            if let Err(err) = mode_meta.validate_rectangle(rect) {
+                let code = match err {
+                    od_proto::drive_modes::DriveModeError::UnsupportedMode
+                        if !mode_meta.supports_rectangle() =>
+                    {
+                        wire::OD_ERR_DRIVE_BAD_ARGS
+                    }
+                    od_proto::drive_modes::DriveModeError::EmptyRect => wire::OD_ERR_DRIVE_BAD_ARGS,
+                    od_proto::drive_modes::DriveModeError::UnsupportedMode
+                    | od_proto::drive_modes::DriveModeError::RectOutOfBounds
+                    | od_proto::drive_modes::DriveModeError::RectUnaligned => {
+                        wire::OD_ERR_DRIVE_BAD_SIZE
+                    }
+                };
+                return Self::drive_start_nack(code, config.mode, request.len());
             }
         }
 
@@ -2631,7 +2632,7 @@ mod tests {
             supports_partial: true,
         })
         .unwrap();
-        let mut req = [0u8; 64];
+        let mut req = [0u8; 300];
         let mut tx = PipeTransfer::new();
         let cfg = DriveStartConfig {
             mode: 1,
@@ -2749,7 +2750,7 @@ mod tests {
     #[test]
     fn drive_write_start_validates_rect_and_temp_range_and_echoes_live_temp() {
         use od_proto::config::encode_config;
-        use od_proto::direct::{DirectRefreshMode, DriveStartConfig};
+        use od_proto::direct::{DirectRefreshMode, DirectTransfer, DriveStartConfig};
         use od_proto::generated::tlv_schema::DisplayConfig;
         use od_proto::pipe::PipeTransfer;
 
@@ -2795,7 +2796,7 @@ mod tests {
         .unwrap();
         core.set_temperature_c(22);
 
-        let mut req = [0u8; 64];
+        let mut req = [0u8; 300];
         let mut tx = PipeTransfer::new();
 
         // 1) Valid pipelined rect on mode 1 succeeds and echoes live temp (22°C).
@@ -2830,7 +2831,46 @@ mod tests {
             "active_display must retain full panel dimensions for Window mirror/Fill"
         );
         assert_eq!(reply.response()[4], 22u8); // live temp_c echoed in ACK
-        core.reset();
+                                               // Complete the full pipelined rect lifecycle: START -> DATA -> END -> REFRESHED.
+        tx.handle_frame(reply.response()).unwrap();
+        let mut sent = 0usize;
+        let payload = [0xAAu8; 800];
+        while sent < payload.len() {
+            let chunk = (payload.len() - sent).min(240);
+            let (_idx, frame_len) = tx
+                .next_data_frame(&payload[sent..sent + chunk], &mut req)
+                .unwrap();
+            let r = core.on_request(&req[..frame_len]).unwrap();
+            if !r.response().is_empty() {
+                tx.handle_frame(r.response()).unwrap();
+            }
+            sent += chunk;
+        }
+        if core.has_pending_sack() {
+            let mut sack = [0u8; 64];
+            let s_len = core.encode_idle_sack(&mut sack).unwrap();
+            tx.handle_frame(&sack[..s_len]).unwrap();
+        }
+        // Sender must reject absent or zero new_etag for a pipelined rect before transmitting END.
+        assert!(tx
+            .encode_end(od_proto::pipe::PipeRefreshMode::Partial, None, &mut req)
+            .is_err());
+        assert!(tx
+            .encode_end(od_proto::pipe::PipeRefreshMode::Partial, Some(0), &mut req)
+            .is_err());
+        // Valid non-zero new_etag succeeds through END -> complete_refresh(true).
+        let end_len = tx
+            .encode_end(
+                od_proto::pipe::PipeRefreshMode::Partial,
+                Some(0x55AA_1234),
+                &mut req,
+            )
+            .unwrap();
+        let r_end = core.on_request(&req[..end_len]).unwrap();
+        assert!(r_end.refresh_pending);
+        tx.handle_frame(r_end.response()).unwrap();
+        let r_done = core.complete_refresh(true).unwrap();
+        tx.handle_frame(r_done.response()).unwrap();
 
         // 2) OOB rect on mode 1 is rejected with OD_ERR_DRIVE_BAD_SIZE.
         let mut tx_bad = PipeTransfer::new();
@@ -2872,5 +2912,236 @@ mod tests {
         assert!(!reply.begin_frame_pending);
         assert_eq!(reply.response()[0], wire::RESP_NACK as u8);
         assert_eq!(reply.response()[2], wire::OD_ERR_DRIVE_TEMP_RANGE as u8);
+
+        // 4) FullFrameOnly mode (mode 0 with OD_DRIVE_MODE_FLAG_AREA but no Window escape):
+        // accepts full-panel rect (0, 0, 800, 480) and rejects smaller aligned sub-rect on both
+        // direct and pipelined starts.
+        let mut ff_pkts = [0u8; 2048];
+        let mut ff_pos = 0usize;
+        ff_pkts[ff_pos] = 0;
+        ff_pkts[ff_pos + 1] = DisplayConfig::<()>::ID;
+        ff_pkts[ff_pos + 2..ff_pos + 2 + disp.as_bytes().len()].copy_from_slice(disp.as_bytes());
+        ff_pos += 2 + disp.as_bytes().len();
+        for pkt in crate::generated::drive_presets::EP426_800X480.packets {
+            ff_pkts[ff_pos] = pkt.number;
+            ff_pkts[ff_pos + 1] = pkt.id;
+            let extra_ext = if pkt.id == 0xAE && pkt.body[1] == 0 {
+                // Mode 0 has no extension tail and no Window escape: appending an 8-byte v1
+                // extension tail with OD_DRIVE_MODE_FLAG_AREA + align=8 makes it FullFrameOnly.
+                8usize
+            } else {
+                0usize
+            };
+            let body_len = pkt.body.len() + extra_ext;
+            ff_pkts[ff_pos + 2..ff_pos + 4].copy_from_slice(&(body_len as u16).to_le_bytes());
+            ff_pkts[ff_pos + 4..ff_pos + 4 + pkt.body.len()].copy_from_slice(pkt.body);
+            if extra_ext == 8 {
+                let ext_start = ff_pos + 4 + pkt.body.len();
+                ff_pkts[ext_start..ext_start + 8].fill(0);
+                ff_pkts[ext_start] = wire::OD_DRIVE_MODE_EXT_VERSION as u8;
+                ff_pkts[ext_start + wire::OD_DRIVE_MODE_EXT_OFF_FLAGS as usize] =
+                    wire::OD_DRIVE_MODE_FLAG_AREA as u8;
+                ff_pkts[ext_start + wire::OD_DRIVE_MODE_EXT_OFF_ALIGN as usize] = 8;
+            }
+            ff_pos += 4 + body_len;
+        }
+        let mut ff_blob = [0u8; 2048];
+        let ff_len = encode_config(&ff_pkts[..ff_pos], &mut ff_blob).unwrap();
+
+        let sub_rect = PartialRect {
+            x: 0,
+            y: 0,
+            w: 80,
+            h: 40,
+        };
+        let full_rect = PartialRect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 480,
+        };
+        for &(pipelined, flags) in &[
+            (false, wire::DRIVE_WRITE_FLAG_RECT as u8),
+            (
+                true,
+                (wire::DRIVE_WRITE_FLAG_PIPELINED | wire::DRIVE_WRITE_FLAG_RECT) as u8,
+            ),
+        ] {
+            let sub_cfg = DriveStartConfig {
+                mode: 0,
+                refresh: DirectRefreshMode::Full,
+                flags,
+                reserved: 0,
+                old_etag: None,
+                rect: Some(sub_rect),
+                uncompressed_size: None,
+            };
+            let n = if pipelined {
+                let mut tx = PipeTransfer::new();
+                tx.start_drive_pipelined(sub_cfg, 400, 244, &mut req)
+                    .unwrap()
+            } else {
+                let mut tx = DirectTransfer::new();
+                tx.start_drive(sub_cfg, &[], &mut req).unwrap()
+            };
+            let (reply, _) = core
+                .handle_drive_write_start(&req[..n], &ff_blob[..ff_len])
+                .unwrap();
+            assert!(!reply.begin_frame_pending);
+            assert_eq!(reply.response()[0], wire::RESP_NACK as u8);
+            assert_eq!(reply.response()[2], wire::OD_ERR_DRIVE_BAD_SIZE as u8);
+
+            let full_cfg = DriveStartConfig {
+                rect: Some(full_rect),
+                ..sub_cfg
+            };
+            let n = if pipelined {
+                let mut tx = PipeTransfer::new();
+                tx.start_drive_pipelined(full_cfg, 48_000, 244, &mut req)
+                    .unwrap()
+            } else {
+                let mut tx = DirectTransfer::new();
+                tx.start_drive(full_cfg, &[], &mut req).unwrap()
+            };
+            let (reply, _) = core
+                .handle_drive_write_start(&req[..n], &ff_blob[..ff_len])
+                .unwrap();
+            assert!(reply.begin_frame_pending);
+            assert_eq!(reply.response()[0], wire::RESP_ACK as u8);
+            core.reset();
+        }
+    }
+
+    #[test]
+    fn pipelined_drive_rect_receiver_rejects_absent_and_zero_etag_sync_and_async() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+        use od_proto::direct::{DirectRefreshMode, DriveStartConfig};
+        use od_proto::direct_receiver::NoInflater;
+        use od_proto::pipe::PipeTransfer;
+        use od_proto::pipe_receiver::{PipeReceiveEvent, PipeReceiver, PipeReceiverConfig};
+
+        fn poll_ready<F: Future>(fut: F) -> F::Output {
+            let mut fut = pin!(fut);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => out,
+                Poll::Pending => panic!("unexpected Pending"),
+            }
+        }
+
+        let mut req = [0u8; 64];
+        let mut resp = [0u8; 64];
+        let cfg = DriveStartConfig {
+            mode: 1,
+            refresh: DirectRefreshMode::Partial,
+            flags: (wire::DRIVE_WRITE_FLAG_PIPELINED | wire::DRIVE_WRITE_FLAG_RECT) as u8,
+            reserved: 0,
+            old_etag: None,
+            rect: Some(PartialRect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+            }),
+            uncompressed_size: None,
+        };
+        let mut tx = PipeTransfer::new();
+        let _ = tx.start_drive_pipelined(cfg, 8, 64, &mut req).unwrap();
+
+        // Build raw CMD_DIRECT_WRITE_END frames (used by drive-pipelined transfers) with
+        // absent ETag (3 bytes) and zero ETag (7 bytes).
+        let end_absent = [0x00u8, wire::CMD_DIRECT_WRITE_END as u8, 1];
+        let end_zero = [0x00u8, wire::CMD_DIRECT_WRITE_END as u8, 1, 0, 0, 0, 0];
+
+        let rx_cfg = PipeReceiverConfig {
+            panel_width: 8,
+            panel_height: 8,
+            expected_frame_bytes: 8,
+            supports_compression: false,
+            supports_partial: true,
+            max_window: 8,
+            max_ack_every: 1,
+            max_frame: 64,
+            supports_selective_repeat: true,
+            is_1bpp: true,
+            initial_etag: None,
+        };
+
+        // Sync receiver path: both absent and zero new_etag must NACK.
+        let mut reorder_buf = [0u8; 512];
+        for bad_end in [&end_absent[..], &end_zero[..]] {
+            let mut rx = PipeReceiver::new(rx_cfg).unwrap();
+            let mut inf = NoInflater;
+            let mut tx_local = PipeTransfer::new();
+            let _ = tx_local
+                .start_drive_pipelined(cfg, 8, 64, &mut req)
+                .unwrap();
+            let o = rx
+                .begin_drive_pipelined(cfg, 1, 8, 25, &mut inf, &mut resp)
+                .unwrap();
+            tx_local.handle_frame(&resp[..o.reply_len]).unwrap();
+            let (_idx, d_len) = tx_local.next_data_frame(&[0x55u8; 8], &mut req).unwrap();
+            let mut sink = |_off: u32, _bytes: &[u8]| Ok::<(), ()>(());
+            rx.handle_frame(
+                &req[..d_len],
+                &mut inf,
+                &mut reorder_buf,
+                &mut resp,
+                &mut sink,
+            )
+            .unwrap();
+            let end_out = rx
+                .handle_frame(bad_end, &mut inf, &mut reorder_buf, &mut resp, &mut sink)
+                .unwrap();
+            assert!(!matches!(
+                end_out.event,
+                PipeReceiveEvent::RefreshRequested { .. }
+            ));
+            assert!(end_out.reply_len >= 2);
+            assert_eq!(resp[0], wire::RESP_NACK as u8);
+        }
+
+        // Async receiver path: both absent and zero new_etag must NACK.
+        let mut chunk_buf = [0u8; 64];
+        for bad_end in [&end_absent[..], &end_zero[..]] {
+            let mut rx = PipeReceiver::new(rx_cfg).unwrap();
+            let mut inf = NoInflater;
+            let mut tx_local = PipeTransfer::new();
+            let _ = tx_local
+                .start_drive_pipelined(cfg, 8, 64, &mut req)
+                .unwrap();
+            let o = rx
+                .begin_drive_pipelined(cfg, 1, 8, 25, &mut inf, &mut resp)
+                .unwrap();
+            tx_local.handle_frame(&resp[..o.reply_len]).unwrap();
+            let (_idx, d_len) = tx_local.next_data_frame(&[0x55u8; 8], &mut req).unwrap();
+            poll_ready(rx.handle_frame_async(
+                &req[..d_len],
+                &mut inf,
+                &mut reorder_buf,
+                &mut resp,
+                &mut chunk_buf,
+                |_off: u32, _bytes: &[u8]| async { Ok::<(), ()>(()) },
+            ))
+            .unwrap();
+            let end_out = poll_ready(rx.handle_frame_async(
+                bad_end,
+                &mut inf,
+                &mut reorder_buf,
+                &mut resp,
+                &mut chunk_buf,
+                |_off: u32, _bytes: &[u8]| async { Ok::<(), ()>(()) },
+            ))
+            .unwrap();
+            assert!(!matches!(
+                end_out.event,
+                PipeReceiveEvent::RefreshRequested { .. }
+            ));
+            assert!(end_out.reply_len >= 2);
+            assert_eq!(resp[0], wire::RESP_NACK as u8);
+        }
     }
 }

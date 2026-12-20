@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [features]
-default = ["fast-guard"]
+default = []
 gray4 = []
 sleep-diagnostics = ["od-device-ble/sleep-trace"]
 calibrated-guard = ["sleep-diagnostics", "dynamic-cpu-clock"]
@@ -66,8 +66,3 @@ opt-level = "s"
 opt-level = 2
 
 [workspace]
-
-[patch.crates-io]
-esp-hal = { path = "target/patched-crates/esp-hal" }
-esp-rtos = { path = "target/patched-crates/esp-rtos" }
-esp-radio = { path = "target/patched-crates/esp-radio" }

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 board=$(cd "$(dirname "$0")" && pwd)
-dest="$board/target/patched-crates"
+dest="$board/.patched-crates"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 
 fetch_crate() {
@@ -41,3 +41,24 @@ patch -F 0 --no-backup-if-mismatch -d "$dest/esp-radio" -p1 < "$board/esp-radio-
 cp "$board/rtc_margin.rs" "$dest/esp-radio/src/ble/"
 patch -F 0 --no-backup-if-mismatch -d "$dest/esp-radio" -p1 < "$board/esp-radio-trace.patch"
 find "$dest" -name '*.orig' -delete
+
+cat > "$dest/cargo-patch.toml" <<EOF
+[patch.crates-io]
+esp-hal = { path = "$dest/esp-hal" }
+esp-rtos = { path = "$dest/esp-rtos" }
+esp-radio = { path = "$dest/esp-radio" }
+EOF
+
+# Isolated diagnostic package manifest so patch builds maintain their own Cargo.lock
+# without mutating devices/xteink-x4/Cargo.lock (which ordinary --locked builds depend on).
+mkdir -p "$dest/diag-workspace"
+ln -sfn "$board/src" "$dest/diag-workspace/src"
+cp "$board/Cargo.lock" "$dest/diag-workspace/Cargo.lock"
+sed -E "s|path = \"\.\./|path = \"$board/../|g" "$board/Cargo.toml" > "$dest/diag-workspace/Cargo.toml"
+cat >> "$dest/diag-workspace/Cargo.toml" <<EOF
+
+[patch.crates-io]
+esp-hal = { path = "$dest/esp-hal" }
+esp-rtos = { path = "$dest/esp-rtos" }
+esp-radio = { path = "$dest/esp-radio" }
+EOF

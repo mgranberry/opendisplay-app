@@ -7,7 +7,13 @@ shift
 cd "$board"
 
 ./sync-patches.sh
-cargo build --release --offline --features sleep-diagnostics "$@"
-cp target/riscv32imc-unknown-none-elf/release/od-device-xteink-x4 "$output.elf"
+cargo build --release --offline \
+    --manifest-path "$board/.patched-crates/diag-workspace/Cargo.toml" \
+    --target-dir "$board/target/diag" \
+    -p od-device-xteink-x4 \
+    --features sleep-diagnostics "$@"
+elf="$board/target/diag/riscv32imc-unknown-none-elf/release/od-device-xteink-x4"
+python3 "$board/check-stack.py" "$elf"
+cp "$elf" "$output.elf"
 espflash save-image --chip esp32c3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz \
-    target/riscv32imc-unknown-none-elf/release/od-device-xteink-x4 "$output"
+    "$elf" "$output"

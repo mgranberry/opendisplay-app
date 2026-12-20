@@ -504,7 +504,13 @@ impl PipeTransfer {
             req_ack_every: DRIVE_PIPELINED_DEFAULT_ACK_EVERY,
             client_max_frame,
             total_size,
-            partial: None,
+            partial: cfg.rect.map(|r| PipePartial {
+                old_etag: cfg.old_etag.unwrap_or(0),
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            }),
         });
         self.negotiated = None;
         self.sack = None;

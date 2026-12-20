@@ -215,15 +215,7 @@ impl PartialState {
         mode: &ConfiguredDriveMode,
         rect: PartialRect,
     ) -> Result<PartialOutcome, DriveModeError> {
-        if !mode.supports_rectangle() {
-            return Err(DriveModeError::UnsupportedMode);
-        }
-        rect.validate_alignment(mode.width, mode.height, u16::from(mode.rectangle_alignment))?;
-        if mode.rectangle_support == RectangleModeSupport::FullFrameOnly
-            && (rect.x != 0 || rect.y != 0 || rect.w != mode.width || rect.h != mode.height)
-        {
-            return Err(DriveModeError::UnsupportedMode);
-        }
+        mode.validate_rectangle(rect)?;
         match self.displayed_etag {
             Some(old_etag) => Ok(PartialOutcome::RectangleSupported {
                 old_etag,

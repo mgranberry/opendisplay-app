@@ -59,8 +59,11 @@ not an independent measure of radio packet loss or crystal drift.
 ## Longer idle experiment
 
 Use `./build-sleep-diagnostics.sh /tmp/x4-guard.bin --features calibrated-guard`
-to enable just the calibration and guard policy alongside dynamic CPU speed
-and normal diagnostics. This skips the polling trials and does not revert
+to enable the fixed 1% calibration and guard control alongside dynamic CPU speed
+and normal diagnostics. Use `--features fast-guard` for the experimental adaptive
+0.5% floor (mutually exclusive with `sleep-trial` and leakage arms). Ordinary
+builds (`default = []`) exclude all sleep diagnostics and trace storage. This
+skips the polling trials and does not revert
 after two minutes. The policy is experimental. Compare at different battery
 voltages and temperatures and monitor actual BLE discovery and connections
 before enabling it by default.
@@ -106,7 +109,8 @@ FF A4, and FE A4 requests encryption. Both append the notification
 limit, busy flag and bonded flag as bytes. The host retries after the
 peripheral requests security on an existing bond. Boot ID is a per-boot random correlation label, not a credential.
 
-The 24-row RAM ring closes a window on calibration and link changes.
+The 256-row RAM ring (~17 KB in `.bss`, ~107–128 minutes at 30 s calibration
+cadence) closes a window on calibration and link changes.
 Connection freezes the exclusive end before the query. If the oldest
 sequence exceeds the requested cursor, the difference is missing rows.
 Timestamps are device-relative u32 milliseconds. Each row in wire order:

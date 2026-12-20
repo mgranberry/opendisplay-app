@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Verify X4 ELF reserved stack and main->app::run call-path stack frames."""
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MIN_RESERVED_BYTES = 73_728  # 72 KiB reserved floor
+MIN_REMAINING_BYTES = 65_536  # 64 KiB headroom beyond main->app::run call chain
+
+FUNC_HEADER_RE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+CALL_TARGET_RE = re.compile(r"\b(?:jal|j|call|tail)\b[^<]*<(.+?)(?:\+0x[0-9a-f]+)?>\s*$")
+BRANCH_OR_CALL_RE = re.compile(r"\b(?:jal|jalr|call|tail|ret|jr|beq|bne|blt|bge|bltu|bgeu|beqz|bnez)\b")
+
+
+def find_tool(names: tuple[str, ...]) -> str:
+    for tool in names:
+        found = shutil.which(tool)
+        if found:
+            return found
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+    for tool in names:
+        for path in Path(sysroot).rglob(tool):
+            if path.is_file():
+                return str(path)
+    rustup_home = Path.home() / ".rustup" / "toolchains"
+    if rustup_home.is_dir():
+        for tool in names:
+            for path in sorted(rustup_home.glob(f"*/lib/rustlib/*/bin/{tool}")):
+                if path.is_file():
+                    return str(path)
+    raise SystemExit(f"ERROR: none of {names} found on PATH or in rustup toolchains")
+
+
+STORE_OPS = frozenset({"sb", "sh", "sw", "sd", "c.sw", "c.swsp", "c.sd", "c.sdsp", "fsw", "fsd"})
+INSN_DEST_RE = re.compile(r"(?:\t|\s{2,}|^)([a-z][a-z0-9.]*)\s+([a-z][a-z0-9]*),")
+
+
+def prologue_alloc(lines: list[str], func_name: str) -> int:
+    """Compute RISC-V stack allocation in a function prologue; reject unknown sp writes."""
+    alloc = 0
+    regs: dict[str, int] = {}
+    for line in lines[:32]:
+        if BRANCH_OR_CALL_RE.search(line):
+            break
+        m = re.search(r"\baddi\s+sp,\s*sp,\s*(-?(?:0x[0-9a-f]+|\d+))", line)
+        if m:
+            val = int(m.group(1), 0)
+            if val < 0:
+                alloc += -val
+            continue
+        m = re.search(r"\blui\s+(\w+),\s*(0x[0-9a-f]+|\d+)", line)
+        if m:
+            regs[m.group(1)] = int(m.group(2), 0) << 12
+            continue
+        m = re.search(r"\baddi\s+(\w+),\s*(\w+),\s*(-?(?:0x[0-9a-f]+|\d+))", line)
+        if m:
+            dst, src, imm = m.group(1), m.group(2), int(m.group(3), 0)
+            if src in regs:
+                regs[dst] = regs[src] + imm
+            else:
+                regs.pop(dst, None)
+            continue
+        m = re.search(r"\bli\s+(\w+),\s*(-?(?:0x[0-9a-f]+|\d+))", line)
+        if m:
+            regs[m.group(1)] = int(m.group(2), 0)
+            continue
+        m = re.search(r"\bsub\s+sp,\s*sp,\s*(\w+)", line)
+        if m:
+            reg = m.group(1)
+            if reg not in regs:
+                raise ValueError(f"unknown prologue stack sub register {reg!r} in {func_name}")
+            alloc += regs[reg]
+            continue
+        m = re.search(r"\badd\s+sp,\s*sp,\s*(\w+)", line)
+        if m:
+            reg = m.group(1)
+            if reg not in regs:
+                raise ValueError(f"unknown prologue stack add register {reg!r} in {func_name}")
+            val = regs[reg]
+            if val >= (1 << 31):
+                val -= 1 << 32
+            if val < 0:
+                alloc += -val
+            continue
+        # Reject any other instruction that writes directly to sp.
+        if re.search(r"\b[a-z][a-z0-9.]*\s+sp,", line):
+            raise ValueError(f"unrecognized prologue sp write in {func_name}: {line.strip()}")
+        # Invalidate any tracked register overwritten by an unsupported instruction
+        # (such as slli, lw, mv, add, etc.) so stale constants can never be reused.
+        dm = INSN_DEST_RE.search(line)
+        if dm and dm.group(1) not in STORE_OPS:
+            regs.pop(dm.group(2), None)
+    return alloc
+
+
+def parse_disassembly(disasm: str) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
+    prologues: dict[str, list[str]] = {}
+    callees: dict[str, set[str]] = {}
+    cur_name: str | None = None
+    for line in disasm.splitlines():
+        m = FUNC_HEADER_RE.match(line)
+        if m:
+            cur_name = m.group(1)
+            prologues[cur_name] = []
+            callees[cur_name] = set()
+            continue
+        if cur_name is None:
+            continue
+        if len(prologues[cur_name]) < 32:
+            prologues[cur_name].append(line)
+        cm = CALL_TARGET_RE.search(line)
+        if cm:
+            target = cm.group(1)
+            if target != cur_name:
+                callees[cur_name].add(target)
+    return prologues, callees
+
+
+def analyze_call_chain(disasm: str) -> tuple[list[tuple[str, int]], int]:
+    """Find the heaviest call path from Embassy main poll to app::run."""
+    prologues, callees = parse_disassembly(disasm)
+    roots = [
+        name for name in prologues
+        if "____embassy_main_task_inner_function" in name and "::poll" in name
+    ]
+    targets = [
+        name for name in prologues
+        if name.startswith("od_device_xteink_x4::app::run::<") and name.endswith("::{closure#0}")
+    ]
+    if len(roots) != 1 or len(targets) != 1:
+        raise ValueError(
+            f"expected 1 main poll root and 1 app::run target, found roots={len(roots)} targets={len(targets)}"
+        )
+    root, target = roots[0], targets[0]
+
+    best_path: list[str] | None = None
+    best_total = -1
+    frame_cache: dict[str, int] = {}
+
+    def frame_of(fn: str) -> int:
+        if fn not in frame_cache:
+            frame_cache[fn] = prologue_alloc(prologues[fn], fn)
+        return frame_cache[fn]
+
+    def dfs(node: str, visited: set[str], path: list[str], total: int) -> None:
+        nonlocal best_path, best_total
+        if node == target:
+            if total > best_total:
+                best_total = total
+                best_path = list(path)
+            return
+        if len(path) >= 8:
+            return
+        for nxt in callees.get(node, ()):
+            if nxt in visited or nxt not in prologues:
+                continue
+            visited.add(nxt)
+            path.append(nxt)
+            dfs(nxt, visited, path, total + frame_of(nxt))
+            path.pop()
+            visited.remove(nxt)
+
+    root_bytes = frame_of(root)
+    dfs(root, {root}, [root], root_bytes)
+    if best_path is None:
+        raise ValueError(f"no call path found from {root} to {target}")
+    return [(fn, frame_of(fn)) for fn in best_path], best_total
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"usage: {sys.argv[0]} <elf-path>", file=sys.stderr)
+        return 2
+    elf = sys.argv[1]
+
+    nm_tool = find_tool(("nm", "llvm-nm", "riscv32-esp-elf-nm"))
+    nm = subprocess.check_output([nm_tool, elf], text=True)
+    syms: dict[str, int] = {}
+    for line in nm.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[2] in ("_stack_start", "_stack_end"):
+            syms[parts[2]] = int(parts[0], 16)
+    if "_stack_start" not in syms or "_stack_end" not in syms:
+        print(f"ERROR: missing _stack_start/_stack_end symbols in {elf}!", file=sys.stderr)
+        return 1
+    reserved = syms["_stack_start"] - syms["_stack_end"]
+
+    objdump = find_tool(("llvm-objdump", "rust-objdump", "riscv32-esp-elf-objdump"))
+    disasm = subprocess.check_output([objdump, "-d", "-C", elf], text=True)
+    try:
+        chain, combined = analyze_call_chain(disasm)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    remaining = reserved - combined
+    chain_desc = " -> ".join(f"{name.split('::')[-1]}={sz}B" for name, sz in chain)
+    print(
+        f"X4 stack check: reserved={reserved} B ({reserved / 1024:.1f} KiB), "
+        f"chain=[{chain_desc}], combined={combined} B, "
+        f"remaining={remaining} B ({remaining / 1024:.1f} KiB) [excludes deeper callees/ISRs]"
+    )
+
+    if reserved < MIN_RESERVED_BYTES:
+        print(
+            f"ERROR: reserved stack {reserved} B is below {MIN_RESERVED_BYTES} B floor!",
+            file=sys.stderr,
+        )
+        return 1
+    if remaining < MIN_REMAINING_BYTES:
+        print(
+            f"ERROR: remaining stack {remaining} B (after main->app::run={combined} B) "
+            f"is below {MIN_REMAINING_BYTES} B safe floor!",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

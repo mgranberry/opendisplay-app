@@ -137,6 +137,24 @@ impl ConfiguredDriveMode {
     pub const fn rectangle_support(&self) -> RectangleModeSupport {
         self.rectangle_support
     }
+    /// Validates a rectangle against this mode's rectangle support, panel bounds,
+    /// declared X/width alignment, and `FullFrameOnly` coverage rule.
+    pub const fn validate_rectangle(&self, rect: PartialRect) -> Result<(), DriveModeError> {
+        if !self.supports_rectangle() {
+            return Err(DriveModeError::UnsupportedMode);
+        }
+        if let Err(err) =
+            rect.validate_alignment(self.width, self.height, self.rectangle_alignment as u16)
+        {
+            return Err(err);
+        }
+        if matches!(self.rectangle_support, RectangleModeSupport::FullFrameOnly)
+            && (rect.x != 0 || rect.y != 0 || rect.w != self.width || rect.h != self.height)
+        {
+            return Err(DriveModeError::UnsupportedMode);
+        }
+        Ok(())
+    }
     pub const fn width(&self) -> u16 {
         self.width
     }

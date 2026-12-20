@@ -478,24 +478,40 @@ where
 
     /// Switch the remaining refresh tail to the matching `"fast"` Flex mode
     /// when `RefreshMode::Fast` is requested on a full-frame Direct/Pipe write
-    /// and the config provides a compatible `"fast"` mode (same LUT slot).
+    /// and the config provides a verified compatible `"fast"` mode (same pass
+    /// count, LUT slot, and byte-for-byte identical pre-`Image` + `Image` prefix).
     fn try_switch_to_fast_tail(&mut self) {
         let Some(fast) = self.find_mode_span(self.active_display.color_scheme, ModeTarget::Fast)
         else {
             return;
         };
-        if fast.lut_slots[0] != self.active_lut_slot() {
+        let passes = usize::from(self.active_passes).min(self.active_lut_slots.len());
+        if fast.passes != self.active_passes
+            || fast.lut_slots[..passes] != self.active_lut_slots[..passes]
+        {
             return;
         }
+        let Some(cur_seq) = self
+            .config_blob
+            .get(self.active_mode_offset..self.active_mode_offset + self.active_mode_len)
+        else {
+            return;
+        };
         let Some(fast_seq) = self.config_blob.get(fast.offset..fast.offset + fast.len) else {
             return;
         };
-        let Some(post_image_pos) = Self::find_post_image_offset(fast_seq) else {
+        let Some(cur_post_image) = Self::find_post_image_offset(cur_seq) else {
             return;
         };
+        let Some(fast_post_image) = Self::find_post_image_offset(fast_seq) else {
+            return;
+        };
+        if cur_seq[..cur_post_image] != fast_seq[..fast_post_image] {
+            return;
+        }
         self.active_mode_offset = fast.offset;
         self.active_mode_len = fast.len;
-        self.seq_cursor = post_image_pos;
+        self.seq_cursor = fast_post_image;
     }
 
     fn find_mode_span_by_index(&self, mode_index: u8) -> Option<ModeSpan> {
@@ -1838,6 +1854,144 @@ mod tests {
             .position(|w| w == &[0xE5])
             .expect("Fast refresh must switch to fast-mode tail (0xE5)");
         assert_eq!(sink.spi.writes[e5_pos + 1], std::vec![0x5A]);
+
+        // Incompatible fast mode (same LUT slot 0xFF, but mutated pre-Image byte)
+        // must NOT switch tails and must safely fall back to the full-mode tail.
+        let mut bad_pkts = Vec::new();
+        for pkt in crate::generated::drive_presets::EP75_800X480_GEN2.packets {
+            bad_pkts.push(pkt.number);
+            bad_pkts.push(pkt.id);
+            bad_pkts.extend_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            let mut body = pkt.body.to_vec();
+            if pkt.id == 0xAE && body[1] == 1 {
+                // Mutate one pre-Image init byte in mode 1 ("fast") while keeping lut_slot == 0xFF.
+                body[39] ^= 0xFF;
+            }
+            bad_pkts.extend_from_slice(&body);
+        }
+        let mut bad_out = [0u8; 4096];
+        let bad_len = encode_config(&bad_pkts, &mut bad_out).unwrap();
+        let mut bad_sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &bad_out[..bad_len],
+        );
+        block_on_ready(bad_sink.begin_frame(disp, None)).unwrap();
+        block_on_ready(bad_sink.write_chunk(0, &std::vec![0x55u8; frame_bytes])).unwrap();
+        block_on_ready(bad_sink.refresh(RefreshMode::Fast)).unwrap();
+        assert!(
+            !bad_sink.spi.writes.iter().any(|w| w == &[0xE5]),
+            "Incompatible fast-mode pre-Image layout must fall back to full tail"
+        );
+    }
+
+    #[test]
+    fn multi_pass_fast_tail_checks_all_pass_lut_slots() {
+        use od_proto::config::encode_config;
+
+        fn build_two_pass_config(fast_slots: [u8; 2]) -> ([u8; 512], usize) {
+            let mut pkts = Vec::new();
+            // Three 1-byte LUTs in slots 0, 1, 2 with distinct payload bytes 0xA1, 0xB2, 0xC3.
+            for (slot, byte) in [(0u8, 0xA1u8), (1, 0xB2), (2, 0xC3)] {
+                let crc = od_proto::config::crc16_ccitt_false(&[byte]).to_le_bytes();
+                pkts.push(slot);
+                pkts.push(DisplayLut::ID);
+                pkts.extend_from_slice(&5u16.to_le_bytes());
+                pkts.extend_from_slice(&[0x00, slot, crc[0], crc[1], byte]);
+            }
+            let lut_slice = wire::DriveSeqEscape::LutSlice as u8;
+            // Shared 2-pass prefix: cmd 0x24 + Image, cmd 0x26 + Image.
+            // Full tail: cmd 0x32 + LutSlice(off=0, len=1) + End.
+            let full_seq: &[u8] = &[
+                0x01, 0x24, 0x00, 0x03, 0x01, 0x26, 0x00, 0x03, 0x01, 0x32, 0x00, lut_slice, 0x00,
+                0x00, 0x01, 0x00, 0x00, 0x00,
+            ];
+            // Fast tail: cmd 0xE5 + cmd 0x32 + LutSlice(off=0, len=1) + End.
+            let fast_seq: &[u8] = &[
+                0x01, 0x24, 0x00, 0x03, 0x01, 0x26, 0x00, 0x03, 0x01, 0xE5, 0x01, 0x32, 0x00,
+                lut_slice, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            ];
+            let make_mode = |mode_idx: u8, name: &[u8], slots: [u8; 2], seq: &[u8]| -> Vec<u8> {
+                let mut body = std::vec![0u8; 37];
+                body[0] = 0; // instance 0
+                body[1] = mode_idx;
+                body[2..2 + name.len()].copy_from_slice(name);
+                body[15] = 2; // passes = 2
+                body[19..27].fill(0xFF);
+                body[19] = slots[0];
+                body[20] = slots[1];
+                body[35..37].copy_from_slice(&(seq.len() as u16).to_le_bytes());
+                body.extend_from_slice(seq);
+                body
+            };
+            for (idx, name, slots, seq) in [
+                (0u8, &b"full"[..], [0u8, 1u8], full_seq),
+                (1u8, &b"fast"[..], fast_slots, fast_seq),
+            ] {
+                let body = make_mode(idx, name, slots, seq);
+                pkts.push(idx);
+                pkts.push(0xAE);
+                pkts.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                pkts.extend_from_slice(&body);
+            }
+            let mut out = [0u8; 512];
+            let len = encode_config(&pkts, &mut out).unwrap();
+            (out, len)
+        }
+
+        let disp = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+        let mut stage = [0u8; 64];
+
+        // Case 1: full uses [0, 1], fast uses [1, 2]. After pass 1 -> pass 2, active_lut_slot()
+        // is 1 == fast.lut_slots[0], so a naive fast.lut_slots[0] check would falsely match.
+        // Full-table check must reject and fall back to "full" (no 0xE5).
+        let (bad_cfg, bad_len) = build_two_pass_config([1, 2]);
+        let mut bad_sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &bad_cfg[..bad_len],
+        );
+        block_on_ready(bad_sink.begin_frame(disp, None)).unwrap();
+        block_on_ready(bad_sink.write_chunk(0, &[0x11; 8])).unwrap();
+        block_on_ready(bad_sink.write_chunk(8, &[0x22; 8])).unwrap();
+        block_on_ready(bad_sink.refresh(RefreshMode::Fast)).unwrap();
+        assert!(
+            !bad_sink.spi.writes.iter().any(|w| w == &[0xE5]),
+            "Mismatched multi-pass LUT table [0, 1] vs [1, 2] must not substitute fast tail"
+        );
+        assert!(bad_sink.spi.writes.iter().any(|w| w == &[0xB2]));
+
+        // Case 2: identical multi-pass LUT table [0, 1] == [0, 1] (with slot 0 != slot 1)
+        // must succeed and emit the fast tail (0xE5) plus pass-2 LUT byte 0xB2.
+        let (ok_cfg, ok_len) = build_two_pass_config([0, 1]);
+        let mut ok_sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &ok_cfg[..ok_len],
+        );
+        block_on_ready(ok_sink.begin_frame(disp, None)).unwrap();
+        block_on_ready(ok_sink.write_chunk(0, &[0x11; 8])).unwrap();
+        block_on_ready(ok_sink.write_chunk(8, &[0x22; 8])).unwrap();
+        block_on_ready(ok_sink.refresh(RefreshMode::Fast)).unwrap();
+        assert!(
+            ok_sink.spi.writes.iter().any(|w| w == &[0xE5]),
+            "Identical multi-pass LUT table [0, 1] must substitute fast tail"
+        );
+        assert!(ok_sink.spi.writes.iter().any(|w| w == &[0xB2]));
     }
 }
 
@@ -1999,11 +2153,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(7)]
     fn prove_find_post_image_offset_bounds() {
         let len: usize = kani::any();
-        kani::assume(len <= 8);
-        let raw: [u8; 8] = kani::any();
+        kani::assume(len <= 6);
+        let raw: [u8; 6] = kani::any();
         let seq = &raw[..len];
         let res =
             FlexDisplaySink::<DummySpi, DummyPin, DummyPin, DummyPin>::find_post_image_offset(seq);

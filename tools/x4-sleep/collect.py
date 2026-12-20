@@ -15,6 +15,8 @@ from pathlib import Path
 
 import duckdb
 from bleak import BleakClient, BleakScanner
+from bleak.assigned_numbers import AdvertisementDataType
+from bleak.backends.bluezdbus.advertisement_monitor import OrPattern
 from dbus_fast import BusType, Message, MessageType
 from dbus_fast.aio import MessageBus
 
@@ -22,8 +24,17 @@ COMPANY = 0x2446
 # BlueZ uses True to disable suppression of repeated manufacturer data.
 BLUEZ_FILTERS = {"DuplicateData": True}
 BLOCK = 300
+BLOCK_MIN = BLOCK // 60
 PROBE_AT = 150
-MAX_TRACE_WINDOWS = 1024
+MAX_TRACE_WINDOWS = 256
+# At 30 s calibration cadence plus ~12 HA connections/hour, 256 rows retain
+# ~107-128 minutes. Draining every 60 minutes leaves room for a failed attempt
+# before the ring wraps.
+DEFAULT_DRAIN_EVERY_MIN = 60
+DEFAULT_DRAIN_RETRIES = 3
+# Tolerance (one 30 s calibration window) when checking whether the oldest
+# retained row on the first download still covers experiment start.
+INITIAL_BASELINE_UNCERTAINTY_MS = 30_000
 SCHEMA = """
     run_id VARCHAR, firmware VARCHAR, address VARCHAR, host_utc TIMESTAMPTZ,
     elapsed_ms BIGINT, block_id INTEGER, arm VARCHAR, event VARCHAR,
@@ -83,8 +94,30 @@ class Recorder:
         else:
             for _ in range(args.pairs):
                 self.arms.extend(rng.sample(["scan", "probe"], 2))
+        self.scan_mode = getattr(args, "scan_mode", "active")
+        self.trace_requested = bool(
+            getattr(args, "trace", False) or getattr(args, "trace_at_end", False)
+        )
+        self.drain_every_min = getattr(args, "drain_every_min", None)
+        if self.drain_every_min is None:
+            self.drain_every_min = DEFAULT_DRAIN_EVERY_MIN if getattr(args, "trace_at_end", False) else 0
+        if self.drain_every_min < 0 or (self.drain_every_min > 0 and self.drain_every_min % BLOCK_MIN != 0):
+            raise ValueError(
+                f"--drain-every-min must be 0 or a positive multiple of {BLOCK_MIN} minutes, "
+                f"got {self.drain_every_min}"
+            )
+        self.drain_retries = max(1, getattr(args, "drain_retries", DEFAULT_DRAIN_RETRIES))
+        scan_backend_notes = (
+            "Bleak BlueZ passive scan via org.bluez.AdvertisementMonitor1 OrPattern (requires BlueZ experimental)"
+            if self.scan_mode == "passive"
+            else "Bleak BlueZ default active scan without mid-run probes; scan requests may still occur"
+        )
         meta = dict(vars(args), arms=self.arms, block_s=BLOCK, probe_at_s=PROBE_AT,
                     bluez_filters=BLUEZ_FILTERS, run=self.run, schema=SCHEMA,
+                    scan_mode=self.scan_mode, scan_backend_notes=scan_backend_notes,
+                    effective_drain_every_min=self.drain_every_min,
+                    effective_drain_retries=self.drain_retries,
+                    max_trace_windows=MAX_TRACE_WINDOWS,
                     script=Path(__file__).read_text())
         (self.folder / "run.json").write_text(json.dumps(meta, default=str, indent=2))
         self.db = duckdb.connect(config={"threads": 1})
@@ -92,10 +125,27 @@ class Recorder:
         self.rows = []
         self.part = 0
         self.boot = self.cursor = 0
+        self.drains_attempted = 0
+        self.drains_succeeded = 0
+        self.drains_failed = 0
+        self.windows_captured = 0
+        self.in_run_overwritten = 0
+        self.reboots_detected = 0
         self.start = time.monotonic()
         self.block = -1
         self.arm = "setup"
         print(self.folder, flush=True)
+
+    def terminal_status(self):
+        if not self.trace_requested:
+            return "complete", 0
+        if self.drains_failed > 0:
+            return ("partial", 2) if self.windows_captured > 0 else ("failed", 1)
+        if self.windows_captured == 0:
+            return "failed", 1
+        if self.in_run_overwritten > 0 or self.reboots_detected > 0:
+            return "partial", 2
+        return "complete", 0
 
     def record(self, event, since=None, **fields):
         now = time.monotonic()
@@ -193,21 +243,72 @@ async def drain_trace(client, rec):
                 raise ValueError(f"trace rejected or truncated: {data[:5].hex()}")
             ack, op, version, boot, first, start, end, now = PAGE.unpack_from(data)
             count = (len(data)-PAGE.size)//ROW.size
-            cursor = rec.cursor if boot == rec.boot else 0
+            prev_boot = rec.boot
+            cursor = rec.cursor if boot == prev_boot else 0
             if ((ack, op, version) != (0, TRACE, VERSION) or not boot
                     or start != max(first, cursor) or start+count > end
                     or end-first > MAX_TRACE_WINDOWS or (not count and start < end)):
                 raise ValueError("invalid trace header")
             rows = [unpack_window(row) for row in ROW.iter_unpack(data[PAGE.size:])]
+            overwritten = start - cursor
+            if prev_boot != 0:
+                if boot != prev_boot:
+                    rec.reboots_detected += 1
+                elif overwritten > 0:
+                    rec.in_run_overwritten += overwritten
+            elif overwritten > 0:
+                # First download of the run: check whether the oldest retained row
+                # still reaches back to experiment start (accounting for u32 wrap and
+                # one calibration-window tolerance). If not, rows from this run wrapped.
+                elapsed_ms = max(0, round((before - rec.start) * 1000))
+                if rows:
+                    retained_age_ms = (now - rows[0]["start_ms"]) & 0xFFFFFFFF
+                    if elapsed_ms > retained_age_ms + INITIAL_BASELINE_UNCERTAINTY_MS:
+                        rec.in_run_overwritten += overwritten
+                elif elapsed_ms > INITIAL_BASELINE_UNCERTAINTY_MS:
+                    rec.in_run_overwritten += overwritten
             rec.record("trace_page", before, boot_id=boot, seq=start, device_ms=now,
-                       overwritten=start-cursor, detail=str(end))
+                       overwritten=overwritten, detail=str(end))
             for seq, row in enumerate(rows, start):
                 rec.record("window", boot_id=boot, seq=seq, device_ms=now, **row)
+            rec.windows_captured += len(rows)
             rec.boot, rec.cursor = boot, start+count
             if rec.cursor == end:
                 return
     finally:
         await client.stop_notify(COMMAND)
+
+
+async def drain_with_retries(rec, attempt_fn, retries=DEFAULT_DRAIN_RETRIES, retry_delay=2.0):
+    """Run a single-session trace drain up to `retries` times, preserving cursor and partial rows."""
+    rec.drains_attempted += 1
+    last_exc = None
+    for attempt in range(1, max(1, retries) + 1):
+        read_start = time.monotonic()
+        try:
+            await attempt_fn(attempt)
+            rec.drains_succeeded += 1
+            rec.record("trace_complete", read_start, detail=f"attempt={attempt}")
+            return True
+        except Exception as exc:
+            last_exc = exc
+            rec.record("trace_error", read_start, detail=f"attempt={attempt}/{retries}: {exc!r}")
+            rec.flush()
+            if attempt < retries and retry_delay > 0:
+                await asyncio.sleep(retry_delay)
+    rec.drains_failed += 1
+    rec.record("trace_failed", detail=f"attempts={retries}: {last_exc!r}")
+    return False
+
+
+def make_scanner(advert, scan_mode):
+    if scan_mode == "passive":
+        pattern = OrPattern(0, AdvertisementDataType.MANUFACTURER_SPECIFIC_DATA,
+                            struct.pack("<H", COMPANY))
+        return BleakScanner(advert, scanning_mode="passive",
+                            bluez={"adapter": "hci0", "or_patterns": [pattern]})
+    return BleakScanner(advert, scanning_mode="active",
+                        bluez={"adapter": "hci0", "filters": BLUEZ_FILTERS})
 
 
 async def experiment(rec):
@@ -225,15 +326,76 @@ async def experiment(rec):
             seen.get_nowait()
         return await asyncio.wait_for(seen.get(), timeout)
 
-    scanner = BleakScanner(advert, bluez={"adapter": "hci0", "filters": BLUEZ_FILTERS})
+    scanner = make_scanner(advert, rec.scan_mode)
     await scanner.start()
     scanning = True
-    rec.record("scan_start")
+    rec.record("scan_start", detail=rec.scan_mode)
+
+    async def stop_scan():
+        nonlocal scanning
+        if scanning:
+            await scanner.stop()
+            scanning = False
+            rec.record("scan_stop")
+
+    async def start_scan():
+        nonlocal scanning
+        if not scanning:
+            await scanner.start()
+            scanning = True
+            rec.record("scan_start", detail=rec.scan_mode)
+
+    async def scheduled_drain(block_id, arm_label, resume_scan):
+        rec.block, rec.arm = block_id, arm_label
+        drain_start = time.monotonic()
+        rec.record("block_start")
+
+        async def one_attempt(_attempt):
+            await start_scan()
+            t = time.monotonic()
+            rec.record("discovery_start")
+            try:
+                device = await fresh(35)
+            except TimeoutError:
+                rec.record("discovery_timeout", t)
+                raise
+            rec.record("discovered", t)
+            await stop_scan()
+            t = time.monotonic()
+            rec.record("connect_start")
+            phase = "connect"
+            try:
+                async with BleakClient(device, timeout=25) as client:
+                    rec.record("connected", t, detail=str(len(list(client.services))))
+                    phase = "trace"
+                    await asyncio.wait_for(drain_trace(client, rec), timeout=60)
+                    phase = "disconnect"
+                rec.record("closed", t)
+            except Exception as exc:
+                rec.record(phase + "_error", t, detail=repr(exc))
+                raise
+
+        try:
+            await drain_with_retries(rec, one_attempt, retries=rec.drain_retries)
+        finally:
+            if resume_scan:
+                await start_scan()
+            rec.record("block_end", drain_start)
+
+    drain_interval_blocks = (
+        rec.drain_every_min // BLOCK_MIN
+        if getattr(rec.args, "trace_at_end", False) and rec.drain_every_min > 0
+        else 0
+    )
+    next_drain_block_id = len(rec.arms)
+
     try:
         for i, arm in enumerate(rec.arms):
             rec.block, rec.arm = i, arm
+            # Anchor each observation block to its actual start after any prior drain
+            # so slow drains/retries never shorten the next scan block's exposure.
+            start = time.monotonic()
             rec.record("block_start")
-            start = rec.start + BLOCK*i
             await asyncio.sleep(max(0, start+PROBE_AT-time.monotonic()))
             t = time.monotonic()
             rec.record("discovery_start")
@@ -244,9 +406,7 @@ async def experiment(rec):
             else:
                 rec.record("discovered", t)
                 if arm == "probe":
-                    await scanner.stop()
-                    scanning = False
-                    rec.record("scan_stop")
+                    await stop_scan()
                     t = time.monotonic()
                     rec.record("connect_start")
                     phase = "connect"
@@ -258,20 +418,15 @@ async def experiment(rec):
                             await asyncio.sleep(3)
                             rec.record("held" if client.is_connected else "dropped", hold)
                             if rec.args.trace and client.is_connected:
-                                read_start = time.monotonic()
-                                try:
+                                async def in_hold_drain(_attempt):
                                     await asyncio.wait_for(drain_trace(client, rec), timeout=60)
-                                    rec.record("trace_complete", read_start)
-                                except Exception as exc:
-                                    rec.record("trace_error", read_start, detail=repr(exc))
+                                await drain_with_retries(rec, in_hold_drain, retries=1, retry_delay=0)
                             phase = "disconnect"
                         rec.record("closed", t)
                     except Exception as exc:
                         rec.record(phase+"_error", t, detail=repr(exc))
                     finally:
-                        await scanner.start()
-                        scanning = True
-                        rec.record("scan_start")
+                        await start_scan()
                     t = time.monotonic()
                     try:
                         await fresh(18)
@@ -279,43 +434,16 @@ async def experiment(rec):
                     except TimeoutError:
                         rec.record("rediscovery_timeout", t)
             await asyncio.sleep(max(0, start+BLOCK-time.monotonic()))
-            rec.record("block_end")
+            rec.record("block_end", start)
+            # Periodic intermediate drain inside 256-row retention window (skip if this is the last block;
+            # the final drain immediately follows).
+            if drain_interval_blocks and (i + 1) % drain_interval_blocks == 0 and (i + 1) < len(rec.arms):
+                await scheduled_drain(next_drain_block_id, "periodic_trace", resume_scan=True)
+                next_drain_block_id += 1
         if getattr(rec.args, "trace_at_end", False):
-            rec.block, rec.arm = len(rec.arms), "final_trace"
-            rec.record("block_start")
-            t = time.monotonic()
-            rec.record("discovery_start")
-            try:
-                device = await fresh(35)
-            except TimeoutError:
-                rec.record("discovery_timeout", t)
-            else:
-                rec.record("discovered", t)
-                await scanner.stop()
-                scanning = False
-                rec.record("scan_stop")
-                t = time.monotonic()
-                rec.record("connect_start")
-                phase = "connect"
-                try:
-                    async with BleakClient(device, timeout=25) as client:
-                        rec.record("connected", t, detail=str(len(list(client.services))))
-                        phase = "trace"
-                        read_start = time.monotonic()
-                        try:
-                            await asyncio.wait_for(drain_trace(client, rec), timeout=60)
-                            rec.record("trace_complete", read_start)
-                        except Exception as exc:
-                            rec.record("trace_error", read_start, detail=repr(exc))
-                        phase = "disconnect"
-                    rec.record("closed", t)
-                except Exception as exc:
-                    rec.record(phase+"_error", t, detail=repr(exc))
-            rec.record("block_end")
+            await scheduled_drain(next_drain_block_id, "final_trace", resume_scan=False)
     finally:
-        if scanning:
-            await scanner.stop()
-            rec.record("scan_stop")
+        await stop_scan()
 
 
 async def main(args):
@@ -326,15 +454,18 @@ async def main(args):
     task = asyncio.create_task(experiment(rec))
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
+    exit_code = 0
     try:
         while not task.done():
             await asyncio.wait([task], timeout=30)
             rec.record("heartbeat")
             rec.flush()
         await task
-        rec.record("complete")
+        status, exit_code = rec.terminal_status()
+        rec.record(status, detail=f"drains={rec.drains_succeeded}/{rec.drains_attempted} windows={rec.windows_captured}")
     except asyncio.CancelledError:
         rec.record("stopped")
+        exit_code = 130
     except Exception as exc:
         rec.record("failure", detail=repr(exc))
         raise
@@ -342,6 +473,7 @@ async def main(args):
         bus.disconnect()
         rec.flush()
         rec.db.close()
+    return exit_code
 
 
 if __name__ == "__main__":
@@ -351,8 +483,14 @@ if __name__ == "__main__":
     parser.add_argument("--trace", action="store_true",
                         help="fetch OD-139 v1 RAM windows after each scheduled successful hold")
     parser.add_argument("--trace-at-end", action="store_true",
-                        help="passive scan for the full run (no mid-run probes), then connect once at the end to download all buffered trace windows")
+                        help="suppress mid-run connection probes and drain trace windows at periodic checkpoints and at run end")
+    parser.add_argument("--drain-every-min", type=int, default=None,
+                        help="minutes between intermediate trace drains with --trace-at-end (default 60; 0 disables intermediate drains)")
+    parser.add_argument("--drain-retries", type=int, default=DEFAULT_DRAIN_RETRIES,
+                        help="bounded retry attempts for scheduled trace drains (default 3)")
+    parser.add_argument("--scan-mode", choices=("active", "passive"), default="active",
+                        help="BLE scan mode (default active; passive requires BlueZ experimental AdvertisementMonitor1)")
     parser.add_argument("--firmware", required=True)
     parser.add_argument("--pairs", type=int, default=12)
     parser.add_argument("--seed", type=int, default=139)
-    asyncio.run(main(parser.parse_args()))
+    raise SystemExit(asyncio.run(main(parser.parse_args())))

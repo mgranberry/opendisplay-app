@@ -220,6 +220,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     let mut idle_sleep = IdleSleepTracker::new();
     let mut cadence =
         AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
+    #[cfg_attr(not(feature = "sleep-diagnostics"), allow(unused_assignments))]
     let mut poll_ms = BUTTON_FAST_POLL_MS;
     // Pack as many due/queued hooks as fit within WAKE_BUDGET_US while
     // keeping at least BLE_SAFETY_MARGIN_US before the next BLE guard.
@@ -267,6 +268,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     let mut previous_usb = usb_sense.is_high();
     let mut first_poll = true;
     let mut last_tick = Instant::now();
+    let mut next_poll_at = last_tick;
 
     loop {
         let opportunistic = if first_poll {
@@ -276,15 +278,11 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         } else {
             // Wake immediately on a power-button GPIO edge, an opportunistic
             // already-awake signal (BLE disconnect / EPD refresh), or at the
-            // adaptive poll interval.
-            #[cfg(feature = "calibrated-guard")]
-            let poll_ms = sleep_reporter.idle_delay(
-                poll_ms,
-                usb_sense.is_high() || app::TELEMETRY.is_ble_connected(),
-            );
+            // absolute `next_poll_at` deadline (preserved across opportunistic
+            // wakes so repeated signals cannot starve button sampling).
             matches!(
                 select3(
-                    Timer::after(Duration::from_millis(u64::from(poll_ms))),
+                    Timer::at(next_poll_at),
                     pwr_btn.wait_for_any_edge(),
                     WAKE_OPPORTUNITY.wait(),
                 )
@@ -499,6 +497,14 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             );
         }
         poll_ms = cadence.next_interval_ms(active, dt_ms);
+        #[cfg(feature = "calibrated-guard")]
+        let delay_ms = sleep_reporter.idle_delay(
+            poll_ms,
+            usb_sense.is_high() || app::TELEMETRY.is_ble_connected(),
+        );
+        #[cfg(not(feature = "calibrated-guard"))]
+        let delay_ms = poll_ms;
+        next_poll_at = Instant::now() + Duration::from_millis(u64::from(delay_ms));
     }
 }
 
