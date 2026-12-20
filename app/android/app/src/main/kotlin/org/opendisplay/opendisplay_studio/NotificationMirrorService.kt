@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.Person
 import android.content.ComponentName
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -313,14 +314,25 @@ class NotificationMirrorService : NotificationListenerService() {
     /**
      * Renders custom notification `RemoteViews` (`bigContentView` preferred,
      * falling back to `contentView`) such as Dexcom G7's blood glucose readout,
-     * warning icon, and trend graph into a crisp PNG on a white background.
+     * warning icon, and trend graph into a crisp, e-paper-ready PNG.
+     *
+     * - Forces light mode (`UI_MODE_NIGHT_NO`) so dark-mode notifications do
+     *   not draw invisible white text onto our white e-paper background.
+     * - Cleans near-white low-saturation background shading (e.g., Dexcom's
+     *   gray in-range band) to pure white and darkens neutral text/lines while
+     *   preserving chromatic warning icons (red/amber/green).
      */
     @Suppress("DEPRECATION")
     private fun extractRemoteViewPng(notification: Notification): ByteArray? {
         val rv: RemoteViews = notification.bigContentView ?: notification.contentView ?: return null
         return try {
-            val parent = FrameLayout(applicationContext)
-            val view = rv.apply(applicationContext, parent)
+            val lightConfig = Configuration(applicationContext.resources.configuration).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                    Configuration.UI_MODE_NIGHT_NO
+            }
+            val lightContext = applicationContext.createConfigurationContext(lightConfig)
+            val parent = FrameLayout(lightContext)
+            val view = rv.apply(lightContext, parent)
             val widthPx = MAX_PICTURE_WIDTH
             val widthSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
             val heightSpec = View.MeasureSpec.makeMeasureSpec(MAX_PICTURE_HEIGHT, View.MeasureSpec.AT_MOST)
@@ -334,6 +346,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 val canvas = Canvas(bitmap)
                 canvas.drawColor(Color.WHITE)
                 view.draw(canvas)
+                normalizeForEpaper(bitmap)
                 val out = ByteArrayOutputStream()
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
             } finally {
@@ -342,6 +355,50 @@ class NotificationMirrorService : NotificationListenerService() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Optimizes a rendered notification bitmap for e-paper:
+     * - Snaps low-saturation light-gray background bands (luma >= 210, e.g.
+     *   Dexcom's in-range shading) cleanly to pure white so auto-contrast and
+     *   dithering do not flood them with noise.
+     * - Deepens neutral mid/dark text and chart strokes (luma < 165) toward
+     *   black so readings stay crisp even with auto-contrast disabled.
+     * - Leaves chromatic pixels (e.g., red warning icons) intact.
+     */
+    private fun normalizeForEpaper(bitmap: Bitmap) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val total = w * h
+        if (total <= 0) return
+        val pixels = IntArray(total)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (i in 0 until total) {
+            val c = pixels[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val maxC = maxOf(r, g, b)
+            val minC = minOf(r, g, b)
+            val chroma = maxC - minC
+            // Keep vivid warning/status colors untouched.
+            if (chroma >= 32) continue
+            val luma = (r * 77 + g * 150 + b * 29) ushr 8
+            pixels[i] = when {
+                luma >= 210 -> Color.WHITE
+                luma < 120 -> {
+                    val d = (luma * 0.45f).roundToInt().coerceIn(0, 255)
+                    Color.rgb(d, d, d)
+                }
+                luma < 175 -> {
+                    // Gently darken anti-aliased light text/axes so they stay legible.
+                    val d = ((luma - 120) * 1.4f + 54f).roundToInt().coerceIn(0, 255)
+                    Color.rgb(d, d, d)
+                }
+                else -> c
+            }
+        }
+        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
 
     private fun encodeIconPng(icon: Icon, maxW: Int, maxH: Int): ByteArray? {
