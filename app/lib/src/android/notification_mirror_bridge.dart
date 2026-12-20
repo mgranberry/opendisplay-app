@@ -77,6 +77,35 @@ class CapturedNotification {
 
   bool get hasVisuals => hasPicture || hasRemoteView;
 
+  /// Picks the most informative captured notification for [packageName].
+  ///
+  /// Apps like Dexcom G7 post both a plain foreground-service keepalive
+  /// ("Dexcom app is running", `hasRemoteView=false`) and the rich reading/
+  /// graph card (`hasRemoteView=true`). Ranking by visual richness before
+  /// recency ensures auto-mirror never downgrades to the keepalive banner.
+  static CapturedNotification? selectBestForPackage(
+    Iterable<CapturedNotification> items,
+    String packageName,
+  ) {
+    CapturedNotification? best;
+    var bestScore = -1;
+    for (final n in items) {
+      if (n.packageName != packageName) continue;
+      final score =
+          (n.hasRemoteView ? 8 : 0) +
+          (n.hasPicture ? 4 : 0) +
+          (n.hasLargeIcon ? 2 : 0) +
+          ((n.title.isNotEmpty || n.text.isNotEmpty) ? 1 : 0);
+      if (best == null ||
+          score > bestScore ||
+          (score == bestScore && n.postTimeMs > best.postTimeMs)) {
+        best = n;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
   factory CapturedNotification.fromMap(Map<Object?, Object?> map) {
     final rawSender = (map['sender'] as String?)?.trim();
     return CapturedNotification(

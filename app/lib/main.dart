@@ -1431,9 +1431,10 @@ class _StudioShellPageState extends State<StudioShellPage>
           height: rect.height,
         );
       } else {
-        final match = _notificationMirror.notifications
-            .where((n) => n.packageName == item.sourceId)
-            .firstOrNull;
+        final match = CapturedNotification.selectBestForPackage(
+          _notificationMirror.notifications,
+          item.sourceId,
+        );
         if (match == null) continue;
         NotificationAssets? assets;
         if (item.privacyFilter == MirrorPrivacyFilter.full &&
@@ -1676,9 +1677,10 @@ class _StudioShellPageState extends State<StudioShellPage>
         if (rule.kind == MirrorRuleKind.notification &&
             _mocks.mirrorNotificationsEnabled &&
             _notificationMirror.accessEnabled) {
-          final match = _notificationMirror.notifications
-              .where((n) => n.packageName == rule.sourceId)
-              .firstOrNull;
+          final match = CapturedNotification.selectBestForPackage(
+            _notificationMirror.notifications,
+            rule.sourceId,
+          );
           if (match == null) continue;
           NotificationAssets? assets;
           if (rule.privacyFilter == MirrorPrivacyFilter.full &&

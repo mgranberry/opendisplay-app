@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../ble/universal_ble_adapter.dart';
+import '../mock/studio_mocks.dart';
 import '../rust/frb_generated.dart';
 import 'mirror_rules.dart';
 import 'notification_mirror_bridge.dart';
@@ -89,17 +90,28 @@ Future<void> runBackgroundMirror() async {
 
         Uint8List? png;
         if (rule.kind == MirrorRuleKind.notification) {
-          final match = capturedNotifs
-              .where((n) => n.packageName == rule.sourceId)
-              .firstOrNull;
+          final match = CapturedNotification.selectBestForPackage(
+            capturedNotifs,
+            rule.sourceId,
+          );
           if (match == null) {
+            debugPrint(
+              '[bg_mirror] rule=${rule.id} skipped: no notification match',
+            );
             skippedCount++;
             continue;
           }
           NotificationAssets? assets;
-          if (match.hasVisuals || match.hasLargeIcon) {
+          if (rule.privacyFilter == MirrorPrivacyFilter.full &&
+              (match.hasVisuals || match.hasLargeIcon)) {
             assets = await notifDriver.getNotificationAssets(match.key);
           }
+          debugPrint(
+            '[bg_mirror] rule=${rule.id} picked key=${match.key} '
+            'rv=${match.hasRemoteView}(${assets?.remoteViewPng?.length ?? 0}B) '
+            'pic=${match.hasPicture}(${assets?.picturePng?.length ?? 0}B) '
+            'title="${match.title}"',
+          );
           png = await renderNotificationCardPng(
             match,
             width: width,
@@ -140,12 +152,14 @@ Future<void> runBackgroundMirror() async {
                 itemPngs[item.id] = snap;
               }
             } else {
-              final match = capturedNotifs
-                  .where((n) => n.packageName == item.sourceId)
-                  .firstOrNull;
+              final match = CapturedNotification.selectBestForPackage(
+                capturedNotifs,
+                item.sourceId,
+              );
               if (match == null) continue;
               NotificationAssets? assets;
-              if (match.hasVisuals || match.hasLargeIcon) {
+              if (item.privacyFilter == MirrorPrivacyFilter.full &&
+                  (match.hasVisuals || match.hasLargeIcon)) {
                 assets = await notifDriver.getNotificationAssets(match.key);
               }
               itemPngs[item.id] = await renderNotificationCardPng(

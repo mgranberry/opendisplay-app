@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
+import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 
 class _InMemoryRulePersistence implements MirrorRulePersistence {
@@ -132,5 +133,34 @@ void main() {
     s2.dispose();
     slow.loadGate!.complete('[]');
     await f;
+  });
+
+  test('selectBestForPackage prefers rich RemoteView over newer keepalive', () {
+    const keepalive = CapturedNotification(
+      key: '0|com.dexcom.g7|1|null|10286',
+      packageName: 'com.dexcom.g7',
+      appLabel: 'Dexcom G7',
+      title: 'Dexcom app is running',
+      text: '',
+      subText: '',
+      postTimeMs: 2000,
+      isOngoing: true,
+    );
+    const readingCard = CapturedNotification(
+      key: '0|com.dexcom.g7|36|null|10286',
+      packageName: 'com.dexcom.g7',
+      appLabel: 'Dexcom G7',
+      title: '',
+      text: '',
+      subText: '',
+      postTimeMs: 1000,
+      isOngoing: true,
+      hasRemoteView: true,
+    );
+    final picked = CapturedNotification.selectBestForPackage(
+      const [keepalive, readingCard],
+      'com.dexcom.g7',
+    );
+    expect(picked?.key, readingCard.key);
   });
 }
