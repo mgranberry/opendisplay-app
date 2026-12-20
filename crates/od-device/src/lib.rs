@@ -17,7 +17,9 @@ pub mod flex_epd;
 pub mod generated;
 pub mod ota;
 pub mod power;
+pub mod rtc_margin;
 pub mod storage;
+pub mod wake_hooks;
 
 use od_proto::direct::DirectRefreshMode;
 #[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]

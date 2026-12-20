@@ -1,0 +1,69 @@
+--- a/src/ble/lp_clk.rs
++++ b/src/ble/lp_clk.rs
+@@ -106,4 +106,6 @@
+     let awake = awake || super::porting::hci_packet_in_flight();
+     if awake {
++        use esp_hal::rtc_cntl::sleep::od_event;
++        od_event(if super::MODEM_PHY_OFF.load(Ordering::Relaxed) { 13 } else { 12 });
+         config.reject_sleep();
+         return;
+@@ -115,4 +117,5 @@
+             let remaining = super::porting::time_until_controller_wakes();
+             if remaining.as_micros() == 0 {
++                esp_hal::rtc_cntl::sleep::od_deadline_veto();
+                 config.reject_sleep();
+                 return;
+@@ -150,4 +153,9 @@
+ ))]
+ fn sleep_exit() {
++    let expected = super::OD_EXPECTED.load(Ordering::Relaxed);
++    let now = esp_hal::time::Instant::now().duration_since_epoch().as_micros() as u32;
++    if expected != 0 && now.wrapping_sub(expected) as i32 >= 0 {
++        esp_hal::rtc_cntl::sleep::od_event(23);
++    }
+     cfg_select! {
+         modem_retention = "backup_dma" => super::porting::power_up_mac_bb(),
+--- a/src/ble/btdm/mod.rs
++++ b/src/ble/btdm/mod.rs
+@@ -316,4 +316,5 @@
+         .as_micros();
+     let wake_at = now + u64::from(us_to_sleep.saturating_sub(uncertainty));
++    super::OD_EXPECTED.store((now as u32).wrapping_add(us_to_sleep).max(1), Ordering::Relaxed);
+     CHIP_WAKE_AT_US.store(wake_at.max(1), Ordering::Relaxed);
+ }
+@@ -329,6 +330,14 @@
+     esp_hal::time::Duration::from_micros(wake_at.saturating_sub(now))
+ }
+ 
++pub(super) fn od_until_guard_us() -> Option<u64> {
++    let wake_at = CHIP_WAKE_AT_US.load(Ordering::Relaxed);
++    (wake_at != 0).then(|| {
++        let now = esp_hal::time::Instant::now().duration_since_epoch().as_micros();
++        wake_at.saturating_sub(now)
++    })
++}
++
+ unsafe extern "C" fn btdm_sleep_enter_phase2() {
+     #[cfg(modem_retention = "backup_dma")]
+     mac_bb::controller_sleeps();
+@@ -346,4 +355,6 @@
+         return;
+     }
++    super::OD_EXPECTED.store(0, Ordering::Relaxed);
++    esp_hal::rtc_cntl::sleep::od_controller_exit();
+     CHIP_WAKE_AT_US.store(0, Ordering::Relaxed);
+     let phy_restored = super::modem_phy_acquire();
+--- a/src/ble/mod.rs
++++ b/src/ble/mod.rs
+@@ -2,4 +2,11 @@
+
+ mod lp_clk;
++
++static OD_EXPECTED: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
++/// Time until the C3 host wake deadline, including the drift guard.
++/// Returns `None` when the BLE controller is awake (no sleep deadline armed).
++pub fn od_until_guard_us() -> Option<u64> {
++    porting::od_until_guard_us()
++}
+ #[cfg(modem_retention = "regdma")]
+ #[path = "mac_bb_regdma.rs"]

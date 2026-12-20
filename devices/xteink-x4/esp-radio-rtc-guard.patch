@@ -1,0 +1,49 @@
+--- a/src/ble/mod.rs
++++ b/src/ble/mod.rs
+@@ -3,0 +4,17 @@
++mod rtc_margin;
++static MARGIN: NonReentrantMutex<Option<rtc_margin::Margin>> = NonReentrantMutex::new(None);
++static OD_SHORT_COUNT: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
++
++/// Count controller sleeps using the optional allowance.
++pub fn od_short_count() -> u32 {
++    OD_SHORT_COUNT.load(portable_atomic::Ordering::Relaxed)
++}
++
++/// Override RC slow drift for future long sleeps only. Invalid ppm clears the
++/// setting. Caller must clear on link and clock transitions. Expiry uses HAL time.
++pub fn set_rc_margin(setting: Option<(u32, esp_hal::time::Instant)>) {
++    let margin = setting.and_then(|(ppm, until)| {
++        rtc_margin::Margin::new(ppm, until.duration_since_epoch().as_micros())
++    });
++    MARGIN.with(|m| *m = margin);
++}
+@@ -46,2 +63,3 @@
+ pub(crate) fn set_modem_sleep(enabled: bool) {
++    set_rc_margin(None);
+     MODEM_SLEEP.store(enabled, portable_atomic::Ordering::Relaxed);
+--- a/src/ble/btdm/mod.rs
++++ b/src/ble/btdm/mod.rs
+@@ -305,4 +305,20 @@
+             {
+-                const RC_DRIFT_PERCENT: u64 = 7;
+-                (u64::from(us_to_sleep) * RC_DRIFT_PERCENT / 100) as u32
++                use esp_hal::clock::ll::{self, ClockSource};
++                let margin = super::MARGIN.with(|m| *m);
++                let custom = margin.and_then(|margin| {
++                    if ll::ClockTree::with(ll::ble_lp_clk_root_source) != Some(ClockSource::XtalClk)
++                        || ll::ClockTree::with(ll::rtc_slow_clk_root_source) != Some(ClockSource::RcSlowClk)
++                    {
++                        return None;
++                    }
++                    let now = esp_hal::time::Instant::now().duration_since_epoch().as_micros();
++                    margin.allowance(now, us_to_sleep)
++                });
++                if let Some(us) = custom {
++                    super::OD_SHORT_COUNT.fetch_add(1, Ordering::Relaxed);
++                    us
++                } else {
++                    const RC_DRIFT_PERCENT: u64 = 7;
++                    (u64::from(us_to_sleep) * RC_DRIFT_PERCENT / 100) as u32
++                }
+             } else {

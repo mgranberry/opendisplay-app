@@ -309,6 +309,7 @@ mod tests {
             assert_eq!(block_on(commit).unwrap(), 2);
         }
         assert!(block_on(store.commit_async(&mut driver, old)).is_err());
+        driver.flash.live = false;
         let mut out = [0; MAX_PERSISTED_CONFIG_LEN];
         let loaded = PersistentConfigStore::new()
             .boot_and_load(&mut driver.flash, old, &mut out)
@@ -392,6 +393,7 @@ mod tests {
                 assert!(block_on(store.commit_async(&mut driver, new)).is_err());
             }
             assert!(block_on(store.commit_async(&mut driver, new)).is_err());
+            driver.flash.live = false;
             let mut out = [0; MAX_PERSISTED_CONFIG_LEN];
             let loaded = PersistentConfigStore::new()
                 .boot_and_load(&mut driver.flash, new, &mut out)

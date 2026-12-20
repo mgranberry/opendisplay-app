@@ -5,9 +5,16 @@ edition = "2021"
 publish = false
 
 [features]
-default = []
+default = ["fast-guard"]
 gray4 = []
-sleep-diagnostics = []
+sleep-diagnostics = ["od-device-ble/sleep-trace"]
+calibrated-guard = ["sleep-diagnostics", "dynamic-cpu-clock"]
+fast-guard = ["margin-shadow"]
+margin-shadow = ["calibrated-guard"]
+# OD-139 leakage controls. Keep BLE timing identical to the fixed guard run.
+leak-miso = ["calibrated-guard"]
+leak-busy = ["calibrated-guard"]
+sleep-trial = ["calibrated-guard"]
 dynamic-cpu-clock = []
 
 [dependencies]
@@ -59,3 +66,8 @@ opt-level = "s"
 opt-level = 2
 
 [workspace]
+
+[patch.crates-io]
+esp-hal = { path = "target/patched-crates/esp-hal" }
+esp-rtos = { path = "target/patched-crates/esp-rtos" }
+esp-radio = { path = "target/patched-crates/esp-radio" }

@@ -39,6 +39,10 @@ pub use trouble_host::{
 const MAX_CONNECTIONS: usize = 1;
 const MAX_BONDS: usize = 2;
 const CHARACTERISTIC_CAPACITY: usize = 244;
+
+/// Private OD-139 read, pinned in devices/xteink-x4/SLEEP-TRIAL.md.
+#[cfg(feature = "sleep-trace")]
+pub const CMD_SLEEP_TRACE: u8 = 0xA4;
 const OPENDISPLAY_BLE_SERVICE_UUID_16: u16 = 0x2446;
 const MAX_PROBE_REPLY_LEN: usize = 128;
 const MAX_CONFIG_CHUNK_FRAME_LEN: usize = 6 + NEXT_DATA_LEN;
@@ -69,12 +73,15 @@ const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(10);
 /// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
 const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(600);
-/// Fast BLE advertising interval (160 ms) during post-boot, post-disconnect, and button-press windows.
-const ADV_INTERVAL_FAST: Duration = Duration::from_millis(160);
-/// Idle BLE advertising interval (2 s) to minimize radio/XTAL duty cycle on battery.
-const ADV_INTERVAL_IDLE: Duration = Duration::from_secs(2);
-/// Duration of the fast advertising window before relaxing to `ADV_INTERVAL_IDLE`.
-const ADV_FAST_WINDOW: Duration = Duration::from_secs(10);
+/// Fast BLE advertising boost (20–30 ms) during post-boot, post-disconnect, and button-press windows,
+/// matching upstream OpenDisplay.
+const ADV_INTERVAL_FAST_MIN: Duration = Duration::from_millis(20);
+const ADV_INTERVAL_FAST_MAX: Duration = Duration::from_millis(30);
+/// Idle BLE advertising interval (1 s), matching upstream OpenDisplay's 1,000 ms ceiling while
+/// staying inside Linux's hardcoded 2 s `HCI_LE_CONN_TIMEOUT` and Apple's 1,285 ms guideline.
+const ADV_INTERVAL_IDLE: Duration = Duration::from_secs(1);
+/// Duration of the fast advertising boost before relaxing to `ADV_INTERVAL_IDLE`.
+const ADV_FAST_WINDOW: Duration = Duration::from_secs(3);
 
 static MSD_TELEMETRY_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -84,14 +91,14 @@ pub fn notify_msd_telemetry_changed() {
 }
 
 fn advertising_params(fast: bool) -> AdvertisementParameters {
-    let interval = if fast {
-        ADV_INTERVAL_FAST
+    let (interval_min, interval_max) = if fast {
+        (ADV_INTERVAL_FAST_MIN, ADV_INTERVAL_FAST_MAX)
     } else {
-        ADV_INTERVAL_IDLE
+        (ADV_INTERVAL_IDLE, ADV_INTERVAL_IDLE)
     };
     AdvertisementParameters {
-        interval_min: interval,
-        interval_max: interval,
+        interval_min,
+        interval_max,
         ..Default::default()
     }
 }
@@ -298,6 +305,11 @@ pub struct ConfigCommitError;
 /// and only report success once durable.
 #[allow(async_fn_in_trait)]
 pub trait ConfigPersistence {
+    /// Optional read-only OD-139 snapshot. Return the encoded length on success.
+    #[cfg(feature = "sleep-trace")]
+    fn sleep_trace(&self, _request: &[u8], _out: &mut [u8]) -> Option<usize> {
+        None
+    }
     fn current_config(&self) -> &[u8];
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError>;
     fn reboot(&mut self) -> !;
@@ -1576,6 +1588,52 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             if should_reboot {
                                 Timer::after(REBOOT_FLUSH_DELAY).await;
                                 persistence.reboot();
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
+                        #[cfg(feature = "sleep-trace")]
+                        if bytes[1] == CMD_SLEEP_TRACE {
+                            let mut reply = [0; CHARACTERISTIC_CAPACITY];
+                            let raw = connection.raw();
+                            let limit =
+                                usize::from(raw.att_mtu().saturating_sub(3)).min(reply.len());
+                            let encrypted = raw.security_level().is_ok_and(|s| s.encrypted());
+                            let busy = client.is_upload_active() || ota_rx.is_active();
+                            if !encrypted && raw.is_bonded_peer() && !busy {
+                                let _ = raw.request_security();
+                            }
+                            let len = if encrypted && !busy {
+                                persistence.sleep_trace(&bytes[2..], &mut reply[..limit])
+                            } else {
+                                None
+                            };
+                            let nack = [
+                                if encrypted {
+                                    wire::RESP_NACK
+                                } else {
+                                    wire::RESP_AUTH_REQUIRED
+                                } as u8,
+                                CMD_SLEEP_TRACE,
+                                limit as u8,
+                                u8::from(busy),
+                                u8::from(raw.is_bonded_peer()),
+                            ];
+                            let payload =
+                                len.and_then(|n| reply[..limit].get(..n)).unwrap_or(&nack);
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                payload,
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
+                                break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;

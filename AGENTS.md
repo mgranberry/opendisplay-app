@@ -33,6 +33,14 @@
 ## Task hygiene
 
 - Read task description fully.  The checkboxes may not cover everything.  When starting work on the task, not necessarily when reviewing, read the references listed in the task, understand the context, and take a moment to think and plan.  Validate that everything in the task has been accomplished.  Have any reviewers do the same.
-- **Fix classes, not symptoms**: grep and inspect every sibling parser, validator, encoder, and round-trip path for the same assumption before calling a fix or audit done.
+- **Fix classes of problems, not just symptoms**: inspect every sibling parser, validator, encoder, et c. and round-trip path for the same assumption before calling a fix or audit done.  See if a different pattern or a shared helper or centralized single source of truth could have prevented the issue.
+- **Suggest improvements to rules when wrapping up task**: If a rule in this file led you astray, call it up in your wrap-up summary.  If a rule would have prevented a problem you encoundered or an issue you fixed, include a suggestion in the summary.
 - **Never weaken a negative test or proof**: if a behavior change makes an old negative test or proof input valid, keep or replace that negative check with a genuinely invalid input so the rejection invariant stays proved, and add a separate positive check for the newly accepted case.
 - **Verify every edited proof and checkbox**: run every modified Kani harness and report its timing, and resolve every unchecked requirement or caveat in a task card before presenting it as complete.
+
+# Embedded devices
+- Aim to put what you can at the od-device layer instead of an arch-specific or board-specific crate.  We want to reuse what we can.
+- When modifying feature-gated code or shared APIs used by board crates, build all Cargo feature combinations (`--no-default-features`, default, and optional diagnostic features like `--features sleep-trial`) before finishing.
+
+# Security
+- We don't write our own crypto.  Use off-the-shelf options available to us.

@@ -1,0 +1,63 @@
+--- a/src/ble/mod.rs
++++ b/src/ble/mod.rs
+@@ -17,4 +17,8 @@
+ }
+
++static OD_SLEEP: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
++static OD_GUARD: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
++static OD_RESTORED: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
++static OD_HCI: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
+ static OD_EXPECTED: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
+ /// Time until the C3 host wake deadline, including the drift guard.
+--- a/src/ble/lp_clk.rs
++++ b/src/ble/lp_clk.rs
+@@ -162,4 +162,8 @@
+         _ => super::mac_bb::power_up(),
+     }
++    if expected != 0 {
++        let restored = esp_hal::time::Instant::now().duration_since_epoch().as_micros() as u32;
++        super::OD_RESTORED.store(restored.max(1), Ordering::Relaxed);
++    }
+ }
+
+--- a/src/ble/btdm/mod.rs
++++ b/src/ble/btdm/mod.rs
+@@ -327,4 +327,8 @@
+         .as_micros();
+     let wake_at = now + u64::from(us_to_sleep.saturating_sub(uncertainty));
++    super::OD_RESTORED.store(0, Ordering::Relaxed);
++    super::OD_HCI.store(false, Ordering::Relaxed);
++    super::OD_SLEEP.store(us_to_sleep, Ordering::Relaxed);
++    super::OD_GUARD.store(uncertainty, Ordering::Relaxed);
+     super::OD_EXPECTED.store((now as u32).wrapping_add(us_to_sleep).max(1), Ordering::Relaxed);
+     CHIP_WAKE_AT_US.store(wake_at.max(1), Ordering::Relaxed);
+@@ -358,4 +362,6 @@
+         return;
+     }
++    let entry = esp_hal::time::Instant::now().duration_since_epoch().as_micros() as u32;
++    let expected = super::OD_EXPECTED.load(Ordering::Relaxed);
+     super::OD_EXPECTED.store(0, Ordering::Relaxed);
+     esp_hal::rtc_cntl::sleep::od_controller_exit();
+@@ -377,4 +383,16 @@
+         }
+     }
++    if expected != 0 {
++        let ready = esp_hal::time::Instant::now().duration_since_epoch().as_micros() as u32;
++        let restored = super::OD_RESTORED.load(Ordering::Relaxed);
++        esp_hal::rtc_cntl::sleep::od_trace::controller(
++            super::OD_SLEEP.load(Ordering::Relaxed),
++            super::OD_GUARD.load(Ordering::Relaxed),
++            expected.wrapping_sub(ready) as i32,
++            (restored != 0).then_some(entry.wrapping_sub(restored)),
++            ready.wrapping_sub(entry),
++            super::OD_HCI.load(Ordering::Relaxed),
++        );
++    }
+ }
+
+@@ -388,4 +406,5 @@
+         btdm_in_wakeup_requesting_set(true);
+         if !btdm_power_state_active() {
++            super::OD_HCI.store(true, Ordering::Relaxed);
+             btdm_wakeup_request();
+         }

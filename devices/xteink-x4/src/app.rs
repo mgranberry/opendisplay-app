@@ -149,6 +149,11 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         }
     }
 
+    #[cfg(feature = "sleep-diagnostics")]
+    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
+        crate::sleep_diagnostics::page(request, out)
+    }
+
     fn on_ble_connected(&mut self, connected: bool) {
         TELEMETRY.set_ble_connected(connected);
         #[cfg(feature = "dynamic-cpu-clock")]
@@ -158,6 +163,9 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
         #[cfg(feature = "sleep-diagnostics")]
         crate::sleep_diagnostics::ble_connection_changed(connected);
+        if !connected {
+            crate::notify_wake_opportunity();
+        }
     }
 
     fn allow_write(&self) -> bool {
@@ -220,6 +228,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             t.total_us,
             t.idle_wait_us,
         );
+        crate::notify_wake_opportunity();
     }
 
     fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {

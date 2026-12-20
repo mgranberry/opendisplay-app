@@ -1,47 +1,96 @@
 --- a/src/rtc_cntl/sleep/mod.rs
 +++ b/src/rtc_cntl/sleep/mod.rs
-@@ -355,0 +356 @@
+@@ -354,4 +354,5 @@
+     ) -> LightSleep {
+         if self.sleep(config, SleepKind::Light, true, may_sleep) {
 +            od_event(1);
-@@ -548,0 +550 @@
+             LightSleep::Refused
+         } else {
+@@ -547,4 +548,5 @@
+         // value (that would count the enter/exit time twice). Instead we set an absolute
+         // target of `before + slept`, measured by the always-running LP timer.
 +        let awake_before = crate::time::Instant::now();
-@@ -575,0 +578 @@
+         let before_ticks = crate::time::implem::raw_counter();
+         let before = rtc.time_since_boot_raw();
+@@ -574,4 +576,5 @@
+
+         unsafe { crate::time::implem::update_counter(before_ticks + slept_ticks) };
 +        let awake_since = crate::time::Instant::now();
-@@ -583,0 +587 @@
+         sleep_uart_resume(suspended_uarts);
+
+@@ -582,6 +585,18 @@
+         // and it must not name a wakeup source.
+         // https://github.com/espressif/esp-idf/blob/a45d713b03fd96d8805d1cc116f02a4415b360c7/components/esp_hw_support/sleep_modes.c#L2158
 +        if rejected { od_event(2); }
-@@ -584,0 +589 @@
+         if !config.is_deep_sleep() && !rejected {
 +            od_event(0);
-@@ -585,0 +591,8 @@
+             super::LIGHT_SLEEP_WAKEUP.store(true, portable_atomic::Ordering::Relaxed);
 +            let cause=super::wakeup_cause();
++            od_event(wake_bucket(cause) + 4);
 +            if let Some((previous_wake, bucket)) = critical_section::with(|cs| OD_PREVIOUS_WAKE.borrow(cs).replace(Some((awake_since, wake_bucket(cause))))) {
 +                let elapsed_us = (awake_before - previous_wake).as_micros() as u32;
++                od_event(19 + match elapsed_us { 0..5000 => 0, 5000..20000 => 1, 20000..100000 => 2, _ => 3 });
 +                let total = &OD_COUNTS[bucket];
 +                total.store(total.load(Ordering::Relaxed).wrapping_add(elapsed_us), Ordering::Relaxed);
 +            }
 +            // The LP timer spans hardware sleep and its entry/restore overhead.
 +            OD_LIGHT_SLEEP_US.store(OD_LIGHT_SLEEP_US.load(Ordering::Relaxed).wrapping_add(slept_us as u32), Ordering::Relaxed);
-@@ -600,0 +614 @@
-+        if rejected { od_event(2); }
-@@ -601,0 +616 @@
-+            od_event(0);
-@@ -620,0 +636,7 @@
+         }
+
+@@ -617,4 +632,11 @@
+         false
+     }
++}
++
 +static OD_LIGHT_SLEEP_US: AtomicU32 = AtomicU32::new(0);
 +
 +/// Cumulative time around successful hardware light sleeps, modulo 2^32 microseconds.
 +pub fn od_light_sleep_elapsed_us() -> u32 {
 +    OD_LIGHT_SLEEP_US.load(Ordering::Relaxed)
-+}
+ }
+
+@@ -978,2 +1002,53 @@
+     });
+ }
 +
-@@ -978,0 +1001,21 @@
-+}
-+
-+static OD_COUNTS: [AtomicU32;8] = [const { AtomicU32::new(0) };8];
-+fn od_event(n:usize) {
++// 0..4 entry/refusal/rejection/BLE veto, 4..8 awake us and 8..12 wake
++// counts (timer/BT/GPIO/other), 12..15 PHY/HCI/deadline vetoes, 15..17
++// completed veto tails and their us, 17..19 RTOS lock/short waits,
++// 19..23 duration histogram, 23 predicted late restores.
++static OD_COUNTS: [AtomicU32;24] = [const { AtomicU32::new(0) };24];
++/// Diagnostic event from the single-core idle path.
++pub fn od_event(n:usize) {
 +    let c=&OD_COUNTS[n];
 +    c.store(c.load(Ordering::Relaxed).wrapping_add(1),Ordering::Relaxed);
 +}
 +/// Count accepted sleeps, refusals, hardware rejections and Bluetooth refusals.
-+pub fn od_counts()->[u32;8] { core::array::from_fn(|i|OD_COUNTS[i].load(Ordering::Relaxed)) }
++pub fn od_counts()->[u32;24] { core::array::from_fn(|i|OD_COUNTS[i].load(Ordering::Relaxed)) }
 +
++
++static FIRST_VETO: AtomicU32 = AtomicU32::new(0);
++
++fn now_us() -> u32 {
++    crate::time::Instant::now().duration_since_epoch().as_micros() as u32
++}
++
++/// First expired-deadline veto per controller sleep interval.
++pub fn od_deadline_veto() {
++    od_event(14);
++    if FIRST_VETO.load(Ordering::Relaxed) == 0 {
++        FIRST_VETO.store(now_us().max(1), Ordering::Relaxed);
++    }
++}
++
++/// Measure the observed tail until the controller actually wakes.
++pub fn od_controller_exit() {
++    let start = FIRST_VETO.load(Ordering::Relaxed);
++    FIRST_VETO.store(0, Ordering::Relaxed);
++    if start != 0 {
++        od_event(15);
++        let tail = &OD_COUNTS[16];
++        tail.store(tail.load(Ordering::Relaxed).wrapping_add(now_us().wrapping_sub(start)), Ordering::Relaxed);
++    }
++}
 +static OD_PREVIOUS_WAKE: critical_section::Mutex<core::cell::Cell<Option<(crate::time::Instant, usize)>>> =
 +    critical_section::Mutex::new(core::cell::Cell::new(None));
 +
@@ -53,9 +102,14 @@
 +        bits if bits == enumset::EnumSet::only(WakeupSource::Gpio).as_u32() => 6,
 +        _ => 7,
 +    }
++}
 --- a/src/rtc_cntl/sleep/wakeup.rs
 +++ b/src/rtc_cntl/sleep/wakeup.rs
-@@ -404,0 +405 @@
+@@ -403,5 +403,7 @@
+         let hook = HOOKS.with(|hooks| hooks.entry[source as usize]);
+         if let Some(hook) = hook {
 +            let was_refused=wrapped.refused;
-@@ -405,0 +407 @@
+             hook(&mut wrapped);
 +            if source == WakeupSource::Bt && !was_refused && wrapped.refused { super::od_event(3); }
+         }
+     }

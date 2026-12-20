@@ -1,0 +1,14 @@
+--- a/src/sleep.rs
++++ b/src/sleep.rs
+@@ -175,4 +175,5 @@
+         let sleep = SCHEDULER.with(|scheduler| {
+             if WakeLock::is_active() {
++                esp_hal::rtc_cntl::sleep::od_event(17);
+                 return false;
+             }
+@@ -211,4 +212,5 @@
+
+                 if next_wakeup.saturating_sub(crate::now()) < LIGHT_SLEEP_MIN_US {
++                    esp_hal::rtc_cntl::sleep::od_event(18);
+                     return false;
+                 }

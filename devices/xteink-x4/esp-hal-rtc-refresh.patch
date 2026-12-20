@@ -1,0 +1,134 @@
+--- a/src/clock/mod.rs
++++ b/src/clock/mod.rs
+@@ -206,11 +206,73 @@
+             }
+
+-            let divider = xtal_freq.as_mhz() as u64 * slowclk_cycles as u64;
++            period_q19(xtal_freq.as_mhz(), slowclk_cycles, xtal_cycles)
++        })
++    }
++}
++
++fn period_q19(mhz: u32, slowclk_cycles: u32, xtal_cycles: u32) -> u32 {
++    let divider = mhz as u64 * slowclk_cycles as u64;
+
+             let period_64 =
+                 (((xtal_cycles as u64) << RtcClock::CAL_FRACT) + divider / 2u64 - 1u64) / divider;
+
+-            (period_64 & u32::MAX as u64) as u32
+-        })
++    (period_64 & u32::MAX as u64) as u32
++}
++
++// X4 keeps TIMG0 on XTAL and the RTC on RC_SLOW. Only borrow the idle
++// calibration unit. No clock source changes or waits in a critical section.
++const OD_CYCLES: u16 = 16;
++
++/// A single outstanding measurement spanning the existing ADC work.
++pub struct OdMeasurement {
++    _lock: crate::rtc_cntl::WakeLock,
++    start: crate::time::Instant,
++}
++
++impl OdMeasurement {
++    /// None if the hardware is busy or a different clock is selected.
++    pub fn start() -> Option<Self> {
++        let lock = crate::rtc_cntl::WakeLock::new();
++        let regs = TIMG0::regs();
++        let started = ClockTree::with(|clocks| {
++            let cfg = regs.rtccalicfg().read();
++            if cfg.rtc_cali_start().bit() || cfg.rtc_cali_start_cycling().bit()
++                || clocks::rtc_slow_clk_config(clocks) != Some(RtcSlowClkConfig::RcSlow)
++                || clocks::TimgInstance::Timg0.function_clock_config(clocks) != Some(TimgFunctionClockConfig::XtalClk)
++            {
++                return false;
++            }
++            regs.rtccalicfg2().reset();
++            // 16 cycles at 80 kHz, twice the nominal measurement window.
++            regs.rtccalicfg2().modify(|_,w| unsafe { w.rtc_cali_timeout_thres().bits(8000) });
++            regs.rtccalicfg().modify(|_,w| unsafe {
++                w.rtc_cali_clk_sel().bits(0);
++                w.rtc_cali_max().bits(OD_CYCLES);
++                w.rtc_cali_start().set_bit()
++            });
++            true
++        });
++        started.then(|| Self { _lock: lock, start: crate::time::Instant::now() })
++    }
++
++    /// Return zero on timeout or incomplete conversion. Do not spin.
++    pub fn finish(self) -> (u32, u32) {
++        let regs = TIMG0::regs();
++        let elapsed = self.start.elapsed().as_micros() as u32;
++        let value = if regs.rtccalicfg().read().rtc_cali_rdy().bit()
++            && !regs.rtccalicfg2().read().rtc_cali_timeout().bit() {
++            regs.rtccalicfg1().read().rtc_cali_value().bits()
++        } else { 0 };
++        let period = period_q19(Rate::from_hz(clocks::xtal_clk_frequency()).as_mhz(), OD_CYCLES.into(), value);
++        let old = rtc_slow_cal_period();
++        // Reject stale/invalid hardware results before changing timekeeping.
++        let valid = period.abs_diff(old) <= old / 4 && period != 0;
++        (if valid { period } else { 0 }, elapsed)
++    }
++}
++
++impl Drop for OdMeasurement {
++    fn drop(&mut self) {
++        TIMG0::regs().rtccalicfg().modify(|_,w| w.rtc_cali_start().clear_bit());
+     }
+ }
+@@ -508,4 +570,8 @@
+ #[cfg(soc_has_clock_node_timg_calibration_clock)]
+ pub(crate) fn calibrate_rtc_slow_clock() {
++    apply_slow_clock(None);
++}
++
++pub(crate) fn apply_slow_clock(measurement: Option<u32>) {
+     // Unfortunate device specific mapping.
+     // TODO: fix it by generating cfgs for each mux input?
+@@ -548,5 +614,5 @@
+     // Clock is in order of 30-150kHz.
+     const SLOW_CLK_SRC_CAL_CYCLES: u32 = 16;
+-    let cal_val = RtcClock::calibrate(slow_clk, SLOW_CLK_SRC_CAL_CYCLES);
++    let cal_val = measurement.unwrap_or_else(|| RtcClock::calibrate(slow_clk, SLOW_CLK_SRC_CAL_CYCLES));
+
+     if cal_val == 0 {
+--- a/src/rtc_cntl/sleep/mod.rs
++++ b/src/rtc_cntl/sleep/mod.rs
+@@ -190,4 +190,22 @@
+ pub struct LowPower<'d> {
+     _inner: LPWR<'d>,
++}
++
++pub mod od_trace;
++
++static OD_PERIOD: AtomicU32 = AtomicU32::new(0);
++static OD_GENERATION: AtomicU32 = AtomicU32::new(0);
++
++/// Queue a completed conversion. Never wait for TIMG0 in the idle hook.
++pub fn od_refresh_rtc(period: u32, elapsed: u32) -> u32 {
++    let old = crate::clock::rtc_slow_cal_period();
++    od_trace::calibration(old, period, elapsed);
++    OD_PERIOD.store(period, Ordering::Relaxed);
++    old
++}
++
++/// Number of periods installed.
++pub fn od_rtc_generation() -> u32 {
++    OD_GENERATION.load(Ordering::Relaxed)
+ }
+
+@@ -445,4 +461,13 @@
+         crate::rtc_cntl::regdma::prepare_sleep(kind == SleepKind::Light);
+
++        let measured = OD_PERIOD.load(Ordering::Relaxed);
++        if kind == SleepKind::Light && measured != 0 {
++            OD_PERIOD.store(0, Ordering::Relaxed);
++            let old = crate::clock::rtc_slow_cal_period();
++            crate::clock::apply_slow_clock(Some(measured));
++            timer::rescale_deadline(old);
++            OD_GENERATION.store(OD_GENERATION.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
++        }
++
+         // The slow clock drifts after the calibration at boot, and a deep sleep can be long. The
+         // calibration comes before the entry hooks, because a wakeup source that limits the sleep

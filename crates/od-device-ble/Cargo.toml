@@ -6,6 +6,7 @@ publish = false
 
 [features]
 default = []
+sleep-trace = ["bonding"]
 bonding = ["trouble-host/security"]
 
 [dependencies]
