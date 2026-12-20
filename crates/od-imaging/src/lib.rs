@@ -27,8 +27,9 @@ pub use stream::{
     CompressedStreamProgress,
 };
 pub use update::{
-    diff_scanline_sources, ClippedStripeTarget, DiffResult, DisplayRect, PatchedScanlineSource,
-    RegionScope, ReplayDrawTargetSource, UpdatePlanError, UpdateSourceError,
+    diff_scanline_sources, ClippedStripeTarget, ComposedPatchSource, DiffResult, DisplayRect,
+    PatchOriginSource, PatchedScanlineSource, RegionScope, ReplayDrawTargetSource, SceneBaseline,
+    UpdatePlanError, UpdateSourceError,
 };
 
 #[cfg(test)]

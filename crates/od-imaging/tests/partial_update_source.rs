@@ -4,9 +4,10 @@
 //! and bounded canonical pixel diffs.
 
 use od_imaging::{
-    diff_scanline_sources, ColorScheme, DisplayRect, FrameLayout, Framebuffer,
+    diff_scanline_sources, ColorScheme, DisplayRect, FrameLayout, Framebuffer, PatchOriginSource,
     PatchedScanlineSource, RegionScope, ReplayDrawTargetSource, ScanlinePacker, ScanlinePlan,
-    ScanlineRequest, ScanlineShape, ScanlineSource, UpdatePlanError, UpdateSourceError,
+    ScanlineRequest, ScanlineShape, ScanlineSource, SceneBaseline, UpdatePlanError,
+    UpdateSourceError,
 };
 
 const W: u16 = 24;
@@ -577,4 +578,222 @@ fn diff_on_odd_width_rotated_layout_excludes_padding() {
     );
     assert_eq!(diff.detail_len, 1);
     assert!(!diff.overflowed);
+}
+
+#[test]
+fn patch_origin_source_and_align_horizontal_preserve_edge_pixels() {
+    // Unaligned inner edit (x=3..6) expands to aligned x=0..8; pixels 0..3 and 6..8
+    // must come from prior while patch-local sampling is restricted to 0..3 x 0..2.
+    let edit = DisplayRect {
+        x: 3,
+        y: 1,
+        w: 3,
+        h: 2,
+    };
+    let aligned = edit.align_horizontal(8, W).unwrap();
+    assert_eq!(
+        aligned,
+        DisplayRect {
+            x: 0,
+            y: 1,
+            w: 8,
+            h: 2
+        }
+    );
+
+    let prior = NumericModel::new(0x55, 0x33, 0x0F);
+    let patch_pixels: [[u8; 3]; 2] = [[1, 0, 1], [0, 1, 0]];
+    let mut patch_source = PatchOriginSource::new(edit, |lx, ly| -> Result<u8, ()> {
+        Ok(patch_pixels[usize::from(ly)][usize::from(lx)])
+    });
+
+    // Direct out-of-patch read fails closed with OutOfPatch.
+    let packer = ScanlinePacker::new(W, H, ColorScheme::Mono1Bpp, FrameLayout::default()).unwrap();
+    let plan = packer.plan();
+    let mut scratch = [0u8; 8];
+    let err = patch_source
+        .render_block(
+            &plan,
+            ScanlineRequest {
+                plane: 0,
+                part: 0,
+                first_stream_row: 0,
+                first_packed_column: 0,
+                rows: 1,
+                byte_columns: 1,
+                cells_per_byte: 8,
+                column_major: false,
+            },
+            &mut scratch,
+        )
+        .unwrap_err();
+    assert_eq!(err, UpdateSourceError::OutOfPatch { x: 0, y: 0 });
+
+    // Composed with `with_prior`, unaligned edges come strictly from prior and
+    // `sample_local` is never called outside `edit`.
+    let mut patched = patch_source.with_prior(Some(prior));
+    let mut out = [0u8; 18];
+    let mut p = ScanlinePacker::new(W, H, ColorScheme::Mono1Bpp, FrameLayout::default()).unwrap();
+    let mut pixels = [0u8; 24];
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        cursor += p
+            .write_next(
+                &mut patched,
+                ScanlineShape {
+                    byte_columns: 1,
+                    rows: 1,
+                },
+                &mut pixels,
+                &mut out[cursor..],
+            )
+            .unwrap();
+    }
+
+    // Verify against independent framebuffer oracle.
+    let mut oracle_bytes = [0u8; 18];
+    let mut fb = Framebuffer::new(&mut oracle_bytes, W, H, ColorScheme::Mono1Bpp).unwrap();
+    for y in 0..H {
+        for x in 0..W {
+            let v = if edit.contains(x, y) {
+                patch_pixels[usize::from(y - edit.y)][usize::from(x - edit.x)]
+            } else {
+                prior.pixel(x, y)
+            };
+            fb.set_pixel(x, y, v).unwrap();
+        }
+    }
+    assert_eq!(out, oracle_bytes);
+}
+
+#[test]
+fn dual_plane_bwr_diff_and_packer_preserve_plane_order() {
+    const DW: u16 = 8;
+    const DH: u16 = 2;
+
+    struct DualScene {
+        red_at: Option<(u16, u16)>,
+    }
+    impl ScanlineSource for DualScene {
+        type Error = ();
+        fn render_block(
+            &mut self,
+            plan: &ScanlinePlan,
+            request: ScanlineRequest,
+            pixels: &mut [u8],
+        ) -> Result<(), ()> {
+            for (offset, dst) in pixels[..request.pixel_count()].iter_mut().enumerate() {
+                if let Some((x, y)) = request.source_pixel(plan, offset) {
+                    *dst = if self.red_at == Some((x as u16, y as u16)) {
+                        2 // red in BwrDualPlane (plane 0 = 1, plane 1 = 1)
+                    } else {
+                        0
+                    };
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut packer =
+        ScanlinePacker::new(DW, DH, ColorScheme::BwrDualPlane, FrameLayout::default()).unwrap();
+    let plan = packer.plan();
+    let mut before = DualScene { red_at: None };
+    let mut after = DualScene {
+        red_at: Some((5, 1)),
+    };
+    let mut bp = [0u8; 8];
+    let mut ap = [0u8; 8];
+    let mut hints = [DisplayRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; 2];
+
+    let diff = diff_scanline_sources(
+        &plan,
+        ScanlineShape {
+            byte_columns: 1,
+            rows: 1,
+        },
+        &mut before,
+        &mut after,
+        &mut bp,
+        &mut ap,
+        &mut hints,
+    )
+    .unwrap();
+    assert_eq!(
+        diff.bounds,
+        Some(DisplayRect {
+            x: 5,
+            y: 1,
+            w: 1,
+            h: 1
+        })
+    );
+
+    let mut out = [0u8; 4]; // 2 bytes plane 0 + 2 bytes plane 1
+    let mut pixels = [0u8; 8];
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        cursor += packer
+            .write_next(
+                &mut after,
+                ScanlineShape {
+                    byte_columns: 1,
+                    rows: 1,
+                },
+                &mut pixels,
+                &mut out[cursor..],
+            )
+            .unwrap();
+    }
+    let mut oracle = [0u8; 4];
+    let mut fb = Framebuffer::new(&mut oracle, DW, DH, ColorScheme::BwrDualPlane).unwrap();
+    fb.set_pixel(5, 1, 2).unwrap();
+    assert_eq!(out, oracle);
+}
+
+#[test]
+fn scene_baseline_lifecycle_guards_abort_disjoint_and_external_change() {
+    let mut base = SceneBaseline::confirmed(0x1111, 1, true);
+    assert_eq!(base.etag(), Some(0x1111));
+    assert_eq!(base.revision(), Some(1));
+    assert!(base.has_prior_pixels());
+
+    // Timeout/abort keeps the confirmed revision and ETag stable.
+    base.begin_update();
+    assert!(base.is_in_flight());
+    base.abort_refresh();
+    assert!(!base.is_in_flight());
+    assert_eq!(base.etag(), Some(0x1111));
+    assert_eq!(base.revision(), Some(1));
+    assert!(base.has_prior_pixels());
+
+    // Refresh where outside pixels match advances the whole-scene baseline.
+    base.begin_update();
+    base.commit_refresh(Some(0x2222), 2, true);
+    assert_eq!(base.etag(), Some(0x2222));
+    assert_eq!(base.revision(), Some(2));
+    assert!(base.has_prior_pixels());
+
+    // Partial refresh where outside pixels may differ keeps new ETag only and
+    // clears stale whole-scene pixel knowledge.
+    base.begin_update();
+    base.commit_refresh(Some(0x3333), 3, false);
+    assert_eq!(base.etag(), Some(0x3333));
+    assert_eq!(base.revision(), None);
+    assert!(!base.has_prior_pixels());
+
+    // External modification/reconnect clears everything.
+    base.invalidate();
+    assert_eq!(base, SceneBaseline::empty());
+}
+
+#[test]
+fn od117_type_sizes_stay_compact_and_allocation_free() {
+    assert!(core::mem::size_of::<DisplayRect>() == 8);
+    assert!(core::mem::size_of::<SceneBaseline>() <= 16);
 }

@@ -124,9 +124,227 @@ pub enum UpdatePlanError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateSourceError<NewErr, PriorErr = NewErr> {
     MissingPriorPixels { x: u16, y: u16 },
+    OutOfPatch { x: u16, y: u16 },
     ScratchTooSmall { required: usize, available: usize },
     New(NewErr),
     Prior(PriorErr),
+}
+
+/// Adapts a patch-local pixel provider (`0..origin.w`, `0..origin.h`) to
+/// full-scene display coordinates without ever reading outside `origin`.
+pub struct PatchOriginSource<F> {
+    origin: DisplayRect,
+    sample_local: F,
+}
+
+impl<F> PatchOriginSource<F> {
+    pub const fn new(origin: DisplayRect, sample_local: F) -> Self {
+        Self {
+            origin,
+            sample_local,
+        }
+    }
+
+    pub const fn origin(&self) -> DisplayRect {
+        self.origin
+    }
+
+    /// Composes this patch-local source with an optional `prior` source so
+    /// `sample_local` is never called outside `origin`.
+    pub fn with_prior<P>(self, prior: Option<P>) -> ComposedPatchSource<F, P> {
+        ComposedPatchSource {
+            origin: self.origin,
+            sample_local: self.sample_local,
+            prior,
+        }
+    }
+}
+
+/// Composes a patch-local pixel sampler (`0..origin.w`, `0..origin.h`) with an
+/// optional full-scene `prior` [`ScanlineSource`], calling `sample_local`
+/// strictly for pixels inside `origin`.
+pub struct ComposedPatchSource<F, P> {
+    origin: DisplayRect,
+    sample_local: F,
+    prior: Option<P>,
+}
+
+impl<F, P, E> ScanlineSource for ComposedPatchSource<F, P>
+where
+    F: FnMut(u16, u16) -> Result<u8, E>,
+    P: ScanlineSource,
+{
+    type Error = UpdateSourceError<E, P::Error>;
+
+    fn render_block(
+        &mut self,
+        plan: &ScanlinePlan,
+        request: ScanlineRequest,
+        pixels: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        let count = request.pixel_count().min(pixels.len());
+        let mut need_prior = false;
+        let mut first_missing: Option<(u16, u16)> = None;
+        for offset in 0..count {
+            let Some((x, y)) = request.source_pixel(plan, offset) else {
+                continue;
+            };
+            if !self.origin.contains(x as u16, y as u16) {
+                need_prior = true;
+                if first_missing.is_none() {
+                    first_missing = Some((x as u16, y as u16));
+                }
+            }
+        }
+        if need_prior {
+            let Some(prior) = self.prior.as_mut() else {
+                let (x, y) = first_missing.unwrap_or((0, 0));
+                return Err(UpdateSourceError::MissingPriorPixels { x, y });
+            };
+            prior
+                .render_block(plan, request, &mut pixels[..count])
+                .map_err(UpdateSourceError::Prior)?;
+        }
+        for (offset, dst) in pixels[..count].iter_mut().enumerate() {
+            let Some((x, y)) = request.source_pixel(plan, offset) else {
+                continue;
+            };
+            let x16 = x as u16;
+            let y16 = y as u16;
+            if self.origin.contains(x16, y16) {
+                *dst = (self.sample_local)(x16 - self.origin.x, y16 - self.origin.y)
+                    .map_err(UpdateSourceError::New)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<F, E> ScanlineSource for PatchOriginSource<F>
+where
+    F: FnMut(u16, u16) -> Result<u8, E>,
+{
+    type Error = UpdateSourceError<E, E>;
+
+    fn render_block(
+        &mut self,
+        plan: &ScanlinePlan,
+        request: ScanlineRequest,
+        pixels: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        let count = request.pixel_count().min(pixels.len());
+        for (offset, dst) in pixels[..count].iter_mut().enumerate() {
+            let Some((x, y)) = request.source_pixel(plan, offset) else {
+                continue;
+            };
+            let x16 = x as u16;
+            let y16 = y as u16;
+            if !self.origin.contains(x16, y16) {
+                return Err(UpdateSourceError::OutOfPatch { x: x16, y: y16 });
+            }
+            let local_x = x16 - self.origin.x;
+            let local_y = y16 - self.origin.y;
+            *dst = (self.sample_local)(local_x, local_y).map_err(UpdateSourceError::New)?;
+        }
+        Ok(())
+    }
+}
+
+/// Tracks confirmed scene revision identity separately from prior-pixel
+/// availability so partial refreshes never advance a whole-scene baseline
+/// unless outside-region pixels remain valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SceneBaseline {
+    etag: u32,
+    revision: u32,
+    flags: u8,
+}
+
+const BASELINE_HAS_REVISION: u8 = 1 << 0;
+const BASELINE_HAS_PRIOR_PIXELS: u8 = 1 << 1;
+const BASELINE_IN_FLIGHT: u8 = 1 << 2;
+
+impl SceneBaseline {
+    pub const fn empty() -> Self {
+        Self {
+            etag: 0,
+            revision: 0,
+            flags: 0,
+        }
+    }
+
+    pub const fn confirmed(etag: u32, revision: u32, has_prior_pixels: bool) -> Self {
+        let mut flags = BASELINE_HAS_REVISION;
+        if has_prior_pixels {
+            flags |= BASELINE_HAS_PRIOR_PIXELS;
+        }
+        Self {
+            etag,
+            revision,
+            flags,
+        }
+    }
+
+    pub const fn etag(&self) -> Option<u32> {
+        if self.etag == 0 {
+            None
+        } else {
+            Some(self.etag)
+        }
+    }
+
+    pub const fn revision(&self) -> Option<u32> {
+        if self.flags & BASELINE_HAS_REVISION != 0 {
+            Some(self.revision)
+        } else {
+            None
+        }
+    }
+
+    pub const fn has_prior_pixels(&self) -> bool {
+        self.flags & BASELINE_HAS_PRIOR_PIXELS != 0
+    }
+
+    pub const fn is_in_flight(&self) -> bool {
+        self.flags & BASELINE_IN_FLIGHT != 0
+    }
+
+    /// Marks an update attempt as started without mutating the confirmed baseline.
+    pub fn begin_update(&mut self) {
+        self.flags |= BASELINE_IN_FLIGHT;
+    }
+
+    /// Aborts an in-flight update (e.g., timeout/disconnect), leaving the last
+    /// confirmed revision and ETag intact.
+    pub fn abort_refresh(&mut self) {
+        self.flags &= !BASELINE_IN_FLIGHT;
+    }
+
+    /// Invalidates baseline knowledge after an external modification or reconnect.
+    pub fn invalidate(&mut self) {
+        *self = Self::empty();
+    }
+
+    /// Commits a successful refresh.
+    ///
+    /// A whole-scene baseline (`revision` + `has_prior_pixels`) advances only
+    /// when `outside_matches` is true; otherwise only the new ETag is retained
+    /// and stale whole-scene pixel knowledge is cleared.
+    pub fn commit_refresh(
+        &mut self,
+        new_etag: Option<u32>,
+        new_revision: u32,
+        outside_matches: bool,
+    ) {
+        self.etag = new_etag.unwrap_or(0);
+        if outside_matches {
+            self.revision = new_revision;
+            self.flags = BASELINE_HAS_REVISION | BASELINE_HAS_PRIOR_PIXELS;
+        } else {
+            self.revision = 0;
+            self.flags = 0;
+        }
+    }
 }
 
 /// Exact union of validated display-space rectangles stored in caller memory.
