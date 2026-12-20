@@ -51,6 +51,7 @@ enum _ResizeEdge { left, right, top, bottom, bottomRight }
 class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
   String? _selectedItemId;
   String? _activeItemId;
+  WidgetLayoutItem? _draftItem;
   bool _snapToGrid = true;
   int _gridPresetIndex = 0; // 0 = auto (physical), 1 = 12×8, 2 = 8×5, 3 = 6×4
   String? _lastHapticCellKey;
@@ -76,6 +77,7 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
   }
 
   WidgetLayoutItem? _itemById(String id) {
+    if (_draftItem != null && _draftItem!.id == id) return _draftItem;
     for (final item in widget.board.items) {
       if (item.id == id) return item;
     }
@@ -103,7 +105,10 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
     final finalItem = _snapToGrid
         ? item.snapToGrid(_metrics.gridColumns, _metrics.gridRows)
         : item.normalized();
-    setState(() => _activeItemId = null);
+    setState(() {
+      _activeItemId = null;
+      _draftItem = null;
+    });
     _lastHapticCellKey = null;
     _updateItem(finalItem);
     HapticFeedback.lightImpact();
@@ -127,23 +132,24 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
 
     switch (edge) {
       case _ResizeEdge.right:
-        w = (w + dx).clamp(minW, 1.0 - x);
+        w = (w + dx).clamp(minW, (1.0 - x).clamp(minW, 1.0));
       case _ResizeEdge.bottom:
-        h = (h + dy).clamp(minH, 1.0 - y);
+        h = (h + dy).clamp(minH, (1.0 - y).clamp(minH, 1.0));
       case _ResizeEdge.bottomRight:
-        w = (w + dx).clamp(minW, 1.0 - x);
-        h = (h + dy).clamp(minH, 1.0 - y);
+        w = (w + dx).clamp(minW, (1.0 - x).clamp(minW, 1.0));
+        h = (h + dy).clamp(minH, (1.0 - y).clamp(minH, 1.0));
       case _ResizeEdge.left:
         final right = x + w;
-        x = (x + dx).clamp(0.0, right - minW);
-        w = right - x;
+        x = (x + dx).clamp(0.0, (right - minW).clamp(0.0, 1.0));
+        w = (right - x).clamp(minW, 1.0);
       case _ResizeEdge.top:
         final bottom = y + h;
-        y = (y + dy).clamp(0.0, bottom - minH);
-        h = bottom - y;
+        y = (y + dy).clamp(0.0, (bottom - minH).clamp(0.0, 1.0));
+        h = (bottom - y).clamp(minH, 1.0);
     }
 
     final next = current.copyWith(x: x, y: y, w: w, h: h).normalized();
+    _draftItem = next;
     _maybeTriggerCellHaptic(next);
     _updateItem(next);
   }
@@ -318,6 +324,7 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   setState(() {
                     _selectedItemId = item.id;
                     _activeItemId = item.id;
+                    _draftItem = item;
                   });
                   HapticFeedback.lightImpact();
                 },
@@ -326,12 +333,19 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   final dx = details.delta.dx / cw;
                   final dy = details.delta.dy / ch;
                   final next = current.moveBy(dx, dy, snap: false);
+                  _draftItem = next;
                   _maybeTriggerCellHaptic(next);
                   _updateItem(next);
                 },
                 onPanEnd: (_) {
                   final current = _itemById(item.id) ?? item;
                   _finishGesture(current, resized: false);
+                },
+                onPanCancel: () {
+                  if (_activeItemId == item.id) {
+                    final current = _itemById(item.id) ?? item;
+                    _finishGesture(current, resized: false);
+                  }
                 },
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 130),
@@ -460,6 +474,7 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   setState(() {
                     _selectedItemId = item.id;
                     _activeItemId = item.id;
+                    _draftItem = _itemById(item.id) ?? item;
                   });
                   HapticFeedback.lightImpact();
                 },

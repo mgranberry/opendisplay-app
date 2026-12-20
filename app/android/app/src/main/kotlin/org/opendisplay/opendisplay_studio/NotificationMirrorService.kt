@@ -182,7 +182,10 @@ class NotificationMirrorService : NotificationListenerService() {
             return
         }
         push(encoded.first, encoded.second)
-        if (!MainActivity.isInForeground) {
+        val hasVisual = (encoded.first["hasRemoteView"] == true) ||
+            (encoded.first["hasPicture"] == true)
+        val isKeepalive = sbn.isOngoing && !hasVisual
+        if (!isKeepalive && !MainActivity.isInForeground) {
             val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
                 applicationContext,
                 sbn.packageName,
@@ -255,6 +258,8 @@ class NotificationMirrorService : NotificationListenerService() {
 
         val meta = mapOf(
             "key" to sbn.key,
+            "notificationId" to sbn.id,
+            "channelId" to (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notification.channelId else null),
             "packageName" to sbn.packageName,
             "appLabel" to appLabel,
             "sender" to sender,

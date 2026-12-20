@@ -72,6 +72,9 @@ class MirrorBackgroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat()
+        if (isRunning) {
+            return START_NOT_STICKY
+        }
         if (MainActivity.isInForeground) {
             // Avoid spawning a second FlutterEngine that would overwrite
             // od-bridge's process-global command/progress sinks while the UI is active.
@@ -81,9 +84,6 @@ class MirrorBackgroundService : Service() {
                 "Skipped headless run while app is in foreground",
             )
             shutdownAndStop()
-            return START_NOT_STICKY
-        }
-        if (isRunning) {
             return START_NOT_STICKY
         }
         isRunning = true

@@ -18,59 +18,38 @@ String mirrorContentHash(Uint8List bytes) {
   return '${bytes.length}:${hash.toRadixString(16).padLeft(8, '0')}';
 }
 
-/// Computes a compact perceptual 2-bit grayscale signature (`48×30` = 1440 chars)
-/// from rendered PNG bytes so compression noise, anti-aliasing jitter, and
-/// `sbn.postTime` bumps never trigger redundant e-paper refreshes.
-Future<String> mirrorVisualSignature(Uint8List pngBytes) async {
+/// Computes an exact FNV-1a 32-bit digest over raw decoded RGBA pixel bytes
+/// plus render-context metadata ([tag]).
+///
+/// Unlike compressed PNG hashing, this ignores zlib/metadata differences and
+/// `sbn.postTime` bumps. Unlike a coarse `48×30` thumbnail, this catches
+/// single-digit BG changes (`8 -> 9`), arrow rotations, and thin graph ticks.
+Future<String> mirrorVisualSignature(
+  Uint8List pngBytes, {
+  String tag = '',
+}) async {
   ui.Codec? codec;
   ui.Image? image;
   try {
-    codec = await ui.instantiateImageCodec(
-      pngBytes,
-      targetWidth: 48,
-      targetHeight: 30,
-    );
+    codec = await ui.instantiateImageCodec(pngBytes);
     final frame = await codec.getNextFrame();
     image = frame.image;
     final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-    if (data == null) return mirrorContentHash(pngBytes);
+    if (data == null) return '${mirrorContentHash(pngBytes)}:$tag';
     final rgba = data.buffer.asUint8List();
-    final buf = StringBuffer();
-    for (var i = 0; i + 3 < rgba.length; i += 4) {
-      final luma = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
-      // 2-bit bucket (0..3) ignores minor anti-aliasing/noise while keeping
-      // text, icons, and chart lines sharply distinct.
-      buf.write(luma >> 6);
-    }
-    return 'vsig:$buf';
+    return 'rgba:${image.width}x${image.height}:${mirrorContentHash(rgba)}:$tag';
   } catch (_) {
-    return mirrorContentHash(pngBytes);
+    return '${mirrorContentHash(pngBytes)}:$tag';
   } finally {
     image?.dispose();
     codec?.dispose();
   }
 }
 
-/// Returns true if two visual signatures differ meaningfully (>= [minDiffCells]
-/// quantized cells out of 1440, ~0.35%), filtering out 1-pixel jitter.
-bool mirrorSignaturesDiffer(
-  String? previous,
-  String current, {
-  int minDiffCells = 5,
-}) {
+/// Returns true if two frame signatures differ.
+bool mirrorSignaturesDiffer(String? previous, String current) {
   if (previous == null || previous.isEmpty) return true;
-  if (!previous.startsWith('vsig:') || !current.startsWith('vsig:')) {
-    return previous != current;
-  }
-  if (previous.length != current.length) return true;
-  var diffs = 0;
-  for (var i = 5; i < current.length; i++) {
-    if (previous.codeUnitAt(i) != current.codeUnitAt(i)) {
-      diffs++;
-      if (diffs >= minDiffCells) return true;
-    }
-  }
-  return false;
+  return previous != current;
 }
 
 /// Persisted auto-mirror rule for either an Android notification package
@@ -382,7 +361,7 @@ class MirrorRuleStore extends ChangeNotifier {
     }
   }
 
-  Future<void> load() async {
+  Future<void> _reloadIntoMap() async {
     final raw = await _persistence.loadJson();
     if (_disposed) return;
     _rules.clear();
@@ -403,6 +382,11 @@ class MirrorRuleStore extends ChangeNotifier {
         // Ignore corrupt stored JSON rather than crashing startup.
       }
     }
+  }
+
+  Future<void> load() async {
+    await _reloadIntoMap();
+    if (_disposed) return;
     _loaded = true;
     _safeNotify();
   }
@@ -414,34 +398,47 @@ class MirrorRuleStore extends ChangeNotifier {
     await _persistence.saveJson(encoded);
   }
 
-  Future<void> upsert(MirrorRule rule) async {
+  Future<void> _mutate(void Function() fn) async {
+    if (_loaded) {
+      await _reloadIntoMap();
+      if (_disposed) return;
+    }
+    fn();
+    _safeNotify();
+    await _persist();
+  }
+
+  Future<void> upsert(MirrorRule rule) => _mutate(() {
     _rules[rule.id] = rule;
-    _safeNotify();
-    await _persist();
-  }
+  });
 
-  Future<void> remove(String id) async {
-    if (_rules.remove(id) == null) return;
-    _safeNotify();
-    await _persist();
-  }
+  Future<void> remove(String id) => _mutate(() {
+    _rules.remove(id);
+  });
 
-  Future<void> setEnabled(String id, bool enabled) async {
+  Future<void> setEnabled(String id, bool enabled) => _mutate(() {
     final existing = _rules[id];
     if (existing == null) return;
     _rules[id] = existing.copyWith(enabled: enabled);
-    _safeNotify();
-    await _persist();
-  }
+  });
 
+  /// Records a completed send against the latest persisted state without
+  /// resurrecting a removed rule, re-enabling a disabled rule, or overwriting
+  /// a newer send timestamp.
   Future<void> recordSent(
     String id,
     String targetKey,
     int nowMs, {
     String? contentKey,
-  }) async {
+  }) => _mutate(() {
     final existing = _rules[id];
-    if (existing == null) return;
+    if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
+      return;
+    }
+    final prevTs = existing.lastSentByTargetMs[targetKey];
+    if (prevTs != null && prevTs >= nowMs) {
+      return;
+    }
     final nextMap = Map<String, int>.of(existing.lastSentByTargetMs)
       ..[targetKey] = nowMs;
     final nextContent = Map<String, String>.of(existing.lastContentKeyByTarget);
@@ -455,21 +452,30 @@ class MirrorRuleStore extends ChangeNotifier {
       lastContentKeyByTarget: nextContent,
       pendingTargets: nextPending,
     );
-    _safeNotify();
-    await _persist();
-  }
+  });
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
-  Future<void> markPending(String id, Iterable<String> targetKeys) async {
+  Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate(
+    () {
+      final existing = _rules[id];
+      if (existing == null || !existing.enabled) return;
+      final nextPending = Set<String>.of(existing.pendingTargets)
+        ..addAll(targetKeys.where(existing.targetDeviceKeys.contains));
+      if (nextPending.length == existing.pendingTargets.length) return;
+      _rules[id] = existing.copyWith(pendingTargets: nextPending);
+    },
+  );
+
+  /// Removes [targetKey] from pendingTargets (e.g., when skipped as unchanged).
+  Future<void> clearPending(String id, String targetKey) => _mutate(() {
     final existing = _rules[id];
-    if (existing == null) return;
+    if (existing == null || !existing.pendingTargets.contains(targetKey)) {
+      return;
+    }
     final nextPending = Set<String>.of(existing.pendingTargets)
-      ..addAll(targetKeys.where(existing.targetDeviceKeys.contains));
-    if (nextPending.length == existing.pendingTargets.length) return;
+      ..remove(targetKey);
     _rules[id] = existing.copyWith(pendingTargets: nextPending);
-    _safeNotify();
-    await _persist();
-  }
+  });
 
   @override
   void dispose() {

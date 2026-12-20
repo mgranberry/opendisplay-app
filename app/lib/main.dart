@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'src/android/background_mirror_runner.dart';
+import 'src/android/mirror_dispatcher.dart';
 import 'src/android/mirror_rules.dart';
 import 'src/android/notification_mirror_bridge.dart';
 import 'src/android/quick_send_bridge.dart';
@@ -356,6 +357,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     } else if (state == AppLifecycleState.resumed) {
       _ble.rebindChannels();
       unawaited(_checkPendingQuickSend());
+      unawaited(_mirrorRules.load());
       unawaited(_notificationMirror.refresh());
       unawaited(_widgetMirror.refresh());
       unawaited(_refreshBgMirrorStatus());
@@ -1803,116 +1805,47 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   Future<void> _runDueAutoMirrorRules({bool force = false}) async {
     if (_autoMirrorBusy || _ble.isUploading || !mounted) return;
-    final originalSelected = _ble.selectedTag;
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    var sentAny = 0;
-
     _autoMirrorBusy = true;
     try {
-      for (final rule in _mirrorRules.rules) {
-        if (!rule.enabled || rule.targetDeviceKeys.isEmpty) continue;
-        final targets = force
-            ? rule.targetDeviceKeys
-            : rule.dueTargets(nowMs);
-        if (targets.isEmpty) continue;
-
-        for (final targetKey in targets) {
-          if (!mounted || _ble.isUploading) break;
-          final targetTag = _ble.visibleTags
-              .where((t) => t.deviceKey == targetKey)
-              .firstOrNull;
-          if (targetTag == null) continue;
-
-          _ble.selectTag(targetTag, autoProbe: false);
-          final metrics = _activeDisplayMetrics();
-          Uint8List? png;
-          String? contentKey;
-          if (rule.kind == MirrorRuleKind.notification &&
-              _mocks.mirrorNotificationsEnabled &&
-              _notificationMirror.accessEnabled) {
-            final match = CapturedNotification.selectBestForPackage(
-              _notificationMirror.notifications,
-              rule.sourceId,
-            );
-            if (match == null) continue;
-            NotificationAssets? assets;
-            if (rule.privacyFilter == MirrorPrivacyFilter.full &&
-                (match.hasVisuals || match.hasLargeIcon)) {
-              assets = await _notificationMirror.getAssets(match.key);
+      final dispatcher = MirrorDispatcher(
+        ble: _ble,
+        ruleStore: _mirrorRules,
+        layoutStore: _widgetLayouts,
+        globalPrivacyFilter: _mocks.privacyFilter,
+        notificationsEnabled:
+            _mocks.mirrorNotificationsEnabled &&
+            _notificationMirror.accessEnabled,
+        widgetsEnabled: _mocks.widgetMirrorEnabled,
+        getCapturedNotifications: () async => _notificationMirror.notifications,
+        getNotificationAssets: _notificationMirror.getAssets,
+        captureWidgetSnapshot: _widgetMirror.captureSnapshot,
+      );
+      final report = await dispatcher.dispatchDue(
+        force: force,
+        trigger: force ? 'manual_mirror_now' : 'auto_mirror',
+        shouldContinue: () => mounted,
+      );
+      final nextDelay = report.nextPendingDelayMs;
+      if (nextDelay != null && mounted) {
+        _coalesceTimer?.cancel();
+        _coalesceTimer = Timer(
+          Duration(milliseconds: nextDelay + 150),
+          () {
+            _coalesceTimer = null;
+            if (mounted) {
+              unawaited(_runDueAutoMirrorRules());
             }
-            png = await renderNotificationCardPng(
-              match,
-              width: metrics.panelWidth,
-              height: metrics.panelHeight,
-              privacyFilter: rule.privacyFilter,
-              assets: assets,
-            );
-            // Hash rendered pixels instead of sbn.postTime so identical ongoing
-            // refreshes never flash the display.
-            contentKey = await mirrorVisualSignature(png);
-            if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
-              continue;
-            }
-          } else if (rule.kind == MirrorRuleKind.widget &&
-              _mocks.widgetMirrorEnabled) {
-            final appWidgetId = int.tryParse(rule.sourceId);
-            if (appWidgetId == null) continue;
-            png = await _widgetMirror.captureSnapshot(
-              appWidgetId: appWidgetId,
-              width: metrics.panelWidth,
-              height: metrics.panelHeight,
-              targetDensity: metrics.effectiveDensity,
-            );
-          } else if (rule.kind == MirrorRuleKind.layout) {
-            final board = _widgetLayouts.boardForId(rule.sourceId) ??
-                _widgetLayouts.defaultBoard;
-            png = await _renderLayoutPng(
-              board,
-              width: metrics.panelWidth,
-              height: metrics.panelHeight,
-            );
-          }
-          if (png == null || png.isEmpty || !mounted || _ble.isUploading) {
-            continue;
-          }
-          contentKey ??= await mirrorVisualSignature(png);
-          if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
-            continue;
-          }
-          await _intake.setAutoContrast(rule.autoContrast);
-          await _intake.setAlgorithm(rule.algorithm);
-          await _intake.loadInMemoryImage(png, id: 'auto-${rule.id}-$nowMs');
-          final sentOk = await _sendToSelectedTag(
-            trigger: force ? 'manual_mirror_now' : 'auto_mirror',
-            refreshModeOverride:
-                rule.lastSentByTargetMs[targetKey] == null
-                ? 'full'
-                : rule.refreshMode,
-            fitModeOverride: 'contain',
-            contrastOverride: 1.0,
-          );
-          if (sentOk) {
-            await _mirrorRules.recordSent(
-              rule.id,
-              targetKey,
-              DateTime.now().millisecondsSinceEpoch,
-              contentKey: contentKey,
-            );
-            sentAny++;
-          }
-        }
+          },
+        );
       }
       if (force && mounted) {
         _showSnack(
-          sentAny > 0
-              ? 'Sent $sentAny mirror update(s)'
+          report.sent > 0
+              ? 'Sent ${report.sent} mirror update(s)'
               : 'No matching content to send',
         );
       }
     } finally {
-      if (originalSelected != null && mounted && !_ble.isUploading) {
-        _ble.selectTag(originalSelected, autoProbe: false);
-      }
       _autoMirrorBusy = false;
     }
   }

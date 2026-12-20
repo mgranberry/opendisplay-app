@@ -213,13 +213,43 @@ void main() {
     expect(mirrorContentHash(a), isNot(mirrorContentHash(c)));
   });
 
-  test('mirrorSignaturesDiffer ignores minor jitter and detects real changes', () {
-    final base = 'vsig:${'0' * 1440}';
-    final tinyJitter = 'vsig:111${'0' * 1437}';
-    final realChange = 'vsig:${'3' * 12}${'0' * 1428}';
-    expect(mirrorSignaturesDiffer(null, base), isTrue);
-    expect(mirrorSignaturesDiffer(base, base), isFalse);
-    expect(mirrorSignaturesDiffer(base, tinyJitter), isFalse);
-    expect(mirrorSignaturesDiffer(base, realChange), isTrue);
+  test('mirrorSignaturesDiffer detects distinct signatures', () {
+    const a = 'rgba:800x480:1000:aaaa0000:0_floyd_full_false';
+    const b = 'rgba:800x480:1000:aaaa0001:0_floyd_full_false';
+    expect(mirrorSignaturesDiffer(null, a), isTrue);
+    expect(mirrorSignaturesDiffer(a, a), isFalse);
+    expect(mirrorSignaturesDiffer(a, b), isTrue);
+  });
+
+  test('stale MirrorRuleStore recordSent never re-enables a disabled rule', () async {
+    final persistence = _InMemoryRulePersistence();
+    final uiStore = MirrorRuleStore(persistence: persistence);
+    final bgStore = MirrorRuleStore(persistence: persistence);
+    await uiStore.load();
+
+    final rule = MirrorRule(
+      id: MirrorRule.notificationId('com.dexcom.g7'),
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom G7',
+      targetDeviceKeys: const ['TAG-A', 'TAG-B'],
+      enabled: true,
+    );
+    await uiStore.upsert(rule);
+    await bgStore.load();
+
+    // UI disables rule while background still holds stale enabled copy.
+    await uiStore.setEnabled(rule.id, false);
+    await bgStore.recordSent(rule.id, 'TAG-A', 1000, contentKey: 'v1');
+
+    final reloaded = MirrorRuleStore(persistence: persistence);
+    await reloaded.load();
+    final finalRule = reloaded.ruleForId(rule.id)!;
+    expect(finalRule.enabled, isFalse);
+    expect(finalRule.lastSentByTargetMs['TAG-A'], 1000);
+
+    uiStore.dispose();
+    bgStore.dispose();
+    reloaded.dispose();
   });
 }

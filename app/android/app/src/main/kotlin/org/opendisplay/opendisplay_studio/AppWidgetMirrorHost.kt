@@ -245,7 +245,13 @@ class AppWidgetMirrorHost(context: Context) {
 
         // Measure in phone-density pixels corresponding to (widthDp, heightDp)
         // and scale the Canvas onto the exact target (widthPx, heightPx) bitmap.
-        val renderScale = effectiveDensity / phoneDensity
+        // Clamp effectiveDensity upward if the requested measurement would exceed
+        // maxMeasure so the rendered view always fills 100% of the bitmap without
+        // leaving white margins.
+        val maxMeasure = (MAX_SNAPSHOT_DIM * 2).toFloat()
+        val rawScale = effectiveDensity / phoneDensity
+        val minScaleForCap = maxOf(widthPx / maxMeasure, heightPx / maxMeasure)
+        val renderScale = maxOf(rawScale, minScaleForCap)
         val measureW = (widthPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
         val measureH = (heightPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
         val widthSpec = View.MeasureSpec.makeMeasureSpec(measureW, View.MeasureSpec.EXACTLY)
@@ -256,7 +262,7 @@ class AppWidgetMirrorHost(context: Context) {
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.WHITE)
-        canvas.scale(renderScale, renderScale)
+        canvas.scale(widthPx.toFloat() / measureW.toFloat(), heightPx.toFloat() / measureH.toFloat())
         hostView.draw(canvas)
         return bitmap
     }

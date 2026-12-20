@@ -65,6 +65,21 @@ void main() {
     expect(px.top, 96);
     expect(px.width, 400);
     expect(px.height, 192);
+
+    // Regression: floating-point edge at (1,1) with min size must never throw.
+    final edgeItem = const WidgetLayoutItem(
+      id: 'edge',
+      kind: LayoutItemKind.widget,
+      sourceId: '8',
+      label: 'Edge',
+      x: 1.0,
+      y: 1.0,
+      w: WidgetLayoutItem.minWidth,
+      h: WidgetLayoutItem.minHeight,
+    ).normalized();
+    final edgeResized = edgeItem.resizeBy(0.1, 0.1);
+    expect(edgeResized.w, greaterThanOrEqualTo(WidgetLayoutItem.minWidth));
+    expect(edgeResized.h, greaterThanOrEqualTo(WidgetLayoutItem.minHeight));
   });
 
   test('WidgetLayoutBoard z-order and WidgetLayoutStore persistence', () async {

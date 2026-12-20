@@ -190,14 +190,16 @@ class WidgetLayoutItem {
   }
 
   WidgetLayoutItem moveBy(double dx, double dy, {bool snap = false}) {
-    final nx = _snap(x + dx, snap).clamp(0.0, 1.0 - w);
-    final ny = _snap(y + dy, snap).clamp(0.0, 1.0 - h);
+    final maxX = (1.0 - w).clamp(0.0, 1.0);
+    final maxY = (1.0 - h).clamp(0.0, 1.0);
+    final nx = _snap(x + dx, snap).clamp(0.0, maxX);
+    final ny = _snap(y + dy, snap).clamp(0.0, maxY);
     return copyWith(x: nx, y: ny);
   }
 
   WidgetLayoutItem resizeBy(double dw, double dh, {bool snap = false}) {
-    final maxW = 1.0 - x;
-    final maxH = 1.0 - y;
+    final maxW = (1.0 - x).clamp(minWidth, 1.0);
+    final maxH = (1.0 - y).clamp(minHeight, 1.0);
     final nw = _snap(w + dw, snap).clamp(minWidth, maxW);
     final nh = _snap(h + dh, snap).clamp(minHeight, maxH);
     return copyWith(w: nw, h: nh);

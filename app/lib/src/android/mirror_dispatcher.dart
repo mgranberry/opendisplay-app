@@ -1,0 +1,361 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../ble/universal_ble_adapter.dart';
+import '../mock/studio_mocks.dart';
+import 'mirror_rules.dart';
+import 'notification_mirror_bridge.dart';
+import 'widget_layout_composer.dart';
+
+/// Result of one [MirrorDispatcher.dispatchDue] pass.
+@immutable
+class MirrorDispatchReport {
+  const MirrorDispatchReport({
+    required this.sent,
+    required this.failed,
+    required this.skipped,
+    this.nextPendingDelayMs,
+  });
+
+  final int sent;
+  final int failed;
+  final int skipped;
+
+  /// Soonest remaining cooldown across any enabled rule target that was not
+  /// yet due (or still has pending work), so callers always reschedule it.
+  final int? nextPendingDelayMs;
+
+  String get status => (failed > 0 && sent == 0) ? 'error' : 'ok';
+  String get summary => 'sent=$sent failed=$failed skipped=$skipped';
+}
+
+/// Returns the more restrictive of [a] and [b] (`icon` > `sender` > `full`).
+MirrorPrivacyFilter mostRestrictivePrivacy(
+  MirrorPrivacyFilter a,
+  MirrorPrivacyFilter b,
+) {
+  int rank(MirrorPrivacyFilter f) => switch (f) {
+    MirrorPrivacyFilter.icon => 2,
+    MirrorPrivacyFilter.sender => 1,
+    MirrorPrivacyFilter.full => 0,
+  };
+  return rank(a) >= rank(b) ? a : b;
+}
+
+/// Single Source of Truth (SSOT) for rendering, content-gating, debouncing,
+/// and uploading auto-mirror rules to one or more e-paper tags.
+///
+/// Used identically by both:
+/// - Foreground `MainActivity` (auto-timer, push updates, and `Run Now`)
+/// - Headless `MirrorBackgroundService` (`backgroundMirrorEntrypoint()`)
+///
+/// Never mutates Studio's interactive image intake state.
+class MirrorDispatcher {
+  MirrorDispatcher({
+    required this.ble,
+    required this.ruleStore,
+    required this.layoutStore,
+    required this.getCapturedNotifications,
+    required this.getNotificationAssets,
+    required this.captureWidgetSnapshot,
+    this.globalPrivacyFilter = MirrorPrivacyFilter.full,
+    this.notificationsEnabled = true,
+    this.widgetsEnabled = true,
+  });
+
+  final BleBridgeController ble;
+  final MirrorRuleStore ruleStore;
+  final WidgetLayoutStore layoutStore;
+  final Future<List<CapturedNotification>> Function() getCapturedNotifications;
+  final Future<NotificationAssets?> Function(String key) getNotificationAssets;
+  final Future<Uint8List?> Function({
+    required int appWidgetId,
+    required int width,
+    required int height,
+    required double scaleFactor,
+    required double targetDensity,
+  })
+  captureWidgetSnapshot;
+  final MirrorPrivacyFilter globalPrivacyFilter;
+  final bool notificationsEnabled;
+  final bool widgetsEnabled;
+
+  /// Dispatches all due (or all enabled when [force] is true) rules across
+  /// every configured target tag, using identical render/upload parameters in
+  /// foreground and background.
+  Future<MirrorDispatchReport> dispatchDue({
+    bool force = false,
+    String trigger = 'auto_mirror',
+    bool Function()? shouldContinue,
+  }) async {
+    final originalSelected = ble.selectedTag;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    var sent = 0;
+    var failed = 0;
+    var skipped = 0;
+
+    try {
+      final duePairs = <({MirrorRule rule, String targetKey})>[];
+      for (final rule in ruleStore.rules) {
+        if (!rule.enabled || rule.targetDeviceKeys.isEmpty) continue;
+        final targets = force ? rule.targetDeviceKeys : rule.dueTargets(nowMs);
+        for (final targetKey in targets) {
+          duePairs.add((rule: rule, targetKey: targetKey));
+        }
+      }
+
+      if (duePairs.isEmpty) {
+        return MirrorDispatchReport(
+          sent: 0,
+          failed: 0,
+          skipped: 0,
+          nextPendingDelayMs: _computeSoonestPendingDelay(
+            DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
+      }
+
+      final capturedNotifs = notificationsEnabled
+          ? await getCapturedNotifications()
+          : const <CapturedNotification>[];
+
+      for (final pair in duePairs) {
+        if (shouldContinue != null && !shouldContinue()) break;
+        if (ble.isUploading) break;
+
+        final rule = pair.rule;
+        final targetKey = pair.targetKey;
+        try {
+          final targetTag = ble.visibleTags
+              .where((t) => t.deviceKey == targetKey)
+              .firstOrNull;
+          if (targetTag == null) {
+            skipped++;
+            continue;
+          }
+
+          // Check latest persisted rule state right before rendering/sending.
+          final liveRule = ruleStore.ruleForId(rule.id);
+          if (liveRule == null ||
+              !liveRule.enabled ||
+              !liveRule.targetDeviceKeys.contains(targetKey)) {
+            skipped++;
+            continue;
+          }
+
+          final cfg = ble.cachedConfigFor(targetKey);
+          final width = (cfg != null && cfg.panelWidth > 0)
+              ? cfg.panelWidth
+              : 800;
+          final height = (cfg != null && cfg.panelHeight > 0)
+              ? cfg.panelHeight
+              : 480;
+          final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
+          final metrics = DisplayMetricsSpec(
+            panelWidth: width,
+            panelHeight: height,
+            activeWidthMm: cfg?.activeWidthMm ?? 0,
+            activeHeightMm: cfg?.activeHeightMm ?? 0,
+            screenDiagonalTenthsInch: cfg?.screenDiagonalTenthsInch ?? 0,
+          );
+          final effectivePrivacy = mostRestrictivePrivacy(
+            globalPrivacyFilter,
+            liveRule.privacyFilter,
+          );
+
+          Uint8List? png;
+
+          if (liveRule.kind == MirrorRuleKind.notification &&
+              notificationsEnabled) {
+            final match = CapturedNotification.selectBestForPackage(
+              capturedNotifs,
+              liveRule.sourceId,
+            );
+            if (match == null) {
+              skipped++;
+              await ruleStore.clearPending(liveRule.id, targetKey);
+              continue;
+            }
+            NotificationAssets? assets;
+            if (effectivePrivacy == MirrorPrivacyFilter.full &&
+                (match.hasVisuals || match.hasLargeIcon)) {
+              assets = await getNotificationAssets(match.key);
+            }
+            png = await renderNotificationCardPng(
+              match,
+              width: width,
+              height: height,
+              privacyFilter: effectivePrivacy,
+              assets: assets,
+            );
+          } else if (liveRule.kind == MirrorRuleKind.widget && widgetsEnabled) {
+            final appWidgetId = int.tryParse(liveRule.sourceId);
+            if (appWidgetId == null) {
+              skipped++;
+              await ruleStore.clearPending(liveRule.id, targetKey);
+              continue;
+            }
+            png = await captureWidgetSnapshot(
+              appWidgetId: appWidgetId,
+              width: width,
+              height: height,
+              scaleFactor: 1.0,
+              targetDensity: metrics.effectiveDensity,
+            );
+          } else if (liveRule.kind == MirrorRuleKind.layout && widgetsEnabled) {
+            final board = layoutStore.boardForId(liveRule.sourceId);
+            if (board == null || board.items.isEmpty) {
+              // Never fall back to another board if the configured one is missing.
+              skipped++;
+              await ruleStore.clearPending(liveRule.id, targetKey);
+              continue;
+            }
+            final itemPngs = <String, Uint8List>{};
+            for (final item in board.items) {
+              final rect = item.pixelRect(width, height);
+              if (item.kind == LayoutItemKind.widget) {
+                final wid = int.tryParse(item.sourceId);
+                if (wid == null) continue;
+                final snap = await captureWidgetSnapshot(
+                  appWidgetId: wid,
+                  width: rect.width,
+                  height: rect.height,
+                  scaleFactor: item.scaleFactor,
+                  targetDensity: metrics.effectiveDensity,
+                );
+                if (snap != null && snap.isNotEmpty) {
+                  itemPngs[item.id] = snap;
+                }
+              } else if (notificationsEnabled) {
+                final match = CapturedNotification.selectBestForPackage(
+                  capturedNotifs,
+                  item.sourceId,
+                );
+                if (match == null) continue;
+                final itemPrivacy = mostRestrictivePrivacy(
+                  globalPrivacyFilter,
+                  item.privacyFilter,
+                );
+                NotificationAssets? assets;
+                if (itemPrivacy == MirrorPrivacyFilter.full &&
+                    (match.hasVisuals || match.hasLargeIcon)) {
+                  assets = await getNotificationAssets(match.key);
+                }
+                itemPngs[item.id] = await renderNotificationCardPng(
+                  match,
+                  width: rect.width,
+                  height: rect.height,
+                  privacyFilter: itemPrivacy,
+                  assets: assets,
+                );
+              }
+            }
+            if (itemPngs.isEmpty) {
+              skipped++;
+              await ruleStore.clearPending(liveRule.id, targetKey);
+              continue;
+            }
+            png = await composeLayoutPng(
+              board,
+              width: width,
+              height: height,
+              itemPngs: itemPngs,
+            );
+          }
+
+          if (png == null || png.isEmpty) {
+            skipped++;
+            await ruleStore.clearPending(liveRule.id, targetKey);
+            continue;
+          }
+
+          final effectiveRefreshMode =
+              liveRule.lastSentByTargetMs[targetKey] == null
+              ? 'full'
+              : liveRule.refreshMode;
+          final renderTag =
+              '${colorSchemeWire}_${liveRule.algorithm}_${effectivePrivacy.name}_${liveRule.autoContrast}';
+          final contentKey = await mirrorVisualSignature(png, tag: renderTag);
+          if (!force && !liveRule.hasNewContentFor(targetKey, contentKey)) {
+            debugPrint(
+              '[mirror] rule=${liveRule.id} target=$targetKey skipped: unchanged',
+            );
+            await ruleStore.clearPending(liveRule.id, targetKey);
+            skipped++;
+            continue;
+          }
+
+          // Re-verify policy and cancellation immediately before transmission.
+          if (shouldContinue != null && !shouldContinue()) break;
+          if (ble.isUploading) break;
+          ble.selectTag(targetTag, autoProbe: false);
+
+          final matchingMode = cfg?.driveModes
+              .where((m) => m.supported && m.name == effectiveRefreshMode)
+              .firstOrNull;
+
+          final report = await ble.sendTestPattern(
+            refreshMode: effectiveRefreshMode,
+            algorithm: liveRule.algorithm,
+            colorSchemeWire: colorSchemeWire,
+            driveMode: matchingMode?.modeIndex,
+            encodedImage: png,
+            rotationDeg: 0,
+            fitMode: 'contain',
+            contrast: 1.0,
+            autoContrast: liveRule.autoContrast,
+            trigger: trigger,
+          );
+          final ok =
+              report != null &&
+              report.outcome == 'completed' &&
+              report.deviceKey == targetKey;
+          debugPrint(
+            '[mirror] rule=${liveRule.id} target=$targetKey mode=$effectiveRefreshMode '
+            'trigger=$trigger outcome=${report?.outcome ?? "null"}',
+          );
+          if (ok) {
+            sent++;
+            await ruleStore.recordSent(
+              liveRule.id,
+              targetKey,
+              DateTime.now().millisecondsSinceEpoch,
+              contentKey: contentKey,
+            );
+          } else {
+            failed++;
+          }
+        } catch (err) {
+          failed++;
+          debugPrint(
+            '[mirror] rule=${rule.id} target=$targetKey error=$err',
+          );
+        }
+      }
+
+      return MirrorDispatchReport(
+        sent: sent,
+        failed: failed,
+        skipped: skipped,
+        nextPendingDelayMs: _computeSoonestPendingDelay(
+          DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    } finally {
+      if (originalSelected != null && !ble.isUploading) {
+        ble.selectTag(originalSelected, autoProbe: false);
+      }
+    }
+  }
+
+  int? _computeSoonestPendingDelay(int nowMs) {
+    int? soonest;
+    for (final rule in ruleStore.rules) {
+      final rem = rule.nextPendingDelayMs(nowMs);
+      if (rem == null) continue;
+      if (soonest == null || rem < soonest) soonest = rem;
+    }
+    return soonest;
+  }
+}
