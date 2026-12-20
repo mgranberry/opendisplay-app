@@ -192,6 +192,86 @@ impl Estimator {
     }
 }
 
+/// Default refresh cadence for an installed RC calibration (25 s, well inside
+/// the 32 s `observe_at` continuity window).
+pub const CALIBRATED_GUARD_REFRESH_US: u64 = 25_000_000;
+/// Hard safety expiry for an installed RC calibration (35 s), providing 10 s of
+/// overlap across refresh + sleep installation so normal refreshes never drop to
+/// the 7% (70 ms) stock fallback while a genuinely stalled refresh still fails safe.
+pub const CALIBRATED_GUARD_HARD_EXPIRY_US: u64 = 35_000_000;
+/// Retry interval when a staged calibration has not yet been installed by a sleep entry.
+pub const CALIBRATED_GUARD_RETRY_US: u64 = 2_000_000;
+
+/// Tracks installed vs. staged RC_SLOW calibrations so overlapping refreshes
+/// keep the short calibrated BLE wake guard active without a 70 ms fallback gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CalibratedGuardState {
+    installed_at_us: Option<u64>,
+    pending_requested_us: Option<u64>,
+    pending_generation: Option<u32>,
+    idle_enabled: bool,
+}
+
+impl CalibratedGuardState {
+    pub const fn new() -> Self {
+        Self {
+            installed_at_us: None,
+            pending_requested_us: None,
+            pending_generation: None,
+            idle_enabled: false,
+        }
+    }
+
+    /// Record that a new RC calibration has been measured and staged for installation
+    /// on the next light sleep. Preserves any currently valid `installed_at_us` so the
+    /// short guard stays active while the new period waits to be installed.
+    pub fn record_staged(&mut self, now_us: u64, current_generation: u32) {
+        self.pending_requested_us = Some(now_us);
+        self.pending_generation = Some(current_generation);
+    }
+
+    /// Synchronize against the current installed generation and idle state.
+    /// Returns `Some(remaining_us)` while an installed calibration is within
+    /// [`CALIBRATED_GUARD_HARD_EXPIRY_US`], or `None` when the caller must fall
+    /// back to the stock 7% guard.
+    pub fn sync(&mut self, now_us: u64, current_generation: u32, idle_guard: bool) -> Option<u64> {
+        if !idle_guard {
+            *self = Self::new();
+            return None;
+        }
+        self.idle_enabled = true;
+        if self
+            .pending_generation
+            .is_some_and(|pending_gen| pending_gen != current_generation)
+        {
+            self.installed_at_us = self.pending_requested_us;
+            self.pending_generation = None;
+            self.pending_requested_us = None;
+        }
+        let installed_at = self.installed_at_us?;
+        let elapsed = now_us.saturating_sub(installed_at);
+        if elapsed >= CALIBRATED_GUARD_HARD_EXPIRY_US {
+            self.installed_at_us = None;
+            return None;
+        }
+        Some(CALIBRATED_GUARD_HARD_EXPIRY_US - elapsed)
+    }
+
+    /// Whether a fresh RC calibration should be measured on this wake.
+    pub fn is_measurement_due(&self, now_us: u64) -> bool {
+        if !self.idle_enabled {
+            return false;
+        }
+        if let Some(req) = self.pending_requested_us {
+            return now_us.saturating_sub(req) >= CALIBRATED_GUARD_RETRY_US;
+        }
+        match self.installed_at_us {
+            Some(inst) => now_us.saturating_sub(inst) >= CALIBRATED_GUARD_REFRESH_US,
+            None => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +374,44 @@ mod tests {
             assert!(values[0][0] <= values[0][1] && values[1][0] <= values[1][1]);
             assert!(values[0][0] <= values[1][0] && values[0][1] <= values[1][1]);
         }
+    }
+
+    #[test]
+    fn calibrated_guard_refresh_overlaps_without_fallback_and_expires_on_stall() {
+        let mut g = CalibratedGuardState::new();
+        // Not idle: never due, no short guard.
+        assert_eq!(g.sync(0, 10, false), None);
+        assert!(!g.is_measurement_due(0));
+
+        // First idle sync: no installed calibration yet, immediately due.
+        assert_eq!(g.sync(1_000_000, 10, true), None);
+        assert!(g.is_measurement_due(1_000_000));
+
+        // Stage first calibration: still None until generation advances on next sleep.
+        g.record_staged(1_000_000, 10);
+        assert_eq!(g.sync(1_000_000, 10, true), None);
+        assert!(!g.is_measurement_due(1_500_000));
+
+        // Sleep installs generation 11 -> short guard activates with full 35 s window.
+        let rem = g.sync(2_000_000, 11, true).expect("guard active");
+        assert_eq!(rem, CALIBRATED_GUARD_HARD_EXPIRY_US - 1_000_000);
+        assert!(!g.is_measurement_due(25_999_999));
+
+        // At 25 s since installed_at (26 s): measurement is due, stage new period while
+        // generation is still 11 -> short guard MUST stay active (10 s overlap, no 70 ms spike!).
+        assert!(g.is_measurement_due(26_000_000));
+        g.record_staged(26_000_000, 11);
+        let overlap_rem = g
+            .sync(26_000_000, 11, true)
+            .expect("guard must remain active during staged refresh");
+        assert_eq!(overlap_rem, 10_000_000);
+
+        // Next sleep installs generation 12 -> promotes installed_at to 26 s.
+        let promoted_rem = g.sync(27_000_000, 12, true).expect("promoted guard");
+        assert_eq!(promoted_rem, CALIBRATED_GUARD_HARD_EXPIRY_US - 1_000_000);
+
+        // If refreshes stall past 35 s since installed_at (26 + 35 = 61 s), fail safe to None.
+        assert_eq!(g.sync(61_000_000, 12, true), None);
+        assert!(g.is_measurement_due(61_000_000));
     }
 }

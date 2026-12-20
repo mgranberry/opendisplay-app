@@ -253,18 +253,13 @@ struct Trial {
 }
 
 #[cfg(feature = "calibrated-guard")]
-#[derive(Default)]
-struct Guard {
-    requested: Option<Instant>,
-    generation: u32,
-    calibrated: bool,
-    due: bool,
-}
+type Guard = od_device::rtc_margin::CalibratedGuardState;
 
 #[cfg(feature = "calibrated-guard")]
 impl Reporter {
     pub fn measurement_due(&self) -> bool {
-        self.guard.due && esp_hal::clock::cpu_clock().as_mhz() == 80
+        self.guard.is_measurement_due(Instant::now().as_micros())
+            && esp_hal::clock::cpu_clock().as_mhz() == 80
     }
 
     pub fn begin_measurement(&self) -> Option<esp_hal::clock::OdMeasurement> {
@@ -279,10 +274,10 @@ impl Reporter {
 
     pub fn finish_measurement(&mut self, conversion: esp_hal::clock::OdMeasurement) {
         let (period, elapsed) = conversion.finish();
-        self.guard.generation = esp_hal::rtc_cntl::sleep::od_rtc_generation();
-        self.guard.requested = Some(Instant::now());
-        self.guard.due = false;
-        self.guard.calibrated = false;
+        self.guard.record_staged(
+            Instant::now().as_micros(),
+            esp_hal::rtc_cntl::sleep::od_rtc_generation(),
+        );
         let _old = esp_hal::rtc_cntl::sleep::od_refresh_rtc(period, elapsed);
         #[cfg(feature = "margin-shadow")]
         self.shadow.observe_at(
@@ -313,32 +308,21 @@ impl Reporter {
         let idle_guard = idle && matches!(self.trial.minute, 4 | 5);
         #[cfg(not(feature = "sleep-trial"))]
         let idle_guard = idle;
-        let guard = &mut self.guard;
-        if !idle_guard {
-            *guard = Guard::default();
-        } else {
-            guard.calibrated = esp_hal::rtc_cntl::sleep::od_rtc_generation() != guard.generation
-                && guard.requested.is_some();
-            guard.due = guard
-                .requested
-                .is_none_or(|at| at.elapsed().as_secs() >= if guard.calibrated { 30 } else { 2 });
-            guard.calibrated &= !guard.due;
-        }
+        let remaining = self.guard.sync(
+            Instant::now().as_micros(),
+            esp_hal::rtc_cntl::sleep::od_rtc_generation(),
+            idle_guard,
+        );
         #[cfg(feature = "fast-guard")]
         let allowance = self.shadow.estimate().fast_ppm;
         #[cfg(not(feature = "fast-guard"))]
         let allowance = Some(10_000);
-        let setting = guard
-            .requested
-            .filter(|_| idle_guard && guard.calibrated)
-            .zip(allowance)
-            .map(|(at, ppm)| {
-                let remaining = 30_000_000u64.saturating_sub(at.elapsed().as_micros());
-                (
-                    ppm,
-                    esp_hal::time::Instant::now() + esp_hal::time::Duration::from_micros(remaining),
-                )
-            });
+        let setting = remaining.zip(allowance).map(|(rem_us, ppm)| {
+            (
+                ppm,
+                esp_hal::time::Instant::now() + esp_hal::time::Duration::from_micros(rem_us),
+            )
+        });
         esp_radio::ble::set_rc_margin(setting);
         #[cfg(feature = "sleep-trial")]
         if idle {
