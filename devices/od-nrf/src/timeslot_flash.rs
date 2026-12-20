@@ -82,9 +82,16 @@ struct State {
     inner: Mutex<IrqFreeRawMutex, RefCell<InnerState>>,
 }
 
+/// Driver-owned write staging buffer so `FlashOp::Write` never stores a raw
+/// pointer to caller-owned memory inside global `STATE` (remains sound even if
+/// the caller calls `core::mem::forget` on the `write()` future).
+/// 512 B (128 words × 41 us ≈ 5.2 ms) fits comfortably inside one 7.5 ms slot.
+const WRITE_STAGE_LEN: usize = 512;
+
 struct InnerState {
     taken: bool,
     operation: FlashOp,
+    write_buf: [u8; WRITE_STAGE_LEN],
     slot_duration_us: u32,
     waker: WakerRegistration,
     result: Option<Result<(), TimeslotFlashError>>,
@@ -92,9 +99,8 @@ struct InnerState {
     return_param: raw::mpsl_timeslot_signal_return_param_t,
 }
 
-// SAFETY: `InnerState` is only accessed through `IrqFreeRawMutex` (`PRIMASK`),
-// and the raw pointers inside `FlashOp::Write` remain valid for the duration
-// of the `do_op()` future (which closes the MPSL session on drop).
+// SAFETY: `InnerState` is only accessed through `IrqFreeRawMutex` (`PRIMASK`)
+// and owns its `write_buf` outright; it holds no pointers into caller memory.
 unsafe impl Send for InnerState {}
 unsafe impl Sync for InnerState {}
 
@@ -106,8 +112,8 @@ enum FlashOp {
         to: u32,
     },
     Write {
-        dest: *mut u32,
-        src: *const u32,
+        dest_addr: u32,
+        buf_offset: usize,
         words: u32,
     },
 }
@@ -158,6 +164,7 @@ impl State {
             inner: Mutex::new(RefCell::new(InnerState {
                 taken: false,
                 operation: FlashOp::None,
+                write_buf: [0u8; WRITE_STAGE_LEN],
                 slot_duration_us: 0,
                 waker: WakerRegistration::new(),
                 result: None,
@@ -231,7 +238,12 @@ impl FlashOp {
         }
     }
 
-    fn perform<F: Fn() -> u32>(&mut self, get_time: F, slot_duration_us: u32) -> ControlFlow<()> {
+    fn perform<F: Fn() -> u32>(
+        &mut self,
+        write_buf: &[u8; WRITE_STAGE_LEN],
+        get_time: F,
+        slot_duration_us: u32,
+    ) -> ControlFlow<()> {
         match self {
             Self::Erase {
                 elapsed,
@@ -243,17 +255,28 @@ impl FlashOp {
                 }
                 Self::erase(get_time, slot_duration_us, elapsed, address, *to)
             }
-            Self::Write { dest, src, words } => {
+            Self::Write {
+                dest_addr,
+                buf_offset,
+                words,
+            } => {
                 let p = pac::NVMC;
                 let mut i = 0usize;
                 if *words > 0 {
                     p.config().write(|w| w.set_wen(Wen::Wen));
                     while !p.ready().read().ready() {}
                     loop {
-                        // SAFETY: caller validated 4-byte aligned flash bounds and live `src`.
+                        let byte_off = *buf_offset + i * WORD_SIZE;
+                        let word = u32::from_ne_bytes([
+                            write_buf[byte_off],
+                            write_buf[byte_off + 1],
+                            write_buf[byte_off + 2],
+                            write_buf[byte_off + 3],
+                        ]);
+                        let target = (*dest_addr + (i * WORD_SIZE) as u32) as *mut u32;
+                        // SAFETY: caller validated non-zero 4-byte-aligned flash bounds.
                         unsafe {
-                            let w = core::ptr::read_unaligned(src.add(i));
-                            core::ptr::write_volatile(dest.add(i), w);
+                            core::ptr::write_volatile(target, word);
                         }
                         while !p.ready().read().ready() {}
                         i += 1;
@@ -265,12 +288,9 @@ impl FlashOp {
                     }
                 }
 
-                // SAFETY: `i <= *words`, staying within the original caller slice and flash range.
-                unsafe {
-                    *src = src.add(i);
-                    *dest = dest.add(i);
-                    *words -= i as u32;
-                }
+                *buf_offset += i * WORD_SIZE;
+                *dest_addr += (i * WORD_SIZE) as u32;
+                *words -= i as u32;
 
                 if *words == 0 {
                     ControlFlow::Break(())
@@ -299,13 +319,21 @@ unsafe extern "C" fn timeslot_session_callback(
             // so the `PRIMASK` critical section is held for < 1 us rather than 7.5 ms.
             // `SIGNAL_START` executes at P0, so neither thread mode nor `SWI0_EGU0`
             // can preempt while `op.perform()` runs.
-            let (mut op, slot_duration_us) = STATE.with_inner(|state| {
+            let (mut op, slot_duration_us, write_buf_ptr) = STATE.with_inner(|state| {
                 (
                     core::mem::replace(&mut state.operation, FlashOp::None),
                     state.slot_duration_us,
+                    core::ptr::addr_of!(state.write_buf),
                 )
             });
-            let flow = op.perform(get_timeslot_time_us, slot_duration_us);
+            // SAFETY: `write_buf` lives in static `STATE` and is only overwritten
+            // when `state.operation` is `FlashOp::None`, which cannot happen until
+            // `SIGNAL_START` (at P0) completes and either finishes or re-arms `op`.
+            let flow = op.perform(
+                unsafe { &*write_buf_ptr },
+                get_timeslot_time_us,
+                slot_duration_us,
+            );
             // Always restore read mode before handing control back to MPSL/BLE radio.
             flash_enable_read();
             STATE.with_inner(|state| {
@@ -378,14 +406,21 @@ impl<'d> TimeslotFlash<'d> {
     }
 
     /// Reads directly from internal flash (does not require a timeslot).
+    /// Rejects address zero to avoid constructing a slice from a null pointer.
     pub fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), TimeslotFlashError> {
         let end = (offset as usize)
             .checked_add(bytes.len())
             .ok_or(TimeslotFlashError::OutOfBounds)?;
-        if offset as usize >= FLASH_SIZE || end > FLASH_SIZE {
+        if end > FLASH_SIZE {
             return Err(TimeslotFlashError::OutOfBounds);
         }
-        // SAFETY: `offset..end` is validated within internal flash `0..FLASH_SIZE`.
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if offset == 0 {
+            return Err(TimeslotFlashError::OutOfBounds);
+        }
+        // SAFETY: `offset..end` is non-zero, non-empty, and within `0..FLASH_SIZE`.
         let flash_data = unsafe { slice::from_raw_parts(offset as *const u8, bytes.len()) };
         bytes.copy_from_slice(flash_data);
         Ok(())
@@ -395,6 +430,7 @@ impl<'d> TimeslotFlash<'d> {
         &mut self,
         slot_duration_us: u32,
         op: FlashOp,
+        stage_bytes: Option<&[u8]>,
     ) -> Result<(), TimeslotFlashError> {
         poll_fn(|cx| {
             STATE.with_inner(|state| {
@@ -419,6 +455,9 @@ impl<'d> TimeslotFlash<'d> {
         });
 
         let request = STATE.with_inner(|state| {
+            if let Some(chunk) = stage_bytes {
+                state.write_buf[..chunk.len()].copy_from_slice(chunk);
+            }
             state.result = None;
             state.operation = op;
             state.slot_duration_us = slot_duration_us;
@@ -452,13 +491,19 @@ impl<'d> TimeslotFlash<'d> {
         Ok(())
     }
 
-    /// Erases a page-aligned range of internal flash inside MPSL timeslots.
+    /// Erases a page-aligned non-zero range of internal flash inside MPSL timeslots.
     pub async fn erase(&mut self, from: u32, to: u32) -> Result<(), TimeslotFlashError> {
         if to < from || to as usize > FLASH_SIZE {
             return Err(TimeslotFlashError::OutOfBounds);
         }
         if from as usize % PAGE_SIZE != 0 || to as usize % PAGE_SIZE != 0 {
             return Err(TimeslotFlashError::Unaligned);
+        }
+        if from == to {
+            return Ok(());
+        }
+        if from == 0 {
+            return Err(TimeslotFlashError::OutOfBounds);
         }
         self.do_op(
             TIMESLOT_LENGTH_ERASE_US,
@@ -467,11 +512,13 @@ impl<'d> TimeslotFlash<'d> {
                 elapsed: 0,
                 to,
             },
+            None,
         )
         .await
     }
 
-    /// Writes a 4-byte-aligned slice to internal flash inside MPSL timeslots.
+    /// Writes a 4-byte-aligned slice to non-zero internal flash inside MPSL timeslots,
+    /// staging each chunk in driver-owned memory so forgetting the future cannot dangle.
     pub async fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), TimeslotFlashError> {
         let end = (offset as usize)
             .checked_add(data.len())
@@ -482,11 +529,28 @@ impl<'d> TimeslotFlash<'d> {
         if offset as usize % FLASH_WRITE_SIZE != 0 || data.len() % FLASH_WRITE_SIZE != 0 {
             return Err(TimeslotFlashError::Unaligned);
         }
-        let src = data.as_ptr() as *const u32;
-        let dest = offset as *mut u32;
-        let words = (data.len() / WORD_SIZE) as u32;
-        self.do_op(TIMESLOT_LENGTH_WRITE_US, FlashOp::Write { dest, src, words })
-            .await
+        if data.is_empty() {
+            return Ok(());
+        }
+        if offset == 0 {
+            return Err(TimeslotFlashError::OutOfBounds);
+        }
+        let mut cur_offset = offset;
+        for chunk in data.chunks(WRITE_STAGE_LEN) {
+            let words = (chunk.len() / WORD_SIZE) as u32;
+            self.do_op(
+                TIMESLOT_LENGTH_WRITE_US,
+                FlashOp::Write {
+                    dest_addr: cur_offset,
+                    buf_offset: 0,
+                    words,
+                },
+                Some(chunk),
+            )
+            .await?;
+            cur_offset += chunk.len() as u32;
+        }
+        Ok(())
     }
 }
 
