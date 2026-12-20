@@ -254,6 +254,10 @@ void main() {
       activeHeightMm: 56,
       screenDiagonalTenthsInch: 43,
     );
+    expect(en04.gridColumns, 12);
+    expect(en04.gridRows, 8);
+    expect(x4.gridColumns, 7);
+    expect(x4.gridRows, 5);
     expect(en04.gridColumns, greaterThan(x4.gridColumns));
     expect(en04.gridRows, greaterThan(x4.gridRows));
     expect(x4.effectiveDensity, greaterThan(en04.effectiveDensity));

@@ -52,14 +52,28 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
   String? _selectedItemId;
   String? _activeItemId;
   bool _snapToGrid = true;
+  int _gridPresetIndex = 0; // 0 = auto (physical), 1 = 12×8, 2 = 8×5, 3 = 6×4
   String? _lastHapticCellKey;
 
-  DisplayMetricsSpec get _metrics =>
-      widget.metrics ??
-      DisplayMetricsSpec(
-        panelWidth: widget.panelWidth,
-        panelHeight: widget.panelHeight,
-      );
+  static const _gridPresets = <(String label, int? cols, int? rows)>[
+    ('Auto', null, null),
+    ('12×8', 12, 8),
+    ('8×5', 8, 5),
+    ('6×4', 6, 4),
+  ];
+
+  DisplayMetricsSpec get _metrics {
+    final base = widget.metrics ??
+        DisplayMetricsSpec(
+          panelWidth: widget.panelWidth,
+          panelHeight: widget.panelHeight,
+        );
+    final preset = _gridPresets[_gridPresetIndex];
+    if (preset.$2 != null && preset.$3 != null) {
+      return base.withGrid(preset.$2!, preset.$3!);
+    }
+    return base;
+  }
 
   WidgetLayoutItem? _itemById(String id) {
     for (final item in widget.board.items) {
@@ -736,6 +750,21 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                     ],
                   ),
                 ),
+                ActionChip(
+                  label: Text(
+                    '${m.gridColumns}×${m.gridRows}',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    setState(() {
+                      _gridPresetIndex =
+                          (_gridPresetIndex + 1) % _gridPresets.length;
+                    });
+                    HapticFeedback.selectionClick();
+                  },
+                ),
+                const SizedBox(width: 4),
                 FilterChip(
                   label: const Text('Snap', style: TextStyle(fontSize: 11)),
                   selected: _snapToGrid,

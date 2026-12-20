@@ -44,21 +44,38 @@ class DisplayMetricsSpec {
     return (ppi / 120.0).clamp(1.05, 1.85);
   }
 
-  /// Launcher grid column count derived from physical width (~27 mm/cell).
+  /// Launcher grid column count derived from physical width (~13 mm/cell,
+  /// refined by pixel resolution so crisp 800×480 panels never collapse to 3×2).
   int get gridColumns {
     if (activeWidthMm > 0) {
-      return (activeWidthMm / 27.0).round().clamp(3, 8);
+      final byMm = (activeWidthMm / 13.5).round();
+      final byPx = (panelWidth / 64.0).round();
+      return (byMm < byPx ? byMm : byPx).clamp(4, 12);
     }
-    return panelWidth >= 600 ? 6 : 4;
+    return (panelWidth / 68.0).round().clamp(4, 12);
   }
 
-  /// Launcher grid row count derived from physical height (~25 mm/cell).
+  /// Launcher grid row count derived from physical height (~12 mm/cell,
+  /// refined by pixel resolution).
   int get gridRows {
     if (activeHeightMm > 0) {
-      return (activeHeightMm / 25.0).round().clamp(2, 6);
+      final byMm = (activeHeightMm / 12.2).round();
+      final byPx = (panelHeight / 60.0).round();
+      return (byMm < byPx ? byMm : byPx).clamp(3, 8);
     }
-    return panelHeight >= 400 ? 4 : 2;
+    return (panelHeight / 64.0).round().clamp(3, 8);
   }
+
+  /// Returns true when the physical display dimensions are populated.
+  DisplayMetricsSpec withGrid(int cols, int rows) => _FixedGridMetricsSpec(
+    panelWidth: panelWidth,
+    panelHeight: panelHeight,
+    activeWidthMm: activeWidthMm,
+    activeHeightMm: activeHeightMm,
+    screenDiagonalTenthsInch: screenDiagonalTenthsInch,
+    fixedCols: cols,
+    fixedRows: rows,
+  );
 
   String get diagonalLabel {
     if (screenDiagonalTenthsInch > 0) {
@@ -75,6 +92,27 @@ class DisplayMetricsSpec {
     if (hasPhysicalSize) parts.add('${ppi.round()} PPI');
     return parts.join(' · ');
   }
+}
+
+class _FixedGridMetricsSpec extends DisplayMetricsSpec {
+  const _FixedGridMetricsSpec({
+    required super.panelWidth,
+    required super.panelHeight,
+    super.activeWidthMm,
+    super.activeHeightMm,
+    super.screenDiagonalTenthsInch,
+    required this.fixedCols,
+    required this.fixedRows,
+  });
+
+  final int fixedCols;
+  final int fixedRows;
+
+  @override
+  int get gridColumns => fixedCols.clamp(3, 16);
+
+  @override
+  int get gridRows => fixedRows.clamp(2, 12);
 }
 
 /// Normalized rectangle on a target e-paper display canvas representing either
@@ -94,8 +132,8 @@ class WidgetLayoutItem {
     this.scaleFactor = 1.0,
   });
 
-  static const double minWidth = 0.16;
-  static const double minHeight = 0.16;
+  static const double minWidth = 0.08;
+  static const double minHeight = 0.08;
   static const double gridStep = 0.05;
 
   final String id;
