@@ -1245,6 +1245,7 @@ dependencies = [
  "embassy-sync",
  "embassy-time",
  "embedded-storage",
+ "embedded-storage-async",
  "nrf-mpsl",
  "nrf-sdc",
  "od-device",

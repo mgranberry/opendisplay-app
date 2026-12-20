@@ -20,6 +20,7 @@ embassy-nrf = { version = "0.11", default-features = false }
 embassy-sync = "0.8"
 embassy-time = "0.5"
 embedded-storage = "0.3"
+embedded-storage-async = "0.4"
 nrf-mpsl = { version = "=0.4.0", default-features = false }
 nrf-sdc = { version = "=0.4.0", default-features = false, features = ["peripheral"] }
 od-device = { path = "../../crates/od-device", features = ["epd"] }

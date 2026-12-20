@@ -431,7 +431,9 @@ async fn main(spawner: Spawner) {
     Timer::after_millis(20).await;
 
     static SHARED_FLASH: StaticCell<SharedFlash> = StaticCell::new();
-    let shared_flash = SHARED_FLASH.init(SharedFlash::new(mpsl::Flash::take(mpsl, p.NVMC)));
+    let shared_flash = SHARED_FLASH.init(SharedFlash::new(
+        od_nrf::timeslot_flash::TimeslotFlash::take(mpsl, p.NVMC),
+    ));
     spawner.spawn(ota::erase_worker(shared_flash).unwrap());
     let flash_region = NrfFlashRegion::new(
         shared_flash,

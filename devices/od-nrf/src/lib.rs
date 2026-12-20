@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod hfclk;
+pub mod timeslot_flash;
 
 pub mod power {
     use embassy_nrf::config::{Config, DcdcConfig};
@@ -424,13 +425,13 @@ pub mod power {
 }
 
 pub mod storage {
+    use crate::timeslot_flash::TimeslotFlash;
     use embassy_nrf::nvmc::FLASH_SIZE;
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
     use embassy_sync::mutex::Mutex;
-    use nrf_mpsl::Flash;
     use od_device::storage::{AsyncNorFlashRegion, SECTOR_SIZE, STORE_SECTORS};
 
-    /// `od_device::storage::AsyncNorFlashRegion` backed by `nrf_mpsl::Flash`.
+    /// `od_device::storage::AsyncNorFlashRegion` backed by [`TimeslotFlash`].
     ///
     /// Executes erases and writes inside MPSL radio timeslots so active BLE connections
     /// remain serviced, and handles 4-byte NVMC alignment with erased-bit padding for
@@ -440,9 +441,9 @@ pub mod storage {
         base_offset: u32,
     }
 
-    /// The one `nrf_mpsl::Flash` (it can only be taken once) shared by config storage and the
+    /// The one [`TimeslotFlash`] (it can only be taken once) shared by config storage and the
     /// OTA staging writer. Everything runs on one executor thread, so no critical section needed.
-    pub type SharedFlash = Mutex<NoopRawMutex, Flash<'static>>;
+    pub type SharedFlash = Mutex<NoopRawMutex, TimeslotFlash<'static>>;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum NrfFlashError {
