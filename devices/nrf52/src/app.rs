@@ -62,7 +62,14 @@ impl<'d> NrfConfigPersistence<'d> {
             Ok(outcome) => {
                 if !matches!(outcome.recovery, BootRecovery::None) {
                     defmt::warn!(
-                        "config boot recovery gen={} unconfirmed={}",
+                        "config boot recovery={:?} gen={} unconfirmed={}",
+                        defmt::Debug2Format(&outcome.recovery),
+                        outcome.generation,
+                        outcome.unconfirmed_boots
+                    );
+                    crate::usb_println!(
+                        "config boot recovery={:?} gen={} unconfirmed={}",
+                        outcome.recovery,
                         outcome.generation,
                         outcome.unconfirmed_boots
                     );
@@ -96,8 +103,12 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        // A failed slot scan leaves no safe choice of inactive sector.
-        if !self.config_loaded || blob.len() > MAX_PERSISTED_CONFIG_LEN {
+        // A failed slot scan leaves no safe choice of inactive sector; reject unapplicable
+        // display configs before erasing the inactive slot.
+        if !self.config_loaded
+            || blob.len() > MAX_PERSISTED_CONFIG_LEN
+            || od_device::DisplayProfile::validate_for_commit(blob).is_none()
+        {
             return Err(ConfigCommitError);
         }
         self.store
@@ -140,26 +151,31 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     async fn mark_healthy(&mut self) {
-        if !self.config_loaded || !self.allow_write() {
-            return;
-        }
-        if self
-            .store
-            .mark_boot_healthy_async(&mut self.flash)
-            .await
-            .is_err()
-        {
-            defmt::warn!("mark_boot_healthy_async failed");
-        }
+        // nRF52 uses MPSL radio-timeslot flash, so boot-health clearing is deferred to
+        // `confirm_advertising_healthy()` after BLE advertising survives its stable window.
     }
 
     async fn confirm_advertising_healthy(&mut self) -> bool {
-        let Some(ota_flash) = self.ota_flash else {
-            return true;
-        };
-        let outcome = crate::ota::mark_ota_booted(ota_flash).await;
-        crate::usb_println!("ble: advertising confirmed, ota={outcome:?}");
-        outcome.is_settled()
+        let mut settled = true;
+        if self.config_loaded {
+            if !self.allow_write() {
+                settled = false;
+            } else if self
+                .store
+                .mark_boot_healthy_async(&mut self.flash)
+                .await
+                .is_err()
+            {
+                defmt::warn!("mark_boot_healthy_async failed");
+                settled = false;
+            }
+        }
+        if let Some(ota_flash) = self.ota_flash {
+            let outcome = crate::ota::mark_ota_booted(ota_flash).await;
+            crate::usb_println!("ble: advertising confirmed, ota={outcome:?}");
+            settled &= outcome.is_settled();
+        }
+        settled
     }
 
     fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {

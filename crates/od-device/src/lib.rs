@@ -160,6 +160,14 @@ impl DisplayProfile {
             display,
         })
     }
+
+    /// Strict validation gate for `CMD_CONFIG_WRITE` commits (`OD-97`):
+    /// requires valid outer FlexTLV framing/CRC (`FlexEnvelope::parse_validated`) AND
+    /// a usable display geometry/color scheme (`Self::from_blob`).
+    pub fn validate_for_commit(blob: &[u8]) -> Option<Self> {
+        od_proto::config::FlexEnvelope::parse_validated(blob).ok()?;
+        Self::from_blob(blob)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3588,6 +3596,56 @@ mod tests {
         assert!(ota_sink.finished);
         assert!(ota_sink.flushes >= 2);
         assert_eq!(&ota_sink.flash[..image2.len()], &image2[..]);
+    }
+
+    #[test]
+    fn display_profile_validate_for_commit_rejects_invalid_and_unapplicable_configs() {
+        use od_proto::config::FlexBuilder;
+        use od_proto::generated::tlv_schema::{DisplayConfig, SystemConfig};
+
+        let build_blob = |with_display: bool, width: u16, height: u16, scheme: u8| {
+            let mut out = [0u8; 256];
+            let len = {
+                let mut b = FlexBuilder::new(&mut out).unwrap();
+                let mut sys = SystemConfig::zeroed();
+                sys.set_ic_type(wire::OD_IC_TYPE_ESP32C3 as u16);
+                b.push(&sys).unwrap();
+                if with_display {
+                    let mut disp = DisplayConfig::zeroed();
+                    disp.set_pixel_width(width);
+                    disp.set_pixel_height(height);
+                    disp.set_color_scheme(scheme);
+                    b.push(&disp).unwrap();
+                }
+                b.finish().unwrap().len()
+            };
+            (out, len)
+        };
+
+        // Valid config with Mono display passes.
+        let (valid, valid_len) = build_blob(true, 800, 480, wire::ColorScheme::Mono as u8);
+        let profile = DisplayProfile::validate_for_commit(&valid[..valid_len]).unwrap();
+        assert_eq!(profile.display.width, 800);
+        assert_eq!(profile.display.height, 480);
+
+        // Corrupt FlexTLV CRC is rejected.
+        let mut corrupt = valid;
+        corrupt[valid_len - 1] ^= 0x01;
+        assert!(DisplayProfile::validate_for_commit(&corrupt[..valid_len]).is_none());
+
+        // Valid FlexTLV missing DisplayConfig is rejected.
+        let (no_disp, no_disp_len) = build_blob(false, 0, 0, 0);
+        assert!(DisplayProfile::validate_for_commit(&no_disp[..no_disp_len]).is_none());
+
+        // Zero width or height is rejected.
+        let (zero_w, zero_w_len) = build_blob(true, 0, 480, wire::ColorScheme::Mono as u8);
+        assert!(DisplayProfile::validate_for_commit(&zero_w[..zero_w_len]).is_none());
+        let (zero_h, zero_h_len) = build_blob(true, 800, 0, wire::ColorScheme::Mono as u8);
+        assert!(DisplayProfile::validate_for_commit(&zero_h[..zero_h_len]).is_none());
+
+        // Unsupported color scheme is rejected.
+        let (bad_scheme, bad_scheme_len) = build_blob(true, 800, 480, 0x7F);
+        assert!(DisplayProfile::validate_for_commit(&bad_scheme[..bad_scheme_len]).is_none());
     }
 }
 

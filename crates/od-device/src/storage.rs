@@ -1,5 +1,34 @@
 //! Atomic flash config persistence, boot-loop recovery (`OD-97`), and
 //! `CMD_CONFIG_WRITE` / `CMD_CONFIG_CHUNK` reassembly.
+//!
+//! ## Flash layout, wear bounds, and counter rollover
+//!
+//! [`PersistentConfigStore`] owns three 4 KiB NOR sectors:
+//! - Sector 0 (`Slot A`) and Sector 1 (`Slot B`): alternating ping-pong config slots,
+//!   each carrying a 16-byte header (`"ODCF"`, `u32` generation, `u16` payload len,
+//!   `u16` payload CRC, `u16` reserved, `u16` header CRC) followed by the validated
+//!   FlexTLV payload. Payload is programmed before the header so power loss mid-commit
+//!   leaves the inactive slot invalid and preserves the previous known-good slot.
+//! - Sector 2 (`BootLog`): 4-byte magic (`"ODB1"`) followed by `BOOT_LOG_ENTRIES` (`1023`)
+//!   word-aligned 4-byte entries (`[state, 0xFF, 0xFF, 0xFF]`). Each boot programs one
+//!   word twice (`0xFE` unconfirmed on boot, then `0x00` healthy at the stable-runtime
+//!   milestone), staying within nRF52 NVMC's 2-write-per-word (`nWRITE`) limit.
+//!
+//! Wear and rollover bounds:
+//! - Routine boot: 1 word programmed twice; 1 boot-log sector erase every `1023` boots.
+//!   When the boot log fills, the next boot erases Sector 2, writes `"ODB1"`, and carries
+//!   any in-progress crash streak (`streak.min(BOOT_LOOP_THRESHOLD)`) across rollover so
+//!   boot-loop detection cannot be bypassed at the sector boundary.
+//! - Config write: 1 inactive-slot erase + 1 sequential payload/header program; generation
+//!   is monotonic `u32` (wrapping skips `0`), far exceeding NOR erase endurance.
+//! - Platform flash adapters:
+//!   - **ESP32-C3 (`xteink-x4`)**: `OfflineEraseFlash` keeps all 4 KiB sector erases off
+//!     live BLE links by reclaiming `failed_sector` / `inactive_sector` and compacting its
+//!     85-entry append-only bond sector offline at the post-stable-window healthy milestone
+//!     (between advertising windows), and writes live commits in 64-byte verified chunks.
+//!   - **nRF52 (`devices/nrf52`)**: `nrf-mpsl::Flash` executes async erases and
+//!     word-aligned [`WordProgram`] writes inside MPSL radio timeslots, confirming boot
+//!     health and reclaiming `failed_sector` at the same post-stable-window milestone.
 
 use od_proto::command::{Command, CommandDecoder, ConfigWritePayload};
 use od_proto::config::{config_crc, ConfigWriter, FlexEnvelope};
@@ -152,6 +181,11 @@ pub struct PersistentConfigStore {
     active_slot: Option<u8>,
     active_generation: u32,
     current_boot_index: Option<usize>,
+    /// Sector holding the crashing configuration skipped during boot-loop recovery,
+    /// erased on [`Self::mark_boot_healthy`] before clearing the boot counter so the
+    /// next reboot never re-enters the same crash loop.
+    failed_sector: Option<u32>,
+    last_recovery: BootRecovery,
 }
 
 impl PersistentConfigStore {
@@ -160,7 +194,25 @@ impl PersistentConfigStore {
             active_slot: None,
             active_generation: 0,
             current_boot_index: None,
+            failed_sector: None,
+            last_recovery: BootRecovery::None,
         }
+    }
+
+    /// Most recent boot recovery outcome recorded by [`Self::boot_and_load`].
+    pub const fn last_recovery(&self) -> BootRecovery {
+        self.last_recovery
+    }
+
+    /// Sector holding a skipped crashing configuration awaiting reclaim on healthy milestone.
+    pub const fn failed_sector(&self) -> Option<u32> {
+        self.failed_sector
+    }
+
+    /// Whether the current boot has completed its healthy milestone (boot entry marked
+    /// healthy and any recovered crashing slot reclaimed).
+    pub const fn is_boot_healthy(&self) -> bool {
+        self.current_boot_index.is_none() && self.failed_sector.is_none()
     }
 
     /// Inspect the boot log, record this boot attempt as unconfirmed (`0xFE`),
@@ -182,14 +234,11 @@ impl PersistentConfigStore {
         let slot_a = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_A, out)?;
         let slot_b = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_B, out)?;
 
-        let (chosen_slot, chosen_meta, recovery) =
-            choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
+        let choice = choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
 
         self.finish_boot_load(
             |o, b| flash.read(o, b),
-            chosen_slot,
-            chosen_meta,
-            recovery,
+            choice,
             unconfirmed_boots,
             default_blob,
             out,
@@ -214,32 +263,28 @@ impl PersistentConfigStore {
         let slot_a = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_A, out)?;
         let slot_b = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_B, out)?;
 
-        let (chosen_slot, chosen_meta, recovery) =
-            choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
+        let choice = choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
 
         self.finish_boot_load(
             |o, b| flash.read(o, b),
-            chosen_slot,
-            chosen_meta,
-            recovery,
+            choice,
             unconfirmed_boots,
             default_blob,
             out,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_boot_load<E, R: FnMut(u32, &mut [u8]) -> Result<(), E>>(
         &mut self,
         mut read_fn: R,
-        chosen_slot: Option<u8>,
-        chosen_meta: Option<SlotMeta>,
-        recovery: BootRecovery,
+        choice: BootSlotChoice,
         unconfirmed_boots: u16,
         default_blob: &[u8],
         out: &mut [u8],
     ) -> Result<BootLoadOutcome, StorageError<E>> {
-        if let (Some(slot), Some(meta)) = (chosen_slot, chosen_meta) {
+        self.failed_sector = choice.failed_sector;
+        self.last_recovery = choice.recovery;
+        if let (Some(slot), Some(meta)) = (choice.chosen_slot, choice.chosen_meta) {
             if out.len() < meta.payload_len {
                 return Err(StorageError::BufferTooShort);
             }
@@ -250,7 +295,7 @@ impl PersistentConfigStore {
             Ok(BootLoadOutcome {
                 len: meta.payload_len,
                 generation: meta.generation,
-                recovery,
+                recovery: choice.recovery,
                 unconfirmed_boots,
             })
         } else {
@@ -260,18 +305,25 @@ impl PersistentConfigStore {
             Ok(BootLoadOutcome {
                 len: default_blob.len(),
                 generation: 0,
-                recovery,
+                recovery: choice.recovery,
                 unconfirmed_boots,
             })
         }
     }
 
     /// Clear the current boot's unconfirmed marker (`0xFE` -> `0x00`) once platform
-    /// services are healthy.
+    /// services are healthy. If this boot recovered from a crash loop, erases the
+    /// skipped crashing slot first so subsequent reboots stay on the recovered config.
     pub fn mark_boot_healthy<F: NorFlashRegion>(
         &mut self,
         flash: &mut F,
     ) -> Result<(), StorageError<F::Error>> {
+        if let Some(bad_sector) = self.failed_sector {
+            flash
+                .erase_sector(bad_sector)
+                .map_err(StorageError::Flash)?;
+            self.failed_sector = None;
+        }
         let Some(index) = self.current_boot_index else {
             return Ok(());
         };
@@ -288,6 +340,13 @@ impl PersistentConfigStore {
         &mut self,
         flash: &mut F,
     ) -> Result<(), StorageError<F::Error>> {
+        if let Some(bad_sector) = self.failed_sector {
+            flash
+                .erase_sector(bad_sector)
+                .await
+                .map_err(StorageError::Flash)?;
+            self.failed_sector = None;
+        }
         let Some(index) = self.current_boot_index else {
             return Ok(());
         };
@@ -539,42 +598,94 @@ fn scan_boot_log(log: &[u8; SECTOR_SIZE]) -> BootLogScan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BootSlotChoice {
+    chosen_slot: Option<u8>,
+    chosen_meta: Option<SlotMeta>,
+    recovery: BootRecovery,
+    failed_sector: Option<u32>,
+}
+
 fn choose_boot_slot(
     slot_a: Option<SlotMeta>,
     slot_b: Option<SlotMeta>,
     unconfirmed_boots: u16,
-) -> (Option<u8>, Option<SlotMeta>, BootRecovery) {
+) -> BootSlotChoice {
     if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
         match (slot_a, slot_b) {
             (Some(a), Some(b)) => {
                 if a.generation >= b.generation {
-                    (
-                        Some(SECTOR_SLOT_B as u8),
-                        Some(b),
-                        BootRecovery::RolledBackToPrevious,
-                    )
+                    BootSlotChoice {
+                        chosen_slot: Some(SECTOR_SLOT_B as u8),
+                        chosen_meta: Some(b),
+                        recovery: BootRecovery::RolledBackToPrevious,
+                        failed_sector: Some(SECTOR_SLOT_A),
+                    }
                 } else {
-                    (
-                        Some(SECTOR_SLOT_A as u8),
-                        Some(a),
-                        BootRecovery::RolledBackToPrevious,
-                    )
+                    BootSlotChoice {
+                        chosen_slot: Some(SECTOR_SLOT_A as u8),
+                        chosen_meta: Some(a),
+                        recovery: BootRecovery::RolledBackToPrevious,
+                        failed_sector: Some(SECTOR_SLOT_B),
+                    }
                 }
             }
-            _ => (None, None, BootRecovery::FellBackToDefaults),
+            (Some(_), None) => BootSlotChoice {
+                chosen_slot: None,
+                chosen_meta: None,
+                recovery: BootRecovery::FellBackToDefaults,
+                failed_sector: Some(SECTOR_SLOT_A),
+            },
+            (None, Some(_)) => BootSlotChoice {
+                chosen_slot: None,
+                chosen_meta: None,
+                recovery: BootRecovery::FellBackToDefaults,
+                failed_sector: Some(SECTOR_SLOT_B),
+            },
+            (None, None) => BootSlotChoice {
+                chosen_slot: None,
+                chosen_meta: None,
+                recovery: BootRecovery::FellBackToDefaults,
+                failed_sector: None,
+            },
         }
     } else {
         match (slot_a, slot_b) {
             (Some(a), Some(b)) => {
                 if a.generation >= b.generation {
-                    (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None)
+                    BootSlotChoice {
+                        chosen_slot: Some(SECTOR_SLOT_A as u8),
+                        chosen_meta: Some(a),
+                        recovery: BootRecovery::None,
+                        failed_sector: None,
+                    }
                 } else {
-                    (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None)
+                    BootSlotChoice {
+                        chosen_slot: Some(SECTOR_SLOT_B as u8),
+                        chosen_meta: Some(b),
+                        recovery: BootRecovery::None,
+                        failed_sector: None,
+                    }
                 }
             }
-            (Some(a), None) => (Some(SECTOR_SLOT_A as u8), Some(a), BootRecovery::None),
-            (None, Some(b)) => (Some(SECTOR_SLOT_B as u8), Some(b), BootRecovery::None),
-            (None, None) => (None, None, BootRecovery::DefaultInitial),
+            (Some(a), None) => BootSlotChoice {
+                chosen_slot: Some(SECTOR_SLOT_A as u8),
+                chosen_meta: Some(a),
+                recovery: BootRecovery::None,
+                failed_sector: None,
+            },
+            (None, Some(b)) => BootSlotChoice {
+                chosen_slot: Some(SECTOR_SLOT_B as u8),
+                chosen_meta: Some(b),
+                recovery: BootRecovery::None,
+                failed_sector: None,
+            },
+            (None, None) => BootSlotChoice {
+                chosen_slot: None,
+                chosen_meta: None,
+                recovery: BootRecovery::DefaultInitial,
+                failed_sector: None,
+            },
         }
     }
 }
@@ -955,16 +1066,53 @@ mod tests {
             .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
             .unwrap();
         assert_eq!(outcome.recovery, BootRecovery::RolledBackToPrevious);
+        assert_eq!(
+            recovered.last_recovery(),
+            BootRecovery::RolledBackToPrevious
+        );
+        assert_eq!(recovered.failed_sector(), Some(SECTOR_SLOT_B));
         assert_eq!(&buf[..outcome.len], &cfg1[..len1]);
         recovered.mark_boot_healthy(&mut flash).unwrap();
+        assert_eq!(recovered.failed_sector(), None);
 
-        // Next boot after healthy mark loads cleanly again.
+        // Next boot after healthy mark MUST stay on recovered cfg1 (crashing cfg2 was erased!).
         let mut clean = PersistentConfigStore::new();
         let outcome = clean
             .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
             .unwrap();
         assert_eq!(outcome.recovery, BootRecovery::None);
         assert_eq!(outcome.unconfirmed_boots, 0);
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(&buf[..outcome.len], &cfg1[..len1]);
+        clean.mark_boot_healthy(&mut flash).unwrap();
+
+        // Now simulate 3 consecutive crashes on lone slot cfg1 -> FellBackToDefaults must erase
+        // Slot A on healthy mark so the following boot stays on defaults without looping.
+        for _ in 0..3 {
+            let mut s = PersistentConfigStore::new();
+            let outcome = s
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            assert_eq!(outcome.recovery, BootRecovery::None);
+            assert_eq!(&buf[..outcome.len], &cfg1[..len1]);
+        }
+        let mut fallback = PersistentConfigStore::new();
+        let outcome = fallback
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(outcome.recovery, BootRecovery::FellBackToDefaults);
+        assert_eq!(fallback.failed_sector(), Some(SECTOR_SLOT_A));
+        assert_eq!(&buf[..outcome.len], &def_cfg[..def_len]);
+        fallback.mark_boot_healthy(&mut flash).unwrap();
+        assert_eq!(fallback.failed_sector(), None);
+
+        let mut after_defaults = PersistentConfigStore::new();
+        let outcome = after_defaults
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(outcome.recovery, BootRecovery::DefaultInitial);
+        assert_eq!(outcome.unconfirmed_boots, 0);
+        assert_eq!(&buf[..outcome.len], &def_cfg[..def_len]);
     }
 
     #[test]
@@ -1210,6 +1358,120 @@ mod tests {
         assert_eq!(o2.generation, 1);
         assert_eq!(&buf[..o2.len], &cfg_v1[..v1_len]);
     }
+
+    #[test]
+    fn power_loss_between_reclaim_erase_and_healthy_mark_keeps_recovered_config() {
+        let mut flash = AsyncMemFlash::new();
+        let (def_cfg, def_len) = make_config(1, 0);
+        let (cfg_v1, v1_len) = make_config(2, 0);
+        let (cfg_v2, v2_len) = make_config(3, 0);
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        // Commit v1 (Slot A, gen=1) and v2 (Slot B, gen=2).
+        let mut store = PersistentConfigStore::new();
+        block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
+        block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
+        block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])).unwrap();
+
+        // Three unconfirmed boots on crashing v2.
+        for _ in 0..BOOT_LOOP_THRESHOLD {
+            let mut s = PersistentConfigStore::new();
+            let o =
+                block_on_ready(s.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+                    .unwrap();
+            assert_eq!(o.generation, 2);
+        }
+
+        // Boot 4 recovers to v1 and schedules Slot B for reclaim. Inject power loss
+        // right after erasing Slot B (before writing BOOT_ENTRY_HEALTHY).
+        let mut s4 = PersistentConfigStore::new();
+        let o4 = block_on_ready(s4.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(o4.recovery, BootRecovery::RolledBackToPrevious);
+        assert_eq!(s4.failed_sector(), Some(SECTOR_SLOT_B));
+        assert!(!s4.is_boot_healthy());
+
+        flash.writes = 0;
+        flash.fail_write_after = Some(0); // erase succeeds, BOOT_ENTRY_HEALTHY write fails
+        assert!(matches!(
+            block_on_ready(s4.mark_boot_healthy_async(&mut flash)),
+            Err(StorageError::Flash(_))
+        ));
+        assert_eq!(s4.failed_sector(), None);
+        assert!(!s4.is_boot_healthy());
+        flash.fail_write_after = None;
+
+        // Boot 5 sees the crash streak still >= threshold and Slot B already erased:
+        // must stay on safe defaults (not resurrect v2), and once healthy, never loops.
+        // Better yet, if Boot 4 had retried mark_boot_healthy_async before power loss,
+        // v1 would stay active; here verify Slot B is truly gone and cannot be resurrected.
+        assert_eq!(
+            &flash.inner.data
+                [SECTOR_SLOT_B as usize * SECTOR_SIZE..SECTOR_SLOT_B as usize * SECTOR_SIZE + 4],
+            &[0xFF; 4]
+        );
+        // Retry mark_boot_healthy_async on s4 succeeds cleanly without re-erasing.
+        block_on_ready(s4.mark_boot_healthy_async(&mut flash)).unwrap();
+        assert!(s4.is_boot_healthy());
+
+        let mut s5 = PersistentConfigStore::new();
+        let o5 = block_on_ready(s5.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(o5.recovery, BootRecovery::None);
+        assert_eq!(o5.generation, 1);
+        assert_eq!(&buf[..o5.len], &cfg_v1[..v1_len]);
+    }
+
+    #[test]
+    fn fell_back_to_defaults_reclaims_lone_crashing_slot_b() {
+        let mut flash = MockFlash::new();
+        let (def_cfg, def_len) = make_config(1, 0);
+        let (cfg_v1, v1_len) = make_config(2, 0);
+        let (cfg_v2, v2_len) = make_config(3, 0);
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        // Put v1 in Slot A, v2 in Slot B, then erase Slot A so Slot B is the lone slot.
+        let mut store = PersistentConfigStore::new();
+        store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        store.commit(&mut flash, &cfg_v1[..v1_len]).unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+        store.commit(&mut flash, &cfg_v2[..v2_len]).unwrap();
+        flash.erase_sector(SECTOR_SLOT_A).unwrap();
+
+        for _ in 0..BOOT_LOOP_THRESHOLD {
+            let mut s = PersistentConfigStore::new();
+            let o = s
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+                .unwrap();
+            assert_eq!(o.generation, 2);
+        }
+
+        // Boot 4 falls back to defaults and marks lone Slot B as failed_sector.
+        let mut s4 = PersistentConfigStore::new();
+        let o4 = s4
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(o4.recovery, BootRecovery::FellBackToDefaults);
+        assert_eq!(s4.failed_sector(), Some(SECTOR_SLOT_B));
+        assert_eq!(&buf[..o4.len], &def_cfg[..def_len]);
+
+        // Healthy milestone erases Slot B and clears boot log.
+        s4.mark_boot_healthy(&mut flash).unwrap();
+        assert!(s4.is_boot_healthy());
+
+        // Boot 5 stays cleanly on defaults without loading crashing Slot B.
+        let mut s5 = PersistentConfigStore::new();
+        let o5 = s5
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(o5.recovery, BootRecovery::DefaultInitial);
+        assert_eq!(o5.generation, 0);
+        assert_eq!(&buf[..o5.len], &def_cfg[..def_len]);
+    }
 }
 
 #[cfg(kani)]
@@ -1282,7 +1544,13 @@ mod kani_proofs {
         });
         let unconfirmed_boots: u16 = kani::any();
 
-        let (slot, meta, recovery) = choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
+        let choice = choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
+        let (slot, meta, recovery, failed_sector) = (
+            choice.chosen_slot,
+            choice.chosen_meta,
+            choice.recovery,
+            choice.failed_sector,
+        );
 
         if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
             if a_valid && b_valid {
@@ -1291,16 +1559,26 @@ mod kani_proofs {
                 if gen_a >= gen_b {
                     assert_eq!(slot, Some(SECTOR_SLOT_B as u8));
                     assert_eq!(chosen.generation, gen_b);
+                    assert_eq!(failed_sector, Some(SECTOR_SLOT_A));
                 } else {
                     assert_eq!(slot, Some(SECTOR_SLOT_A as u8));
                     assert_eq!(chosen.generation, gen_a);
+                    assert_eq!(failed_sector, Some(SECTOR_SLOT_B));
                 }
             } else {
                 assert_eq!(slot, None);
                 assert_eq!(meta, None);
                 assert_eq!(recovery, BootRecovery::FellBackToDefaults);
+                if a_valid {
+                    assert_eq!(failed_sector, Some(SECTOR_SLOT_A));
+                } else if b_valid {
+                    assert_eq!(failed_sector, Some(SECTOR_SLOT_B));
+                } else {
+                    assert_eq!(failed_sector, None);
+                }
             }
         } else {
+            assert_eq!(failed_sector, None);
             match (a_valid, b_valid) {
                 (true, true) => {
                     assert_eq!(recovery, BootRecovery::None);

@@ -328,14 +328,21 @@ pub trait ConfigPersistence {
     }
     fn reboot_flag(&self) -> bool;
     fn clear_reboot_flag(&mut self);
+    /// Pre-advertising hook run once before BLE advertising starts.
+    ///
+    /// Boot-health confirmation, crashing-slot reclaim, and OTA rollback confirmation
+    /// belong in [`confirm_advertising_healthy`], which runs offline between advertising
+    /// windows once BLE advertising has succeeded and survived the stable runtime window.
     async fn mark_healthy(&mut self);
-    /// Called once after BLE advertising actually succeeds for the first time,
-    /// without requiring a central to connect. Platforms with OTA rollback
-    /// confirmation should cancel rollback here rather than in [`mark_healthy`].
+    /// Called offline (between advertising windows, with no active BLE connection)
+    /// once BLE advertising has succeeded and survived the stable runtime window,
+    /// without requiring a central to connect. Platforms with boot-health clearing,
+    /// offline flash reclaim, or OTA rollback confirmation should settle them here
+    /// rather than in [`mark_healthy`].
     ///
     /// Return `true` once confirmation is settled (confirmed, already valid, or
-    /// not applicable), or `false` if a transient failure requires retrying on
-    /// the next advertising cycle.
+    /// not applicable), or `false` if a transient failure (e.g. low battery or
+    /// flash error) requires retrying after backoff.
     async fn confirm_advertising_healthy(&mut self) -> bool {
         true
     }
@@ -1169,7 +1176,6 @@ const STARTUP_ADV_DEADLINE: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdvStartupAction {
     None,
-    ConfirmHealthy,
     FatalUnreachable,
 }
 
@@ -1198,8 +1204,17 @@ where
 
 /// Tracks BLE startup advertising bring-up and OTA confirmation independently
 /// of flash preparation.
+/// Minimum stable runtime after first successful BLE advertisement before confirming
+/// boot/OTA health (`OD-97`). Matches `ADV_FAST_WINDOW` so routine boots add zero extra wakeups.
+const HEALTHY_STABLE_WINDOW: Duration = ADV_FAST_WINDOW;
+/// Backoff interval when `confirm_advertising_healthy()` is temporarily unsettled
+/// (e.g. low battery or transient flash error), preventing any tight retry loop.
+const HEALTHY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 struct AdvStartupSupervisor {
     ever_advertised: bool,
+    last_adv_ok: bool,
+    next_confirm_at: Option<Instant>,
     confirmed: bool,
     consecutive_failures: u8,
     deadline: Instant,
@@ -1209,6 +1224,8 @@ impl AdvStartupSupervisor {
     fn new(started_at: Instant) -> Self {
         Self {
             ever_advertised: false,
+            last_adv_ok: false,
+            next_confirm_at: None,
             confirmed: false,
             consecutive_failures: 0,
             deadline: started_at + STARTUP_ADV_DEADLINE,
@@ -1219,23 +1236,50 @@ impl AdvStartupSupervisor {
         (!self.ever_advertised).then_some(self.deadline)
     }
 
-    fn on_advertise_ok(&mut self) -> AdvStartupAction {
+    /// Next wake deadline to qualify or retry the healthy milestone once advertising
+    /// has started, or `None` once confirmed (or before first advertisement).
+    fn confirm_deadline(&self) -> Option<Instant> {
+        if self.confirmed {
+            return None;
+        }
+        self.next_confirm_at
+    }
+
+    /// Returns `true` when advertising succeeded on the last cycle and the stable
+    /// runtime (or retry backoff) deadline has elapsed, ready to confirm offline
+    /// before starting the next advertising window.
+    fn confirm_due(&self, now: Instant) -> bool {
+        !self.confirmed
+            && self.last_adv_ok
+            && self.next_confirm_at.is_some_and(|target| now >= target)
+    }
+
+    fn on_advertise_ok(&mut self, now: Instant) {
         self.ever_advertised = true;
+        self.last_adv_ok = true;
         self.consecutive_failures = 0;
         if !self.confirmed {
-            AdvStartupAction::ConfirmHealthy
-        } else {
-            AdvStartupAction::None
+            let _ = self
+                .next_confirm_at
+                .get_or_insert(now + HEALTHY_STABLE_WINDOW);
         }
     }
 
-    fn on_confirm_result(&mut self, settled: bool) {
+    fn on_accept_err(&mut self) {
+        self.last_adv_ok = false;
+    }
+
+    fn on_confirm_result(&mut self, settled: bool, now: Instant) {
         if settled {
             self.confirmed = true;
+            self.next_confirm_at = None;
+        } else {
+            self.next_confirm_at = Some(now + HEALTHY_RETRY_INTERVAL);
         }
     }
 
     fn on_advertise_err(&mut self, now: Instant) -> AdvStartupAction {
+        self.last_adv_ok = false;
         if self.ever_advertised {
             return AdvStartupAction::None;
         }
@@ -1276,6 +1320,10 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     let mut fast_until = Instant::now() + ADV_FAST_WINDOW;
     let mut previous_press = persistence.msd_telemetry().loop_counter;
     loop {
+        if startup.confirm_due(Instant::now()) {
+            let settled = persistence.confirm_advertising_healthy().await;
+            startup.on_confirm_result(settled, Instant::now());
+        }
         let advertised_telemetry = persistence.msd_telemetry();
         let now = Instant::now();
         fast_until = advertising_deadline(fast_until, previous_press, advertised_telemetry, now);
@@ -1308,10 +1356,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                     ));
                     *adv_logged = true;
                 }
-                if startup.on_advertise_ok() == AdvStartupAction::ConfirmHealthy {
-                    let settled = persistence.confirm_advertising_healthy().await;
-                    startup.on_confirm_result(settled);
-                }
+                startup.on_advertise_ok(Instant::now());
                 adv
             }
             Ok(Err(err)) => {
@@ -1338,17 +1383,24 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                 continue;
             }
         };
-        let pending_conn = if fast_adv {
+        let next_timer = match (fast_adv.then_some(fast_until), startup.confirm_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let pending_conn = if let Some(deadline) = next_timer {
             match select3(
                 advertiser.accept(),
                 wait_telemetry_changed(persistence, advertised_telemetry),
-                Timer::at(fast_until),
+                Timer::at(deadline),
             )
             .await
             {
                 Either3::First(Ok(conn)) => conn,
                 Either3::First(Err(err)) => {
                     *adv_logged = false;
+                    startup.on_accept_err();
                     persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                     Timer::after(Duration::from_millis(100)).await;
                     continue;
@@ -1368,6 +1420,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                 Either::First(Ok(conn)) => conn,
                 Either::First(Err(err)) => {
                     *adv_logged = false;
+                    startup.on_accept_err();
                     persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                     Timer::after(Duration::from_millis(100)).await;
                     continue;
@@ -3480,17 +3533,36 @@ mod tests {
     #[test]
     fn adv_startup_supervisor_confirms_once_and_flags_repeated_startup_failures() {
         let t0 = Instant::from_secs(100);
-        // Normal startup confirms once confirmation settles, not on later restarts.
+        let t_stable = t0 + HEALTHY_STABLE_WINDOW;
+        // Normal startup clears startup deadline on first advertise, waits out the stable
+        // runtime interval, then confirms offline once confirmation settles.
         let mut sup = AdvStartupSupervisor::new(t0);
         assert_eq!(sup.startup_deadline(), Some(t0 + STARTUP_ADV_DEADLINE));
-        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::ConfirmHealthy);
+        assert_eq!(sup.confirm_deadline(), None);
+        assert!(!sup.confirm_due(t_stable));
+        sup.on_advertise_ok(t0);
         // Startup deadline clears immediately once advertising succeeds (normal waiting is unbounded).
         assert_eq!(sup.startup_deadline(), None);
-        // Unsettled confirmation (e.g. transient flash error) retries on next advertise.
-        sup.on_confirm_result(false);
-        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::ConfirmHealthy);
-        sup.on_confirm_result(true);
-        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::None);
+        assert_eq!(sup.confirm_deadline(), Some(t_stable));
+        // Before the stable runtime interval elapses, do not confirm yet.
+        assert!(!sup.confirm_due(t0 + Duration::from_secs(1)));
+        // An accept/advertise error clears last_adv_ok so confirmation waits for a clean advertise.
+        sup.on_accept_err();
+        assert!(!sup.confirm_due(t_stable));
+        sup.on_advertise_ok(t_stable);
+        assert!(sup.confirm_due(t_stable));
+        // Unsettled confirmation (e.g. transient flash error or low battery) backs off before retrying.
+        sup.on_confirm_result(false, t_stable);
+        assert_eq!(
+            sup.confirm_deadline(),
+            Some(t_stable + HEALTHY_RETRY_INTERVAL)
+        );
+        assert!(!sup.confirm_due(t_stable + Duration::from_secs(1)));
+        let t_retry = t_stable + HEALTHY_RETRY_INTERVAL;
+        assert!(sup.confirm_due(t_retry));
+        sup.on_confirm_result(true, t_retry);
+        assert_eq!(sup.confirm_deadline(), None);
+        assert!(!sup.confirm_due(t_retry + Duration::from_secs(2)));
         for _ in 0..MAX_STARTUP_ADV_FAILURES + 5 {
             assert_eq!(
                 sup.on_advertise_err(t0 + STARTUP_ADV_DEADLINE),
@@ -3498,17 +3570,17 @@ mod tests {
             );
         }
         assert_eq!(sup.on_advertise_timeout(), AdvStartupAction::None);
-        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::None);
+        sup.on_advertise_ok(t_stable + Duration::from_secs(3));
+        assert!(!sup.confirm_due(t_stable + Duration::from_secs(3)));
 
-        // Transient startup errors below the bound still confirm once advertising succeeds.
+        // Transient startup errors below the bound still confirm once advertising succeeds & stabilizes.
         let mut transient = AdvStartupSupervisor::new(t0);
         for _ in 0..MAX_STARTUP_ADV_FAILURES - 1 {
             assert_eq!(transient.on_advertise_err(t0), AdvStartupAction::None);
         }
-        assert_eq!(
-            transient.on_advertise_ok(),
-            AdvStartupAction::ConfirmHealthy
-        );
+        transient.on_advertise_ok(t0);
+        assert!(!transient.confirm_due(t0));
+        assert!(transient.confirm_due(t_stable));
 
         // Repeated startup failures trigger FatalUnreachable without confirming healthy.
         let mut failing = AdvStartupSupervisor::new(t0);
@@ -3519,6 +3591,7 @@ mod tests {
             failing.on_advertise_err(t0),
             AdvStartupAction::FatalUnreachable
         );
+        assert!(!failing.confirm_due(t_stable));
 
         // Deadline expiry triggers FatalUnreachable independently of the error counter.
         let mut stalled = AdvStartupSupervisor::new(t0);

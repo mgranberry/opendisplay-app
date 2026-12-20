@@ -1,6 +1,7 @@
 //! For blocking NOR controllers that mask interrupts during an erase.
-//! Reclaim space only at the healthy startup milestone, before advertising.
-//! A config commit consumes one blank sector and the protocol then reboots.
+//! Reclaim space only at the healthy startup milestone (between advertising windows,
+//! with no active BLE link). A config commit consumes one blank sector and the
+//! protocol then reboots.
 use crate::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
 use crate::BondInformation;
 use embassy_futures::yield_now;
@@ -66,8 +67,14 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         self.latest.as_ref().and_then(decode_bond_record)
     }
 
-    /// Call only before advertising. Retain the previous config until this
-    /// boot is healthy. Skip erasing already blank sectors on routine resets.
+    /// Whether an inactive config sector is currently pre-erased and ready for a live commit.
+    pub const fn is_prepared(&self) -> bool {
+        self.blank.is_some()
+    }
+
+    /// Call only when no BLE link or advertising session is active (at the healthy
+    /// startup milestone, between advertising windows). Retain the previous config
+    /// until this boot is healthy. Skip erasing already blank sectors on routine resets.
     pub fn prepare(&mut self, store: &mut PersistentConfigStore) -> Result<(), Error<F::Error>> {
         self.blank = None;
         store
@@ -453,5 +460,56 @@ mod tests {
         block_on(driver.save_bond(&bond(99))).unwrap();
         let driver = OfflineEraseFlash::open(driver.flash, &store).unwrap();
         assert_eq!(driver.load_bond().unwrap().ltk.0, 99);
+    }
+
+    #[test]
+    fn prepare_reclaims_crashing_slot_b_after_fallback_to_defaults() {
+        let mut def_buf = [0u8; 128];
+        let mut bad_buf = [0u8; 128];
+        let def_cfg = config(&mut def_buf, 400);
+        let bad_cfg = config(&mut bad_buf, 800);
+
+        let mut flash = Flash::new();
+        let mut out = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        // Commit v1 (Slot A), v2 (Slot B), then erase Slot A so Slot B is the lone slot.
+        let mut store = PersistentConfigStore::new();
+        store.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        store.commit(&mut flash, def_cfg).unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+        store.commit(&mut flash, bad_cfg).unwrap();
+        flash.erase_sector(0).unwrap();
+
+        for _ in 0..od_device::storage::BOOT_LOOP_THRESHOLD {
+            let mut s = PersistentConfigStore::new();
+            let o = s.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+            assert_eq!(o.generation, 2);
+        }
+
+        // Boot 4 falls back to defaults; prepare() must reclaim Slot B and prepare Slot A.
+        let mut s4 = PersistentConfigStore::new();
+        let o4 = s4.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        assert_eq!(
+            o4.recovery,
+            od_device::storage::BootRecovery::FellBackToDefaults
+        );
+        let mut driver = OfflineEraseFlash::open(flash, &s4).unwrap();
+        assert!(!driver.is_prepared());
+        driver.prepare(&mut s4).unwrap();
+        assert!(driver.is_prepared());
+        assert!(s4.is_boot_healthy());
+        assert_eq!(
+            &driver.flash.config[SECTOR_SIZE..2 * SECTOR_SIZE],
+            &[0xff; SECTOR_SIZE]
+        );
+
+        // Next boot loads defaults cleanly without resurrecting Slot B.
+        let mut s5 = PersistentConfigStore::new();
+        let o5 = s5
+            .boot_and_load(&mut driver.flash, def_cfg, &mut out)
+            .unwrap();
+        assert_eq!(
+            o5.recovery,
+            od_device::storage::BootRecovery::DefaultInitial
+        );
     }
 }

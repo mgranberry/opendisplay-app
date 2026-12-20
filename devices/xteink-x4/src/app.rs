@@ -161,7 +161,9 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        if blob.len() > MAX_PERSISTED_CONFIG_LEN {
+        if blob.len() > MAX_PERSISTED_CONFIG_LEN
+            || od_device::DisplayProfile::validate_for_commit(blob).is_none()
+        {
             return Err(ConfigCommitError);
         }
         self.store
@@ -223,21 +225,28 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     async fn mark_healthy(&mut self) {
-        if !self.allow_write() {
-            return;
-        }
-        let Some(flash) = self.flash.as_mut() else {
-            return;
-        };
-        if let Err(err) = flash.prepare(&mut self.store) {
-            esp_println::println!("offline flash preparation failed: {:?}", err);
-        }
+        // Boot-health clearing and inactive-slot reclamation are deferred to
+        // `confirm_advertising_healthy()`, which runs offline between advertising
+        // windows once BLE advertising survives the stable runtime interval.
     }
 
     async fn confirm_advertising_healthy(&mut self) -> bool {
+        let mut settled = true;
+        let can_write = self.allow_write();
+        if let Some(flash) = self.flash.as_mut() {
+            if !can_write {
+                settled = false;
+            } else if !self.store.is_boot_healthy() || !flash.is_prepared() {
+                if let Err(err) = flash.prepare(&mut self.store) {
+                    esp_println::println!("offline flash preparation failed: {:?}", err);
+                    settled = false;
+                }
+            }
+        }
         let outcome = crate::ota::mark_ota_valid();
         esp_println::println!("ble: advertising confirmed, ota={outcome:?}");
-        outcome.is_settled()
+        settled &= outcome.is_settled();
+        settled
     }
 
     fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
