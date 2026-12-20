@@ -3102,10 +3102,8 @@ class _StudioShellPageState extends State<StudioShellPage>
         autoContrast: _intake.autoContrast,
         trigger: trigger,
       );
-      if (mounted &&
-          report != null &&
-          report.outcome == 'completed' &&
-          capturedImage != null) {
+      final completed = report != null && report.outcome == 'completed';
+      if (mounted && completed && capturedImage != null) {
         final prev = _lastSentPreviews.remove(deviceKey);
         prev?.image.dispose();
         _lastSentPreviews[deviceKey] = _LastSentPreview(
@@ -3124,11 +3122,10 @@ class _StudioShellPageState extends State<StudioShellPage>
           paletteId: capturedPreview?.paletteId,
         );
         setState(() {});
-        return true;
       } else {
         capturedImage?.dispose();
-        return false;
       }
+      return completed;
     } catch (_) {
       capturedImage?.dispose();
       return false;
