@@ -8,6 +8,19 @@ import 'mirror_rules.dart';
 import 'notification_mirror_bridge.dart';
 import 'widget_layout_composer.dart';
 
+/// Canonical render/upload profile shared by Studio mirror previews,
+/// foreground auto-mirror, and headless background mirror so initial frames
+/// and refresh notifications are bit-for-bit identical.
+abstract final class MirrorRenderProfile {
+  static const String fitMode = 'contain';
+  static const String algorithm = 'floyd_steinberg';
+  static const bool autoContrast = false;
+  static const double contrast = 1.0;
+  static const int rotationDeg = 0;
+  static const int fallbackWidth = 800;
+  static const int fallbackHeight = 480;
+}
+
 /// Result of one [MirrorDispatcher.dispatchDue] pass.
 @immutable
 class MirrorDispatchReport {
@@ -144,13 +157,13 @@ class MirrorDispatcher {
             continue;
           }
 
-          final cfg = ble.cachedConfigFor(targetKey);
-          final width = (cfg != null && cfg.panelWidth > 0)
-              ? cfg.panelWidth
-              : 800;
-          final height = (cfg != null && cfg.panelHeight > 0)
-              ? cfg.panelHeight
-              : 480;
+        final cfg = ble.cachedConfigFor(targetKey);
+        final width = (cfg != null && cfg.panelWidth > 0)
+            ? cfg.panelWidth
+            : MirrorRenderProfile.fallbackWidth;
+        final height = (cfg != null && cfg.panelHeight > 0)
+            ? cfg.panelHeight
+            : MirrorRenderProfile.fallbackHeight;
           final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
           final metrics = DisplayMetricsSpec(
             panelWidth: width,
@@ -270,10 +283,7 @@ class MirrorDispatcher {
             continue;
           }
 
-          final effectiveRefreshMode =
-              liveRule.lastSentByTargetMs[targetKey] == null
-              ? 'full'
-              : liveRule.refreshMode;
+          final effectiveRefreshMode = liveRule.refreshMode;
           final renderTag =
               '${colorSchemeWire}_${liveRule.algorithm}_${effectivePrivacy.name}_${liveRule.autoContrast}';
           final contentKey = await mirrorVisualSignature(png, tag: renderTag);
@@ -301,9 +311,9 @@ class MirrorDispatcher {
             colorSchemeWire: colorSchemeWire,
             driveMode: matchingMode?.modeIndex,
             encodedImage: png,
-            rotationDeg: 0,
-            fitMode: 'contain',
-            contrast: 1.0,
+            rotationDeg: MirrorRenderProfile.rotationDeg,
+            fitMode: MirrorRenderProfile.fitMode,
+            contrast: MirrorRenderProfile.contrast,
             autoContrast: liveRule.autoContrast,
             trigger: trigger,
           );

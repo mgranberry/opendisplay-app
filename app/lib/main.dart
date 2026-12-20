@@ -2017,7 +2017,10 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (target != null && target.width > 0 && target.height > 0) {
       return (width: target.width, height: target.height);
     }
-    return (width: 400, height: 300);
+    return (
+      width: MirrorRenderProfile.fallbackWidth,
+      height: MirrorRenderProfile.fallbackHeight,
+    );
   }
 
   Future<void> _previewCapturedNotification(
@@ -2230,6 +2233,11 @@ class _StudioShellPageState extends State<StudioShellPage>
     final png = _lastMirrorPreviewPng;
     final id = _lastMirrorPreviewId;
     if (png == null || id == null) return;
+    // Apply the exact same MirrorRenderProfile used by foreground/background
+    // auto-mirror so manual Studio sends and automated refreshes match identically.
+    await _intake.setFitMode(MirrorRenderProfile.fitMode);
+    await _intake.setAlgorithm(MirrorRenderProfile.algorithm);
+    await _intake.setAutoContrast(MirrorRenderProfile.autoContrast);
     await _intake.loadInMemoryImage(png, id: id);
     if (mounted) {
       setState(() => _destination = StudioDestination.studio);
