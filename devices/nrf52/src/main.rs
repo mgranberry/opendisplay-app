@@ -34,7 +34,23 @@ use static_cell::StaticCell;
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    reset_log::panic();
+    cortex_m::interrupt::disable();
+    let lr: u32;
+    let sp: u32;
+    let ipsr: u32;
+    unsafe {
+        core::arch::asm!(
+            "mov {lr}, lr",
+            "mov {sp}, sp",
+            "mrs {ipsr}, ipsr",
+            lr = out(reg) lr,
+            sp = out(reg) sp,
+            ipsr = out(reg) ipsr,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let nvmc_cfg = embassy_nrf::pac::NVMC.config().read().0;
+    reset_log::panic(lr, sp, ipsr, nvmc_cfg);
     // Brief Red LED flash if USB-powered (P0.26 active-low), then clean system reset
     // so battery units never sit draining the cell and boot-loop recovery can run.
     if od_nrf::power::usb_vbus_present() {
