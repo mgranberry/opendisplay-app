@@ -264,6 +264,13 @@ where
         self.temperature_c = temp_c;
     }
 
+    /// Returns `true` if the active Flex config defines a full-refresh drive mode
+    /// matching `color_scheme` (e.g., `ColorScheme::Gray4` on dual-mode mono panels).
+    pub fn has_color_scheme(&self, color_scheme: u8) -> bool {
+        self.find_mode_span(color_scheme, ModeTarget::Full)
+            .is_some()
+    }
+
     /// Park the control pins and turn off the panel rail when it is switched.
     pub async fn power_off_idle(&mut self) {
         let _ = self.dc.set_low();

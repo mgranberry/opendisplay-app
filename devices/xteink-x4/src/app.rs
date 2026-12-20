@@ -630,7 +630,17 @@ pub async fn run(
         app_cfg.display.color_scheme
     );
     let mut sink = FlexDisplaySink::new(spi, dc, rst, busy, stage, active_slice);
-    run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
+    let boot_display = if app_cfg.display.color_scheme == wire::ColorScheme::Mono as u8
+        && sink.has_color_scheme(wire::ColorScheme::Gray4 as u8)
+    {
+        DisplayConfiguration {
+            color_scheme: wire::ColorScheme::Gray4 as u8,
+            ..app_cfg.display
+        }
+    } else {
+        app_cfg.display
+    };
+    run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
     let Some(device) = init_shared_device(app_cfg.display) else {
         return;
     };

@@ -501,7 +501,19 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             app_cfg.apply_config(&active_storage[..active_len]);
             apply_friendly_name(&mut app_cfg, &mut boot_info, &active_storage[..active_len]);
             let mut sink = panel.into_sink(&active_storage[..active_len]);
-            run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
+            let boot_display = if app_cfg.display.color_scheme
+                == od_proto::generated::wire_constants::ColorScheme::Mono as u8
+                && sink.has_color_scheme(
+                    od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
+                ) {
+                DisplayConfiguration {
+                    color_scheme: od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
+                    ..app_cfg.display
+                }
+            } else {
+                app_cfg.display
+            };
+            run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
             sink.power_off_idle().await;
             crate::ota::mark_ota_booted(shared_flash).await;
             let Some(device) = init_shared_device(app_cfg.display) else {

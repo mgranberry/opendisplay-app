@@ -1106,8 +1106,30 @@ fn pack_row(
             }
             bytes
         }
+        Some(wire::ColorScheme::Gray4) => {
+            // 2-plane 1bpp Gray4 (default code map [3, 1, 2, 0]:
+            // 0b11 = White, 0b01 = Light Gray, 0b10 = Dark Gray, 0b00 = Black).
+            let bytes = w.div_ceil(8).min(out.len());
+            out[..bytes].fill(0xFF);
+            for (x, &c) in pixels.iter().enumerate() {
+                let code: u8 = match c {
+                    Color::White => 0b11,
+                    Color::Gray => 0b01,
+                    Color::Black => 0b00,
+                    _ => 0b10,
+                };
+                let bit = ((code >> plane) & 1) != 0;
+                if !bit {
+                    let idx = x >> 3;
+                    if idx < bytes {
+                        out[idx] &= !(0x80u8 >> (x & 7));
+                    }
+                }
+            }
+            bytes
+        }
         _ => {
-            // Mono / Gray4 / fallback: 1bpp (0=Black, 1=White).
+            // Mono / fallback: 1bpp (0=Black, 1=White).
             let bytes = w.div_ceil(8).min(out.len());
             out[..bytes].fill(0xFF);
             for (x, &c) in pixels.iter().enumerate() {
@@ -2594,6 +2616,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn render_boot_screen_emits_two_distinct_gray4_planes() {
+        let pixels = [Color::White, Color::Gray, Color::Red, Color::Black];
+        let mut p0 = [0u8; 1];
+        let mut p1 = [0u8; 1];
+        pack_row(Some(wire::ColorScheme::Gray4), 0, 0, &pixels, &mut p0);
+        pack_row(Some(wire::ColorScheme::Gray4), 1, 0, &pixels, &mut p1);
+        // White=0b11, Gray=0b01, Accent=0b10, Black=0b00 (trailing bits remain 1).
+        assert_eq!(p0[0] & 0xF0, 0b1100_0000);
+        assert_eq!(p1[0] & 0xF0, 0b1010_0000);
+
+        let info = BootScreenInfo {
+            name: "OD-G4",
+            mac: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+            board: "en04",
+            target: "nRF52840",
+            fw_version: "3.0",
+            battery_mv: 4150,
+            temperature_half_c: 48,
+            usb_powered: false,
+            charging: false,
+            animate_frames: 2,
+        };
+        let display = DisplayConfiguration {
+            width: 128,
+            height: 64,
+            color_scheme: wire::ColorScheme::Gray4 as u8,
+            supports_partial: true,
+        };
+        let mut sink = CountingSink::new();
+        block_on_ready(render_boot_screen(&mut sink, display, &info)).unwrap();
+        let plane_len = (128 / 8) * 64;
+        assert_eq!(sink.begins, 1);
+        assert_eq!(sink.refreshes, 1);
+        assert_eq!(sink.modes[0], Some(RefreshMode::Full));
+        assert_eq!(sink.bytes_written, plane_len * 2);
     }
 
     #[test]
