@@ -252,13 +252,6 @@ struct Trial {
     summary: [u16; 8],
 }
 
-/// Continuity gap threshold for `rtc_margin::Estimator::observe_at` (65 s).
-/// Covers the 25 s steady-state refresh cadence plus normal BLE connections /
-/// image uploads / trace drains (~3–35 s) without needlessly resetting learned
-/// drift statistics back to a 75 s warmup at 70 ms guard.
-#[cfg(feature = "margin-shadow")]
-const MARGIN_OBSERVE_MAX_GAP_MS: u32 = 65_000;
-
 #[cfg(feature = "calibrated-guard")]
 type Guard = od_device::rtc_margin::CalibratedGuardState;
 
@@ -291,7 +284,7 @@ impl Reporter {
             esp_hal::rtc_cntl::sleep::od_trace::millis(),
             _old,
             period,
-            MARGIN_OBSERVE_MAX_GAP_MS,
+            od_device::rtc_margin::DEFAULT_OBSERVE_MAX_GAP_MS,
         );
     }
 

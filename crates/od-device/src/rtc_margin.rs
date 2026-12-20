@@ -192,8 +192,15 @@ impl Estimator {
     }
 }
 
+/// Default continuity gap threshold for [`Estimator::observe_at`] (65 s).
+/// Covers the 25 s steady-state refresh cadence plus normal BLE connections,
+/// image updates, and trace drains (~3–35 s) without resetting learned drift
+/// statistics back to a 75 s warmup at 70 ms guard. Shared by firmware and
+/// offline replay tools (`examples/rtc_replay.rs`).
+pub const DEFAULT_OBSERVE_MAX_GAP_MS: u32 = 65_000;
+
 /// Default refresh cadence for an installed RC calibration (25 s, well inside
-/// the 32 s `observe_at` continuity window).
+/// [`DEFAULT_OBSERVE_MAX_GAP_MS`]).
 pub const CALIBRATED_GUARD_REFRESH_US: u64 = 25_000_000;
 /// Hard safety expiry for an installed RC calibration (35 s), providing 10 s of
 /// overlap across refresh + sleep installation so normal refreshes never drop to
@@ -337,6 +344,40 @@ mod tests {
         assert_eq!(e.observe_at(30000, 1001, 1002, 32000).samples, 2);
         assert_eq!(e.observe_at(62001, 1002, 1003, 32000).samples, 1);
         assert_eq!(e.observe_at(92001, 1001, 1002, 32000).samples, 1);
+    }
+
+    #[test]
+    fn default_65s_gap_policy_boundaries() {
+        // 32,001 ms and 65,000 ms gaps retain continuity under DEFAULT_OBSERVE_MAX_GAP_MS;
+        // 65,001 ms resets learning while preserving period continuity checks.
+        let mut e = estimator();
+        assert_eq!(
+            e.observe_at(25_000, 3_000_000, 3_000_000, DEFAULT_OBSERVE_MAX_GAP_MS)
+                .samples,
+            1
+        );
+        assert_eq!(
+            e.observe_at(57_001, 3_000_000, 3_000_000, DEFAULT_OBSERVE_MAX_GAP_MS)
+                .samples,
+            2
+        );
+        assert_eq!(
+            e.observe_at(122_001, 3_000_000, 3_000_000, DEFAULT_OBSERVE_MAX_GAP_MS)
+                .samples,
+            3
+        );
+        // 65,001 ms gap (122_001 -> 187_002) resets to 1 sample.
+        assert_eq!(
+            e.observe_at(187_002, 3_000_000, 3_000_000, DEFAULT_OBSERVE_MAX_GAP_MS)
+                .samples,
+            1
+        );
+        // Uninstalled period (old != prev_new) still resets even within 65,000 ms.
+        assert_eq!(
+            e.observe_at(212_002, 2_999_000, 3_000_000, DEFAULT_OBSERVE_MAX_GAP_MS)
+                .samples,
+            1
+        );
     }
 
     #[test]

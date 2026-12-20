@@ -1485,6 +1485,15 @@ async fn tune_link<C: LinkController>(
     }
 }
 
+fn set_transfer_activity<P: ConfigPersistence>(
+    monitor: &LinkMonitor,
+    persistence: &mut P,
+    active: bool,
+) {
+    monitor.record_activity(active);
+    persistence.on_ble_transfer_active(active);
+}
+
 /// Abort any active upload/panel rail, flush transfer timings, and initiate
 /// a local disconnect when `initiate_disconnect` is `true`.
 ///
@@ -1769,14 +1778,19 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         break;
                     }
                 }
-                let transfer_active = client.is_upload_active() || ota_rx.is_active();
-                monitor.record_activity(transfer_active);
-                persistence.on_ble_transfer_active(transfer_active);
+                set_transfer_activity(
+                    monitor,
+                    persistence,
+                    client.is_upload_active() || ota_rx.is_active(),
+                );
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         if od_ota::wire::is_ota_command_frame(bytes) {
                             let mut ota_reply = [0u8; 32];
+                            // Publish transfer activity before awaiting flash/OTA setup so
+                            // background RC calibration and CPU clock policy see it immediately.
+                            set_transfer_activity(monitor, persistence, true);
                             let action = match client
                                 .handle_ota_frame(
                                     ota_rx,
@@ -1799,8 +1813,11 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     Err(_) => OtaAction::None,
                                 },
                             };
-                            monitor
-                                .record_activity(client.is_upload_active() || ota_rx.is_active());
+                            set_transfer_activity(
+                                monitor,
+                                persistence,
+                                client.is_upload_active() || ota_rx.is_active(),
+                            );
                             match action {
                                 OtaAction::None => {}
                                 OtaAction::Reply(n) => {
@@ -2125,6 +2142,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             let mut bf_us = 0u64;
                             let mut pkt_spi_us = 0u64;
                             if result.begin_frame_pending {
+                                set_transfer_activity(monitor, persistence, true);
                                 timings.reset();
                                 timings.start_conn_interval_us =
                                     connection.raw().params().conn_interval.as_micros() as u32;
@@ -2136,7 +2154,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                 timings.begin_frame_us = bf_us;
                                 if bf_res.is_err() {
                                     client.abort_upload();
-                                    monitor.record_activity(false);
+                                    set_transfer_activity(monitor, persistence, false);
                                     sink.abort().await;
                                     response[0] = wire::RESP_NACK as u8;
                                     response[1] = op_byte;
@@ -2177,7 +2195,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                         .await;
                                     if feed_res.is_err() {
                                         client.abort_upload();
-                                        monitor.record_activity(false);
+                                        set_transfer_activity(monitor, persistence, false);
                                         sink.abort().await;
                                         response[0] = wire::RESP_NACK as u8;
                                         response[1] = op_byte;
@@ -2215,7 +2233,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     timings.inflate_us.saturating_add(timings.proto_us);
                             }
                             abort_pending = result.abort_pending;
-                            monitor.record_activity(client.is_upload_active());
+                            set_transfer_activity(monitor, persistence, client.is_upload_active());
                             if result.is_ack() || response_len == 0 {
                                 deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             }
@@ -2239,6 +2257,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             let mut bf_us = 0u64;
                             let mut pkt_spi_us = 0u64;
                             if result.begin_frame_pending {
+                                set_transfer_activity(monitor, persistence, true);
                                 timings.reset();
                                 timings.start_conn_interval_us =
                                     connection.raw().params().conn_interval.as_micros() as u32;
@@ -2252,7 +2271,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                         .is_err()
                                     {
                                         client.abort_upload();
-                                        monitor.record_activity(false);
+                                        set_transfer_activity(monitor, persistence, false);
                                         sink.abort().await;
                                         response[0] = wire::RESP_NACK as u8;
                                         response[1] = wire::CMD_DRIVE_WRITE_START as u8;
@@ -2276,7 +2295,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     timings.begin_frame_us = bf_us;
                                     if bf_res.is_err() {
                                         client.abort_upload();
-                                        monitor.record_activity(false);
+                                        set_transfer_activity(monitor, persistence, false);
                                         sink.abort().await;
                                         response[0] = wire::RESP_NACK as u8;
                                         response[1] = wire::CMD_DRIVE_WRITE_START as u8;
@@ -2313,7 +2332,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                             .await;
                                         if feed_res.is_err() {
                                             client.abort_upload();
-                                            monitor.record_activity(false);
+                                            set_transfer_activity(monitor, persistence, false);
                                             sink.abort().await;
                                             response[0] = wire::RESP_NACK as u8;
                                             response[1] = wire::CMD_DRIVE_WRITE_START as u8;
@@ -2349,7 +2368,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     timings.inflate_us.saturating_add(timings.proto_us);
                             }
                             abort_pending = result.abort_pending;
-                            monitor.record_activity(client.is_upload_active());
+                            set_transfer_activity(monitor, persistence, client.is_upload_active());
                             if result.is_ack() || response_len == 0 {
                                 deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             }
@@ -2432,7 +2451,11 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             refresh_pending = result.refresh_pending;
                             refresh_mode = result.refresh_mode;
                             abort_pending = result.abort_pending;
-                            monitor.record_activity(client.is_upload_active());
+                            set_transfer_activity(
+                                monitor,
+                                persistence,
+                                client.is_upload_active() || refresh_pending,
+                            );
                             if result.is_ack() || response_len == 0 {
                                 deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             }
@@ -2440,6 +2463,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     }
                 }
                 if begin_frame_pending {
+                    set_transfer_activity(monitor, persistence, true);
                     timings.start_conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
                     if sink.validate_begin_frame(display, partial_rect).is_err() {
@@ -2447,7 +2471,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             "validate_begin_frame failed rect={partial_rect:?}"
                         ));
                         client.abort_upload();
-                        monitor.record_activity(false);
+                        set_transfer_activity(monitor, persistence, false);
                         sink.abort().await;
                         response[0] = wire::RESP_NACK as u8;
                         response_len = 2;
@@ -2462,7 +2486,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     }
                 }
                 if abort_pending {
-                    monitor.record_activity(false);
+                    set_transfer_activity(monitor, persistence, false);
                     sink.abort().await;
                     if timings.has_activity() {
                         persistence.on_transfer_timings(&timings);
@@ -2652,7 +2676,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             break;
                         }
                         client.abort_upload();
-                        monitor.record_activity(false);
+                        set_transfer_activity(monitor, persistence, false);
                         sink.abort().await;
                         refresh_pending = false;
                         persistence.on_transfer_timings(&timings);
@@ -2754,7 +2778,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     refresh_mode = result.refresh_mode;
                                 }
                                 if result.abort_pending {
-                                    monitor.record_activity(false);
+                                    set_transfer_activity(monitor, persistence, false);
                                     sink.abort().await;
                                 }
                             }
@@ -2768,6 +2792,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     }
                 }
                 if refresh_pending {
+                    set_transfer_activity(monitor, persistence, true);
                     timings.conn_interval_us =
                         connection.raw().params().conn_interval.as_micros() as u32;
                     let ref_start = Instant::now();
@@ -2787,7 +2812,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     timings.rx_phy = info.rx_phy;
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
-                        monitor.record_activity(false);
+                        set_transfer_activity(monitor, persistence, false);
                         if !notify_or_teardown(
                             command,
                             connection,

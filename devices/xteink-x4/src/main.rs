@@ -293,10 +293,13 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
         let now_ms = Instant::now().as_millis() as u32;
         #[cfg(feature = "calibrated-guard")]
-        if !opportunistic && sleep_reporter.measurement_due() {
-            let _ = hooks.enqueue(HOOK_RC_CAL);
-        } else {
-            let _ = hooks.cancel(HOOK_RC_CAL);
+        {
+            let cal_busy = usb_sense.is_high() || app::TELEMETRY.is_ble_transfer_active();
+            if !opportunistic && !cal_busy && sleep_reporter.measurement_due() {
+                let _ = hooks.enqueue(HOOK_RC_CAL);
+            } else {
+                let _ = hooks.cancel(HOOK_RC_CAL);
+            }
         }
         WAKE_QUEUE.lock(|q| hooks.drain_queue(&mut q.borrow_mut()));
         #[cfg(feature = "sleep-diagnostics")]
@@ -324,7 +327,9 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             #[cfg(feature = "sleep-diagnostics")]
             let probe_start = Instant::now();
             #[cfg(feature = "calibrated-guard")]
-            let rc_cal = if plan.overlap.contains(HOOK_RC_CAL) {
+            let rc_cal = if plan.overlap.contains(HOOK_RC_CAL)
+                && !(usb_sense.is_high() || app::TELEMETRY.is_ble_transfer_active())
+            {
                 let start = Instant::now();
                 sleep_reporter
                     .begin_measurement()
@@ -473,10 +478,15 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             continue;
         }
 
+        // Deep-sleep veto: never enter deep sleep while USB, buttons, or any BLE
+        // connection is active. CPU 160 MHz boost is gated separately on active
+        // transfer/USB/button work so an idle BLE connection drops to 80 MHz and
+        // stays eligible for RC calibration.
         let stay_awake = usb_high || button_stay_awake || app::TELEMETRY.is_ble_connected();
-        let active = stay_awake || button_pending;
+        let cpu_boost =
+            usb_high || button_stay_awake || button_pending || app::TELEMETRY.is_ble_transfer_active();
         #[cfg(feature = "dynamic-cpu-clock")]
-        od_esp32::power::set_awake_cpu_speed(active);
+        od_esp32::power::set_awake_cpu_speed(cpu_boost);
 
         if idle_sleep.tick(
             dt_ms,
@@ -496,7 +506,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 app::TELEMETRY.deep_sleep_time_seconds(),
             );
         }
-        poll_ms = cadence.next_interval_ms(active, dt_ms);
+        poll_ms = cadence.next_interval_ms(cpu_boost, dt_ms);
         #[cfg(feature = "calibrated-guard")]
         let delay_ms = sleep_reporter.idle_delay(
             poll_ms,
