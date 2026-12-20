@@ -217,11 +217,14 @@ Future<void> runBackgroundMirror() async {
           continue;
         }
 
+        final effectiveRefreshMode = rule.lastSentByTargetMs[targetKey] == null
+            ? 'full'
+            : rule.refreshMode;
         final matchingMode = cfg?.driveModes
-            .where((m) => m.supported && m.name == rule.refreshMode)
+            .where((m) => m.supported && m.name == effectiveRefreshMode)
             .firstOrNull;
         final report = await ble.sendTestPattern(
-          refreshMode: rule.refreshMode,
+          refreshMode: effectiveRefreshMode,
           algorithm: rule.algorithm,
           colorSchemeWire: colorSchemeWire,
           driveMode: matchingMode?.modeIndex,

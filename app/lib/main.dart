@@ -1890,7 +1890,12 @@ class _StudioShellPageState extends State<StudioShellPage>
           );
           await _sendToSelectedTag(
             trigger: force ? 'manual_mirror_now' : 'auto_mirror',
-            refreshModeOverride: rule.refreshMode,
+            refreshModeOverride:
+                rule.lastSentByTargetMs[targetKey] == null
+                ? 'full'
+                : rule.refreshMode,
+            fitModeOverride: 'contain',
+            contrastOverride: 1.0,
           );
           sentAny++;
         }
@@ -3060,6 +3065,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   Future<void> _sendToSelectedTag({
     String trigger = 'foreground',
     String refreshModeOverride = 'full',
+    String? fitModeOverride,
+    double? contrastOverride,
   }) async {
     final photo = _intake.selectedBytes;
     final tag = _ble.selectedTag;
@@ -3073,7 +3080,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     final target = _resolvedBleTarget();
     final cfg = _ble.selectedTagConfig;
     final driveModeOverride = refreshModeOverride == 'full'
-        ? _selectedDriveMode
+        ? (fitModeOverride != null ? 0 : _selectedDriveMode)
         : (cfg?.driveModes
                   .where((m) => m.supported && m.name == refreshModeOverride)
                   .firstOrNull
@@ -3088,8 +3095,8 @@ class _StudioShellPageState extends State<StudioShellPage>
         driveMode: driveModeOverride,
         encodedImage: photo,
         rotationDeg: _intake.rotationDeg,
-        fitMode: _intake.fitMode,
-        contrast: _intake.contrast,
+        fitMode: fitModeOverride ?? _intake.fitMode,
+        contrast: contrastOverride ?? _intake.contrast,
         autoContrast: _intake.autoContrast,
         trigger: trigger,
       );
