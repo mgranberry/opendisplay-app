@@ -5,6 +5,7 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -171,21 +172,47 @@ class AppWidgetMirrorHost(context: Context) {
      * white e-paper background and returns the rendered [Bitmap] for off-main
      * PNG compression.
      *
+     * [targetDensity] controls the logical Android dp density used when
+     * measuring and scaling the widget (e.g., derived from the tag's physical
+     * PPI so widgets scale cleanly across 4.3" vs 7.5" panels instead of using
+     * the phone's 2.6–3.5× display density, which clips text and padding).
+     *
      * Must be invoked on the main/UI thread. Caller owns and must recycle the
      * returned [Bitmap].
      */
-    fun renderSnapshotBitmap(appWidgetId: Int, widthPx: Int, heightPx: Int): Bitmap {
+    fun renderSnapshotBitmap(
+        appWidgetId: Int,
+        widthPx: Int,
+        heightPx: Int,
+        scaleFactor: Float = 1.0f,
+        targetDensityOverride: Float = 0f,
+    ): Bitmap {
         require(widthPx in 1..MAX_SNAPSHOT_DIM && heightPx in 1..MAX_SNAPSHOT_DIM) {
             "Snapshot dimensions must be between 1 and $MAX_SNAPSHOT_DIM px"
         }
         val info = widgetManager.getAppWidgetInfo(appWidgetId)
             ?: throw IllegalStateException("Widget $appWidgetId is no longer bound")
 
-        // Supply dp dimensions (and API 31+ OPTION_APPWIDGET_SIZES) so responsive
-        // RemoteViews adapt to the exact e-paper target dimensions.
-        val density = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
-        val widthDp = (widthPx / density).roundToInt().coerceAtLeast(1)
-        val heightDp = (heightPx / density).roundToInt().coerceAtLeast(1)
+        // Force light mode so dark-theme widgets do not render invisible white
+        // text onto our white e-paper canvas.
+        val lightConfig = Configuration(appContext.resources.configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                Configuration.UI_MODE_NIGHT_NO
+        }
+        val renderContext = appContext.createConfigurationContext(lightConfig)
+
+        val phoneDensity = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        val clampedScale = scaleFactor.coerceIn(0.6f, 2.2f)
+        val baseDensity = if (targetDensityOverride > 0.25f) {
+            targetDensityOverride.coerceIn(0.75f, 3.0f)
+        } else {
+            // Default balanced e-paper density (~1.35× -> ~590×355 dp on 800×480).
+            1.35f
+        }
+        val effectiveDensity = (baseDensity * clampedScale).coerceIn(0.75f, 3.5f)
+        val widthDp = (widthPx / effectiveDensity).roundToInt().coerceAtLeast(1)
+        val heightDp = (heightPx / effectiveDensity).roundToInt().coerceAtLeast(1)
+
         val options = Bundle().apply {
             putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, widthDp)
             putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, widthDp)
@@ -204,17 +231,32 @@ class AppWidgetMirrorHost(context: Context) {
             // Some OEM widgets ignore option updates when restricted.
         }
 
-        val hostView = widgetHost.createView(appContext, appWidgetId, info)
+        val hostView = widgetHost.createView(renderContext, appWidgetId, info)
         hostView.setAppWidget(appWidgetId, info)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                hostView.updateAppWidgetSize(
+                    options,
+                    listOf(SizeF(widthDp.toFloat(), heightDp.toFloat())),
+                )
+            } catch (_: Exception) {
+            }
+        }
 
-        val widthSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
-        val heightSpec = View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+        // Measure in phone-density pixels corresponding to (widthDp, heightDp)
+        // and scale the Canvas onto the exact target (widthPx, heightPx) bitmap.
+        val renderScale = effectiveDensity / phoneDensity
+        val measureW = (widthPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
+        val measureH = (heightPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(measureW, View.MeasureSpec.EXACTLY)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(measureH, View.MeasureSpec.EXACTLY)
         hostView.measure(widthSpec, heightSpec)
-        hostView.layout(0, 0, widthPx, heightPx)
+        hostView.layout(0, 0, measureW, measureH)
 
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.WHITE)
+        canvas.scale(renderScale, renderScale)
         hostView.draw(canvas)
         return bitmap
     }

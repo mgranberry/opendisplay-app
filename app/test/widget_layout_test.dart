@@ -185,8 +185,15 @@ void main() {
             builder: (context, setState) => SingleChildScrollView(
               child: WidgetLayoutEditorCard(
                 board: currentBoard,
-                panelWidth: 400,
-                panelHeight: 300,
+                panelWidth: 800,
+                panelHeight: 480,
+                metrics: const DisplayMetricsSpec(
+                  panelWidth: 800,
+                  panelHeight: 480,
+                  activeWidthMm: 163,
+                  activeHeightMm: 98,
+                  screenDiagonalTenthsInch: 75,
+                ),
                 itemPreviews: const {},
                 autoRuleEnabled: false,
                 onBoardChanged: (next) {
@@ -208,19 +215,19 @@ void main() {
     await tester.tap(find.text('Calendar'));
     await tester.pumpAndSettle();
 
-    // Drag the resize handle in incremental steps (like a real finger drag).
+    // Drag the resize handle smoothly across multiple launcher grid cells.
     final handleCenter = tester.getCenter(
       find.byKey(const ValueKey('resize-w1')),
     );
     final gesture = await tester.startGesture(handleCenter);
-    for (int i = 0; i < 6; i++) {
-      await gesture.moveBy(const Offset(16, 12));
+    for (int i = 0; i < 10; i++) {
+      await gesture.moveBy(const Offset(24, 18));
       await tester.pump(const Duration(milliseconds: 16));
     }
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(currentBoard.items.first.w, greaterThan(0.4));
-    expect(currentBoard.items.first.h, greaterThan(0.4));
+    expect(currentBoard.items.first.w, greaterThan(0.45));
+    expect(currentBoard.items.first.h, greaterThan(0.45));
 
     // Tap preset chip to snap cleanly to Right ½.
     await tester.ensureVisible(find.text('Right ½'));
@@ -230,5 +237,27 @@ void main() {
     expect(currentBoard.items.first.x, closeTo(0.5, 1e-6));
     expect(currentBoard.items.first.w, closeTo(0.5, 1e-6));
     expect(currentBoard.items.first.h, closeTo(1.0, 1e-6));
+  });
+
+  test('DisplayMetricsSpec scales grid and density by physical tag size', () {
+    const en04 = DisplayMetricsSpec(
+      panelWidth: 800,
+      panelHeight: 480,
+      activeWidthMm: 163,
+      activeHeightMm: 98,
+      screenDiagonalTenthsInch: 75,
+    );
+    const x4 = DisplayMetricsSpec(
+      panelWidth: 800,
+      panelHeight: 480,
+      activeWidthMm: 93,
+      activeHeightMm: 56,
+      screenDiagonalTenthsInch: 43,
+    );
+    expect(en04.gridColumns, greaterThan(x4.gridColumns));
+    expect(en04.gridRows, greaterThan(x4.gridRows));
+    expect(x4.effectiveDensity, greaterThan(en04.effectiveDensity));
+    expect(en04.summaryLabel, contains('7.5″'));
+    expect(x4.summaryLabel, contains('4.3″'));
   });
 }

@@ -87,6 +87,13 @@ Future<void> runBackgroundMirror() async {
         final height =
             (cfg != null && cfg.panelHeight > 0) ? cfg.panelHeight : 480;
         final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
+        final metrics = DisplayMetricsSpec(
+          panelWidth: width,
+          panelHeight: height,
+          activeWidthMm: cfg?.activeWidthMm ?? 0,
+          activeHeightMm: cfg?.activeHeightMm ?? 0,
+          screenDiagonalTenthsInch: cfg?.screenDiagonalTenthsInch ?? 0,
+        );
 
         Uint8List? png;
         if (rule.kind == MirrorRuleKind.notification) {
@@ -129,6 +136,7 @@ Future<void> runBackgroundMirror() async {
             appWidgetId: appWidgetId,
             width: width,
             height: height,
+            targetDensity: metrics.effectiveDensity,
           );
         } else if (rule.kind == MirrorRuleKind.layout) {
           final board = layoutStore.boardForId(rule.sourceId) ??
@@ -147,6 +155,8 @@ Future<void> runBackgroundMirror() async {
                 appWidgetId: wid,
                 width: rect.width,
                 height: rect.height,
+                scaleFactor: item.scaleFactor,
+                targetDensity: metrics.effectiveDensity,
               );
               if (snap != null && snap.isNotEmpty) {
                 itemPngs[item.id] = snap;

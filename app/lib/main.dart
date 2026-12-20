@@ -1412,6 +1412,57 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
+  DisplayMetricsSpec _activeDisplayMetrics() {
+    final cfg = _ble.selectedTagConfig;
+    final dims = _activeMirrorDimensions();
+    return DisplayMetricsSpec(
+      panelWidth: dims.width,
+      panelHeight: dims.height,
+      activeWidthMm: cfg?.activeWidthMm ?? 0,
+      activeHeightMm: cfg?.activeHeightMm ?? 0,
+      screenDiagonalTenthsInch: cfg?.screenDiagonalTenthsInch ?? 0,
+    );
+  }
+
+  Future<void> _refreshSingleLayoutItem(WidgetLayoutItem item) async {
+    final metrics = _activeDisplayMetrics();
+    final rect = item.pixelRect(metrics.panelWidth, metrics.panelHeight);
+    Uint8List? snap;
+    if (item.kind == LayoutItemKind.widget) {
+      final wid = int.tryParse(item.sourceId);
+      if (wid == null) return;
+      snap = await _widgetMirror.captureSnapshot(
+        appWidgetId: wid,
+        width: rect.width,
+        height: rect.height,
+        scaleFactor: item.scaleFactor,
+        targetDensity: metrics.effectiveDensity,
+      );
+    } else {
+      final match = CapturedNotification.selectBestForPackage(
+        _notificationMirror.notifications,
+        item.sourceId,
+      );
+      if (match == null) return;
+      NotificationAssets? assets;
+      if (item.privacyFilter == MirrorPrivacyFilter.full &&
+          (match.hasVisuals || match.hasLargeIcon)) {
+        assets = await _notificationMirror.getAssets(match.key);
+      }
+      snap = await renderNotificationCardPng(
+        match,
+        width: rect.width,
+        height: rect.height,
+        privacyFilter: item.privacyFilter,
+        assets: assets,
+      );
+    }
+    if (!mounted || snap == null || snap.isEmpty) return;
+    setState(() {
+      _layoutItemPreviews[item.id] = snap!;
+    });
+  }
+
   Future<Uint8List?> _renderLayoutPng(
     WidgetLayoutBoard board, {
     required int width,
@@ -1419,6 +1470,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     bool updatePreviewCache = false,
   }) async {
     if (board.items.isEmpty) return null;
+    final metrics = _activeDisplayMetrics();
     final itemPngs = <String, Uint8List>{};
     for (final item in board.items) {
       final rect = item.pixelRect(width, height);
@@ -1430,6 +1482,8 @@ class _StudioShellPageState extends State<StudioShellPage>
           appWidgetId: wid,
           width: rect.width,
           height: rect.height,
+          scaleFactor: item.scaleFactor,
+          targetDensity: metrics.effectiveDensity,
         );
       } else {
         final match = CapturedNotification.selectBestForPackage(
@@ -1638,19 +1692,21 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   Widget _buildWidgetLayoutEditorCard() {
     final board = _widgetLayouts.defaultBoard;
-    final dims = _activeMirrorDimensions();
+    final metrics = _activeDisplayMetrics();
     final layoutRule = _mirrorRules.ruleForId(MirrorRule.layoutId(board.id));
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: WidgetLayoutEditorCard(
         board: board,
-        panelWidth: dims.width,
-        panelHeight: dims.height,
+        panelWidth: metrics.panelWidth,
+        panelHeight: metrics.panelHeight,
+        metrics: metrics,
         itemPreviews: _layoutItemPreviews,
         isRefreshing: _layoutRefreshing,
         onBoardChanged: (next) {
           unawaited(_widgetLayouts.saveBoard(next));
         },
+        onItemResized: (item) => unawaited(_refreshSingleLayoutItem(item)),
         onAddWidget: () => unawaited(_addWidgetToLayout()),
         onAddNotification: () => unawaited(_addNotificationToLayout()),
         onRefreshPreviews: () => unawaited(_refreshLayoutPreviews()),
@@ -2034,11 +2090,12 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   Future<void> _snapshotAndroidWidget(BoundAndroidWidget bound) async {
     final gen = ++_mirrorPreviewGeneration;
-    final dims = _activeMirrorDimensions();
+    final metrics = _activeDisplayMetrics();
     final png = await _widgetMirror.captureSnapshot(
       appWidgetId: bound.appWidgetId,
-      width: dims.width,
-      height: dims.height,
+      width: metrics.panelWidth,
+      height: metrics.panelHeight,
+      targetDensity: metrics.effectiveDensity,
     );
     if (!mounted || gen != _mirrorPreviewGeneration) return;
     if (png == null || png.isEmpty) {
@@ -2054,8 +2111,8 @@ class _StudioShellPageState extends State<StudioShellPage>
       _lastMirrorPreviewPng = png;
       _lastMirrorPreviewLabel = '${bound.label} snapshot';
       _lastMirrorPreviewId = 'widget-${bound.appWidgetId}';
-      _lastMirrorPreviewWidth = dims.width;
-      _lastMirrorPreviewHeight = dims.height;
+      _lastMirrorPreviewWidth = metrics.panelWidth;
+      _lastMirrorPreviewHeight = metrics.panelHeight;
       _lastMirrorPreviewIsNotification = false;
     });
     _showSnack('Snapshot updated for ${bound.label}');

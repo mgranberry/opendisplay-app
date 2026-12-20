@@ -1,13 +1,13 @@
 // ignore_for_file: deprecated_member_use
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../android/widget_layout_composer.dart';
 import '../theme/studio_theme.dart';
 
-/// Interactive e-paper bezel canvas for arranging, dragging, resizing, and
-/// previewing multiple Android AppWidgets and mirrored notifications together.
+/// Home-screen-style e-paper widget canvas where users arrange, drag, resize
+/// from any edge or corner, and tune live native Android widget scale using
+/// the target display's real physical size and launcher grid.
 class WidgetLayoutEditorCard extends StatefulWidget {
   const WidgetLayoutEditorCard({
     super.key,
@@ -22,14 +22,18 @@ class WidgetLayoutEditorCard extends StatefulWidget {
     required this.onSendLayout,
     required this.autoRuleEnabled,
     required this.onToggleAutoRule,
+    this.metrics,
+    this.onItemResized,
     this.isRefreshing = false,
   });
 
   final WidgetLayoutBoard board;
   final int panelWidth;
   final int panelHeight;
+  final DisplayMetricsSpec? metrics;
   final Map<String, Uint8List> itemPreviews;
   final ValueChanged<WidgetLayoutBoard> onBoardChanged;
+  final ValueChanged<WidgetLayoutItem>? onItemResized;
   final VoidCallback onAddWidget;
   final VoidCallback onAddNotification;
   final VoidCallback onRefreshPreviews;
@@ -42,9 +46,20 @@ class WidgetLayoutEditorCard extends StatefulWidget {
   State<WidgetLayoutEditorCard> createState() => _WidgetLayoutEditorCardState();
 }
 
+enum _ResizeEdge { left, right, top, bottom, bottomRight }
+
 class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
   String? _selectedItemId;
+  String? _activeItemId;
   bool _snapToGrid = true;
+  String? _lastHapticCellKey;
+
+  DisplayMetricsSpec get _metrics =>
+      widget.metrics ??
+      DisplayMetricsSpec(
+        panelWidth: widget.panelWidth,
+        panelHeight: widget.panelHeight,
+      );
 
   WidgetLayoutItem? _itemById(String id) {
     for (final item in widget.board.items) {
@@ -60,15 +75,634 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
     widget.onBoardChanged(widget.board.upsertItem(updated));
   }
 
-  void _applyPreset(WidgetLayoutItem item, double x, double y, double w, double h) {
-    _updateItem(item.copyWith(x: x, y: y, w: w, h: h).normalized());
+  void _maybeTriggerCellHaptic(WidgetLayoutItem item) {
+    if (!_snapToGrid) return;
+    final cell = item.gridCell(_metrics.gridColumns, _metrics.gridRows);
+    final key = '${cell.col},${cell.row},${cell.colSpan},${cell.rowSpan}';
+    if (key != _lastHapticCellKey) {
+      _lastHapticCellKey = key;
+      HapticFeedback.selectionClick();
+    }
+  }
+
+  void _finishGesture(WidgetLayoutItem item, {required bool resized}) {
+    final finalItem = _snapToGrid
+        ? item.snapToGrid(_metrics.gridColumns, _metrics.gridRows)
+        : item.normalized();
+    setState(() => _activeItemId = null);
+    _lastHapticCellKey = null;
+    _updateItem(finalItem);
+    HapticFeedback.lightImpact();
+    if (resized) {
+      widget.onItemResized?.call(finalItem);
+    }
+  }
+
+  void _applyResizeEdge(
+    WidgetLayoutItem current,
+    _ResizeEdge edge,
+    double dx,
+    double dy,
+  ) {
+    var x = current.x;
+    var y = current.y;
+    var w = current.w;
+    var h = current.h;
+    const minW = WidgetLayoutItem.minWidth;
+    const minH = WidgetLayoutItem.minHeight;
+
+    switch (edge) {
+      case _ResizeEdge.right:
+        w = (w + dx).clamp(minW, 1.0 - x);
+      case _ResizeEdge.bottom:
+        h = (h + dy).clamp(minH, 1.0 - y);
+      case _ResizeEdge.bottomRight:
+        w = (w + dx).clamp(minW, 1.0 - x);
+        h = (h + dy).clamp(minH, 1.0 - y);
+      case _ResizeEdge.left:
+        final right = x + w;
+        x = (x + dx).clamp(0.0, right - minW);
+        w = right - x;
+      case _ResizeEdge.top:
+        final bottom = y + h;
+        y = (y + dy).clamp(0.0, bottom - minH);
+        h = bottom - y;
+    }
+
+    final next = current.copyWith(x: x, y: y, w: w, h: h).normalized();
+    _maybeTriggerCellHaptic(next);
+    _updateItem(next);
+  }
+
+  void _applyPreset(
+    WidgetLayoutItem item,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) {
+    final next = item.copyWith(x: x, y: y, w: w, h: h).normalized();
+    _updateItem(next);
+    HapticFeedback.lightImpact();
+    widget.onItemResized?.call(next);
+  }
+
+  void _adjustScale(WidgetLayoutItem item, double delta) {
+    final nextScale = (item.scaleFactor + delta).clamp(0.6, 2.0);
+    final rounded = (nextScale * 10).round() / 10.0;
+    final next = item.copyWith(scaleFactor: rounded);
+    _updateItem(next);
+    HapticFeedback.selectionClick();
+    widget.onItemResized?.call(next);
+  }
+
+  void _openFullScreenStage() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        fullscreenDialog: true,
+        builder: (ctx) => _FullScreenLayoutStage(
+          parentWidget: widget,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCanvas({bool expanded = false}) {
+    final m = _metrics;
+    final aspect = (m.panelWidth / m.panelHeight.clamp(1, 10000)).clamp(
+      0.4,
+      3.0,
+    );
+    final activeItem = _activeItemId == null ? null : _itemById(_activeItemId!);
+
+    return Container(
+      padding: EdgeInsets.all(expanded ? 14 : 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E1C1A),
+        borderRadius: BorderRadius.circular(expanded ? 18 : 14),
+        border: Border.all(color: StudioColors.hairline),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x24000000),
+            blurRadius: 14,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
+      child: AspectRatio(
+        aspectRatio: aspect,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final cw = constraints.maxWidth;
+            final ch = constraints.maxHeight;
+            return GestureDetector(
+              onTap: () => setState(() => _selectedItemId = null),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: Container(
+                  color: const Color(0xFFFAF9F5),
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      if (_snapToGrid)
+                        Positioned.fill(
+                          child: CustomPaint(
+                            painter: _LauncherGridPainter(
+                              columns: m.gridColumns,
+                              rows: m.gridRows,
+                            ),
+                          ),
+                        ),
+                      // Live magnetic snap ghost showing where the dragged widget will land.
+                      if (activeItem != null && _snapToGrid)
+                        _buildSnapGhost(activeItem, cw, ch),
+                      if (widget.board.items.isEmpty)
+                        const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(16),
+                            child: Text(
+                              'Add widgets or alerts below\nthen drag & stretch them like your home screen',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: StudioColors.mutedInk,
+                              ),
+                            ),
+                          ),
+                        ),
+                      for (final item in widget.board.items)
+                        _buildInteractiveItem(item, cw, ch),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSnapGhost(WidgetLayoutItem item, double cw, double ch) {
+    final snapped = item.snapToGrid(_metrics.gridColumns, _metrics.gridRows);
+    return AnimatedPositioned(
+      key: const ValueKey('snap-ghost'),
+      duration: const Duration(milliseconds: 90),
+      curve: Curves.easeOut,
+      left: snapped.x * cw + 2,
+      top: snapped.y * ch + 2,
+      width: (snapped.w * cw - 4).clamp(4.0, cw),
+      height: (snapped.h * ch - 4).clamp(4.0, ch),
+      child: IgnorePointer(
+        child: Container(
+          decoration: BoxDecoration(
+            color: StudioColors.terracotta.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: StudioColors.terracotta.withValues(alpha: 0.75),
+              width: 2,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInteractiveItem(WidgetLayoutItem item, double cw, double ch) {
+    final isSelected = item.id == _selectedItemId;
+    final isActive = item.id == _activeItemId;
+    final preview = widget.itemPreviews[item.id];
+    final m = _metrics;
+    final px = item.pixelRect(m.panelWidth, m.panelHeight);
+    final cell = item.gridCell(m.gridColumns, m.gridRows);
+
+    return AnimatedPositioned(
+      key: ValueKey('layout-item-${item.id}'),
+      duration: isActive
+          ? Duration.zero
+          : const Duration(milliseconds: 170),
+      curve: Curves.easeOutCubic,
+      left: item.x * cw,
+      top: item.y * ch,
+      width: item.w * cw,
+      height: item.h * ch,
+      child: AnimatedScale(
+        scale: isActive ? 1.03 : 1.0,
+        duration: const Duration(milliseconds: 110),
+        curve: Curves.easeOut,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  setState(() => _selectedItemId = item.id);
+                  HapticFeedback.selectionClick();
+                },
+                onPanStart: (_) {
+                  setState(() {
+                    _selectedItemId = item.id;
+                    _activeItemId = item.id;
+                  });
+                  HapticFeedback.lightImpact();
+                },
+                onPanUpdate: (details) {
+                  final current = _itemById(item.id) ?? item;
+                  final dx = details.delta.dx / cw;
+                  final dy = details.delta.dy / ch;
+                  final next = current.moveBy(dx, dy, snap: false);
+                  _maybeTriggerCellHaptic(next);
+                  _updateItem(next);
+                },
+                onPanEnd: (_) {
+                  final current = _itemById(item.id) ?? item;
+                  _finishGesture(current, resized: false);
+                },
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 130),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(isSelected ? 8 : 4),
+                    border: Border.all(
+                      color: isSelected
+                          ? StudioColors.terracotta
+                          : const Color(0x44000000),
+                      width: isSelected ? 2.5 : 1,
+                    ),
+                    boxShadow: isActive
+                        ? const [
+                            BoxShadow(
+                              color: Color(0x40000000),
+                              blurRadius: 14,
+                              offset: Offset(0, 6),
+                            ),
+                          ]
+                        : isSelected
+                        ? const [
+                            BoxShadow(
+                              color: Color(0x22C46240),
+                              blurRadius: 8,
+                              offset: Offset(0, 2),
+                            ),
+                          ]
+                        : null,
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(isSelected ? 6 : 3),
+                    child: preview != null
+                        ? Image.memory(
+                            preview,
+                            fit: BoxFit.contain,
+                            gaplessPlayback: true,
+                          )
+                        : Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(6),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    item.kind == LayoutItemKind.notification
+                                        ? Icons.notifications_active_outlined
+                                        : Icons.widgets_outlined,
+                                    size: 18,
+                                    color: StudioColors.mutedInk,
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    item.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.black87,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${cell.colSpan}×${cell.rowSpan} · ${px.width}×${px.height}',
+                                    style: const TextStyle(
+                                      fontSize: 9,
+                                      color: StudioColors.mutedInk,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+            ),
+
+            // Live dimension badge while dragging or resizing.
+            if (isActive)
+              Positioned(
+                key: ValueKey('badge-${item.id}'),
+                top: 4,
+                left: 4,
+                child: IgnorePointer(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xDD1E1C1A),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      '${cell.colSpan}×${cell.rowSpan} · ${px.width}×${px.height}px',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
+            // Launcher-style 4-edge handles when selected.
+            if (isSelected) ...[
+              _buildEdgeHandle(item, cw, ch, _ResizeEdge.right),
+              _buildEdgeHandle(item, cw, ch, _ResizeEdge.left),
+              _buildEdgeHandle(item, cw, ch, _ResizeEdge.bottom),
+              _buildEdgeHandle(item, cw, ch, _ResizeEdge.top),
+            ],
+
+            // Always-accessible corner resize handle using direct Listener so
+            // scrolling never steals a resize drag and response is instant.
+            Positioned(
+              key: ValueKey('resize-pos-${item.id}'),
+              right: 0,
+              bottom: 0,
+              child: Listener(
+                key: ValueKey('resize-${item.id}'),
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: (_) {
+                  setState(() {
+                    _selectedItemId = item.id;
+                    _activeItemId = item.id;
+                  });
+                  HapticFeedback.lightImpact();
+                },
+                onPointerMove: (event) {
+                  if (_activeItemId != item.id) return;
+                  final current = _itemById(item.id) ?? item;
+                  _applyResizeEdge(
+                    current,
+                    _ResizeEdge.bottomRight,
+                    event.delta.dx / cw,
+                    event.delta.dy / ch,
+                  );
+                },
+                onPointerUp: (_) {
+                  if (_activeItemId != item.id) return;
+                  final current = _itemById(item.id) ?? item;
+                  _finishGesture(current, resized: true);
+                },
+                onPointerCancel: (_) {
+                  if (_activeItemId != item.id) return;
+                  final current = _itemById(item.id) ?? item;
+                  _finishGesture(current, resized: false);
+                },
+                child: Container(
+                  width: isSelected ? 28 : 24,
+                  height: isSelected ? 28 : 24,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: isSelected
+                        ? StudioColors.terracotta
+                        : const Color(0xCC2B2825),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: Colors.white, width: 1.5),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x33000000), blurRadius: 4),
+                    ],
+                  ),
+                  child: const Icon(
+                    Icons.open_in_full,
+                    size: 13,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEdgeHandle(
+    WidgetLayoutItem item,
+    double cw,
+    double ch,
+    _ResizeEdge edge,
+  ) {
+    final isHorizontal =
+        edge == _ResizeEdge.top || edge == _ResizeEdge.bottom;
+    final pill = Container(
+      width: isHorizontal ? 34 : 7,
+      height: isHorizontal ? 7 : 34,
+      decoration: BoxDecoration(
+        color: StudioColors.terracotta,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: Colors.white, width: 1.2),
+      ),
+    );
+
+    final detector = Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) {
+        setState(() {
+          _selectedItemId = item.id;
+          _activeItemId = item.id;
+        });
+        HapticFeedback.lightImpact();
+      },
+      onPointerMove: (event) {
+        if (_activeItemId != item.id) return;
+        final current = _itemById(item.id) ?? item;
+        _applyResizeEdge(
+          current,
+          edge,
+          event.delta.dx / cw,
+          event.delta.dy / ch,
+        );
+      },
+      onPointerUp: (_) {
+        if (_activeItemId != item.id) return;
+        final current = _itemById(item.id) ?? item;
+        _finishGesture(current, resized: true);
+      },
+      onPointerCancel: (_) {
+        if (_activeItemId != item.id) return;
+        final current = _itemById(item.id) ?? item;
+        _finishGesture(current, resized: false);
+      },
+      child: Container(
+        width: isHorizontal ? 44 : 22,
+        height: isHorizontal ? 22 : 44,
+        alignment: Alignment.center,
+        child: pill,
+      ),
+    );
+
+    return switch (edge) {
+      _ResizeEdge.right => Positioned(
+        right: 0,
+        top: 0,
+        bottom: 0,
+        child: Center(child: detector),
+      ),
+      _ResizeEdge.left => Positioned(
+        left: 0,
+        top: 0,
+        bottom: 0,
+        child: Center(child: detector),
+      ),
+      _ResizeEdge.bottom => Positioned(
+        bottom: 0,
+        left: 0,
+        right: 0,
+        child: Center(child: detector),
+      ),
+      _ResizeEdge.top => Positioned(
+        top: 0,
+        left: 0,
+        right: 0,
+        child: Center(child: detector),
+      ),
+      _ResizeEdge.bottomRight => const SizedBox.shrink(),
+    };
+  }
+
+  Widget _buildSelectedControls(WidgetLayoutItem item) {
+    final m = _metrics;
+    final px = item.pixelRect(m.panelWidth, m.panelHeight);
+    final cell = item.gridCell(m.gridColumns, m.gridRows);
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: StudioColors.canvas,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: StudioColors.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      '${cell.colSpan}×${cell.rowSpan} cells · ${px.width}×${px.height} px · ${(item.scaleFactor * 100).round()}% scale',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: StudioColors.mutedInk,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Smaller text/widget scale',
+                icon: const Icon(Icons.remove_circle_outline, size: 18),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _adjustScale(item, -0.1),
+              ),
+              IconButton(
+                tooltip: 'Larger text/widget scale',
+                icon: const Icon(Icons.add_circle_outline, size: 18),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _adjustScale(item, 0.1),
+              ),
+              IconButton(
+                tooltip: 'Bring to front',
+                icon: const Icon(Icons.flip_to_front, size: 18),
+                visualDensity: VisualDensity.compact,
+                onPressed: () =>
+                    widget.onBoardChanged(widget.board.bringToFront(item.id)),
+              ),
+              IconButton(
+                tooltip: 'Send to back',
+                icon: const Icon(Icons.flip_to_back, size: 18),
+                visualDensity: VisualDensity.compact,
+                onPressed: () =>
+                    widget.onBoardChanged(widget.board.sendToBack(item.id)),
+              ),
+              IconButton(
+                tooltip: 'Remove from layout',
+                icon: const Icon(Icons.delete_outline, size: 18),
+                visualDensity: VisualDensity.compact,
+                onPressed: () {
+                  setState(() => _selectedItemId = null);
+                  widget.onBoardChanged(widget.board.removeItem(item.id));
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              ActionChip(
+                label: const Text('Full', style: TextStyle(fontSize: 11)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _applyPreset(item, 0, 0, 1, 1),
+              ),
+              ActionChip(
+                label: const Text('Left ½', style: TextStyle(fontSize: 11)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _applyPreset(item, 0, 0, 0.5, 1),
+              ),
+              ActionChip(
+                label: const Text('Right ½', style: TextStyle(fontSize: 11)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _applyPreset(item, 0.5, 0, 0.5, 1),
+              ),
+              ActionChip(
+                label: const Text('Top ½', style: TextStyle(fontSize: 11)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _applyPreset(item, 0, 0, 1, 0.5),
+              ),
+              ActionChip(
+                label: const Text('Bottom ½', style: TextStyle(fontSize: 11)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _applyPreset(item, 0, 0.5, 1, 0.5),
+              ),
+              ActionChip(
+                label: const Text('Quarter', style: TextStyle(fontSize: 11)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _applyPreset(item, item.x, item.y, 0.5, 0.5),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final aspect = (widget.panelWidth / widget.panelHeight.clamp(1, 10000))
-        .clamp(0.4, 3.0);
     final selected = _selectedItem;
+    final m = _metrics;
 
     return Card(
       child: Padding(
@@ -78,21 +712,23 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
           children: [
             Row(
               children: [
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
+                      const Text(
                         'Editable Device Layout',
                         style: TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      SizedBox(height: 2),
+                      const SizedBox(height: 2),
                       Text(
-                        'Drag widgets to arrange and pull the corner handle to resize',
-                        style: TextStyle(
+                        m.summaryLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
                           fontSize: 12,
                           color: StudioColors.mutedInk,
                         ),
@@ -101,70 +737,27 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   ),
                 ),
                 FilterChip(
-                  label: const Text('Grid', style: TextStyle(fontSize: 11)),
+                  label: const Text('Snap', style: TextStyle(fontSize: 11)),
                   selected: _snapToGrid,
                   visualDensity: VisualDensity.compact,
                   onSelected: (v) => setState(() => _snapToGrid = v),
                 ),
+                IconButton(
+                  tooltip: 'Expand full-screen editor',
+                  icon: const Icon(Icons.fullscreen, size: 20),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _openFullScreenStage,
+                ),
               ],
             ),
             const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: const Color(0xFF1F1D1B),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: StudioColors.hairline),
-              ),
-              child: AspectRatio(
-                aspectRatio: aspect,
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final cw = constraints.maxWidth;
-                    final ch = constraints.maxHeight;
-                    return GestureDetector(
-                      onTap: () => setState(() => _selectedItemId = null),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: Container(
-                          color: Colors.white,
-                          child: Stack(
-                            children: [
-                              if (_snapToGrid)
-                                Positioned.fill(
-                                  child: CustomPaint(painter: _GridPainter()),
-                                ),
-                              if (widget.board.items.isEmpty)
-                                const Center(
-                                  child: Padding(
-                                    padding: EdgeInsets.all(16),
-                                    child: Text(
-                                      'Add widgets or notifications below\nto compose your e-paper screen',
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: StudioColors.mutedInk,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              for (final item in widget.board.items)
-                                _buildDraggableItem(item, cw, ch),
-                            ],
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ),
+            _buildCanvas(),
             const SizedBox(height: 6),
             Row(
               children: [
                 Expanded(
                   child: Text(
-                    '${widget.panelWidth}×${widget.panelHeight} px · ${widget.board.items.length} item(s)',
+                    '${widget.board.items.length} item(s) · ${m.effectiveDensity.toStringAsFixed(2)}× native scale',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -174,7 +767,9 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   ),
                 ),
                 TextButton.icon(
-                  onPressed: widget.isRefreshing ? null : widget.onRefreshPreviews,
+                  onPressed: widget.isRefreshing
+                      ? null
+                      : widget.onRefreshPreviews,
                   icon: widget.isRefreshing
                       ? const SizedBox(
                           width: 14,
@@ -182,15 +777,18 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.refresh, size: 16),
-                  label: const Text('Refresh Previews', style: TextStyle(fontSize: 12)),
+                  label: const Text(
+                    'Refresh Previews',
+                    style: TextStyle(fontSize: 12),
+                  ),
                 ),
               ],
             ),
             if (selected != null) ...[
-              const Divider(height: 12),
+              const SizedBox(height: 6),
               _buildSelectedControls(selected),
             ],
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -206,8 +804,9 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   label: const Text('Add Alert'),
                 ),
                 FilledButton.icon(
-                  onPressed:
-                      widget.board.items.isEmpty ? null : widget.onSendLayout,
+                  onPressed: widget.board.items.isEmpty
+                      ? null
+                      : widget.onSendLayout,
                   icon: const Icon(Icons.send_outlined, size: 16),
                   label: const Text('Preview & Send'),
                 ),
@@ -235,239 +834,106 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
       ),
     );
   }
+}
 
-  Widget _buildDraggableItem(WidgetLayoutItem item, double cw, double ch) {
-    final isSelected = item.id == _selectedItemId;
-    final left = item.x * cw;
-    final top = item.y * ch;
-    final w = item.w * cw;
-    final h = item.h * ch;
-    final preview = widget.itemPreviews[item.id];
-    final px = item.pixelRect(widget.panelWidth, widget.panelHeight);
+class _FullScreenLayoutStage extends StatefulWidget {
+  const _FullScreenLayoutStage({required this.parentWidget});
 
-    return Positioned(
-      left: left,
-      top: top,
-      width: w,
-      height: h,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => setState(() => _selectedItemId = item.id),
-              onPanStart: (_) => setState(() => _selectedItemId = item.id),
-              onPanUpdate: (details) {
-                final current = _itemById(item.id) ?? item;
-                final dx = details.delta.dx / cw;
-                final dy = details.delta.dy / ch;
-                _updateItem(current.moveBy(dx, dy, snap: false));
-              },
-              onPanEnd: (_) {
-                if (_snapToGrid) {
-                  final current = _itemById(item.id) ?? item;
-                  _updateItem(current.moveBy(0, 0, snap: true));
-                }
-              },
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  border: Border.all(
-                    color: isSelected
-                        ? StudioColors.terracotta
-                        : const Color(0x66000000),
-                    width: isSelected ? 2 : 1,
-                  ),
-                ),
-                child: preview != null
-                    ? Image.memory(
-                        preview,
-                        fit: BoxFit.contain,
-                        gaplessPlayback: true,
-                      )
-                    : Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(4),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                item.kind == LayoutItemKind.notification
-                                    ? Icons.notifications_active_outlined
-                                    : Icons.widgets_outlined,
-                                size: 16,
-                                color: StudioColors.mutedInk,
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                item.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.black87,
-                                ),
-                              ),
-                              Text(
-                                '${px.width}×${px.height}',
-                                style: const TextStyle(
-                                  fontSize: 9,
-                                  color: StudioColors.mutedInk,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-              ),
-            ),
+  final WidgetLayoutEditorCard parentWidget;
+
+  @override
+  State<_FullScreenLayoutStage> createState() => _FullScreenLayoutStageState();
+}
+
+class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
+  late WidgetLayoutBoard _board = widget.parentWidget.board;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.parentWidget;
+    return Scaffold(
+      backgroundColor: StudioColors.canvas,
+      appBar: AppBar(
+        title: const Text('Layout Stage'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh previews',
+            icon: const Icon(Icons.refresh),
+            onPressed: p.onRefreshPreviews,
           ),
-          // Resize handle at bottom-right corner (sibling so it never fights move pan).
-          Positioned(
-            right: 0,
-            bottom: 0,
-            child: GestureDetector(
-              key: ValueKey('resize-${item.id}'),
-              behavior: HitTestBehavior.opaque,
-              onPanStart: (_) => setState(() => _selectedItemId = item.id),
-              onPanUpdate: (details) {
-                final current = _itemById(item.id) ?? item;
-                final dw = details.delta.dx / cw;
-                final dh = details.delta.dy / ch;
-                _updateItem(current.resizeBy(dw, dh, snap: false));
-              },
-              onPanEnd: (_) {
-                if (_snapToGrid) {
-                  final current = _itemById(item.id) ?? item;
-                  _updateItem(current.resizeBy(0, 0, snap: true));
-                }
-              },
-              child: Container(
-                width: 24,
-                height: 24,
-                alignment: Alignment.bottomRight,
-                padding: const EdgeInsets.all(3),
-                decoration: BoxDecoration(
-                  color: isSelected
-                      ? StudioColors.terracotta
-                      : const Color(0xAA333333),
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(6),
-                  ),
-                ),
-                child: const Icon(
-                  Icons.open_in_full,
-                  size: 12,
-                  color: Colors.white,
-                ),
-              ),
-            ),
+          TextButton.icon(
+            onPressed: _board.items.isEmpty
+                ? null
+                : () {
+                    p.onSendLayout();
+                    Navigator.of(context).pop();
+                  },
+            icon: const Icon(Icons.send_outlined, size: 18),
+            label: const Text('Send'),
           ),
         ],
       ),
-    );
-  }
-
-  Widget _buildSelectedControls(WidgetLayoutItem item) {
-    final px = item.pixelRect(widget.panelWidth, widget.panelHeight);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                '${item.label} · ${px.width}×${px.height} px',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            IconButton(
-              tooltip: 'Bring to front',
-              icon: const Icon(Icons.flip_to_front, size: 18),
-              visualDensity: VisualDensity.compact,
-              onPressed: () =>
-                  widget.onBoardChanged(widget.board.bringToFront(item.id)),
-            ),
-            IconButton(
-              tooltip: 'Send to back',
-              icon: const Icon(Icons.flip_to_back, size: 18),
-              visualDensity: VisualDensity.compact,
-              onPressed: () =>
-                  widget.onBoardChanged(widget.board.sendToBack(item.id)),
-            ),
-            IconButton(
-              tooltip: 'Remove from layout',
-              icon: const Icon(Icons.delete_outline, size: 18),
-              visualDensity: VisualDensity.compact,
-              onPressed: () {
-                setState(() => _selectedItemId = null);
-                widget.onBoardChanged(widget.board.removeItem(item.id));
-              },
-            ),
-          ],
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: WidgetLayoutEditorCard(
+            board: _board,
+            panelWidth: p.panelWidth,
+            panelHeight: p.panelHeight,
+            metrics: p.metrics,
+            itemPreviews: p.itemPreviews,
+            isRefreshing: p.isRefreshing,
+            onBoardChanged: (next) {
+              setState(() => _board = next);
+              p.onBoardChanged(next);
+            },
+            onItemResized: p.onItemResized,
+            onAddWidget: p.onAddWidget,
+            onAddNotification: p.onAddNotification,
+            onRefreshPreviews: p.onRefreshPreviews,
+            onSendLayout: p.onSendLayout,
+            autoRuleEnabled: p.autoRuleEnabled,
+            onToggleAutoRule: p.onToggleAutoRule,
+          ),
         ),
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
-          children: [
-            ActionChip(
-              label: const Text('Full', style: TextStyle(fontSize: 11)),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _applyPreset(item, 0, 0, 1, 1),
-            ),
-            ActionChip(
-              label: const Text('Left ½', style: TextStyle(fontSize: 11)),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _applyPreset(item, 0, 0, 0.5, 1),
-            ),
-            ActionChip(
-              label: const Text('Right ½', style: TextStyle(fontSize: 11)),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _applyPreset(item, 0.5, 0, 0.5, 1),
-            ),
-            ActionChip(
-              label: const Text('Top ½', style: TextStyle(fontSize: 11)),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _applyPreset(item, 0, 0, 1, 0.5),
-            ),
-            ActionChip(
-              label: const Text('Bottom ½', style: TextStyle(fontSize: 11)),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _applyPreset(item, 0, 0.5, 1, 0.5),
-            ),
-            ActionChip(
-              label: const Text('Quarter', style: TextStyle(fontSize: 11)),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _applyPreset(item, item.x, item.y, 0.5, 0.5),
-            ),
-          ],
-        ),
-      ],
+      ),
     );
   }
 }
 
-class _GridPainter extends CustomPainter {
+class _LauncherGridPainter extends CustomPainter {
+  const _LauncherGridPainter({required this.columns, required this.rows});
+
+  final int columns;
+  final int rows;
+
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = const Color(0x18000000)
+    final linePaint = Paint()
+      ..color = const Color(0x16000000)
       ..strokeWidth = 0.75;
-    for (int i = 1; i < 4; i++) {
-      final dx = size.width * (i / 4);
-      final dy = size.height * (i / 4);
-      canvas.drawLine(Offset(dx, 0), Offset(dx, size.height), paint);
-      canvas.drawLine(Offset(0, dy), Offset(size.width, dy), paint);
+    final dotPaint = Paint()..color = const Color(0x28000000);
+
+    for (int i = 1; i < columns; i++) {
+      final dx = size.width * (i / columns);
+      canvas.drawLine(Offset(dx, 0), Offset(dx, size.height), linePaint);
+    }
+    for (int j = 1; j < rows; j++) {
+      final dy = size.height * (j / rows);
+      canvas.drawLine(Offset(0, dy), Offset(size.width, dy), linePaint);
+    }
+    for (int i = 1; i < columns; i++) {
+      for (int j = 1; j < rows; j++) {
+        canvas.drawCircle(
+          Offset(size.width * (i / columns), size.height * (j / rows)),
+          1.6,
+          dotPaint,
+        );
+      }
     }
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _LauncherGridPainter oldDelegate) =>
+      oldDelegate.columns != columns || oldDelegate.rows != rows;
 }

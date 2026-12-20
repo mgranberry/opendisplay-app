@@ -367,9 +367,17 @@ class MainActivity : FlutterActivity() {
                             ?: return@setMethodCallHandler result.error("bad_args", "Missing width", null)
                         val height = call.argument<Int>("height")
                             ?: return@setMethodCallHandler result.error("bad_args", "Missing height", null)
+                        val scaleFactor = (call.argument<Double>("scaleFactor") ?: 1.0).toFloat()
+                        val targetDensity = (call.argument<Double>("targetDensity") ?: 0.0).toFloat()
                         mainHandler.post {
                             val bitmap = try {
-                                widgetMirrorHost.renderSnapshotBitmap(appWidgetId, width, height)
+                                widgetMirrorHost.renderSnapshotBitmap(
+                                    appWidgetId,
+                                    width,
+                                    height,
+                                    scaleFactor = scaleFactor,
+                                    targetDensityOverride = targetDensity,
+                                )
                             } catch (err: Exception) {
                                 result.error("snapshot_failed", err.message, null)
                                 return@post

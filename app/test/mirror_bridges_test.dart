@@ -191,6 +191,8 @@ class _FakeWidgetDriver implements WidgetMirrorDriver {
     required int appWidgetId,
     required int width,
     required int height,
+    double scaleFactor = 1.0,
+    double targetDensity = 0.0,
   }) async {
     if (nextSnapshotError != null) {
       throw nextSnapshotError!;

@@ -8,6 +8,75 @@ import '../mock/studio_mocks.dart';
 
 enum LayoutItemKind { widget, notification }
 
+/// Physical and pixel geometry for a target e-paper display, used to drive
+/// launcher-style cell grids and realistic Android `AppWidget` dp scaling.
+@immutable
+class DisplayMetricsSpec {
+  const DisplayMetricsSpec({
+    required this.panelWidth,
+    required this.panelHeight,
+    this.activeWidthMm = 0,
+    this.activeHeightMm = 0,
+    this.screenDiagonalTenthsInch = 0,
+  });
+
+  final int panelWidth;
+  final int panelHeight;
+  final int activeWidthMm;
+  final int activeHeightMm;
+  final int screenDiagonalTenthsInch;
+
+  bool get hasPhysicalSize => activeWidthMm > 0 && activeHeightMm > 0;
+
+  double get ppi {
+    if (activeWidthMm <= 0 || panelWidth <= 0) return 150.0;
+    return panelWidth / (activeWidthMm / 25.4);
+  }
+
+  /// Balanced Android dp density tuned for readable e-paper widgets.
+  ///
+  /// - Large 7.5" panels (125 PPI) get a roomier density (~1.15×) so rich
+  ///   multi-column calendar/BG widgets fit naturally.
+  /// - Smaller 4.3" panels (218 PPI) get a slightly larger density (~1.45×)
+  ///   so text stays legible without turning into microscopic print.
+  double get effectiveDensity {
+    if (!hasPhysicalSize) return 1.35;
+    return (ppi / 120.0).clamp(1.05, 1.85);
+  }
+
+  /// Launcher grid column count derived from physical width (~27 mm/cell).
+  int get gridColumns {
+    if (activeWidthMm > 0) {
+      return (activeWidthMm / 27.0).round().clamp(3, 8);
+    }
+    return panelWidth >= 600 ? 6 : 4;
+  }
+
+  /// Launcher grid row count derived from physical height (~25 mm/cell).
+  int get gridRows {
+    if (activeHeightMm > 0) {
+      return (activeHeightMm / 25.0).round().clamp(2, 6);
+    }
+    return panelHeight >= 400 ? 4 : 2;
+  }
+
+  String get diagonalLabel {
+    if (screenDiagonalTenthsInch > 0) {
+      return '${(screenDiagonalTenthsInch / 10.0).toStringAsFixed(1)}″';
+    }
+    return '';
+  }
+
+  String get summaryLabel {
+    final parts = <String>[];
+    if (diagonalLabel.isNotEmpty) parts.add(diagonalLabel);
+    parts.add('$panelWidth×$panelHeight');
+    parts.add('$gridColumns×$gridRows grid');
+    if (hasPhysicalSize) parts.add('${ppi.round()} PPI');
+    return parts.join(' · ');
+  }
+}
+
 /// Normalized rectangle on a target e-paper display canvas representing either
 /// a bound Android `AppWidget` or a mirrored notification card.
 @immutable
@@ -22,10 +91,11 @@ class WidgetLayoutItem {
     required this.w,
     required this.h,
     this.privacyFilter = MirrorPrivacyFilter.full,
+    this.scaleFactor = 1.0,
   });
 
-  static const double minWidth = 0.20;
-  static const double minHeight = 0.15;
+  static const double minWidth = 0.16;
+  static const double minHeight = 0.16;
   static const double gridStep = 0.05;
 
   final String id;
@@ -37,10 +107,38 @@ class WidgetLayoutItem {
   final double w;
   final double h;
   final MirrorPrivacyFilter privacyFilter;
+  final double scaleFactor;
 
   static double _snap(double value, bool snap) {
     if (!snap) return value;
     return (value / gridStep).round() * gridStep;
+  }
+
+  /// Snaps position and size to a launcher cell grid ([cols] × [rows]).
+  WidgetLayoutItem snapToGrid(int cols, int rows) {
+    final c = cols.clamp(1, 12);
+    final r = rows.clamp(1, 12);
+    final spanX = (w * c).round().clamp(1, c);
+    final spanY = (h * r).round().clamp(1, r);
+    final cellX = (x * c).round().clamp(0, c - spanX);
+    final cellY = (y * r).round().clamp(0, r - spanY);
+    return copyWith(
+      x: cellX / c,
+      y: cellY / r,
+      w: spanX / c,
+      h: spanY / r,
+    );
+  }
+
+  /// Returns integer launcher cell coordinates (`col`, `row`, `colSpan`, `rowSpan`).
+  ({int col, int row, int colSpan, int rowSpan}) gridCell(int cols, int rows) {
+    final c = cols.clamp(1, 12);
+    final r = rows.clamp(1, 12);
+    final colSpan = (w * c).round().clamp(1, c);
+    final rowSpan = (h * r).round().clamp(1, r);
+    final col = (x * c).round().clamp(0, c - colSpan);
+    final row = (y * r).round().clamp(0, r - rowSpan);
+    return (col: col, row: row, colSpan: colSpan, rowSpan: rowSpan);
   }
 
   /// Clamps position and size strictly inside `[0.0, 1.0]`.
@@ -49,7 +147,8 @@ class WidgetLayoutItem {
     final nh = h.clamp(minHeight, 1.0);
     final nx = x.clamp(0.0, 1.0 - nw);
     final ny = y.clamp(0.0, 1.0 - nh);
-    return copyWith(x: nx, y: ny, w: nw, h: nh);
+    final ns = scaleFactor.clamp(0.6, 2.0);
+    return copyWith(x: nx, y: ny, w: nw, h: nh, scaleFactor: ns);
   }
 
   WidgetLayoutItem moveBy(double dx, double dy, {bool snap = false}) {
@@ -92,6 +191,7 @@ class WidgetLayoutItem {
     double? w,
     double? h,
     MirrorPrivacyFilter? privacyFilter,
+    double? scaleFactor,
   }) {
     return WidgetLayoutItem(
       id: id,
@@ -103,6 +203,7 @@ class WidgetLayoutItem {
       w: w ?? this.w,
       h: h ?? this.h,
       privacyFilter: privacyFilter ?? this.privacyFilter,
+      scaleFactor: scaleFactor ?? this.scaleFactor,
     );
   }
 
@@ -116,6 +217,7 @@ class WidgetLayoutItem {
     'w': w,
     'h': h,
     'privacyFilter': privacyFilter.name,
+    'scaleFactor': scaleFactor,
   };
 
   factory WidgetLayoutItem.fromJson(Map<String, Object?> json) {
@@ -136,6 +238,7 @@ class WidgetLayoutItem {
         (p) => p.name == privacyStr,
         orElse: () => MirrorPrivacyFilter.icon,
       ),
+      scaleFactor: ((json['scaleFactor'] as num?)?.toDouble() ?? 1.0),
     ).normalized();
   }
 }

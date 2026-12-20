@@ -63,6 +63,8 @@ abstract class WidgetMirrorDriver {
     required int appWidgetId,
     required int width,
     required int height,
+    double scaleFactor = 1.0,
+    double targetDensity = 0.0,
   });
   Future<void> removeWidget(int appWidgetId);
 }
@@ -128,11 +130,19 @@ class MethodChannelWidgetMirrorDriver implements WidgetMirrorDriver {
     required int appWidgetId,
     required int width,
     required int height,
+    double scaleFactor = 1.0,
+    double targetDensity = 0.0,
   }) async {
     try {
       return await _methodChannel.invokeMethod<Uint8List>(
         'captureWidgetSnapshot',
-        {'appWidgetId': appWidgetId, 'width': width, 'height': height},
+        {
+          'appWidgetId': appWidgetId,
+          'width': width,
+          'height': height,
+          'scaleFactor': scaleFactor,
+          'targetDensity': targetDensity,
+        },
       );
     } on MissingPluginException {
       return null;
@@ -211,6 +221,8 @@ class WidgetMirrorController extends ChangeNotifier {
     required int appWidgetId,
     required int width,
     required int height,
+    double scaleFactor = 1.0,
+    double targetDensity = 0.0,
   }) async {
     _lastError = null;
     _capturing = true;
@@ -220,6 +232,8 @@ class WidgetMirrorController extends ChangeNotifier {
         appWidgetId: appWidgetId,
         width: width,
         height: height,
+        scaleFactor: scaleFactor,
+        targetDensity: targetDensity,
       );
       if (_disposed) return null;
       return png;
