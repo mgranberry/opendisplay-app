@@ -304,6 +304,75 @@ class LeakageSqlTests(unittest.TestCase):
         self.assertEqual(seg_arms, {(None, "unobserved")})
         self.assertEqual(slope_rows, [])
 
+    def test_sleep_pull_and_input_enable_mismatches_flagged_and_excluded(self):
+        boot_id = 0xAA551122
+        run_id = "synth-pad-config"
+        fw = "leak-schedule-test"
+        download_s = 54_000
+        rows: list[tuple] = [
+            # Step 0: miso_up with SLP_SEL=1 (0x08) but MCU_WPU=0 / MCU_IE=0 -> 0x0D (invalid sleep config)
+            make_advert(run_id, fw, 90, 0, 1, 0x0D, 0x04, 30, boot_id),
+            make_advert(run_id, fw, 17_940, 0, 1, 0x0D, 0x04, 30, boot_id),
+            # Step 1: miso_up with FUN_IE=0 -> 0x01 (invalid active IE)
+            make_advert(run_id, fw, 18_090, 1, 1, 0x01, 0x04, 18_030, boot_id),
+            make_advert(run_id, fw, 35_940, 1, 1, 0x01, 0x04, 18_030, boot_id),
+            # Step 2: miso_up with SLP_SEL=1, MCU_WPU=1 (0x10), MCU_IE=1 (0x40), FUN_IE=1 (0x04), FUN_WPU=1 (0x01) -> 0x5D (valid!)
+            make_advert(run_id, fw, 36_090, 2, 1, 0x5D, 0x04, 36_030, boot_id),
+            make_advert(run_id, fw, 53_970, 2, 1, 0x5D, 0x04, 36_030, boot_id),
+        ]
+        seq = 1
+        mv = 4150.0
+        for idx, (trans_s, slope) in enumerate([(30, -4.0), (18_030, -4.0), (36_030, -4.0)]):
+            seq, mv = populate_step_windows(
+                rows, run_id, fw, boot_id, download_s, seq, trans_s, 600 if idx == 0 else 60, slope, mv
+            )
+
+        seg_rows, slope_rows = run_leakage_sql(rows)
+        by_step_seg = {r[4]: (r[5], r[6], r[7]) for r in seg_rows if r[4] is not None}
+        # Raw register snapshots preserved, bad sleep/IE configs flagged separately.
+        self.assertEqual(by_step_seg[0], ("pad_config_mismatch", 0x0D, 0x04))
+        self.assertEqual(by_step_seg[1], ("pad_config_mismatch", 0x01, 0x04))
+        self.assertEqual(by_step_seg[2], ("miso_up", 0x5D, 0x04))
+        # Only step 2 produces a slope.
+        self.assertEqual(len(slope_rows), 1)
+        self.assertEqual(slope_rows[0][4], 2)
+        self.assertEqual(slope_rows[0][5], "miso_up")
+        self.assertAlmostEqual(slope_rows[0][10], -4.0, delta=0.25)
+
+    def test_truncated_boot_id_suffix_collision_and_zero_suffix(self):
+        fw = "leak-schedule-test"
+        download_s = 54_000
+
+        # Case 1: Two boots sharing 16-bit suffix 0xABCD -> ambiguous, 0 slopes.
+        rows: list[tuple] = [
+            make_advert("synth-collision", fw, 53_970, 2, 1, 0x05, 0x04, 36_030, 0x1234ABCD),
+        ]
+        populate_step_windows(rows, "synth-collision", fw, 0x1234ABCD, download_s, 1, 36_030, 60, -4.0, 4100.0)
+        populate_step_windows(rows, "synth-collision", fw, 0x5678ABCD, download_s, 1, 36_030, 60, -9.0, 4100.0)
+        seg_rows, slope_rows = run_leakage_sql(rows)
+        self.assertEqual(slope_rows, [])
+        self.assertTrue(any(r[2] == 0x1234ABCD and r[5] == "ambiguous" for r in seg_rows))
+        self.assertTrue(any(r[2] == 0x5678ABCD and r[5] == "ambiguous" for r in seg_rows))
+
+        # Case 2: Zero-suffix collision (0x00000000 and 0x00010000) -> ambiguous, 0 slopes.
+        rows_zero_col: list[tuple] = [
+            make_advert("synth-zero-col", fw, 17_940, 0, 0, 0x04, 0x04, 30, 0x00000000),
+        ]
+        populate_step_windows(rows_zero_col, "synth-zero-col", fw, 0x00000000, 18_000, 1, 30, 600, -8.0, 4100.0)
+        populate_step_windows(rows_zero_col, "synth-zero-col", fw, 0x00010000, 18_000, 1, 30, 600, -6.0, 4100.0)
+        _, slope_zero_col = run_leakage_sql(rows_zero_col)
+        self.assertEqual(slope_zero_col, [])
+
+        # Case 3: Single boot with zero suffix (pre-first-connection) -> uniquely matched, valid slope.
+        rows_zero_ok: list[tuple] = [
+            make_advert("synth-zero-ok", fw, 17_940, 0, 0, 0x04, 0x04, 30, 0x00000000),
+        ]
+        populate_step_windows(rows_zero_ok, "synth-zero-ok", fw, 0x00000000, 18_000, 1, 30, 600, -8.0, 4100.0)
+        _, slope_zero_ok = run_leakage_sql(rows_zero_ok)
+        self.assertEqual(len(slope_zero_ok), 1)
+        self.assertEqual(slope_zero_ok[0][5], "control")
+        self.assertAlmostEqual(slope_zero_ok[0][10], -8.0, delta=0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

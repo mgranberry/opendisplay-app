@@ -17,6 +17,10 @@ WITH raw_events AS (
 ), boots AS (
     SELECT DISTINCT run_id, boot_id, (boot_id & 65535) AS boot_lo16
     FROM unique_windows
+), boot_suffix_counts AS (
+    SELECT run_id, boot_lo16, count(*) AS boot_matches
+    FROM boots
+    GROUP BY run_id, boot_lo16
 ), raw_leak_frames AS (
     SELECT
         run_id,
@@ -44,6 +48,7 @@ WITH raw_events AS (
         b.run_id,
         b.boot_id,
         f.step,
+        max(bc.boot_matches) AS boot_matches,
         count(DISTINCT f.arm_id) AS arm_variants,
         count(DISTINCT f.transition_ms) AS trans_variants,
         count(DISTINCT f.gpio7_bits) AS g7_variants,
@@ -55,6 +60,7 @@ WITH raw_events AS (
         max(f.host_utc) AS last_advert_utc
     FROM raw_leak_frames f
     JOIN boots b ON b.run_id = f.run_id AND b.boot_lo16 = f.boot_lo16
+    JOIN boot_suffix_counts bc ON bc.run_id = b.run_id AND bc.boot_lo16 = b.boot_lo16
     GROUP BY b.run_id, b.boot_id, f.step
 ), leak_steps AS (
     SELECT
@@ -62,7 +68,8 @@ WITH raw_events AS (
         boot_id,
         step,
         CASE
-            WHEN arm_variants > 1
+            WHEN boot_matches > 1
+              OR arm_variants > 1
               OR trans_variants > 1
               OR g7_variants > 1
               OR g6_variants > 1
@@ -73,6 +80,23 @@ WITH raw_events AS (
             WHEN (gpio7_bits & 3) <> (CASE WHEN arm_id IN (1, 3) THEN 1 ELSE 0 END)
               OR (gpio6_bits & 3) <> (CASE WHEN arm_id IN (2, 3) THEN 2 ELSE 0 END)
             THEN 'pull_mismatch'
+            WHEN (gpio7_bits & 4) = 0
+              OR (gpio6_bits & 4) = 0
+              OR (
+                  (gpio7_bits & 8) <> 0
+                  AND (
+                      ((gpio7_bits >> 4) & 3) <> (CASE WHEN arm_id IN (1, 3) THEN 1 ELSE 0 END)
+                      OR (gpio7_bits & 64) = 0
+                  )
+              )
+              OR (
+                  (gpio6_bits & 8) <> 0
+                  AND (
+                      ((gpio6_bits >> 4) & 3) <> (CASE WHEN arm_id IN (2, 3) THEN 2 ELSE 0 END)
+                      OR (gpio6_bits & 64) = 0
+                  )
+              )
+            THEN 'pad_config_mismatch'
             WHEN arm_id = 0 THEN 'control'
             WHEN arm_id = 1 THEN 'miso_up'
             WHEN arm_id = 2 THEN 'busy_down'
@@ -167,7 +191,7 @@ WITH buckets AS (
            median(battery_last_mv) AS mv
     FROM leakage_intervals
     WHERE card <> 'transition'
-      AND schedule_arm NOT IN ('transition', 'unobserved', 'ambiguous', 'pull_mismatch', 'unknown')
+      AND schedule_arm NOT IN ('transition', 'unobserved', 'ambiguous', 'pull_mismatch', 'pad_config_mismatch', 'unknown')
       AND reason = 'refresh'
       AND battery_count > 0
       AND span_ms BETWEEN 20000 AND 35000
