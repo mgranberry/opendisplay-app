@@ -224,6 +224,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   StreamSubscription<void>? _quickSendSub;
   late final NotificationMirrorController _notificationMirror;
   late final WidgetMirrorController _widgetMirror;
+  Uint8List? _lastMirrorPreviewPng;
+  String? _lastMirrorPreviewLabel;
 
   StudioDestination _destination = StudioDestination.studio;
   late final TextEditingController _tagsSearchController =
@@ -1134,14 +1136,16 @@ class _StudioShellPageState extends State<StudioShellPage>
         height: dims.height,
         privacyFilter: _mocks.privacyFilter,
       );
+      if (!mounted) return;
+      setState(() {
+        _lastMirrorPreviewPng = png;
+        _lastMirrorPreviewLabel = '${notification.appLabel} notification';
+      });
       await _intake.loadInMemoryImage(
         png,
         id: 'notif-${notification.key.hashCode}-${notification.postTimeMs}',
       );
-      if (mounted) {
-        setState(() => _destination = StudioDestination.studio);
-        _showSnack('Loaded ${notification.appLabel} notification into Studio');
-      }
+      _showSnack('Preview updated for ${notification.appLabel}');
     } catch (err) {
       _showSnack('Failed to render notification: $err');
     }
@@ -1164,54 +1168,101 @@ class _StudioShellPageState extends State<StudioShellPage>
       context: context,
       isScrollControlled: true,
       builder: (ctx) {
-        return SafeArea(
-          child: SizedBox(
-            height: 420,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-                  child: Row(
+        var query = '';
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final needle = query.trim().toLowerCase();
+            final filtered = needle.isEmpty
+                ? providers
+                : providers
+                      .where(
+                        (p) =>
+                            p.label.toLowerCase().contains(needle) ||
+                            p.packageName.toLowerCase().contains(needle),
+                      )
+                      .toList(growable: false);
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+                ),
+                child: SizedBox(
+                  height: 460,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Expanded(
-                        child: Text(
-                          'Choose Android Widget',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                          ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                        child: Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Choose Android Widget',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => Navigator.of(ctx).pop(''),
+                              child: const Text('System picker'),
+                            ),
+                          ],
                         ),
                       ),
-                      TextButton(
-                        onPressed: () => Navigator.of(ctx).pop(''),
-                        child: const Text('System picker'),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                        child: TextField(
+                          decoration: const InputDecoration(
+                            hintText: 'Search widgets or apps…',
+                            prefixIcon: Icon(Icons.search, size: 20),
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (v) => setSheetState(() => query = v),
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      Expanded(
+                        child: filtered.isEmpty
+                            ? const Center(
+                                child: Text(
+                                  'No matching widgets found',
+                                  style: TextStyle(
+                                    color: StudioColors.mutedInk,
+                                  ),
+                                ),
+                              )
+                            : ListView.separated(
+                                itemCount: filtered.length,
+                                separatorBuilder: (_, _) =>
+                                    const Divider(height: 1),
+                                itemBuilder: (_, index) {
+                                  final p = filtered[index];
+                                  return ListTile(
+                                    leading: const Icon(
+                                      Icons.widgets_outlined,
+                                      color: StudioColors.terracotta,
+                                    ),
+                                    title: Text(p.label),
+                                    subtitle: Text(
+                                      '${p.packageName} · ${p.minWidth}×${p.minHeight} dp',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    onTap: () =>
+                                        Navigator.of(ctx).pop(p.provider),
+                                  );
+                                },
+                              ),
                       ),
                     ],
                   ),
                 ),
-                const Divider(height: 1),
-                Expanded(
-                  child: ListView.separated(
-                    itemCount: providers.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (_, index) {
-                      final p = providers[index];
-                      return ListTile(
-                        title: Text(p.label),
-                        subtitle: Text(
-                          '${p.packageName} · ${p.minWidth}×${p.minHeight} dp',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        onTap: () => Navigator.of(ctx).pop(p.provider),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -1242,11 +1293,71 @@ class _StudioShellPageState extends State<StudioShellPage>
       );
       return;
     }
+    if (!mounted) return;
+    setState(() {
+      _lastMirrorPreviewPng = png;
+      _lastMirrorPreviewLabel = '${bound.label} snapshot';
+    });
     await _intake.loadInMemoryImage(png, id: 'widget-${bound.appWidgetId}');
-    if (mounted) {
-      setState(() => _destination = StudioDestination.studio);
-      _showSnack('Loaded ${bound.label} snapshot into Studio');
-    }
+    _showSnack('Snapshot updated for ${bound.label}');
+  }
+
+  Widget _buildInlineMirrorPreviewCard() {
+    final png = _lastMirrorPreviewPng;
+    if (png == null) return const SizedBox.shrink();
+    final dims = _activeMirrorDimensions();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: StudioCardSection(
+        title: _lastMirrorPreviewLabel ?? 'Live Preview',
+        subtitle: 'Rendered at ${dims.width}×${dims.height} px',
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  border: Border.all(color: StudioColors.hairline),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Image.memory(
+                  png,
+                  fit: BoxFit.contain,
+                  height: 180,
+                  gaplessPlayback: true,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: () {
+                      setState(() => _destination = StudioDestination.studio);
+                    },
+                    icon: const Icon(Icons.send_outlined, size: 18),
+                    label: const Text('Open in Studio'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: () {
+                    setState(() {
+                      _lastMirrorPreviewPng = null;
+                      _lastMirrorPreviewLabel = null;
+                    });
+                  },
+                  child: const Text('Clear'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildNotificationMirrorSection() {
@@ -1577,7 +1688,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     return ListView(
       key: const ValueKey('widgets_view'),
       padding: const EdgeInsets.all(16),
-      children: [_buildWidgetStudioSection()],
+      children: [_buildInlineMirrorPreviewCard(), _buildWidgetStudioSection()],
     );
   }
 
@@ -1585,7 +1696,10 @@ class _StudioShellPageState extends State<StudioShellPage>
     return ListView(
       key: const ValueKey('mirror_view'),
       padding: const EdgeInsets.all(16),
-      children: [_buildNotificationMirrorSection()],
+      children: [
+        _buildInlineMirrorPreviewCard(),
+        _buildNotificationMirrorSection(),
+      ],
     );
   }
 
@@ -1594,6 +1708,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       key: const ValueKey('widgets_and_mirror_view'),
       padding: const EdgeInsets.all(16),
       children: [
+        _buildInlineMirrorPreviewCard(),
         _buildNotificationMirrorSection(),
         const SizedBox(height: 12),
         _buildWidgetStudioSection(),

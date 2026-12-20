@@ -242,6 +242,7 @@ class MainActivity : FlutterActivity() {
                                 ComponentName(this, QuickSendTileService::class.java),
                             )
                         }
+                        OpenDisplayWidgetProvider.updateAll(this)
                         result.success(true)
                     }
                     else -> result.notImplemented()
