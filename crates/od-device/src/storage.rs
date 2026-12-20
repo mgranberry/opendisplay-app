@@ -637,8 +637,11 @@ pub enum ConfigWriteStep<'a> {
 }
 
 /// Bounded reassembler for `CMD_CONFIG_WRITE` + `CMD_CONFIG_CHUNK` frames.
+///
+/// Borrows caller-provided scratch storage on each [`push`](Self::push) so BLE
+/// transports can share one session scratch buffer across config writes, image
+/// decompression, and OTA staging.
 pub struct ConfigWriteReassembler {
-    buf: [u8; ConfigWriter::MAX_SIZE],
     expected_len: usize,
     received: usize,
     active: bool,
@@ -647,7 +650,6 @@ pub struct ConfigWriteReassembler {
 impl ConfigWriteReassembler {
     pub const fn new() -> Self {
         Self {
-            buf: [0u8; ConfigWriter::MAX_SIZE],
             expected_len: 0,
             received: 0,
             active: false,
@@ -660,7 +662,7 @@ impl ConfigWriteReassembler {
         self.active = false;
     }
 
-    pub fn push(&mut self, frame: &[u8]) -> ConfigWriteStep<'_> {
+    pub fn push<'a>(&mut self, frame: &[u8], buf: &'a mut [u8]) -> ConfigWriteStep<'a> {
         let Ok(cmd) = CommandDecoder::decode(frame) else {
             self.reset();
             return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
@@ -669,12 +671,13 @@ impl ConfigWriteReassembler {
             Command::ConfigWrite(ConfigWritePayload::Single { data }) => {
                 self.reset();
                 if data.len() > MAX_PERSISTED_CONFIG_LEN
+                    || data.len() > buf.len()
                     || FlexEnvelope::parse_validated(data).is_err()
                 {
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 }
-                self.buf[..data.len()].copy_from_slice(data);
-                ConfigWriteStep::Complete(&self.buf[..data.len()])
+                buf[..data.len()].copy_from_slice(data);
+                ConfigWriteStep::Complete(&buf[..data.len()])
             }
             Command::ConfigWrite(ConfigWritePayload::FirstChunk { total_len, data }) => {
                 let total = usize::from(total_len);
@@ -682,11 +685,12 @@ impl ConfigWriteReassembler {
                     || total > MAX_PERSISTED_CONFIG_LEN
                     || data.len() > total
                     || total > ConfigWriter::MAX_SIZE
+                    || total > buf.len()
                 {
                     self.reset();
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 }
-                self.buf[..data.len()].copy_from_slice(data);
+                buf[..data.len()].copy_from_slice(data);
                 self.expected_len = total;
                 self.received = data.len();
                 self.active = true;
@@ -700,21 +704,21 @@ impl ConfigWriteReassembler {
                     self.reset();
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 };
-                if next > self.expected_len {
+                if next > self.expected_len || next > buf.len() {
                     self.reset();
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 }
-                self.buf[self.received..next].copy_from_slice(data);
+                buf[self.received..next].copy_from_slice(data);
                 self.received = next;
                 if self.received == self.expected_len {
                     self.active = false;
                     let total = self.expected_len;
                     self.expected_len = 0;
                     self.received = 0;
-                    if FlexEnvelope::parse_validated(&self.buf[..total]).is_err() {
+                    if FlexEnvelope::parse_validated(&buf[..total]).is_err() {
                         return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                     }
-                    ConfigWriteStep::Complete(&self.buf[..total])
+                    ConfigWriteStep::Complete(&buf[..total])
                 } else {
                     ConfigWriteStep::PendingAck
                 }
@@ -977,12 +981,13 @@ mod tests {
         assert!(big_len > ConfigWriter::CHUNK_SIZE);
         let mut writer = ConfigWriter::new(&big_cfg[..big_len]).unwrap();
         let mut reassembler = ConfigWriteReassembler::new();
+        let mut scratch = [0u8; MAX_PERSISTED_CONFIG_LEN];
         let mut step_count = 0usize;
         let mut fbuf = [0u8; 256];
         while let Some(frame) = writer.next_frame(&mut fbuf).unwrap() {
             step_count += 1;
             let opcode = frame.opcode as u8;
-            match reassembler.push(frame.bytes) {
+            match reassembler.push(frame.bytes, &mut scratch) {
                 ConfigWriteStep::PendingAck => {
                     let ack = [wire::RESP_ACK as u8, opcode];
                     writer.accept_response(&ack).unwrap();
@@ -996,6 +1001,15 @@ mod tests {
             }
         }
         assert!(step_count >= 2);
+
+        // Undersized scratch buffer must be rejected cleanly without corrupting state.
+        let mut short_writer = ConfigWriter::new(&big_cfg[..big_len]).unwrap();
+        let first_frame = short_writer.next_frame(&mut fbuf).unwrap().unwrap();
+        let mut tiny_scratch = [0u8; 16];
+        assert_eq!(
+            reassembler.push(first_frame.bytes, &mut tiny_scratch),
+            ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8)
+        );
     }
 
     #[test]

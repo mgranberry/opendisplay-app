@@ -28,10 +28,12 @@ pub fn mark_ota_valid() {
 }
 
 /// Unified BLE OTA sink for ESP32-C3 (`ota_0` / `ota_1` dual-slot with rollback).
+///
+/// Write staging uses the caller-provided shared session scratch buffer
+/// (mutually exclusive with image inflate and config writes).
 pub struct EspOtaSink {
     slot_size: u32,
     next_erase_offset: u32,
-    stage: [u8; STAGE_LEN],
     stage_len: usize,
     stage_base: u32,
 }
@@ -52,18 +54,20 @@ impl EspOtaSink {
         Self {
             slot_size,
             next_erase_offset: 0,
-            stage: [0xFFu8; STAGE_LEN],
             stage_len: 0,
             stage_base: 0,
         }
     }
 
-    fn flush_stage(&mut self) -> Result<(), OtaErrorCode> {
+    fn flush_stage(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
         if self.stage_len == 0 {
             return Ok(());
         }
+        if stage.len() < STAGE_LEN || self.stage_len > STAGE_LEN {
+            return Err(OtaErrorCode::BadState);
+        }
         let aligned_len = self.stage_len.next_multiple_of(4);
-        self.stage[self.stage_len..aligned_len].fill(0xFF);
+        stage[self.stage_len..aligned_len].fill(0xFF);
 
         let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
         let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
@@ -82,7 +86,7 @@ impl EspOtaSink {
             self.next_erase_offset += SECTOR_SIZE;
         }
         region
-            .write(self.stage_base, &self.stage[..aligned_len])
+            .write(self.stage_base, &stage[..aligned_len])
             .map_err(|_| OtaErrorCode::FlashError)?;
 
         self.stage_base += self.stage_len as u32;
@@ -113,24 +117,32 @@ impl OtaSink for EspOtaSink {
         Ok(())
     }
 
-    async fn write_chunk(&mut self, offset: u32, mut data: &[u8]) -> Result<(), OtaErrorCode> {
+    async fn write_chunk(
+        &mut self,
+        offset: u32,
+        mut data: &[u8],
+        stage: &mut [u8],
+    ) -> Result<(), OtaErrorCode> {
+        if stage.len() < STAGE_LEN {
+            return Err(OtaErrorCode::BadState);
+        }
         if offset != self.stage_base + self.stage_len as u32 {
             return Err(OtaErrorCode::BadState);
         }
         while !data.is_empty() {
             let take = (STAGE_LEN - self.stage_len).min(data.len());
-            self.stage[self.stage_len..self.stage_len + take].copy_from_slice(&data[..take]);
+            stage[self.stage_len..self.stage_len + take].copy_from_slice(&data[..take]);
             self.stage_len += take;
             data = &data[take..];
             if self.stage_len == STAGE_LEN {
-                self.flush_stage()?;
+                self.flush_stage(stage)?;
             }
         }
         Ok(())
     }
 
-    async fn finish(&mut self) -> Result<(), OtaErrorCode> {
-        self.flush_stage()?;
+    async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+        self.flush_stage(stage)?;
         let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
         let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
             .map_err(|_| OtaErrorCode::FlashError)?;

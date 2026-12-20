@@ -7,7 +7,6 @@ use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use od_device::ota::OtaSink;
 use od_nrf::storage::SharedFlash;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
-use static_cell::ConstStaticCell;
 
 /// Active application slot size (444 KiB = `0x0000_3000..0x0007_2000`).
 const ACTIVE_SLOT_SIZE: u32 = 444 * 1024;
@@ -45,9 +44,11 @@ pub async fn mark_ota_booted(flash: &SharedFlash) {
 }
 
 /// Timeslot-safe `embassy-boot` OTA sink for nRF52840.
+///
+/// Flash-page staging uses the caller-provided shared session scratch buffer
+/// (mutually exclusive with image inflate and config writes).
 pub struct NrfOtaSink<'a> {
     flash: &'a SharedFlash,
-    stage: &'static mut [u8; STAGE_LEN],
     stage_len: usize,
     stage_base: u32,
     image_len: u32,
@@ -58,12 +59,8 @@ pub struct NrfOtaSink<'a> {
 
 impl<'a> NrfOtaSink<'a> {
     pub fn new(flash: &'a SharedFlash) -> Self {
-        // Only one OTA sink is created per boot. Keep the page out of the async task's
-        // by-value state so entering the BLE service doesn't copy it through the stack.
-        static STAGE: ConstStaticCell<[u8; STAGE_LEN]> = ConstStaticCell::new([0; STAGE_LEN]);
         Self {
             flash,
-            stage: STAGE.take(),
             stage_len: 0,
             stage_base: 0,
             image_len: 0,
@@ -89,22 +86,25 @@ impl<'a> NrfOtaSink<'a> {
         Ok(())
     }
 
-    async fn flush_stage(&mut self) -> Result<(), OtaErrorCode> {
+    async fn flush_stage(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
         if self.stage_len == 0 {
             return Ok(());
         }
+        if stage.len() < STAGE_LEN || self.stage_len > STAGE_LEN {
+            return Err(OtaErrorCode::BadState);
+        }
         let aligned_len = self.stage_len.next_multiple_of(4);
-        self.stage[self.stage_len..aligned_len].fill(0xFF);
+        stage[self.stage_len..aligned_len].fill(0xFF);
 
         if self.next_erase <= self.stage_base {
             self.wait_for_erase().await?;
         }
         let mut dfu = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash).dfu;
-        dfu.write(self.stage_base, &self.stage[..aligned_len])
+        dfu.write(self.stage_base, &stage[..aligned_len])
             .await
             .map_err(|_| OtaErrorCode::FlashError)?;
         let mut written = [0u8; READBACK_LEN];
-        for (index, expected) in self.stage[..aligned_len].chunks(READBACK_LEN).enumerate() {
+        for (index, expected) in stage[..aligned_len].chunks(READBACK_LEN).enumerate() {
             let offset = self.stage_base + (index * READBACK_LEN) as u32;
             let readback = &mut written[..expected.len()];
             dfu.read(offset, readback)
@@ -159,7 +159,15 @@ impl OtaSink for NrfOtaSink<'_> {
         Ok(())
     }
 
-    async fn write_chunk(&mut self, offset: u32, mut data: &[u8]) -> Result<(), OtaErrorCode> {
+    async fn write_chunk(
+        &mut self,
+        offset: u32,
+        mut data: &[u8],
+        stage: &mut [u8],
+    ) -> Result<(), OtaErrorCode> {
+        if stage.len() < STAGE_LEN {
+            return Err(OtaErrorCode::BadState);
+        }
         if offset != self.stage_base + self.stage_len as u32 {
             return Err(OtaErrorCode::BadState);
         }
@@ -171,11 +179,11 @@ impl OtaSink for NrfOtaSink<'_> {
         }
         while !data.is_empty() {
             let take = (STAGE_LEN - self.stage_len).min(data.len());
-            self.stage[self.stage_len..self.stage_len + take].copy_from_slice(&data[..take]);
+            stage[self.stage_len..self.stage_len + take].copy_from_slice(&data[..take]);
             self.stage_len += take;
             data = &data[take..];
             if self.stage_len == STAGE_LEN {
-                self.flush_stage().await?;
+                self.flush_stage(stage).await?;
                 // Give the controller a chance to receive the next frames while
                 // MPSL schedules the erase for the next page in the DFU slot.
                 self.schedule_erase();
@@ -184,11 +192,11 @@ impl OtaSink for NrfOtaSink<'_> {
         Ok(())
     }
 
-    async fn finish(&mut self) -> Result<(), OtaErrorCode> {
+    async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
         if self.image_len == 0 || self.stage_base + self.stage_len as u32 != self.image_len {
             return Err(OtaErrorCode::LengthMismatch);
         }
-        self.flush_stage().await?;
+        self.flush_stage(stage).await?;
         let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
         let mut updater = FirmwareUpdater::new(config, &mut aligned.0);

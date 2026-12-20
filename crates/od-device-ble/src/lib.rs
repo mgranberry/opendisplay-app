@@ -46,7 +46,10 @@ pub const CMD_SLEEP_TRACE: u8 = 0xA4;
 const OPENDISPLAY_BLE_SERVICE_UUID_16: u16 = 0x2446;
 const MAX_PROBE_REPLY_LEN: usize = 128;
 const MAX_CONFIG_CHUNK_FRAME_LEN: usize = 6 + NEXT_DATA_LEN;
-const ASYNC_INFLATE_CHUNK_LEN: usize = 4096;
+/// Shared per-session 4 KiB scratch buffer reused across mutually exclusive
+/// protocol phases: display image inflate, `CMD_CONFIG_WRITE` reassembly
+/// (`<= 4096 B`), and OTA flash-page staging (`<= 4096 B`).
+const SESSION_SCRATCH_LEN: usize = 4096;
 /// Wire-frame staging buffer used ONLY while `DisplaySink::begin_frame()` wakes
 /// the display rail and controller. Stores raw `[len: u16, frame...]` records
 /// (`<= 244 B` each), holding ~48 full-MTU packets (~12 KiB of compressed wire
@@ -910,14 +913,12 @@ async fn run_with_sink_impl<
     let Ok(shared_device) = SharedDevice::<FRAME>::new(config.display) else {
         return;
     };
-    static CHUNK_BUF_PLAIN: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
-    let chunk_buf = init_zeroed_array(&CHUNK_BUF_PLAIN);
+    static SESSION_SCRATCH_PLAIN: StaticCell<[u8; SESSION_SCRATCH_LEN]> = StaticCell::new();
+    let session_scratch = init_zeroed_array(&SESSION_SCRATCH_PLAIN);
     static WIRE_STAGE_PLAIN: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
     let wire_stage = init_zeroed_array(&WIRE_STAGE_PLAIN);
     static OTA_RX_PLAIN: StaticCell<OtaReceiver> = StaticCell::new();
     let ota_rx = OTA_RX_PLAIN.init_with(OtaReceiver::default);
-    static CONFIG_WRITER_PLAIN: StaticCell<ConfigWriteReassembler> = StaticCell::new();
-    let config_writer = CONFIG_WRITER_PLAIN.init_with(ConfigWriteReassembler::new);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
@@ -950,9 +951,8 @@ async fn run_with_sink_impl<
                 &mut persistence,
                 &mut ota_sink,
                 ota_rx,
-                config_writer,
                 &monitor,
-                chunk_buf,
+                session_scratch,
                 wire_stage,
             )
             .await;
@@ -1079,14 +1079,12 @@ async fn run_peripheral_loop<
         return;
     };
 
-    static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
-    let chunk_buf = init_zeroed_array(&CHUNK_BUF_TUNED);
+    static SESSION_SCRATCH_TUNED: StaticCell<[u8; SESSION_SCRATCH_LEN]> = StaticCell::new();
+    let session_scratch = init_zeroed_array(&SESSION_SCRATCH_TUNED);
     static WIRE_STAGE_TUNED: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
     let wire_stage = init_zeroed_array(&WIRE_STAGE_TUNED);
     static OTA_RX_TUNED: StaticCell<OtaReceiver> = StaticCell::new();
     let ota_rx = OTA_RX_TUNED.init_with(OtaReceiver::default);
-    static CONFIG_WRITER_TUNED: StaticCell<ConfigWriteReassembler> = StaticCell::new();
-    let config_writer = CONFIG_WRITER_TUNED.init_with(ConfigWriteReassembler::new);
 
     persistence.mark_healthy().await;
     persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
@@ -1118,9 +1116,8 @@ async fn run_peripheral_loop<
                 &mut persistence,
                 &mut ota_sink,
                 ota_rx,
-                config_writer,
                 &monitor,
-                chunk_buf,
+                session_scratch,
                 wire_stage,
             ),
             tune_link(connection.raw(), stack, &monitor),
@@ -1532,9 +1529,8 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     persistence: &mut P,
     ota_sink: &mut O,
     ota_rx: &mut OtaReceiver,
-    config_writer: &mut ConfigWriteReassembler,
     monitor: &LinkMonitor,
-    chunk_buf: &mut [u8],
+    session_scratch: &mut [u8],
     wire_stage: &mut [u8],
 ) where
     S: DisplaySink,
@@ -1547,7 +1543,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
         connection.raw().disconnect();
         return;
     };
-    config_writer.reset();
+    let mut config_writer = ConfigWriteReassembler::new();
     let mut timings = TransferTimings::default();
     let mut upload_start: Option<Instant> = None;
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -1700,15 +1696,29 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         if od_ota::wire::is_ota_command_frame(bytes) {
                             let mut ota_reply = [0u8; 32];
-                            let action = ota_rx
-                                .handle_frame(
-                                    bytes,
-                                    ota_sink,
-                                    persistence.allow_write(),
+                            let action = if client.is_upload_active() {
+                                match od_ota::wire::encode_error_reply(
+                                    bytes[1],
+                                    od_ota::wire::OtaErrorCode::Busy,
                                     &mut ota_reply,
-                                )
-                                .await;
-                            monitor.record_activity(ota_rx.is_active());
+                                ) {
+                                    Ok(n) => OtaAction::Reply(n),
+                                    Err(_) => OtaAction::None,
+                                }
+                            } else {
+                                config_writer.reset();
+                                ota_rx
+                                    .handle_frame(
+                                        bytes,
+                                        ota_sink,
+                                        session_scratch,
+                                        persistence.allow_write(),
+                                        &mut ota_reply,
+                                    )
+                                    .await
+                            };
+                            monitor
+                                .record_activity(client.is_upload_active() || ota_rx.is_active());
                             match action {
                                 OtaAction::None => {}
                                 OtaAction::Reply(n) => {
@@ -1829,36 +1839,37 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         }
                         if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
                             let mut should_reboot = false;
-                            let send_slice: &[u8] = if client.is_upload_active() {
-                                &[
-                                    wire::RESP_NACK as u8,
-                                    bytes[1],
-                                    wire::OD_ERR_CONFIG_WRITE_BUSY as u8,
-                                ]
-                            } else {
-                                match config_writer.push(bytes) {
-                                    ConfigWriteStep::PendingAck => {
-                                        &[wire::RESP_ACK as u8, bytes[1]]
-                                    }
-                                    ConfigWriteStep::Complete(blob) => {
-                                        if persistence.allow_write()
-                                            && persistence.commit_config(blob).await.is_ok()
-                                        {
-                                            should_reboot = true;
+                            let send_slice: &[u8] =
+                                if client.is_upload_active() || ota_rx.is_active() {
+                                    &[
+                                        wire::RESP_NACK as u8,
+                                        bytes[1],
+                                        wire::OD_ERR_CONFIG_WRITE_BUSY as u8,
+                                    ]
+                                } else {
+                                    match config_writer.push(bytes, session_scratch) {
+                                        ConfigWriteStep::PendingAck => {
                                             &[wire::RESP_ACK as u8, bytes[1]]
-                                        } else {
-                                            &[
-                                                wire::RESP_NACK as u8,
-                                                bytes[1],
-                                                wire::OD_ERR_CONFIG_WRITE_FAILED as u8,
-                                            ]
+                                        }
+                                        ConfigWriteStep::Complete(blob) => {
+                                            if persistence.allow_write()
+                                                && persistence.commit_config(blob).await.is_ok()
+                                            {
+                                                should_reboot = true;
+                                                &[wire::RESP_ACK as u8, bytes[1]]
+                                            } else {
+                                                &[
+                                                    wire::RESP_NACK as u8,
+                                                    bytes[1],
+                                                    wire::OD_ERR_CONFIG_WRITE_FAILED as u8,
+                                                ]
+                                            }
+                                        }
+                                        ConfigWriteStep::Nack(code) => {
+                                            &[wire::RESP_NACK as u8, bytes[1], code]
                                         }
                                     }
-                                    ConfigWriteStep::Nack(code) => {
-                                        &[wire::RESP_NACK as u8, bytes[1], code]
-                                    }
-                                }
-                            };
+                                };
                             if !notify_or_teardown(
                                 command,
                                 connection,
@@ -1996,26 +2007,30 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                 let mut abort_pending = false;
                 if let Some(packet) = packet {
                     let pkt_bytes = packet.as_slice();
-                    if pkt_bytes.len() >= 2
+                    let is_upload_start = pkt_bytes.len() >= 2
                         && pkt_bytes[0] == 0x00
-                        && is_upload_start_opcode(pkt_bytes[1])
-                        && !persistence.allow_write()
-                    {
-                        response[0] = wire::RESP_NACK as u8;
-                        response[1] = pkt_bytes[1];
-                        if pkt_bytes[1] == wire::CMD_DRIVE_WRITE_START as u8 {
-                            response[2] = wire::OD_ERR_DRIVE_PANEL_BUSY as u8;
-                            response[3] = pkt_bytes.get(2).copied().unwrap_or(0);
-                            response_len = 4;
-                        } else {
-                            response[2] = wire::OD_ERR_PANEL_BUSY as u8;
-                            response_len = 3;
+                        && is_upload_start_opcode(pkt_bytes[1]);
+                    if ota_rx.is_active() || (is_upload_start && !persistence.allow_write()) {
+                        // While OTA is active it owns `session_scratch` for flash-page staging,
+                        // so display packets must not run `client` or overwrite the buffer.
+                        if is_upload_start {
+                            response[0] = wire::RESP_NACK as u8;
+                            response[1] = pkt_bytes[1];
+                            if pkt_bytes[1] == wire::CMD_DRIVE_WRITE_START as u8 {
+                                response[2] = wire::OD_ERR_DRIVE_PANEL_BUSY as u8;
+                                response[3] = pkt_bytes.get(2).copied().unwrap_or(0);
+                                response_len = 4;
+                            } else {
+                                response[2] = wire::OD_ERR_PANEL_BUSY as u8;
+                                response_len = 3;
+                            }
                         }
                     } else if pkt_bytes.len() >= 2
                         && pkt_bytes[0] == 0x00
                         && (pkt_bytes[1] == wire::CMD_DIRECT_WRITE_START as u8
                             || pkt_bytes[1] == wire::CMD_PARTIAL_WRITE_START as u8)
                     {
+                        config_writer.reset();
                         let op_byte = pkt_bytes[1];
                         let pkt_len = pkt_bytes.len() as u32;
                         let pkt_start = Instant::now();
@@ -2058,7 +2073,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     let feed_res = client
                                         .feed_initial_drive_data_streaming(
                                             &pkt_bytes[initial_offset..],
-                                            chunk_buf,
+                                            session_scratch,
                                             async |offset, packed| {
                                                 if first_spi_chunk {
                                                     first_spi_chunk = false;
@@ -2127,6 +2142,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         && pkt_bytes[0] == 0x00
                         && pkt_bytes[1] == wire::CMD_DRIVE_WRITE_START as u8
                     {
+                        config_writer.reset();
                         let pkt_len = pkt_bytes.len() as u32;
                         let pkt_start = Instant::now();
                         let temp_c = live_temp_c(persistence);
@@ -2193,7 +2209,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                         let feed_res = client
                                             .feed_initial_drive_data_streaming(
                                                 &pkt_bytes[initial_offset..],
-                                                chunk_buf,
+                                                session_scratch,
                                                 async |offset, packed| {
                                                     if first_spi_chunk {
                                                         first_spi_chunk = false;
@@ -2257,6 +2273,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             }
                         }
                     } else {
+                        config_writer.reset();
                         let pkt_len = pkt_bytes.len() as u32;
                         let pkt_op = pkt_bytes.get(1).copied().map(u32::from).unwrap_or(0);
                         let is_data_frame = matches!(
@@ -2270,7 +2287,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         if let Ok(result) = client
                             .process_packet_with_async_sink(
                                 &packet,
-                                chunk_buf,
+                                session_scratch,
                                 async |offset, packed| {
                                     if first_spi_chunk {
                                         first_spi_chunk = false;
@@ -2594,7 +2611,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             if let Ok(result) = client
                                 .process_packet_with_async_sink(
                                     &pkt,
-                                    chunk_buf,
+                                    session_scratch,
                                     async |offset, packed| {
                                         let spi_start = Instant::now();
                                         let res = sink

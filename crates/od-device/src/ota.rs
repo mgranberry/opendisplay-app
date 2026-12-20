@@ -36,10 +36,18 @@ pub trait OtaSink {
     async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode>;
 
     /// Write a contiguous decompressed chunk at `offset` in the inactive slot.
-    async fn write_chunk(&mut self, offset: u32, data: &[u8]) -> Result<(), OtaErrorCode>;
+    ///
+    /// `stage` is a caller-owned session scratch buffer preserved across calls
+    /// from [`begin`](Self::begin) through [`finish`](Self::finish) / [`abort`](Self::abort).
+    async fn write_chunk(
+        &mut self,
+        offset: u32,
+        data: &[u8],
+        stage: &mut [u8],
+    ) -> Result<(), OtaErrorCode>;
 
-    /// Finalize, flush, and mark the inactive slot pending for the next boot.
-    async fn finish(&mut self) -> Result<(), OtaErrorCode>;
+    /// Finalize, flush any staged bytes in `stage`, and mark the inactive slot pending.
+    async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode>;
 
     /// Abort an in-progress OTA session (best-effort cleanup).
     async fn abort(&mut self) {}
@@ -62,11 +70,16 @@ impl OtaSink for NoopOtaSink {
         Err(OtaErrorCode::Unsupported)
     }
 
-    async fn write_chunk(&mut self, _offset: u32, _data: &[u8]) -> Result<(), OtaErrorCode> {
+    async fn write_chunk(
+        &mut self,
+        _offset: u32,
+        _data: &[u8],
+        _stage: &mut [u8],
+    ) -> Result<(), OtaErrorCode> {
         Err(OtaErrorCode::Unsupported)
     }
 
-    async fn finish(&mut self) -> Result<(), OtaErrorCode> {
+    async fn finish(&mut self, _stage: &mut [u8]) -> Result<(), OtaErrorCode> {
         Err(OtaErrorCode::Unsupported)
     }
 }
@@ -137,6 +150,7 @@ impl OtaReceiver {
         &mut self,
         frame: &[u8],
         sink: &mut S,
+        stage: &mut [u8],
         allow_write: bool,
         reply_buf: &mut [u8],
     ) -> OtaAction {
@@ -244,9 +258,9 @@ impl OtaReceiver {
                 }
 
                 let write_res = if self.compressed {
-                    self.push_compressed(payload, sink).await
+                    self.push_compressed(payload, sink, stage).await
                 } else {
-                    self.write_decompressed(payload, sink).await
+                    self.write_decompressed(payload, sink, stage).await
                 };
                 if let Err(code) = write_res {
                     self.active = false;
@@ -280,7 +294,7 @@ impl OtaReceiver {
                     );
                 }
                 if self.compressed {
-                    if let Err(code) = self.flush_compressed(sink).await {
+                    if let Err(code) = self.flush_compressed(sink, stage).await {
                         self.active = false;
                         sink.abort().await;
                         return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
@@ -306,7 +320,7 @@ impl OtaReceiver {
                     );
                 }
                 self.active = false;
-                if let Err(code) = sink.finish().await {
+                if let Err(code) = sink.finish(stage).await {
                     sink.abort().await;
                     return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
                 }
@@ -331,6 +345,7 @@ impl OtaReceiver {
         &mut self,
         data: &[u8],
         sink: &mut S,
+        stage: &mut [u8],
     ) -> Result<(), OtaErrorCode> {
         if data.is_empty() {
             return Ok(());
@@ -344,7 +359,7 @@ impl OtaReceiver {
             return Err(OtaErrorCode::LengthMismatch);
         }
         self.sha256.update(data);
-        sink.write_chunk(self.written_len, data).await?;
+        sink.write_chunk(self.written_len, data, stage).await?;
         self.written_len = next_len;
         Ok(())
     }
@@ -353,6 +368,7 @@ impl OtaReceiver {
         &mut self,
         mut input: &[u8],
         sink: &mut S,
+        stage: &mut [u8],
     ) -> Result<(), OtaErrorCode> {
         let mut out = [0u8; INFLATE_CHUNK_LEN];
         while !input.is_empty() {
@@ -361,7 +377,8 @@ impl OtaReceiver {
                 .push_chunk(input, &mut out)
                 .map_err(|_| OtaErrorCode::DecompressError)?;
             if res.produced > 0 {
-                self.write_decompressed(&out[..res.produced], sink).await?;
+                self.write_decompressed(&out[..res.produced], sink, stage)
+                    .await?;
             }
             if res.consumed == 0 && res.produced == 0 {
                 return Err(OtaErrorCode::DecompressError);
@@ -371,7 +388,11 @@ impl OtaReceiver {
         Ok(())
     }
 
-    async fn flush_compressed<S: OtaSink>(&mut self, sink: &mut S) -> Result<(), OtaErrorCode> {
+    async fn flush_compressed<S: OtaSink>(
+        &mut self,
+        sink: &mut S,
+        stage: &mut [u8],
+    ) -> Result<(), OtaErrorCode> {
         let mut out = [0u8; INFLATE_CHUNK_LEN];
         loop {
             let produced = self
@@ -381,7 +402,8 @@ impl OtaReceiver {
             if produced == 0 {
                 break;
             }
-            self.write_decompressed(&out[..produced], sink).await?;
+            self.write_decompressed(&out[..produced], sink, stage)
+                .await?;
         }
         Ok(())
     }
@@ -456,14 +478,19 @@ mod tests {
             Ok(())
         }
 
-        async fn write_chunk(&mut self, offset: u32, data: &[u8]) -> Result<(), OtaErrorCode> {
+        async fn write_chunk(
+            &mut self,
+            offset: u32,
+            data: &[u8],
+            _stage: &mut [u8],
+        ) -> Result<(), OtaErrorCode> {
             let start = offset as usize;
             let end = start + data.len();
             self.buf[start..end].copy_from_slice(data);
             Ok(())
         }
 
-        async fn finish(&mut self) -> Result<(), OtaErrorCode> {
+        async fn finish(&mut self, _stage: &mut [u8]) -> Result<(), OtaErrorCode> {
             self.finished = true;
             Ok(())
         }
@@ -480,6 +507,7 @@ mod tests {
         let mut rx = OtaReceiver::default();
         let mut cmd = [0u8; 128];
         let mut reply = [0u8; 64];
+        let mut stage = [0u8; 256];
 
         let req = OtaStartRequest {
             total_len: image.len() as u32,
@@ -488,7 +516,7 @@ mod tests {
             target: OtaTarget::Nrf52840,
         };
         let n = encode_start(&req, &mut cmd).unwrap();
-        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
         let OtaAction::Reply(rlen) = act else {
             panic!("expected Ready reply, got {act:?}");
         };
@@ -499,7 +527,7 @@ mod tests {
 
         for (seq, chunk) in image.chunks(60).enumerate() {
             let n = encode_data(seq as u8, chunk, &mut cmd).unwrap();
-            let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+            let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
             if seq == 3 {
                 let OtaAction::Reply(rlen) = act else {
                     panic!("expected SACK on 4th frame");
@@ -517,7 +545,7 @@ mod tests {
         }
 
         let n = encode_finish(&mut cmd).unwrap();
-        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
         let OtaAction::RebootAfterReply(rlen) = act else {
             panic!("expected RebootAfterReply, got {act:?}");
         };
@@ -533,6 +561,7 @@ mod tests {
         let mut rx = OtaReceiver::default();
         let mut cmd = [0u8; 128];
         let mut reply = [0u8; 64];
+        let mut stage = [0u8; 256];
 
         // Low battery
         let req = OtaStartRequest {
@@ -543,7 +572,7 @@ mod tests {
         };
         let n = encode_start(&req, &mut cmd).unwrap();
         let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, false, &mut reply))
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, false, &mut reply))
         else {
             panic!("expected error reply");
         };
@@ -562,7 +591,7 @@ mod tests {
         };
         let n = encode_start(&bad_target, &mut cmd).unwrap();
         let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply))
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply))
         else {
             panic!("expected error reply");
         };
@@ -582,12 +611,12 @@ mod tests {
             ..req
         };
         let n = encode_start(&bad_req, &mut cmd).unwrap();
-        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
         let n = encode_data(0, &image, &mut cmd).unwrap();
-        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply));
+        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
         let n = encode_finish(&mut cmd).unwrap();
         let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply))
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply))
         else {
             panic!("expected error reply");
         };
@@ -604,7 +633,7 @@ mod tests {
         // Abort command
         let n = encode_abort(&mut cmd).unwrap();
         let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, true, &mut reply))
+            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply))
         else {
             panic!("expected abort reply");
         };
