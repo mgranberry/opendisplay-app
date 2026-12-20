@@ -319,13 +319,7 @@ class _StudioShellPageState extends State<StudioShellPage>
         (widget.bleController == null && widget.bridge == null)) {
       unawaited(_widgetMirror.refresh());
     }
-    if (widget.bleController == null && widget.bridge == null) {
-      _autoMirrorTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-        if (mounted) {
-          unawaited(_runDueAutoMirrorRules());
-        }
-      });
-    }
+    _startForegroundMirrorTimer();
     WidgetsBinding.instance.addObserver(this);
     _quickSend =
         widget.quickSendDriver ??
@@ -346,16 +340,37 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
+  void _startForegroundMirrorTimer() {
+    if (widget.bleController != null || widget.bridge != null) return;
+    _autoMirrorTimer?.cancel();
+    _autoMirrorTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) {
+        unawaited(_runDueAutoMirrorRules());
+      }
+    });
+  }
+
+  void _stopForegroundMirrorTimers() {
+    _autoMirrorTimer?.cancel();
+    _autoMirrorTimer = null;
+    _coalesceTimer?.cancel();
+    _coalesceTimer = null;
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _stopForegroundMirrorTimers();
       if (_ble.isScanning) {
         unawaited(_ble.stopScan());
       }
     } else if (state == AppLifecycleState.detached) {
+      _stopForegroundMirrorTimers();
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
       _ble.rebindChannels();
+      _startForegroundMirrorTimer();
       unawaited(_checkPendingQuickSend());
       unawaited(_mirrorRules.load());
       unawaited(_notificationMirror.refresh());
@@ -1376,8 +1391,14 @@ class _StudioShellPageState extends State<StudioShellPage>
   void _onNotificationFeedChanged() {
     if (!mounted) return;
     setState(() {});
+    // Compare contentFingerprint (ignoring sbn.postTime bumps) so identical
+    // ongoing refreshes never trigger renders or mirror flushes.
     final sig = _notificationMirror.notifications
-        .map((n) => '${n.key}:${n.postTimeMs}:${n.title}:${n.text}')
+        .map(
+          (n) => n.contentFingerprint.isNotEmpty
+              ? '${n.key}:${n.contentFingerprint}'
+              : '${n.key}:${n.title}:${n.text}',
+        )
         .join('|');
     if (sig == _lastNotifSnapshotSig) return;
     _lastNotifSnapshotSig = sig;

@@ -56,6 +56,7 @@ class CapturedNotification {
     this.hasPicture = false,
     this.hasRemoteView = false,
     this.hasLargeIcon = false,
+    this.contentFingerprint = '',
   });
 
   final String key;
@@ -74,6 +75,7 @@ class CapturedNotification {
   final bool hasPicture;
   final bool hasRemoteView;
   final bool hasLargeIcon;
+  final String contentFingerprint;
 
   bool get hasVisuals => hasPicture || hasRemoteView;
 
@@ -122,6 +124,7 @@ class CapturedNotification {
       hasPicture: (map['hasPicture'] as bool?) ?? false,
       hasRemoteView: (map['hasRemoteView'] as bool?) ?? false,
       hasLargeIcon: (map['hasLargeIcon'] as bool?) ?? false,
+      contentFingerprint: (map['contentFingerprint'] as String?) ?? '',
     );
   }
 

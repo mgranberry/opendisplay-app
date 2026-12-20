@@ -29,6 +29,9 @@ object MirrorJobScheduler {
     @Volatile
     private var lastImmediateScheduleMs: Long = 0L
 
+    @Volatile
+    private var scheduledOneShotAtMs: Long = 0L
+
     fun hasEnabledRules(context: Context): Boolean {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MIRROR_RULES, null) ?: return false
@@ -109,11 +112,20 @@ object MirrorJobScheduler {
      * Schedules a coalesced one-shot background mirror run delayed by
      * [delayMs] so updates arriving during cooldown are queued and flushed
      * with the latest data right after the minimum refresh window expires.
+     *
+     * Never replaces an already-pending sooner wakeup with a later one.
      */
     fun scheduleDelayed(context: Context, delayMs: Long): Boolean {
         val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
             ?: return false
+        val now = System.currentTimeMillis()
         val latency = delayMs.coerceAtLeast(1_500L)
+        val desiredAt = now + latency
+        val hasPending = scheduler.allPendingJobs.any { it.id == JOB_IMMEDIATE_ID }
+        if (hasPending && scheduledOneShotAtMs > now && scheduledOneShotAtMs <= desiredAt) {
+            return true
+        }
+        scheduledOneShotAtMs = desiredAt
         val component = ComponentName(context, MirrorJobService::class.java)
         val builder = JobInfo.Builder(JOB_IMMEDIATE_ID, component)
             .setMinimumLatency(latency)

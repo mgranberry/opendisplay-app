@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
 import kotlin.math.roundToInt
 
 /**
@@ -47,11 +48,16 @@ class NotificationMirrorService : NotificationListenerService() {
         private const val MAX_PICTURE_WIDTH = 800
         private const val MAX_PICTURE_HEIGHT = 600
         private const val MAX_ICON_SIZE = 96
+        private const val INITIAL_SETTLE_MS = 2_500L
+
+        @Volatile
+        private var connectedAtMs: Long = 0L
 
         private val lock = Any()
         private val seq = AtomicLong(0L)
         private val captured = ArrayDeque<Map<String, Any?>>()
         private val assetsByKey = ConcurrentHashMap<String, NotificationAssets>()
+        private val fingerprintByKey = ConcurrentHashMap<String, String>()
         private val listeners = CopyOnWriteArraySet<(Long, List<Map<String, Any?>>) -> Unit>()
 
         fun isAccessEnabled(context: Context): Boolean {
@@ -83,6 +89,7 @@ class NotificationMirrorService : NotificationListenerService() {
             val (version, snapshot) = synchronized(lock) {
                 captured.clear()
                 assetsByKey.clear()
+                fingerprintByKey.clear()
                 seq.incrementAndGet() to emptyList<Map<String, Any?>>()
             }
             notifyListeners(version, snapshot)
@@ -100,11 +107,16 @@ class NotificationMirrorService : NotificationListenerService() {
             val (version, snapshot) = synchronized(lock) {
                 captured.clear()
                 assetsByKey.clear()
+                fingerprintByKey.clear()
                 for ((meta, assets) in items.take(MAX_CAPTURED)) {
                     captured.addLast(meta)
                     val key = meta["key"] as? String
+                    val fp = meta["contentFingerprint"] as? String
                     if (key != null && assets != null) {
                         assetsByKey[key] = assets
+                    }
+                    if (key != null && fp != null) {
+                        fingerprintByKey[key] = fp
                     }
                 }
                 seq.incrementAndGet() to captured.toList()
@@ -112,12 +124,22 @@ class NotificationMirrorService : NotificationListenerService() {
             notifyListeners(version, snapshot)
         }
 
-        private fun push(item: Map<String, Any?>, assets: NotificationAssets?) {
+        /**
+         * Stores [item] and [assets]. Returns `true` iff this notification's
+         * content fingerprint actually changed compared to the previous post
+         * for the same key (ignoring `sbn.postTime` keepalive bumps).
+         */
+        private fun pushIfChanged(item: Map<String, Any?>, assets: NotificationAssets?): Boolean {
             val key = item["key"] as? String
-            val (version, snapshot) = synchronized(lock) {
+            val fp = item["contentFingerprint"] as? String
+            val (changed, version, snapshot) = synchronized(lock) {
+                if (key != null && fp != null && fingerprintByKey[key] == fp) {
+                    return false
+                }
                 if (key != null) {
                     captured.removeAll { it["key"] == key }
                     assetsByKey.remove(key)
+                    if (fp != null) fingerprintByKey[key] = fp
                 }
                 captured.addFirst(item)
                 if (key != null && assets != null) {
@@ -128,11 +150,15 @@ class NotificationMirrorService : NotificationListenerService() {
                     val evictedKey = evicted["key"] as? String
                     if (evictedKey != null) {
                         assetsByKey.remove(evictedKey)
+                        fingerprintByKey.remove(evictedKey)
                     }
                 }
-                seq.incrementAndGet() to captured.toList()
+                Triple(true, seq.incrementAndGet(), captured.toList())
             }
-            notifyListeners(version, snapshot)
+            if (changed) {
+                notifyListeners(version, snapshot)
+            }
+            return changed
         }
 
         private fun removeByKey(key: String?) {
@@ -140,6 +166,7 @@ class NotificationMirrorService : NotificationListenerService() {
             val (version, snapshot) = synchronized(lock) {
                 val removedMeta = captured.removeAll { it["key"] == key }
                 val removedAssets = assetsByKey.remove(key) != null
+                fingerprintByKey.remove(key)
                 if (!removedMeta && !removedAssets) return
                 seq.incrementAndGet() to captured.toList()
             }
@@ -155,6 +182,7 @@ class NotificationMirrorService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        connectedAtMs = System.currentTimeMillis()
         try {
             val active = activeNotifications ?: return
             val encoded = active
@@ -181,21 +209,29 @@ class NotificationMirrorService : NotificationListenerService() {
             removeByKey(sbn.key)
             return
         }
-        push(encoded.first, encoded.second)
+        val changed = pushIfChanged(encoded.first, encoded.second)
+        if (!changed) {
+            // Identical notification content (e.g. keepalive postTime bump):
+            // do not wake Flutter or JobScheduler.
+            return
+        }
         val hasVisual = (encoded.first["hasRemoteView"] == true) ||
             (encoded.first["hasPicture"] == true)
         val isKeepalive = sbn.isOngoing && !hasVisual
         if (!isKeepalive && !MainActivity.isInForeground) {
+            val now = System.currentTimeMillis()
+            val settleRem = (connectedAtMs + INITIAL_SETTLE_MS - now).coerceAtLeast(0L)
             val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
                 applicationContext,
                 sbn.packageName,
             )
             if (delayMs != null) {
-                if (delayMs == 0L) {
+                val effectiveDelay = maxOf(delayMs, settleRem)
+                if (effectiveDelay == 0L) {
                     MirrorJobScheduler.scheduleImmediate(applicationContext)
                 } else {
-                    // Queue update until the minimum refresh cooldown expires.
-                    MirrorJobScheduler.scheduleDelayed(applicationContext, delayMs)
+                    // Coalesce during initial settle window or minimum-refresh cooldown.
+                    MirrorJobScheduler.scheduleDelayed(applicationContext, effectiveDelay)
                 }
             }
         }
@@ -256,6 +292,14 @@ class NotificationMirrorService : NotificationListenerService() {
             null
         }
 
+        val fingerprint = computeContentFingerprint(
+            title = title,
+            body = body,
+            subText = subText,
+            remoteViewPng = remoteViewPng,
+            picturePng = picturePng,
+        )
+
         val meta = mapOf(
             "key" to sbn.key,
             "notificationId" to sbn.id,
@@ -272,8 +316,34 @@ class NotificationMirrorService : NotificationListenerService() {
             "hasPicture" to (picturePng != null),
             "hasRemoteView" to (remoteViewPng != null),
             "hasLargeIcon" to (largeIconPng != null),
+            "contentFingerprint" to fingerprint,
         )
         return meta to assets
+    }
+
+    private fun computeContentFingerprint(
+        title: String,
+        body: String,
+        subText: String,
+        remoteViewPng: ByteArray?,
+        picturePng: ByteArray?,
+    ): String {
+        val crc = CRC32()
+        fun feed(s: String) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            crc.update(b, 0, b.size)
+            crc.update(0)
+        }
+        feed(title)
+        feed(body)
+        feed(subText)
+        if (remoteViewPng != null) {
+            crc.update(remoteViewPng, 0, remoteViewPng.size)
+        }
+        if (picturePng != null) {
+            crc.update(picturePng, 0, picturePng.size)
+        }
+        return "${remoteViewPng?.size ?: 0}:${picturePng?.size ?: 0}:${crc.value.toString(16)}"
     }
 
     private fun extractStructuredSender(notification: Notification): String? {
