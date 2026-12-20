@@ -206,6 +206,10 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         }
     }
 
+    fn on_ble_transfer_active(&mut self, active: bool) {
+        TELEMETRY.set_ble_transfer_active(active);
+    }
+
     fn allow_write(&self) -> bool {
         TELEMETRY.is_safe_for_write()
     }

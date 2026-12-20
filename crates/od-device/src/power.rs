@@ -260,6 +260,7 @@ pub struct BoardTelemetry {
     min_wake_time_seconds: AtomicU16,
     power_off_requested: AtomicBool,
     ble_connected: AtomicBool,
+    ble_transfer_active: AtomicBool,
 }
 
 impl Default for BoardTelemetry {
@@ -285,6 +286,7 @@ impl BoardTelemetry {
             min_wake_time_seconds: AtomicU16::new(0),
             power_off_requested: AtomicBool::new(false),
             ble_connected: AtomicBool::new(false),
+            ble_transfer_active: AtomicBool::new(false),
         }
     }
 
@@ -327,10 +329,21 @@ impl BoardTelemetry {
 
     pub fn set_ble_connected(&self, connected: bool) {
         self.ble_connected.store(connected, Ordering::Relaxed);
+        if !connected {
+            self.ble_transfer_active.store(false, Ordering::Relaxed);
+        }
     }
 
     pub fn is_ble_connected(&self) -> bool {
         self.ble_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ble_transfer_active(&self, active: bool) {
+        self.ble_transfer_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_ble_transfer_active(&self) -> bool {
+        self.ble_transfer_active.load(Ordering::Relaxed)
     }
 
     pub fn update_power_from_adc_mv(&self, adc_mv: u16, usb_powered: bool) -> u16 {

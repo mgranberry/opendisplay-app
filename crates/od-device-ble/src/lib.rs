@@ -320,6 +320,9 @@ pub trait ConfigPersistence {
         false
     }
     fn on_ble_connected(&mut self, _connected: bool) {}
+    /// Called whenever a BLE display upload, refresh, or OTA transfer starts or stops.
+    /// Idle connections keep this `false` so background RC calibration can still run.
+    fn on_ble_transfer_active(&mut self, _active: bool) {}
     fn allow_write(&self) -> bool {
         true
     }
@@ -387,6 +390,10 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
 
     fn on_ble_connected(&mut self, connected: bool) {
         (**self).on_ble_connected(connected)
+    }
+
+    fn on_ble_transfer_active(&mut self, active: bool) {
+        (**self).on_ble_transfer_active(active)
     }
 
     fn allow_write(&self) -> bool {
@@ -1495,6 +1502,7 @@ async fn teardown_session<const FRAME: usize, S: DisplaySink, P: ConfigPersisten
     if client.disconnect() {
         sink.abort().await;
     }
+    persistence.on_ble_transfer_active(false);
     if timings.has_activity() {
         persistence.on_transfer_timings(timings);
         timings.reset();
@@ -1618,6 +1626,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     let mut upload_start: Option<Instant> = None;
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     loop {
+        persistence.on_ble_transfer_active(client.is_upload_active() || ota_rx.is_active());
         if Instant::now() >= deadline {
             ota_rx.abort_if_active(ota_sink).await;
             teardown_session(
@@ -1760,7 +1769,9 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         break;
                     }
                 }
-                monitor.record_activity(client.is_upload_active() || ota_rx.is_active());
+                let transfer_active = client.is_upload_active() || ota_rx.is_active();
+                monitor.record_activity(transfer_active);
+                persistence.on_ble_transfer_active(transfer_active);
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {

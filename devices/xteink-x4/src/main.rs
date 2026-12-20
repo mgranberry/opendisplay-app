@@ -500,7 +500,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         #[cfg(feature = "calibrated-guard")]
         let delay_ms = sleep_reporter.idle_delay(
             poll_ms,
-            usb_sense.is_high() || app::TELEMETRY.is_ble_connected(),
+            usb_sense.is_high() || app::TELEMETRY.is_ble_transfer_active(),
         );
         #[cfg(not(feature = "calibrated-guard"))]
         let delay_ms = poll_ms;
