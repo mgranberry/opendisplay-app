@@ -318,6 +318,12 @@ pub trait DisplaySink {
     /// Update the live panel temperature (°C) used by temperature-substituted
     /// Flex drive sequences (`DriveSeqEscape::Subst`).
     fn set_temperature_c(&mut self, _temp_c: i8) {}
+    /// Validate that a candidate persisted config blob contains an executable
+    /// default full-refresh drive mode for this sink's board capabilities
+    /// (LUTs, stage capacity, CS count) without touching hardware.
+    fn validate_config_commit(&mut self, _blob: &[u8]) -> bool {
+        true
+    }
 }
 
 /// Adapter wrapping a [`DeviceLogger`] as an infallible [`DisplaySink`].

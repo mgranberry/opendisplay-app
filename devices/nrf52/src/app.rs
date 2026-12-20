@@ -116,7 +116,10 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         self.store
             .commit_async(&mut self.flash, blob)
             .await
-            .map_err(|_| ConfigCommitError::Failed)?;
+            .map_err(|err| match err {
+                od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
+                _ => ConfigCommitError::Failed,
+            })?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));

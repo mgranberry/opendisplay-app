@@ -608,8 +608,16 @@ where
     }
 
     fn find_mode_span(&self, color_scheme: u8, target: ModeTarget) -> Option<ModeSpan> {
-        let env = FlexEnvelope::parse(self.config_blob).ok()?;
-        let base_ptr = self.config_blob.as_ptr() as usize;
+        Self::find_mode_span_in(self.config_blob, color_scheme, target)
+    }
+
+    fn find_mode_span_in(
+        config_blob: &[u8],
+        color_scheme: u8,
+        target: ModeTarget,
+    ) -> Option<ModeSpan> {
+        let env = FlexEnvelope::parse(config_blob).ok()?;
+        let base_ptr = config_blob.as_ptr() as usize;
         let default_cs = env
             .tlvs()
             .get::<DisplayConfigRef<'_>>()
@@ -805,15 +813,23 @@ where
         &mut self,
         span: ModeSpan,
     ) -> Result<(usize, usize), FlexEpdError<SPI::Error, P>> {
+        Self::decompress_mode_into_buf(self.config_blob, span, self.stage)
+    }
+
+    #[inline(never)]
+    fn decompress_mode_into_buf(
+        config_blob: &[u8],
+        span: ModeSpan,
+        stage: &mut [u8],
+    ) -> Result<(usize, usize), FlexEpdError<SPI::Error, P>> {
         let seq_start =
-            compressed_stage_partition(self.stage.len()).ok_or(FlexEpdError::InvalidSequence)?;
-        let compressed = self
-            .config_blob
+            compressed_stage_partition(stage.len()).ok_or(FlexEpdError::InvalidSequence)?;
+        let compressed = config_blob
             .get(span.offset..span.offset + span.len)
             .ok_or(FlexEpdError::InvalidSequence)?;
         let mut inflater = od_proto::inflate::BoundedZlibInflater::new();
         let out_len = inflater
-            .inflate_raw(compressed, &mut self.stage[seq_start..])
+            .inflate_raw(compressed, &mut stage[seq_start..])
             .map_err(|_| FlexEpdError::InvalidSequence)?;
         Ok((seq_start, out_len))
     }
@@ -1810,6 +1826,55 @@ where
 
     fn set_temperature_c(&mut self, temp_c: i8) {
         self.temperature_c = temp_c;
+    }
+
+    fn validate_config_commit(&mut self, blob: &[u8]) -> bool {
+        let Some(profile) = crate::DisplayProfile::from_blob(blob) else {
+            return false;
+        };
+        let display = profile.display;
+        let Some(mode_span) = Self::find_mode_span_in(blob, display.color_scheme, ModeTarget::Full)
+        else {
+            return false;
+        };
+        let full_rect = PartialRect {
+            x: 0,
+            y: 0,
+            w: display.width,
+            h: display.height,
+        };
+        let has_spi2 = self.spi2.is_present();
+        let summary = if mode_span.compressed {
+            let Ok((seq_start, seq_len)) =
+                Self::decompress_mode_into_buf(blob, mode_span, self.stage)
+            else {
+                return false;
+            };
+            let (lut_scratch, seq_area) = self.stage.split_at_mut(seq_start);
+            match Self::validate_sequence_bytes(
+                blob,
+                has_spi2,
+                lut_scratch,
+                &seq_area[..seq_len],
+                mode_span,
+                display,
+                full_rect,
+            ) {
+                Ok(s) => s,
+                Err(_) => return false,
+            }
+        } else {
+            let Some(seq) = blob.get(mode_span.offset..mode_span.offset + mode_span.len) else {
+                return false;
+            };
+            match Self::validate_sequence_bytes(
+                blob, has_spi2, self.stage, seq, mode_span, display, full_rect,
+            ) {
+                Ok(s) => s,
+                Err(_) => return false,
+            }
+        };
+        summary.image_count > 0
     }
 
     fn validate_begin_frame(
@@ -3012,6 +3077,131 @@ mod tests {
             Err(FlexEpdError::InvalidSequence)
         ));
         assert!(!sink2.spi2.0.writes.iter().any(|w| w == &[0x20]));
+    }
+
+    #[test]
+    fn validate_config_commit_enforces_mode_cs_lut_and_fallback() {
+        use od_proto::config::FlexBuilder;
+        use od_proto::generated::tlv_schema::{DisplayConfig, SystemConfig};
+
+        fn build_cfg(mode_name: Option<&[u8]>, lut_slot: u8, seq: &[u8]) -> ([u8; 256], usize) {
+            let mut pkts = Vec::new();
+            let mut sys = SystemConfig::zeroed();
+            sys.set_ic_type(wire::OD_IC_TYPE_ESP32C3 as u16);
+            let mut disp = DisplayConfig::zeroed();
+            disp.set_pixel_width(8);
+            disp.set_pixel_height(8);
+            disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+
+            let mut tmp = [0u8; 256];
+            let base_len = {
+                let mut b = FlexBuilder::new(&mut tmp).unwrap();
+                b.push(&sys).unwrap();
+                b.push(&disp).unwrap();
+                b.finish().unwrap().len()
+            };
+            // Copy raw TLV records (between 3-byte FlexEnvelope header and 2-byte CRC).
+            pkts.extend_from_slice(&tmp[3..base_len - 2]);
+
+            if let Some(name) = mode_name {
+                let mut mode = Vec::new();
+                mode.push(0); // instance_number
+                mode.push(0); // flags
+                let mut padded_name = [0u8; 12];
+                let n = name.len().min(12);
+                padded_name[..n].copy_from_slice(&name[..n]);
+                mode.extend_from_slice(&padded_name);
+                mode.push(wire::ColorScheme::Mono as u8);
+                mode.push(1); // passes = 1
+                mode.extend_from_slice(&[lut_slot, 0, 0]);
+                mode.extend_from_slice(&[0xFF; 8]); // vsn1
+                mode.extend_from_slice(&[0u8; 8]); // reserved
+                mode.extend_from_slice(&(seq.len() as u16).to_le_bytes());
+                mode.extend_from_slice(seq);
+                pkts.extend_from_slice(&[0u8, 0xAE]);
+                pkts.extend_from_slice(&(mode.len() as u16).to_le_bytes());
+                pkts.extend_from_slice(&mode);
+            }
+
+            let mut out = [0u8; 256];
+            let len = encode_config(&pkts, &mut out).unwrap();
+            (out, len)
+        }
+
+        let mut stage = [0u8; 64];
+        let mut single_cs = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &[],
+        );
+
+        let img_seq = [
+            0x00,
+            wire::DriveSeqEscape::Image as u8,
+            0x00,
+            wire::DriveSeqEscape::End as u8,
+        ];
+        // 1. Geometry-only config (no DisplayMode) is rejected.
+        let (no_mode, no_mode_len) = build_cfg(None, 0, &[]);
+        assert!(!single_cs.validate_config_commit(&no_mode[..no_mode_len]));
+        assert!(single_cs.spi.writes.is_empty());
+
+        // 2. Valid full-refresh mode passes without touching SPI.
+        let (valid, valid_len) = build_cfg(Some(b"full"), 0, &img_seq);
+        assert!(single_cs.validate_config_commit(&valid[..valid_len]));
+        assert!(single_cs.spi.writes.is_empty());
+
+        // 3. Valid fast full-refresh fallback passes when no non-fast mode exists.
+        let (fast_fb, fast_fb_len) = build_cfg(Some(b"fast"), 0, &img_seq);
+        assert!(single_cs.validate_config_commit(&fast_fb[..fast_fb_len]));
+        assert!(single_cs.spi.writes.is_empty());
+
+        // 4. CsSelect(1) fails on single-CS sink and passes on dual-CS sink.
+        let cs1_seq = [
+            0x00,
+            wire::DriveSeqEscape::CsSelect as u8,
+            1,
+            0x00,
+            wire::DriveSeqEscape::Image as u8,
+            0x00,
+            wire::DriveSeqEscape::End as u8,
+        ];
+        let (cs1, cs1_len) = build_cfg(Some(b"full"), 0, &cs1_seq);
+        assert!(!single_cs.validate_config_commit(&cs1[..cs1_len]));
+        assert!(single_cs.spi.writes.is_empty());
+
+        let mut stage2 = [0u8; 64];
+        let mut dual_cs = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage2,
+            &[],
+        )
+        .with_secondary_spi(MockSpi::default());
+        assert!(dual_cs.validate_config_commit(&cs1[..cs1_len]));
+        assert!(dual_cs.spi.writes.is_empty() && dual_cs.spi2.0.writes.is_empty());
+
+        // 5. Missing LUT referenced by DriveSeqEscape::Lut is rejected.
+        let lut_seq = [
+            0x00,
+            wire::DriveSeqEscape::Lut as u8,
+            0x00,
+            wire::DriveSeqEscape::Image as u8,
+            0x00,
+            wire::DriveSeqEscape::End as u8,
+        ];
+        let (missing_lut, missing_lut_len) = build_cfg(Some(b"full"), 3, &lut_seq);
+        assert!(!dual_cs.validate_config_commit(&missing_lut[..missing_lut_len]));
+
+        // 6. Zero-image sequence is rejected.
+        let zero_img = [0x00, wire::DriveSeqEscape::End as u8];
+        let (no_img, no_img_len) = build_cfg(Some(b"full"), 0, &zero_img);
+        assert!(!dual_cs.validate_config_commit(&no_img[..no_img_len]));
     }
 }
 

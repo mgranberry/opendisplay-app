@@ -149,6 +149,9 @@ pub trait AsyncNorFlashRegion {
 pub enum StorageError<E> {
     InvalidConfig,
     BufferTooShort,
+    /// The inactive slot is a protected rollback copy (active config not yet confirmed
+    /// healthy, or another config was already committed in this boot session).
+    Busy,
     Flash(E),
 }
 
@@ -214,6 +217,9 @@ pub struct PersistentConfigStore {
     /// reboots never re-enter the same crash loop.
     failed_sectors: FailedSectors,
     last_recovery: BootRecovery,
+    /// Set after a successful commit in the current boot session so a second commit
+    /// cannot overwrite the previous known-good slot before the new config boots cleanly.
+    committed_this_boot: bool,
 }
 
 impl PersistentConfigStore {
@@ -224,6 +230,7 @@ impl PersistentConfigStore {
             current_boot_index: None,
             failed_sectors: FailedSectors::NONE,
             last_recovery: BootRecovery::None,
+            committed_this_boot: false,
         }
     }
 
@@ -312,6 +319,7 @@ impl PersistentConfigStore {
     ) -> Result<BootLoadOutcome, StorageError<E>> {
         self.failed_sectors = choice.failed_sectors;
         self.last_recovery = choice.recovery;
+        self.committed_this_boot = false;
         if let (Some(slot), Some(meta)) = (choice.chosen_slot, choice.chosen_meta) {
             if out.len() < meta.payload_len {
                 return Err(StorageError::BufferTooShort);
@@ -413,6 +421,7 @@ impl PersistentConfigStore {
         self.failed_sectors.clear(sector_index);
         self.active_slot = Some(target_slot);
         self.active_generation = next_gen;
+        self.committed_this_boot = true;
         Ok(next_gen)
     }
 
@@ -443,7 +452,21 @@ impl PersistentConfigStore {
         self.failed_sectors.clear(sector_index);
         self.active_slot = Some(target_slot);
         self.active_generation = next_gen;
+        self.committed_this_boot = true;
         Ok(next_gen)
+    }
+
+    /// Whether a commit may safely erase and overwrite [`Self::inactive_sector`].
+    ///
+    /// - Running on compiled-in defaults (`active_slot == None`) is allowed once per boot.
+    /// - When a persisted slot is active, overwriting its opposite slot is allowed only after
+    ///   the active config has passed its healthy boot milestone ([`Self::is_boot_healthy`])
+    ///   and no other unbooted config has already been committed during this boot.
+    pub const fn can_commit(&self) -> bool {
+        if self.committed_this_boot {
+            return false;
+        }
+        self.active_slot.is_none() || self.is_boot_healthy()
     }
 
     /// Currently active config slot sector (`Some(0)` or `Some(1)`), or `None` when running on defaults.
@@ -467,6 +490,9 @@ impl PersistentConfigStore {
         &self,
         blob: &[u8],
     ) -> Result<(u8, u32, [u8; SLOT_HEADER_LEN]), StorageError<E>> {
+        if !self.can_commit() {
+            return Err(StorageError::Busy);
+        }
         if blob.len() > MAX_PERSISTED_CONFIG_LEN {
             return Err(StorageError::BufferTooShort);
         }
@@ -1118,6 +1144,18 @@ mod tests {
         );
 
         assert_eq!(store.commit(&mut flash, &cfg1[..len1]), Ok(1));
+        assert_eq!(
+            store.commit(&mut flash, &cfg2[..len2]),
+            Err(StorageError::Busy)
+        );
+
+        // Reboot into cfg1 and confirm healthy before committing cfg2.
+        let mut store = PersistentConfigStore::new();
+        let o1 = store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(o1.generation, 1);
+        store.mark_boot_healthy(&mut flash).unwrap();
         assert_eq!(store.commit(&mut flash, &cfg2[..len2]), Ok(2));
 
         // Simulate 3 consecutive crashes without mark_boot_healthy().
@@ -1296,9 +1334,13 @@ mod tests {
             s.boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
                 .unwrap();
             s.mark_boot_healthy(&mut flash).unwrap();
-            if boot % 700 == 0 {
-                s.commit(&mut flash, &cfg1[..len1]).unwrap();
-                s.commit(&mut flash, &cfg2[..len2]).unwrap();
+            if boot % 700 == 0 && s.can_commit() {
+                let next = if boot % 1400 == 0 {
+                    &cfg1[..len1]
+                } else {
+                    &cfg2[..len2]
+                };
+                s.commit(&mut flash, next).unwrap();
             }
         }
         assert!(
@@ -1401,6 +1443,17 @@ mod tests {
         assert_eq!(o1.recovery, BootRecovery::DefaultInitial);
         let g1 = block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
         assert_eq!(g1, 1);
+        // Same-boot second commit before rebooting into v1 is rejected without touching flash.
+        assert_eq!(
+            block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])),
+            Err(StorageError::Busy)
+        );
+        // Reboot into v1 and mark it healthy so committing v2 is allowed.
+        let mut store = PersistentConfigStore::new();
+        let o_v1 =
+            block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+                .unwrap();
+        assert_eq!(o_v1.generation, 1);
         block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
 
         // Failed erase leaves active slot/generation untouched.
@@ -1443,6 +1496,9 @@ mod tests {
         block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
             .unwrap();
         block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
+        let mut store = PersistentConfigStore::new();
+        block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
         block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
         block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])).unwrap();
 
@@ -1503,6 +1559,9 @@ mod tests {
         block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
             .unwrap();
         block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
+        let mut store = PersistentConfigStore::new();
+        block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
         block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
         block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])).unwrap();
 
@@ -1552,6 +1611,9 @@ mod tests {
         block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
             .unwrap();
         block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
+        let mut store = PersistentConfigStore::new();
+        block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
         block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
         block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])).unwrap();
 
@@ -1568,13 +1630,22 @@ mod tests {
         assert_eq!(o4.recovery, BootRecovery::RolledBackToPrevious);
         assert_eq!(s4.failed_sectors(), FailedSectors::SLOT_B);
 
-        // Before mark_boot_healthy runs, a new config v3 is committed into inactive Slot B.
+        // Before mark_boot_healthy runs, Slot A is not yet confirmed healthy so commit is Busy.
+        assert_eq!(
+            block_on_ready(s4.commit_async(&mut flash, &cfg_v3[..v3_len])),
+            Err(StorageError::Busy)
+        );
+        assert_eq!(s4.failed_sectors(), FailedSectors::SLOT_B);
+
+        // Healthy mark reclaims crashing Slot B and confirms v1 in Slot A.
+        block_on_ready(s4.mark_boot_healthy_async(&mut flash)).unwrap();
+        assert!(s4.is_boot_healthy());
+        assert_eq!(s4.failed_sectors(), FailedSectors::NONE);
+
+        // Now a new config v3 commits cleanly into inactive Slot B while keeping v1 in Slot A.
         let gen3 = block_on_ready(s4.commit_async(&mut flash, &cfg_v3[..v3_len])).unwrap();
         assert_eq!(gen3, 2);
         assert_eq!(s4.failed_sectors(), FailedSectors::NONE);
-
-        // Subsequent mark_boot_healthy MUST NOT erase the newly committed Slot B!
-        block_on_ready(s4.mark_boot_healthy_async(&mut flash)).unwrap();
 
         let mut s5 = PersistentConfigStore::new();
         let o5 = block_on_ready(s5.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
@@ -1598,6 +1669,10 @@ mod tests {
             .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
             .unwrap();
         store.commit(&mut flash, &cfg_v1[..v1_len]).unwrap();
+        let mut store = PersistentConfigStore::new();
+        store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
         store.mark_boot_healthy(&mut flash).unwrap();
         store.commit(&mut flash, &cfg_v2[..v2_len]).unwrap();
         flash.erase_sector(SECTOR_SLOT_A).unwrap();
@@ -1647,6 +1722,10 @@ mod tests {
             .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
             .unwrap();
         store.commit(&mut flash, &cfg_v1[..v1_len]).unwrap();
+        let mut store = PersistentConfigStore::new();
+        store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
         store.mark_boot_healthy(&mut flash).unwrap();
         store.commit(&mut flash, &cfg_v2[..v2_len]).unwrap();
 
@@ -1694,6 +1773,119 @@ mod tests {
         assert_eq!(o8.unconfirmed_boots, 0);
         assert_eq!(o8.generation, 0);
         assert_eq!(&buf[..o8.len], &def_cfg[..def_len]);
+    }
+
+    #[test]
+    fn unconfirmed_second_generation_protects_rollback_slot_async_and_sync() {
+        let (def_cfg, def_len) = make_config(1, 0);
+        let (cfg_a, a_len) = make_config(2, 0);
+        let (cfg_b, b_len) = make_config(3, 0);
+        let (cfg_c, c_len) = make_config(4, 0);
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        // --- Async path (matches docs/OD-97-rollback-probe.rs.txt) ---
+        let mut flash = AsyncMemFlash::new();
+        // 1. Default -> commit A -> reboot into A -> mark A healthy.
+        let mut s = PersistentConfigStore::new();
+        block_on_ready(s.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf)).unwrap();
+        assert_eq!(
+            block_on_ready(s.commit_async(&mut flash, &cfg_a[..a_len])),
+            Ok(1)
+        );
+        // Same-boot second commit before rebooting into A is refused.
+        assert_eq!(
+            block_on_ready(s.commit_async(&mut flash, &cfg_b[..b_len])),
+            Err(StorageError::Busy)
+        );
+
+        let mut s = PersistentConfigStore::new();
+        let a = block_on_ready(s.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(a.generation, 1);
+        block_on_ready(s.mark_boot_healthy_async(&mut flash)).unwrap();
+        // 2. Commit B into Slot B -> reboot into B -> leave B unconfirmed.
+        assert_eq!(
+            block_on_ready(s.commit_async(&mut flash, &cfg_b[..b_len])),
+            Ok(2)
+        );
+        let slot_a_snapshot = flash.inner.data[..SECTOR_SIZE].to_vec();
+
+        let mut s = PersistentConfigStore::new();
+        let b = block_on_ready(s.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(b.generation, 2);
+        assert!(!s.is_boot_healthy());
+        assert!(!s.can_commit());
+
+        // 3. Attempt C with injected write failure: MUST return Busy BEFORE erasing Slot A.
+        flash.fail_write_after = Some(flash.writes);
+        assert_eq!(
+            block_on_ready(s.commit_async(&mut flash, &cfg_c[..c_len])),
+            Err(StorageError::Busy)
+        );
+        flash.fail_write_after = None;
+        assert_eq!(&flash.inner.data[..SECTOR_SIZE], &slot_a_snapshot[..]);
+
+        // 4. After B is confirmed healthy, committing C succeeds (and payload/header write
+        // failures leave B valid and intact on reboot).
+        block_on_ready(s.mark_boot_healthy_async(&mut flash)).unwrap();
+        assert!(s.can_commit());
+        flash.writes = 0;
+        flash.fail_write_after = Some(1);
+        assert!(matches!(
+            block_on_ready(s.commit_async(&mut flash, &cfg_c[..c_len])),
+            Err(StorageError::Flash(_))
+        ));
+        flash.fail_write_after = None;
+        let mut s_retry = PersistentConfigStore::new();
+        let o_b =
+            block_on_ready(s_retry.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+                .unwrap();
+        assert_eq!(o_b.generation, 2);
+        assert_eq!(&buf[..o_b.len], &cfg_b[..b_len]);
+        block_on_ready(s_retry.mark_boot_healthy_async(&mut flash)).unwrap();
+        assert_eq!(
+            block_on_ready(s_retry.commit_async(&mut flash, &cfg_c[..c_len])),
+            Ok(3)
+        );
+
+        // --- Sync path ---
+        let mut sync_flash = MockFlash::new();
+        let mut ss = PersistentConfigStore::new();
+        ss.boot_and_load(&mut sync_flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(ss.commit(&mut sync_flash, &cfg_a[..a_len]), Ok(1));
+        assert_eq!(
+            ss.commit(&mut sync_flash, &cfg_b[..b_len]),
+            Err(StorageError::Busy)
+        );
+
+        let mut ss = PersistentConfigStore::new();
+        assert_eq!(
+            ss.boot_and_load(&mut sync_flash, &def_cfg[..def_len], &mut buf)
+                .unwrap()
+                .generation,
+            1
+        );
+        ss.mark_boot_healthy(&mut sync_flash).unwrap();
+        assert_eq!(ss.commit(&mut sync_flash, &cfg_b[..b_len]), Ok(2));
+        let sync_slot_a = sync_flash.data[..SECTOR_SIZE].to_vec();
+
+        let mut ss = PersistentConfigStore::new();
+        assert_eq!(
+            ss.boot_and_load(&mut sync_flash, &def_cfg[..def_len], &mut buf)
+                .unwrap()
+                .generation,
+            2
+        );
+        assert!(!ss.is_boot_healthy());
+        assert_eq!(
+            ss.commit(&mut sync_flash, &cfg_c[..c_len]),
+            Err(StorageError::Busy)
+        );
+        assert_eq!(&sync_flash.data[..SECTOR_SIZE], &sync_slot_a[..]);
+        ss.mark_boot_healthy(&mut sync_flash).unwrap();
+        assert_eq!(ss.commit(&mut sync_flash, &cfg_c[..c_len]), Ok(3));
     }
 }
 

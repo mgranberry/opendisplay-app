@@ -178,7 +178,8 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             .commit_async(flash, blob)
             .await
             .map_err(|err| match err {
-                od_device::storage::StorageError::Flash(
+                od_device::storage::StorageError::Busy
+                | od_device::storage::StorageError::Flash(
                     od_device_ble::offline_erase::Error::NotPrepared,
                 ) => ConfigCommitError::Busy,
                 _ => ConfigCommitError::Failed,

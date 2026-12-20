@@ -976,7 +976,7 @@ async fn run_with_sink_impl<
             persistence.on_ble_connected(true);
             let monitor = LinkMonitor::new(Instant::now());
             let mut ota_sink = NoopOtaSink;
-            serve_client::<_, _, _, FRAME>(
+            let disconnect_state = serve_client::<_, _, _, FRAME>(
                 &connection,
                 &server.display.command,
                 config,
@@ -991,9 +991,13 @@ async fn run_with_sink_impl<
                 wire_stage,
             )
             .await;
-            ready = drain_disconnect(connection, active).await;
+            let (next_ready, confirmed_offline) =
+                drain_disconnect(connection, active, disconnect_state).await;
+            ready = next_ready;
             persistence.on_ble_connected(false);
-            persistence.on_ble_offline().await;
+            if confirmed_offline {
+                persistence.on_ble_offline().await;
+            }
         }
     })
     .await;
@@ -1142,7 +1146,7 @@ async fn run_peripheral_loop<
         let _ = connection.raw().set_bondable(true);
         persistence.on_ble_connected(true);
         let monitor = LinkMonitor::new(Instant::now());
-        let _ = select(
+        let disconnect_state = match select(
             serve_client::<_, _, _, FRAME>(
                 &connection,
                 &server.display.command,
@@ -1159,10 +1163,18 @@ async fn run_peripheral_loop<
             ),
             tune_link(connection.raw(), stack, &monitor),
         )
-        .await;
-        ready = drain_disconnect(connection, active).await;
+        .await
+        {
+            Either::First(state) => state,
+            Either::Second(()) => DisconnectState::Pending,
+        };
+        let (next_ready, confirmed_offline) =
+            drain_disconnect(connection, active, disconnect_state).await;
+        ready = next_ready;
         persistence.on_ble_connected(false);
-        persistence.on_ble_offline().await;
+        if confirmed_offline {
+            persistence.on_ble_offline().await;
+        }
     }
 }
 
@@ -1500,32 +1512,58 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     }
 }
 
-/// Wait briefly for `HCI_Disconnection_Complete` after a locally-initiated
-/// `disconnect()`. Returns `true` once the connection is no longer active.
-async fn wait_for_disconnect<'stack, 'server>(
-    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
-    timeout: Duration,
-) -> bool {
-    if connection.raw().is_connected() {
-        let _ = with_timeout(timeout, async {
-            while connection.raw().is_connected() {
-                if matches!(
-                    connection.next().await,
-                    GattConnectionEvent::Disconnected { .. }
-                ) {
-                    break;
-                }
-            }
-        })
-        .await;
-    }
-    !connection.raw().is_connected()
+/// Explicit evidence of whether `GattConnectionEvent::Disconnected` has already
+/// been consumed from `connection.next()`.
+///
+/// We must not infer completion from `!connection.raw().is_connected()`: in
+/// `trouble-host 0.8.0`, `request_disconnect()` immediately transitions the
+/// connection out of `Connected` into `DisconnectRequest` before the controller
+/// emits `HCI_Disconnection_Complete`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisconnectState {
+    Pending,
+    Observed,
 }
 
-/// Disconnect the live BLE link, wait for `HCI_Disconnection_Complete`, and settle
-/// a due healthy-boot/OTA confirmation offline before rebooting. If the link does
-/// not disconnect within the drain budget, skip offline flash work so blocking
-/// SPI flash writes never run over a live radio link.
+async fn wait_for_disconnect_event<F, Fut>(
+    state: DisconnectState,
+    timeout: Duration,
+    mut next_is_disconnect: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: core::future::Future<Output = bool>,
+{
+    if state == DisconnectState::Observed {
+        return true;
+    }
+    matches!(
+        with_timeout(timeout, async { while !next_is_disconnect().await {} }).await,
+        Ok(())
+    )
+}
+
+/// Wait briefly for `GattConnectionEvent::Disconnected` unless it was already
+/// consumed while serving the connection. Returns `true` only on explicit event
+/// confirmation.
+async fn wait_for_disconnect<'stack, 'server>(
+    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
+    state: DisconnectState,
+    timeout: Duration,
+) -> bool {
+    wait_for_disconnect_event(state, timeout, || async {
+        matches!(
+            connection.next().await,
+            GattConnectionEvent::Disconnected { .. }
+        )
+    })
+    .await
+}
+
+/// Disconnect the live BLE link, wait for `GattConnectionEvent::Disconnected`,
+/// and settle a due healthy-boot/OTA confirmation offline before rebooting.
+/// If the link does not disconnect within the drain budget, skip offline flash
+/// work so blocking SPI flash writes never run over a live radio link.
 async fn disconnect_and_confirm_before_reboot<'stack, 'server, P: ConfigPersistence>(
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
     startup: &mut AdvStartupSupervisor,
@@ -1533,7 +1571,7 @@ async fn disconnect_and_confirm_before_reboot<'stack, 'server, P: ConfigPersiste
 ) {
     if startup.confirm_due(Instant::now()) {
         connection.raw().disconnect();
-        if wait_for_disconnect(connection, Duration::from_secs(2)).await {
+        if wait_for_disconnect(connection, DisconnectState::Pending, Duration::from_secs(2)).await {
             let settled = persistence.confirm_advertising_healthy().await;
             startup.on_confirm_result(settled, Instant::now());
         }
@@ -1541,16 +1579,18 @@ async fn disconnect_and_confirm_before_reboot<'stack, 'server, P: ConfigPersiste
 }
 
 /// Consume an active [`GattConnection`] and wait briefly for
-/// `HCI_Disconnection_Complete` after a locally-initiated `disconnect()` so
-/// single-connection controllers (e.g. Nordic SDC with `peripheral_count(1)`)
-/// free the connection slot before returning [`ReadyToAdvertise`].
+/// `GattConnectionEvent::Disconnected` (unless already observed) so
+/// single-connection controllers free the connection slot and callers know
+/// whether offline flash maintenance is safe to run.
 async fn drain_disconnect<'stack, 'server>(
     connection: GattConnection<'stack, 'server, DefaultPacketPool>,
     _active: ActiveConnection,
-) -> ReadyToAdvertise {
-    let _ = wait_for_disconnect(&connection, Duration::from_secs(2)).await;
+    disconnect_state: DisconnectState,
+) -> (ReadyToAdvertise, bool) {
+    let confirmed =
+        wait_for_disconnect(&connection, disconnect_state, Duration::from_secs(2)).await;
     drop(connection);
-    ReadyToAdvertise(())
+    (ReadyToAdvertise(()), confirmed)
 }
 
 async fn tune_link<C: LinkController>(
@@ -1760,7 +1800,8 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     startup: &mut AdvStartupSupervisor,
     session_scratch: &mut [u8],
     wire_stage: &mut [u8],
-) where
+) -> DisconnectState
+where
     S: DisplaySink,
     P: ConfigPersistence,
     O: OtaSink,
@@ -1769,12 +1810,13 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     let command_handle = command.handle;
     let Ok(mut client) = Client::connect(device) else {
         connection.raw().disconnect();
-        return;
+        return DisconnectState::Pending;
     };
     let mut config_writer = ConfigWriteReassembler::new();
     let mut timings = TransferTimings::default();
     let mut upload_start: Option<Instant> = None;
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+    let mut disconnect_state = DisconnectState::Pending;
     loop {
         persistence.on_ble_transfer_active(client.is_upload_active() || ota_rx.is_active());
         if Instant::now() >= deadline {
@@ -1874,6 +1916,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
         };
         match event {
             GattConnectionEvent::Disconnected { .. } => {
+                disconnect_state = DisconnectState::Observed;
                 ota_rx.abort_if_active(ota_sink).await;
                 teardown_session(
                     &mut client,
@@ -2092,7 +2135,9 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                             &[wire::RESP_ACK as u8, bytes[1]]
                                         }
                                         ConfigWriteStep::Complete(blob) => {
-                                            if !persistence.allow_write() {
+                                            if !persistence.allow_write()
+                                                || !sink.validate_config_commit(blob)
+                                            {
                                                 &[
                                                     wire::RESP_NACK as u8,
                                                     bytes[1],
@@ -2705,10 +2750,14 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             .await
                             {
                                 Either::First(res) => break Some(res),
-                                Either::Second(Either::Second(()))
-                                | Either::Second(Either::First(
+                                Either::Second(Either::Second(())) => {
+                                    peer_failed = true;
+                                    break None;
+                                }
+                                Either::Second(Either::First(
                                     GattConnectionEvent::Disconnected { .. },
                                 )) => {
+                                    disconnect_state = DisconnectState::Observed;
                                     peer_failed = true;
                                     break None;
                                 }
@@ -2810,7 +2859,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             persistence,
                             &mut timings,
                             connection,
-                            true,
+                            disconnect_state == DisconnectState::Pending,
                         )
                         .await;
                         break;
@@ -3043,6 +3092,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
         false,
     )
     .await;
+    disconnect_state
 }
 
 /// Transport-independent connection boundary. The generation is captured when
@@ -3769,5 +3819,62 @@ mod tests {
             None,
         ));
         assert_eq!(ready, Ok(Ok(7)));
+    }
+
+    #[test]
+    fn wait_for_disconnect_requires_explicit_event_or_prior_observation() {
+        use core::future::Future;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            const VTABLE: RawWakerVTable =
+                RawWakerVTable::new(|d| RawWaker::new(d, &VTABLE), |_| {}, |_| {}, |_| {});
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(fut);
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        // Already-observed remote disconnect returns true immediately without polling next().
+        let mut polls = 0usize;
+        let observed = block_on(wait_for_disconnect_event(
+            DisconnectState::Observed,
+            Duration::from_millis(20),
+            || {
+                polls += 1;
+                async { panic!("must not poll after Disconnected was already observed") }
+            },
+        ));
+        assert!(observed);
+        assert_eq!(polls, 0);
+
+        // Local disconnect request (Pending) must ignore non-disconnect events and wait until
+        // an explicit Disconnected event arrives.
+        let mut seq = [false, false, true].into_iter();
+        let mut consumed = 0usize;
+        let confirmed = block_on(wait_for_disconnect_event(
+            DisconnectState::Pending,
+            Duration::from_millis(200),
+            || {
+                consumed += 1;
+                let is_disc = seq.next().unwrap_or(false);
+                async move { is_disc }
+            },
+        ));
+        assert!(confirmed);
+        assert_eq!(consumed, 3);
+
+        // When no Disconnected event arrives before the deadline, return false (skip offline work).
+        let timed_out = block_on(wait_for_disconnect_event(
+            DisconnectState::Pending,
+            Duration::from_millis(20),
+            core::future::pending::<bool>,
+        ));
+        assert!(!timed_out);
     }
 }
