@@ -2171,7 +2171,7 @@ mod kani_proofs {
         assert_eq!(started.reply_len, 5);
         assert_eq!(&out[..5], &[0x00, 0x85, 2, 1, 21]);
         assert!(rx.is_drive_pipelined());
-        assert_eq!(rx.committed_etag(), None);
+        assert_eq!(rx.committed_etag(), Some(0x1111_2222));
 
         let data = [0x00, 0x81, 0x00, 1, 2, 3, 4];
         let d_res = rx
@@ -2200,7 +2200,7 @@ mod kani_proofs {
             assert_eq!(rx.phase(), PipeReceivePhase::Complete);
             kani::cover!(true);
         } else {
-            assert_eq!(rx.committed_etag(), None);
+            assert_eq!(rx.committed_etag(), Some(0x1111_2222));
             assert_eq!(rx.phase(), PipeReceivePhase::Failed);
             kani::cover!(true);
         }

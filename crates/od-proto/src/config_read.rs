@@ -1863,6 +1863,121 @@ mod proofs {
         kani::cover!(prior_count == 2 && prior_idx[0] > prior_idx[1] && dup_pos == 1);
     }
 
+    fn verify_inductive_duplicate_all_three_slots_pending<const DUP_IS_CHUNK_ZERO: bool>(
+    ) -> (usize, [usize; 3], usize) {
+        const CAP: usize = 7;
+        const SLOTS: usize = 3;
+
+        let total = usize::from(kani::any::<u8>());
+        kani::assume((super::MIN_CONFIG_ENVELOPE_LEN..=CAP).contains(&total));
+
+        let i0 = usize::from(kani::any::<u8>());
+        let i1 = usize::from(kani::any::<u8>());
+        let i2 = usize::from(kani::any::<u8>());
+        kani::assume(i0 < SLOTS && i1 < SLOTS && i2 < SLOTS);
+        kani::assume(i0 != i1 && i0 != i2 && i1 != i2);
+        let order = [i0, i1, i2];
+
+        let l0 = usize::from(kani::any::<u8>());
+        let l1 = usize::from(kani::any::<u8>());
+        let l2 = usize::from(kani::any::<u8>());
+        kani::assume((l0 == 1 || l0 == 2) && (l1 == 1 || l1 == 2) && (l2 == 1 || l2 == 2));
+        let prior_received = l0 + l1 + l2;
+        kani::assume(prior_received < total);
+
+        let mut staging: [u8; CAP] = kani::any();
+        let mut slots = [ChunkSlot::default(); SLOTS];
+        slots[i0] = ChunkSlot {
+            start: 0,
+            len: l0 as u8,
+        };
+        slots[i1] = ChunkSlot {
+            start: l0 as u16,
+            len: l1 as u8,
+        };
+        slots[i2] = ChunkSlot {
+            start: (l0 + l1) as u16,
+            len: l2 as u8,
+        };
+
+        let dup_idx = if DUP_IS_CHUNK_ZERO {
+            0
+        } else {
+            let idx = usize::from(kani::any::<u8>());
+            kani::assume(idx == 1 || idx == 2);
+            idx
+        };
+        let dup_slot = slots[dup_idx];
+        kani::assume(dup_slot.len == 1);
+        let dup_start = usize::from(dup_slot.start);
+
+        let payload_start = if DUP_IS_CHUNK_ZERO { 6 } else { 4 };
+        let frame_len = payload_start + 1;
+        let mut frame = [0u8; 7];
+        frame[0] = ACK;
+        frame[1] = CONFIG_READ;
+        frame[2] = dup_idx as u8;
+        if DUP_IS_CHUNK_ZERO {
+            frame[4] = total as u8;
+        }
+        frame[payload_start] = staging[dup_start];
+
+        let staging_before = staging;
+        let slots_before = slots;
+        let total_before = Some(total);
+        let mut reader = ConfigReader {
+            staging: &mut staging,
+            slots: &mut slots,
+            received: prior_received,
+            total: total_before,
+            state: State::Receiving,
+        };
+        assert!(partial_reader_invariant(&reader));
+
+        let mut validated = false;
+        let res = reader.push_with_validator(&frame[..frame_len], |_| {
+            validated = true;
+            Ok(())
+        });
+        assert!(res == Ok(ReadProgress::Duplicate));
+        assert!(!validated);
+        let byte_witness = usize::from(kani::any::<u8>());
+        kani::assume(byte_witness < CAP);
+        assert!(reader.staging[byte_witness] == staging_before[byte_witness]);
+        let slot_witness = usize::from(kani::any::<u8>());
+        kani::assume(slot_witness < SLOTS);
+        assert!(
+            reader.slots[slot_witness].start == slots_before[slot_witness].start
+                && reader.slots[slot_witness].len == slots_before[slot_witness].len
+        );
+        assert!(reader.received == prior_received);
+        assert!(reader.total == total_before);
+        assert!(reader.state == State::Receiving);
+        assert!(partial_reader_invariant(&reader));
+
+        (total, order, dup_idx)
+    }
+
+    /// OD-99 follow-up witness: all three slots occupied while still pending
+    /// (`l0 + l1 + l2 < total`, e.g. `3 × 1 B` chunks at `total = 5`).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_config_reader_inductive_duplicate_all_three_slots_pending_chunk_zero() {
+        let (total, order, _dup_idx) = verify_inductive_duplicate_all_three_slots_pending::<true>();
+        kani::cover!(total == 5);
+        kani::cover!(total == 7);
+        kani::cover!(order[0] > order[1] && order[1] > order[2]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_config_reader_inductive_duplicate_all_three_slots_pending_nonzero() {
+        let (total, order, dup_idx) = verify_inductive_duplicate_all_three_slots_pending::<false>();
+        kani::cover!(total == 5 && dup_idx == 1);
+        kani::cover!(total == 7 && dup_idx == 2);
+        kani::cover!(order[0] > order[1] && order[1] > order[2]);
+    }
+
     fn verify_inductive_conflicting_duplicate<
         const DUP_IS_CHUNK_ZERO: bool,
         const BAD_LEN: usize,

@@ -445,12 +445,9 @@ fn proof_tlv_mode() {
     bytes[EXTENSION_VERSION_OFFSET] = 1;
     let flags: u8 = kani::any();
     bytes[FLAGS_OFFSET] = flags;
-    let decoded = DisplayMode::decode(&bytes);
-    if flags & RESERVED_FLAGS != 0 {
-        assert!(matches!(decoded, Err(ConfigError::InvalidBody)));
-        return;
-    }
-    let Ok(packet) = decoded else {
+    // OD-125: reserved flag bits are accepted for forward compatibility and
+    // preserved verbatim on round-trip; genuine truncation is still rejected.
+    let Ok(packet) = DisplayMode::decode(&bytes) else {
         panic!("expected valid display mode");
     };
     let mut encoded = [0; BODY_LEN];
@@ -458,6 +455,8 @@ fn proof_tlv_mode() {
     let index = usize::from(kani::any::<u8>());
     kani::assume(index < BODY_LEN);
     assert!(encoded[index] == bytes[index]);
+    assert!(DisplayMode::decode(&bytes[..SEQUENCE_OFFSET]) == Err(ConfigError::InvalidBody));
+    kani::cover!(flags & RESERVED_FLAGS != 0);
 }
 
 variable_roundtrip!(proof_tlv_lut, DisplayLut, 8);
@@ -532,13 +531,18 @@ fn proof_action_single_entry_bounds() {
     body[4] = flags;
     body[5] = steps;
     let result = ActionTable::decode(&body[..length]);
-    assert_eq!(result.is_ok(), flags & 0xfe == 0);
-    if let Ok(table) = result {
-        let mut encoded = [0; HEADER + 8 * STEP_BYTES];
-        assert_eq!(table.encode(&mut encoded), Ok(length));
-        let witness = usize::from(kani::any::<u8>());
-        kani::assume(witness < length);
-        assert_eq!(encoded[witness], body[witness]);
+    // OD-125: reserved flag bits are accepted and preserved on round-trip;
+    // declared length exceeding remaining bytes is still rejected.
+    let Ok(table) = result else {
+        panic!("expected valid action table");
+    };
+    let mut encoded = [0; HEADER + 8 * STEP_BYTES];
+    assert!(table.encode(&mut encoded) == Ok(length));
+    let witness = usize::from(kani::any::<u8>());
+    kani::assume(witness < length);
+    assert!(encoded[witness] == body[witness]);
+    if steps > 0 {
+        assert!(ActionTable::decode(&body[..length - 1]) == Err(ConfigError::InvalidBody));
     }
     kani::cover!(steps == 8 && flags == 0);
     kani::cover!(steps == 8 && flags == 2);
@@ -610,13 +614,20 @@ fn proof_panel_acceptance_matches_minimum_tail_length_and_flags() {
     body[FLAGS_OFFSET] = flags;
     body[SLEEP_LENGTH_OFFSET] = declared;
     let decoded = DisplayPanel::decode(&body[..HEAD + usize::from(actual)]);
-    let has_sleep_sequence = declared <= actual;
-    let valid = has_sleep_sequence && flags & 0xf8 == 0;
-    assert_eq!(decoded.is_ok(), valid);
+    // OD-125: reserved flag bits are accepted and preserved on round-trip;
+    // declared sleep sequence exceeding actual tail length is still rejected.
+    let valid = declared <= actual;
+    assert!(decoded.is_ok() == valid);
+    if let Ok(panel) = decoded {
+        let mut encoded = [0; HEAD + MAX_TAIL];
+        let total_len = HEAD + usize::from(actual);
+        assert!(panel.encode(&mut encoded) == Ok(total_len));
+        assert!(encoded[FLAGS_OFFSET] == flags);
+    }
     kani::cover!(valid && actual == MAX_TAIL as u8);
     kani::cover!(valid && declared < actual && flags == 0);
     kani::cover!(declared > actual && flags == 0);
-    kani::cover!(declared == actual && flags == 0x08);
+    kani::cover!(valid && declared == actual && flags == 0x08);
 }
 
 #[kani::proof]
@@ -634,19 +645,19 @@ fn proof_display_mode_sequence_and_extension_acceptance() {
     body[HEAD..].copy_from_slice(&tail);
     let actual_len = usize::from(tail_len);
     let declared_len = usize::from(sequence_len);
-    let extension_valid = if declared_len <= actual_len
-        && actual_len - declared_len >= 2
-        && tail[declared_len] == 1
-    {
-        tail[declared_len + 1] & 0xf8 == 0
-    } else {
-        true
-    };
-    let expected_valid = declared_len <= actual_len && extension_valid;
-    assert_eq!(
-        DisplayMode::decode(&body[..HEAD + actual_len]).is_ok(),
-        expected_valid
-    );
+    let expected_valid = declared_len <= actual_len;
+    let decoded = DisplayMode::decode(&body[..HEAD + actual_len]);
+    assert!(decoded.is_ok() == expected_valid);
+    if let Ok(mode) = decoded {
+        let mut encoded = [0; HEAD + MAX_TAIL];
+        let total_len = HEAD + actual_len;
+        assert!(mode.encode(&mut encoded) == Ok(total_len));
+        let witness = usize::from(kani::any::<u8>());
+        if actual_len > 0 {
+            kani::assume(witness < actual_len);
+            assert!(encoded[HEAD + witness] == tail[witness]);
+        }
+    }
     kani::cover!(sequence_len == 4 && tail_len == 4);
     kani::cover!(sequence_len == 5 && tail_len == 4);
     kani::cover!(sequence_len == 0 && tail_len >= 2 && tail[0] == 1 && tail[1] == 0xf8);
