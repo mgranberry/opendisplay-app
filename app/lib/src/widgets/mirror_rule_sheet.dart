@@ -283,6 +283,36 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
                             () => _watchRegion = WatchRegion.topThird,
                           ),
                         ),
+                        ActionChip(
+                          label: const Text(
+                            'Bottom half',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => setState(
+                            () => _watchRegion = const WatchRegion(
+                              left: 0.0,
+                              top: 0.5,
+                              right: 1.0,
+                              bottom: 1.0,
+                            ),
+                          ),
+                        ),
+                        ActionChip(
+                          label: const Text(
+                            'Full',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => setState(
+                            () => _watchRegion = const WatchRegion(
+                              left: 0.0,
+                              top: 0.0,
+                              right: 1.0,
+                              bottom: 1.0,
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                     const SizedBox(height: 8),
@@ -292,9 +322,9 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
                       aspectRatio: widget.previewAspectRatio,
                       onChanged: (next) => setState(() => _watchRegion = next),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 4),
                     const Text(
-                      'Drag the box or corners. Updates fire immediately when pixels inside this box change, ignoring scrolling outside (such as a 30 s chart drift).',
+                      'Use the sliders or drag the box to select any rectangle. Updates fire immediately when pixels inside this box change, ignoring scrolling outside.',
                       style: TextStyle(
                         fontSize: 11,
                         color: StudioColors.mutedInk,
@@ -467,7 +497,7 @@ class _WatchRegionPickerState extends State<_WatchRegionPicker> {
   Offset? _startPos;
   WatchRegion? _startRegion;
 
-  static const _minSpan = 0.12;
+  static const _minSpan = 0.05;
 
   _DragHandle _hitTest(Offset p, Size size, WatchRegion r) {
     final l = r.left * size.width;
@@ -521,61 +551,181 @@ class _WatchRegionPickerState extends State<_WatchRegionPicker> {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1F1D1B),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: AspectRatio(
-        aspectRatio: widget.aspectRatio.clamp(0.7, 2.4),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final size = constraints.biggest;
-            final r = widget.region.normalized();
-            return ClipRRect(
-              borderRadius: BorderRadius.circular(6),
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onPanStart: (d) {
-                  _activeHandle = _hitTest(d.localPosition, size, r);
-                  _startPos = d.localPosition;
-                  _startRegion = r;
-                },
-                onPanUpdate: (d) => _onPointerMove(d.localPosition, size),
-                onPanEnd: (_) {
-                  _activeHandle = null;
-                  _startPos = null;
-                  _startRegion = null;
-                },
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Container(
-                      color: Colors.white,
-                      child: widget.previewPng != null
-                          ? Image.memory(
-                              widget.previewPng!,
-                              fit: BoxFit.contain,
-                              gaplessPlayback: true,
-                            )
-                          : const Center(
-                              child: Text(
-                                'Preview',
-                                style: TextStyle(color: StudioColors.mutedInk),
-                              ),
-                            ),
+    final r = widget.region.normalized();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1F1D1B),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: AspectRatio(
+            aspectRatio: widget.aspectRatio.clamp(0.7, 2.4),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final size = constraints.biggest;
+                return ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onPanStart: (d) {
+                      _activeHandle = _hitTest(d.localPosition, size, r);
+                      _startPos = d.localPosition;
+                      _startRegion = r;
+                    },
+                    onPanUpdate: (d) => _onPointerMove(d.localPosition, size),
+                    onPanEnd: (_) {
+                      _activeHandle = null;
+                      _startPos = null;
+                      _startRegion = null;
+                    },
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Container(
+                          color: Colors.white,
+                          child: widget.previewPng != null
+                              ? Image.memory(
+                                  widget.previewPng!,
+                                  fit: BoxFit.contain,
+                                  gaplessPlayback: true,
+                                )
+                              : const Center(
+                                  child: Text(
+                                    'Preview',
+                                    style: TextStyle(
+                                      color: StudioColors.mutedInk,
+                                    ),
+                                  ),
+                                ),
+                        ),
+                        CustomPaint(
+                          painter: _WatchRegionOverlayPainter(region: r),
+                        ),
+                      ],
                     ),
-                    CustomPaint(
-                      painter: _WatchRegionOverlayPainter(region: r),
-                    ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        _RegionRangeRow(
+          key: const ValueKey('watch_region_x_slider'),
+          label: 'Horizontal',
+          values: RangeValues(r.left, r.right),
+          onChanged: (v) {
+            var start = v.start.clamp(0.0, 1.0 - _minSpan);
+            var end = v.end.clamp(_minSpan, 1.0);
+            if (end - start < _minSpan) {
+              if ((start - r.left).abs() > (end - r.right).abs()) {
+                start = (end - _minSpan).clamp(0.0, 1.0 - _minSpan);
+              } else {
+                end = (start + _minSpan).clamp(_minSpan, 1.0);
+              }
+            }
+            widget.onChanged(
+              WatchRegion(
+                left: start,
+                top: r.top,
+                right: end,
+                bottom: r.bottom,
+              ).normalized(),
             );
           },
         ),
-      ),
+        _RegionRangeRow(
+          key: const ValueKey('watch_region_y_slider'),
+          label: 'Vertical',
+          values: RangeValues(r.top, r.bottom),
+          onChanged: (v) {
+            var start = v.start.clamp(0.0, 1.0 - _minSpan);
+            var end = v.end.clamp(_minSpan, 1.0);
+            if (end - start < _minSpan) {
+              if ((start - r.top).abs() > (end - r.bottom).abs()) {
+                start = (end - _minSpan).clamp(0.0, 1.0 - _minSpan);
+              } else {
+                end = (start + _minSpan).clamp(_minSpan, 1.0);
+              }
+            }
+            widget.onChanged(
+              WatchRegion(
+                left: r.left,
+                top: start,
+                right: r.right,
+                bottom: end,
+              ).normalized(),
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
+
+class _RegionRangeRow extends StatelessWidget {
+  const _RegionRangeRow({
+    super.key,
+    required this.label,
+    required this.values,
+    required this.onChanged,
+  });
+
+  final String label;
+  final RangeValues values;
+  final ValueChanged<RangeValues> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final startPct = (values.start * 100).round();
+    final endPct = (values.end * 100).round();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.charcoal,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              '$startPct% – $endPct%',
+              style: const TextStyle(
+                fontSize: 11,
+                color: StudioColors.mutedInk,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+        SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            activeTrackColor: StudioColors.terracotta,
+            inactiveTrackColor: StudioColors.hairline,
+            thumbColor: StudioColors.terracotta,
+            overlayColor: StudioColors.terracotta.withValues(alpha: 0.16),
+            trackHeight: 4,
+            rangeThumbShape: const RoundRangeSliderThumbShape(
+              enabledThumbRadius: 8,
+            ),
+          ),
+          child: RangeSlider(
+            values: values,
+            min: 0.0,
+            max: 1.0,
+            divisions: 100,
+            onChanged: onChanged,
+          ),
+        ),
+      ],
     );
   }
 }

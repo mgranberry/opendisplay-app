@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
+import 'package:opendisplay_studio/src/widgets/mirror_rule_sheet.dart';
 
 class _InMemoryRulePersistence implements MirrorRulePersistence {
   String? stored;
@@ -377,5 +378,36 @@ void main() {
     });
     expect(n.expectsRemoteView, isTrue);
     expect(n.hasRemoteView, isFalse);
+  });
+
+  testWidgets('MirrorRuleConfigSheet exposes horizontal and vertical watch-region sliders', (tester) async {
+    final rule = MirrorRule(
+      id: MirrorRule.notificationId('com.dexcom.g7'),
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom G7',
+      targetDeviceKeys: const ['TAG-A'],
+      minIntervalSeconds: 30,
+      maxIntervalSeconds: 300,
+      watchRegion: WatchRegion.topHalf,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MirrorRuleConfigSheet(
+            rule: rule,
+            targets: const [
+              MirrorRuleTargetOption(deviceKey: 'TAG-A', friendlyName: 'OD-X4'),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    expect(find.byKey(const ValueKey('watch_region_x_slider')), findsOneWidget);
+    expect(find.byKey(const ValueKey('watch_region_y_slider')), findsOneWidget);
+    expect(find.text('0% – 100%'), findsOneWidget);
+    expect(find.text('0% – 48%'), findsOneWidget);
   });
 }
