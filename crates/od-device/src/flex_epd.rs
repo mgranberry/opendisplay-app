@@ -25,6 +25,11 @@ pub const PANEL_RAIL_WAKE_SETTLE_MS: u64 = 100;
 /// (matches `Firmware_Unified` `OD_PANEL_PIN_SETTLE_MS`).
 pub const PANEL_PIN_SETTLE_MS: u64 = 100;
 const MODE_FLAG_COMPRESSED_SEQ: u16 = 0x8000;
+/// Maximum decompressed length of a compressed `DisplayMode` sequence (`seq_len & 0x8000`).
+/// Decompressed in place into the tail of the caller-owned `stage` buffer with 0 B extra RAM.
+pub const MODE_SEQUENCE_OUTPUT_MAX: usize = 1024;
+/// Minimum DMA staging bytes left at the front of `stage` when its tail holds a decompressed mode.
+const MIN_DMA_STAGE_WITH_COMPRESSED_SEQ: usize = 512;
 const COLOR_SCHEME_INHERIT: u8 = 0xFF;
 const LUT_SLOT_NONE: u8 = 0xFF;
 const LUT_SLOT_ID_MASK: u8 = 0x0F;
@@ -58,6 +63,10 @@ const DRIVE_SEQ_MAX_PAIRS: usize = 32;
 const SUBST_KIND_LITERAL: u8 = 0;
 /// `Subst` kind byte for signed integer panel temperature (°C).
 const SUBST_KIND_TEMPERATURE: u8 = wire::OD_DRIVE_TEMP_SUBSTITUTE as u8;
+/// `Subst` kind byte for active-pass LUT header byte (`val` = byte index, `0xFF` = VCOM slot byte 5).
+const SUBST_KIND_LUT: u8 = 0xFF;
+const SUBST_LUT_VCOM_OFFSET: usize = 5;
+const LUT_VSN1_PATCH_OFFSET: usize = 3;
 /// Default ambient temperature (°C) used by `Subst` when caller has not supplied one.
 const DEFAULT_SUBST_TEMP_C: i8 = 25;
 
@@ -81,8 +90,10 @@ struct ModeSpan {
     offset: usize,
     len: usize,
     lut_slots: [u8; 8],
+    vsn1: [u8; 8],
     passes: u8,
     is_fast_ext: bool,
+    compressed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +107,12 @@ enum ModeTarget {
 struct SequenceSummary {
     image_count: usize,
     has_window: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedMode {
+    summary: SequenceSummary,
+    staged_seq: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,12 +161,66 @@ impl PanelPowerGate for AlwaysOnPowerGate {
     async fn power_off(&mut self) {}
 }
 
+/// Optional secondary SPI bus (`cs_pin_2`) for dual-CS split panels
+/// (`DriveSeqEscape::CsSelect(1)`, e.g. `EP81_SPECTRA_1024x576`, `EP133_SPECTRA_1200x1600`).
+pub trait SecondarySpi<E> {
+    /// Returns `true` when a physical secondary SPI CS bus is wired.
+    fn is_present(&self) -> bool;
+
+    /// Write bytes on the secondary CS bus.
+    fn write_secondary(&mut self, data: &[u8])
+        -> impl core::future::Future<Output = Result<(), E>>;
+
+    /// Read bytes on the secondary CS bus.
+    fn read_secondary(
+        &mut self,
+        data: &mut [u8],
+    ) -> impl core::future::Future<Output = Result<(), E>>;
+}
+
+/// Zero-sized default [`SecondarySpi`] for single-CS boards.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSecondarySpi;
+
+impl<E> SecondarySpi<E> for NoSecondarySpi {
+    fn is_present(&self) -> bool {
+        false
+    }
+
+    async fn write_secondary(&mut self, _data: &[u8]) -> Result<(), E> {
+        Ok(())
+    }
+
+    async fn read_secondary(&mut self, _data: &mut [u8]) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+/// Adapter exposing any `embedded_hal_async::spi::SpiDevice` as a secondary CS bus.
+pub struct SecondSpi<S>(pub S);
+
+impl<S: SpiDevice> SecondarySpi<S::Error> for SecondSpi<S> {
+    fn is_present(&self) -> bool {
+        true
+    }
+
+    async fn write_secondary(&mut self, data: &[u8]) -> Result<(), S::Error> {
+        self.0.write(data).await
+    }
+
+    async fn read_secondary(&mut self, data: &mut [u8]) -> Result<(), S::Error> {
+        self.0.read(data).await
+    }
+}
+
 /// Hardware-agnostic Flex-sequence display sink over `embedded-hal-async`.
 ///
 /// Reads `DisplayPanel` (`0xB1`), `DisplayMode` (`0xAE`), and `DisplayLut` (`0xAF`)
 /// directly from `config_blob` in place (zero heap, zero duplicate config buffer).
-pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
+pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2 = NoSecondarySpi> {
     spi: SPI,
+    spi2: SPI2,
+    active_cs: u8,
     dc: DC,
     rst: RST,
     busy: BUSY,
@@ -159,6 +230,8 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
     config_blob: &'a [u8],
     active_mode_offset: usize,
     active_mode_len: usize,
+    active_mode_in_stage: bool,
+    active_mode_stage_start: usize,
     seq_cursor: usize,
     plane_bytes: usize,
     plane_remaining: usize,
@@ -169,6 +242,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
     busy_timeout_ms: u64,
     busy_fixed_delay_ms: u64,
     active_lut_slots: [u8; 8],
+    active_vsn1: [u8; 8],
     active_passes: u8,
     current_pass: u8,
     selected_mode: Option<u8>,
@@ -179,7 +253,8 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
     keep_awake: bool,
 }
 
-impl<'a, SPI, DC, RST, BUSY, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, AlwaysOnPowerGate>
+impl<'a, SPI, DC, RST, BUSY, P>
+    FlexDisplaySink<'a, SPI, DC, RST, BUSY, AlwaysOnPowerGate, NoSecondarySpi>
 where
     SPI: SpiDevice,
     DC: OutputPin<Error = P>,
@@ -199,7 +274,7 @@ where
     }
 }
 
-impl<'a, SPI, DC, RST, BUSY, PWR, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR>
+impl<'a, SPI, DC, RST, BUSY, PWR, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR, NoSecondarySpi>
 where
     SPI: SpiDevice,
     DC: OutputPin<Error = P>,
@@ -219,6 +294,8 @@ where
     ) -> Self {
         Self {
             spi,
+            spi2: NoSecondarySpi,
+            active_cs: 0,
             dc,
             rst,
             busy,
@@ -228,6 +305,8 @@ where
             config_blob,
             active_mode_offset: 0,
             active_mode_len: 0,
+            active_mode_in_stage: false,
+            active_mode_stage_start: 0,
             seq_cursor: 0,
             plane_bytes: 0,
             plane_remaining: 0,
@@ -248,6 +327,7 @@ where
             busy_timeout_ms: 30_000,
             busy_fixed_delay_ms: 0,
             active_lut_slots: [LUT_SLOT_NONE; 8],
+            active_vsn1: [0; 8],
             active_passes: 1,
             current_pass: 0,
             selected_mode: None,
@@ -259,6 +339,59 @@ where
         }
     }
 
+    /// Attach a secondary SPI CS device (`cs_pin_2`) for dual-CS split panels
+    /// (`DriveSeqEscape::CsSelect(1)`).
+    pub fn with_secondary_spi<S2: SpiDevice<Error = SPI::Error>>(
+        self,
+        spi2: S2,
+    ) -> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR, SecondSpi<S2>> {
+        FlexDisplaySink {
+            spi: self.spi,
+            spi2: SecondSpi(spi2),
+            active_cs: self.active_cs,
+            dc: self.dc,
+            rst: self.rst,
+            busy: self.busy,
+            power_gate: self.power_gate,
+            stage: self.stage,
+            stage_len: self.stage_len,
+            config_blob: self.config_blob,
+            active_mode_offset: self.active_mode_offset,
+            active_mode_len: self.active_mode_len,
+            active_mode_in_stage: self.active_mode_in_stage,
+            active_mode_stage_start: self.active_mode_stage_start,
+            seq_cursor: self.seq_cursor,
+            plane_bytes: self.plane_bytes,
+            plane_remaining: self.plane_remaining,
+            active_rect: self.active_rect,
+            active_display: self.active_display,
+            busy_usable: self.busy_usable,
+            busy_idle_high: self.busy_idle_high,
+            busy_timeout_ms: self.busy_timeout_ms,
+            busy_fixed_delay_ms: self.busy_fixed_delay_ms,
+            active_lut_slots: self.active_lut_slots,
+            active_vsn1: self.active_vsn1,
+            active_passes: self.active_passes,
+            current_pass: self.current_pass,
+            selected_mode: self.selected_mode,
+            active_explicit_mode: self.active_explicit_mode,
+            active_is_partial: self.active_is_partial,
+            scratch: self.scratch,
+            temperature_c: self.temperature_c,
+            keep_awake: self.keep_awake,
+        }
+    }
+}
+
+impl<'a, SPI, DC, RST, BUSY, PWR, SPI2, P> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR, SPI2>
+where
+    SPI: SpiDevice,
+    DC: OutputPin<Error = P>,
+    RST: OutputPin<Error = P>,
+    BUSY: InputPin<Error = P> + Wait,
+    PWR: PanelPowerGate,
+    SPI2: SecondarySpi<SPI::Error>,
+{
     /// Update the ambient temperature (°C) used by `DriveSeqEscape::Subst`.
     pub fn set_temperature_c(&mut self, temp_c: i8) {
         self.temperature_c = temp_c;
@@ -287,16 +420,50 @@ where
         self.config_blob = config_blob;
     }
 
+    #[inline]
+    fn dma_stage_cap(&self) -> usize {
+        if self.active_mode_in_stage {
+            self.active_mode_stage_start
+        } else {
+            self.stage.len()
+        }
+    }
+
+    async fn spi_write_active(&mut self, data: &[u8]) -> Result<(), FlexEpdError<SPI::Error, P>> {
+        if self.active_cs == 1 {
+            self.spi2
+                .write_secondary(data)
+                .await
+                .map_err(EpdError::Spi)?;
+        } else {
+            self.spi.write(data).await.map_err(EpdError::Spi)?;
+        }
+        Ok(())
+    }
+
+    async fn spi_read_active(
+        &mut self,
+        data: &mut [u8],
+    ) -> Result<(), FlexEpdError<SPI::Error, P>> {
+        if self.active_cs == 1 {
+            self.spi2
+                .read_secondary(data)
+                .await
+                .map_err(EpdError::Spi)?;
+        } else {
+            self.spi.read(data).await.map_err(EpdError::Spi)?;
+        }
+        Ok(())
+    }
+
     async fn send_command(&mut self, cmd: u8) -> Result<(), FlexEpdError<SPI::Error, P>> {
         self.dc.set_low().map_err(EpdError::Pin)?;
-        self.spi.write(&[cmd]).await.map_err(EpdError::Spi)?;
-        Ok(())
+        self.spi_write_active(&[cmd]).await
     }
 
     async fn send_data(&mut self, data: &[u8]) -> Result<(), FlexEpdError<SPI::Error, P>> {
         self.dc.set_high().map_err(EpdError::Pin)?;
-        self.spi.write(data).await.map_err(EpdError::Spi)?;
-        Ok(())
+        self.spi_write_active(data).await
     }
 
     async fn wait_busy_idle(&mut self) -> Result<(), FlexEpdError<SPI::Error, P>> {
@@ -330,10 +497,17 @@ where
     async fn flush_stage(&mut self) -> Result<(), FlexEpdError<SPI::Error, P>> {
         if self.stage_len > 0 {
             self.dc.set_high().map_err(EpdError::Pin)?;
-            self.spi
-                .write(&self.stage[..self.stage_len])
-                .await
-                .map_err(EpdError::Spi)?;
+            if self.active_cs == 1 {
+                self.spi2
+                    .write_secondary(&self.stage[..self.stage_len])
+                    .await
+                    .map_err(EpdError::Spi)?;
+            } else {
+                self.spi
+                    .write(&self.stage[..self.stage_len])
+                    .await
+                    .map_err(EpdError::Spi)?;
+            }
             self.stage_len = 0;
         }
         Ok(())
@@ -345,7 +519,7 @@ where
     ) -> Result<(), FlexEpdError<SPI::Error, P>> {
         let plan = plan_staged_write(
             self.stage_len,
-            self.stage.len(),
+            self.dma_stage_cap(),
             DIRECT_WRITE_MIN_LEN,
             packed.len(),
         );
@@ -398,19 +572,23 @@ where
         self.active_lut_slots[usize::from(self.current_pass).min(self.active_lut_slots.len() - 1)]
     }
 
+    fn active_vsn1_byte(&self) -> u8 {
+        self.active_vsn1[usize::from(self.current_pass).min(self.active_vsn1.len() - 1)]
+    }
+
     fn mode_span_from(base_ptr: usize, mode: &DisplayMode<'_>) -> Option<ModeSpan> {
-        if mode.seq_len() & MODE_FLAG_COMPRESSED_SEQ != 0 {
-            return None;
-        }
-        let seq_len = usize::from(mode.seq_len());
+        let compressed = (mode.seq_len() & MODE_FLAG_COMPRESSED_SEQ) != 0;
+        let seq_len = usize::from(mode.seq_len() & !MODE_FLAG_COMPRESSED_SEQ);
         let seq = mode.tail().get(..seq_len)?;
         let offset = (seq.as_ptr() as usize).checked_sub(base_ptr)?;
         Some(ModeSpan {
             offset,
             len: seq.len(),
             lut_slots: *mode.lut_slot(),
+            vsn1: *mode.vsn1(),
             passes: mode.passes().clamp(1, 8),
             is_fast_ext: Self::mode_is_fast_ext(mode),
+            compressed,
         })
     }
 
@@ -488,10 +666,16 @@ where
     /// and the config provides a verified compatible `"fast"` mode (same pass
     /// count, LUT slot, and byte-for-byte identical pre-`Image` + `Image` prefix).
     fn try_switch_to_fast_tail(&mut self) {
+        if self.active_mode_in_stage {
+            return;
+        }
         let Some(fast) = self.find_mode_span(self.active_display.color_scheme, ModeTarget::Fast)
         else {
             return;
         };
+        if fast.compressed {
+            return;
+        }
         let passes = usize::from(self.active_passes).min(self.active_lut_slots.len());
         if fast.passes != self.active_passes
             || fast.lut_slots[..passes] != self.active_lut_slots[..passes]
@@ -534,36 +718,83 @@ where
         None
     }
 
-    fn find_lut_span(&self, slot: u8) -> Result<(usize, usize), FlexEpdError<SPI::Error, P>> {
+    fn find_lut_span_in(
+        config_blob: &[u8],
+        slot: u8,
+    ) -> Result<(usize, usize, bool), FlexEpdError<SPI::Error, P>> {
         if slot == LUT_SLOT_NONE {
             return Err(FlexEpdError::InvalidSequence);
         }
         let target_id = slot & LUT_SLOT_ID_MASK;
-        let env =
-            FlexEnvelope::parse(self.config_blob).map_err(|_| FlexEpdError::InvalidSequence)?;
-        let base_ptr = self.config_blob.as_ptr() as usize;
+        let env = FlexEnvelope::parse(config_blob).map_err(|_| FlexEpdError::InvalidSequence)?;
+        let base_ptr = config_blob.as_ptr() as usize;
         for item in env.tlvs().iter_of::<DisplayLut<'_>>() {
             let Ok((_, lut)) = item else { continue };
             if (lut.lut_slot() & LUT_SLOT_ID_MASK) == target_id {
-                if (lut.lut_slot() & LUT_SLOT_FLAG_COMPRESSED) != 0 {
-                    return Err(FlexEpdError::UnsupportedEscape(
-                        wire::DriveSeqEscape::Lut as u8,
-                    ));
-                }
+                let compressed = (lut.lut_slot() & LUT_SLOT_FLAG_COMPRESSED) != 0;
                 let tail = lut.tail();
                 let offset = (tail.as_ptr() as usize)
                     .checked_sub(base_ptr)
                     .ok_or(FlexEpdError::InvalidSequence)?;
-                return Ok((offset, tail.len()));
+                return Ok((offset, tail.len(), compressed));
             }
         }
         Err(FlexEpdError::InvalidSequence)
     }
 
+    fn find_lut_span(&self, slot: u8) -> Result<(usize, usize, bool), FlexEpdError<SPI::Error, P>> {
+        Self::find_lut_span_in(self.config_blob, slot)
+    }
+
+    #[inline(never)]
+    fn decompress_lut_into_buf(
+        config_blob: &[u8],
+        lut_off: usize,
+        lut_len: usize,
+        out: &mut [u8],
+    ) -> Result<usize, FlexEpdError<SPI::Error, P>> {
+        let compressed = config_blob
+            .get(lut_off..lut_off + lut_len)
+            .ok_or(FlexEpdError::InvalidSequence)?;
+        let mut inflater = od_proto::inflate::BoundedZlibInflater::new();
+        inflater
+            .inflate_raw(compressed, out)
+            .map_err(|_| FlexEpdError::InvalidSequence)
+    }
+
     fn active_sequence(&self) -> &[u8] {
-        self.config_blob
-            .get(self.active_mode_offset..self.active_mode_offset + self.active_mode_len)
-            .unwrap_or(&[])
+        if self.active_mode_in_stage {
+            self.stage
+                .get(
+                    self.active_mode_stage_start
+                        ..self.active_mode_stage_start + self.active_mode_len,
+                )
+                .unwrap_or(&[])
+        } else {
+            self.config_blob
+                .get(self.active_mode_offset..self.active_mode_offset + self.active_mode_len)
+                .unwrap_or(&[])
+        }
+    }
+
+    #[inline(never)]
+    fn decompress_mode_into_stage(
+        &mut self,
+        span: ModeSpan,
+    ) -> Result<(usize, usize), FlexEpdError<SPI::Error, P>> {
+        if self.stage.len() < MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        let seq_start = self.stage.len() - MODE_SEQUENCE_OUTPUT_MAX;
+        let compressed = self
+            .config_blob
+            .get(span.offset..span.offset + span.len)
+            .ok_or(FlexEpdError::InvalidSequence)?;
+        let mut inflater = od_proto::inflate::BoundedZlibInflater::new();
+        let out_len = inflater
+            .inflate_raw(compressed, &mut self.stage[seq_start..])
+            .map_err(|_| FlexEpdError::InvalidSequence)?;
+        Ok((seq_start, out_len))
     }
 
     fn step_image_escape_scan(
@@ -614,10 +845,6 @@ where
                 let sel = *seq.get(pos + 2).ok_or(FlexEpdError::InvalidSequence)?;
                 if sel > 1 {
                     return Err(FlexEpdError::InvalidSequence);
-                }
-                if sel == 1 {
-                    // UNIMPLEMENTED: dual-CS (`cs_pin_2`) requires a dual-CS SPI adapter.
-                    return Err(FlexEpdError::UnsupportedEscape(esc));
                 }
                 (3, false)
             }
@@ -734,16 +961,15 @@ where
             .ok_or(FlexEpdError::InvalidSequence)
     }
 
-    fn validate_sequence(
-        &self,
+    fn validate_sequence_bytes(
+        config_blob: &[u8],
+        has_secondary_spi: bool,
+        lut_scratch: &mut [u8],
+        seq: &[u8],
         span: ModeSpan,
         display: DisplayConfiguration,
         rect: PartialRect,
     ) -> Result<SequenceSummary, FlexEpdError<SPI::Error, P>> {
-        let seq = self
-            .config_blob
-            .get(span.offset..span.offset + span.len)
-            .ok_or(FlexEpdError::InvalidSequence)?;
         let mut pos = 0usize;
         let mut image_count = 0usize;
         let mut has_window = false;
@@ -762,7 +988,15 @@ where
                     }
                     wire::DriveSeqEscape::Lut => {
                         for &slot in &span.lut_slots[..usize::from(span.passes)] {
-                            let _ = self.find_lut_span(slot)?;
+                            let (off, len, compressed) = Self::find_lut_span_in(config_blob, slot)?;
+                            if compressed {
+                                let _ = Self::decompress_lut_into_buf(
+                                    config_blob,
+                                    off,
+                                    len,
+                                    lut_scratch,
+                                )?;
+                            }
                         }
                     }
                     wire::DriveSeqEscape::LutSlice => {
@@ -770,8 +1004,19 @@ where
                         let len = usize::from(u16::from_le_bytes([seq[pos + 4], seq[pos + 5]]));
                         let end = off.checked_add(len).ok_or(FlexEpdError::InvalidSequence)?;
                         for &slot in &span.lut_slots[..usize::from(span.passes)] {
-                            let (_, lut_len) = self.find_lut_span(slot)?;
-                            if end > lut_len {
+                            let (lut_off, lut_len, compressed) =
+                                Self::find_lut_span_in(config_blob, slot)?;
+                            let raw_len = if compressed {
+                                Self::decompress_lut_into_buf(
+                                    config_blob,
+                                    lut_off,
+                                    lut_len,
+                                    lut_scratch,
+                                )?
+                            } else {
+                                lut_len
+                            };
+                            if end > raw_len {
                                 return Err(FlexEpdError::InvalidSequence);
                             }
                         }
@@ -799,9 +1044,45 @@ where
                         }
                         for idx in 0..count {
                             let kind = seq[pos + 3 + idx * 2];
-                            if !matches!(kind, SUBST_KIND_LITERAL | SUBST_KIND_TEMPERATURE) {
-                                return Err(FlexEpdError::InvalidSequence);
+                            let val = seq[pos + 4 + idx * 2];
+                            match kind {
+                                SUBST_KIND_LITERAL | SUBST_KIND_TEMPERATURE => {}
+                                SUBST_KIND_LUT => {
+                                    let lut_idx = if val == 0xFF {
+                                        SUBST_LUT_VCOM_OFFSET
+                                    } else {
+                                        usize::from(val)
+                                    };
+                                    for &slot in &span.lut_slots[..usize::from(span.passes)] {
+                                        let (lut_off, lut_len, compressed) =
+                                            Self::find_lut_span_in(config_blob, slot)?;
+                                        let raw_len = if compressed {
+                                            Self::decompress_lut_into_buf(
+                                                config_blob,
+                                                lut_off,
+                                                lut_len,
+                                                lut_scratch,
+                                            )?
+                                        } else {
+                                            lut_len
+                                        };
+                                        if lut_idx >= raw_len {
+                                            return Err(FlexEpdError::InvalidSequence);
+                                        }
+                                    }
+                                }
+                                _ => return Err(FlexEpdError::InvalidSequence),
                             }
+                        }
+                    }
+                    wire::DriveSeqEscape::CsSelect => {
+                        let sel = seq[pos + 2];
+                        if sel == 1 {
+                            if !has_secondary_spi {
+                                return Err(FlexEpdError::UnsupportedEscape(esc));
+                            }
+                        } else if sel != 0 {
+                            return Err(FlexEpdError::InvalidSequence);
                         }
                     }
                     wire::DriveSeqEscape::End
@@ -809,7 +1090,6 @@ where
                     | wire::DriveSeqEscape::Image
                     | wire::DriveSeqEscape::Delay
                     | wire::DriveSeqEscape::SetPin
-                    | wire::DriveSeqEscape::CsSelect
                     | wire::DriveSeqEscape::ReadScratch
                     | wire::DriveSeqEscape::WriteScratch => {}
                 }
@@ -823,6 +1103,50 @@ where
             image_count,
             has_window,
         })
+    }
+
+    fn prepare_and_validate_mode(
+        &mut self,
+        span: ModeSpan,
+        display: DisplayConfiguration,
+        rect: PartialRect,
+    ) -> Result<PreparedMode, FlexEpdError<SPI::Error, P>> {
+        let has_spi2 = self.spi2.is_present();
+        if span.compressed {
+            let (seq_start, seq_len) = self.decompress_mode_into_stage(span)?;
+            let (lut_scratch, seq_area) = self.stage.split_at_mut(seq_start);
+            let summary = Self::validate_sequence_bytes(
+                self.config_blob,
+                has_spi2,
+                lut_scratch,
+                &seq_area[..seq_len],
+                span,
+                display,
+                rect,
+            )?;
+            Ok(PreparedMode {
+                summary,
+                staged_seq: Some((seq_start, seq_len)),
+            })
+        } else {
+            let seq = self
+                .config_blob
+                .get(span.offset..span.offset + span.len)
+                .ok_or(FlexEpdError::InvalidSequence)?;
+            let summary = Self::validate_sequence_bytes(
+                self.config_blob,
+                has_spi2,
+                self.stage,
+                seq,
+                span,
+                display,
+                rect,
+            )?;
+            Ok(PreparedMode {
+                summary,
+                staged_seq: None,
+            })
+        }
     }
 
     async fn step_until_image_or_end(&mut self) -> Result<bool, FlexEpdError<SPI::Error, P>> {
@@ -884,16 +1208,67 @@ where
                         return Err(FlexEpdError::InvalidSequence);
                     }
                     let mut buf = [0u8; DRIVE_SEQ_MAX_PAIRS];
+                    let mut pairs = [(0u8, 0u8); DRIVE_SEQ_MAX_PAIRS];
+                    let mut needs_lut = false;
                     for idx in 0..count {
                         let kind = seq[self.seq_cursor + 3 + idx * 2];
                         let val = seq[self.seq_cursor + 4 + idx * 2];
+                        pairs[idx] = (kind, val);
+                        if kind == SUBST_KIND_LUT {
+                            needs_lut = true;
+                        }
+                    }
+                    self.seq_cursor += needed;
+                    let vsn1 = self.active_vsn1_byte();
+                    let mut lut_in_stage_len: Option<usize> = None;
+                    let mut lut_raw_span: Option<(usize, usize)> = None;
+                    if needs_lut {
+                        let (lut_off, lut_len, compressed) =
+                            self.find_lut_span(self.active_lut_slot())?;
+                        if compressed {
+                            self.flush_stage().await?;
+                            let cap = self.dma_stage_cap();
+                            let n = Self::decompress_lut_into_buf(
+                                self.config_blob,
+                                lut_off,
+                                lut_len,
+                                &mut self.stage[..cap],
+                            )?;
+                            lut_in_stage_len = Some(n);
+                        } else {
+                            lut_raw_span = Some((lut_off, lut_len));
+                        }
+                    }
+                    for idx in 0..count {
+                        let (kind, val) = pairs[idx];
                         buf[idx] = match kind {
                             SUBST_KIND_LITERAL => val,
                             SUBST_KIND_TEMPERATURE => self.temperature_c as u8,
+                            SUBST_KIND_LUT => {
+                                let lut_idx = if val == 0xFF {
+                                    SUBST_LUT_VCOM_OFFSET
+                                } else {
+                                    usize::from(val)
+                                };
+                                let lut_slice: &[u8] = if let Some(n) = lut_in_stage_len {
+                                    &self.stage[..n]
+                                } else if let Some((off, len)) = lut_raw_span {
+                                    &self.config_blob[off..off + len]
+                                } else {
+                                    return Err(FlexEpdError::InvalidSequence);
+                                };
+                                if lut_idx >= lut_slice.len() {
+                                    return Err(FlexEpdError::InvalidSequence);
+                                }
+                                if lut_idx == LUT_VSN1_PATCH_OFFSET && vsn1 != 0 {
+                                    vsn1
+                                } else {
+                                    lut_slice[lut_idx]
+                                }
+                            }
                             _ => return Err(FlexEpdError::InvalidSequence),
                         };
                     }
-                    self.seq_cursor += needed;
                     self.send_command(buf[0]).await?;
                     if count > 1 {
                         self.send_data(&buf[1..count]).await?;
@@ -948,15 +1323,50 @@ where
                 }
                 wire::DriveSeqEscape::Lut => {
                     self.seq_cursor += 2;
-                    let (lut_off, lut_len) = self.find_lut_span(self.active_lut_slot())?;
-                    let mut tmp = [0u8; 128];
-                    let mut pos = 0;
-                    while pos < lut_len {
-                        let n = (lut_len - pos).min(tmp.len());
-                        tmp[..n]
-                            .copy_from_slice(&self.config_blob[lut_off + pos..lut_off + pos + n]);
-                        self.send_data(&tmp[..n]).await?;
-                        pos += n;
+                    let (lut_off, lut_len, compressed) =
+                        self.find_lut_span(self.active_lut_slot())?;
+                    let vsn1 = self.active_vsn1_byte();
+                    if compressed {
+                        self.flush_stage().await?;
+                        let cap = self.dma_stage_cap();
+                        let raw_len = Self::decompress_lut_into_buf(
+                            self.config_blob,
+                            lut_off,
+                            lut_len,
+                            &mut self.stage[..cap],
+                        )?;
+                        if vsn1 != 0 && LUT_VSN1_PATCH_OFFSET < raw_len {
+                            self.stage[LUT_VSN1_PATCH_OFFSET] = vsn1;
+                        }
+                        self.dc.set_high().map_err(EpdError::Pin)?;
+                        if self.active_cs == 1 {
+                            self.spi2
+                                .write_secondary(&self.stage[..raw_len])
+                                .await
+                                .map_err(EpdError::Spi)?;
+                        } else {
+                            self.spi
+                                .write(&self.stage[..raw_len])
+                                .await
+                                .map_err(EpdError::Spi)?;
+                        }
+                    } else {
+                        let mut tmp = [0u8; 128];
+                        let mut pos = 0;
+                        while pos < lut_len {
+                            let n = (lut_len - pos).min(tmp.len());
+                            tmp[..n].copy_from_slice(
+                                &self.config_blob[lut_off + pos..lut_off + pos + n],
+                            );
+                            if vsn1 != 0
+                                && LUT_VSN1_PATCH_OFFSET >= pos
+                                && LUT_VSN1_PATCH_OFFSET < pos + n
+                            {
+                                tmp[LUT_VSN1_PATCH_OFFSET - pos] = vsn1;
+                            }
+                            self.send_data(&tmp[..n]).await?;
+                            pos += n;
+                        }
                     }
                 }
                 wire::DriveSeqEscape::LutSlice => {
@@ -975,22 +1385,59 @@ where
                     self.seq_cursor += 6;
                     let off = usize::from(u16::from_le_bytes([off_lo, off_hi]));
                     let slice_len = usize::from(u16::from_le_bytes([len_lo, len_hi]));
-                    let (lut_off, lut_len) = self.find_lut_span(self.active_lut_slot())?;
+                    let (lut_off, lut_len, compressed) =
+                        self.find_lut_span(self.active_lut_slot())?;
+                    let vsn1 = self.active_vsn1_byte();
                     let end = off
                         .checked_add(slice_len)
                         .ok_or(FlexEpdError::InvalidSequence)?;
-                    if end > lut_len {
-                        return Err(FlexEpdError::InvalidSequence);
-                    }
-                    let mut tmp = [0u8; 128];
-                    let mut pos = 0;
-                    while pos < slice_len {
-                        let n = (slice_len - pos).min(tmp.len());
-                        tmp[..n].copy_from_slice(
-                            &self.config_blob[lut_off + off + pos..lut_off + off + pos + n],
-                        );
-                        self.send_data(&tmp[..n]).await?;
-                        pos += n;
+                    if compressed {
+                        self.flush_stage().await?;
+                        let cap = self.dma_stage_cap();
+                        let raw_len = Self::decompress_lut_into_buf(
+                            self.config_blob,
+                            lut_off,
+                            lut_len,
+                            &mut self.stage[..cap],
+                        )?;
+                        if end > raw_len {
+                            return Err(FlexEpdError::InvalidSequence);
+                        }
+                        if vsn1 != 0 && LUT_VSN1_PATCH_OFFSET < raw_len {
+                            self.stage[LUT_VSN1_PATCH_OFFSET] = vsn1;
+                        }
+                        self.dc.set_high().map_err(EpdError::Pin)?;
+                        if self.active_cs == 1 {
+                            self.spi2
+                                .write_secondary(&self.stage[off..end])
+                                .await
+                                .map_err(EpdError::Spi)?;
+                        } else {
+                            self.spi
+                                .write(&self.stage[off..end])
+                                .await
+                                .map_err(EpdError::Spi)?;
+                        }
+                    } else {
+                        if end > lut_len {
+                            return Err(FlexEpdError::InvalidSequence);
+                        }
+                        let mut tmp = [0u8; 128];
+                        let mut pos = 0;
+                        while pos < slice_len {
+                            let n = (slice_len - pos).min(tmp.len());
+                            tmp[..n].copy_from_slice(
+                                &self.config_blob[lut_off + off + pos..lut_off + off + pos + n],
+                            );
+                            if vsn1 != 0
+                                && LUT_VSN1_PATCH_OFFSET >= off + pos
+                                && LUT_VSN1_PATCH_OFFSET < off + pos + n
+                            {
+                                tmp[LUT_VSN1_PATCH_OFFSET - (off + pos)] = vsn1;
+                            }
+                            self.send_data(&tmp[..n]).await?;
+                            pos += n;
+                        }
                     }
                 }
                 wire::DriveSeqEscape::Window => {
@@ -1035,14 +1482,21 @@ where
                     self.flush_stage().await?;
                     self.send_command(cmd).await?;
                     self.dc.set_high().map_err(EpdError::Pin)?;
-                    let chunk = self.stage.len().clamp(1, 512);
+                    let chunk = self.dma_stage_cap().clamp(1, 512);
                     self.stage[..chunk].fill(fill_byte);
                     while remaining > 0 {
                         let n = remaining.min(chunk);
-                        self.spi
-                            .write(&self.stage[..n])
-                            .await
-                            .map_err(EpdError::Spi)?;
+                        if self.active_cs == 1 {
+                            self.spi2
+                                .write_secondary(&self.stage[..n])
+                                .await
+                                .map_err(EpdError::Spi)?;
+                        } else {
+                            self.spi
+                                .write(&self.stage[..n])
+                                .await
+                                .map_err(EpdError::Spi)?;
+                        }
                         remaining -= n;
                     }
                 }
@@ -1051,10 +1505,16 @@ where
                         .get(self.seq_cursor + 2)
                         .ok_or(FlexEpdError::InvalidSequence)?;
                     if sel == 0 {
+                        self.flush_stage().await?;
+                        self.active_cs = 0;
                         self.seq_cursor += 3;
                     } else if sel == 1 {
-                        // UNIMPLEMENTED: dual-CS (`cs_pin_2`) requires a dual-CS SPI adapter.
-                        return Err(FlexEpdError::UnsupportedEscape(esc));
+                        if !self.spi2.is_present() {
+                            return Err(FlexEpdError::UnsupportedEscape(esc));
+                        }
+                        self.flush_stage().await?;
+                        self.active_cs = 1;
+                        self.seq_cursor += 3;
                     } else {
                         return Err(FlexEpdError::InvalidSequence);
                     }
@@ -1074,10 +1534,9 @@ where
                     self.flush_stage().await?;
                     self.send_command(cmd).await?;
                     self.dc.set_high().map_err(EpdError::Pin)?;
-                    self.spi
-                        .read(&mut self.scratch[..len])
-                        .await
-                        .map_err(EpdError::Spi)?;
+                    let mut tmp = [0u8; DRIVE_SEQ_SCRATCH_LEN];
+                    self.spi_read_active(&mut tmp[..len]).await?;
+                    self.scratch[..len].copy_from_slice(&tmp[..len]);
                 }
                 wire::DriveSeqEscape::WriteScratch => {
                     let cmd = *seq
@@ -1108,6 +1567,8 @@ where
     }
 
     async fn run_sleep_sequence(&mut self) {
+        self.active_cs = 0;
+        self.active_mode_in_stage = false;
         let Some(panel) = self.find_panel() else {
             let _ = self.send_command(0x10).await;
             let _ = self.send_data(&[0x01]).await;
@@ -1126,13 +1587,15 @@ where
     }
 }
 
-impl<SPI, DC, RST, BUSY, PWR, P> DisplaySink for FlexDisplaySink<'_, SPI, DC, RST, BUSY, PWR>
+impl<SPI, DC, RST, BUSY, PWR, SPI2, P> DisplaySink
+    for FlexDisplaySink<'_, SPI, DC, RST, BUSY, PWR, SPI2>
 where
     SPI: SpiDevice,
     DC: OutputPin<Error = P>,
     RST: OutputPin<Error = P>,
     BUSY: InputPin<Error = P> + Wait,
     PWR: PanelPowerGate,
+    SPI2: SecondarySpi<SPI::Error>,
 {
     type Error = FlexEpdError<SPI::Error, P>;
 
@@ -1142,6 +1605,8 @@ where
         partial_rect: Option<PartialRect>,
     ) -> Result<(), Self::Error> {
         self.stage_len = 0;
+        self.active_cs = 0;
+        self.active_mode_in_stage = false;
         let selected_mode = self.selected_mode.take();
         if let Some(panel) = self.find_panel() {
             self.busy_usable = panel.busy_usable;
@@ -1176,10 +1641,20 @@ where
             w: display.width,
             h: display.height,
         });
-        let summary = self.validate_sequence(mode_span, display, resolved_rect)?;
-        self.active_mode_offset = mode_span.offset;
-        self.active_mode_len = mode_span.len;
+        let prepared = self.prepare_and_validate_mode(mode_span, display, resolved_rect)?;
+        let summary = prepared.summary;
+        if let Some((seq_start, seq_len)) = prepared.staged_seq {
+            self.active_mode_in_stage = true;
+            self.active_mode_stage_start = seq_start;
+            self.active_mode_len = seq_len;
+            self.active_mode_offset = 0;
+        } else {
+            self.active_mode_in_stage = false;
+            self.active_mode_offset = mode_span.offset;
+            self.active_mode_len = mode_span.len;
+        }
         self.active_lut_slots = mode_span.lut_slots;
+        self.active_vsn1 = mode_span.vsn1;
         self.active_passes = mode_span.passes;
         self.current_pass = 0;
         self.active_explicit_mode = selected_mode.is_some();
@@ -1321,7 +1796,9 @@ where
             w: display.width,
             h: display.height,
         });
-        let summary = self.validate_sequence(mode_span, display, resolved_rect)?;
+        let summary = self
+            .prepare_and_validate_mode(mode_span, display, resolved_rect)?
+            .summary;
         if summary.image_count == 0 {
             return Err(FlexEpdError::InvalidSequence);
         }

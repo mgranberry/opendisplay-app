@@ -976,6 +976,7 @@ pub struct BoundedZlibInflater {
     trailer_len: u8,
     expected: u32,
     emitted: u32,
+    raw_mode: bool,
 }
 
 impl Default for BoundedZlibInflater {
@@ -1011,7 +1012,39 @@ impl BoundedZlibInflater {
             trailer_len: 0,
             expected: 0,
             emitted: 0,
+            raw_mode: false,
         }
+    }
+
+    /// Decompress one complete raw-DEFLATE stream (`RFC 1951`, no zlib header/trailer)
+    /// directly into `out`, returning the exact decompressed byte count.
+    ///
+    /// Supports history distances up to 1024 bytes (per `OD_MODE_SEQ_COMPRESSED` /
+    /// `OD_LUT_SLOT_COMPRESSED`) directly out of `out` without growing the 512-byte
+    /// streaming ring buffer. Rejects streams that exceed `out.len()`, use a history
+    /// distance > 1024 bytes, are truncated, or carry trailing bytes after the final block.
+    pub fn inflate_raw(
+        &mut self,
+        compressed: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, InflateError> {
+        const RAW_MODE_MAX_WINDOW: u16 = 1024;
+        self.reset();
+        self.raw_mode = true;
+        self.max_window = RAW_MODE_MAX_WINDOW;
+        self.phase = Phase::BlockHeader;
+        self.expected = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let res = self.inflate_step(compressed, out);
+        let finished = self.phase == Phase::Finished;
+        self.reset();
+        let res = res?;
+        if !finished {
+            return Err(InflateError::CorruptStream);
+        }
+        if res.consumed != compressed.len() {
+            return Err(InflateError::CorruptStream);
+        }
+        Ok(res.produced)
     }
 
     #[inline]
@@ -1632,6 +1665,12 @@ impl BoundedZlibInflater {
                         }
                     }
                     Phase::Trailer => {
+                        if self.raw_mode {
+                            self.bits.align_to_byte();
+                            self.commit_output(&out[..out_pos]);
+                            self.phase = Phase::Finished;
+                            return Ok(());
+                        }
                         while self.trailer_len < 4 {
                             let Some(b) = self.bits.read_aligned_byte(&mut input) else {
                                 break;
@@ -1675,7 +1714,12 @@ impl BoundedZlibInflater {
             self.commit_output(&out[..out_pos]);
         }
 
-        let consumed = compressed.len() - input.len();
+        let buffered_bytes = if self.raw_mode && self.phase == Phase::Finished {
+            usize::from(self.bits.count / 8)
+        } else {
+            0
+        };
+        let consumed = (compressed.len() - input.len()).saturating_sub(buffered_bytes);
         Ok(InflateChunkResult {
             consumed,
             produced: out_pos,
@@ -1789,5 +1833,37 @@ impl DirectInflater for BoundedZlibInflater {
         self.trailer_len = 0;
         self.expected = 0;
         self.emitted = 0;
+        self.raw_mode = false;
+    }
+}
+
+impl crate::compress::RawDeflateDecoder for BoundedZlibInflater {
+    type Error = InflateError;
+
+    fn decode_raw(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<crate::compress::RawDeflateProgress, Self::Error> {
+        if self.phase == Phase::Uninitialized {
+            self.reset();
+            self.raw_mode = true;
+            self.phase = Phase::BlockHeader;
+            self.expected = u32::MAX;
+        }
+        let res = self.inflate_step(input, output)?;
+        let status = if self.phase == Phase::Finished {
+            self.reset();
+            crate::compress::RawDeflateStatus::Finished
+        } else if res.produced == output.len() && res.consumed < input.len() {
+            crate::compress::RawDeflateStatus::NeedOutput
+        } else {
+            crate::compress::RawDeflateStatus::NeedInput
+        };
+        Ok(crate::compress::RawDeflateProgress {
+            consumed: res.consumed,
+            written: res.produced,
+            status,
+        })
     }
 }

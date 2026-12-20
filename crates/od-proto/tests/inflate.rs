@@ -572,3 +572,62 @@ fn empty_stream_with_zero_len_output_slice_and_fail_closed_after_error() {
     );
     assert_eq!(inf.finish_chunk(&mut out), Err(InflateError::CorruptStream));
 }
+
+#[test]
+fn raw_deflate_inflate_and_error_bounds() {
+    use od_proto::compress::{RawDeflateDecoder, RawDeflateStatus};
+
+    // Build a raw DEFLATE stream (strip the 2-byte zlib header and 4-byte Adler-32 trailer).
+    let payload: Vec<u8> = b"Hello OpenDisplay Flex compressed mode sequence! ".repeat(4);
+    let mut w = BitWriter::new(0x18);
+    w.write_bits_lsb(1, 1); // bfinal
+    w.write_bits_lsb(1, 2); // fixed
+    for &b in &payload[..49] {
+        w.write_fixed_literal(u16::from(b));
+    }
+    // Emit 3 backreferences of length 49 at distance 49 (len 49 = base 43 sym 274 + 6 extra(3 bits), dist 49 = base 49 sym 11 + 0 extra(4 bits)).
+    for _ in 0..3 {
+        w.write_fixed_literal(274);
+        w.write_bits_lsb(6, 3);
+        w.write_fixed_dist(11);
+        w.write_bits_lsb(0, 4);
+    }
+    w.write_fixed_literal(256); // EOB
+    let zlib_stream = w.finish(&payload);
+    let raw_stream = &zlib_stream[2..zlib_stream.len() - 4];
+
+    let mut inf = BoundedZlibInflater::new();
+
+    // Exact capacity succeeds.
+    let mut exact = vec![0u8; payload.len()];
+    let n = inf.inflate_raw(raw_stream, &mut exact).unwrap();
+    assert_eq!(n, payload.len());
+    assert_eq!(exact, payload);
+
+    // One byte short fails with OutputOverflow.
+    let mut short = vec![0u8; payload.len() - 1];
+    assert_eq!(
+        inf.inflate_raw(raw_stream, &mut short),
+        Err(InflateError::OutputOverflow)
+    );
+
+    // Truncated raw stream fails with CorruptStream.
+    let mut out = vec![0u8; payload.len() + 16];
+    assert_eq!(
+        inf.inflate_raw(&raw_stream[..raw_stream.len() - 1], &mut out),
+        Err(InflateError::CorruptStream)
+    );
+
+    // Trailing garbage fails inflate_raw, while RawDeflateDecoder reports consumed excluding trailing bytes.
+    let mut with_trailing = raw_stream.to_vec();
+    with_trailing.extend_from_slice(&[0xDE, 0xAD]);
+    assert_eq!(
+        inf.inflate_raw(&with_trailing, &mut out),
+        Err(InflateError::CorruptStream)
+    );
+    let prog = inf.decode_raw(&with_trailing, &mut out).unwrap();
+    assert_eq!(prog.status, RawDeflateStatus::Finished);
+    assert_eq!(prog.consumed, raw_stream.len());
+    assert_eq!(prog.written, payload.len());
+    assert_eq!(&out[..prog.written], payload.as_slice());
+}
