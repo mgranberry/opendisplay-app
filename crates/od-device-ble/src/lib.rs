@@ -329,7 +329,13 @@ pub trait ConfigPersistence {
     /// Called once after BLE advertising actually succeeds for the first time,
     /// without requiring a central to connect. Platforms with OTA rollback
     /// confirmation should cancel rollback here rather than in [`mark_healthy`].
-    async fn confirm_advertising_healthy(&mut self) {}
+    ///
+    /// Return `true` once confirmation is settled (confirmed, already valid, or
+    /// not applicable), or `false` if a transient failure requires retrying on
+    /// the next advertising cycle.
+    async fn confirm_advertising_healthy(&mut self) -> bool {
+        true
+    }
     /// Called when BLE startup or the BLE runner encounters an unrecoverable
     /// failure (e.g. server init failure or repeated startup advertising failures).
     /// Platforms with pending OTA rollback should reset so the bootloader can recover.
@@ -399,7 +405,7 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
         (**self).mark_healthy().await
     }
 
-    async fn confirm_advertising_healthy(&mut self) {
+    async fn confirm_advertising_healthy(&mut self) -> bool {
         (**self).confirm_advertising_healthy().await
     }
 
@@ -924,7 +930,7 @@ async fn run_with_sink_impl<
         persistence.mark_healthy().await;
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
         let mut adv_logged = false;
-        let mut startup = AdvStartupSupervisor::new();
+        let mut startup = AdvStartupSupervisor::new(Instant::now());
         let mut ready = ReadyToAdvertise::initial();
         loop {
             let (connection, active) = accept_next_connection(
@@ -1089,7 +1095,7 @@ async fn run_peripheral_loop<
     persistence.mark_healthy().await;
     persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
     let mut adv_logged = false;
-    let mut startup = AdvStartupSupervisor::new();
+    let mut startup = AdvStartupSupervisor::new(Instant::now());
     let mut ready = ReadyToAdvertise::initial();
     loop {
         let (connection, active) = accept_next_connection(
@@ -1148,6 +1154,10 @@ struct ActiveConnection(());
 /// (~5 s at 250 ms retry cadence) so a pending OTA image can roll back instead
 /// of staying unreachable while a monitor task keeps feeding the watchdog.
 const MAX_STARTUP_ADV_FAILURES: u8 = 20;
+/// Maximum wall-clock time from BLE bring-up until first successful advertising
+/// start. Bounds an indefinitely pending `peripheral.advertise()` call even when
+/// the controller never returns an error and the executor stays live.
+const STARTUP_ADV_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdvStartupAction {
@@ -1156,39 +1166,85 @@ enum AdvStartupAction {
     FatalUnreachable,
 }
 
-/// Tracks BLE startup advertising confirmation independently of flash preparation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartupAdvTimeout;
+
+/// Await `peripheral.advertise(...)` bounded by `deadline` during initial BLE
+/// bring-up. Once first advertising succeeds, `deadline` is `None` so later
+/// advertising restarts and central waiting are never subject to the startup
+/// deadline.
+async fn await_advertise_with_startup_deadline<T, E, F>(
+    adv_fut: F,
+    deadline: Option<Instant>,
+) -> Result<Result<T, E>, StartupAdvTimeout>
+where
+    F: core::future::Future<Output = Result<T, E>>,
+{
+    match deadline {
+        Some(dl) => match select(adv_fut, Timer::at(dl)).await {
+            Either::First(res) => Ok(res),
+            Either::Second(()) => Err(StartupAdvTimeout),
+        },
+        None => Ok(adv_fut.await),
+    }
+}
+
+/// Tracks BLE startup advertising bring-up and OTA confirmation independently
+/// of flash preparation.
 struct AdvStartupSupervisor {
+    ever_advertised: bool,
     confirmed: bool,
     consecutive_failures: u8,
+    deadline: Instant,
 }
 
 impl AdvStartupSupervisor {
-    const fn new() -> Self {
+    fn new(started_at: Instant) -> Self {
         Self {
+            ever_advertised: false,
             confirmed: false,
             consecutive_failures: 0,
+            deadline: started_at + STARTUP_ADV_DEADLINE,
         }
     }
 
+    fn startup_deadline(&self) -> Option<Instant> {
+        (!self.ever_advertised).then_some(self.deadline)
+    }
+
     fn on_advertise_ok(&mut self) -> AdvStartupAction {
+        self.ever_advertised = true;
         self.consecutive_failures = 0;
         if !self.confirmed {
-            self.confirmed = true;
             AdvStartupAction::ConfirmHealthy
         } else {
             AdvStartupAction::None
         }
     }
 
-    fn on_advertise_err(&mut self) -> AdvStartupAction {
-        if self.confirmed {
+    fn on_confirm_result(&mut self, settled: bool) {
+        if settled {
+            self.confirmed = true;
+        }
+    }
+
+    fn on_advertise_err(&mut self, now: Instant) -> AdvStartupAction {
+        if self.ever_advertised {
             return AdvStartupAction::None;
         }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= MAX_STARTUP_ADV_FAILURES {
+        if self.consecutive_failures >= MAX_STARTUP_ADV_FAILURES || now >= self.deadline {
             AdvStartupAction::FatalUnreachable
         } else {
             AdvStartupAction::None
+        }
+    }
+
+    fn on_advertise_timeout(&self) -> AdvStartupAction {
+        if self.ever_advertised {
+            AdvStartupAction::None
+        } else {
+            AdvStartupAction::FatalUnreachable
         }
     }
 }
@@ -1226,17 +1282,19 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
             &mut advertisement,
             &mut scan_data,
         );
-        let advertiser = match peripheral
-            .advertise(
+        let advertiser = match await_advertise_with_startup_deadline(
+            peripheral.advertise(
                 &advertising_params(fast_adv),
                 Advertisement::ConnectableScannableUndirected {
                     adv_data: &advertisement[..advertisement_len],
                     scan_data: &scan_data[..scan_data_len],
                 },
-            )
-            .await
+            ),
+            startup.startup_deadline(),
+        )
+        .await
         {
-            Ok(adv) => {
+            Ok(Ok(adv)) => {
                 if !*adv_logged {
                     persistence.on_ble_status(format_args!(
                         "advertising started adv_len={advertisement_len} scan_len={scan_data_len}"
@@ -1244,17 +1302,29 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                     *adv_logged = true;
                 }
                 if startup.on_advertise_ok() == AdvStartupAction::ConfirmHealthy {
-                    persistence.confirm_advertising_healthy().await;
+                    let settled = persistence.confirm_advertising_healthy().await;
+                    startup.on_confirm_result(settled);
                 }
                 adv
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 *adv_logged = false;
                 persistence.on_ble_status(format_args!("advertise failed: {err:?}"));
-                if startup.on_advertise_err() == AdvStartupAction::FatalUnreachable {
+                if startup.on_advertise_err(Instant::now()) == AdvStartupAction::FatalUnreachable {
                     persistence.on_ble_fatal(format_args!(
                         "BLE startup advertising failed {} times",
                         MAX_STARTUP_ADV_FAILURES
+                    ));
+                }
+                Timer::after(Duration::from_millis(250)).await;
+                continue;
+            }
+            Err(StartupAdvTimeout) => {
+                *adv_logged = false;
+                if startup.on_advertise_timeout() == AdvStartupAction::FatalUnreachable {
+                    persistence.on_ble_fatal(format_args!(
+                        "BLE startup advertising timed out after {}s",
+                        STARTUP_ADV_DEADLINE.as_secs()
                     ));
                 }
                 Timer::after(Duration::from_millis(250)).await;
@@ -3373,19 +3443,31 @@ mod tests {
 
     #[test]
     fn adv_startup_supervisor_confirms_once_and_flags_repeated_startup_failures() {
-        // Normal startup confirms once on first advertising success, not on later restarts.
-        let mut sup = AdvStartupSupervisor::new();
+        let t0 = Instant::from_secs(100);
+        // Normal startup confirms once confirmation settles, not on later restarts.
+        let mut sup = AdvStartupSupervisor::new(t0);
+        assert_eq!(sup.startup_deadline(), Some(t0 + STARTUP_ADV_DEADLINE));
         assert_eq!(sup.on_advertise_ok(), AdvStartupAction::ConfirmHealthy);
+        // Startup deadline clears immediately once advertising succeeds (normal waiting is unbounded).
+        assert_eq!(sup.startup_deadline(), None);
+        // Unsettled confirmation (e.g. transient flash error) retries on next advertise.
+        sup.on_confirm_result(false);
+        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::ConfirmHealthy);
+        sup.on_confirm_result(true);
         assert_eq!(sup.on_advertise_ok(), AdvStartupAction::None);
         for _ in 0..MAX_STARTUP_ADV_FAILURES + 5 {
-            assert_eq!(sup.on_advertise_err(), AdvStartupAction::None);
+            assert_eq!(
+                sup.on_advertise_err(t0 + STARTUP_ADV_DEADLINE),
+                AdvStartupAction::None
+            );
         }
+        assert_eq!(sup.on_advertise_timeout(), AdvStartupAction::None);
         assert_eq!(sup.on_advertise_ok(), AdvStartupAction::None);
 
         // Transient startup errors below the bound still confirm once advertising succeeds.
-        let mut transient = AdvStartupSupervisor::new();
+        let mut transient = AdvStartupSupervisor::new(t0);
         for _ in 0..MAX_STARTUP_ADV_FAILURES - 1 {
-            assert_eq!(transient.on_advertise_err(), AdvStartupAction::None);
+            assert_eq!(transient.on_advertise_err(t0), AdvStartupAction::None);
         }
         assert_eq!(
             transient.on_advertise_ok(),
@@ -3393,13 +3475,67 @@ mod tests {
         );
 
         // Repeated startup failures trigger FatalUnreachable without confirming healthy.
-        let mut failing = AdvStartupSupervisor::new();
+        let mut failing = AdvStartupSupervisor::new(t0);
         for _ in 0..MAX_STARTUP_ADV_FAILURES - 1 {
-            assert_eq!(failing.on_advertise_err(), AdvStartupAction::None);
+            assert_eq!(failing.on_advertise_err(t0), AdvStartupAction::None);
         }
         assert_eq!(
-            failing.on_advertise_err(),
+            failing.on_advertise_err(t0),
             AdvStartupAction::FatalUnreachable
         );
+
+        // Deadline expiry triggers FatalUnreachable independently of the error counter.
+        let mut stalled = AdvStartupSupervisor::new(t0);
+        assert_eq!(
+            stalled.on_advertise_err(t0 + STARTUP_ADV_DEADLINE),
+            AdvStartupAction::FatalUnreachable
+        );
+        assert_eq!(
+            stalled.on_advertise_timeout(),
+            AdvStartupAction::FatalUnreachable
+        );
+    }
+
+    #[test]
+    fn permanently_pending_advertise_times_out_before_first_start_only() {
+        use core::future::Future;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            const VTABLE: RawWakerVTable =
+                RawWakerVTable::new(|d| RawWaker::new(d, &VTABLE), |_| {}, |_| {}, |_| {});
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(fut);
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        let started = Instant::now();
+        let sup = AdvStartupSupervisor::new(started);
+        assert!(sup.startup_deadline().is_some());
+
+        // Permanently pending advertise future must time out with an otherwise live executor.
+        let short_deadline = started + Duration::from_millis(20);
+        let res = block_on(await_advertise_with_startup_deadline(
+            core::future::pending::<Result<(), ()>>(),
+            Some(short_deadline),
+        ));
+        assert_eq!(res, Err(StartupAdvTimeout));
+        assert_eq!(
+            sup.on_advertise_timeout(),
+            AdvStartupAction::FatalUnreachable
+        );
+
+        // Once advertising succeeds (deadline = None), a ready future completes without a deadline.
+        let ready = block_on(await_advertise_with_startup_deadline(
+            async { Ok::<u8, ()>(7) },
+            None,
+        ));
+        assert_eq!(ready, Ok(Ok(7)));
     }
 }

@@ -85,6 +85,20 @@ impl From<PipeRefreshMode> for RefreshMode {
 }
 
 impl DisplayConfiguration {
+    /// Select the boot screen display configuration: upgrade a `Mono` default
+    /// to native `Gray4` when the panel's Flex config provides a `Gray4` mode,
+    /// leaving all other color schemes unchanged.
+    pub const fn for_boot_screen(self, has_gray4_mode: bool) -> Self {
+        if self.color_scheme == wire::ColorScheme::Mono as u8 && has_gray4_mode {
+            Self {
+                color_scheme: wire::ColorScheme::Gray4 as u8,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     /// Expected packed frame length in bytes for the configured `width`, `height`, and `color_scheme`.
     pub fn frame_len(self) -> Option<usize> {
         if self.width == 0 || self.height == 0 {
@@ -3200,6 +3214,380 @@ mod tests {
         assert!(dev.abort_upload(gen));
         assert!(!dev.is_upload_active());
         assert!(dev.inflater_mut().is_some());
+    }
+
+    #[test]
+    fn boot_screen_display_selector_upgrades_mono_when_gray4_supported() {
+        let mono = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        assert_eq!(
+            mono.for_boot_screen(true).color_scheme,
+            wire::ColorScheme::Gray4 as u8
+        );
+        assert_eq!(
+            mono.for_boot_screen(false).color_scheme,
+            wire::ColorScheme::Mono as u8
+        );
+
+        let bwr = DisplayConfiguration {
+            color_scheme: wire::ColorScheme::Bwr as u8,
+            ..mono
+        };
+        assert_eq!(
+            bwr.for_boot_screen(true).color_scheme,
+            wire::ColorScheme::Bwr as u8
+        );
+    }
+
+    #[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]
+    #[test]
+    fn compressed_ota_crossing_4k_stage_interrupted_then_display_upload_then_fresh_ota() {
+        use crate::ota::{OtaAction, OtaReceiver, OtaSink};
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        use od_ota::sha256::Sha256;
+        use od_ota::wire::{
+            decode_reply, encode_abort, encode_data, encode_finish, encode_start, OtaErrorCode,
+            OtaReply, OtaStartRequest, OtaTarget, OTA_FLAG_ZLIB,
+        };
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            const VTABLE: RawWakerVTable =
+                RawWakerVTable::new(|d| RawWaker::new(d, &VTABLE), |_| {}, |_| {}, |_| {});
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = pin!(fut);
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+            }
+        }
+
+        // RFC 1950 zlib stream with CINFO=1 (512 B window: CMF=0x18, FLG=0x19) and
+        // stored DEFLATE blocks + Adler-32 trailer. Works with BoundedZlibInflater and zlib-rs.
+        fn zlib_compress_stored(input: &[u8], out: &mut [u8]) -> usize {
+            let mut pos = 0usize;
+            out[pos] = 0x18;
+            out[pos + 1] = 0x19;
+            pos += 2;
+            let mut s1: u32 = 1;
+            let mut s2: u32 = 0;
+            for &b in input {
+                s1 = (s1 + u32::from(b)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            let total_chunks = if input.is_empty() {
+                1
+            } else {
+                input.len().div_ceil(1024)
+            };
+            for idx in 0..total_chunks {
+                let start = idx * 1024;
+                let end = (start + 1024).min(input.len());
+                let chunk = &input[start..end];
+                out[pos] = u8::from(idx + 1 == total_chunks);
+                pos += 1;
+                let len = chunk.len() as u16;
+                out[pos..pos + 2].copy_from_slice(&len.to_le_bytes());
+                out[pos + 2..pos + 4].copy_from_slice(&(!len).to_le_bytes());
+                pos += 4;
+                out[pos..pos + chunk.len()].copy_from_slice(chunk);
+                pos += chunk.len();
+            }
+            let adler = (s2 << 16) | s1;
+            out[pos..pos + 4].copy_from_slice(&adler.to_be_bytes());
+            pos + 4
+        }
+
+        const PAGE_LEN: usize = 4096;
+        struct PagedMemOtaSink {
+            flash: [u8; 8192],
+            stage_len: usize,
+            stage_base: usize,
+            total_len: usize,
+            flushes: usize,
+            finished: bool,
+            aborted: bool,
+        }
+        impl PagedMemOtaSink {
+            fn new() -> Self {
+                Self {
+                    flash: [0xFF; 8192],
+                    stage_len: 0,
+                    stage_base: 0,
+                    total_len: 0,
+                    flushes: 0,
+                    finished: false,
+                    aborted: false,
+                }
+            }
+            fn flush_page(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+                if self.stage_len == 0 {
+                    return Ok(());
+                }
+                if stage.len() < PAGE_LEN || self.stage_len > PAGE_LEN {
+                    return Err(OtaErrorCode::BadState);
+                }
+                let end = self.stage_base + self.stage_len;
+                self.flash[self.stage_base..end].copy_from_slice(&stage[..self.stage_len]);
+                self.stage_base = end;
+                self.stage_len = 0;
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        impl OtaSink for PagedMemOtaSink {
+            fn target(&self) -> Option<OtaTarget> {
+                Some(OtaTarget::Nrf52840)
+            }
+            fn slot_size(&self) -> u32 {
+                self.flash.len() as u32
+            }
+            async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {
+                self.total_len = total_len as usize;
+                self.flash[..self.total_len].fill(0xFF);
+                self.stage_len = 0;
+                self.stage_base = 0;
+                self.flushes = 0;
+                self.finished = false;
+                self.aborted = false;
+                Ok(())
+            }
+            async fn write_chunk(
+                &mut self,
+                offset: u32,
+                mut data: &[u8],
+                stage: &mut [u8],
+            ) -> Result<(), OtaErrorCode> {
+                if stage.len() < PAGE_LEN || offset as usize != self.stage_base + self.stage_len {
+                    return Err(OtaErrorCode::BadState);
+                }
+                while !data.is_empty() {
+                    let take = (PAGE_LEN - self.stage_len).min(data.len());
+                    stage[self.stage_len..self.stage_len + take].copy_from_slice(&data[..take]);
+                    self.stage_len += take;
+                    data = &data[take..];
+                    if self.stage_len == PAGE_LEN {
+                        self.flush_page(stage)?;
+                    }
+                }
+                Ok(())
+            }
+            async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+                self.flush_page(stage)?;
+                self.finished = true;
+                Ok(())
+            }
+            async fn abort(&mut self) {
+                self.stage_len = 0;
+                self.stage_base = 0;
+                self.aborted = true;
+            }
+        }
+
+        let display_cfg = DisplayConfiguration {
+            width: 32,
+            height: 16,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
+        };
+        let mut dev = SharedDevice::<128>::new(display_cfg).unwrap();
+        let gen = dev.connect().unwrap();
+        let mut ota_rx = OtaReceiver::default();
+        let mut ota_sink = PagedMemOtaSink::new();
+        let mut session_scratch = [0u8; PAGE_LEN];
+        let mut cmd = [0u8; 256];
+        let mut reply = [0u8; 64];
+
+        // 1. Start compressed OTA #1 (5,100 B > 4 KiB stage), cross the 4 KiB page boundary,
+        //    leaving >4 KiB flushed + partial tail staged in `session_scratch`, then abort it.
+        let mut image1 = [0u8; 5100];
+        for (i, b) in image1.iter_mut().enumerate() {
+            *b = ((i * 37) ^ 0xA5) as u8;
+        }
+        let mut z1_buf = [0u8; 5400];
+        let z1_len = zlib_compress_stored(&image1, &mut z1_buf);
+        let z1 = &z1_buf[..z1_len];
+        let mut h1 = Sha256::new();
+        h1.update(&image1);
+        let req1 = OtaStartRequest {
+            total_len: image1.len() as u32,
+            sha256: h1.finalize(),
+            flags: OTA_FLAG_ZLIB,
+            target: OtaTarget::Nrf52840,
+        };
+        let n = encode_start(&req1, &mut cmd).unwrap();
+        let act = block_on(ota_rx.handle_frame(
+            &cmd[..n],
+            &mut ota_sink,
+            dev.inflater_mut().unwrap(),
+            &mut session_scratch,
+            true,
+            &mut reply,
+        ));
+        assert!(matches!(act, OtaAction::Reply(_)));
+
+        // Feed enough compressed chunks to cross 4 KiB (leaving staged tail bytes), then abort.
+        let total_chunks1 = z1.len().div_ceil(200);
+        for (seq, chunk) in z1.chunks(200).take(total_chunks1 - 2).enumerate() {
+            let n = encode_data(seq as u8, chunk, &mut cmd).unwrap();
+            let _ = block_on(ota_rx.handle_frame(
+                &cmd[..n],
+                &mut ota_sink,
+                dev.inflater_mut().unwrap(),
+                &mut session_scratch,
+                true,
+                &mut reply,
+            ));
+        }
+        assert!(
+            ota_sink.flushes >= 1,
+            "OTA #1 must cross 4 KiB page boundary"
+        );
+        assert!(
+            ota_sink.stage_len > 0,
+            "OTA #1 must have partial tail staged"
+        );
+        assert_eq!(&ota_sink.flash[..PAGE_LEN], &image1[..PAGE_LEN]);
+
+        let n = encode_abort(&mut cmd).unwrap();
+        let OtaAction::Reply(rlen) = block_on(ota_rx.handle_frame(
+            &cmd[..n],
+            &mut ota_sink,
+            dev.inflater_mut().unwrap(),
+            &mut session_scratch,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected abort reply");
+        };
+        assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::AbortOk);
+        assert!(ota_sink.aborted);
+
+        // 2. Run a compressed display upload on the SAME SharedDevice + session_scratch.
+        let mut frame_bytes = [0u8; 64];
+        for (i, b) in frame_bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13);
+        }
+        let mut z_frame_buf = [0u8; 128];
+        let z_frame_len = zlib_compress_stored(&frame_bytes, &mut z_frame_buf);
+        let z_frame = &z_frame_buf[..z_frame_len];
+        let mut display_out = [0u8; 64];
+        let mut start_pkt = [0u8; 6];
+        start_pkt[0] = 0x00;
+        start_pkt[1] = wire::CMD_DIRECT_WRITE_START as u8;
+        start_pkt[2..6].copy_from_slice(&(frame_bytes.len() as u32).to_le_bytes());
+        let r_start = block_on(dev.on_request_with_async_sink(
+            gen,
+            &start_pkt,
+            &mut session_scratch,
+            async |_, _| Ok::<(), ()>(()),
+        ))
+        .unwrap();
+        assert!(r_start.is_ack());
+        assert!(
+            dev.inflater_mut().is_none(),
+            "inflater must be unavailable while display upload owns it"
+        );
+        for chunk in z_frame.chunks(32) {
+            let mut data_pkt = [0u8; 34];
+            data_pkt[0] = 0x00;
+            data_pkt[1] = wire::CMD_DIRECT_WRITE_DATA as u8;
+            data_pkt[2..2 + chunk.len()].copy_from_slice(chunk);
+            let r_data = block_on(dev.on_request_with_async_sink(
+                gen,
+                &data_pkt[..2 + chunk.len()],
+                &mut session_scratch,
+                async |offset, bytes| {
+                    let start = offset as usize;
+                    display_out[start..start + bytes.len()].copy_from_slice(bytes);
+                    Ok::<(), ()>(())
+                },
+            ))
+            .unwrap();
+            assert!(r_data.is_ack());
+        }
+        let end_pkt = [0x00, wire::CMD_DIRECT_WRITE_END as u8];
+        let r_end = block_on(dev.on_request_with_async_sink(
+            gen,
+            &end_pkt,
+            &mut session_scratch,
+            async |offset, bytes| {
+                let start = offset as usize;
+                display_out[start..start + bytes.len()].copy_from_slice(bytes);
+                Ok::<(), ()>(())
+            },
+        ))
+        .unwrap();
+        assert!(r_end.refresh_pending);
+        dev.complete_refresh(gen, true).unwrap();
+        assert_eq!(display_out, frame_bytes);
+        assert!(dev.inflater_mut().is_some());
+
+        // 3. Run a fresh compressed OTA #2 (5,300 B > 4 KiB) on the SAME device, receiver, and
+        //    session_scratch, verifying staged bytes and final SHA-256 digest.
+        let mut image2 = [0u8; 5300];
+        for (i, b) in image2.iter_mut().enumerate() {
+            *b = ((i * 53) ^ 0x5A) as u8;
+        }
+        let mut z2_buf = [0u8; 5600];
+        let z2_len = zlib_compress_stored(&image2, &mut z2_buf);
+        let z2 = &z2_buf[..z2_len];
+        let mut h2 = Sha256::new();
+        h2.update(&image2);
+        let req2 = OtaStartRequest {
+            total_len: image2.len() as u32,
+            sha256: h2.finalize(),
+            flags: OTA_FLAG_ZLIB,
+            target: OtaTarget::Nrf52840,
+        };
+        let n = encode_start(&req2, &mut cmd).unwrap();
+        let OtaAction::Reply(rlen) = block_on(ota_rx.handle_frame(
+            &cmd[..n],
+            &mut ota_sink,
+            dev.inflater_mut().unwrap(),
+            &mut session_scratch,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected Ready reply for OTA #2");
+        };
+        assert!(matches!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Ready(_)
+        ));
+        for (seq, chunk) in z2.chunks(200).enumerate() {
+            let n = encode_data(seq as u8, chunk, &mut cmd).unwrap();
+            let _ = block_on(ota_rx.handle_frame(
+                &cmd[..n],
+                &mut ota_sink,
+                dev.inflater_mut().unwrap(),
+                &mut session_scratch,
+                true,
+                &mut reply,
+            ));
+        }
+        let n = encode_finish(&mut cmd).unwrap();
+        let OtaAction::RebootAfterReply(rlen) = block_on(ota_rx.handle_frame(
+            &cmd[..n],
+            &mut ota_sink,
+            dev.inflater_mut().unwrap(),
+            &mut session_scratch,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected RebootAfterReply for OTA #2");
+        };
+        assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::FinishOk);
+        assert!(ota_sink.finished);
+        assert!(ota_sink.flushes >= 2);
+        assert_eq!(&ota_sink.flash[..image2.len()], &image2[..]);
     }
 }
 

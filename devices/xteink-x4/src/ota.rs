@@ -2,29 +2,43 @@
 
 use esp_bootloader_esp_idf::ota::OtaImageState;
 use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
-use esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN;
+use esp_bootloader_esp_idf::partitions::{Error as PartitionError, PARTITION_TABLE_MAX_LEN};
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
-use od_device::ota::OtaSink;
+use od_device::ota::{
+    confirm_ota_with_retries, OtaConfirmOutcome, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
+};
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
 const SECTOR_SIZE: u32 = 4096;
 /// Write-staging buffer (256 B = 64 words, always 4-byte aligned for ROM flash writes).
 const STAGE_LEN: usize = 256;
 
-/// Mark the currently booted OTA partition as valid (cancels automatic rollback).
-/// Safe no-op if the device was flashed with a non-OTA (factory-only) partition table.
-pub fn mark_ota_valid() {
-    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let Ok(mut flash) = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()) else {
-        return;
-    };
-    let Ok(mut updater) = OtaUpdater::new(&mut flash, &mut pt_buf) else {
-        return;
-    };
-    if let Ok(OtaImageState::PendingVerify) = updater.current_ota_state() {
-        let _ = updater.set_current_ota_state(OtaImageState::Valid);
-    }
+/// Mark the currently booted OTA partition as valid (cancels automatic rollback),
+/// retrying transient flash errors up to [`OTA_CONFIRM_MAX_ATTEMPTS`] times and
+/// distinguishing confirmed, already-valid, factory-only, and failed outcomes.
+pub fn mark_ota_valid() -> OtaConfirmOutcome {
+    confirm_ota_with_retries(OTA_CONFIRM_MAX_ATTEMPTS, || {
+        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+        let Ok(mut flash) = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()) else {
+            return OtaConfirmOutcome::Failed;
+        };
+        let mut updater = match OtaUpdater::new(&mut flash, &mut pt_buf) {
+            Ok(updater) => updater,
+            Err(PartitionError::Invalid) => return OtaConfirmOutcome::FactoryOnly,
+            Err(_) => return OtaConfirmOutcome::Failed,
+        };
+        match updater.current_ota_state() {
+            Ok(OtaImageState::PendingVerify) => {
+                match updater.set_current_ota_state(OtaImageState::Valid) {
+                    Ok(()) => OtaConfirmOutcome::Confirmed,
+                    Err(_) => OtaConfirmOutcome::Failed,
+                }
+            }
+            Ok(OtaImageState::Valid) => OtaConfirmOutcome::AlreadyValid,
+            Ok(_) | Err(_) => OtaConfirmOutcome::Failed,
+        }
+    })
 }
 
 /// Unified BLE OTA sink for ESP32-C3 (`ota_0` / `ota_1` dual-slot with rollback).

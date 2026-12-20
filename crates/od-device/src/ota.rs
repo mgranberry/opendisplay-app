@@ -23,6 +23,61 @@ pub const OTA_DEFAULT_MAX_FRAME: u16 = 240;
 /// Stack-allocated decompression chunk buffer size.
 const INFLATE_CHUNK_LEN: usize = 256;
 
+/// Outcome of attempting to confirm a newly booted OTA image (canceling rollback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtaConfirmOutcome {
+    /// Image was pending verification and has now been marked valid/confirmed.
+    Confirmed,
+    /// Image was already confirmed (no flash write required).
+    AlreadyValid,
+    /// Device has no OTA rollback metadata (factory-only partition table).
+    FactoryOnly,
+    /// Reading or writing OTA rollback metadata failed.
+    Failed,
+}
+
+impl OtaConfirmOutcome {
+    /// Returns `true` when no further confirmation retry is needed.
+    pub const fn is_settled(self) -> bool {
+        !matches!(self, Self::Failed)
+    }
+}
+
+/// Default bounded retry count for transient flash errors during OTA boot confirmation.
+pub const OTA_CONFIRM_MAX_ATTEMPTS: u8 = 3;
+
+/// Retry a synchronous OTA boot-confirmation attempt up to `max_attempts` times,
+/// stopping as soon as the outcome is settled ([`OtaConfirmOutcome::is_settled`]).
+pub fn confirm_ota_with_retries(
+    max_attempts: u8,
+    mut attempt: impl FnMut() -> OtaConfirmOutcome,
+) -> OtaConfirmOutcome {
+    let mut last = OtaConfirmOutcome::Failed;
+    for _ in 0..max_attempts.max(1) {
+        last = attempt();
+        if last.is_settled() {
+            return last;
+        }
+    }
+    last
+}
+
+/// Retry an async OTA boot-confirmation attempt up to `max_attempts` times,
+/// stopping as soon as the outcome is settled ([`OtaConfirmOutcome::is_settled`]).
+pub async fn confirm_ota_async_with_retries(
+    max_attempts: u8,
+    mut attempt: impl core::ops::AsyncFnMut() -> OtaConfirmOutcome,
+) -> OtaConfirmOutcome {
+    let mut last = OtaConfirmOutcome::Failed;
+    for _ in 0..max_attempts.max(1) {
+        last = attempt().await;
+        if last.is_settled() {
+            return last;
+        }
+    }
+    last
+}
+
 /// Platform flash-slot sink for Unified BLE OTA.
 #[allow(async_fn_in_trait)]
 pub trait OtaSink {
@@ -701,5 +756,63 @@ mod tests {
             panic!("expected abort reply");
         };
         assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::AbortOk);
+    }
+
+    #[test]
+    fn confirm_ota_retries_transient_failures_and_distinguishes_outcomes() {
+        // Immediate settled outcomes do not retry.
+        for settled in [
+            OtaConfirmOutcome::Confirmed,
+            OtaConfirmOutcome::AlreadyValid,
+            OtaConfirmOutcome::FactoryOnly,
+        ] {
+            let mut calls = 0u8;
+            let out = confirm_ota_with_retries(OTA_CONFIRM_MAX_ATTEMPTS, || {
+                calls += 1;
+                settled
+            });
+            assert_eq!(out, settled);
+            assert!(out.is_settled());
+            assert_eq!(calls, 1);
+        }
+
+        // Transient metadata read/write failures succeed on retry within the bound.
+        let mut calls = 0u8;
+        let out = confirm_ota_with_retries(OTA_CONFIRM_MAX_ATTEMPTS, || {
+            calls += 1;
+            if calls < 3 {
+                OtaConfirmOutcome::Failed
+            } else {
+                OtaConfirmOutcome::Confirmed
+            }
+        });
+        assert_eq!(out, OtaConfirmOutcome::Confirmed);
+        assert_eq!(calls, 3);
+
+        // Persistent metadata read/write failures exhaust the bound and report Failed.
+        let mut calls = 0u8;
+        let out = confirm_ota_with_retries(OTA_CONFIRM_MAX_ATTEMPTS, || {
+            calls += 1;
+            OtaConfirmOutcome::Failed
+        });
+        assert_eq!(out, OtaConfirmOutcome::Failed);
+        assert!(!out.is_settled());
+        assert_eq!(calls, OTA_CONFIRM_MAX_ATTEMPTS);
+
+        // Async retry helper mirrors sync behavior.
+        let mut async_calls = 0u8;
+        let out = block_on(confirm_ota_async_with_retries(
+            OTA_CONFIRM_MAX_ATTEMPTS,
+            async || {
+                async_calls += 1;
+                if async_calls == 1 {
+                    OtaConfirmOutcome::Failed
+                } else {
+                    OtaConfirmOutcome::AlreadyValid
+                }
+            },
+        ));
+        assert_eq!(out, OtaConfirmOutcome::AlreadyValid);
+        assert_eq!(async_calls, 2);
     }
 }

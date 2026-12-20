@@ -4,7 +4,9 @@
 use embassy_boot::{AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig, State};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
-use od_device::ota::OtaSink;
+use od_device::ota::{
+    confirm_ota_async_with_retries, OtaConfirmOutcome, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
+};
 use od_nrf::storage::SharedFlash;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
@@ -33,14 +35,23 @@ pub async fn erase_worker(flash: &'static SharedFlash) {
     }
 }
 
-/// Mark the currently booted image as healthy in `BOOTLOADER_STATE` (cancels rollback).
-pub async fn mark_ota_booted(flash: &SharedFlash) {
-    let config = FirmwareUpdaterConfig::from_linkerfile(flash, flash);
-    let mut aligned = AlignedBuffer([0u8; 4]);
-    let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
-    if updater.mark_booted().await.is_err() {
-        crate::usb_println!("ota: failed to confirm boot");
-    }
+/// Mark the currently booted image as healthy in `BOOTLOADER_STATE` (cancels rollback),
+/// retrying transient flash errors up to [`OTA_CONFIRM_MAX_ATTEMPTS`] times.
+pub async fn mark_ota_booted(flash: &SharedFlash) -> OtaConfirmOutcome {
+    confirm_ota_async_with_retries(OTA_CONFIRM_MAX_ATTEMPTS, async || {
+        let config = FirmwareUpdaterConfig::from_linkerfile(flash, flash);
+        let mut aligned = AlignedBuffer([0u8; 4]);
+        let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
+        match updater.get_state().await {
+            Ok(State::Boot) => OtaConfirmOutcome::AlreadyValid,
+            Ok(_) => match updater.mark_booted().await {
+                Ok(()) => OtaConfirmOutcome::Confirmed,
+                Err(_) => OtaConfirmOutcome::Failed,
+            },
+            Err(_) => OtaConfirmOutcome::Failed,
+        }
+    })
+    .await
 }
 
 /// Timeslot-safe `embassy-boot` OTA sink for nRF52840.

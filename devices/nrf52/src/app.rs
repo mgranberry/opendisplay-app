@@ -41,6 +41,7 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
 
 struct NrfConfigPersistence<'d> {
     flash: NrfFlashRegion<'d>,
+    ota_flash: Option<&'d SharedFlash>,
     store: PersistentConfigStore,
     config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
     config_len: usize,
@@ -78,6 +79,7 @@ impl<'d> NrfConfigPersistence<'d> {
         };
         Self {
             flash,
+            ota_flash: None,
             store,
             config_buf,
             config_len,
@@ -151,6 +153,20 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         }
     }
 
+    async fn confirm_advertising_healthy(&mut self) -> bool {
+        let Some(ota_flash) = self.ota_flash else {
+            return true;
+        };
+        let outcome = crate::ota::mark_ota_booted(ota_flash).await;
+        crate::usb_println!("ble: advertising confirmed, ota={outcome:?}");
+        outcome.is_settled()
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: fatal error ({msg}), rebooting");
+        od_nrf::power::reboot();
+    }
+
     fn msd_telemetry(&self) -> MsdTelemetry {
         current_msd_telemetry(self.reboot_flag)
     }
@@ -218,6 +234,74 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             return Err(ConfigCommitError);
         }
         Ok(())
+    }
+}
+
+/// Fallback persistence used when persistent config storage is unavailable.
+/// Still defers OTA rollback confirmation until BLE advertising succeeds and
+/// reboots on fatal BLE startup failure so a bad image can roll back.
+struct NrfFallbackPersistence<'d> {
+    inner: NoopConfigPersistence<'d>,
+    ota_flash: &'d SharedFlash,
+}
+
+impl<'d> NrfFallbackPersistence<'d> {
+    const fn new(default_blob: &'d [u8], ota_flash: &'d SharedFlash) -> Self {
+        Self {
+            inner: NoopConfigPersistence::new(default_blob),
+            ota_flash,
+        }
+    }
+}
+
+impl ConfigPersistence for NrfFallbackPersistence<'_> {
+    fn current_config(&self) -> &[u8] {
+        self.inner.current_config()
+    }
+
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
+        self.inner.commit_config(blob).await
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_nrf::power::reboot();
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        TELEMETRY.set_ble_connected(connected);
+    }
+
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        self.inner.reboot_flag()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.inner.clear_reboot_flag();
+    }
+
+    async fn mark_healthy(&mut self) {}
+
+    async fn confirm_advertising_healthy(&mut self) -> bool {
+        let outcome = crate::ota::mark_ota_booted(self.ota_flash).await;
+        crate::usb_println!("ble: advertising confirmed (fallback), ota={outcome:?}");
+        outcome.is_settled()
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: fatal error ({msg}), rebooting");
+        od_nrf::power::reboot();
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        current_msd_telemetry(self.reboot_flag())
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: {}", msg);
     }
 }
 
@@ -494,32 +578,23 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     };
 
     match boot.persistence {
-        Some(persistence) => {
+        Some(mut persistence) => {
             let active_len = persistence.current_config().len();
             active_storage[..active_len].copy_from_slice(persistence.current_config());
             let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
             app_cfg.apply_config(&active_storage[..active_len]);
             apply_friendly_name(&mut app_cfg, &mut boot_info, &active_storage[..active_len]);
             let mut sink = panel.into_sink(&active_storage[..active_len]);
-            let boot_display = if app_cfg.display.color_scheme
-                == od_proto::generated::wire_constants::ColorScheme::Mono as u8
-                && sink.has_color_scheme(
-                    od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
-                ) {
-                DisplayConfiguration {
-                    color_scheme: od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
-                    ..app_cfg.display
-                }
-            } else {
-                app_cfg.display
-            };
+            let boot_display = app_cfg.display.for_boot_screen(sink.has_color_scheme(
+                od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
+            ));
             run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
             sink.power_off_idle().await;
-            crate::ota::mark_ota_booted(shared_flash).await;
             let Some(device) = init_shared_device(app_cfg.display) else {
-                return;
+                crate::usb_println!("ble: init_shared_device failed, rebooting");
+                od_nrf::power::reboot();
             };
-            let mut persistence = persistence;
+            persistence.ota_flash = Some(shared_flash);
             od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
@@ -529,6 +604,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 crate::ota::NrfOtaSink::new(shared_flash),
             )
             .await;
+            crate::usb_println!("ble: runner exited unexpectedly, rebooting");
+            od_nrf::power::reboot();
         }
         None => {
             active_storage[..boot.default_len].copy_from_slice(default_blob);
@@ -540,13 +617,16 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 &active_storage[..boot.default_len],
             );
             let mut sink = panel.into_sink(&active_storage[..boot.default_len]);
-            run_timed_boot_screen(&mut sink, app_cfg.display, &boot_info).await;
+            let boot_display = app_cfg.display.for_boot_screen(sink.has_color_scheme(
+                od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
+            ));
+            run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
             sink.power_off_idle().await;
-            let mut persistence = NoopConfigPersistence::new(default_blob);
-            crate::ota::mark_ota_booted(shared_flash).await;
             let Some(device) = init_shared_device(app_cfg.display) else {
-                return;
+                crate::usb_println!("ble: init_shared_device failed, rebooting");
+                od_nrf::power::reboot();
             };
+            let mut persistence = NrfFallbackPersistence::new(default_blob, shared_flash);
             od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                 controller,
                 app_cfg,
@@ -556,6 +636,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 crate::ota::NrfOtaSink::new(shared_flash),
             )
             .await;
+            crate::usb_println!("ble: runner exited unexpectedly, rebooting");
+            od_nrf::power::reboot();
         }
     }
 }

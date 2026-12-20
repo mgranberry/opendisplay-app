@@ -230,9 +230,10 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         }
     }
 
-    async fn confirm_advertising_healthy(&mut self) {
-        crate::ota::mark_ota_valid();
-        esp_println::println!("ble: advertising confirmed, OTA marked valid");
+    async fn confirm_advertising_healthy(&mut self) -> bool {
+        let outcome = crate::ota::mark_ota_valid();
+        esp_println::println!("ble: advertising confirmed, ota={outcome:?}");
+        outcome.is_settled()
     }
 
     fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
