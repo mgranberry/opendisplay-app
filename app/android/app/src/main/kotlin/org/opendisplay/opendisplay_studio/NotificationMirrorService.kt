@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.Person
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -16,7 +17,9 @@ import android.service.notification.StatusBarNotification
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.RemoteViews
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
@@ -186,7 +189,11 @@ class NotificationMirrorService : NotificationListenerService() {
         try {
             val active = activeNotifications ?: return
             val encoded = active
-                .mapNotNull { encodeNotification(it) }
+                .mapNotNull { sbn ->
+                    encodeNotification(sbn)?.also { (meta, assets) ->
+                        recordDebugCapture("connected", true, sbn, meta, assets)
+                    }
+                }
                 .sortedByDescending { (it.first["postTimeMs"] as? Long) ?: 0L }
                 .take(MAX_CAPTURED)
             replaceAll(encoded)
@@ -210,6 +217,7 @@ class NotificationMirrorService : NotificationListenerService() {
             return
         }
         val changed = pushIfChanged(encoded.first, encoded.second)
+        recordDebugCapture("posted", changed, sbn, encoded.first, encoded.second)
         if (!changed) {
             // Identical notification content (e.g. keepalive postTime bump):
             // do not wake Flutter or JobScheduler.
@@ -344,6 +352,71 @@ class NotificationMirrorService : NotificationListenerService() {
             crc.update(picturePng, 0, picturePng.size)
         }
         return "${remoteViewPng?.size ?: 0}:${picturePng?.size ?: 0}:${crc.value.toString(16)}"
+    }
+
+    /**
+     * In debug builds, appends full notification metadata and deduplicated PNG
+     * blobs to `filesDir/od_notif_capture/` so traces can be pulled into
+     * Parquet for offline reconstruction and UX analysis.
+     */
+    private fun recordDebugCapture(
+        eventType: String,
+        changed: Boolean,
+        sbn: StatusBarNotification,
+        meta: Map<String, Any?>,
+        assets: NotificationAssets?,
+    ) {
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        try {
+            val root = File(applicationContext.filesDir, "od_notif_capture")
+            val blobsDir = File(root, "blobs").apply { mkdirs() }
+
+            fun writeBlob(bytes: ByteArray?): String? {
+                if (bytes == null || bytes.isEmpty()) return null
+                val crc = CRC32().apply { update(bytes) }.value.toString(16).padStart(8, '0')
+                val name = "${bytes.size}_$crc.png"
+                val file = File(blobsDir, name)
+                if (!file.exists()) {
+                    file.writeBytes(bytes)
+                }
+                return name
+            }
+
+            val obj = JSONObject().apply {
+                put("capturedAtMs", System.currentTimeMillis())
+                put("eventType", eventType)
+                put("changed", changed)
+                put("key", meta["key"])
+                put("notificationId", meta["notificationId"])
+                put("channelId", meta["channelId"])
+                put("packageName", meta["packageName"])
+                put("appLabel", meta["appLabel"])
+                put("sender", meta["sender"])
+                put("title", meta["title"])
+                put("text", meta["text"])
+                put("subText", meta["subText"])
+                put("postTimeMs", meta["postTimeMs"])
+                put("whenMs", sbn.notification?.`when` ?: 0L)
+                put("category", meta["category"])
+                put("flags", sbn.notification?.flags ?: 0)
+                put("visibility", sbn.notification?.visibility ?: 0)
+                put("isOngoing", meta["isOngoing"])
+                put("hasPicture", meta["hasPicture"])
+                put("hasRemoteView", meta["hasRemoteView"])
+                put("hasLargeIcon", meta["hasLargeIcon"])
+                put("contentFingerprint", meta["contentFingerprint"])
+                put("remoteViewFile", writeBlob(assets?.remoteViewPng))
+                put("pictureFile", writeBlob(assets?.picturePng))
+                put("largeIconFile", writeBlob(assets?.largeIconPng))
+            }
+            val eventsFile = File(root, "events.jsonl")
+            if (eventsFile.exists() && eventsFile.length() > 16L * 1024L * 1024L) {
+                eventsFile.delete()
+            }
+            eventsFile.appendText(obj.toString() + "\n")
+        } catch (_: Exception) {
+            // Never disrupt live notification capture.
+        }
     }
 
     private fun extractStructuredSender(notification: Notification): String? {

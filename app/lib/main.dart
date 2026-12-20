@@ -242,6 +242,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final bool _ownsMirrorRules;
   late final WidgetLayoutStore _widgetLayouts;
   final Map<String, Uint8List> _layoutItemPreviews = {};
+  final Map<String, int> _layoutItemPreviewGen = {};
+  int _layoutPreviewSeq = 0;
   final Map<String, Uint8List> _notifCardPreviews = {};
   final Set<String> _notifCardLoading = {};
   bool _layoutRefreshing = false;
@@ -308,7 +310,13 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (widget.mirrorRuleStore == null) {
       unawaited(_mirrorRules.load());
     }
-    unawaited(_widgetLayouts.load());
+    unawaited(
+      _widgetLayouts.load().then((_) {
+        if (mounted && _widgetLayouts.defaultBoard.items.isNotEmpty) {
+          unawaited(_refreshLayoutPreviews());
+        }
+      }),
+    );
     unawaited(_refreshBgMirrorStatus());
     if (widget.notificationMirrorDriver != null ||
         (widget.bleController == null && widget.bridge == null)) {
@@ -380,6 +388,11 @@ class _StudioShellPageState extends State<StudioShellPage>
       unawaited(_notificationMirror.refresh());
       unawaited(_widgetMirror.refresh());
       unawaited(_refreshBgMirrorStatus());
+      if (_widgetLayouts.defaultBoard.items.isNotEmpty &&
+          (_destination == StudioDestination.widgets ||
+              _destination == StudioDestination.mirror)) {
+        unawaited(_refreshLayoutPreviews());
+      }
       _syncQuickSendTile();
       _scheduleMirrorWork(const Duration(seconds: 2));
     }
@@ -709,7 +722,14 @@ class _StudioShellPageState extends State<StudioShellPage>
 
     return StudioShell(
       destination: _destination,
-      onDestinationChanged: (next) => setState(() => _destination = next),
+      onDestinationChanged: (next) {
+        setState(() => _destination = next);
+        if ((next == StudioDestination.widgets ||
+                next == StudioDestination.mirror) &&
+            _widgetLayouts.defaultBoard.items.isNotEmpty) {
+          unawaited(_refreshLayoutPreviews());
+        }
+      },
       activeTagLabel: _activeTagLabel(),
       activeTagConnected: _activeTagConnected(),
       quickPresetTitle: _quickPresetTitle(),
@@ -1486,6 +1506,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   Future<void> _refreshSingleLayoutItem(WidgetLayoutItem item) async {
+    final gen = ++_layoutPreviewSeq;
+    _layoutItemPreviewGen[item.id] = gen;
     final metrics = _activeDisplayMetrics();
     final rect = item.pixelRect(metrics.panelWidth, metrics.panelHeight);
     Uint8List? snap;
@@ -1519,6 +1541,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       );
     }
     if (!mounted || snap == null || snap.isEmpty) return;
+    if (_layoutItemPreviewGen[item.id] != gen) return;
     setState(() {
       _layoutItemPreviews[item.id] = snap!;
     });
