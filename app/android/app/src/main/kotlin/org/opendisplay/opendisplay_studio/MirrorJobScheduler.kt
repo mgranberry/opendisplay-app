@@ -109,7 +109,6 @@ object MirrorJobScheduler {
             ?: return false
         val component = ComponentName(context, MirrorJobService::class.java)
         val builder = JobInfo.Builder(JOB_IMMEDIATE_ID, component)
-            .setOverrideDeadline(if (force) 1_000L else 5_000L)
             .setMinimumLatency(if (force) 0L else 1_500L)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
         return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS

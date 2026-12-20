@@ -254,6 +254,7 @@ class MirrorBackgroundService : Service() {
 
         val entrypoint = DartExecutor.DartEntrypoint(
             loader.findAppBundlePath(),
+            "package:opendisplay_studio/main.dart",
             "backgroundMirrorEntrypoint",
         )
         engine.dartExecutor.executeDartEntrypoint(entrypoint)

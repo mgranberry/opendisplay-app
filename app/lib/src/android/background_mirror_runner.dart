@@ -23,7 +23,7 @@ const MethodChannel _bgChannel = MethodChannel(
 /// UI. Always invokes `finishRun` on exit so the foreground service releases
 /// its wake lock promptly.
 @pragma('vm:entry-point')
-Future<void> backgroundMirrorEntrypoint() async {
+Future<void> runBackgroundMirror() async {
   WidgetsFlutterBinding.ensureInitialized();
   var sentCount = 0;
   var failCount = 0;
@@ -46,6 +46,7 @@ Future<void> backgroundMirrorEntrypoint() async {
         layoutStore.load(),
         ble.loadRememberedDevices(),
       ]);
+      await ble.bind();
 
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final duePairs = <({MirrorRule rule, String targetKey})>[];
@@ -54,6 +55,10 @@ Future<void> backgroundMirrorEntrypoint() async {
           duePairs.add((rule: rule, targetKey: targetKey));
         }
       }
+      debugPrint(
+        '[bg_mirror] loaded ${ruleStore.rules.length} rule(s), '
+        '${duePairs.length} due target(s), ${ble.visibleTags.length} tag(s)',
+      );
 
       if (duePairs.isEmpty) {
         summary = 'No due targets';
@@ -178,6 +183,10 @@ Future<void> backgroundMirrorEntrypoint() async {
           contrast: 1.0,
           autoContrast: rule.autoContrast,
           trigger: 'background_mirror',
+        );
+        debugPrint(
+          '[bg_mirror] rule=${rule.id} target=$targetKey '
+          'outcome=${report?.outcome ?? "null"}',
         );
         if (report != null && report.outcome == 'completed') {
           sentCount++;

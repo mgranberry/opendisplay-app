@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'src/android/background_mirror_runner.dart';
 import 'src/android/mirror_rules.dart';
 import 'src/android/notification_mirror_bridge.dart';
 import 'src/android/quick_send_bridge.dart';
@@ -24,8 +25,9 @@ import 'src/widgets/studio_primitives.dart';
 import 'src/widgets/transfer_progress_card.dart';
 import 'src/widgets/widget_layout_editor.dart';
 
-export 'src/android/background_mirror_runner.dart'
-    show backgroundMirrorEntrypoint;
+/// Top-level headless entrypoint invoked by Android's `MirrorBackgroundService`.
+@pragma('vm:entry-point')
+Future<void> backgroundMirrorEntrypoint() => runBackgroundMirror();
 
 void main() {
   runApp(const OpenDisplayStudioApp());
