@@ -568,7 +568,7 @@ pub(crate) fn display_mode_stored_sequence(sequence_length: u16, tail: &[u8]) ->
     tail.get(..usize::from(sequence_length & DISPLAY_MODE_SEQ_LENGTH_MASK))
 }
 
-pub(crate) const fn display_mode_sequence_is_compressed(sequence_length: u16) -> bool {
+pub const fn display_mode_sequence_is_compressed(sequence_length: u16) -> bool {
     sequence_length & DISPLAY_MODE_SEQ_COMPRESSED != 0
 }
 

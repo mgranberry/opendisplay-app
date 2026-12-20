@@ -830,13 +830,39 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             );
         };
         #[cfg(feature = "bounded-inflate")]
-        let mode_meta_res = od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
-            &env,
-            0,
-            config.mode,
-            &mut self.inflater,
-            sequence_scratch,
-        );
+        let mode_meta_res = {
+            if was_active {
+                let mode_compressed = env
+                    .tlvs()
+                    .iter_of::<od_proto::generated::tlv_schema::DisplayMode<'_>>()
+                    .any(|item| {
+                        matches!(
+                            item,
+                            Ok((_, mode))
+                                if mode.instance_number() == 0
+                                    && mode.mode_index() == config.mode
+                                    && od_proto::config::display_mode_sequence_is_compressed(
+                                        mode.seq_len(),
+                                    )
+                        )
+                    });
+                if mode_compressed {
+                    return Self::drive_start_nack(
+                        wire::OD_ERR_DRIVE_PANEL_BUSY,
+                        config.mode,
+                        request.len(),
+                    );
+                }
+            }
+            let scratch = if was_active { None } else { sequence_scratch };
+            od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
+                &env,
+                0,
+                config.mode,
+                &mut self.inflater,
+                scratch,
+            )
+        };
         #[cfg(not(feature = "bounded-inflate"))]
         let mode_meta_res =
             od_proto::drive_modes::ConfiguredDriveMode::from_flex(&env, 0, config.mode);
@@ -3275,6 +3301,156 @@ mod tests {
         assert!(dev.abort_upload(gen));
         assert!(!dev.is_upload_active());
         assert!(dev.inflater_mut().is_some());
+    }
+
+    #[cfg(feature = "bounded-inflate")]
+    #[test]
+    fn drive_write_start_for_compressed_mode_does_not_clobber_active_compressed_upload() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        use od_proto::config::encode_config;
+        use od_proto::direct::{DirectRefreshMode, DirectTransfer, DriveStartConfig};
+        use od_proto::generated::tlv_schema::{DisplayConfig, DisplayMode};
+
+        // Build a minimal Flex config with one DisplayConfig (8x8 Mono) and one compressed DisplayMode (index 0).
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_pixel_width(8);
+        disp.set_pixel_height(8);
+        disp.set_color_scheme(wire::ColorScheme::Mono as u8);
+
+        let raw_seq = [
+            1u8,
+            0x24,
+            0x00,
+            wire::DriveSeqEscape::Image as u8,
+            0x00,
+            0x00,
+        ];
+        let mut comp_seq = Vec::new();
+        comp_seq.push(0x01); // stored raw DEFLATE block
+        let slen = raw_seq.len() as u16;
+        comp_seq.extend_from_slice(&slen.to_le_bytes());
+        comp_seq.extend_from_slice(&(!slen).to_le_bytes());
+        comp_seq.extend_from_slice(&raw_seq);
+
+        let mut mode_body = Vec::new();
+        mode_body.push(0); // instance_number
+        mode_body.push(0); // mode_index
+        let mut name = [0u8; 12];
+        name[..4].copy_from_slice(b"full");
+        mode_body.extend_from_slice(&name);
+        mode_body.push(wire::ColorScheme::Mono as u8);
+        mode_body.push(1); // passes
+        mode_body.extend_from_slice(&[0u8; 3]);
+        mode_body.extend_from_slice(&[0xFF; 8]);
+        mode_body.extend_from_slice(&[0u8; 8]);
+        let wire_seq_len = (comp_seq.len() as u16) | 0x8000;
+        mode_body.extend_from_slice(&wire_seq_len.to_le_bytes());
+        mode_body.extend_from_slice(&comp_seq);
+
+        let mut pkts = Vec::new();
+        pkts.push(0);
+        pkts.push(DisplayConfig::<()>::ID);
+        pkts.extend_from_slice(disp.as_bytes());
+        pkts.push(0);
+        pkts.push(DisplayMode::ID);
+        pkts.extend_from_slice(&(mode_body.len() as u16).to_le_bytes());
+        pkts.extend_from_slice(&mode_body);
+        let mut cfg_buf = [0u8; 256];
+        let cfg_len = encode_config(&pkts, &mut cfg_buf).unwrap();
+
+        // Build a valid zlib-wrapped stored stream for an 8-byte frame (split across 2 BLE writes).
+        // Use CINFO=1 (512 B window, 0x18 0x19) so BoundedZlibInflater accepts it.
+        let payload = [0xA5u8; 8];
+        let mut zlib = Vec::new();
+        zlib.extend_from_slice(&[0x18, 0x19]);
+        zlib.push(0x01); // BFINAL=1, BTYPE=00
+        let plen = payload.len() as u16;
+        zlib.extend_from_slice(&plen.to_le_bytes());
+        zlib.extend_from_slice(&(!plen).to_le_bytes());
+        zlib.extend_from_slice(&payload);
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &payload {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        let dcfg = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+        let mut core = DeviceCore::<64>::new(dcfg).unwrap();
+        let mut out = [0u8; 8];
+        let mut written = 0usize;
+        let mut start = Vec::new();
+        start.extend_from_slice(&[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
+        start.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        start.extend_from_slice(&zlib[..6]);
+        let r0 = core
+            .on_request_with_sink(&start, |off, chunk| {
+                out[off as usize..off as usize + chunk.len()].copy_from_slice(chunk);
+                written += chunk.len();
+            })
+            .unwrap();
+        assert!(r0.is_ack());
+
+        // Interleave a CMD_DRIVE_WRITE_START naming the compressed DisplayMode: must NACK with
+        // OD_ERR_DRIVE_PANEL_BUSY without clobbering core.inflater.
+        let mut tx = DirectTransfer::new();
+        let mut drive_req = [0u8; 32];
+        let drive_len = tx
+            .start_drive(
+                DriveStartConfig {
+                    mode: 0,
+                    refresh: DirectRefreshMode::Full,
+                    flags: 0,
+                    reserved: 0,
+                    old_etag: None,
+                    rect: None,
+                    uncompressed_size: None,
+                },
+                &[],
+                &mut drive_req,
+            )
+            .unwrap();
+        let mut scratch = [0u8; 256];
+        let (drive_reply, _) = core
+            .handle_drive_write_start_with_scratch(
+                &drive_req[..drive_len],
+                &cfg_buf[..cfg_len],
+                Some(&mut scratch),
+            )
+            .unwrap();
+        assert!(!drive_reply.is_ack());
+        assert_eq!(
+            drive_reply.response()[2],
+            wire::OD_ERR_DRIVE_PANEL_BUSY as u8
+        );
+
+        // Remaining compressed upload data + END must still inflate cleanly to exact payload!
+        let mut data_pkt = Vec::new();
+        data_pkt.extend_from_slice(&[0x00, wire::CMD_DIRECT_WRITE_DATA as u8]);
+        data_pkt.extend_from_slice(&zlib[6..]);
+        let r1 = core
+            .on_request_with_sink(&data_pkt, |off, chunk| {
+                out[off as usize..off as usize + chunk.len()].copy_from_slice(chunk);
+                written += chunk.len();
+            })
+            .unwrap();
+        assert!(r1.is_ack());
+        let r2 = core
+            .on_request_with_sink(&[0x00, wire::CMD_DIRECT_WRITE_END as u8], |off, chunk| {
+                out[off as usize..off as usize + chunk.len()].copy_from_slice(chunk);
+                written += chunk.len();
+            })
+            .unwrap();
+        assert!(r2.is_ack());
+        assert_eq!(written, payload.len());
+        assert_eq!(out, payload);
     }
 
     #[test]

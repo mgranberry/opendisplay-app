@@ -710,6 +710,11 @@ where
         let Some(cur_post_image) = Self::find_post_image_offset(cur_seq) else {
             return;
         };
+        if self.seq_cursor != cur_post_image
+            || Self::find_post_image_offset(&cur_seq[cur_post_image..]).is_some()
+        {
+            return;
+        }
         let Some(fast_post_image) = Self::find_post_image_offset(fast_seq) else {
             return;
         };
@@ -1762,13 +1767,17 @@ where
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
         let res = async {
             self.flush_stage().await?;
-            if self.plane_remaining != 0 {
+            if self.plane_remaining != 0
+                || self.current_pass.saturating_add(1) != self.active_passes
+            {
                 return Err(FlexEpdError::InvalidSequence);
             }
             if mode == RefreshMode::Fast && !self.active_explicit_mode && !self.active_is_partial {
                 self.try_switch_to_fast_tail();
             }
-            while self.step_until_image_or_end().await? {}
+            if self.step_until_image_or_end().await? {
+                return Err(FlexEpdError::InvalidSequence);
+            }
             if !self.keep_awake {
                 self.run_sleep_sequence().await;
                 self.power_off_idle().await;
@@ -2893,6 +2902,116 @@ mod tests {
             Err(FlexEpdError::UnsupportedEscape(9))
         ));
         assert!(rs_sink.spi.writes.is_empty());
+    }
+
+    #[test]
+    fn refresh_rejects_truncated_multi_pass_and_truncated_multi_plane_transfers() {
+        let esc_image = wire::DriveSeqEscape::Image as u8;
+        let esc_image_slice = wire::DriveSeqEscape::ImageSlice as u8;
+        let esc_cs = wire::DriveSeqEscape::CsSelect as u8;
+        let esc_end = wire::DriveSeqEscape::End as u8;
+        let mut name = [0u8; 12];
+        name[..4].copy_from_slice(b"full");
+        let disp = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+
+        // Case 1: 2-pass mode truncated right at the end of pass 1 (plane_remaining == 0, current_pass == 0).
+        let pass_seq: &[u8] = &[1, 0x24, 0x00, esc_image, 1, 0x20, 0x00, esc_end];
+        let mut mode1 = Vec::new();
+        mode1.push(0);
+        mode1.push(0);
+        mode1.extend_from_slice(&name);
+        mode1.push(0); // Mono
+        mode1.push(2); // passes = 2
+        mode1.extend_from_slice(&[0u8; 3]);
+        mode1.extend_from_slice(&[0xFF; 8]);
+        mode1.extend_from_slice(&[0u8; 8]);
+        mode1.extend_from_slice(&(pass_seq.len() as u16).to_le_bytes());
+        mode1.extend_from_slice(pass_seq);
+        let mut pkts1 = std::vec![0u8, 0xAE];
+        pkts1.extend_from_slice(&(mode1.len() as u16).to_le_bytes());
+        pkts1.extend_from_slice(&mode1);
+        let mut cfg1 = [0u8; 256];
+        let len1 = encode_config(&pkts1, &mut cfg1).unwrap();
+        let mut stage1 = [0u8; 64];
+        let mut sink1 = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage1,
+            &cfg1[..len1],
+        );
+        block_on_ready(sink1.begin_frame(disp, None)).unwrap();
+        // Write only pass 1 (8 bytes of 16 total), then call refresh().
+        block_on_ready(sink1.write_chunk(0, &[0xAA; 8])).unwrap();
+        assert!(matches!(
+            block_on_ready(sink1.refresh(RefreshMode::Full)),
+            Err(FlexEpdError::InvalidSequence)
+        ));
+        assert!(!sink1.spi.writes.iter().any(|w| w == &[0x20]));
+
+        // Case 2: 2-slice dual-CS mode truncated right after slice 0 (plane_remaining == 0,
+        // current_pass + 1 == active_passes, but ImageSlice(1/2) has not been streamed).
+        let slice_seq: &[u8] = &[
+            1,
+            0x24,
+            0x00,
+            esc_image_slice,
+            0,
+            2,
+            0x00,
+            esc_cs,
+            1,
+            1,
+            0x24,
+            0x00,
+            esc_image_slice,
+            1,
+            2,
+            1,
+            0x20, // post-slice-1 refresh cmd must NOT fire when slice 1 is missing
+            0x00,
+            esc_end,
+        ];
+        let mut mode2 = Vec::new();
+        mode2.push(0);
+        mode2.push(0);
+        mode2.extend_from_slice(&name);
+        mode2.push(0); // Mono
+        mode2.push(1); // passes = 1
+        mode2.extend_from_slice(&[0u8; 3]);
+        mode2.extend_from_slice(&[0xFF; 8]);
+        mode2.extend_from_slice(&[0u8; 8]);
+        mode2.extend_from_slice(&(slice_seq.len() as u16).to_le_bytes());
+        mode2.extend_from_slice(slice_seq);
+        let mut pkts2 = std::vec![0u8, 0xAE];
+        pkts2.extend_from_slice(&(mode2.len() as u16).to_le_bytes());
+        pkts2.extend_from_slice(&mode2);
+        let mut cfg2 = [0u8; 256];
+        let len2 = encode_config(&pkts2, &mut cfg2).unwrap();
+        let mut stage2 = [0u8; 64];
+        let mut sink2 = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage2,
+            &cfg2[..len2],
+        )
+        .with_secondary_spi(MockSpi::default());
+        block_on_ready(sink2.begin_frame(disp, None)).unwrap();
+        // Write only slice 0 (4 bytes of 8 total), then call refresh().
+        block_on_ready(sink2.write_chunk(0, &[0xBB; 4])).unwrap();
+        assert!(matches!(
+            block_on_ready(sink2.refresh(RefreshMode::Full)),
+            Err(FlexEpdError::InvalidSequence)
+        ));
+        assert!(!sink2.spi2.0.writes.iter().any(|w| w == &[0x20]));
     }
 }
 

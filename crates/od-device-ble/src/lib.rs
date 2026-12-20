@@ -993,6 +993,7 @@ async fn run_with_sink_impl<
             .await;
             ready = drain_disconnect(connection, active).await;
             persistence.on_ble_connected(false);
+            persistence.on_ble_offline().await;
         }
     })
     .await;
@@ -1499,16 +1500,14 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     }
 }
 
-/// Consume an active [`GattConnection`] and wait briefly for
-/// `HCI_Disconnection_Complete` after a locally-initiated `disconnect()` so
-/// single-connection controllers (e.g. Nordic SDC with `peripheral_count(1)`)
-/// free the connection slot before returning [`ReadyToAdvertise`].
-async fn drain_disconnect<'stack, 'server>(
-    connection: GattConnection<'stack, 'server, DefaultPacketPool>,
-    _active: ActiveConnection,
-) -> ReadyToAdvertise {
+/// Wait briefly for `HCI_Disconnection_Complete` after a locally-initiated
+/// `disconnect()`. Returns `true` once the connection is no longer active.
+async fn wait_for_disconnect<'stack, 'server>(
+    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
+    timeout: Duration,
+) -> bool {
     if connection.raw().is_connected() {
-        let _ = with_timeout(Duration::from_secs(2), async {
+        let _ = with_timeout(timeout, async {
             while connection.raw().is_connected() {
                 if matches!(
                     connection.next().await,
@@ -1520,6 +1519,36 @@ async fn drain_disconnect<'stack, 'server>(
         })
         .await;
     }
+    !connection.raw().is_connected()
+}
+
+/// Disconnect the live BLE link, wait for `HCI_Disconnection_Complete`, and settle
+/// a due healthy-boot/OTA confirmation offline before rebooting. If the link does
+/// not disconnect within the drain budget, skip offline flash work so blocking
+/// SPI flash writes never run over a live radio link.
+async fn disconnect_and_confirm_before_reboot<'stack, 'server, P: ConfigPersistence>(
+    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
+    startup: &mut AdvStartupSupervisor,
+    persistence: &mut P,
+) {
+    if startup.confirm_due(Instant::now()) {
+        connection.raw().disconnect();
+        if wait_for_disconnect(connection, Duration::from_secs(2)).await {
+            let settled = persistence.confirm_advertising_healthy().await;
+            startup.on_confirm_result(settled, Instant::now());
+        }
+    }
+}
+
+/// Consume an active [`GattConnection`] and wait briefly for
+/// `HCI_Disconnection_Complete` after a locally-initiated `disconnect()` so
+/// single-connection controllers (e.g. Nordic SDC with `peripheral_count(1)`)
+/// free the connection slot before returning [`ReadyToAdvertise`].
+async fn drain_disconnect<'stack, 'server>(
+    connection: GattConnection<'stack, 'server, DefaultPacketPool>,
+    _active: ActiveConnection,
+) -> ReadyToAdvertise {
+    let _ = wait_for_disconnect(&connection, Duration::from_secs(2)).await;
     drop(connection);
     ReadyToAdvertise(())
 }
@@ -2108,12 +2137,12 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                 if notified {
                                     Timer::after(REBOOT_FLUSH_DELAY).await;
                                 }
-                                if startup.confirm_due(Instant::now()) {
-                                    connection.raw().disconnect();
-                                    Timer::after(ADV_STOP_DRAIN).await;
-                                    let settled = persistence.confirm_advertising_healthy().await;
-                                    startup.on_confirm_result(settled, Instant::now());
-                                }
+                                disconnect_and_confirm_before_reboot(
+                                    connection,
+                                    startup,
+                                    persistence,
+                                )
+                                .await;
                                 persistence.reboot();
                             }
                             if !notified {
@@ -2224,12 +2253,8 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             )
                             .await;
                             Timer::after(REBOOT_FLUSH_DELAY).await;
-                            if startup.confirm_due(Instant::now()) {
-                                connection.raw().disconnect();
-                                Timer::after(ADV_STOP_DRAIN).await;
-                                let settled = persistence.confirm_advertising_healthy().await;
-                                startup.on_confirm_result(settled, Instant::now());
-                            }
+                            disconnect_and_confirm_before_reboot(connection, startup, persistence)
+                                .await;
                             persistence.reboot();
                         }
                     }

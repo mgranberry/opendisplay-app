@@ -112,6 +112,20 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         self.blank.is_none() || self.backup_sector.is_some() || self.pending_bond.is_some()
     }
 
+    /// Marks the current boot healthy without erasing `store.inactive_sector()`.
+    ///
+    /// Used right before rebooting after a fresh `CMD_CONFIG_WRITE` so the
+    /// previous known-good config slot stays intact for rollback if the newly
+    /// committed config crashes on reboot.
+    pub fn mark_boot_healthy_only(
+        &mut self,
+        store: &mut PersistentConfigStore,
+    ) -> Result<(), Error<F::Error>> {
+        store
+            .mark_boot_healthy(&mut self.flash)
+            .map_err(Error::Boot)
+    }
+
     /// Call only when no BLE link or advertising session is active (at the healthy
     /// startup milestone, after advertising has been stopped in the controller).
     /// Retain the previous config until this boot is healthy. Skip erasing already
@@ -651,5 +665,55 @@ mod tests {
         assert_eq!(driver.load_bond().unwrap().ltk.0, 999);
         let reopened = OfflineEraseFlash::open(driver.flash, &s2).unwrap();
         assert_eq!(reopened.load_bond().unwrap().ltk.0, 999);
+    }
+
+    #[test]
+    fn mark_boot_healthy_only_after_commit_preserves_previous_rollback_slot() {
+        let mut def_buf = [0u8; 128];
+        let mut v1_buf = [0u8; 128];
+        let mut v2_buf = [0u8; 128];
+        let def_cfg = config(&mut def_buf, 400);
+        let v1_cfg = config(&mut v1_buf, 600);
+        let v2_cfg = config(&mut v2_buf, 800);
+
+        let mut flash = Flash::new();
+        let mut out = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        // Boot and commit known-good v1 to Slot A, mark healthy (Slot B stays blank).
+        let mut store = PersistentConfigStore::new();
+        store.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        store.commit(&mut flash, v1_cfg).unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+
+        // Next boot loads v1 from Slot A; open() sees Slot B blank and prepares it immediately.
+        let mut s_boot = PersistentConfigStore::new();
+        let o_boot = s_boot.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        assert_eq!(o_boot.generation, 1);
+        let mut driver = OfflineEraseFlash::open(flash, &s_boot).unwrap();
+        assert!(driver.is_prepared());
+
+        // Commit untrusted v2 to Slot B before reboot; now inactive_sector() is Slot A (v1).
+        block_on(s_boot.commit_async(&mut driver, v2_cfg)).unwrap();
+        assert_eq!(s_boot.inactive_sector(), 0);
+
+        // Pre-reboot healthy mark must NOT erase Slot A (v1).
+        driver.mark_boot_healthy_only(&mut s_boot).unwrap();
+        assert!(s_boot.is_boot_healthy());
+        assert_ne!(&driver.flash.config[..SECTOR_SIZE], &[0xff; SECTOR_SIZE]);
+
+        // If v2 crashes 3 times after reboot, boot 4 must roll back to v1 (not defaults!).
+        let mut flash = driver.flash;
+        for _ in 0..od_device::storage::BOOT_LOOP_THRESHOLD {
+            let mut s = PersistentConfigStore::new();
+            let o = s.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+            assert_eq!(o.generation, 2);
+        }
+        let mut s_rec = PersistentConfigStore::new();
+        let o_rec = s_rec.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        assert_eq!(
+            o_rec.recovery,
+            od_device::storage::BootRecovery::RolledBackToPrevious
+        );
+        assert_eq!(o_rec.generation, 1);
+        assert_eq!(&out[..o_rec.len], v1_cfg);
     }
 }

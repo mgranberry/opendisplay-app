@@ -111,6 +111,7 @@ struct X4ConfigPersistence<'d> {
     reboot_flag: bool,
     boot_loaded: bool,
     ota_settled: bool,
+    committed_new_config: bool,
 }
 
 impl<'d> X4ConfigPersistence<'d> {
@@ -120,6 +121,7 @@ impl<'d> X4ConfigPersistence<'d> {
         self.reboot_flag = true;
         self.boot_loaded = false;
         self.ota_settled = false;
+        self.committed_new_config = false;
         let len = match flash {
             Some(mut region) => match self.store.boot_and_load(
                 &mut region,
@@ -183,6 +185,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
             })?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
+        self.committed_new_config = true;
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
         Ok(())
     }
@@ -247,7 +250,16 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         }
         let mut settled = true;
         if let Some(flash) = self.flash.as_mut() {
-            if !self.store.is_boot_healthy() || flash.has_pending_work() {
+            if self.committed_new_config {
+                // Preserve `store.inactive_sector()` (the previous known-good config)
+                // across the upcoming reboot into the newly committed config.
+                if !self.store.is_boot_healthy() {
+                    if let Err(err) = flash.mark_boot_healthy_only(&mut self.store) {
+                        esp_println::println!("offline boot health mark failed: {:?}", err);
+                        settled = false;
+                    }
+                }
+            } else if !self.store.is_boot_healthy() || flash.has_pending_work() {
                 if let Err(err) = flash.prepare(&mut self.store) {
                     esp_println::println!("offline flash preparation failed: {:?}", err);
                     settled = false;
@@ -265,7 +277,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     async fn on_ble_offline(&mut self) {
-        if !self.store.is_boot_healthy() || !self.allow_write() {
+        if self.committed_new_config || !self.store.is_boot_healthy() || !self.allow_write() {
             return;
         }
         if let Some(flash) = self.flash.as_mut() {
@@ -441,6 +453,7 @@ pub fn boot_config(flash: Option<EspFlashRegion<'static>>) -> &'static mut BootC
             reboot_flag: true,
             boot_loaded: false,
             ota_settled: false,
+            committed_new_config: false,
         },
         default_buf: [0u8; 1280],
         default_len: 0,
