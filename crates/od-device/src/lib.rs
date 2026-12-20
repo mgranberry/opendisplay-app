@@ -95,10 +95,13 @@ impl DisplayConfiguration {
         let (bits_per_cell, planes): (usize, usize) = match scheme {
             wire::ColorScheme::Mono => (1, 1),
             wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4 => (1, 2),
-            wire::ColorScheme::Bwry => (2, 1),
+            wire::ColorScheme::Bwry | wire::ColorScheme::Bwry16 => (2, 1),
             wire::ColorScheme::Bwgbry
             | wire::ColorScheme::Gray16
             | wire::ColorScheme::SevenColor => (4, 1),
+            wire::ColorScheme::Rgb565 => (16, 1),
+            wire::ColorScheme::Rgb888 => (24, 1),
+            wire::ColorScheme::Rgb16bpc => (48, 1),
             _ => return None,
         };
         let row_bytes = usize::from(self.width)
@@ -135,7 +138,8 @@ impl DisplayProfile {
             width: disp.pixel_width(),
             height: disp.pixel_height(),
             color_scheme: disp.color_scheme(),
-            supports_partial: disp.partial_update_support() != 0,
+            supports_partial: disp.partial_update_support()
+                == od_proto::generated::wire_constants::PartialUpdateSupport::Supported as u8,
         };
         display.frame_len()?;
         Some(Self {
@@ -273,6 +277,9 @@ pub trait DisplaySink {
     /// Keep the display rail awake across consecutive frames (e.g., multi-frame boot
     /// animation) so `refresh()` skips sleep and rail power-off until cleared.
     fn set_keep_awake(&mut self, _keep_awake: bool) {}
+    /// Update the live panel temperature (°C) used by temperature-substituted
+    /// Flex drive sequences (`DriveSeqEscape::Subst`).
+    fn set_temperature_c(&mut self, _temp_c: i8) {}
 }
 
 /// Adapter wrapping a [`DeviceLogger`] as an infallible [`DisplaySink`].
@@ -743,6 +750,40 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 request.len(),
             ));
         };
+
+        if let Some(r) = config.rect {
+            if !mode_meta.supports_rectangle() || r.w == 0 || r.h == 0 {
+                let len = ResponseEncoder::encode_drive_start_nack(
+                    wire::OD_ERR_DRIVE_BAD_ARGS as u8,
+                    config.mode,
+                    &mut reply_buf,
+                )
+                .map_err(|_| DeviceError::InvalidRequest)?;
+                return Ok((
+                    DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                    request.len(),
+                ));
+            }
+            let x_end = r.x.checked_add(r.w);
+            let y_end = r.y.checked_add(r.h);
+            let align = u16::from(mode_meta.rectangle_alignment());
+            let aligned = align <= 1 || (r.x.is_multiple_of(align) && r.w.is_multiple_of(align));
+            if x_end.is_none_or(|e| e > mode_meta.width())
+                || y_end.is_none_or(|e| e > mode_meta.height())
+                || !aligned
+            {
+                let len = ResponseEncoder::encode_drive_start_nack(
+                    wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+                    config.mode,
+                    &mut reply_buf,
+                )
+                .map_err(|_| DeviceError::InvalidRequest)?;
+                return Ok((
+                    DeviceReply::from_slice(&reply_buf[..len], false, false, None)?,
+                    request.len(),
+                ));
+            }
+        }
 
         let (eff_w, eff_h) = match config.rect {
             Some(r) => (r.w, r.h),
@@ -1368,6 +1409,10 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                         | DirectReceiveError::InvalidConfig
                         | DirectReceiveError::WrongPhase => DeviceError::InvalidRequest,
                     })?;
+                if success {
+                    self.pipe_receiver
+                        .set_committed_etag(self.receiver.committed_etag());
+                }
                 self.reset();
                 DeviceReply::from_slice(&reply_buf[..outcome.reply_len], false, success, None)
             }
@@ -1382,6 +1427,10 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                         | PipeReceiveError::InvalidConfig
                         | PipeReceiveError::WrongPhase => DeviceError::InvalidRequest,
                     })?;
+                if success {
+                    self.receiver
+                        .set_committed_etag(self.pipe_receiver.committed_etag());
+                }
                 self.reset();
                 DeviceReply::from_slice(&reply_buf[..outcome.reply_len], false, success, None)
             }

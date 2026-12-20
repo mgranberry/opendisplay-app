@@ -232,6 +232,12 @@ impl DirectReceiver {
         self.committed_etag
     }
 
+    /// Synchronize the committed ETag from a sibling receiver (e.g. Pipe) after
+    /// a successful refresh so Direct and Pipe partial checks stay coherent.
+    pub fn set_committed_etag(&mut self, etag: Option<u32>) {
+        self.committed_etag = etag;
+    }
+
     pub const fn active_partial_rect(&self) -> Option<PartialRect> {
         self.active_partial_rect
     }
@@ -755,7 +761,7 @@ impl DirectReceiver {
     }
 
     /// Validates and begins a `CMD_DIRECT_WRITE_START` (`0x0070`) or
-    /// `CMD_PARTIAL_WRITE_START` (`0x0075`) session without streaming any inline
+    /// `CMD_PARTIAL_WRITE_START` (`0x0076`) session without streaming any inline
     /// `initial_zlib` / `initial_stream` bytes yet, returning `(outcome, initial_offset)`.
     /// Callers must call `begin_frame` on the display sink before feeding
     /// `&frame[initial_offset..]` via [`Self::feed_initial_drive_data_async`].
@@ -780,6 +786,21 @@ impl DirectReceiver {
         }
         let cmd = match CommandDecoder::decode_direct(frame) {
             Ok(cmd) => cmd,
+            Err(CommandDecodeError::InvalidPartialStart(nack)) => {
+                return self.reject_partial(nack, out).map(|o| (o, frame.len()));
+            }
+            Err(CommandDecodeError::Truncated | CommandDecodeError::InvalidPayload)
+                if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START =>
+            {
+                return self
+                    .reject_partial(PartialNack::Stream, out)
+                    .map(|o| (o, frame.len()));
+            }
+            Err(CommandDecodeError::UnknownOpcode) => {
+                return self
+                    .reject_nack(op, out, DirectReceiveReject::UnsupportedCommand)
+                    .map(|o| (o, frame.len()));
+            }
             Err(_) => {
                 return self
                     .reject_nack(op, out, DirectReceiveReject::InvalidCommand)
@@ -970,7 +991,6 @@ impl DirectReceiver {
         self.expected_bytes = expected_bytes;
         self.received_bytes = 0;
         self.pending_etag = None;
-        self.committed_etag = None;
         Ok(DirectReceiveOutcome {
             reply_len,
             event: DirectReceiveEvent::Started {

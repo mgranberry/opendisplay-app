@@ -162,6 +162,8 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate> {
     busy_fixed_delay_ms: u64,
     active_lut_slot: u8,
     selected_mode: Option<u8>,
+    active_explicit_mode: bool,
+    active_is_partial: bool,
     scratch: [u8; DRIVE_SEQ_SCRATCH_LEN],
     temperature_c: i8,
     keep_awake: bool,
@@ -237,6 +239,8 @@ where
             busy_fixed_delay_ms: 0,
             active_lut_slot: LUT_SLOT_NONE,
             selected_mode: None,
+            active_explicit_mode: false,
+            active_is_partial: false,
             scratch: [0u8; DRIVE_SEQ_SCRATCH_LEN],
             temperature_c: DEFAULT_SUBST_TEMP_C,
             keep_awake: false,
@@ -383,6 +387,9 @@ where
         let mut fallback: Option<ModeSpan> = None;
         for item in env.tlvs().iter_of::<DisplayMode<'_>>() {
             let Ok((_, mode)) = item else { continue };
+            if mode.instance_number() != 0 {
+                continue;
+            }
             let effective_cs = if mode.color_scheme() == COLOR_SCHEME_INHERIT {
                 default_cs
             } else {
@@ -406,14 +413,102 @@ where
                 is_fast_ext: Self::mode_is_fast_ext(&mode),
             };
             let is_partial_name = mode.mode_name().starts_with(b"partial");
-            if want_partial == is_partial_name {
-                return Some(span);
-            }
-            if fallback.is_none() {
-                fallback = Some(span);
+            let is_fast = span.is_fast_ext || mode.mode_name().starts_with(b"fast");
+            if want_partial {
+                if is_partial_name {
+                    return Some(span);
+                }
+            } else if !is_partial_name {
+                if !is_fast {
+                    return Some(span);
+                }
+                if fallback.is_none() {
+                    fallback = Some(span);
+                }
             }
         }
         fallback
+    }
+
+    fn find_fast_mode_span(&self, color_scheme: u8) -> Option<ModeSpan> {
+        let env = FlexEnvelope::parse(self.config_blob).ok()?;
+        let base_ptr = self.config_blob.as_ptr() as usize;
+        let default_cs = env
+            .tlvs()
+            .get::<DisplayConfigRef<'_>>()
+            .ok()
+            .flatten()
+            .map_or(color_scheme, |d| d.color_scheme());
+        for item in env.tlvs().iter_of::<DisplayMode<'_>>() {
+            let Ok((_, mode)) = item else { continue };
+            if mode.instance_number() != 0 {
+                continue;
+            }
+            let effective_cs = if mode.color_scheme() == COLOR_SCHEME_INHERIT {
+                default_cs
+            } else {
+                mode.color_scheme()
+            };
+            if effective_cs != color_scheme {
+                continue;
+            }
+            if mode.seq_len() & MODE_FLAG_COMPRESSED_SEQ != 0 {
+                continue;
+            }
+            let is_partial_name = mode.mode_name().starts_with(b"partial");
+            let is_fast_ext = Self::mode_is_fast_ext(&mode);
+            if is_partial_name || !(is_fast_ext || mode.mode_name().starts_with(b"fast")) {
+                continue;
+            }
+            let seq_len = usize::from(mode.seq_len());
+            let Some(seq) = mode.tail().get(..seq_len) else {
+                continue;
+            };
+            let offset = (seq.as_ptr() as usize).checked_sub(base_ptr)?;
+            return Some(ModeSpan {
+                offset,
+                len: seq.len(),
+                lut_slot: mode.lut_slot()[0],
+                is_fast_ext,
+            });
+        }
+        None
+    }
+
+    /// Find the byte offset immediately after the final `Image`/`ImageSlice`
+    /// escape in `seq`, used to jump into a `"fast"` mode's post-RAM activation
+    /// tail when `RefreshMode::Fast` arrives on Direct/Pipe `END`.
+    fn find_post_image_offset(seq: &[u8]) -> Option<usize> {
+        let mut pos = 0usize;
+        let mut after_image = None;
+        while let Some(step) = Self::step_image_escape_scan(seq, pos).ok()? {
+            if step.is_image {
+                after_image = Some(step.next_pos);
+            }
+            pos = step.next_pos;
+        }
+        after_image
+    }
+
+    /// Switch the remaining refresh tail to the matching `"fast"` Flex mode
+    /// when `RefreshMode::Fast` is requested on a full-frame Direct/Pipe write
+    /// and the config provides a compatible `"fast"` mode (same LUT slot).
+    fn try_switch_to_fast_tail(&mut self) {
+        let Some(fast) = self.find_fast_mode_span(self.active_display.color_scheme) else {
+            return;
+        };
+        if fast.lut_slot != self.active_lut_slot {
+            return;
+        }
+        let Some(fast_seq) = self.config_blob.get(fast.offset..fast.offset + fast.len) else {
+            return;
+        };
+        let Some(post_image_pos) = Self::find_post_image_offset(fast_seq) else {
+            return;
+        };
+        self.active_mode_offset = fast.offset;
+        self.active_mode_len = fast.len;
+        self.seq_cursor = post_image_pos;
     }
 
     fn find_mode_span_by_index(&self, mode_index: u8) -> Option<ModeSpan> {
@@ -642,7 +737,11 @@ where
             .ok_or(FlexEpdError::InvalidSequence)
     }
 
-    fn validate_active_sequence(&self) -> Result<SequenceSummary, FlexEpdError<SPI::Error, P>> {
+    fn validate_active_sequence(
+        &self,
+        display: DisplayConfiguration,
+        rect: PartialRect,
+    ) -> Result<SequenceSummary, FlexEpdError<SPI::Error, P>> {
         let seq = self.active_sequence();
         let mut pos = 0usize;
         let mut image_count = 0usize;
@@ -680,19 +779,13 @@ where
                         for idx in 0..count {
                             let kind = seq[pos + 3 + idx * 2];
                             let val = seq[pos + 4 + idx * 2];
-                            let _ = Self::eval_window_pair(
-                                kind,
-                                val,
-                                self.active_display,
-                                self.active_rect,
-                            )?;
+                            let _ = Self::eval_window_pair(kind, val, display, rect)?;
                         }
                         has_window = true;
                     }
                     wire::DriveSeqEscape::Fill => {
                         let flags = seq[pos + 4];
-                        let _ =
-                            Self::eval_fill_bytes(flags, self.active_display, self.active_rect)?;
+                        let _ = Self::eval_fill_bytes(flags, display, rect)?;
                     }
                     wire::DriveSeqEscape::Subst => {
                         let count = usize::from(seq[pos + 2]);
@@ -1111,6 +1204,8 @@ where
         self.active_mode_offset = mode_span.offset;
         self.active_mode_len = mode_span.len;
         self.active_lut_slot = mode_span.lut_slot;
+        self.active_explicit_mode = selected_mode.is_some();
+        self.active_is_partial = partial_rect.is_some();
         self.seq_cursor = 0;
         self.active_display = display;
         self.active_rect = partial_rect.unwrap_or(PartialRect {
@@ -1120,7 +1215,7 @@ where
             h: display.height,
         });
 
-        let summary = self.validate_active_sequence()?;
+        let summary = self.validate_active_sequence(self.active_display, self.active_rect)?;
         if summary.image_count == 0 {
             return Err(FlexEpdError::InvalidSequence);
         }
@@ -1179,14 +1274,19 @@ where
         Ok(())
     }
 
-    async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), Self::Error> {
+    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
         self.flush_stage().await?;
+        if mode == RefreshMode::Fast && !self.active_explicit_mode && !self.active_is_partial {
+            self.try_switch_to_fast_tail();
+        }
         while self.step_until_image_or_end().await? {}
         if !self.keep_awake {
             self.run_sleep_sequence().await;
             self.power_off_idle().await;
         }
         self.selected_mode = None;
+        self.active_explicit_mode = false;
+        self.active_is_partial = false;
         Ok(())
     }
 
@@ -1210,6 +1310,10 @@ where
         self.keep_awake = keep_awake;
     }
 
+    fn set_temperature_c(&mut self, temp_c: i8) {
+        self.temperature_c = temp_c;
+    }
+
     fn validate_begin_frame(
         &mut self,
         display: DisplayConfiguration,
@@ -1229,8 +1333,14 @@ where
         self.active_mode_offset = mode_span.offset;
         self.active_mode_len = mode_span.len;
         self.active_lut_slot = mode_span.lut_slot;
+        let resolved_rect = partial_rect.unwrap_or(PartialRect {
+            x: 0,
+            y: 0,
+            w: display.width,
+            h: display.height,
+        });
         let res = (|| {
-            let summary = self.validate_active_sequence()?;
+            let summary = self.validate_active_sequence(display, resolved_rect)?;
             if summary.image_count == 0 {
                 return Err(FlexEpdError::InvalidSequence);
             }
@@ -1698,6 +1808,83 @@ mod tests {
         block_on_ready(sink2.write_chunk(0, &std::vec![0x33u8; total / 2])).unwrap();
         block_on_ready(sink2.write_chunk(total / 2, &std::vec![0x44u8; total / 2])).unwrap();
         block_on_ready(sink2.refresh(RefreshMode::Full)).unwrap();
+
+        // Requesting partial on a panel without a partial mode must return MissingMode
+        // rather than silently falling back to the full-frame sequence.
+        let rect2 = PartialRect {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+        };
+        assert!(matches!(
+            sink2.validate_begin_frame(ep579_disp, Some(rect2)),
+            Err(FlexEpdError::MissingMode)
+        ));
+    }
+
+    #[test]
+    fn refresh_mode_fast_switches_to_fast_tail_and_validate_uses_passed_rect() {
+        // 1) EP75_800x480_GEN2 defines mode 0 ("full") and mode 1 ("fast", which sends 0xE5 0x5A).
+        let mut pkts = Vec::new();
+        for pkt in crate::generated::drive_presets::EP75_800X480_GEN2.packets {
+            pkts.push(pkt.number);
+            pkts.push(pkt.id);
+            pkts.extend_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+            pkts.extend_from_slice(pkt.body);
+        }
+        let mut out = [0u8; 4096];
+        let len = encode_config(&pkts, &mut out).unwrap();
+        let blob = &out[..len];
+
+        let disp = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: true,
+        };
+        let frame_bytes = disp.frame_len().unwrap();
+
+        // validate_begin_frame before any begin_frame must validate Window/Fill
+        // against the passed display + rect (not zeroed self.active_display).
+        let mut stage = [0u8; crate::epd::WRITE_STAGE_LEN];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            blob,
+        );
+        let partial_rect = PartialRect {
+            x: 0,
+            y: 0,
+            w: 80,
+            h: 40,
+        };
+        assert!(sink.validate_begin_frame(disp, Some(partial_rect)).is_ok());
+
+        // Full refresh must NOT send the fast-mode 0xE5 temp override command.
+        block_on_ready(sink.begin_frame(disp, None)).unwrap();
+        block_on_ready(sink.write_chunk(0, &std::vec![0xAAu8; frame_bytes])).unwrap();
+        block_on_ready(sink.refresh(RefreshMode::Full)).unwrap();
+        assert!(
+            !sink.spi.writes.iter().any(|w| w == &[0xE5]),
+            "Full refresh must not execute fast-mode tail"
+        );
+
+        // Fast refresh MUST switch to mode 1's post-Image tail (sends 0xE5 [0x5A]).
+        sink.spi.writes.clear();
+        block_on_ready(sink.begin_frame(disp, None)).unwrap();
+        block_on_ready(sink.write_chunk(0, &std::vec![0x55u8; frame_bytes])).unwrap();
+        block_on_ready(sink.refresh(RefreshMode::Fast)).unwrap();
+        let e5_pos = sink
+            .spi
+            .writes
+            .iter()
+            .position(|w| w == &[0xE5])
+            .expect("Fast refresh must switch to fast-mode tail (0xE5)");
+        assert_eq!(sink.spi.writes[e5_pos + 1], std::vec![0x5A]);
     }
 }
 

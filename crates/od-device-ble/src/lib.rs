@@ -477,10 +477,10 @@ pub fn encode_ident_reply(
         config.target,
         &displays,
         Some(IdentityTail {
-            flags: 0,
+            flags: wire::OD_IDENT_FLAG_CONFIG_DRIVEN as u8,
             max_config: 4096,
-            max_seq_steps: 0,
-            escapes: 0,
+            max_seq_steps: 255,
+            escapes: (wire::OD_IDENT_ESC_WINDOW | wire::OD_IDENT_ESC_FILL) as u8,
             board: config.board,
             extra: &[],
         }),
@@ -1715,8 +1715,14 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     {
                         response[0] = wire::RESP_NACK as u8;
                         response[1] = pkt_bytes[1];
-                        response[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
-                        response_len = 3;
+                        if pkt_bytes[1] == wire::CMD_DRIVE_WRITE_START as u8 {
+                            response[2] = wire::OD_ERR_DRIVE_PANEL_BUSY as u8;
+                            response[3] = pkt_bytes.get(2).copied().unwrap_or(0);
+                            response_len = 4;
+                        } else {
+                            response[2] = wire::OD_ERR_PANEL_BUSY as u8;
+                            response_len = 3;
+                        }
                     } else if pkt_bytes.len() >= 2
                         && pkt_bytes[0] == 0x00
                         && (pkt_bytes[1] == wire::CMD_DIRECT_WRITE_START as u8
@@ -1748,7 +1754,13 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     sink.abort().await;
                                     response[0] = wire::RESP_NACK as u8;
                                     response[1] = op_byte;
-                                    response_len = 2;
+                                    if op_byte == wire::CMD_PARTIAL_WRITE_START as u8 {
+                                        response[2] =
+                                            od_proto::direct::PartialNack::Stream.to_wire();
+                                        response_len = 3;
+                                    } else {
+                                        response_len = 2;
+                                    }
                                     persistence.on_transfer_timings(&timings);
                                     timings.reset();
                                     upload_start = None;
@@ -2295,7 +2307,11 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                     timings.inflate_us.saturating_add(timings.proto_us);
                                 let already_acked = is_staged_frame && replay_idx < acked_count;
                                 let reply_bytes = result.response();
-                                if !reply_bytes.is_empty() && !(already_acked && result.is_ack()) {
+                                if !reply_bytes.is_empty()
+                                    && !(already_acked
+                                        && result.is_ack()
+                                        && !result.refresh_pending)
+                                {
                                     if !notify_or_teardown(
                                         command,
                                         connection,

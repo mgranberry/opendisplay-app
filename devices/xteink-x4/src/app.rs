@@ -17,7 +17,40 @@ use od_proto::generated::wire_constants as wire;
 use od_proto::identity::FirmwareTarget;
 use static_cell::StaticCell;
 
-use od_device::generated::drive_presets::EP426_800X480 as PANEL;
+use od_device::generated::drive_presets::{DrivePreset, DrivePresetPacket, EP426_800X480};
+
+/// SSD1677 (`EP426_800x480`) fast refresh mode (`0xAE`, mode 3, name `"fast"`):
+/// identical init + RAM write (`0x24`) to `EP426_800X480` mode 0 (`"full"`),
+/// followed by the SSD1677 OTP fast-LUT activation tail (`0x1A 0x5A 0x00`,
+/// `0x22 0x91`, `0x20`, `Busy`, `0x22 0xC7`, `0x20`, `Busy`, `End`).
+const X4_FAST_MODE_BODY: &[u8] = &[
+    0x00, 0x03, 0x66, 0x61, 0x73, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x5e, 0x00, 0x01, 0x12, 0x00, 0x01, 0x02, 0x18, 0x80, 0x06,
+    0x0c, 0xae, 0xc7, 0xc3, 0xc0, 0x80, 0x04, 0x01, 0xdf, 0x01, 0x02, 0x02, 0x3c, 0x01, 0x02,
+    0x11, 0x02, 0x05, 0x44, 0x1f, 0x03, 0x00, 0x00, 0x03, 0x4e, 0x1f, 0x03, 0x05, 0x45, 0x00,
+    0x00, 0xdf, 0x01, 0x03, 0x4f, 0x00, 0x00, 0x00, 0x01, 0x02, 0x11, 0x02, 0x05, 0x44, 0x1f,
+    0x03, 0x00, 0x00, 0x05, 0x45, 0x00, 0x00, 0xdf, 0x01, 0x03, 0x4e, 0x1f, 0x03, 0x03, 0x4f,
+    0x00, 0x00, 0x01, 0x24, 0x00, 0x03, 0x03, 0x1a, 0x5a, 0x00, 0x02, 0x22, 0x91, 0x01, 0x20,
+    0x00, 0x01, 0x02, 0x22, 0xc7, 0x01, 0x20, 0x00, 0x01, 0x00, 0x00,
+];
+
+const X4_PANEL_PACKETS: &[DrivePresetPacket] = &[
+    EP426_800X480.packets[0],
+    EP426_800X480.packets[1],
+    EP426_800X480.packets[2],
+    EP426_800X480.packets[3],
+    DrivePresetPacket {
+        number: 3,
+        id: 0xAE,
+        body: X4_FAST_MODE_BODY,
+    },
+];
+
+const PANEL: DrivePreset = DrivePreset {
+    packets: X4_PANEL_PACKETS,
+    ..EP426_800X480
+};
 const X4_PANEL_IC_TYPE: u16 = PANEL.panel_ic_type;
 const X4_WIDTH: u16 = PANEL.width;
 const X4_HEIGHT: u16 = PANEL.height;
@@ -282,7 +315,11 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
     disp.set_cs_pin(PIN_EPD_CS);
     disp.set_data_pin(PIN_SPI_MOSI);
     disp.set_clk_pin(PIN_SPI_CLK);
-    disp.set_partial_update_support(wire::PartialUpdateSupport::Supported as u8);
+    disp.set_partial_update_support(if cfg!(feature = "gray4") {
+        wire::PartialUpdateSupport::None as u8
+    } else {
+        wire::PartialUpdateSupport::Supported as u8
+    });
     disp.set_color_scheme(X4_COLOR_SCHEME);
     disp.set_transmission_modes(
         (wire::OD_TRANSMISSION_MODE_DIRECT_WRITE
@@ -314,7 +351,7 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
         buttons: bin,
         panel: &PANEL,
     }
-    .encode::<1100>(out)
+    .encode::<1280>(out)
 }
 
 pub struct BootConfig<'d> {
@@ -378,6 +415,8 @@ impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
         partial_rect: Option<PartialRect>,
     ) -> Result<(), Self::Error> {
         let t0 = Instant::now();
+        self.inner
+            .set_temperature_c((TELEMETRY.snapshot().temperature_half_c / 2) as i8);
         let res = self.inner.begin_frame(display, partial_rect).await;
         self.init_us += t0.elapsed().as_micros();
         res

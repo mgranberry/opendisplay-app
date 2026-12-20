@@ -269,6 +269,12 @@ impl PipeReceiver {
         self.committed_etag
     }
 
+    /// Synchronize the committed ETag from a sibling receiver (e.g. Direct)
+    /// after a successful refresh so Direct and Pipe partial checks stay coherent.
+    pub fn set_committed_etag(&mut self, etag: Option<u32>) {
+        self.committed_etag = etag;
+    }
+
     /// Required byte length of the per-call `reorder` slice for the active Selective Repeat
     /// session (`0` for Go-Back-N or while `Idle`).
     pub const fn required_reorder_len(&self) -> usize {
@@ -993,7 +999,6 @@ impl PipeReceiver {
         self.expected_bytes = expected_bytes;
         self.written_bytes = 0;
         self.pending_etag = None;
-        self.committed_etag = None;
 
         Ok(PipeReceiveOutcome {
             reply_len,
@@ -1017,7 +1022,11 @@ impl PipeReceiver {
         out: &mut [u8],
         on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
-        let op = CommandOpcode(wire::CMD_PIPE_WRITE_END as u16);
+        let op = if self.drive_pipelined {
+            CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16)
+        } else {
+            CommandOpcode(wire::CMD_PIPE_WRITE_END as u16)
+        };
         if self.buffered_mask != 0 {
             self.phase = PipeReceivePhase::Failed;
             self.pending_etag = None;
@@ -1358,7 +1367,11 @@ impl PipeReceiver {
         I: DirectInflater,
         F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
     {
-        let op = CommandOpcode(wire::CMD_PIPE_WRITE_END as u16);
+        let op = if self.drive_pipelined {
+            CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16)
+        } else {
+            CommandOpcode(wire::CMD_PIPE_WRITE_END as u16)
+        };
         if self.buffered_mask != 0 {
             self.phase = PipeReceivePhase::Failed;
             self.pending_etag = None;
