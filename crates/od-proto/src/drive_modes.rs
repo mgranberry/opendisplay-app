@@ -316,3 +316,88 @@ impl DriveModeCapabilities {
 fn is_named_fast_mode(name: &[u8; 12]) -> bool {
     name.starts_with(b"fast\0")
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Prove that [`ConfiguredDriveMode::validate_rectangle`] enforces mode support,
+    /// non-empty dimensions, X/width alignment (rejecting alignment 0), checked in-bounds
+    /// coordinates without `u16` overflow, and exact full-frame coverage for `FullFrameOnly`.
+    #[kani::proof]
+    fn prove_validate_rectangle_bounds_alignment_and_full_frame_only() {
+        let width: u16 = kani::any();
+        let height: u16 = kani::any();
+        let align_sel: u8 = kani::any();
+        kani::assume(align_sel <= 5);
+        // Covers 0 (invalid) plus all power-of-two alignments (1, 2, 4, 8, 16)
+        // so CBMC lowers modulo to bitmasks and proves full u16 overflow bounds in <1s.
+        let align: u8 = match align_sel {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            4 => 8,
+            _ => 16,
+        };
+        let support_sel: u8 = kani::any();
+        kani::assume(support_sel <= 3);
+        let rectangle_support = match support_sel {
+            0 => RectangleModeSupport::Unsupported,
+            1 => RectangleModeSupport::FullFrameOnly,
+            2 => RectangleModeSupport::Supported,
+            _ => RectangleModeSupport::CompressedSequenceUninspected,
+        };
+        let mode = ConfiguredDriveMode {
+            mode_index: 0,
+            color_scheme: 0,
+            passes: 1,
+            fast_stream_requirement: FastStreamRequirement::NotFast,
+            sequence_has_window: true,
+            image_count: 1,
+            rectangle_alignment: align,
+            rectangle_support,
+            width,
+            height,
+            temp_min_c: 0,
+            temp_max_c: 0,
+            temp_policy: 0,
+        };
+        let rect = PartialRect {
+            x: kani::any(),
+            y: kani::any(),
+            w: kani::any(),
+            h: kani::any(),
+        };
+
+        let res = mode.validate_rectangle(rect);
+
+        let align_u16 = u16::from(align);
+        let valid_dims = rect.w > 0 && rect.h > 0;
+        let valid_align = align_u16 != 0 && rect.x % align_u16 == 0 && rect.w % align_u16 == 0;
+        let in_bounds = rect.x.checked_add(rect.w).is_some_and(|e| e <= width)
+            && rect.y.checked_add(rect.h).is_some_and(|e| e <= height);
+        let is_full_frame = rect.x == 0 && rect.y == 0 && rect.w == width && rect.h == height;
+
+        match rectangle_support {
+            RectangleModeSupport::Unsupported
+            | RectangleModeSupport::CompressedSequenceUninspected => {
+                assert_eq!(res, Err(DriveModeError::UnsupportedMode));
+            }
+            RectangleModeSupport::FullFrameOnly => {
+                if valid_dims && valid_align && in_bounds && is_full_frame {
+                    assert_eq!(res, Ok(()));
+                } else {
+                    assert!(res.is_err());
+                }
+            }
+            RectangleModeSupport::Supported => {
+                if valid_dims && valid_align && in_bounds {
+                    assert_eq!(res, Ok(()));
+                } else {
+                    assert!(res.is_err());
+                }
+            }
+        }
+    }
+}

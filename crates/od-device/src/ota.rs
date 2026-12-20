@@ -1035,3 +1035,152 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Prove that [`OtaPartitionSummary::classify`] accepts `FactoryOnly` iff there is a factory
+    /// app with zero OTA data/slots and no malformed entries, accepts `DualSlot` iff there is
+    /// exactly one OTA data partition plus >= 2 distinct contiguous slots `0..k`, and classifies
+    /// every corrupt, sparse, duplicate, or out-of-range table as `Malformed`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ota_partition_summary_classification_invariants() {
+        let mut summary = OtaPartitionSummary::new();
+
+        let has_factory: bool = kani::any();
+        if has_factory {
+            summary.record_factory_app();
+        }
+        let ota_data_entries: u8 = kani::any();
+        kani::assume(ota_data_entries <= 3);
+        for _ in 0..ota_data_entries {
+            summary.record_ota_data();
+        }
+
+        let slot_entries: u8 = kani::any();
+        kani::assume(slot_entries <= 4);
+        let mut ref_mask: u16 = 0;
+        let mut ref_bad = false;
+        let mut ref_count: u8 = 0;
+        for _ in 0..slot_entries {
+            let slot: u8 = kani::any();
+            summary.record_ota_slot(slot);
+            if slot >= 16 {
+                ref_bad = true;
+            } else {
+                let bit = 1u16 << slot;
+                if (ref_mask & bit) != 0 {
+                    ref_bad = true;
+                } else {
+                    ref_mask |= bit;
+                    ref_count += 1;
+                }
+            }
+        }
+
+        let got = summary.classify();
+
+        // Independent specification: contiguous from 0 means every bit 0..ref_count is set
+        // and no bit >= ref_count is set.
+        let expected_contiguous_mask: u16 = if ref_count == 16 {
+            u16::MAX
+        } else {
+            (1u16 << ref_count) - 1
+        };
+        let is_valid_dual = !ref_bad
+            && ota_data_entries == 1
+            && ref_count >= 2
+            && ref_mask == expected_contiguous_mask;
+        let is_valid_factory = !ref_bad && has_factory && ota_data_entries == 0 && ref_count == 0;
+
+        if is_valid_dual {
+            assert_eq!(got, OtaPartitionLayout::DualSlot);
+        } else if is_valid_factory {
+            assert_eq!(got, OtaPartitionLayout::FactoryOnly);
+        } else {
+            assert_eq!(got, OtaPartitionLayout::Malformed);
+        }
+    }
+
+    /// Prove that [`confirm_partitioned_ota_with_retries`] never invokes `confirm_dual_slot`
+    /// unless `inspect_table` returned `Ok(DualSlot)`, never settles as `FactoryOnly` or
+    /// `Confirmed` when inspection returns `Err` or `Malformed`, and always executes between
+    /// `1` and `max_attempts.max(1)` attempts.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_confirm_partitioned_ota_retry_and_settlement_invariants() {
+        let max_attempts: u8 = kani::any();
+        kani::assume(max_attempts <= 4);
+        let limit = max_attempts.max(1);
+
+        // Symbolic sequence of up to 4 inspection results and dual-slot confirm outcomes.
+        let inspect_seq: [u8; 4] = kani::any();
+        let confirm_seq: [u8; 4] = kani::any();
+        for i in 0..4 {
+            kani::assume(inspect_seq[i] <= 3);
+            kani::assume(confirm_seq[i] <= 2);
+        }
+
+        let inspect_calls = core::cell::Cell::new(0u8);
+        let confirm_calls = core::cell::Cell::new(0u8);
+        let dual_slot_seen = core::cell::Cell::new(false);
+        let settled_at: core::cell::Cell<Option<u8>> = core::cell::Cell::new(None);
+
+        let out = confirm_partitioned_ota_with_retries(
+            max_attempts,
+            || {
+                let idx = usize::from(inspect_calls.get());
+                inspect_calls.set(inspect_calls.get() + 1);
+                match inspect_seq[idx] {
+                    0 => Ok(OtaPartitionLayout::FactoryOnly),
+                    1 => {
+                        dual_slot_seen.set(true);
+                        Ok(OtaPartitionLayout::DualSlot)
+                    }
+                    2 => Ok(OtaPartitionLayout::Malformed),
+                    _ => Err(()),
+                }
+            },
+            || {
+                let cur = inspect_calls.get();
+                let idx = usize::from(cur - 1);
+                confirm_calls.set(confirm_calls.get() + 1);
+                let res = match confirm_seq[idx] {
+                    0 => OtaConfirmOutcome::Confirmed,
+                    1 => OtaConfirmOutcome::AlreadyValid,
+                    _ => OtaConfirmOutcome::Failed,
+                };
+                if res.is_settled() && settled_at.get().is_none() {
+                    settled_at.set(Some(cur));
+                }
+                res
+            },
+        );
+
+        let total_inspects = inspect_calls.get();
+        let total_confirms = confirm_calls.get();
+        assert!(total_inspects >= 1 && total_inspects <= limit);
+        if !dual_slot_seen.get() {
+            assert_eq!(total_confirms, 0);
+        }
+        // If every inspected attempt was Malformed (2) or Err (3), we must fail and stay unsettled.
+        let mut all_bad = true;
+        for i in 0..usize::from(limit) {
+            if inspect_seq[i] < 2 {
+                all_bad = false;
+            }
+        }
+        if all_bad {
+            assert_eq!(out, OtaConfirmOutcome::Failed);
+            assert!(!out.is_settled());
+            assert_eq!(total_inspects, limit);
+            assert_eq!(total_confirms, 0);
+        }
+        if let Some(at) = settled_at.get() {
+            assert_eq!(total_inspects, at);
+            assert!(out.is_settled());
+        }
+    }
+}

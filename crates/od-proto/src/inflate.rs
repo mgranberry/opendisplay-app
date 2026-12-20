@@ -927,6 +927,33 @@ fn copy_overlapping_in_out(out: &mut [u8], pos: usize, dist: usize, len: usize) 
 }
 
 #[inline]
+fn push_ring_buf_sized<const N: usize>(ring: &mut [u8; N], ring_pos: &mut u16, data: &[u8]) {
+    debug_assert!(N.is_power_of_two());
+    if data.is_empty() {
+        return;
+    }
+    if data.len() >= N {
+        let tail = &data[data.len() - N..];
+        ring.copy_from_slice(tail);
+        *ring_pos = 0;
+        return;
+    }
+    let pos = usize::from(*ring_pos);
+    let first = (N - pos).min(data.len());
+    ring[pos..pos + first].copy_from_slice(&data[..first]);
+    let rem = data.len() - first;
+    if rem > 0 {
+        ring[..rem].copy_from_slice(&data[first..]);
+    }
+    *ring_pos = ((pos + data.len()) & (N - 1)) as u16;
+}
+
+#[inline]
+fn push_ring_buf(ring: &mut [u8; WINDOW_SIZE], ring_pos: &mut u16, data: &[u8]) {
+    push_ring_buf_sized::<WINDOW_SIZE>(ring, ring_pos, data);
+}
+
+#[inline]
 fn copy_from_ring_buf(
     ring: &[u8; WINDOW_SIZE],
     ring_pos: u16,
@@ -1090,23 +1117,7 @@ impl BoundedZlibInflater {
     }
 
     fn push_ring(&mut self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        if data.len() >= WINDOW_SIZE {
-            let tail = &data[data.len() - WINDOW_SIZE..];
-            self.ring.copy_from_slice(tail);
-            self.ring_pos = 0;
-            return;
-        }
-        let pos = usize::from(self.ring_pos);
-        let first = (WINDOW_SIZE - pos).min(data.len());
-        self.ring[pos..pos + first].copy_from_slice(&data[..first]);
-        let rem = data.len() - first;
-        if rem > 0 {
-            self.ring[..rem].copy_from_slice(&data[first..]);
-        }
-        self.ring_pos = ((pos + data.len()) & WINDOW_MASK) as u16;
+        push_ring_buf(&mut self.ring, &mut self.ring_pos, data);
     }
 
     fn copy_from_ring(&self, dist_from_ring_end: usize, dst: &mut [u8]) {
@@ -1865,5 +1876,144 @@ impl crate::compress::RawDeflateDecoder for BoundedZlibInflater {
             written: res.produced,
             status,
         })
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Prove that [`copy_in_out`] (including `dist == 1` RLE, non-overlapping `dist >= len`,
+    /// and doubling overlapping copies `1 < dist < len`) matches byte-by-byte LZ77 semantics
+    /// and never modifies bytes outside `pos..pos + len`.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_copy_in_out_matches_bytewise_lz77_reference() {
+        let initial: [u8; 8] = kani::any();
+        let pos: usize = kani::any();
+        let dist: usize = kani::any();
+        let len: usize = kani::any();
+        kani::assume(pos >= 1 && pos < initial.len());
+        kani::assume(dist >= 1 && dist <= pos);
+        kani::assume(len <= initial.len() - pos);
+
+        let mut actual = initial;
+        copy_in_out(&mut actual, pos, dist, len);
+
+        let mut expected = initial;
+        for i in 0..len {
+            expected[pos + i] = expected[pos + i - dist];
+        }
+
+        assert_eq!(actual, expected);
+        kani::cover!(dist == 1 && len >= 3);
+        kani::cover!(dist >= 2 && dist < len);
+        kani::cover!(dist >= 2 && dist >= len && len >= 2);
+    }
+
+    /// Prove that [`copy_from_ring_buf`] wraps cleanly across the 512-byte ring boundary
+    /// for all symbolic `(ring_pos, dist_from_ring_end, dst_len, probe_idx)`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_copy_from_ring_buf_matches_wraparound_reference() {
+        let ring_pos: u16 = kani::any();
+        let dist: usize = kani::any();
+        let dst_len: usize = kani::any();
+        kani::assume(usize::from(ring_pos) < WINDOW_SIZE);
+        kani::assume(dist >= 1 && dist <= WINDOW_SIZE);
+        kani::assume(dst_len >= 1 && dst_len <= 4 && dst_len <= dist);
+
+        let probe_idx: usize = kani::any();
+        kani::assume(probe_idx < dst_len);
+
+        let expected_src = (usize::from(ring_pos) + WINDOW_SIZE - dist + probe_idx) & WINDOW_MASK;
+        let marker: u8 = kani::any();
+        let mut ring = [0u8; WINDOW_SIZE];
+        ring[expected_src] = marker;
+
+        let mut dst = [0xAAu8; 4];
+        copy_from_ring_buf(&ring, ring_pos, dist, &mut dst[..dst_len]);
+
+        assert_eq!(dst[probe_idx], marker);
+        for &untouched in &dst[dst_len..] {
+            assert_eq!(untouched, 0xAA);
+        }
+    }
+
+    /// Prove that [`BitReader`] extracts exact LSB-first bitfields across refills and
+    /// byte-alignment without losing or shifting bits.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_bit_reader_refill_peek_consume_and_align() {
+        let bytes: [u8; 6] = kani::any();
+        let n1: u8 = kani::any();
+        let n2: u8 = kani::any();
+        kani::assume((1..=15).contains(&n1));
+        kani::assume((1..=15).contains(&n2));
+
+        let mut reader = BitReader::new();
+        let mut input: &[u8] = &bytes;
+
+        assert!(reader.ensure(n1, &mut input));
+        let v1 = reader.peek(n1);
+        reader.consume(n1);
+
+        assert!(reader.ensure(n2, &mut input));
+        let v2 = reader.peek(n2);
+        reader.consume(n2);
+
+        reader.align_to_byte();
+        let next_byte = reader
+            .read_aligned_byte(&mut input)
+            .expect("at least 1 aligned byte must remain in 6-byte input");
+
+        // Independent 64-bit LSB-first stream oracle.
+        let mut word = 0u64;
+        for (i, &b) in bytes.iter().enumerate() {
+            word |= u64::from(b) << (i * 8);
+        }
+        let mask1 = (1u64 << n1) - 1;
+        let mask2 = (1u64 << n2) - 1;
+        assert_eq!(u64::from(v1), word & mask1);
+        assert_eq!(u64::from(v2), (word >> n1) & mask2);
+
+        let aligned_byte_idx = (usize::from(n1) + usize::from(n2)).div_ceil(8);
+        assert_eq!(next_byte, bytes[aligned_byte_idx]);
+    }
+
+    /// Prove that [`push_ring_buf_sized`] handles empty chunks, wrapping partial chunks,
+    /// and `data.len() >= N` full-overwrite chunks with exact modular slot placement.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_push_ring_buf_writes_exact_wrapped_slot() {
+        const N: usize = 8;
+        let initial_pos: u16 = kani::any();
+        kani::assume(usize::from(initial_pos) < N);
+        let chunk: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= chunk.len());
+
+        let mut ring = [0u8; N];
+        let mut ring_pos = initial_pos;
+        push_ring_buf_sized::<N>(&mut ring, &mut ring_pos, &chunk[..len]);
+
+        if len == 0 {
+            assert_eq!(ring_pos, initial_pos);
+        } else if len >= N {
+            assert_eq!(ring_pos, 0);
+            let probe_idx: usize = kani::any();
+            kani::assume(probe_idx < N);
+            assert_eq!(ring[probe_idx], chunk[len - N + probe_idx]);
+        } else {
+            let expected_pos = ((usize::from(initial_pos) + len) & (N - 1)) as u16;
+            assert_eq!(ring_pos, expected_pos);
+            let probe_idx: usize = kani::any();
+            kani::assume(probe_idx < len);
+            let expected_slot = (usize::from(initial_pos) + probe_idx) & (N - 1);
+            assert_eq!(ring[expected_slot], chunk[probe_idx]);
+        }
+        kani::cover!(len == 0);
+        kani::cover!(len >= N);
+        kani::cover!(len > 0 && len < N && usize::from(initial_pos) + len > N);
     }
 }

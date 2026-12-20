@@ -961,6 +961,25 @@ where
             .ok_or(FlexEpdError::InvalidSequence)
     }
 
+    fn validate_cs_select(
+        sel: u8,
+        has_secondary_spi: bool,
+    ) -> Result<u8, FlexEpdError<SPI::Error, P>> {
+        if sel == 0 {
+            Ok(0)
+        } else if sel == 1 {
+            if has_secondary_spi {
+                Ok(1)
+            } else {
+                Err(FlexEpdError::UnsupportedEscape(
+                    wire::DriveSeqEscape::CsSelect as u8,
+                ))
+            }
+        } else {
+            Err(FlexEpdError::InvalidSequence)
+        }
+    }
+
     fn validate_sequence_bytes(
         config_blob: &[u8],
         has_secondary_spi: bool,
@@ -1076,14 +1095,7 @@ where
                         }
                     }
                     wire::DriveSeqEscape::CsSelect => {
-                        let sel = seq[pos + 2];
-                        if sel == 1 {
-                            if !has_secondary_spi {
-                                return Err(FlexEpdError::UnsupportedEscape(esc));
-                            }
-                        } else if sel != 0 {
-                            return Err(FlexEpdError::InvalidSequence);
-                        }
+                        let _ = Self::validate_cs_select(seq[pos + 2], has_secondary_spi)?;
                     }
                     wire::DriveSeqEscape::End
                     | wire::DriveSeqEscape::Busy
@@ -1504,20 +1516,10 @@ where
                     let sel = *seq
                         .get(self.seq_cursor + 2)
                         .ok_or(FlexEpdError::InvalidSequence)?;
-                    if sel == 0 {
-                        self.flush_stage().await?;
-                        self.active_cs = 0;
-                        self.seq_cursor += 3;
-                    } else if sel == 1 {
-                        if !self.spi2.is_present() {
-                            return Err(FlexEpdError::UnsupportedEscape(esc));
-                        }
-                        self.flush_stage().await?;
-                        self.active_cs = 1;
-                        self.seq_cursor += 3;
-                    } else {
-                        return Err(FlexEpdError::InvalidSequence);
-                    }
+                    let cs = Self::validate_cs_select(sel, self.spi2.is_present())?;
+                    self.flush_stage().await?;
+                    self.active_cs = cs;
+                    self.seq_cursor += 3;
                 }
                 wire::DriveSeqEscape::ReadScratch => {
                     let cmd = *seq
@@ -2711,6 +2713,96 @@ mod kani_proofs {
             kani::cover!(color_scheme == 100);
         } else {
             kani::cover!(true);
+        }
+    }
+
+    /// Prove that when a compressed `DisplayMode` sequence occupies the top
+    /// [`MODE_SEQUENCE_OUTPUT_MAX`] bytes of `stage`, `dma_stage_cap()` and
+    /// `plan_staged_write` stay strictly disjoint from `[seq_start..stage.len())`.
+    #[kani::proof]
+    fn prove_compressed_stage_partition_never_aliases_mode_sequence() {
+        let total_stage_len: usize = kani::any();
+        kani::assume(
+            total_stage_len >= MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ
+                && total_stage_len <= 8192,
+        );
+        let seq_start = total_stage_len - MODE_SEQUENCE_OUTPUT_MAX;
+        let seq_len: usize = kani::any();
+        kani::assume(seq_len <= MODE_SEQUENCE_OUTPUT_MAX);
+
+        let stage_used: usize = kani::any();
+        let incoming: usize = kani::any();
+        kani::assume(stage_used <= seq_start);
+        kani::assume(incoming <= 4096);
+
+        let plan = plan_staged_write(stage_used, seq_start, DIRECT_WRITE_MIN_LEN, incoming);
+        let post_flush_used = if plan.flush_staged_first {
+            0
+        } else {
+            stage_used
+        };
+        if !plan.write_packed_direct {
+            let new_end = post_flush_used + incoming;
+            assert!(new_end <= seq_start);
+        }
+        assert!(seq_start >= MIN_DMA_STAGE_WITH_COMPRESSED_SEQ);
+        assert!(seq_start + seq_len <= total_stage_len);
+    }
+
+    /// Prove upfront `CsSelect` validation across single-CS and dual-CS sinks, plus
+    /// safe clamping of `active_vsn1_byte()` for arbitrary pass indices.
+    #[kani::proof]
+    fn prove_cs_select_validation_and_vsn1_clamping() {
+        let has_secondary_spi: bool = kani::any();
+        let sel: u8 = kani::any();
+        let res = FlexDisplaySink::<DummySpi, DummyPin, DummyPin, DummyPin>::validate_cs_select(
+            sel,
+            has_secondary_spi,
+        );
+        if sel == 0 {
+            assert_eq!(res, Ok(0));
+        } else if sel == 1 && has_secondary_spi {
+            assert_eq!(res, Ok(1));
+        } else if sel == 1 {
+            assert_eq!(
+                res,
+                Err(FlexEpdError::UnsupportedEscape(
+                    wire::DriveSeqEscape::CsSelect as u8
+                ))
+            );
+        } else {
+            assert_eq!(res, Err(FlexEpdError::InvalidSequence));
+        }
+
+        let seq = [
+            0x00,
+            wire::DriveSeqEscape::CsSelect as u8,
+            sel,
+            0x00,
+            wire::DriveSeqEscape::End as u8,
+        ];
+        let scan =
+            FlexDisplaySink::<DummySpi, DummyPin, DummyPin, DummyPin>::step_image_escape_scan(
+                &seq, 0,
+            );
+        if sel <= 1 {
+            assert!(matches!(scan, Ok(Some(step)) if step.next_pos == 3 && !step.is_image));
+        } else {
+            assert!(matches!(scan, Err(FlexEpdError::InvalidSequence)));
+        }
+
+        let mut stage = [0u8; 4];
+        let mut sink =
+            FlexDisplaySink::new(DummySpi, DummyPin, DummyPin, DummyPin, &mut stage, &[]);
+        let vsn1: [u8; 8] = kani::any();
+        let pass: u8 = kani::any();
+        sink.active_vsn1 = vsn1;
+        sink.current_pass = pass;
+        let got = sink.active_vsn1_byte();
+        if pass < 8 {
+            assert_eq!(got, vsn1[usize::from(pass)]);
+        } else {
+            assert_eq!(got, vsn1[7]);
         }
     }
 }

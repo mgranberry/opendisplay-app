@@ -579,6 +579,29 @@ fn choose_boot_slot(
     }
 }
 
+fn decode_slot_header(header: &[u8; SLOT_HEADER_LEN]) -> Option<SlotMeta> {
+    if header[..4] != SLOT_MAGIC {
+        return None;
+    }
+    let expected_hcrc = u16::from_le_bytes([header[14], header[15]]);
+    let actual_hcrc = config_crc(&header[..14]).ok()?;
+    if expected_hcrc != actual_hcrc {
+        return None;
+    }
+
+    let generation = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let payload_len = usize::from(u16::from_le_bytes([header[8], header[9]]));
+    let payload_crc = u16::from_le_bytes([header[12], header[13]]);
+    if generation == 0 || payload_len == 0 || payload_len > MAX_PERSISTED_CONFIG_LEN {
+        return None;
+    }
+    Some(SlotMeta {
+        generation,
+        payload_len,
+        payload_crc,
+    })
+}
+
 fn read_valid_slot_with<E, R: FnMut(u32, &mut [u8]) -> Result<(), E>>(
     mut read_fn: R,
     sector_index: u32,
@@ -588,44 +611,26 @@ fn read_valid_slot_with<E, R: FnMut(u32, &mut [u8]) -> Result<(), E>>(
     let mut header = [0u8; SLOT_HEADER_LEN];
     read_fn(base, &mut header).map_err(StorageError::Flash)?;
 
-    if header[..4] != SLOT_MAGIC {
-        return Ok(None);
-    }
-    let expected_hcrc = u16::from_le_bytes([header[14], header[15]]);
-    let Ok(actual_hcrc) = config_crc(&header[..14]) else {
+    let Some(meta) = decode_slot_header(&header) else {
         return Ok(None);
     };
-    if expected_hcrc != actual_hcrc {
-        return Ok(None);
-    }
-
-    let generation = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-    let payload_len = usize::from(u16::from_le_bytes([header[8], header[9]]));
-    let payload_crc = u16::from_le_bytes([header[12], header[13]]);
-    if generation == 0 || payload_len == 0 || payload_len > MAX_PERSISTED_CONFIG_LEN {
-        return Ok(None);
-    }
-    if scratch.len() < payload_len {
+    if scratch.len() < meta.payload_len {
         return Err(StorageError::BufferTooShort);
     }
 
-    let payload = &mut scratch[..payload_len];
+    let payload = &mut scratch[..meta.payload_len];
     read_fn(base + (SLOT_HEADER_LEN as u32), payload).map_err(StorageError::Flash)?;
     let Ok(actual_pcrc) = config_crc(payload) else {
         return Ok(None);
     };
-    if actual_pcrc != payload_crc {
+    if actual_pcrc != meta.payload_crc {
         return Ok(None);
     }
     if FlexEnvelope::parse_validated(payload).is_err() {
         return Ok(None);
     }
 
-    Ok(Some(SlotMeta {
-        generation,
-        payload_len,
-        payload_crc,
-    }))
+    Ok(Some(meta))
 }
 
 /// Outcome of feeding one `CMD_CONFIG_WRITE` (`0x41`) or `CMD_CONFIG_CHUNK` (`0x42`) frame.
@@ -1204,5 +1209,152 @@ mod tests {
         assert_eq!(o2.recovery, BootRecovery::None);
         assert_eq!(o2.generation, 1);
         assert_eq!(&buf[..o2.len], &cfg_v1[..v1_len]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Prove that [`WordProgram::first`] always produces 4-byte-aligned addresses and lengths,
+    /// pads all non-target bytes with `0xFF` (erased NOR bits), preserves exact payload bytes,
+    /// and makes strict forward progress on any non-empty slice.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_word_program_alignment_padding_and_progress() {
+        let address: u32 = kani::any();
+        kani::assume(address <= u32::MAX - 16);
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let data = &raw[..len];
+        let mut scratch = [0u8; 4];
+
+        let res = WordProgram::first(address, data, &mut scratch);
+        if len == 0 {
+            assert!(res.is_none());
+            return;
+        }
+        let prog = res.expect("non-empty write must yield a word program");
+        assert_eq!(prog.address % 4, 0);
+        assert!(prog.address <= address);
+        assert_eq!(prog.bytes.len() % 4, 0);
+        assert!(prog.bytes.len() >= 4);
+        assert!(prog.consumed >= 1 && prog.consumed <= len);
+
+        let lead = (address - prog.address) as usize;
+        assert!(lead < 4);
+        assert!(lead + prog.consumed <= prog.bytes.len());
+
+        for i in 0..prog.bytes.len() {
+            if i < lead || i >= lead + prog.consumed {
+                assert_eq!(prog.bytes[i], 0xFF);
+            } else {
+                assert_eq!(prog.bytes[i], data[i - lead]);
+            }
+        }
+    }
+
+    /// Prove that [`choose_boot_slot`] selects the highest-generation valid slot below
+    /// [`BOOT_LOOP_THRESHOLD`], and at or above the threshold NEVER re-selects the
+    /// higher-generation crashing slot (rolling back to the older valid slot or defaults).
+    #[kani::proof]
+    fn prove_choose_boot_slot_recovery_and_rollback_invariants() {
+        let a_valid: bool = kani::any();
+        let b_valid: bool = kani::any();
+        let gen_a: u32 = kani::any();
+        let gen_b: u32 = kani::any();
+        let len_a: usize = kani::any();
+        let len_b: usize = kani::any();
+        kani::assume(gen_a > 0 && gen_b > 0);
+        kani::assume(len_a > 0 && len_a <= MAX_PERSISTED_CONFIG_LEN);
+        kani::assume(len_b > 0 && len_b <= MAX_PERSISTED_CONFIG_LEN);
+
+        let slot_a = a_valid.then_some(SlotMeta {
+            generation: gen_a,
+            payload_len: len_a,
+            payload_crc: 0x1234,
+        });
+        let slot_b = b_valid.then_some(SlotMeta {
+            generation: gen_b,
+            payload_len: len_b,
+            payload_crc: 0x5678,
+        });
+        let unconfirmed_boots: u16 = kani::any();
+
+        let (slot, meta, recovery) = choose_boot_slot(slot_a, slot_b, unconfirmed_boots);
+
+        if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
+            if a_valid && b_valid {
+                assert_eq!(recovery, BootRecovery::RolledBackToPrevious);
+                let chosen = meta.expect("rollback with two valid slots must yield a slot");
+                if gen_a >= gen_b {
+                    assert_eq!(slot, Some(SECTOR_SLOT_B as u8));
+                    assert_eq!(chosen.generation, gen_b);
+                } else {
+                    assert_eq!(slot, Some(SECTOR_SLOT_A as u8));
+                    assert_eq!(chosen.generation, gen_a);
+                }
+            } else {
+                assert_eq!(slot, None);
+                assert_eq!(meta, None);
+                assert_eq!(recovery, BootRecovery::FellBackToDefaults);
+            }
+        } else {
+            match (a_valid, b_valid) {
+                (true, true) => {
+                    assert_eq!(recovery, BootRecovery::None);
+                    let chosen = meta.unwrap();
+                    if gen_a >= gen_b {
+                        assert_eq!(slot, Some(SECTOR_SLOT_A as u8));
+                        assert_eq!(chosen.generation, gen_a);
+                    } else {
+                        assert_eq!(slot, Some(SECTOR_SLOT_B as u8));
+                        assert_eq!(chosen.generation, gen_b);
+                    }
+                }
+                (true, false) => {
+                    assert_eq!(slot, Some(SECTOR_SLOT_A as u8));
+                    assert_eq!(meta.unwrap().generation, gen_a);
+                    assert_eq!(recovery, BootRecovery::None);
+                }
+                (false, true) => {
+                    assert_eq!(slot, Some(SECTOR_SLOT_B as u8));
+                    assert_eq!(meta.unwrap().generation, gen_b);
+                    assert_eq!(recovery, BootRecovery::None);
+                }
+                (false, false) => {
+                    assert_eq!(slot, None);
+                    assert_eq!(meta, None);
+                    assert_eq!(recovery, BootRecovery::DefaultInitial);
+                }
+            }
+        }
+    }
+
+    /// Prove that [`encode_slot_header`] / [`decode_slot_header`] round-trips every valid
+    /// `(generation, payload_len, payload_crc)` and rejects ANY single-bit flip across all 16
+    /// header bytes (bytes `0..4` via `SLOT_MAGIC`, `2..14` via `config_crc`, `14..16` via CRC).
+    #[kani::proof]
+    fn prove_slot_header_encode_preserves_fields_and_detects_bitflip() {
+        let generation: u32 = kani::any();
+        let payload_len: u16 = kani::any();
+        let payload_crc: u16 = kani::any();
+        kani::assume(generation > 0);
+        kani::assume(payload_len > 0 && usize::from(payload_len) <= MAX_PERSISTED_CONFIG_LEN);
+
+        let header = encode_slot_header(generation, payload_len, payload_crc);
+        let decoded = decode_slot_header(&header).expect("valid encoded header must decode");
+        assert_eq!(decoded.generation, generation);
+        assert_eq!(decoded.payload_len, usize::from(payload_len));
+        assert_eq!(decoded.payload_crc, payload_crc);
+
+        // Any single-bit flip anywhere in the 16-byte header must be rejected.
+        let flip_byte: usize = kani::any();
+        let flip_bit: u8 = kani::any();
+        kani::assume(flip_byte < SLOT_HEADER_LEN && flip_bit < 8);
+        let mut corrupted = header;
+        corrupted[flip_byte] ^= 1u8 << flip_bit;
+        assert!(decode_slot_header(&corrupted).is_none());
     }
 }
