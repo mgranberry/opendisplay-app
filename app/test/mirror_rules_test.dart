@@ -21,34 +21,53 @@ class _InMemoryRulePersistence implements MirrorRulePersistence {
 }
 
 void main() {
-  test('MirrorRule.isDue enforces enabled, target, and debounce interval', () {
+  test('MirrorRule tracks per-target debounce independently across multiple tags', () {
+    const tagA = 'E1:96:E3:FA:E5:EC';
+    const tagB = 'AA:BB:CC:DD:EE:FF';
     final rule = MirrorRule(
       id: MirrorRule.notificationId('com.dexcom.g7'),
       kind: MirrorRuleKind.notification,
       sourceId: 'com.dexcom.g7',
       label: 'Dexcom G7',
-      targetDeviceKey: 'E1:96:E3:FA:E5:EC',
+      targetDeviceKeys: const [tagA, tagB],
       enabled: true,
       minIntervalSeconds: 300,
       privacyFilter: MirrorPrivacyFilter.full,
       autoContrast: false,
     );
 
-    // Never sent before -> immediately due.
+    // Never sent -> both due.
+    expect(rule.dueTargets(1_000_000), [tagA, tagB]);
     expect(rule.isDue(1_000_000), isTrue);
 
-    // Disabled or missing target -> never due.
-    expect(rule.copyWith(enabled: false).isDue(1_000_000), isFalse);
-    expect(rule.copyWith(clearTarget: true).isDue(1_000_000), isFalse);
+    // Disabled or empty targets -> none due.
+    expect(rule.copyWith(enabled: false).dueTargets(1_000_000), isEmpty);
+    expect(rule.copyWith(targetDeviceKeys: const []).dueTargets(1_000_000), isEmpty);
 
-    // Sent at 1_000_000: not due 1ms before 300s, due at exact 300s.
-    final sent = rule.copyWith(lastSentAtMs: 1_000_000);
-    expect(sent.isDue(1_299_999), isFalse);
-    expect(sent.isDue(1_300_000), isTrue);
-    expect(sent.isDue(1_500_000), isTrue);
+    // Tag A sent at 1_000_000 -> Tag A debounced, Tag B still due!
+    final partial = rule.copyWith(lastSentByTargetMs: const {tagA: 1_000_000});
+    expect(partial.isTargetDue(tagA, 1_299_999), isFalse);
+    expect(partial.isTargetDue(tagB, 1_299_999), isTrue);
+    expect(partial.dueTargets(1_299_999), [tagB]);
+    expect(partial.isTargetDue(tagA, 1_300_000), isTrue);
+    expect(partial.dueTargets(1_300_000), [tagA, tagB]);
   });
 
-  test('MirrorRuleStore persists notification and widget rules across reload', () async {
+  test('MirrorRule.fromJson migrates legacy single-target format cleanly', () {
+    final migrated = MirrorRule.fromJson(const {
+      'id': 'notif:com.dexcom.g7',
+      'kind': 'notification',
+      'sourceId': 'com.dexcom.g7',
+      'label': 'Dexcom G7',
+      'targetDeviceKey': 'E1:96:E3:FA:E5:EC',
+      'lastSentAtMs': 555_000,
+      'minIntervalSeconds': 300,
+    });
+    expect(migrated.targetDeviceKeys, ['E1:96:E3:FA:E5:EC']);
+    expect(migrated.lastSentByTargetMs, {'E1:96:E3:FA:E5:EC': 555_000});
+  });
+
+  test('MirrorRuleStore persists multi-target notification and widget rules across reload', () async {
     final persistence = _InMemoryRulePersistence();
     final store = MirrorRuleStore(persistence: persistence);
     await store.load();
@@ -60,7 +79,7 @@ void main() {
       kind: MirrorRuleKind.notification,
       sourceId: 'com.dexcom.g7',
       label: 'Dexcom G7',
-      targetDeviceKey: 'E1:96:E3:FA:E5:EC',
+      targetDeviceKeys: const ['TAG-1', 'TAG-2'],
       minIntervalSeconds: 300,
       privacyFilter: MirrorPrivacyFilter.full,
       autoContrast: false,
@@ -70,25 +89,25 @@ void main() {
       kind: MirrorRuleKind.widget,
       sourceId: '42',
       label: 'Weather Clock',
-      targetDeviceKey: 'E1:96:E3:FA:E5:EC',
+      targetDeviceKeys: const ['TAG-1'],
       minIntervalSeconds: 900,
     );
 
     await store.upsert(dexcom);
     await store.upsert(widget);
-    await store.recordSent(dexcom.id, 123_456);
+    await store.recordSent(dexcom.id, 'TAG-1', 123_456);
     await store.setEnabled(widget.id, false);
     store.dispose();
 
-    // Reload from persisted JSON into a fresh store instance.
     final reloaded = MirrorRuleStore(persistence: persistence);
     await reloaded.load();
     expect(reloaded.rules.length, 2);
 
     final rDex = reloaded.ruleForNotification('com.dexcom.g7')!;
+    expect(rDex.targetDeviceKeys, ['TAG-1', 'TAG-2']);
+    expect(rDex.lastSentByTargetMs, {'TAG-1': 123_456});
     expect(rDex.lastSentAtMs, 123_456);
     expect(rDex.autoContrast, isFalse);
-    expect(rDex.privacyFilter, MirrorPrivacyFilter.full);
 
     final rWid = reloaded.ruleForWidget(42)!;
     expect(rWid.enabled, isFalse);

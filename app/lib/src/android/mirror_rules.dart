@@ -9,73 +9,93 @@ enum MirrorRuleKind { notification, widget }
 
 /// Persisted auto-mirror rule for either an Android notification package
 /// (e.g., `com.dexcom.g7`) or a bound `AppWidgetHost` widget ID.
+///
+/// Supports one or more [targetDeviceKeys], tracking debounce timestamps per
+/// target so a temporary failure on one tag never delays updates to another.
 @immutable
 class MirrorRule {
-  const MirrorRule({
+  MirrorRule({
     required this.id,
     required this.kind,
     required this.sourceId,
     required this.label,
-    required this.targetDeviceKey,
+    required List<String> targetDeviceKeys,
     this.enabled = true,
     this.minIntervalSeconds = 300,
     this.privacyFilter = MirrorPrivacyFilter.full,
     this.autoContrast = false,
     this.algorithm = 'floyd_steinberg',
-    this.lastSentAtMs,
-  });
+    Map<String, int> lastSentByTargetMs = const {},
+  }) : targetDeviceKeys = List.unmodifiable(
+         targetDeviceKeys.where((k) => k.isNotEmpty).toSet(),
+       ),
+       lastSentByTargetMs = Map.unmodifiable(lastSentByTargetMs);
 
   final String id;
   final MirrorRuleKind kind;
   final String sourceId;
   final String label;
-  final String? targetDeviceKey;
+  final List<String> targetDeviceKeys;
   final bool enabled;
   final int minIntervalSeconds;
   final MirrorPrivacyFilter privacyFilter;
   final bool autoContrast;
   final String algorithm;
-  final int? lastSentAtMs;
+  final Map<String, int> lastSentByTargetMs;
 
   static String notificationId(String packageName) => 'notif:$packageName';
   static String widgetId(int appWidgetId) => 'widget:$appWidgetId';
 
+  /// Latest send timestamp across all targets, if any.
+  int? get lastSentAtMs {
+    if (lastSentByTargetMs.isEmpty) return null;
+    return lastSentByTargetMs.values.reduce((a, b) => a > b ? a : b);
+  }
+
   MirrorRule copyWith({
     String? label,
-    String? targetDeviceKey,
-    bool clearTarget = false,
+    List<String>? targetDeviceKeys,
     bool? enabled,
     int? minIntervalSeconds,
     MirrorPrivacyFilter? privacyFilter,
     bool? autoContrast,
     String? algorithm,
-    int? lastSentAtMs,
-    bool clearLastSent = false,
+    Map<String, int>? lastSentByTargetMs,
   }) {
     return MirrorRule(
       id: id,
       kind: kind,
       sourceId: sourceId,
       label: label ?? this.label,
-      targetDeviceKey: clearTarget
-          ? null
-          : (targetDeviceKey ?? this.targetDeviceKey),
+      targetDeviceKeys: targetDeviceKeys ?? this.targetDeviceKeys,
       enabled: enabled ?? this.enabled,
       minIntervalSeconds: minIntervalSeconds ?? this.minIntervalSeconds,
       privacyFilter: privacyFilter ?? this.privacyFilter,
       autoContrast: autoContrast ?? this.autoContrast,
       algorithm: algorithm ?? this.algorithm,
-      lastSentAtMs: clearLastSent ? null : (lastSentAtMs ?? this.lastSentAtMs),
+      lastSentByTargetMs: lastSentByTargetMs ?? this.lastSentByTargetMs,
     );
   }
 
-  /// Returns `true` iff this rule is enabled, bound to a target device, and its
-  /// minimum debounce interval has elapsed at [nowMs].
-  bool isDue(int nowMs) {
-    if (!enabled || targetDeviceKey == null || targetDeviceKey!.isEmpty) {
-      return false;
-    }
-    final last = lastSentAtMs;
+  /// Returns all configured target keys whose debounce interval has elapsed at [nowMs].
+  List<String> dueTargets(int nowMs) {
+    if (!enabled || targetDeviceKeys.isEmpty) return const [];
+    final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
+    return targetDeviceKeys
+        .where((key) {
+          final last = lastSentByTargetMs[key];
+          return last == null || nowMs - last >= minMs;
+        })
+        .toList(growable: false);
+  }
+
+  /// Returns `true` iff this rule is enabled and at least one target is due.
+  bool isDue(int nowMs) => dueTargets(nowMs).isNotEmpty;
+
+  /// Returns `true` iff [targetKey] is configured on this rule and due at [nowMs].
+  bool isTargetDue(String targetKey, int nowMs) {
+    if (!enabled || !targetDeviceKeys.contains(targetKey)) return false;
+    final last = lastSentByTargetMs[targetKey];
     if (last == null) return true;
     final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
     return nowMs - last >= minMs;
@@ -86,18 +106,46 @@ class MirrorRule {
     'kind': kind.name,
     'sourceId': sourceId,
     'label': label,
-    'targetDeviceKey': targetDeviceKey,
+    'targetDeviceKeys': targetDeviceKeys,
     'enabled': enabled,
     'minIntervalSeconds': minIntervalSeconds,
     'privacyFilter': privacyFilter.name,
     'autoContrast': autoContrast,
     'algorithm': algorithm,
-    'lastSentAtMs': lastSentAtMs,
+    'lastSentByTargetMs': lastSentByTargetMs,
   };
 
   factory MirrorRule.fromJson(Map<String, Object?> json) {
     final kindStr = json['kind'] as String? ?? 'notification';
     final privacyStr = json['privacyFilter'] as String? ?? 'full';
+
+    final targets = <String>[];
+    final rawList = json['targetDeviceKeys'];
+    if (rawList is List<Object?>) {
+      for (final entry in rawList) {
+        if (entry is String && entry.isNotEmpty) {
+          targets.add(entry);
+        }
+      }
+    } else if (json['targetDeviceKey'] is String) {
+      // Backwards-compatible migration from single-target JSON.
+      final single = json['targetDeviceKey'] as String;
+      if (single.isNotEmpty) targets.add(single);
+    }
+
+    final sentMap = <String, int>{};
+    final rawSent = json['lastSentByTargetMs'];
+    if (rawSent is Map<String, Object?>) {
+      for (final entry in rawSent.entries) {
+        if (entry.value is num) {
+          sentMap[entry.key] = (entry.value as num).toInt();
+        }
+      }
+    } else if (json['lastSentAtMs'] is num && targets.isNotEmpty) {
+      final legacyTs = (json['lastSentAtMs'] as num).toInt();
+      sentMap[targets.first] = legacyTs;
+    }
+
     return MirrorRule(
       id: (json['id'] as String?) ?? '',
       kind: kindStr == 'widget'
@@ -105,7 +153,7 @@ class MirrorRule {
           : MirrorRuleKind.notification,
       sourceId: (json['sourceId'] as String?) ?? '',
       label: (json['label'] as String?) ?? 'Rule',
-      targetDeviceKey: json['targetDeviceKey'] as String?,
+      targetDeviceKeys: targets,
       enabled: (json['enabled'] as bool?) ?? true,
       minIntervalSeconds: ((json['minIntervalSeconds'] as num?)?.toInt() ?? 300)
           .clamp(10, 86400),
@@ -115,7 +163,7 @@ class MirrorRule {
       ),
       autoContrast: (json['autoContrast'] as bool?) ?? false,
       algorithm: (json['algorithm'] as String?) ?? 'floyd_steinberg',
-      lastSentAtMs: (json['lastSentAtMs'] as num?)?.toInt(),
+      lastSentByTargetMs: sentMap,
     );
   }
 }
@@ -156,7 +204,8 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
   }
 }
 
-/// Stores and debounces persistent notification and AppWidget auto-mirror rules.
+/// Stores and debounces persistent multi-target notification and AppWidget
+/// auto-mirror rules.
 class MirrorRuleStore extends ChangeNotifier {
   MirrorRuleStore({MirrorRulePersistence? persistence})
     : _persistence = persistence ?? MethodChannelMirrorRulePersistence();
@@ -235,10 +284,12 @@ class MirrorRuleStore extends ChangeNotifier {
     await _persist();
   }
 
-  Future<void> recordSent(String id, int nowMs) async {
+  Future<void> recordSent(String id, String targetKey, int nowMs) async {
     final existing = _rules[id];
     if (existing == null) return;
-    _rules[id] = existing.copyWith(lastSentAtMs: nowMs);
+    final nextMap = Map<String, int>.of(existing.lastSentByTargetMs)
+      ..[targetKey] = nowMs;
+    _rules[id] = existing.copyWith(lastSentByTargetMs: nextMap);
     _safeNotify();
     await _persist();
   }

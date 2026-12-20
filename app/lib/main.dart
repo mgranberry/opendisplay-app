@@ -1196,32 +1196,36 @@ class _StudioShellPageState extends State<StudioShellPage>
       await _mirrorRules.setEnabled(id, false);
       return;
     }
-    final targetKey = _ble.selectedTag?.deviceKey;
-    if (targetKey == null) {
+    final existing = _mirrorRules.ruleForId(id);
+    final seedTargets = existing != null && existing.targetDeviceKeys.isNotEmpty
+        ? existing.targetDeviceKeys
+        : (_ble.selectedTag != null
+              ? [_ble.selectedTag!.deviceKey]
+              : const <String>[]);
+    if (seedTargets.isEmpty) {
       _showSnack('Select a target e-paper tag first');
       return;
     }
-    final existing = _mirrorRules.ruleForId(id);
     final rule = (existing ??
             MirrorRule(
               id: id,
               kind: MirrorRuleKind.notification,
               sourceId: item.packageName,
               label: item.appLabel,
-              targetDeviceKey: targetKey,
+              targetDeviceKeys: seedTargets,
               minIntervalSeconds: 300,
               privacyFilter: _mocks.privacyFilter,
               autoContrast: false,
             ))
         .copyWith(
           label: item.appLabel,
-          targetDeviceKey: targetKey,
+          targetDeviceKeys: seedTargets,
           enabled: true,
           privacyFilter: _mocks.privacyFilter,
         );
     await _mirrorRules.upsert(rule);
     _showSnack(
-      'Auto-updating ${item.appLabel} every ${_formatInterval(rule.minIntervalSeconds)}',
+      'Auto-updating ${item.appLabel} → ${rule.targetDeviceKeys.length} tag(s) every ${_formatInterval(rule.minIntervalSeconds)}',
     );
     unawaited(_runDueAutoMirrorRules());
   }
@@ -1235,28 +1239,110 @@ class _StudioShellPageState extends State<StudioShellPage>
       await _mirrorRules.setEnabled(id, false);
       return;
     }
-    final targetKey = _ble.selectedTag?.deviceKey;
-    if (targetKey == null) {
+    final existing = _mirrorRules.ruleForId(id);
+    final seedTargets = existing != null && existing.targetDeviceKeys.isNotEmpty
+        ? existing.targetDeviceKeys
+        : (_ble.selectedTag != null
+              ? [_ble.selectedTag!.deviceKey]
+              : const <String>[]);
+    if (seedTargets.isEmpty) {
       _showSnack('Select a target e-paper tag first');
       return;
     }
-    final existing = _mirrorRules.ruleForId(id);
     final rule = (existing ??
             MirrorRule(
               id: id,
               kind: MirrorRuleKind.widget,
               sourceId: bound.appWidgetId.toString(),
               label: bound.label,
-              targetDeviceKey: targetKey,
+              targetDeviceKeys: seedTargets,
               minIntervalSeconds: 300,
               autoContrast: false,
             ))
-        .copyWith(label: bound.label, targetDeviceKey: targetKey, enabled: true);
+        .copyWith(
+          label: bound.label,
+          targetDeviceKeys: seedTargets,
+          enabled: true,
+        );
     await _mirrorRules.upsert(rule);
     _showSnack(
-      'Auto-updating ${bound.label} every ${_formatInterval(rule.minIntervalSeconds)}',
+      'Auto-updating ${bound.label} → ${rule.targetDeviceKeys.length} tag(s) every ${_formatInterval(rule.minIntervalSeconds)}',
     );
     unawaited(_runDueAutoMirrorRules());
+  }
+
+  Future<void> _editRuleTargets(MirrorRule rule) async {
+    final available = _ble.visibleTags;
+    final selected = Set<String>.of(rule.targetDeviceKeys);
+    final saved = await showDialog<List<String>>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final knownKeys = {
+              for (final t in available) t.deviceKey,
+              ...selected,
+            }.toList();
+            return AlertDialog(
+              title: Text('Targets for ${rule.label}'),
+              content: knownKeys.isEmpty
+                  ? const Text('No e-paper tags discovered yet.')
+                  : SizedBox(
+                      width: 320,
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final key in knownKeys)
+                            CheckboxListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(
+                                _ble.cachedConfigFor(key)?.friendlyName ??
+                                    available
+                                        .where((t) => t.deviceKey == key)
+                                        .firstOrNull
+                                        ?.localName ??
+                                    key,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                key,
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              value: selected.contains(key),
+                              onChanged: (checked) {
+                                setDialogState(() {
+                                  if (checked == true) {
+                                    selected.add(key);
+                                  } else {
+                                    selected.remove(key);
+                                  }
+                                });
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () =>
+                      Navigator.of(ctx).pop(selected.toList(growable: false)),
+                  child: const Text('Save'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    if (saved == null) return;
+    await _mirrorRules.upsert(
+      rule.copyWith(targetDeviceKeys: saved, enabled: saved.isNotEmpty),
+    );
   }
 
   Future<void> _cycleRuleInterval(MirrorRule rule) async {
@@ -1268,12 +1354,12 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   Future<void> _runDueAutoMirrorRules() async {
     if (_autoMirrorBusy || _ble.isUploading || !mounted) return;
-    final target = _ble.selectedTag;
-    if (target == null) return;
+    final selected = _ble.selectedTag;
+    if (selected == null) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
 
     for (final rule in _mirrorRules.rules) {
-      if (!rule.isDue(nowMs) || rule.targetDeviceKey != target.deviceKey) {
+      if (!rule.isTargetDue(selected.deviceKey, nowMs)) {
         continue;
       }
       _autoMirrorBusy = true;
@@ -1315,7 +1401,7 @@ class _StudioShellPageState extends State<StudioShellPage>
         await _intake.setAutoContrast(rule.autoContrast);
         await _intake.setAlgorithm(rule.algorithm);
         await _intake.loadInMemoryImage(png, id: 'auto-${rule.id}-$nowMs');
-        await _mirrorRules.recordSent(rule.id, nowMs);
+        await _mirrorRules.recordSent(rule.id, selected.deviceKey, nowMs);
         await _sendToSelectedTag(trigger: 'auto_mirror');
         break; // Push at most one due rule per tick.
       } finally {
@@ -1331,60 +1417,83 @@ class _StudioShellPageState extends State<StudioShellPage>
       padding: const EdgeInsets.only(bottom: 12),
       child: StudioCardSection(
         title: 'Saved Auto-Mirror Rules',
-        subtitle: 'Remembered across restarts with debounce intervals',
+        subtitle: 'Remembered across restarts with per-target debounce',
         child: Column(
           children: [
             for (final rule in rules) ...[
-              Row(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(
-                    rule.kind == MirrorRuleKind.notification
-                        ? Icons.notifications_active_outlined
-                        : Icons.widgets_outlined,
-                    size: 18,
-                    color: rule.enabled
-                        ? StudioColors.terracotta
-                        : StudioColors.mutedInk,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          rule.label,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
+                  Row(
+                    children: [
+                      Icon(
+                        rule.kind == MirrorRuleKind.notification
+                            ? Icons.notifications_active_outlined
+                            : Icons.widgets_outlined,
+                        size: 18,
+                        color: rule.enabled
+                            ? StudioColors.terracotta
+                            : StudioColors.mutedInk,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              rule.label,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              '${rule.targetDeviceKeys.length} tag(s) · Every ${_formatInterval(rule.minIntervalSeconds)} · ${_formatLastSent(rule.lastSentAtMs)}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: StudioColors.mutedInk,
+                              ),
+                            ),
+                          ],
                         ),
-                        Text(
-                          'Every ${_formatInterval(rule.minIntervalSeconds)} · ${_formatLastSent(rule.lastSentAtMs)}',
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: StudioColors.mutedInk,
-                          ),
+                      ),
+                      Switch(
+                        value: rule.enabled,
+                        onChanged: (v) =>
+                            unawaited(_mirrorRules.setEnabled(rule.id, v)),
+                      ),
+                      IconButton(
+                        tooltip: 'Delete rule',
+                        icon: const Icon(Icons.close, size: 16),
+                        onPressed: () =>
+                            unawaited(_mirrorRules.remove(rule.id)),
+                      ),
+                    ],
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      ActionChip(
+                        avatar: const Icon(Icons.devices_outlined, size: 14),
+                        label: Text(
+                          'Targets (${rule.targetDeviceKeys.length})',
+                          style: const TextStyle(fontSize: 11),
                         ),
-                      ],
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () => unawaited(_cycleRuleInterval(rule)),
-                    child: Text(_formatInterval(rule.minIntervalSeconds)),
-                  ),
-                  Switch(
-                    value: rule.enabled,
-                    onChanged: (v) =>
-                        unawaited(_mirrorRules.setEnabled(rule.id, v)),
-                  ),
-                  IconButton(
-                    tooltip: 'Delete rule',
-                    icon: const Icon(Icons.close, size: 16),
-                    onPressed: () => unawaited(_mirrorRules.remove(rule.id)),
+                        onPressed: () => unawaited(_editRuleTargets(rule)),
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.schedule, size: 14),
+                        label: Text(
+                          _formatInterval(rule.minIntervalSeconds),
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        onPressed: () => unawaited(_cycleRuleInterval(rule)),
+                      ),
+                    ],
                   ),
                 ],
               ),
-              if (rule != rules.last) const Divider(height: 8),
+              if (rule != rules.last) const Divider(height: 12),
             ],
           ],
         ),
