@@ -22,7 +22,6 @@ pub mod storage;
 pub mod wake_hooks;
 
 use od_proto::direct::DirectRefreshMode;
-#[cfg(any(feature = "bounded-inflate", feature = "zlib-rs"))]
 use od_proto::direct_receiver::DirectInflater;
 #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
 use od_proto::direct_receiver::NoInflater;
@@ -1495,6 +1494,15 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
     pub fn is_upload_active(&self) -> bool {
         self.owner.is_some()
+    }
+
+    /// Borrow the shared inflater for a mutually exclusive protocol phase
+    /// (such as Unified BLE OTA). Returns `None` while a display upload owns it.
+    pub fn inflater_mut(&mut self) -> Option<&mut impl DirectInflater> {
+        if self.owner.is_some() {
+            return None;
+        }
+        Some(&mut self.core.inflater)
     }
 
     pub fn is_upload_compressed(&self) -> bool {
@@ -3169,6 +3177,29 @@ mod tests {
             assert!(end_out.reply_len >= 2);
             assert_eq!(resp[0], wire::RESP_NACK as u8);
         }
+    }
+
+    #[test]
+    fn shared_inflater_is_unavailable_during_active_upload() {
+        let cfg = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+        let mut dev = SharedDevice::<16>::new(cfg).unwrap();
+        let gen = dev.connect().unwrap();
+        assert!(dev.inflater_mut().is_some());
+
+        let start = [0x00, wire::CMD_DIRECT_WRITE_START as u8];
+        let reply = dev.on_request(gen, &start).unwrap();
+        assert!(reply.is_ack());
+        assert!(dev.is_upload_active());
+        assert!(dev.inflater_mut().is_none());
+
+        assert!(dev.abort_upload(gen));
+        assert!(!dev.is_upload_active());
+        assert!(dev.inflater_mut().is_some());
     }
 }
 

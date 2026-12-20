@@ -2,8 +2,9 @@
 //!
 //! Platform crates implement [`OtaSink`] (writing decompressed firmware bytes to
 //! the inactive flash slot and marking it pending on `finish()`). [`OtaReceiver`]
-//! owns the streaming 512 B-window zlib inflater, FIPS 180-4 SHA-256 verifier,
-//! and modulo-256 SACK state machine with zero heap allocation.
+//! owns the FIPS 180-4 SHA-256 verifier and modulo-256 SACK state machine with
+//! zero heap allocation, borrowing the caller's shared [`DirectInflater`] and
+//! flash staging scratch buffer while active.
 
 use od_ota::sha256::{Sha256, SHA256_LEN};
 use od_ota::wire::{
@@ -12,7 +13,6 @@ use od_ota::wire::{
     CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START, OTA_FLAG_ZLIB, OTA_WIRE_VERSION,
 };
 use od_proto::direct_receiver::DirectInflater;
-use od_proto::inflate::BoundedZlibInflater;
 
 /// Default sliding-window size advertised in `OtaReadyReply`.
 pub const OTA_DEFAULT_WINDOW: u8 = 8;
@@ -103,7 +103,6 @@ pub struct OtaReceiver {
     written_len: u32,
     expected_sha256: [u8; SHA256_LEN],
     sha256: Sha256,
-    inflater: BoundedZlibInflater,
     next_seq: u8,
     ack_every: u8,
     unacked: u8,
@@ -125,7 +124,6 @@ impl OtaReceiver {
             written_len: 0,
             expected_sha256: [0u8; SHA256_LEN],
             sha256: Sha256::new(),
-            inflater: BoundedZlibInflater::new(),
             next_seq: 0,
             ack_every: OTA_DEFAULT_ACK_EVERY,
             unacked: 0,
@@ -146,10 +144,12 @@ impl OtaReceiver {
     }
 
     /// Process one OTA GATT command frame (`0x00A0`–`0x00A3`).
-    pub async fn handle_frame<S: OtaSink>(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_frame<S: OtaSink, I: DirectInflater>(
         &mut self,
         frame: &[u8],
         sink: &mut S,
+        inflater: &mut I,
         stage: &mut [u8],
         allow_write: bool,
         reply_buf: &mut [u8],
@@ -207,7 +207,7 @@ impl OtaReceiver {
                     return Self::err_reply(CMD_OTA_START as u8, code, reply_buf);
                 }
                 let compressed = (req.flags & OTA_FLAG_ZLIB) != 0;
-                if compressed && self.inflater.begin(req.total_len).is_err() {
+                if compressed && inflater.begin(req.total_len).is_err() {
                     sink.abort().await;
                     return Self::err_reply(
                         CMD_OTA_START as u8,
@@ -258,12 +258,13 @@ impl OtaReceiver {
                 }
 
                 let write_res = if self.compressed {
-                    self.push_compressed(payload, sink, stage).await
+                    self.push_compressed(payload, sink, inflater, stage).await
                 } else {
                     self.write_decompressed(payload, sink, stage).await
                 };
                 if let Err(code) = write_res {
                     self.active = false;
+                    inflater.reset();
                     sink.abort().await;
                     return Self::err_reply(CMD_OTA_DATA as u8, code, reply_buf);
                 }
@@ -294,14 +295,16 @@ impl OtaReceiver {
                     );
                 }
                 if self.compressed {
-                    if let Err(code) = self.flush_compressed(sink, stage).await {
+                    if let Err(code) = self.flush_compressed(sink, inflater, stage).await {
                         self.active = false;
+                        inflater.reset();
                         sink.abort().await;
                         return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
                     }
                 }
                 if self.written_len != self.total_len {
                     self.active = false;
+                    inflater.reset();
                     sink.abort().await;
                     return Self::err_reply(
                         CMD_OTA_FINISH as u8,
@@ -312,6 +315,7 @@ impl OtaReceiver {
                 let digest = self.sha256.clone().finalize();
                 if digest != self.expected_sha256 {
                     self.active = false;
+                    inflater.reset();
                     sink.abort().await;
                     return Self::err_reply(
                         CMD_OTA_FINISH as u8,
@@ -320,6 +324,7 @@ impl OtaReceiver {
                     );
                 }
                 self.active = false;
+                inflater.reset();
                 if let Err(code) = sink.finish(stage).await {
                     sink.abort().await;
                     return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
@@ -332,6 +337,7 @@ impl OtaReceiver {
 
             OtaCommand::Abort => {
                 self.active = false;
+                inflater.reset();
                 sink.abort().await;
                 match encode_abort_ok(reply_buf) {
                     Ok(n) => OtaAction::Reply(n),
@@ -364,16 +370,16 @@ impl OtaReceiver {
         Ok(())
     }
 
-    async fn push_compressed<S: OtaSink>(
+    async fn push_compressed<S: OtaSink, I: DirectInflater>(
         &mut self,
         mut input: &[u8],
         sink: &mut S,
+        inflater: &mut I,
         stage: &mut [u8],
     ) -> Result<(), OtaErrorCode> {
         let mut out = [0u8; INFLATE_CHUNK_LEN];
         while !input.is_empty() {
-            let res = self
-                .inflater
+            let res = inflater
                 .push_chunk(input, &mut out)
                 .map_err(|_| OtaErrorCode::DecompressError)?;
             if res.produced > 0 {
@@ -388,15 +394,15 @@ impl OtaReceiver {
         Ok(())
     }
 
-    async fn flush_compressed<S: OtaSink>(
+    async fn flush_compressed<S: OtaSink, I: DirectInflater>(
         &mut self,
         sink: &mut S,
+        inflater: &mut I,
         stage: &mut [u8],
     ) -> Result<(), OtaErrorCode> {
         let mut out = [0u8; INFLATE_CHUNK_LEN];
         loop {
-            let produced = self
-                .inflater
+            let produced = inflater
                 .finish_chunk(&mut out)
                 .map_err(|_| OtaErrorCode::DecompressError)?;
             if produced == 0 {
@@ -505,6 +511,7 @@ mod tests {
         let image = [0x5Au8; 300];
         let mut sink = MemOtaSink::new(OtaTarget::Nrf52840);
         let mut rx = OtaReceiver::default();
+        let mut inflater = od_proto::inflate::BoundedZlibInflater::new();
         let mut cmd = [0u8; 128];
         let mut reply = [0u8; 64];
         let mut stage = [0u8; 256];
@@ -516,7 +523,14 @@ mod tests {
             target: OtaTarget::Nrf52840,
         };
         let n = encode_start(&req, &mut cmd).unwrap();
-        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
+        let act = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        ));
         let OtaAction::Reply(rlen) = act else {
             panic!("expected Ready reply, got {act:?}");
         };
@@ -527,7 +541,14 @@ mod tests {
 
         for (seq, chunk) in image.chunks(60).enumerate() {
             let n = encode_data(seq as u8, chunk, &mut cmd).unwrap();
-            let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
+            let act = block_on(rx.handle_frame(
+                &cmd[..n],
+                &mut sink,
+                &mut inflater,
+                &mut stage,
+                true,
+                &mut reply,
+            ));
             if seq == 3 {
                 let OtaAction::Reply(rlen) = act else {
                     panic!("expected SACK on 4th frame");
@@ -545,7 +566,14 @@ mod tests {
         }
 
         let n = encode_finish(&mut cmd).unwrap();
-        let act = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
+        let act = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        ));
         let OtaAction::RebootAfterReply(rlen) = act else {
             panic!("expected RebootAfterReply, got {act:?}");
         };
@@ -559,6 +587,7 @@ mod tests {
         let image = [0xA5u8; 64];
         let mut sink = MemOtaSink::new(OtaTarget::Esp32C3);
         let mut rx = OtaReceiver::default();
+        let mut inflater = od_proto::inflate::BoundedZlibInflater::new();
         let mut cmd = [0u8; 128];
         let mut reply = [0u8; 64];
         let mut stage = [0u8; 256];
@@ -571,9 +600,14 @@ mod tests {
             target: OtaTarget::Esp32C3,
         };
         let n = encode_start(&req, &mut cmd).unwrap();
-        let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, false, &mut reply))
-        else {
+        let OtaAction::Reply(rlen) = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            false,
+            &mut reply,
+        )) else {
             panic!("expected error reply");
         };
         assert_eq!(
@@ -590,9 +624,14 @@ mod tests {
             ..req
         };
         let n = encode_start(&bad_target, &mut cmd).unwrap();
-        let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply))
-        else {
+        let OtaAction::Reply(rlen) = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        )) else {
             panic!("expected error reply");
         };
         assert_eq!(
@@ -611,13 +650,32 @@ mod tests {
             ..req
         };
         let n = encode_start(&bad_req, &mut cmd).unwrap();
-        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
+        let _ = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        ));
         let n = encode_data(0, &image, &mut cmd).unwrap();
-        let _ = block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply));
+        let _ = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        ));
         let n = encode_finish(&mut cmd).unwrap();
-        let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply))
-        else {
+        let OtaAction::Reply(rlen) = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        )) else {
             panic!("expected error reply");
         };
         assert_eq!(
@@ -632,9 +690,14 @@ mod tests {
 
         // Abort command
         let n = encode_abort(&mut cmd).unwrap();
-        let OtaAction::Reply(rlen) =
-            block_on(rx.handle_frame(&cmd[..n], &mut sink, &mut stage, true, &mut reply))
-        else {
+        let OtaAction::Reply(rlen) = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        )) else {
             panic!("expected abort reply");
         };
         assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::AbortOk);

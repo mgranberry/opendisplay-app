@@ -1696,26 +1696,27 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         if od_ota::wire::is_ota_command_frame(bytes) {
                             let mut ota_reply = [0u8; 32];
-                            let action = if client.is_upload_active() {
-                                match od_ota::wire::encode_error_reply(
+                            let action = match client
+                                .handle_ota_frame(
+                                    ota_rx,
+                                    bytes,
+                                    ota_sink,
+                                    &mut config_writer,
+                                    session_scratch,
+                                    persistence.allow_write(),
+                                    &mut ota_reply,
+                                )
+                                .await
+                            {
+                                Some(action) => action,
+                                None => match od_ota::wire::encode_error_reply(
                                     bytes[1],
                                     od_ota::wire::OtaErrorCode::Busy,
                                     &mut ota_reply,
                                 ) {
                                     Ok(n) => OtaAction::Reply(n),
                                     Err(_) => OtaAction::None,
-                                }
-                            } else {
-                                config_writer.reset();
-                                ota_rx
-                                    .handle_frame(
-                                        bytes,
-                                        ota_sink,
-                                        session_scratch,
-                                        persistence.allow_write(),
-                                        &mut ota_reply,
-                                    )
-                                    .await
+                                },
                             };
                             monitor
                                 .record_activity(client.is_upload_active() || ota_rx.is_active());
@@ -2836,6 +2837,34 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
             .borrow_mut()
             .on_request_with_async_sink(self.generation, packet.as_slice(), chunk_buf, sink)
             .await
+    }
+
+    #[allow(clippy::await_holding_refcell_ref, clippy::too_many_arguments)]
+    async fn handle_ota_frame<O: OtaSink>(
+        &self,
+        ota_rx: &mut OtaReceiver,
+        frame: &[u8],
+        ota_sink: &mut O,
+        config_writer: &mut ConfigWriteReassembler,
+        session_scratch: &mut [u8],
+        allow_write: bool,
+        ota_reply: &mut [u8],
+    ) -> Option<OtaAction> {
+        let mut dev = self.device.borrow_mut();
+        let inflater = dev.inflater_mut()?;
+        config_writer.reset();
+        Some(
+            ota_rx
+                .handle_frame(
+                    frame,
+                    ota_sink,
+                    inflater,
+                    session_scratch,
+                    allow_write,
+                    ota_reply,
+                )
+                .await,
+        )
     }
 
     fn abort_upload(&self) -> bool {
