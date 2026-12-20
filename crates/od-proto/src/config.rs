@@ -89,6 +89,8 @@ pub enum ConfigError {
     AwaitingResponse,
     Failed,
     InvalidPacketOrder,
+    TooManyPackets,
+    MissingRequiredPacket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,59 +153,109 @@ pub fn encode_config(packets: &[u8], output: &mut [u8]) -> Result<usize, ConfigE
     Ok(total_len)
 }
 
-/// Parse packet boundaries and validate bodies for every known generated TLV.
-/// Unknown extended and burned packet IDs remain opaque, matching CONFIG_READ.
+/// Bounded per-ID instance counter driven by generated [`tlv::PACKET_MULTIPLICITY`].
+/// Unknown extended and burned packet IDs are left opaque and untracked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PacketMultiplicityTracker {
+    counts: [u8; tlv::KNOWN_PACKET_COUNT],
+}
+
+impl PacketMultiplicityTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            counts: [0; tlv::KNOWN_PACKET_COUNT],
+        }
+    }
+
+    /// Preflight check that recording `id` will neither overflow nor exceed its generated limit.
+    pub(crate) fn can_record(&self, id: u8) -> Result<(), ConfigError> {
+        let Some(index) = tlv::packet_multiplicity_index(id) else {
+            return Ok(());
+        };
+        let limit = tlv::PACKET_MULTIPLICITY[index].max_instances;
+        let next = self.counts[index]
+            .checked_add(1)
+            .ok_or(ConfigError::TooManyPackets)?;
+        if next > limit {
+            return Err(ConfigError::TooManyPackets);
+        }
+        Ok(())
+    }
+
+    /// Record one occurrence of `id`, enforcing its generated maximum instance limit.
+    pub(crate) fn record(&mut self, id: u8) -> Result<(), ConfigError> {
+        let Some(index) = tlv::packet_multiplicity_index(id) else {
+            return Ok(());
+        };
+        let limit = tlv::PACKET_MULTIPLICITY[index].max_instances;
+        let next = self.counts[index]
+            .checked_add(1)
+            .ok_or(ConfigError::TooManyPackets)?;
+        if next > limit {
+            return Err(ConfigError::TooManyPackets);
+        }
+        self.counts[index] = next;
+        Ok(())
+    }
+
+    /// Verify every `@required` packet type appeared at least once.
+    pub(crate) fn check_required(&self) -> Result<(), ConfigError> {
+        let mut i = 0;
+        while i < tlv::KNOWN_PACKET_COUNT {
+            if tlv::PACKET_MULTIPLICITY[i].required && self.counts[i] == 0 {
+                return Err(ConfigError::MissingRequiredPacket);
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn count_of(&self, id: u8) -> u8 {
+        match tlv::packet_multiplicity_index(id) {
+            Some(index) => self.counts[index],
+            None => 0,
+        }
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn set_count_for_proof(&mut self, index: usize, count: u8) {
+        self.counts[index] = count;
+    }
+}
+
+/// Parse packet boundaries, enforce generated per-ID multiplicity limits, and validate
+/// bodies for every known generated TLV. Unknown extended and burned packet IDs remain
+/// opaque, matching CONFIG_READ. Required-record policy is checked separately via
+/// [`validate_required_packets`] so partial/legacy callers stay unblocked.
 pub fn validate_config_packets(bytes: &[u8]) -> Result<(), ConfigError> {
-    validate_config_packets_inner(bytes, false)
+    validate_config_packets_inner(bytes, false).map(|_| ())
+}
+
+/// Perform full [`validate_config_packets`] checks and additionally require every
+/// `@required` packet type (`SystemConfig`, `ManufacturerData`, `PowerOption`) to be present.
+pub fn validate_required_packets(bytes: &[u8]) -> Result<(), ConfigError> {
+    let tracker = validate_config_packets_inner(bytes, false)?;
+    tracker.check_required()
 }
 
 fn validate_config_packets_inner(
     bytes: &[u8],
     enforce_extended_last: bool,
-) -> Result<(), ConfigError> {
+) -> Result<PacketMultiplicityTracker, ConfigError> {
     let mut reader = PacketReader::new(bytes);
     let mut extended_packet_seen = false;
+    let mut tracker = PacketMultiplicityTracker::new();
     while let Some(packet) = reader.next_packet()? {
         let is_extended = packet.id >= LENGTH_PREFIXED_PACKET_ID;
         if enforce_extended_last && extended_packet_seen && !is_extended {
             return Err(ConfigError::InvalidPacketOrder);
         }
         extended_packet_seen |= is_extended;
-        // Fixed packets validate through their borrowed view, so large bodies
-        // such as DataExtended and WifiConfig are never copied onto the stack.
-        macro_rules! decode_known_fixed {
-            ($($kind:ident),* $(,)?) => {
-                match packet.id {
-                    $(tlv::$kind::<()>::ID => { tlv::$kind::decode_ref(packet.body)?; })*
-                    tlv::DisplayMode::ID => { tlv::DisplayMode::decode(packet.body)?; }
-                    tlv::DisplayLut::ID => { tlv::DisplayLut::decode(packet.body)?; }
-                    tlv::DisplayCalibration::ID => { tlv::DisplayCalibration::decode(packet.body)?; }
-                    tlv::DisplayPanel::ID => { tlv::DisplayPanel::decode(packet.body)?; }
-                    tlv::ActionTable::ID => { tlv::ActionTable::decode(packet.body)?; }
-                    _ => {}
-                }
-            };
-        }
-        decode_known_fixed!(
-            SystemConfig,
-            ManufacturerData,
-            PowerOption,
-            DisplayConfig,
-            LedConfig,
-            SensorData,
-            DataBus,
-            BinaryInputs,
-            WifiConfig,
-            SecurityConfig,
-            TouchController,
-            PassiveBuzzer,
-            NfcConfig,
-            FlashConfig,
-            DataExtended,
-            FindMyConfig,
-        );
+        tracker.record(packet.id)?;
+        tlv::validate_known_packet_body(packet.id, packet.body)?;
     }
-    Ok(())
+    Ok(tracker)
 }
 
 /// One host-to-device frame in a Flex configuration write.
@@ -888,6 +940,7 @@ pub struct FlexBuilder<'a> {
     next_seq: u16,
     extended_seen: bool,
     running_crc: u16,
+    multiplicity: PacketMultiplicityTracker,
 }
 
 impl<'a> FlexBuilder<'a> {
@@ -901,17 +954,20 @@ impl<'a> FlexBuilder<'a> {
             next_seq: 0,
             extended_seen: false,
             running_crc: outer_crc_prefix(CONFIG_FORMAT_VERSION),
+            multiplicity: PacketMultiplicityTracker::new(),
         })
     }
 
     /// Appends `record` and returns its sequence number. Legacy records must
-    /// precede length-prefixed ones.
+    /// precede length-prefixed ones, and generated per-ID multiplicity limits
+    /// are checked before mutating builder state or output storage.
     pub fn push<R: TlvEncode<u8>>(&mut self, record: &R) -> Result<u8, ConfigError> {
         let seq = u8::try_from(self.next_seq).map_err(|_| ConfigError::TooLarge)?;
         let is_extended = R::ID >= LENGTH_PREFIXED_PACKET_ID;
         if self.extended_seen && !is_extended {
             return Err(ConfigError::InvalidPacketOrder);
         }
+        self.multiplicity.can_record(R::ID)?;
         let needed = header_len(R::ID)
             .checked_add(record.encoded_len())
             .ok_or(ConfigError::TooLarge)?;
@@ -933,6 +989,7 @@ impl<'a> FlexBuilder<'a> {
             .get_mut(self.cursor..end)
             .ok_or(ConfigError::BufferTooShort)?;
         let written = FlexFraming::write_record(slot, seq, record)?;
+        self.multiplicity.record(R::ID)?;
         self.running_crc = crc16_extend(self.running_crc, &slot[..written]);
         self.cursor += written;
         self.next_seq += 1;

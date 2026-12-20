@@ -178,11 +178,13 @@ fn new_config_requires_extended_records_last_but_reads_keep_legacy_compatibility
     use od_proto::config::{encode_config, ConfigError, ConfigWriter};
     let mut system_body = [0; SystemConfig::<()>::HEAD_LEN];
     SystemConfig::zeroed().encode(&mut system_body).unwrap();
+    let mut power_body = [0; PowerOption::<()>::HEAD_LEN];
+    PowerOption::zeroed().encode(&mut power_body).unwrap();
     let mut packets = std::vec![0, SystemConfig::<()>::ID];
     packets.extend_from_slice(&system_body);
     packets.extend_from_slice(&[0, 0x80, 0, 0]);
-    packets.extend_from_slice(&[0, SystemConfig::<()>::ID]);
-    packets.extend_from_slice(&system_body);
+    packets.extend_from_slice(&[0, PowerOption::<()>::ID]);
+    packets.extend_from_slice(&power_body);
     let mut output = std::vec![0; 128];
     assert_eq!(
         encode_config(&packets, &mut output),
@@ -643,4 +645,292 @@ fn pipe_start_nack_claim_mode_roundtrips() {
     assert_eq!(decoded, PipeStartNack::ClaimMode);
     assert_eq!(decoded.to_wire(), 0xFD);
     assert_eq!(decoded.disposition(), PipeDisposition::Terminal);
+}
+
+fn wrap_envelope_raw(packets: &[u8]) -> std::vec::Vec<u8> {
+    let total_len = 3 + packets.len() + 2;
+    let mut frame = std::vec![0u8; total_len];
+    frame[..2].copy_from_slice(&(total_len as u16).to_le_bytes());
+    frame[2] = 1;
+    frame[3..3 + packets.len()].copy_from_slice(packets);
+    let crc = config_crc(&frame[..total_len - 2]).unwrap();
+    frame[total_len - 2..].copy_from_slice(&crc.to_le_bytes());
+    frame
+}
+
+fn reassemble_config_via_reader(
+    config: &[u8],
+) -> Result<std::vec::Vec<u8>, od_proto::config_read::ReadError> {
+    use od_proto::config_read::{ChunkSlot, ConfigReader, ReadProgress};
+    let chunk_count = 1 + config.len().saturating_sub(94).div_ceil(96);
+    let mut staging = std::vec![0u8; config.len()];
+    let mut slots = std::vec![ChunkSlot::default(); chunk_count];
+    let mut reader = ConfigReader::new(&mut staging, &mut slots);
+    for index in (0..chunk_count).rev() {
+        let start = if index == 0 { 0 } else { 94 + (index - 1) * 96 };
+        let cap = if index == 0 { 94 } else { 96 };
+        let end = config.len().min(start + cap);
+        let mut frame = std::vec::Vec::with_capacity(6 + end - start);
+        frame.extend_from_slice(&[0x00, 0x40]);
+        frame.extend_from_slice(&(index as u16).to_le_bytes());
+        if index == 0 {
+            frame.extend_from_slice(&(config.len() as u16).to_le_bytes());
+        }
+        frame.extend_from_slice(&config[start..end]);
+        let progress = reader.push(&frame)?;
+        if index == 0 {
+            assert_eq!(progress, ReadProgress::Complete);
+        } else {
+            assert_eq!(progress, ReadProgress::Pending);
+        }
+    }
+    Ok(reader.completed().unwrap().to_vec())
+}
+
+#[test]
+fn fixed_size_repeatable_packets_enforce_generated_maximum_and_preserve_order() {
+    use od_proto::config::{validate_config_packets, ConfigWriter};
+    use od_proto::config_read::ReadError;
+    use od_proto::generated::tlv_schema::NfcConfig;
+
+    assert_eq!(DisplayConfig::<()>::MAX_INSTANCES, 4);
+    assert_eq!(NfcConfig::<()>::MAX_INSTANCES, 2);
+
+    // Build exactly MAX_INSTANCES (4) distinct DisplayConfig records via FlexBuilder.
+    let mut storage = [0xa5u8; 512];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    for i in 0..DisplayConfig::<()>::MAX_INSTANCES {
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_instance_number(i);
+        disp.set_pixel_width(200 + u16::from(i) * 100);
+        disp.set_pixel_height(300);
+        assert_eq!(builder.push(&disp), Ok(i));
+    }
+    // 5th DisplayConfig must be rejected in preflight without mutating CRC or trailing bytes.
+    let crc_before = builder.running_crc();
+    assert_eq!(
+        builder.push(&DisplayConfig::zeroed()),
+        Err(ConfigError::TooManyPackets)
+    );
+    assert_eq!(builder.running_crc(), crc_before);
+
+    let frame = builder.finish().unwrap().to_vec();
+    let envelope = FlexEnvelope::parse_validated(&frame).unwrap();
+    let widths: std::vec::Vec<u16> = envelope
+        .tlvs()
+        .iter_of::<DisplayConfigRef<'_>>()
+        .map(|r| r.unwrap().1.pixel_width())
+        .collect();
+    assert_eq!(widths, std::vec![200, 300, 400, 500]);
+    assert_eq!(reassemble_config_via_reader(&frame).unwrap(), frame);
+
+    // Raw packet slice with 5 DisplayConfig records must be rejected everywhere.
+    let mut over_packets = envelope.tlvs().packets().to_vec();
+    over_packets.extend_from_slice(&[4, DisplayConfig::<()>::ID]);
+    over_packets.extend_from_slice(DisplayConfig::zeroed().as_bytes());
+    assert_eq!(
+        validate_config_packets(&over_packets),
+        Err(ConfigError::TooManyPackets)
+    );
+    let mut enc = [0u8; 512];
+    assert_eq!(
+        encode_config(&over_packets, &mut enc),
+        Err(ConfigError::TooManyPackets)
+    );
+    let over_frame = wrap_envelope_raw(&over_packets);
+    assert_eq!(
+        FlexEnvelope::parse_validated(&over_frame),
+        Err(ConfigError::TooManyPackets)
+    );
+    assert_eq!(
+        ConfigWriter::new(&over_frame).err(),
+        Some(ConfigError::TooManyPackets)
+    );
+    assert_eq!(
+        reassemble_config_via_reader(&over_frame),
+        Err(ReadError::Config(ConfigError::TooManyPackets))
+    );
+
+    // Also check a 2-instance repeatable fixed packet (NfcConfig 0x2A).
+    let mut nfc_storage = [0u8; 256];
+    let mut nfc_builder = FlexBuilder::new(&mut nfc_storage).unwrap();
+    assert_eq!(nfc_builder.push(&NfcConfig::zeroed()), Ok(0));
+    assert_eq!(nfc_builder.push(&NfcConfig::zeroed()), Ok(1));
+    assert_eq!(
+        nfc_builder.push(&NfcConfig::zeroed()),
+        Err(ConfigError::TooManyPackets)
+    );
+    assert!(FlexEnvelope::parse_validated(nfc_builder.finish().unwrap()).is_ok());
+}
+
+#[test]
+fn length_prefixed_repeatable_packets_enforce_generated_maximum_and_preserve_order() {
+    use od_proto::config::validate_config_packets;
+    use od_proto::config_read::ReadError;
+    use od_proto::generated::tlv_schema::DisplayPanel;
+
+    assert_eq!(DisplayLut::MAX_INSTANCES, 8);
+    assert_eq!(DisplayPanel::MAX_INSTANCES, 4);
+
+    // Exactly MAX_INSTANCES (8) DisplayLut (0xAF) records with distinct payloads.
+    let mut storage = [0u8; 512];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    for i in 0..DisplayLut::MAX_INSTANCES {
+        let payload = [i, i.wrapping_add(1)];
+        let lut = DisplayLutWrite {
+            instance_number: i,
+            lut_slot: i & 0x07,
+            lut_bytes: &payload,
+        };
+        assert_eq!(builder.push(&lut), Ok(i));
+    }
+    // 9th DisplayLut rejected cleanly without mutating CRC.
+    let crc_before = builder.running_crc();
+    let extra = DisplayLutWrite {
+        instance_number: 8,
+        lut_slot: 0,
+        lut_bytes: &[0x99],
+    };
+    assert_eq!(builder.push(&extra), Err(ConfigError::TooManyPackets));
+    assert_eq!(builder.running_crc(), crc_before);
+
+    let frame = builder.finish().unwrap().to_vec();
+    let envelope = FlexEnvelope::parse_validated(&frame).unwrap();
+    let instances: std::vec::Vec<u8> = envelope
+        .tlvs()
+        .iter_of::<DisplayLut<'_>>()
+        .map(|r| r.unwrap().1.instance_number())
+        .collect();
+    assert_eq!(instances, std::vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(reassemble_config_via_reader(&frame).unwrap(), frame);
+
+    // 9th raw DisplayLut rejected by validate_config_packets, FlexEnvelope, and ConfigReader.
+    let mut over_packets = envelope.tlvs().packets().to_vec();
+    let mut extra_body = [0u8; 5];
+    let n = extra.encode_tlv(&mut extra_body).unwrap();
+    over_packets.extend_from_slice(&[8, DisplayLut::ID]);
+    over_packets.extend_from_slice(&(n as u16).to_le_bytes());
+    over_packets.extend_from_slice(&extra_body[..n]);
+    assert_eq!(
+        validate_config_packets(&over_packets),
+        Err(ConfigError::TooManyPackets)
+    );
+    let over_frame = wrap_envelope_raw(&over_packets);
+    assert_eq!(
+        FlexEnvelope::parse_validated(&over_frame),
+        Err(ConfigError::TooManyPackets)
+    );
+    assert_eq!(
+        reassemble_config_via_reader(&over_frame),
+        Err(ReadError::Config(ConfigError::TooManyPackets))
+    );
+}
+
+#[test]
+fn duplicate_singletons_rejected_while_unknown_extended_and_repeated_records_roundtrip() {
+    use od_proto::config::{validate_config_packets, validate_required_packets};
+    use od_proto::generated::tlv_schema::{ActionTable, WifiConfig};
+
+    const {
+        assert!(SystemConfig::<()>::MAX_INSTANCES == 1);
+        assert!(SystemConfig::<()>::REQUIRED);
+        assert!(WifiConfig::<()>::MAX_INSTANCES == 1);
+        assert!(!WifiConfig::<()>::REQUIRED);
+        assert!(ActionTable::MAX_INSTANCES == 1);
+    }
+
+    // Duplicate fixed singleton (SystemConfig) rejected in FlexBuilder without touching trailing bytes.
+    let mut storage = [0xa5u8; 128];
+    {
+        let mut builder = FlexBuilder::new(&mut storage).unwrap();
+        assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
+        let crc_before = builder.running_crc();
+        assert_eq!(
+            builder.push(&SystemConfig::zeroed()),
+            Err(ConfigError::TooManyPackets)
+        );
+        assert_eq!(builder.running_crc(), crc_before);
+    }
+    // Only the first record (3 outer header + 2 legacy header + 22 body = 27 bytes) was written.
+    assert!(storage[27..].iter().all(|&b| b == 0xa5));
+
+    // Duplicate optional fixed singleton (WifiConfig) rejected.
+    let mut wifi_packets = std::vec::Vec::new();
+    for seq in 0..2u8 {
+        wifi_packets.extend_from_slice(&[seq, WifiConfig::<()>::ID]);
+        wifi_packets.extend_from_slice(WifiConfig::zeroed().as_bytes());
+    }
+    assert_eq!(
+        validate_config_packets(&wifi_packets),
+        Err(ConfigError::TooManyPackets)
+    );
+
+    // Duplicate length-prefixed singleton (ActionTable 0xB2) rejected.
+    let dup_action = [0u8, ActionTable::ID, 0, 0, 1, ActionTable::ID, 0, 0];
+    assert_eq!(
+        validate_config_packets(&dup_action),
+        Err(ConfigError::TooManyPackets)
+    );
+
+    // Mixed known repeated records + multiple opaque unknown extended records preserve exact byte order.
+    let mut mixed = std::vec::Vec::new();
+    mixed.extend_from_slice(&[0, SystemConfig::<()>::ID]);
+    mixed.extend_from_slice(SystemConfig::zeroed().as_bytes());
+    mixed.extend_from_slice(&[1, ManufacturerData::<()>::ID]);
+    mixed.extend_from_slice(ManufacturerData::zeroed().as_bytes());
+    mixed.extend_from_slice(&[2, PowerOption::<()>::ID]);
+    mixed.extend_from_slice(PowerOption::zeroed().as_bytes());
+    for (seq, w) in [(3u8, 400u16), (4u8, 800u16)] {
+        let mut d = DisplayConfig::zeroed();
+        d.set_pixel_width(w);
+        mixed.extend_from_slice(&[seq, DisplayConfig::<()>::ID]);
+        mixed.extend_from_slice(d.as_bytes());
+    }
+    // Two unknown extended packets (0x80 and 0xF1) interleaved with two DisplayLut packets.
+    mixed.extend_from_slice(&[5, 0x80, 3, 0, 0xAA, 0xBB, 0xCC]);
+    let mut lut_body = [0u8; 5];
+    let n0 = (DisplayLutWrite {
+        instance_number: 0,
+        lut_slot: 1,
+        lut_bytes: &[0x11],
+    })
+    .encode_tlv(&mut lut_body)
+    .unwrap();
+    mixed.extend_from_slice(&[6, DisplayLut::ID]);
+    mixed.extend_from_slice(&(n0 as u16).to_le_bytes());
+    mixed.extend_from_slice(&lut_body[..n0]);
+    mixed.extend_from_slice(&[7, 0x80, 2, 0, 0xDD, 0xEE]);
+    mixed.extend_from_slice(&[8, 0xF1, 1, 0, 0x42]);
+    let n1 = (DisplayLutWrite {
+        instance_number: 1,
+        lut_slot: 2,
+        lut_bytes: &[0x22],
+    })
+    .encode_tlv(&mut lut_body)
+    .unwrap();
+    mixed.extend_from_slice(&[9, DisplayLut::ID]);
+    mixed.extend_from_slice(&(n1 as u16).to_le_bytes());
+    mixed.extend_from_slice(&lut_body[..n1]);
+
+    assert_eq!(validate_config_packets(&mixed), Ok(()));
+    assert_eq!(validate_required_packets(&mixed), Ok(()));
+    let mut encoded = std::vec![0u8; mixed.len() + 5];
+    let len = encode_config(&mixed, &mut encoded).unwrap();
+    let reassembled = reassemble_config_via_reader(&encoded[..len]).unwrap();
+    assert_eq!(reassembled, &encoded[..len]);
+    let env = FlexEnvelope::parse_validated(&reassembled).unwrap();
+    assert_eq!(env.tlvs().packets(), mixed.as_slice());
+
+    // Required-record policy is distinct from structural cardinality validation:
+    // omitting PowerOption passes validate_config_packets, fails validate_required_packets.
+    let mut partial = std::vec::Vec::new();
+    partial.extend_from_slice(&[0, SystemConfig::<()>::ID]);
+    partial.extend_from_slice(SystemConfig::zeroed().as_bytes());
+    partial.extend_from_slice(&[1, ManufacturerData::<()>::ID]);
+    partial.extend_from_slice(ManufacturerData::zeroed().as_bytes());
+    assert_eq!(validate_config_packets(&partial), Ok(()));
+    assert_eq!(
+        validate_required_packets(&partial),
+        Err(ConfigError::MissingRequiredPacket)
+    );
 }

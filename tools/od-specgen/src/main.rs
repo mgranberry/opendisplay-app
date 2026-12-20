@@ -57,6 +57,7 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let structs_enums = structs_constants.enums;
+    let structs_packets = structs_constants.packets;
     let digest = Sha256::digest(&bytes);
     let hash = digest
         .chunks(16)
@@ -110,7 +111,7 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     let quint_path = root.join(required_path(&paths, "quint_constants_output")?);
     let tlv_path = root.join(required_path(&paths, "tlv_schema_output")?);
     let schema_input = root.join(required_path(&paths, "tlv_schema_input")?);
-    let tlv = tlv::generate(&fs::read_to_string(schema_input)?)?;
+    let tlv = tlv::generate(&fs::read_to_string(schema_input)?, &structs_packets)?;
     let drive_presets_path = root.join(required_path(&paths, "drive_presets_output")?);
     let drive_presets_input = root.join(required_path(&paths, "drive_presets_input")?);
     let drive_presets = drive_presets::generate(&fs::read_to_string(drive_presets_input)?)?;

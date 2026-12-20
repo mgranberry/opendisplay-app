@@ -341,8 +341,33 @@ mod tests {
         Some(out)
     }
 
+    fn pick_allowed_fixed_id(
+        rng: &mut Rng,
+        ids: &[u8],
+        counts: &mut [u8; od_proto::generated::tlv_schema::KNOWN_PACKET_COUNT],
+    ) -> Option<u8> {
+        use od_proto::generated::tlv_schema::{packet_multiplicity_index, PACKET_MULTIPLICITY};
+        let available: Vec<u8> = ids
+            .iter()
+            .copied()
+            .filter(|&id| match packet_multiplicity_index(id) {
+                Some(idx) => counts[idx] < PACKET_MULTIPLICITY[idx].max_instances,
+                None => true,
+            })
+            .collect();
+        if available.is_empty() {
+            return None;
+        }
+        let id = available[rng.below(available.len())];
+        if let Some(idx) = packet_multiplicity_index(id) {
+            counts[idx] += 1;
+        }
+        Some(id)
+    }
+
     fn random_config(rng: &mut Rng) -> Option<Vec<u8>> {
         let ids = fixed_packet_ids();
+        let mut counts = [0u8; od_proto::generated::tlv_schema::KNOWN_PACKET_COUNT];
         let mut entries = Vec::new();
         for _ in 0..1 + rng.below(8) {
             if rng.below(4) == 0 {
@@ -350,8 +375,7 @@ mod tests {
                 let id = 0xb3 + rng.byte() % 0x4c;
                 let len = rng.below(48);
                 entries.push((id, rng.bytes(len)));
-            } else {
-                let id = ids[rng.below(ids.len())];
+            } else if let Some(id) = pick_allowed_fixed_id(rng, &ids, &mut counts) {
                 entries.push((id, random_fixed_body(rng, id)));
             }
         }
@@ -545,8 +569,11 @@ mod tests {
     fn random_doc<'a>(rng: &mut Rng, ids: &[u8]) -> (String, Chosen<'a>) {
         let mut packets = Vec::new();
         let mut chosen: Chosen = Vec::new();
+        let mut counts = [0u8; od_proto::generated::tlv_schema::KNOWN_PACKET_COUNT];
         for _ in 0..1 + rng.below(6) {
-            let id = ids[rng.below(ids.len())];
+            let Some(id) = pick_allowed_fixed_id(rng, ids, &mut counts) else {
+                break;
+            };
             let mut fields = Map::new();
             let mut picked = Vec::new();
             for f in fields_of(id) {

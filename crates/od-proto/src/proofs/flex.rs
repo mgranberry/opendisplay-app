@@ -1,6 +1,6 @@
 use crate::config::{
-    ConfigError, DisplayLutWrite, FlexBuilder, FlexEnvelope, FlexFraming, TlvEncode, TlvFraming,
-    TlvView,
+    ConfigError, DisplayLutWrite, FlexBuilder, FlexEnvelope, FlexFraming,
+    PacketMultiplicityTracker, TlvEncode, TlvFraming, TlvView,
 };
 use crate::generated::tlv_schema::*;
 
@@ -254,4 +254,71 @@ fn proof_flex_builder_rejects_each_length_overflow_before_encoding() {
     kani::cover!(overflow_stage == 0);
     kani::cover!(overflow_stage == 1);
     kani::cover!(overflow_stage == 2);
+}
+
+/// Prove that the generated `PACKET_MULTIPLICITY` table is bijective with
+/// `packet_multiplicity_index`, every generated limit is in `1..=32`, and
+/// `PacketMultiplicityTracker` never overflows or exceeds any configured bound
+/// while leaving unknown/burned IDs opaque.
+#[kani::proof]
+fn proof_packet_multiplicity_tracker_bounds_and_no_overflow() {
+    let table_index: usize = kani::any();
+    kani::assume(table_index < KNOWN_PACKET_COUNT);
+    let entry = PACKET_MULTIPLICITY[table_index];
+    assert_eq!(packet_multiplicity_index(entry.id), Some(table_index));
+    assert!(entry.max_instances >= 1 && entry.max_instances <= 32);
+
+    let id: u8 = kani::any();
+    let initial_count: u8 = kani::any();
+    let mut tracker = PacketMultiplicityTracker::new();
+    if let Some(idx) = packet_multiplicity_index(id) {
+        let limit = PACKET_MULTIPLICITY[idx].max_instances;
+        tracker.set_count_for_proof(idx, initial_count);
+        let preflight = tracker.can_record(id);
+        let result = tracker.record(id);
+        assert_eq!(preflight, result);
+        if initial_count < limit {
+            assert_eq!(result, Ok(()));
+            assert_eq!(tracker.count_of(id), initial_count + 1);
+            assert!(tracker.count_of(id) <= limit);
+        } else {
+            assert_eq!(result, Err(ConfigError::TooManyPackets));
+            assert_eq!(tracker.count_of(id), initial_count);
+        }
+        kani::cover!(limit == 1 && initial_count == 0);
+        kani::cover!(limit == 1 && initial_count == 1);
+        kani::cover!(limit > 1 && initial_count == limit - 1);
+        kani::cover!(limit > 1 && initial_count == limit);
+        kani::cover!(initial_count == u8::MAX);
+    } else {
+        assert_eq!(tracker.can_record(id), Ok(()));
+        assert_eq!(tracker.record(id), Ok(()));
+        assert_eq!(tracker.count_of(id), 0);
+        kani::cover!(id >= FIRST_EXTENDED_ID);
+        kani::cover!(id < FIRST_EXTENDED_ID);
+    }
+}
+
+/// Prove that rejecting a duplicate singleton in `FlexBuilder::push` leaves
+/// `running_crc` and unwritten output storage untouched.
+#[kani::proof]
+#[kani::unwind(52)]
+fn proof_flex_builder_multiplicity_rejection_leaves_output_unchanged() {
+    const STORAGE_LEN: usize = 64;
+    const FIRST_RECORD_END: usize = OUTER_HEADER_LEN + LEGACY_HEADER_LEN + SYSTEM_CONFIG_BODY_LEN;
+    let mut storage = [0xa5; STORAGE_LEN];
+    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
+    let crc_before = builder.running_crc();
+    assert_eq!(
+        builder.push(&SystemConfig::zeroed()),
+        Err(ConfigError::TooManyPackets)
+    );
+    assert_eq!(builder.running_crc(), crc_before);
+    let frame = builder.finish().unwrap();
+    assert_eq!(frame.len(), FIRST_RECORD_END + OUTER_CRC_LEN);
+    assert!(FlexEnvelope::parse_validated(frame).is_ok());
+    let witness: usize = kani::any();
+    kani::assume(witness >= FIRST_RECORD_END + OUTER_CRC_LEN && witness < STORAGE_LEN);
+    assert_eq!(storage[witness], 0xa5);
 }

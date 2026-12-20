@@ -15,6 +15,8 @@ pub type SystemConfigMut<'a> = SystemConfig<&'a mut [u8; 22]>;
 impl<B> SystemConfig<B> {
     pub const ID: u8 = 0x01;
     pub const HEAD_LEN: usize = 22;
+    pub const REQUIRED: bool = true;
+    pub const MAX_INSTANCES: u8 = 1;
     pub(crate) const IC_TYPE_OFFSET: usize = 0;
     pub(crate) const COMMUNICATION_MODES_OFFSET: usize = 2;
     pub(crate) const COMMUNICATION_MODES_MASK: u8 = 0x07;
@@ -187,6 +189,8 @@ pub type ManufacturerDataMut<'a> = ManufacturerData<&'a mut [u8; 22]>;
 impl<B> ManufacturerData<B> {
     pub const ID: u8 = 0x02;
     pub const HEAD_LEN: usize = 22;
+    pub const REQUIRED: bool = true;
+    pub const MAX_INSTANCES: u8 = 1;
     pub(crate) const MANUFACTURER_ID_OFFSET: usize = 0;
     pub(crate) const BOARD_TYPE_OFFSET: usize = 2;
     pub(crate) const BOARD_REVISION_OFFSET: usize = 3;
@@ -380,6 +384,8 @@ pub type PowerOptionMut<'a> = PowerOption<&'a mut [u8; 30]>;
 impl<B> PowerOption<B> {
     pub const ID: u8 = 0x04;
     pub const HEAD_LEN: usize = 30;
+    pub const REQUIRED: bool = true;
+    pub const MAX_INSTANCES: u8 = 1;
     pub(crate) const POWER_MODE_OFFSET: usize = 0;
     pub(crate) const BATTERY_CAPACITY_MAH_OFFSET: usize = 1;
     pub(crate) const SLEEP_TIMEOUT_MS_OFFSET: usize = 4;
@@ -666,6 +672,8 @@ pub type DisplayConfigMut<'a> = DisplayConfig<&'a mut [u8; 46]>;
 impl<B> DisplayConfig<B> {
     pub const ID: u8 = 0x20;
     pub const HEAD_LEN: usize = 46;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const DISPLAY_TECHNOLOGY_OFFSET: usize = 1;
     pub(crate) const PANEL_IC_TYPE_OFFSET: usize = 2;
@@ -1071,6 +1079,8 @@ pub type LedConfigMut<'a> = LedConfig<&'a mut [u8; 22]>;
 impl<B> LedConfig<B> {
     pub const ID: u8 = 0x21;
     pub const HEAD_LEN: usize = 22;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const LED_TYPE_OFFSET: usize = 1;
     pub(crate) const LED_1_R_OFFSET: usize = 2;
@@ -1251,6 +1261,8 @@ pub type SensorDataMut<'a> = SensorData<&'a mut [u8; 30]>;
 impl<B> SensorData<B> {
     pub const ID: u8 = 0x23;
     pub const HEAD_LEN: usize = 30;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const SENSOR_TYPE_OFFSET: usize = 1;
     pub(crate) const BUS_ID_OFFSET: usize = 3;
@@ -1408,6 +1420,8 @@ pub type DataBusMut<'a> = DataBus<&'a mut [u8; 30]>;
 impl<B> DataBus<B> {
     pub const ID: u8 = 0x24;
     pub const HEAD_LEN: usize = 30;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const BUS_TYPE_OFFSET: usize = 1;
     pub(crate) const PIN_1_OFFSET: usize = 2;
@@ -1649,6 +1663,8 @@ pub type BinaryInputsMut<'a> = BinaryInputs<&'a mut [u8; 30]>;
 impl<B> BinaryInputs<B> {
     pub const ID: u8 = 0x25;
     pub const HEAD_LEN: usize = 30;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const INPUT_TYPE_OFFSET: usize = 1;
     pub(crate) const DISPLAY_AS_OFFSET: usize = 2;
@@ -1922,6 +1938,8 @@ pub type WifiConfigMut<'a> = WifiConfig<&'a mut [u8; 160]>;
 impl<B> WifiConfig<B> {
     pub const ID: u8 = 0x26;
     pub const HEAD_LEN: usize = 160;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 1;
     pub(crate) const SSID_OFFSET: usize = 0;
     pub(crate) const PASSWORD_OFFSET: usize = 32;
     pub(crate) const ENCRYPTION_TYPE_OFFSET: usize = 64;
@@ -2060,6 +2078,8 @@ pub type SecurityConfigMut<'a> = SecurityConfig<&'a mut [u8; 64]>;
 impl<B> SecurityConfig<B> {
     pub const ID: u8 = 0x27;
     pub const HEAD_LEN: usize = 64;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 1;
     pub(crate) const ENCRYPTION_ENABLED_OFFSET: usize = 0;
     pub(crate) const ENCRYPTION_KEY_OFFSET: usize = 1;
     pub(crate) const SESSION_TIMEOUT_SECONDS_OFFSET: usize = 17;
@@ -2223,6 +2243,8 @@ pub type TouchControllerMut<'a> = TouchController<&'a mut [u8; 32]>;
 impl<B> TouchController<B> {
     pub const ID: u8 = 0x28;
     pub const HEAD_LEN: usize = 32;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const TOUCH_IC_TYPE_OFFSET: usize = 1;
     pub(crate) const BUS_ID_OFFSET: usize = 3;
@@ -2440,6 +2462,8 @@ pub type PassiveBuzzerMut<'a> = PassiveBuzzer<&'a mut [u8; 32]>;
 impl<B> PassiveBuzzer<B> {
     pub const ID: u8 = 0x29;
     pub const HEAD_LEN: usize = 32;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const DRIVE_PIN_OFFSET: usize = 1;
     pub(crate) const ENABLE_PIN_OFFSET: usize = 2;
@@ -2602,6 +2626,8 @@ pub type NfcConfigMut<'a> = NfcConfig<&'a mut [u8; 32]>;
 impl<B> NfcConfig<B> {
     pub const ID: u8 = 0x2a;
     pub const HEAD_LEN: usize = 32;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 2;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const NFC_IC_TYPE_OFFSET: usize = 1;
     pub(crate) const BUS_INSTANCE_OFFSET: usize = 2;
@@ -2855,6 +2881,8 @@ pub type FlashConfigMut<'a> = FlashConfig<&'a mut [u8; 32]>;
 impl<B> FlashConfig<B> {
     pub const ID: u8 = 0x2b;
     pub const HEAD_LEN: usize = 32;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 2;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const FLASH_IC_TYPE_OFFSET: usize = 1;
     pub(crate) const BUS_INSTANCE_OFFSET: usize = 2;
@@ -3107,6 +3135,8 @@ pub type DataExtendedMut<'a> = DataExtended<&'a mut [u8; 288]>;
 impl<B> DataExtended<B> {
     pub const ID: u8 = 0x2c;
     pub const HEAD_LEN: usize = 288;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 1;
     pub(crate) const MANUFACTURER_NAME_OFFSET: usize = 0;
     pub(crate) const MODEL_NAME_OFFSET: usize = 32;
     pub(crate) const SERIAL_NUMBER_OFFSET: usize = 64;
@@ -3294,6 +3324,8 @@ pub type FindMyConfigMut<'a> = FindMyConfig<&'a mut [u8; 128]>;
 impl<B> FindMyConfig<B> {
     pub const ID: u8 = 0x2d;
     pub const HEAD_LEN: usize = 128;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 1;
     pub(crate) const FLAGS_OFFSET: usize = 0;
     pub(crate) const FLAGS_MASK: u8 = 0x03;
     pub(crate) const FMDN_K_OFFSET: usize = 1;
@@ -3488,6 +3520,8 @@ pub struct DisplayMode<'a> {
 impl<'a> DisplayMode<'a> {
     pub const ID: u8 = 0xae;
     pub const HEAD_LEN: usize = 37;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 32;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const MODE_INDEX_OFFSET: usize = 1;
     pub(crate) const MODE_NAME_OFFSET: usize = 2;
@@ -3612,6 +3646,8 @@ pub struct DisplayLut<'a> {
 impl<'a> DisplayLut<'a> {
     pub const ID: u8 = 0xaf;
     pub const HEAD_LEN: usize = 4;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 8;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const LUT_SLOT_OFFSET: usize = 1;
     pub(crate) const LUT_SLOT_MASK: u8 = 0x8f;
@@ -3701,6 +3737,8 @@ pub struct DisplayCalibration<'a> {
 impl<'a> DisplayCalibration<'a> {
     pub const ID: u8 = 0xb0;
     pub const HEAD_LEN: usize = 4;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 32;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const MODE_INDEX_OFFSET: usize = 1;
     pub(crate) const CAL_FLAGS_OFFSET: usize = 2;
@@ -3794,6 +3832,8 @@ pub struct DisplayPanel<'a> {
 impl<'a> DisplayPanel<'a> {
     pub const ID: u8 = 0xb1;
     pub const HEAD_LEN: usize = 13;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 4;
     pub(crate) const INSTANCE_NUMBER_OFFSET: usize = 0;
     pub(crate) const PANEL_FLAGS_OFFSET: usize = 1;
     pub(crate) const PANEL_FLAGS_MASK: u8 = 0x07;
@@ -3908,6 +3948,8 @@ pub struct ActionTable<'a> {
 impl<'a> ActionTable<'a> {
     pub const ID: u8 = 0xb2;
     pub const HEAD_LEN: usize = 0;
+    pub const REQUIRED: bool = false;
+    pub const MAX_INSTANCES: u8 = 1;
 
     pub fn decode(body: &'a [u8]) -> Result<Self, ConfigError> {
         let tail = body;
@@ -3987,6 +4029,100 @@ pub const fn legacy_body_len(id: u8) -> Option<usize> {
         0x31 => Some(36),
         _ => None,
     }
+}
+
+/// Generated multiplicity metadata for one known config TLV packet type,
+/// derived from `@packet` / `@required` / `@repeatable` in `opendisplay_structs.h`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketMultiplicity {
+    pub id: u8,
+    pub required: bool,
+    pub max_instances: u8,
+}
+
+pub const KNOWN_PACKET_COUNT: usize = 21;
+
+pub const PACKET_MULTIPLICITY: [PacketMultiplicity; KNOWN_PACKET_COUNT] = [
+    PacketMultiplicity { id: 0x01, required: true, max_instances: 1 },
+    PacketMultiplicity { id: 0x02, required: true, max_instances: 1 },
+    PacketMultiplicity { id: 0x04, required: true, max_instances: 1 },
+    PacketMultiplicity { id: 0x20, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0x21, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0x23, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0x24, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0x25, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0x26, required: false, max_instances: 1 },
+    PacketMultiplicity { id: 0x27, required: false, max_instances: 1 },
+    PacketMultiplicity { id: 0x28, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0x29, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0x2a, required: false, max_instances: 2 },
+    PacketMultiplicity { id: 0x2b, required: false, max_instances: 2 },
+    PacketMultiplicity { id: 0x2c, required: false, max_instances: 1 },
+    PacketMultiplicity { id: 0x2d, required: false, max_instances: 1 },
+    PacketMultiplicity { id: 0xae, required: false, max_instances: 32 },
+    PacketMultiplicity { id: 0xaf, required: false, max_instances: 8 },
+    PacketMultiplicity { id: 0xb0, required: false, max_instances: 32 },
+    PacketMultiplicity { id: 0xb1, required: false, max_instances: 4 },
+    PacketMultiplicity { id: 0xb2, required: false, max_instances: 1 },
+];
+
+/// Dense index (`0..KNOWN_PACKET_COUNT`) for a known config TLV packet ID.
+/// Unknown extended and burned packet IDs return `None` so callers preserve them opaquely.
+pub const fn packet_multiplicity_index(id: u8) -> Option<usize> {
+    match id {
+        0x01 => Some(0),
+        0x02 => Some(1),
+        0x04 => Some(2),
+        0x20 => Some(3),
+        0x21 => Some(4),
+        0x23 => Some(5),
+        0x24 => Some(6),
+        0x25 => Some(7),
+        0x26 => Some(8),
+        0x27 => Some(9),
+        0x28 => Some(10),
+        0x29 => Some(11),
+        0x2a => Some(12),
+        0x2b => Some(13),
+        0x2c => Some(14),
+        0x2d => Some(15),
+        0xae => Some(16),
+        0xaf => Some(17),
+        0xb0 => Some(18),
+        0xb1 => Some(19),
+        0xb2 => Some(20),
+        _ => None,
+    }
+}
+
+/// Validate the body of any generated config TLV packet without copying fixed bodies onto the stack.
+/// Unknown extended and burned packet IDs remain opaque.
+pub(crate) fn validate_known_packet_body(id: u8, body: &[u8]) -> Result<(), ConfigError> {
+    match id {
+        SystemConfig::<()>::ID => { SystemConfig::decode_ref(body)?; }
+        ManufacturerData::<()>::ID => { ManufacturerData::decode_ref(body)?; }
+        PowerOption::<()>::ID => { PowerOption::decode_ref(body)?; }
+        DisplayConfig::<()>::ID => { DisplayConfig::decode_ref(body)?; }
+        LedConfig::<()>::ID => { LedConfig::decode_ref(body)?; }
+        SensorData::<()>::ID => { SensorData::decode_ref(body)?; }
+        DataBus::<()>::ID => { DataBus::decode_ref(body)?; }
+        BinaryInputs::<()>::ID => { BinaryInputs::decode_ref(body)?; }
+        WifiConfig::<()>::ID => { WifiConfig::decode_ref(body)?; }
+        SecurityConfig::<()>::ID => { SecurityConfig::decode_ref(body)?; }
+        TouchController::<()>::ID => { TouchController::decode_ref(body)?; }
+        PassiveBuzzer::<()>::ID => { PassiveBuzzer::decode_ref(body)?; }
+        NfcConfig::<()>::ID => { NfcConfig::decode_ref(body)?; }
+        FlashConfig::<()>::ID => { FlashConfig::decode_ref(body)?; }
+        DataExtended::<()>::ID => { DataExtended::decode_ref(body)?; }
+        FindMyConfig::<()>::ID => { FindMyConfig::decode_ref(body)?; }
+        DisplayMode::ID => { DisplayMode::decode(body)?; }
+        DisplayLut::ID => { DisplayLut::decode(body)?; }
+        DisplayCalibration::ID => { DisplayCalibration::decode(body)?; }
+        DisplayPanel::ID => { DisplayPanel::decode(body)?; }
+        ActionTable::ID => { ActionTable::decode(body)?; }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// One named field of a fixed-size config packet, for tools that read or patch config bytes.

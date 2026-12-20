@@ -1,7 +1,12 @@
+use crate::protocol_structs::PacketSpec;
 use serde_yaml::Value;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
-pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
+pub fn generate(
+    source: &str,
+    packet_specs: &BTreeMap<u8, PacketSpec>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let document: Value = serde_yaml::from_str(source)?;
     let schema = &document["ble_proto"];
     if schema["version"].as_u64() != Some(1) || schema["minor_version"].as_u64() != Some(6) {
@@ -15,6 +20,7 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
     );
     let mut legacy = Vec::new();
     let mut field_rows = Vec::new();
+    let mut known_packets: Vec<(u8, String, bool, bool, u8)> = Vec::new();
     for (section, field_key) in [
         ("packet_types", "fields"),
         ("length_prefixed_types", "head"),
@@ -89,6 +95,45 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                 "findmy_config" => "FindMyConfig".into(),
                 _ => upper_camel_case(name)?,
             };
+            let spec = packet_specs.get(&id).ok_or_else(|| {
+                format!(
+                    "packet {id:#04x} ({name}) missing @packet declaration in opendisplay_structs.h"
+                )
+            })?;
+            if let Some(yaml_required) = packet["required"].as_bool() {
+                if yaml_required != spec.required {
+                    return Err(format!(
+                        "packet {id:#04x} ({name}): config.yaml required={yaml_required} disagrees with opendisplay_structs.h @required={}",
+                        spec.required
+                    )
+                    .into());
+                }
+            }
+            if let Some(yaml_repeatable) = packet["repeatable"].as_bool() {
+                if yaml_repeatable != spec.repeatable {
+                    return Err(format!(
+                        "packet {id:#04x} ({name}): config.yaml repeatable={yaml_repeatable} disagrees with opendisplay_structs.h @repeatable={}",
+                        spec.repeatable
+                    )
+                    .into());
+                }
+            }
+            if let Some(yaml_max) = packet["max_instances"].as_u64() {
+                if yaml_max != u64::from(spec.max_instances) {
+                    return Err(format!(
+                        "packet {id:#04x} ({name}): config.yaml max_instances={yaml_max} disagrees with opendisplay_structs.h max={}",
+                        spec.max_instances
+                    )
+                    .into());
+                }
+            }
+            known_packets.push((
+                id,
+                type_name.clone(),
+                extended,
+                spec.required,
+                spec.max_instances,
+            ));
 
             let masked_members: Vec<_> = members.iter().filter(|m| m.3 != 0xff).collect();
             let layout = "Self".to_owned();
@@ -115,7 +160,10 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                     out,
                     "impl<B> {type_name}<B> {{\n\
                      \x20   pub const ID: u8 = {id:#04x};\n\
-                     \x20   pub const HEAD_LEN: usize = {offset};"
+                     \x20   pub const HEAD_LEN: usize = {offset};\n\
+                     \x20   pub const REQUIRED: bool = {};\n\
+                     \x20   pub const MAX_INSTANCES: u8 = {};",
+                    spec.required, spec.max_instances
                 )?;
                 for (field, index, _, mask, _) in &members {
                     let uname = field.to_ascii_uppercase();
@@ -276,7 +324,10 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
                      }}\n\n\
                      impl<'a> {type_name}<'a> {{\n\
                      \x20   pub const ID: u8 = {id:#04x};\n\
-                     \x20   pub const HEAD_LEN: usize = {offset};"
+                     \x20   pub const HEAD_LEN: usize = {offset};\n\
+                     \x20   pub const REQUIRED: bool = {};\n\
+                     \x20   pub const MAX_INSTANCES: u8 = {};",
+                    spec.required, spec.max_instances
                 )?;
                 for (field, index, _, mask, _) in &members {
                     let uname = field.to_ascii_uppercase();
@@ -397,6 +448,79 @@ pub fn generate(source: &str) -> Result<String, Box<dyn std::error::Error>> {
         writeln!(out, "        {id:#04x} => Some({size}),")?;
     }
     writeln!(out, "        _ => None,\n    }}\n}}")?;
+
+    // Ensure every @packet in opendisplay_structs.h is accounted for in config.yaml.
+    for (id, spec) in packet_specs {
+        if !known_packets.iter().any(|(known_id, ..)| known_id == id) {
+            return Err(format!(
+                "opendisplay_structs.h declares @packet {id:#04x} ({}) absent from config.yaml",
+                spec.struct_name
+            )
+            .into());
+        }
+    }
+    known_packets.sort_by_key(|(id, ..)| *id);
+    writeln!(
+        out,
+        "\n/// Generated multiplicity metadata for one known config TLV packet type,\n\
+         /// derived from `@packet` / `@required` / `@repeatable` in `opendisplay_structs.h`.\n\
+         #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n\
+         pub struct PacketMultiplicity {{\n\
+         \x20   pub id: u8,\n\
+         \x20   pub required: bool,\n\
+         \x20   pub max_instances: u8,\n\
+         }}\n\n\
+         pub const KNOWN_PACKET_COUNT: usize = {};\n\n\
+         pub const PACKET_MULTIPLICITY: [PacketMultiplicity; KNOWN_PACKET_COUNT] = [",
+        known_packets.len()
+    )?;
+    for (id, _, _, required, max_instances) in &known_packets {
+        writeln!(
+            out,
+            "    PacketMultiplicity {{ id: {id:#04x}, required: {required}, max_instances: {max_instances} }},"
+        )?;
+    }
+    writeln!(
+        out,
+        "];\n\n\
+         /// Dense index (`0..KNOWN_PACKET_COUNT`) for a known config TLV packet ID.\n\
+         /// Unknown extended and burned packet IDs return `None` so callers preserve them opaquely.\n\
+         pub const fn packet_multiplicity_index(id: u8) -> Option<usize> {{\n\
+         \x20   match id {{"
+    )?;
+    for (index, (id, ..)) in known_packets.iter().enumerate() {
+        writeln!(out, "        {id:#04x} => Some({index}),")?;
+    }
+    writeln!(
+        out,
+        "        _ => None,\n\
+         \x20   }}\n\
+         }}\n\n\
+         /// Validate the body of any generated config TLV packet without copying fixed bodies onto the stack.\n\
+         /// Unknown extended and burned packet IDs remain opaque.\n\
+         pub(crate) fn validate_known_packet_body(id: u8, body: &[u8]) -> Result<(), ConfigError> {{\n\
+         \x20   match id {{"
+    )?;
+    for (_, type_name, extended, ..) in &known_packets {
+        if *extended {
+            writeln!(
+                out,
+                "        {type_name}::ID => {{ {type_name}::decode(body)?; }}"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "        {type_name}::<()>::ID => {{ {type_name}::decode_ref(body)?; }}"
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "        _ => {{}}\n\
+         \x20   }}\n\
+         \x20   Ok(())\n\
+         }}"
+    )?;
     writeln!(
         out,
         "\n/// One named field of a fixed-size config packet, for tools that read or patch config bytes.\n\
@@ -598,12 +722,71 @@ fn emit_setter(
 
 #[cfg(test)]
 mod tests {
-    use super::upper_camel_case;
+    use super::{generate, upper_camel_case};
+    use crate::protocol_structs::PacketSpec;
+    use std::collections::BTreeMap;
 
     #[test]
     fn type_names_reject_empty_components() {
         assert_eq!(upper_camel_case("find_my_config").unwrap(), "FindMyConfig");
         assert!(upper_camel_case("find__config").is_err());
         assert!(upper_camel_case("_config").is_err());
+    }
+
+    #[test]
+    fn rejects_yaml_and_header_multiplicity_mismatch() {
+        let yaml = r#"
+ble_proto:
+  version: 1
+  minor_version: 6
+  packet_types:
+    0x01:
+      name: system_config
+      required: true
+      repeatable: false
+      fields:
+        - { name: ic_type, size: 2 }
+  length_prefixed_types:
+    0xaf:
+      name: display_lut
+      max_instances: 8
+      head:
+        - { name: instance_number, size: 1 }
+  burned_packet_ids: {}
+"#;
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            0x01,
+            PacketSpec {
+                id: 0x01,
+                struct_name: "SystemConfig".into(),
+                required: false, // disagrees with YAML required: true
+                repeatable: false,
+                max_instances: 1,
+            },
+        );
+        specs.insert(
+            0xaf,
+            PacketSpec {
+                id: 0xaf,
+                struct_name: "DisplayLutHead".into(),
+                required: false,
+                repeatable: true,
+                max_instances: 8,
+            },
+        );
+        assert!(generate(yaml, &specs).is_err());
+
+        // Fix required, break max_instances.
+        specs.get_mut(&0x01).unwrap().required = true;
+        specs.get_mut(&0xaf).unwrap().max_instances = 4;
+        assert!(generate(yaml, &specs).is_err());
+
+        // Matching metadata succeeds and emits PACKET_MULTIPLICITY.
+        specs.get_mut(&0xaf).unwrap().max_instances = 8;
+        let out = generate(yaml, &specs).unwrap();
+        assert!(out.contains("pub const MAX_INSTANCES: u8 = 1;"));
+        assert!(out.contains("pub const MAX_INSTANCES: u8 = 8;"));
+        assert!(out.contains("pub const KNOWN_PACKET_COUNT: usize = 2;"));
     }
 }
