@@ -531,7 +531,15 @@ pub async fn run<C, SPI, DC, RST, BUSY, P>(
     };
 
     static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
-    let active_storage = ACTIVE_FLEX_CONFIG.init([0u8; MAX_PERSISTED_CONFIG_LEN]);
+    let active_storage = {
+        let slot = ACTIVE_FLEX_CONFIG.uninit();
+        // SAFETY: `[u8; N]` is valid for all-zero bit patterns; writing in place avoids
+        // a 4 KiB stack temporary inside `app::run::poll`.
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
 
     let snap = TELEMETRY.snapshot();
     // ESP32-C3 BLE MAC = base efuse MAC with LSB + 2 (matches esp-radio BT public address).

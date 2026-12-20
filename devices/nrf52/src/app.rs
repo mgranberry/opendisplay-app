@@ -429,7 +429,15 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     PWR: od_device::flex_epd::PanelPowerGate,
 {
     static DEFAULT_CONFIG: StaticCell<[u8; 2048]> = StaticCell::new();
-    let default_storage = DEFAULT_CONFIG.init([0u8; 2048]);
+    let default_storage = {
+        let slot = DEFAULT_CONFIG.uninit();
+        // SAFETY: `[u8; 2048]` is valid for all-zero bit patterns; writing in place avoids
+        // a 2 KiB stack temporary inside `app::run::poll`.
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
     default_storage[..boot.default_len].copy_from_slice(&boot.default_buf[..boot.default_len]);
     let default_blob = &default_storage[..boot.default_len];
 
@@ -454,7 +462,15 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     };
 
     static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
-    let active_storage = ACTIVE_FLEX_CONFIG.init([0u8; MAX_PERSISTED_CONFIG_LEN]);
+    let active_storage = {
+        let slot = ACTIVE_FLEX_CONFIG.uninit();
+        // SAFETY: `[u8; N]` is valid for all-zero bit patterns; writing in place avoids
+        // a 4 KiB stack temporary inside `app::run::poll`.
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
 
     let snap = TELEMETRY.snapshot();
     let mut boot_info = od_device::boot_screen::BootScreenInfo {

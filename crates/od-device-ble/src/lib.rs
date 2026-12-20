@@ -810,6 +810,19 @@ pub fn run_with_device_and_ota<
     )
 }
 
+/// Initialize a static byte buffer to all zeroes directly in `.bss` without
+/// materializing an `N`-byte `[0u8; N]` temporary on the caller's stack.
+#[allow(clippy::mut_from_ref)]
+fn init_zeroed_array<const N: usize>(cell: &'static StaticCell<[u8; N]>) -> &'static mut [u8; N] {
+    let slot = cell.uninit();
+    // SAFETY: `[u8; N]` is valid for all-zero bit patterns, and `StaticCell::uninit`
+    // guarantees exclusive access to this static slot.
+    unsafe {
+        slot.as_mut_ptr().write_bytes(0, 1);
+        slot.assume_init_mut()
+    }
+}
+
 async fn run_with_sink_impl<
     const FRAME: usize,
     C: Controller,
@@ -844,9 +857,13 @@ async fn run_with_sink_impl<
         return;
     };
     static CHUNK_BUF_PLAIN: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
-    let chunk_buf = CHUNK_BUF_PLAIN.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
+    let chunk_buf = init_zeroed_array(&CHUNK_BUF_PLAIN);
     static WIRE_STAGE_PLAIN: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
-    let wire_stage = WIRE_STAGE_PLAIN.init([0u8; PRE_INIT_WIRE_STAGE_LEN]);
+    let wire_stage = init_zeroed_array(&WIRE_STAGE_PLAIN);
+    static OTA_RX_PLAIN: StaticCell<OtaReceiver> = StaticCell::new();
+    let ota_rx = OTA_RX_PLAIN.init_with(OtaReceiver::default);
+    static CONFIG_WRITER_PLAIN: StaticCell<ConfigWriteReassembler> = StaticCell::new();
+    let config_writer = CONFIG_WRITER_PLAIN.init_with(ConfigWriteReassembler::new);
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
@@ -867,8 +884,6 @@ async fn run_with_sink_impl<
             let _ = connection.raw().set_bondable(true);
             persistence.on_ble_connected(true);
             let monitor = LinkMonitor::new(Instant::now());
-            static OTA_RX_PLAIN: StaticCell<OtaReceiver> = StaticCell::new();
-            let ota_rx = OTA_RX_PLAIN.init_with(OtaReceiver::default);
             let mut ota_sink = NoopOtaSink;
             serve_client::<_, _, _, FRAME>(
                 &connection,
@@ -879,6 +894,7 @@ async fn run_with_sink_impl<
                 &mut persistence,
                 &mut ota_sink,
                 ota_rx,
+                config_writer,
                 &monitor,
                 chunk_buf,
                 wire_stage,
@@ -977,11 +993,13 @@ async fn run_with_device_tuned<
     };
 
     static CHUNK_BUF_TUNED: StaticCell<[u8; ASYNC_INFLATE_CHUNK_LEN]> = StaticCell::new();
-    let chunk_buf = CHUNK_BUF_TUNED.init([0u8; ASYNC_INFLATE_CHUNK_LEN]);
+    let chunk_buf = init_zeroed_array(&CHUNK_BUF_TUNED);
     static WIRE_STAGE_TUNED: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
-    let wire_stage = WIRE_STAGE_TUNED.init([0u8; PRE_INIT_WIRE_STAGE_LEN]);
+    let wire_stage = init_zeroed_array(&WIRE_STAGE_TUNED);
     static OTA_RX_TUNED: StaticCell<OtaReceiver> = StaticCell::new();
     let ota_rx = OTA_RX_TUNED.init_with(OtaReceiver::default);
+    static CONFIG_WRITER_TUNED: StaticCell<ConfigWriteReassembler> = StaticCell::new();
+    let config_writer = CONFIG_WRITER_TUNED.init_with(ConfigWriteReassembler::new);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
@@ -1011,6 +1029,7 @@ async fn run_with_device_tuned<
                     &mut persistence,
                     &mut ota_sink,
                     ota_rx,
+                    config_writer,
                     &monitor,
                     chunk_buf,
                     wire_stage,
@@ -1367,6 +1386,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     persistence: &mut P,
     ota_sink: &mut O,
     ota_rx: &mut OtaReceiver,
+    config_writer: &mut ConfigWriteReassembler,
     monitor: &LinkMonitor,
     chunk_buf: &mut [u8],
     wire_stage: &mut [u8],
@@ -1381,7 +1401,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
         connection.raw().disconnect();
         return;
     };
-    let mut config_writer = ConfigWriteReassembler::new();
+    config_writer.reset();
     let mut timings = TransferTimings::default();
     let mut upload_start: Option<Instant> = None;
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
