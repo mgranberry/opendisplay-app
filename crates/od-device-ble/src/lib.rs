@@ -323,6 +323,14 @@ pub trait ConfigPersistence {
     fn reboot_flag(&self) -> bool;
     fn clear_reboot_flag(&mut self);
     async fn mark_healthy(&mut self);
+    /// Called once after BLE advertising actually succeeds for the first time,
+    /// without requiring a central to connect. Platforms with OTA rollback
+    /// confirmation should cancel rollback here rather than in [`mark_healthy`].
+    async fn confirm_advertising_healthy(&mut self) {}
+    /// Called when BLE startup or the BLE runner encounters an unrecoverable
+    /// failure (e.g. server init failure or repeated startup advertising failures).
+    /// Platforms with pending OTA rollback should reset so the bootloader can recover.
+    fn on_ble_fatal(&mut self, _msg: core::fmt::Arguments<'_>) {}
     fn msd_telemetry(&self) -> MsdTelemetry {
         MsdTelemetry {
             reboot_flag: self.reboot_flag(),
@@ -386,6 +394,14 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
 
     async fn mark_healthy(&mut self) {
         (**self).mark_healthy().await
+    }
+
+    async fn confirm_advertising_healthy(&mut self) {
+        (**self).confirm_advertising_healthy().await
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        (**self).on_ble_fatal(msg)
     }
 
     fn msd_telemetry(&self) -> MsdTelemetry {
@@ -907,6 +923,7 @@ async fn run_with_sink_impl<
         persistence.mark_healthy().await;
         persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
         let mut adv_logged = false;
+        let mut startup = AdvStartupSupervisor::new();
         let mut ready = ReadyToAdvertise::initial();
         loop {
             let (connection, active) = accept_next_connection(
@@ -916,6 +933,7 @@ async fn run_with_sink_impl<
                 config.name,
                 &mut persistence,
                 &mut adv_logged,
+                &mut startup,
             )
             .await;
             #[cfg(feature = "bonding")]
@@ -1057,7 +1075,7 @@ async fn run_peripheral_loop<
 ) {
     let mut peripheral = stack.peripheral();
     let Some(server) = init_gatt_server(config.name) else {
-        persistence.on_ble_status(format_args!("server init failed"));
+        persistence.on_ble_fatal(format_args!("server init failed"));
         return;
     };
 
@@ -1073,6 +1091,7 @@ async fn run_peripheral_loop<
     persistence.mark_healthy().await;
     persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
     let mut adv_logged = false;
+    let mut startup = AdvStartupSupervisor::new();
     let mut ready = ReadyToAdvertise::initial();
     loop {
         let (connection, active) = accept_next_connection(
@@ -1082,6 +1101,7 @@ async fn run_peripheral_loop<
             config.name,
             &mut persistence,
             &mut adv_logged,
+            &mut startup,
         )
         .await;
         #[cfg(feature = "bonding")]
@@ -1127,6 +1147,55 @@ impl ReadyToAdvertise {
 /// passed to [`drain_disconnect`] to recover [`ReadyToAdvertise`].
 struct ActiveConnection(());
 
+/// Consecutive advertising start failures before declaring BLE startup fatal
+/// (~5 s at 250 ms retry cadence) so a pending OTA image can roll back instead
+/// of staying unreachable while a monitor task keeps feeding the watchdog.
+const MAX_STARTUP_ADV_FAILURES: u8 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdvStartupAction {
+    None,
+    ConfirmHealthy,
+    FatalUnreachable,
+}
+
+/// Tracks BLE startup advertising confirmation independently of flash preparation.
+struct AdvStartupSupervisor {
+    confirmed: bool,
+    consecutive_failures: u8,
+}
+
+impl AdvStartupSupervisor {
+    const fn new() -> Self {
+        Self {
+            confirmed: false,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn on_advertise_ok(&mut self) -> AdvStartupAction {
+        self.consecutive_failures = 0;
+        if !self.confirmed {
+            self.confirmed = true;
+            AdvStartupAction::ConfirmHealthy
+        } else {
+            AdvStartupAction::None
+        }
+    }
+
+    fn on_advertise_err(&mut self) -> AdvStartupAction {
+        if self.confirmed {
+            return AdvStartupAction::None;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= MAX_STARTUP_ADV_FAILURES {
+            AdvStartupAction::FatalUnreachable
+        } else {
+            AdvStartupAction::None
+        }
+    }
+}
+
 /// Shared advertising and connection-acceptance state machine used by both
 /// untuned and tuned peripheral loops so telemetry updates, fast/idle backoff,
 /// error logging, and attribute-server setup stay consistent everywhere.
@@ -1137,6 +1206,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     name: &str,
     persistence: &mut P,
     adv_logged: &mut bool,
+    startup: &mut AdvStartupSupervisor,
 ) -> (
     GattConnection<'stack, 'server, DefaultPacketPool>,
     ActiveConnection,
@@ -1176,11 +1246,20 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                     ));
                     *adv_logged = true;
                 }
+                if startup.on_advertise_ok() == AdvStartupAction::ConfirmHealthy {
+                    persistence.confirm_advertising_healthy().await;
+                }
                 adv
             }
             Err(err) => {
                 *adv_logged = false;
                 persistence.on_ble_status(format_args!("advertise failed: {err:?}"));
+                if startup.on_advertise_err() == AdvStartupAction::FatalUnreachable {
+                    persistence.on_ble_fatal(format_args!(
+                        "BLE startup advertising failed {} times",
+                        MAX_STARTUP_ADV_FAILURES
+                    ));
+                }
                 Timer::after(Duration::from_millis(250)).await;
                 continue;
             }
@@ -3243,6 +3322,38 @@ mod tests {
         assert_eq!(
             tail.escapes,
             (wire::OD_IDENT_ESC_WINDOW | wire::OD_IDENT_ESC_FILL) as u8
+        );
+    }
+
+    #[test]
+    fn adv_startup_supervisor_confirms_once_and_flags_repeated_startup_failures() {
+        // Normal startup confirms once on first advertising success, not on later restarts.
+        let mut sup = AdvStartupSupervisor::new();
+        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::ConfirmHealthy);
+        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::None);
+        for _ in 0..MAX_STARTUP_ADV_FAILURES + 5 {
+            assert_eq!(sup.on_advertise_err(), AdvStartupAction::None);
+        }
+        assert_eq!(sup.on_advertise_ok(), AdvStartupAction::None);
+
+        // Transient startup errors below the bound still confirm once advertising succeeds.
+        let mut transient = AdvStartupSupervisor::new();
+        for _ in 0..MAX_STARTUP_ADV_FAILURES - 1 {
+            assert_eq!(transient.on_advertise_err(), AdvStartupAction::None);
+        }
+        assert_eq!(
+            transient.on_advertise_ok(),
+            AdvStartupAction::ConfirmHealthy
+        );
+
+        // Repeated startup failures trigger FatalUnreachable without confirming healthy.
+        let mut failing = AdvStartupSupervisor::new();
+        for _ in 0..MAX_STARTUP_ADV_FAILURES - 1 {
+            assert_eq!(failing.on_advertise_err(), AdvStartupAction::None);
+        }
+        assert_eq!(
+            failing.on_advertise_err(),
+            AdvStartupAction::FatalUnreachable
         );
     }
 }

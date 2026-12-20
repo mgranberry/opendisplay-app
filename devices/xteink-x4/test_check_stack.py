@@ -92,6 +92,38 @@ class CheckStackTest(unittest.TestCase):
                 ["li a2, 16", "addi a2, s0, 4", "sub sp, sp, a2"], "unknown_src_addi"
             )
 
+    def test_task_constructor_past_app_run_pushes_over_budget(self):
+        # main poll (1840 B) + app::run (3984 B) = 5824 B (well under budget alone),
+        # but app::run calls UninitCell::write_in_place (7088 B) while still live -> 12912 B.
+        disasm = """\
+4206958c <<embassy_executor::raw::TaskStorage<od_device_xteink_x4::__main::____embassy_main_task::____embassy_main_task_inner_function::{closure#0}>>::poll>:
+4206958c: 8d010113     \taddi\tsp, sp, -0x730
+42069590: 000000ef     \tjal\t0x42057678 <od_device_xteink_x4::app::run::{closure#0}>
+
+42057678 <od_device_xteink_x4::app::run::{closure#0}>:
+42057678: 7111         \taddi\tsp, sp, -0x100
+42057694: 6605         \tlui\ta2, 0x1
+42057696: e9060613     \taddi\ta2, a2, -0x170
+4205769a: 40c10133     \tsub\tsp, sp, a2
+4205769e: 000000ef     \tjal\t0x42060b54 <<embassy_executor::raw::util::UninitCell<od_device_xteink_x4::app::__ble_peripheral_task_task>>::write_in_place>
+
+42060b54 <<embassy_executor::raw::util::UninitCell<od_device_xteink_x4::app::__ble_peripheral_task_task>>::write_in_place>:
+42060b54: 7111         \taddi\tsp, sp, -0x100
+42060b58: 6609         \tlui\ta2, 0x2
+42060b5c: ab060613     \taddi\ta2, a2, -0x550
+42060b60: 40c10133     \tsub\tsp, sp, a2
+42060b64: 8082         \tret
+"""
+        chain, total = check_stack.analyze_call_chain(disasm)
+        self.assertEqual(len(chain), 3)
+        self.assertEqual([sz for _, sz in chain], [1840, 3984, 7088])
+        self.assertEqual(total, 12912)
+        # With 75,000 B reserved: main+app::run (5824 B) would appear safe (69,176 B left >= 64 KiB),
+        # but including the 7088 B task constructor leaves 62,088 B < 65,536 B (over budget!).
+        reserved = 75_000
+        self.assertGreaterEqual(reserved - (1840 + 3984), check_stack.MIN_REMAINING_BYTES)
+        self.assertLess(reserved - total, check_stack.MIN_REMAINING_BYTES)
+
 
 if __name__ == "__main__":
     unittest.main()

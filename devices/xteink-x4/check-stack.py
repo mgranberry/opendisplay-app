@@ -119,9 +119,9 @@ def parse_disassembly(disasm: str) -> tuple[dict[str, list[str]], dict[str, set[
 
 
 def analyze_call_chain(disasm: str) -> tuple[list[tuple[str, int]], int]:
-    """Find the heaviest call path from Embassy main poll to app::run."""
+    """Find the heaviest call path from Embassy task poll roots (including main -> app::run -> task constructors)."""
     prologues, callees = parse_disassembly(disasm)
-    roots = [
+    main_roots = [
         name for name in prologues
         if "____embassy_main_task_inner_function" in name and "::poll" in name
     ]
@@ -135,14 +135,21 @@ def analyze_call_chain(disasm: str) -> tuple[list[tuple[str, int]], int]:
             )
         )
     ]
-    if len(roots) != 1 or len(targets) != 1:
+    if len(main_roots) != 1 or len(targets) != 1:
         raise ValueError(
-            f"expected 1 main poll root and 1 app::run target, found roots={len(roots)} targets={len(targets)}"
+            f"expected 1 main poll root and 1 app::run target, found roots={len(main_roots)} targets={len(targets)}"
         )
-    root, target = roots[0], targets[0]
+    main_root, target = main_roots[0], targets[0]
 
-    best_path: list[str] | None = None
-    best_total = -1
+    # Collect all independent Embassy TaskStorage poll roots (main, ble_peripheral_task,
+    # ble_runner_task, board_monitor_task, etc.).
+    poll_roots = [
+        name for name in prologues
+        if name.startswith("<embassy_executor::raw::TaskStorage<") and name.endswith(">::poll")
+    ]
+    if main_root not in poll_roots:
+        poll_roots.append(main_root)
+
     frame_cache: dict[str, int] = {}
 
     def frame_of(fn: str) -> int:
@@ -150,28 +157,47 @@ def analyze_call_chain(disasm: str) -> tuple[list[tuple[str, int]], int]:
             frame_cache[fn] = prologue_alloc(prologues[fn], fn)
         return frame_cache[fn]
 
-    def dfs(node: str, visited: set[str], path: list[str], total: int) -> None:
-        nonlocal best_path, best_total
-        if node == target:
-            if total > best_total:
+    def heaviest_from(root: str, require_node: str | None) -> tuple[list[str] | None, int]:
+        best_path: list[str] | None = None
+        best_total = -1
+
+        def dfs(
+            node: str, visited: set[str], path: list[str], total: int, saw_required: bool
+        ) -> None:
+            nonlocal best_path, best_total
+            saw_required = saw_required or (require_node is None) or (node == require_node)
+            if saw_required and total > best_total:
                 best_total = total
                 best_path = list(path)
-            return
-        if len(path) >= 8:
-            return
-        for nxt in callees.get(node, ()):
-            if nxt in visited or nxt not in prologues:
-                continue
-            visited.add(nxt)
-            path.append(nxt)
-            dfs(nxt, visited, path, total + frame_of(nxt))
-            path.pop()
-            visited.remove(nxt)
+            if len(path) >= 8:
+                return
+            for nxt in callees.get(node, ()):
+                if nxt in visited or nxt not in prologues:
+                    continue
+                visited.add(nxt)
+                path.append(nxt)
+                dfs(nxt, visited, path, total + frame_of(nxt), saw_required)
+                path.pop()
+                visited.remove(nxt)
 
-    root_bytes = frame_of(root)
-    dfs(root, {root}, [root], root_bytes)
+        root_bytes = frame_of(root)
+        dfs(root, {root}, [root], root_bytes, root == require_node)
+        return best_path, best_total
+
+    # 1. Verify main -> app::run (and walk PAST app::run into callees such as Embassy
+    #    UninitCell task constructors that execute while app::run's frame is still live).
+    best_path, best_total = heaviest_from(main_root, target)
     if best_path is None:
-        raise ValueError(f"no call path found from {root} to {target}")
+        raise ValueError(f"no call path found from {main_root} to {target}")
+
+    # 2. Also check every independent Embassy task poll root and take the worst-case chain.
+    for root in poll_roots:
+        if root == main_root:
+            continue
+        p, t = heaviest_from(root, None)
+        if p is not None and t > best_total:
+            best_path, best_total = p, t
+
     return [(fn, frame_of(fn)) for fn in best_path], best_total
 
 

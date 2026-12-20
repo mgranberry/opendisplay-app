@@ -750,11 +750,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 spawner, controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg,
             )
             .await;
-            core::future::pending::<()>().await;
+            core::future::pending::<!>().await;
         }
-        Err(err) => esp_println::println!("BLE controller init failed: {:?}", err),
-    }
-    loop {
-        core::hint::spin_loop();
+        Err(err) => {
+            esp_println::println!("BLE controller init failed: {:?}, rebooting", err);
+            od_esp32::power::reboot();
+        }
     }
 }

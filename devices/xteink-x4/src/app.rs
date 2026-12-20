@@ -219,7 +219,6 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     async fn mark_healthy(&mut self) {
-        crate::ota::mark_ota_valid();
         if !self.allow_write() {
             return;
         }
@@ -229,6 +228,16 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         if let Err(err) = flash.prepare(&mut self.store) {
             esp_println::println!("offline flash preparation failed: {:?}", err);
         }
+    }
+
+    async fn confirm_advertising_healthy(&mut self) {
+        crate::ota::mark_ota_valid();
+        esp_println::println!("ble: advertising confirmed, OTA marked valid");
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        esp_println::println!("ble: fatal error ({}), rebooting", msg);
+        od_esp32::power::reboot();
     }
 
     fn msd_telemetry(&self) -> MsdTelemetry {
@@ -522,7 +531,9 @@ pub type X4DisplaySink = FlexDisplaySink<
 #[embassy_executor::task]
 async fn ble_runner_task(stack: &'static od_device_ble::BleStack<'static, X4Controller>) {
     let mut runner = stack.runner();
-    let _ = runner.run().await;
+    let res = runner.run().await;
+    esp_println::println!("ble: runner exited unexpectedly ({:?}), rebooting", res);
+    od_esp32::power::reboot();
 }
 
 struct BlePeripheralInputs {
@@ -642,14 +653,15 @@ pub async fn run(
     };
     run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
     let Some(device) = init_shared_device(app_cfg.display) else {
-        return;
+        esp_println::println!("ble: shared device init failed, rebooting");
+        od_esp32::power::reboot();
     };
     let stack = init_ble_stack_static(controller, app_cfg.random_address, &mut boot.persistence);
     match ble_runner_task(stack) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {
-            esp_println::println!("ble: runner task spawn failed: {:?}", err);
-            return;
+            esp_println::println!("ble: runner task spawn failed: {:?}, rebooting", err);
+            od_esp32::power::reboot();
         }
     }
     match ble_peripheral_task(BlePeripheralInputs {
@@ -661,6 +673,9 @@ pub async fn run(
         ota_sink: crate::ota::EspOtaSink::probe(),
     }) {
         Ok(token) => spawner.spawn(token),
-        Err(err) => esp_println::println!("ble: peripheral task spawn failed: {:?}", err),
+        Err(err) => {
+            esp_println::println!("ble: peripheral task spawn failed: {:?}, rebooting", err);
+            od_esp32::power::reboot();
+        }
     }
 }
