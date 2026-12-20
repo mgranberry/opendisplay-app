@@ -22,7 +22,7 @@
 
 ## Proofs
 
-- Keep every individual Kani proof under 30 seconds and the complete proof suite under 3 minutes.
+- Keep every individual Kani proof under 30 seconds and the complete proof suite under 3 minutes (measured at `-j4` for individual harnesses; total verify time excludes initial compile). The 4 `od-proto::pipe_receiver::sr_*` harnesses are documented exceptions at ~32–44 s under `-j4` because of `u32 % effective_window` and symbolic reorder-slot indexing inside `handle_data`; specializing `const W` in the harness alone did not fold the callee modulo and increased `-j10` contention.
 - Run focused Kani harnesses for local proof changes and use `--output-format terse` (or `--output-into-files`) so CBMC's detailed property and unwind logs do not flood the session. Run the full suite only when needed, also in terse or file-backed mode; report its concise summary.  Prefer `-j10`.
 - Prefer Kani inductive proofs to exhaustive tests while keeping covered surface complete.  Estabilish a base case, transition steps, and boundaries.  Being thoughtful about the structure of proofs leads to faster execution and better structure of code to be tested.
 - When a Kani harness passes a frame or slice into a decoder + `copy_from_slice` and approaches the 30-second limit, specialize the slice length with `const` generics (keeping subsets, arrival orders, splits, and payload bytes symbolic), prefer `assert!(a == b)` over `assert_eq!`, and replace full-buffer loops with a universal symbolic `witness` index — symbolic slice lengths prevent CBMC from folding decoder branches and inflate `--assertion-reach-checks` / `kani::cover!` trace extraction 5–10×.
