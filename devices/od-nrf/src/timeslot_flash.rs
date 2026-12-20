@@ -90,6 +90,7 @@ const WRITE_STAGE_LEN: usize = 512;
 
 struct InnerState {
     taken: bool,
+    active_session: Option<u8>,
     operation: FlashOp,
     write_buf: [u8; WRITE_STAGE_LEN],
     slot_duration_us: u32,
@@ -163,6 +164,7 @@ impl State {
         Self {
             inner: Mutex::new(RefCell::new(InnerState {
                 taken: false,
+                active_session: None,
                 operation: FlashOp::None,
                 write_buf: [0u8; WRITE_STAGE_LEN],
                 slot_duration_us: 0,
@@ -319,13 +321,22 @@ unsafe extern "C" fn timeslot_session_callback(
             // so the `PRIMASK` critical section is held for < 1 us rather than 7.5 ms.
             // `SIGNAL_START` executes at P0, so neither thread mode nor `SWI0_EGU0`
             // can preempt while `op.perform()` runs.
-            let (mut op, slot_duration_us, write_buf_ptr) = STATE.with_inner(|state| {
-                (
+            let taken = STATE.with_inner(|state| {
+                if state.active_session != Some(session_id) {
+                    state.return_param.callback_action =
+                        raw::MPSL_TIMESLOT_SIGNAL_ACTION_END as u8;
+                    return Err(&mut state.return_param as *mut _);
+                }
+                Ok((
                     core::mem::replace(&mut state.operation, FlashOp::None),
                     state.slot_duration_us,
                     core::ptr::addr_of!(state.write_buf),
-                )
+                ))
             });
+            let (mut op, slot_duration_us, write_buf_ptr) = match taken {
+                Ok(v) => v,
+                Err(ret_ptr) => return ret_ptr,
+            };
             // SAFETY: `write_buf` lives in static `STATE` and is only overwritten
             // when `state.operation` is `FlashOp::None`, which cannot happen until
             // `SIGNAL_START` (at P0) completes and either finishes or re-arms `op`.
@@ -361,26 +372,40 @@ unsafe extern "C" fn timeslot_session_callback(
         raw::MPSL_TIMESLOT_SIGNAL_SESSION_IDLE => core::ptr::null_mut(),
         raw::MPSL_TIMESLOT_SIGNAL_SESSION_CLOSED => {
             STATE.with_inner(|state| {
-                state.operation = FlashOp::None;
-                state.waker.wake();
+                if state.active_session == Some(session_id) {
+                    state.active_session = None;
+                    state.operation = FlashOp::None;
+                    state.waker.wake();
+                }
             });
             core::ptr::null_mut()
         }
         raw::MPSL_TIMESLOT_SIGNAL_CANCELLED | raw::MPSL_TIMESLOT_SIGNAL_BLOCKED => {
             let request = STATE.with_inner(|state| {
+                if state.active_session != Some(session_id)
+                    || matches!(state.operation, FlashOp::None)
+                {
+                    return None;
+                }
                 state.timeslot_request.params.earliest.priority =
                     raw::MPSL_TIMESLOT_PRIORITY_HIGH as u8;
                 state.timeslot_request.params.earliest.timeout_us =
                     raw::MPSL_TIMESLOT_EARLIEST_TIMEOUT_MAX_US;
-                core::ptr::from_ref(&state.timeslot_request)
+                Some(core::ptr::from_ref(&state.timeslot_request))
             });
+            let Some(request) = request else {
+                return core::ptr::null_mut();
+            };
             // Call `mpsl_timeslot_request` outside `with_inner` so any immediate
             // synchronous callback delivery cannot re-enter the `RefCell`.
             let ret = unsafe { raw::mpsl_timeslot_request(session_id, request) };
             if let Err(err) = RetVal::new(ret).to_result() {
                 STATE.with_inner(|state| {
-                    state.result.replace(Err(TimeslotFlashError::Mpsl(err)));
-                    state.waker.wake();
+                    if state.active_session == Some(session_id) {
+                        state.operation = FlashOp::None;
+                        state.result.replace(Err(TimeslotFlashError::Mpsl(err)));
+                        state.waker.wake();
+                    }
                 });
             }
             core::ptr::null_mut()
@@ -435,7 +460,7 @@ impl<'d> TimeslotFlash<'d> {
         poll_fn(|cx| {
             STATE.with_inner(|state| {
                 state.waker.register(cx.waker());
-                if matches!(state.operation, FlashOp::None) {
+                if state.active_session.is_none() && matches!(state.operation, FlashOp::None) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -458,6 +483,7 @@ impl<'d> TimeslotFlash<'d> {
             if let Some(chunk) = stage_bytes {
                 state.write_buf[..chunk.len()].copy_from_slice(chunk);
             }
+            state.active_session = Some(session_id);
             state.result = None;
             state.operation = op;
             state.slot_duration_us = slot_duration_us;
