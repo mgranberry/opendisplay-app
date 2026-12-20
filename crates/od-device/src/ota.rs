@@ -1045,7 +1045,7 @@ mod kani_proofs {
     /// exactly one OTA data partition plus >= 2 distinct contiguous slots `0..k`, and classifies
     /// every corrupt, sparse, duplicate, or out-of-range table as `Malformed`.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(18)]
     fn prove_ota_partition_summary_classification_invariants() {
         let mut summary = OtaPartitionSummary::new();
 
@@ -1102,12 +1102,26 @@ mod kani_proofs {
         } else {
             assert_eq!(got, OtaPartitionLayout::Malformed);
         }
+        kani::cover!(got == OtaPartitionLayout::DualSlot);
+        kani::cover!(got == OtaPartitionLayout::FactoryOnly);
+        kani::cover!(got == OtaPartitionLayout::Malformed);
+
+        // Also cover the full 16-slot u16::MAX boundary directly so `(mask as u32) + 1`
+        // contiguity check is verified at all 16 bits set without needing 16 loop iterations.
+        let mut full = OtaPartitionSummary::new();
+        full.record_ota_data();
+        for s in 0..16u8 {
+            full.record_ota_slot(s);
+        }
+        assert_eq!(full.classify(), OtaPartitionLayout::DualSlot);
+        full.record_ota_slot(0); // duplicate slot must flip to Malformed
+        assert_eq!(full.classify(), OtaPartitionLayout::Malformed);
     }
 
-    /// Prove that [`confirm_partitioned_ota_with_retries`] never invokes `confirm_dual_slot`
-    /// unless `inspect_table` returned `Ok(DualSlot)`, never settles as `FactoryOnly` or
-    /// `Confirmed` when inspection returns `Err` or `Malformed`, and always executes between
-    /// `1` and `max_attempts.max(1)` attempts.
+    /// Prove that [`confirm_partitioned_ota_with_retries`] matches an independent step-by-step
+    /// specification across all inspection outcomes (`FactoryOnly`, `DualSlot`, `Malformed`, `Err`)
+    /// and dual-slot confirm outcomes (`Confirmed`, `AlreadyValid`, `Failed`), invoking
+    /// `confirm_dual_slot` ONLY on attempts where `inspect_table` returned `Ok(DualSlot)`.
     #[kani::proof]
     #[kani::unwind(6)]
     fn prove_confirm_partitioned_ota_retry_and_settlement_invariants() {
@@ -1125,8 +1139,6 @@ mod kani_proofs {
 
         let inspect_calls = core::cell::Cell::new(0u8);
         let confirm_calls = core::cell::Cell::new(0u8);
-        let dual_slot_seen = core::cell::Cell::new(false);
-        let settled_at: core::cell::Cell<Option<u8>> = core::cell::Cell::new(None);
 
         let out = confirm_partitioned_ota_with_retries(
             max_attempts,
@@ -1135,52 +1147,61 @@ mod kani_proofs {
                 inspect_calls.set(inspect_calls.get() + 1);
                 match inspect_seq[idx] {
                     0 => Ok(OtaPartitionLayout::FactoryOnly),
-                    1 => {
-                        dual_slot_seen.set(true);
-                        Ok(OtaPartitionLayout::DualSlot)
-                    }
+                    1 => Ok(OtaPartitionLayout::DualSlot),
                     2 => Ok(OtaPartitionLayout::Malformed),
                     _ => Err(()),
                 }
             },
             || {
-                let cur = inspect_calls.get();
-                let idx = usize::from(cur - 1);
+                let idx = usize::from(inspect_calls.get() - 1);
+                // Must NEVER invoke confirm_dual_slot unless THIS attempt inspected DualSlot.
+                assert_eq!(inspect_seq[idx], 1);
                 confirm_calls.set(confirm_calls.get() + 1);
-                let res = match confirm_seq[idx] {
+                match confirm_seq[idx] {
                     0 => OtaConfirmOutcome::Confirmed,
                     1 => OtaConfirmOutcome::AlreadyValid,
                     _ => OtaConfirmOutcome::Failed,
-                };
-                if res.is_settled() && settled_at.get().is_none() {
-                    settled_at.set(Some(cur));
                 }
-                res
             },
         );
 
-        let total_inspects = inspect_calls.get();
-        let total_confirms = confirm_calls.get();
-        assert!(total_inspects >= 1 && total_inspects <= limit);
-        if !dual_slot_seen.get() {
-            assert_eq!(total_confirms, 0);
-        }
-        // If every inspected attempt was Malformed (2) or Err (3), we must fail and stay unsettled.
-        let mut all_bad = true;
+        // Independent reference specification over inspect_seq[..limit] / confirm_seq[..limit].
+        let mut expected_out = OtaConfirmOutcome::Failed;
+        let mut expected_inspects = 0u8;
+        let mut expected_confirms = 0u8;
         for i in 0..usize::from(limit) {
-            if inspect_seq[i] < 2 {
-                all_bad = false;
+            expected_inspects += 1;
+            match inspect_seq[i] {
+                0 => {
+                    expected_out = OtaConfirmOutcome::FactoryOnly;
+                    break;
+                }
+                1 => {
+                    expected_confirms += 1;
+                    let c = match confirm_seq[i] {
+                        0 => OtaConfirmOutcome::Confirmed,
+                        1 => OtaConfirmOutcome::AlreadyValid,
+                        _ => OtaConfirmOutcome::Failed,
+                    };
+                    if matches!(
+                        c,
+                        OtaConfirmOutcome::Confirmed | OtaConfirmOutcome::AlreadyValid
+                    ) {
+                        expected_out = c;
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
-        if all_bad {
-            assert_eq!(out, OtaConfirmOutcome::Failed);
-            assert!(!out.is_settled());
-            assert_eq!(total_inspects, limit);
-            assert_eq!(total_confirms, 0);
-        }
-        if let Some(at) = settled_at.get() {
-            assert_eq!(total_inspects, at);
-            assert!(out.is_settled());
-        }
+
+        assert_eq!(out, expected_out);
+        assert_eq!(inspect_calls.get(), expected_inspects);
+        assert_eq!(confirm_calls.get(), expected_confirms);
+        kani::cover!(out == OtaConfirmOutcome::FactoryOnly);
+        kani::cover!(out == OtaConfirmOutcome::Confirmed);
+        kani::cover!(out == OtaConfirmOutcome::AlreadyValid);
+        kani::cover!(out == OtaConfirmOutcome::Failed && expected_confirms > 0);
+        kani::cover!(out == OtaConfirmOutcome::Failed && expected_confirms == 0);
     }
 }

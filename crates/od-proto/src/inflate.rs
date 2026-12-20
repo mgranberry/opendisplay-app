@@ -1851,31 +1851,40 @@ impl DirectInflater for BoundedZlibInflater {
 impl crate::compress::RawDeflateDecoder for BoundedZlibInflater {
     type Error = InflateError;
 
+    /// One-shot raw DEFLATE decoder matching [`inflate_raw`] (up to 1024-byte LZ77 window).
+    /// Resets unconditionally on entry and exit so errors, abandoned zlib sessions, or
+    /// `NeedOutput`/`NeedInput` returns never leak state into subsequent calls.
     fn decode_raw(
         &mut self,
         input: &[u8],
         output: &mut [u8],
     ) -> Result<crate::compress::RawDeflateProgress, Self::Error> {
-        if self.phase == Phase::Uninitialized {
-            self.reset();
-            self.raw_mode = true;
-            self.phase = Phase::BlockHeader;
-            self.expected = u32::MAX;
+        const RAW_MODE_MAX_WINDOW: u16 = 1024;
+        self.reset();
+        self.raw_mode = true;
+        self.max_window = RAW_MODE_MAX_WINDOW;
+        self.phase = Phase::BlockHeader;
+        self.expected = u32::try_from(output.len()).unwrap_or(u32::MAX);
+        let step = self.inflate_step(input, output);
+        let finished = self.phase == Phase::Finished;
+        self.reset();
+        match step {
+            Ok(res) => Ok(crate::compress::RawDeflateProgress {
+                consumed: res.consumed,
+                written: res.produced,
+                status: if finished {
+                    crate::compress::RawDeflateStatus::Finished
+                } else {
+                    crate::compress::RawDeflateStatus::NeedInput
+                },
+            }),
+            Err(InflateError::OutputOverflow) => Ok(crate::compress::RawDeflateProgress {
+                consumed: input.len(),
+                written: output.len(),
+                status: crate::compress::RawDeflateStatus::NeedOutput,
+            }),
+            Err(err) => Err(err),
         }
-        let res = self.inflate_step(input, output)?;
-        let status = if self.phase == Phase::Finished {
-            self.reset();
-            crate::compress::RawDeflateStatus::Finished
-        } else if res.produced == output.len() && res.consumed < input.len() {
-            crate::compress::RawDeflateStatus::NeedOutput
-        } else {
-            crate::compress::RawDeflateStatus::NeedInput
-        };
-        Ok(crate::compress::RawDeflateProgress {
-            consumed: res.consumed,
-            written: res.produced,
-            status,
-        })
     }
 }
 
@@ -1938,67 +1947,80 @@ mod kani_proofs {
         for &untouched in &dst[dst_len..] {
             assert_eq!(untouched, 0xAA);
         }
+        let ring_start = (usize::from(ring_pos) + WINDOW_SIZE - dist) & WINDOW_MASK;
+        kani::cover!(ring_start + dst_len > WINDOW_SIZE);
+        kani::cover!(ring_start + dst_len <= WINDOW_SIZE);
     }
 
-    /// Prove that [`BitReader`] extracts exact LSB-first bitfields across refills and
-    /// byte-alignment without losing or shifting bits.
+    /// Prove that [`BitReader`] extracts exact LSB-first bitfields across multiple refills
+    /// (including unaligned non-zero `self.count`, `ensure() == false`, and byte-aligned reads
+    /// from both buffered bits and direct input) without losing or shifting bits.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(12)]
     fn prove_bit_reader_refill_peek_consume_and_align() {
-        let bytes: [u8; 6] = kani::any();
+        let bytes: [u8; 7] = kani::any();
         let n1: u8 = kani::any();
         let n2: u8 = kani::any();
         kani::assume((1..=15).contains(&n1));
         kani::assume((1..=15).contains(&n2));
 
         let mut reader = BitReader::new();
-        let mut input: &[u8] = &bytes;
-
-        assert!(reader.ensure(n1, &mut input));
+        let mut chunk1: &[u8] = &bytes[..2];
+        assert!(reader.ensure(n1, &mut chunk1));
         let v1 = reader.peek(n1);
         reader.consume(n1);
 
-        assert!(reader.ensure(n2, &mut input));
-        let v2 = reader.peek(n2);
-        reader.consume(n2);
-
+        let had_enough_in_chunk1 = reader.ensure(n2, &mut chunk1);
+        let mut chunk2: &[u8] = &bytes[2..];
+        let v2 = if !had_enough_in_chunk1 {
+            assert!(reader.ensure(n2, &mut chunk2));
+            let v = reader.peek(n2);
+            reader.consume(n2);
+            v
+        } else {
+            let v = reader.peek(n2);
+            reader.consume(n2);
+            v
+        };
         reader.align_to_byte();
         let next_byte = reader
-            .read_aligned_byte(&mut input)
-            .expect("at least 1 aligned byte must remain in 6-byte input");
+            .read_aligned_byte(&mut chunk2)
+            .expect("at least 1 aligned byte must remain in 7-byte input");
 
-        // Independent 64-bit LSB-first stream oracle.
         let mut word = 0u64;
         for (i, &b) in bytes.iter().enumerate() {
             word |= u64::from(b) << (i * 8);
         }
-        let mask1 = (1u64 << n1) - 1;
-        let mask2 = (1u64 << n2) - 1;
-        assert_eq!(u64::from(v1), word & mask1);
-        assert_eq!(u64::from(v2), (word >> n1) & mask2);
-
+        assert_eq!(u64::from(v1), word & ((1u64 << n1) - 1));
+        assert_eq!(u64::from(v2), (word >> n1) & ((1u64 << n2) - 1));
         let aligned_byte_idx = (usize::from(n1) + usize::from(n2)).div_ceil(8);
         assert_eq!(next_byte, bytes[aligned_byte_idx]);
+
+        kani::cover!(!had_enough_in_chunk1 && n1 % 8 != 0);
+        kani::cover!(had_enough_in_chunk1 && usize::from(n1) + usize::from(n2) == 16);
     }
 
-    /// Prove that [`push_ring_buf_sized`] handles empty chunks, wrapping partial chunks,
-    /// and `data.len() >= N` full-overwrite chunks with exact modular slot placement.
+    /// Prove that [`push_ring_buf_sized`] handles empty chunks, wrapping partial chunks
+    /// (preserving all untouched ring slots), and `data.len() >= N` full-overwrite chunks
+    /// with exact modular slot placement.
     #[kani::proof]
     #[kani::unwind(12)]
     fn prove_push_ring_buf_writes_exact_wrapped_slot() {
         const N: usize = 8;
+        let initial_ring: [u8; N] = kani::any();
         let initial_pos: u16 = kani::any();
         kani::assume(usize::from(initial_pos) < N);
         let chunk: [u8; 10] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= chunk.len());
 
-        let mut ring = [0u8; N];
+        let mut ring = initial_ring;
         let mut ring_pos = initial_pos;
         push_ring_buf_sized::<N>(&mut ring, &mut ring_pos, &chunk[..len]);
 
         if len == 0 {
             assert_eq!(ring_pos, initial_pos);
+            assert_eq!(ring, initial_ring);
         } else if len >= N {
             assert_eq!(ring_pos, 0);
             let probe_idx: usize = kani::any();
@@ -2008,9 +2030,13 @@ mod kani_proofs {
             let expected_pos = ((usize::from(initial_pos) + len) & (N - 1)) as u16;
             assert_eq!(ring_pos, expected_pos);
             let probe_idx: usize = kani::any();
-            kani::assume(probe_idx < len);
-            let expected_slot = (usize::from(initial_pos) + probe_idx) & (N - 1);
-            assert_eq!(ring[expected_slot], chunk[probe_idx]);
+            kani::assume(probe_idx < N);
+            let slot = (usize::from(initial_pos) + probe_idx) & (N - 1);
+            if probe_idx < len {
+                assert_eq!(ring[slot], chunk[probe_idx]);
+            } else {
+                assert_eq!(ring[slot], initial_ring[slot]);
+            }
         }
         kani::cover!(len == 0);
         kani::cover!(len >= N);

@@ -141,8 +141,7 @@ pub struct DisplayProfile {
 }
 
 impl DisplayProfile {
-    pub fn from_blob(blob: &[u8]) -> Option<Self> {
-        let env = od_proto::config::FlexEnvelope::parse(blob).ok()?;
+    fn from_envelope(env: od_proto::config::FlexEnvelope<'_>) -> Option<Self> {
         let disp = env
             .tlvs()
             .get::<od_proto::generated::tlv_schema::DisplayConfig>()
@@ -161,12 +160,30 @@ impl DisplayProfile {
         })
     }
 
+    pub fn from_blob(blob: &[u8]) -> Option<Self> {
+        let env = od_proto::config::FlexEnvelope::parse(blob).ok()?;
+        Self::from_envelope(env)
+    }
+
     /// Strict validation gate for `CMD_CONFIG_WRITE` commits (`OD-97`):
-    /// requires valid outer FlexTLV framing/CRC (`FlexEnvelope::parse_validated`) AND
-    /// a usable display geometry/color scheme (`Self::from_blob`).
-    pub fn validate_for_commit(blob: &[u8]) -> Option<Self> {
-        od_proto::config::FlexEnvelope::parse_validated(blob).ok()?;
-        Self::from_blob(blob)
+    /// requires valid outer FlexTLV framing/CRC + packet multiplicity (`FlexEnvelope::parse_validated`),
+    /// a usable display geometry/color scheme (excluding retired `BwgbrySplit` and mode-only `Bwry16`),
+    /// and a packed frame size within the board's `max_frame_bytes` capacity.
+    pub fn validate_for_commit(blob: &[u8], max_frame_bytes: usize) -> Option<Self> {
+        let env = od_proto::config::FlexEnvelope::parse_validated(blob).ok()?;
+        let profile = Self::from_envelope(env)?;
+        let scheme = wire::ColorScheme::from_wire(u32::from(profile.display.color_scheme))?;
+        if matches!(
+            scheme,
+            wire::ColorScheme::BwgbrySplit | wire::ColorScheme::Bwry16
+        ) {
+            return None;
+        }
+        let frame_len = profile.display.frame_len()?;
+        if frame_len > max_frame_bytes {
+            return None;
+        }
+        Some(profile)
     }
 }
 
@@ -779,6 +796,19 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         request: &[u8],
         config_blob: &[u8],
     ) -> Result<(DeviceReply, usize), DeviceError> {
+        self.handle_drive_write_start_with_scratch(request, config_blob, None)
+    }
+
+    /// Variant of [`Self::handle_drive_write_start`] accepting optional caller scratch
+    /// (at least `MODE_SEQUENCE_OUTPUT_MAX` = 1024 B) so compressed `DisplayMode`
+    /// sequences can be inspected for `Window`/`RECT` capability without stack growth.
+    pub fn handle_drive_write_start_with_scratch(
+        &mut self,
+        request: &[u8],
+        config_blob: &[u8],
+        #[cfg_attr(not(feature = "bounded-inflate"), allow(unused_variables))]
+        sequence_scratch: Option<&mut [u8]>,
+    ) -> Result<(DeviceReply, usize), DeviceError> {
         let was_active = self.active_protocol != ActiveProtocol::None;
         let cmd = od_proto::command::CommandDecoder::decode_direct(request)
             .map_err(|_| DeviceError::InvalidRequest)?;
@@ -799,9 +829,18 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 request.len(),
             );
         };
-        let Ok(Some(mode_meta)) =
-            od_proto::drive_modes::ConfiguredDriveMode::from_flex(&env, 0, config.mode)
-        else {
+        #[cfg(feature = "bounded-inflate")]
+        let mode_meta_res = od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
+            &env,
+            0,
+            config.mode,
+            &mut self.inflater,
+            sequence_scratch,
+        );
+        #[cfg(not(feature = "bounded-inflate"))]
+        let mode_meta_res =
+            od_proto::drive_modes::ConfiguredDriveMode::from_flex(&env, 0, config.mode);
+        let Ok(Some(mode_meta)) = mode_meta_res else {
             return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_MODE, config.mode, request.len());
         };
 
@@ -1655,6 +1694,16 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         request: &[u8],
         config_blob: &[u8],
     ) -> Result<(DeviceReply, usize), DeviceError> {
+        self.handle_drive_write_start_with_scratch(generation, request, config_blob, None)
+    }
+
+    pub fn handle_drive_write_start_with_scratch(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+        config_blob: &[u8],
+        sequence_scratch: Option<&mut [u8]>,
+    ) -> Result<(DeviceReply, usize), DeviceError> {
         if !self.connections.contains(&Some(generation)) {
             return Err(DeviceError::RetiredConnection);
         }
@@ -1672,7 +1721,11 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
                 request.len(),
             ));
         }
-        let (reply, offset) = self.core.handle_drive_write_start(request, config_blob)?;
+        let (reply, offset) = self.core.handle_drive_write_start_with_scratch(
+            request,
+            config_blob,
+            sequence_scratch,
+        )?;
         if self.owner == Some(generation) && !self.core.is_active() {
             self.owner = None;
         } else if self.owner.is_none() && self.core.is_active() {
@@ -3622,30 +3675,43 @@ mod tests {
             (out, len)
         };
 
-        // Valid config with Mono display passes.
+        // Valid config with Mono display passes at exact capacity (800*480/8 = 48_000 B).
         let (valid, valid_len) = build_blob(true, 800, 480, wire::ColorScheme::Mono as u8);
-        let profile = DisplayProfile::validate_for_commit(&valid[..valid_len]).unwrap();
+        let profile = DisplayProfile::validate_for_commit(&valid[..valid_len], 48_000).unwrap();
         assert_eq!(profile.display.width, 800);
         assert_eq!(profile.display.height, 480);
+
+        // One byte below frame capacity is rejected so oversized configs never boot-loop SharedDevice.
+        assert!(DisplayProfile::validate_for_commit(&valid[..valid_len], 47_999).is_none());
 
         // Corrupt FlexTLV CRC is rejected.
         let mut corrupt = valid;
         corrupt[valid_len - 1] ^= 0x01;
-        assert!(DisplayProfile::validate_for_commit(&corrupt[..valid_len]).is_none());
+        assert!(DisplayProfile::validate_for_commit(&corrupt[..valid_len], 96_000).is_none());
 
         // Valid FlexTLV missing DisplayConfig is rejected.
         let (no_disp, no_disp_len) = build_blob(false, 0, 0, 0);
-        assert!(DisplayProfile::validate_for_commit(&no_disp[..no_disp_len]).is_none());
+        assert!(DisplayProfile::validate_for_commit(&no_disp[..no_disp_len], 96_000).is_none());
 
         // Zero width or height is rejected.
         let (zero_w, zero_w_len) = build_blob(true, 0, 480, wire::ColorScheme::Mono as u8);
-        assert!(DisplayProfile::validate_for_commit(&zero_w[..zero_w_len]).is_none());
+        assert!(DisplayProfile::validate_for_commit(&zero_w[..zero_w_len], 96_000).is_none());
         let (zero_h, zero_h_len) = build_blob(true, 800, 0, wire::ColorScheme::Mono as u8);
-        assert!(DisplayProfile::validate_for_commit(&zero_h[..zero_h_len]).is_none());
+        assert!(DisplayProfile::validate_for_commit(&zero_h[..zero_h_len], 96_000).is_none());
 
-        // Unsupported color scheme is rejected.
+        // Unsupported, retired (BwgbrySplit), or mode-only (Bwry16) color schemes are rejected.
         let (bad_scheme, bad_scheme_len) = build_blob(true, 800, 480, 0x7F);
-        assert!(DisplayProfile::validate_for_commit(&bad_scheme[..bad_scheme_len]).is_none());
+        assert!(
+            DisplayProfile::validate_for_commit(&bad_scheme[..bad_scheme_len], 96_000).is_none()
+        );
+        let (split_scheme, split_len) =
+            build_blob(true, 200, 200, wire::ColorScheme::BwgbrySplit as u8);
+        assert!(DisplayProfile::validate_for_commit(&split_scheme[..split_len], 96_000).is_none());
+        let (bwry16_scheme, bwry16_len) =
+            build_blob(true, 200, 200, wire::ColorScheme::Bwry16 as u8);
+        assert!(
+            DisplayProfile::validate_for_commit(&bwry16_scheme[..bwry16_len], 96_000).is_none()
+        );
     }
 }
 

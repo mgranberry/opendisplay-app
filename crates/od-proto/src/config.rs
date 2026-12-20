@@ -1002,6 +1002,13 @@ impl<'a> FlexBuilder<'a> {
         self.running_crc
     }
 
+    #[cfg(kani)]
+    pub(crate) fn set_multiplicity_for_proof(&mut self, id: u8, count: u8) {
+        if let Some(idx) = tlv::packet_multiplicity_index(id) {
+            self.multiplicity.set_count_for_proof(idx, count);
+        }
+    }
+
     /// Stamps length, version and CRC, and returns the finished envelope bytes.
     pub fn finish(self) -> Result<&'a [u8], ConfigError> {
         let Self {

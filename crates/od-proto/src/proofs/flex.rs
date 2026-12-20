@@ -259,7 +259,7 @@ fn proof_flex_builder_rejects_each_length_overflow_before_encoding() {
 /// Prove that the generated `PACKET_MULTIPLICITY` table is bijective with
 /// `packet_multiplicity_index`, every generated limit is in `1..=32`, and
 /// `PacketMultiplicityTracker` never overflows or exceeds any configured bound
-/// while leaving unknown/burned IDs opaque.
+/// while leaving unknown/burned IDs opaque and accurately checking required records.
 #[kani::proof]
 fn proof_packet_multiplicity_tracker_bounds_and_no_overflow() {
     let table_index: usize = kani::any();
@@ -272,6 +272,7 @@ fn proof_packet_multiplicity_tracker_bounds_and_no_overflow() {
     let initial_count: u8 = kani::any();
     let mut tracker = PacketMultiplicityTracker::new();
     if let Some(idx) = packet_multiplicity_index(id) {
+        assert_eq!(PACKET_MULTIPLICITY[idx].id, id);
         let limit = PACKET_MULTIPLICITY[idx].max_instances;
         tracker.set_count_for_proof(idx, initial_count);
         let preflight = tracker.can_record(id);
@@ -297,28 +298,119 @@ fn proof_packet_multiplicity_tracker_bounds_and_no_overflow() {
         kani::cover!(id >= FIRST_EXTENDED_ID);
         kani::cover!(id < FIRST_EXTENDED_ID);
     }
+
+    // Independent verification of check_required() against the 3 pinned @required IDs (0x01, 0x02, 0x04).
+    let has_sys: bool = kani::any();
+    let has_mfg: bool = kani::any();
+    let has_pwr: bool = kani::any();
+    let mut req_tracker = PacketMultiplicityTracker::new();
+    if has_sys {
+        assert_eq!(req_tracker.record(0x01), Ok(()));
+    }
+    if has_mfg {
+        assert_eq!(req_tracker.record(0x02), Ok(()));
+    }
+    if has_pwr {
+        assert_eq!(req_tracker.record(0x04), Ok(()));
+    }
+    if has_sys && has_mfg && has_pwr {
+        assert_eq!(req_tracker.check_required(), Ok(()));
+    } else {
+        assert_eq!(
+            req_tracker.check_required(),
+            Err(ConfigError::MissingRequiredPacket)
+        );
+    }
 }
 
-/// Prove that rejecting a duplicate singleton in `FlexBuilder::push` leaves
-/// `running_crc` and unwritten output storage untouched.
+/// Inductive proof that rejecting a duplicate singleton or an excess repeatable record in
+/// `FlexBuilder::push` never invokes `encode_tlv`, leaves `running_crc` and EVERY byte at
+/// or past `cursor` untouched (checked before `finish()`), and still allows finishing a
+/// valid envelope without unrolling long CRC loops.
 #[kani::proof]
-#[kani::unwind(52)]
+#[kani::unwind(36)]
 fn proof_flex_builder_multiplicity_rejection_leaves_output_unchanged() {
+    struct PanicSingleton;
+    impl TlvEncode<u8> for PanicSingleton {
+        const ID: u8 = SystemConfig::<()>::ID;
+        fn encoded_len(&self) -> usize {
+            SYSTEM_CONFIG_BODY_LEN
+        }
+        fn encode_tlv(&self, _output: &mut [u8]) -> Result<usize, ConfigError> {
+            panic!("encode_tlv must not run when multiplicity preflight rejects")
+        }
+    }
+
+    struct PanicRepeatableNfc;
+    impl TlvEncode<u8> for PanicRepeatableNfc {
+        const ID: u8 = NfcConfig::<()>::ID;
+        fn encoded_len(&self) -> usize {
+            NfcConfig::<()>::HEAD_LEN
+        }
+        fn encode_tlv(&self, _output: &mut [u8]) -> Result<usize, ConfigError> {
+            panic!("encode_tlv must not run when repeatable limit rejects")
+        }
+    }
+
+    // 1. Inductive boundary: pre-set count to MAX_INSTANCES on an empty builder and verify
+    //    both singleton (SystemConfig, max=1) and repeatable (NfcConfig, max=2) reject in
+    //    preflight without touching ANY byte of storage (including the 2-byte header slot).
     const STORAGE_LEN: usize = 64;
-    const FIRST_RECORD_END: usize = OUTER_HEADER_LEN + LEGACY_HEADER_LEN + SYSTEM_CONFIG_BODY_LEN;
+    let test_repeatable: bool = kani::any();
     let mut storage = [0xa5; STORAGE_LEN];
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    {
+        let mut builder = FlexBuilder::new(&mut storage).unwrap();
+        let crc_before = builder.running_crc();
+        if test_repeatable {
+            builder.set_multiplicity_for_proof(NfcConfig::<()>::ID, NfcConfig::<()>::MAX_INSTANCES);
+            assert_eq!(
+                builder.push(&PanicRepeatableNfc),
+                Err(ConfigError::TooManyPackets)
+            );
+        } else {
+            builder.set_multiplicity_for_proof(
+                SystemConfig::<()>::ID,
+                SystemConfig::<()>::MAX_INSTANCES,
+            );
+            assert_eq!(
+                builder.push(&PanicSingleton),
+                Err(ConfigError::TooManyPackets)
+            );
+        }
+        assert_eq!(builder.running_crc(), crc_before);
+    }
+    let witness: usize = kani::any();
+    kani::assume(witness < STORAGE_LEN);
+    assert_eq!(storage[witness], 0xa5);
+
+    // 2. End-to-end singleton push + rejected duplicate checked BEFORE finish(), then valid finish().
+    const FIRST_RECORD_END: usize = OUTER_HEADER_LEN + LEGACY_HEADER_LEN + SYSTEM_CONFIG_BODY_LEN;
+    let mut live_storage = [0xa5; STORAGE_LEN];
+    {
+        let mut builder = FlexBuilder::new(&mut live_storage).unwrap();
+        assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
+        let crc_before = builder.running_crc();
+        assert_eq!(
+            builder.push(&PanicSingleton),
+            Err(ConfigError::TooManyPackets)
+        );
+        assert_eq!(builder.running_crc(), crc_before);
+    }
+    let tail_witness: usize = kani::any();
+    kani::assume(tail_witness >= FIRST_RECORD_END && tail_witness < STORAGE_LEN);
+    assert_eq!(live_storage[tail_witness], 0xa5);
+
+    let mut finish_storage = [0xa5; STORAGE_LEN];
+    let mut builder = FlexBuilder::new(&mut finish_storage).unwrap();
     assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
-    let crc_before = builder.running_crc();
     assert_eq!(
-        builder.push(&SystemConfig::zeroed()),
+        builder.push(&PanicSingleton),
         Err(ConfigError::TooManyPackets)
     );
-    assert_eq!(builder.running_crc(), crc_before);
     let frame = builder.finish().unwrap();
     assert_eq!(frame.len(), FIRST_RECORD_END + OUTER_CRC_LEN);
     assert!(FlexEnvelope::parse_validated(frame).is_ok());
-    let witness: usize = kani::any();
-    kani::assume(witness >= FIRST_RECORD_END + OUTER_CRC_LEN && witness < STORAGE_LEN);
-    assert_eq!(storage[witness], 0xa5);
+
+    kani::cover!(test_repeatable);
+    kani::cover!(!test_repeatable);
 }

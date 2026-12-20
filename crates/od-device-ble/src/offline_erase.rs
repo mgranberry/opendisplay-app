@@ -25,11 +25,24 @@ pub struct OfflineEraseFlash<F> {
     flash: F,
     blank: Option<u32>,
     latest: Option<Record>,
+    pending_bond: Option<Record>,
     next: usize,
-    backup: bool,
+    backup_sector: Option<u32>,
 }
 
 impl<F: BondSector> OfflineEraseFlash<F> {
+    fn is_sector_blank(flash: &mut F, sector: u32) -> Result<bool, F::Error> {
+        let base = sector * SECTOR_SIZE as u32;
+        let mut buf = [0; PROGRAM_BYTES];
+        for offset in (0..SECTOR_SIZE).step_by(PROGRAM_BYTES) {
+            flash.read(base + offset as u32, &mut buf)?;
+            if buf != [0xff; PROGRAM_BYTES] {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The first journal entry is also a valid legacy single-record sector.
     /// A torn entry consumes its slot but does not replace the last good bond.
     pub fn open(mut flash: F, store: &PersistentConfigStore) -> Result<Self, F::Error> {
@@ -46,20 +59,41 @@ impl<F: BondSector> OfflineEraseFlash<F> {
                 latest = Some(record);
             }
         }
-        // Compaction temporarily parks a complete ODBN record in the inactive
-        // ODCF slot. A reset during sector erase may leave stale valid records.
-        let mut scratch = [0; BOND_RECORD_LEN];
-        flash.read(store.inactive_sector() * SECTOR_SIZE as u32, &mut scratch)?;
-        let backup = decode_bond_record(&scratch).is_some();
-        if backup {
-            latest = Some(scratch);
+        // Compaction temporarily parks a complete ODBN record in an inactive
+        // ODCF slot. Scan both non-active config slots so a subsequent
+        // FellBackToDefaults (which flips `inactive_sector()` to Slot A) still
+        // recovers a backup parked in Slot B.
+        let mut backup_sector = None;
+        for sector in [0u32, 1u32] {
+            if store.active_slot() == Some(sector) {
+                continue;
+            }
+            let mut scratch = [0; BOND_RECORD_LEN];
+            flash.read(sector * SECTOR_SIZE as u32, &mut scratch)?;
+            if decode_bond_record(&scratch).is_some() {
+                latest = Some(scratch);
+                backup_sector = Some(sector);
+                break;
+            }
         }
+        // On routine boots (no crashing slots awaiting reclaim, no interrupted
+        // bond backup, and inactive sector already blank), make `blank` ready
+        // immediately without any erase so fast-adv config commits succeed.
+        let blank = if store.failed_sectors().is_empty()
+            && backup_sector.is_none()
+            && Self::is_sector_blank(&mut flash, store.inactive_sector())?
+        {
+            Some(store.inactive_sector())
+        } else {
+            None
+        };
         Ok(Self {
             flash,
-            blank: None,
+            blank,
             latest,
+            pending_bond: None,
             next,
-            backup,
+            backup_sector,
         })
     }
 
@@ -72,9 +106,16 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         self.blank.is_some()
     }
 
+    /// Whether offline preparation still has work (inactive sector reclaim, interrupted
+    /// bond compaction, or a bond queued while the journal was full).
+    pub const fn has_pending_work(&self) -> bool {
+        self.blank.is_none() || self.backup_sector.is_some() || self.pending_bond.is_some()
+    }
+
     /// Call only when no BLE link or advertising session is active (at the healthy
-    /// startup milestone, between advertising windows). Retain the previous config
-    /// until this boot is healthy. Skip erasing already blank sectors on routine resets.
+    /// startup milestone, after advertising has been stopped in the controller).
+    /// Retain the previous config until this boot is healthy. Skip erasing already
+    /// blank sectors on routine resets.
     pub fn prepare(&mut self, store: &mut PersistentConfigStore) -> Result<(), Error<F::Error>> {
         self.blank = None;
         store
@@ -82,33 +123,29 @@ impl<F: BondSector> OfflineEraseFlash<F> {
             .map_err(Error::Boot)?;
         let sector = store.inactive_sector();
         let base = sector * SECTOR_SIZE as u32;
-        if !self.backup {
-            let mut buf = [0; PROGRAM_BYTES];
-            for offset in (0..SECTOR_SIZE).step_by(PROGRAM_BYTES) {
-                self.flash
-                    .read(base + offset as u32, &mut buf)
-                    .map_err(Error::Flash)?;
-                if buf != [0xff; PROGRAM_BYTES] {
-                    self.flash.erase_sector(sector).map_err(Error::Flash)?;
-                    break;
-                }
-            }
-        }
-        if self.backup || self.next == RECORDS {
-            if !self.backup {
-                if let Some(record) = self.latest {
-                    self.flash.write(base, &record).map_err(Error::Flash)?;
-                    let mut copy = [0; BOND_RECORD_LEN];
-                    self.flash.read(base, &mut copy).map_err(Error::Flash)?;
-                    if copy != record {
-                        return Err(Error::Verification);
+        let target_bond = self.pending_bond.or(self.latest);
+        if self.backup_sector.is_some() || self.next == RECORDS || self.pending_bond.is_some() {
+            let backup_sec = match self.backup_sector {
+                Some(sec) => sec,
+                None => {
+                    if !Self::is_sector_blank(&mut self.flash, sector).map_err(Error::Flash)? {
+                        self.flash.erase_sector(sector).map_err(Error::Flash)?;
                     }
-                    self.backup = true;
+                    if let Some(record) = target_bond {
+                        self.flash.write(base, &record).map_err(Error::Flash)?;
+                        let mut copy = [0; BOND_RECORD_LEN];
+                        self.flash.read(base, &mut copy).map_err(Error::Flash)?;
+                        if copy != record {
+                            return Err(Error::Verification);
+                        }
+                        self.backup_sector = Some(sector);
+                    }
+                    sector
                 }
-            }
+            };
             self.flash.erase_bond().map_err(Error::Flash)?;
             self.next = 0;
-            if let Some(record) = self.latest {
+            if let Some(record) = target_bond {
                 self.flash.program_bond(0, &record).map_err(Error::Flash)?;
                 let mut copy = [0; BOND_RECORD_LEN];
                 self.flash.read_bond(0, &mut copy).map_err(Error::Flash)?;
@@ -116,9 +153,16 @@ impl<F: BondSector> OfflineEraseFlash<F> {
                     return Err(Error::Verification);
                 }
                 self.next = 1;
-                self.flash.erase_sector(sector).map_err(Error::Flash)?;
-                self.backup = false;
+                self.latest = Some(record);
+                if self.backup_sector.is_some() {
+                    self.flash.erase_sector(backup_sec).map_err(Error::Flash)?;
+                    self.backup_sector = None;
+                }
             }
+            self.pending_bond = None;
+        }
+        if !Self::is_sector_blank(&mut self.flash, sector).map_err(Error::Flash)? {
+            self.flash.erase_sector(sector).map_err(Error::Flash)?;
         }
         self.blank = Some(sector);
         Ok(())
@@ -126,10 +170,14 @@ impl<F: BondSector> OfflineEraseFlash<F> {
 
     pub async fn save_bond(&mut self, bond: &BondInformation) -> Result<(), Error<F::Error>> {
         let record = encode_bond_record(bond);
-        if self.latest == Some(record) {
+        if self.latest == Some(record) && self.pending_bond.is_none() {
             return Ok(());
         }
-        if self.backup || self.next == RECORDS {
+        if self.backup_sector.is_some() || self.next == RECORDS {
+            // Queue the updated bond so the next offline `prepare()` compacts
+            // and flushes it rather than silently dropping the pairing. Keep
+            // `self.latest` reflecting the last durable record until committed.
+            self.pending_bond = Some(record);
             return Err(Error::NotPrepared);
         }
         let offset = self.next * BOND_RECORD_LEN;
@@ -152,6 +200,7 @@ impl<F: BondSector> OfflineEraseFlash<F> {
             return Err(Error::Verification);
         }
         self.latest = Some(record);
+        self.pending_bond = None;
         Ok(())
     }
 }
@@ -447,8 +496,6 @@ mod tests {
             slot.copy_from_slice(&encode_bond_record(&bond(i as u128 + 1)));
         }
         let mut driver = OfflineEraseFlash::open(flash, &store).unwrap();
-        driver.flash.live = true;
-        assert!(block_on(driver.save_bond(&bond(99))).is_err());
         driver.flash.live = false;
         driver.flash.fail_at = Some(2); // restore torn after bond sector erase
         assert!(driver.prepare(&mut store).is_err());
@@ -511,5 +558,98 @@ mod tests {
             o5.recovery,
             od_device::storage::BootRecovery::DefaultInitial
         );
+    }
+
+    #[test]
+    fn interrupted_compaction_in_slot_b_survives_fallback_to_defaults_from_slot_a() {
+        let mut def_buf = [0u8; 128];
+        let mut a_buf = [0u8; 128];
+        let def_cfg = config(&mut def_buf, 400);
+        let a_cfg = config(&mut a_buf, 600);
+
+        let mut flash = Flash::new();
+        let mut out = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        // Active config in Slot A; Slot B is inactive and gets the ODBN compaction backup.
+        let mut store = PersistentConfigStore::new();
+        store.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        store.commit(&mut flash, a_cfg).unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+        for (i, slot) in flash.bonds.as_chunks_mut::<48>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&encode_bond_record(&bond(i as u128 + 1)));
+        }
+        // Interrupt compaction after backing up ODBN to Slot B and erasing bond sector.
+        let mut driver = OfflineEraseFlash::open(flash, &store).unwrap();
+        driver.flash.fail_at = Some(driver.flash.programs + 2);
+        assert!(driver.prepare(&mut store).is_err());
+        driver.flash.fail_at = None;
+        let mut flash = driver.flash;
+
+        // Now Slot A crashes 3 times -> Boot 4 enters FellBackToDefaults (active_slot = None,
+        // inactive_sector = Slot A), while the ONLY bond copy is parked in Slot B!
+        for _ in 0..od_device::storage::BOOT_LOOP_THRESHOLD {
+            let mut s = PersistentConfigStore::new();
+            s.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        }
+        let mut s4 = PersistentConfigStore::new();
+        let o4 = s4.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        assert_eq!(
+            o4.recovery,
+            od_device::storage::BootRecovery::FellBackToDefaults
+        );
+
+        let mut driver = OfflineEraseFlash::open(flash, &s4).unwrap();
+        assert_eq!(driver.load_bond().unwrap().ltk.0, 85);
+        assert!(!driver.is_prepared());
+        driver.prepare(&mut s4).unwrap();
+        assert!(driver.is_prepared());
+        assert_eq!(
+            &driver.flash.config[SECTOR_SIZE..2 * SECTOR_SIZE],
+            &[0xff; SECTOR_SIZE]
+        );
+        let reopened = OfflineEraseFlash::open(driver.flash, &s4).unwrap();
+        assert_eq!(reopened.load_bond().unwrap().ltk.0, 85);
+    }
+
+    #[test]
+    fn routine_boot_with_blank_inactive_slot_is_immediately_prepared_and_queues_full_journal_bond()
+    {
+        let mut def_buf = [0u8; 128];
+        let def_cfg = config(&mut def_buf, 400);
+        let mut flash = Flash::new();
+        let mut out = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        // Commit v1 to Slot A (Slot B remains all-0xFF) and mark healthy.
+        let mut store = PersistentConfigStore::new();
+        store.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        store.commit(&mut flash, def_cfg).unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+
+        // Fill the 85-entry bond journal.
+        for (i, slot) in flash.bonds.as_chunks_mut::<48>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&encode_bond_record(&bond(i as u128 + 1)));
+        }
+
+        // Next routine boot: Slot B is already blank, so open() prepares blank immediately.
+        let mut s2 = PersistentConfigStore::new();
+        s2.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        let mut driver = OfflineEraseFlash::open(flash, &s2).unwrap();
+        assert!(driver.is_prepared());
+
+        // Pairing while journal is full queues pending_bond instead of losing it.
+        driver.flash.live = true;
+        assert!(matches!(
+            block_on(driver.save_bond(&bond(999))),
+            Err(Error::NotPrepared)
+        ));
+        assert!(driver.has_pending_work());
+        assert_eq!(driver.load_bond().unwrap().ltk.0, 85);
+
+        // Offline prepare() compacts and flushes the queued bond to flash.
+        driver.flash.live = false;
+        driver.prepare(&mut s2).unwrap();
+        assert!(!driver.has_pending_work());
+        assert_eq!(driver.load_bond().unwrap().ltk.0, 999);
+        let reopened = OfflineEraseFlash::open(driver.flash, &s2).unwrap();
+        assert_eq!(reopened.load_bond().unwrap().ltk.0, 999);
     }
 }

@@ -109,6 +109,8 @@ struct X4ConfigPersistence<'d> {
     config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
     config_len: usize,
     reboot_flag: bool,
+    boot_loaded: bool,
+    ota_settled: bool,
 }
 
 impl<'d> X4ConfigPersistence<'d> {
@@ -116,6 +118,8 @@ impl<'d> X4ConfigPersistence<'d> {
         self.flash = None;
         self.store = PersistentConfigStore::new();
         self.reboot_flag = true;
+        self.boot_loaded = false;
+        self.ota_settled = false;
         let len = match flash {
             Some(mut region) => match self.store.boot_and_load(
                 &mut region,
@@ -123,6 +127,7 @@ impl<'d> X4ConfigPersistence<'d> {
                 &mut self.config_buf,
             ) {
                 Ok(outcome) => {
+                    self.boot_loaded = true;
                     if !matches!(outcome.recovery, BootRecovery::None) {
                         esp_println::println!(
                             "config boot recovery={:?} gen={} unconfirmed={}",
@@ -162,14 +167,20 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
         if blob.len() > MAX_PERSISTED_CONFIG_LEN
-            || od_device::DisplayProfile::validate_for_commit(blob).is_none()
+            || od_device::DisplayProfile::validate_for_commit(blob, FRAME_CAPACITY).is_none()
         {
-            return Err(ConfigCommitError);
+            return Err(ConfigCommitError::Failed);
         }
+        let flash = self.flash.as_mut().ok_or(ConfigCommitError::Failed)?;
         self.store
-            .commit_async(self.flash.as_mut().ok_or(ConfigCommitError)?, blob)
+            .commit_async(flash, blob)
             .await
-            .map_err(|_| ConfigCommitError)?;
+            .map_err(|err| match err {
+                od_device::storage::StorageError::Flash(
+                    od_device_ble::offline_erase::Error::NotPrepared,
+                ) => ConfigCommitError::Busy,
+                _ => ConfigCommitError::Failed,
+            })?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
@@ -231,22 +242,39 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     async fn confirm_advertising_healthy(&mut self) -> bool {
+        if !self.allow_write() {
+            return false;
+        }
         let mut settled = true;
-        let can_write = self.allow_write();
         if let Some(flash) = self.flash.as_mut() {
-            if !can_write {
-                settled = false;
-            } else if !self.store.is_boot_healthy() || !flash.is_prepared() {
+            if !self.store.is_boot_healthy() || flash.has_pending_work() {
                 if let Err(err) = flash.prepare(&mut self.store) {
                     esp_println::println!("offline flash preparation failed: {:?}", err);
                     settled = false;
                 }
             }
+        } else if self.boot_loaded {
+            settled = false;
         }
-        let outcome = crate::ota::mark_ota_valid();
-        esp_println::println!("ble: advertising confirmed, ota={outcome:?}");
-        settled &= outcome.is_settled();
-        settled
+        if !self.ota_settled {
+            let outcome = crate::ota::mark_ota_valid();
+            esp_println::println!("ble: advertising confirmed, ota={outcome:?}");
+            self.ota_settled = outcome.is_settled();
+        }
+        settled && self.ota_settled
+    }
+
+    async fn on_ble_offline(&mut self) {
+        if !self.store.is_boot_healthy() || !self.allow_write() {
+            return;
+        }
+        if let Some(flash) = self.flash.as_mut() {
+            if flash.has_pending_work() {
+                if let Err(err) = flash.prepare(&mut self.store) {
+                    esp_println::println!("offline flash maintenance failed: {:?}", err);
+                }
+            }
+        }
     }
 
     fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
@@ -300,10 +328,13 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         &mut self,
         bond: &od_device_ble::BondInformation,
     ) -> Result<(), ConfigCommitError> {
-        let flash = self.flash.as_mut().ok_or(ConfigCommitError)?;
+        let flash = self.flash.as_mut().ok_or(ConfigCommitError::Failed)?;
         if let Err(err) = flash.save_bond(bond).await {
-            esp_println::println!("save_bond failed: {:?}", err);
-            return Err(ConfigCommitError);
+            esp_println::println!("save_bond deferred/failed: {:?}", err);
+            return Err(match err {
+                od_device_ble::offline_erase::Error::NotPrepared => ConfigCommitError::Busy,
+                _ => ConfigCommitError::Failed,
+            });
         }
         Ok(())
     }
@@ -408,6 +439,8 @@ pub fn boot_config(flash: Option<EspFlashRegion<'static>>) -> &'static mut BootC
             config_buf: [0u8; MAX_PERSISTED_CONFIG_LEN],
             config_len: 0,
             reboot_flag: true,
+            boot_loaded: false,
+            ota_settled: false,
         },
         default_buf: [0u8; 1280],
         default_len: 0,

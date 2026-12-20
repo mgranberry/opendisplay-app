@@ -262,6 +262,13 @@ fn parse_packet_specs(
             }
         }
     }
+    if let Some((start_line, _)) = active_doc {
+        return Err(format!(
+            "{}:{start_line}: unterminated /** doc comment",
+            path.display()
+        )
+        .into());
+    }
     Ok(packets)
 }
 
@@ -294,7 +301,19 @@ fn parse_packet_doc(
                     let parsed = u8::from_str_radix(hex, 16).map_err(|_| {
                         format!("{}:{line_number}: invalid @packet ID {raw}", path.display())
                     })?;
-                    packet_id = Some(parsed);
+                    if packet_id.replace(parsed).is_some() {
+                        return Err(format!(
+                            "{}:{line_number}: duplicate @packet in one doc comment",
+                            path.display()
+                        )
+                        .into());
+                    }
+                } else if !matches!(raw, "outer" | "single" | "single-ex") {
+                    return Err(format!(
+                        "{}:{line_number}: unsupported @packet value {raw}",
+                        path.display()
+                    )
+                    .into());
                 }
                 i += 2;
             }
@@ -680,10 +699,16 @@ enum FutureAliasValue {
         assert!(mode.repeatable);
         assert_eq!(mode.max_instances, 32);
 
-        // Missing max=N or max=0 on @repeatable must fail loudly.
+        // Missing max=N or max=0 on @repeatable, unterminated /**, bad @packet, or duplicate @packet must fail loudly.
         let missing_max = "/** @struct Bad  @packet 0x20  @repeatable\n * @doc \"bad\" */\n";
         assert!(parse(missing_max, Path::new("fixture.h")).is_err());
         let zero_max = "/** @struct Bad  @packet 0x20  @repeatable max=0\n * @doc \"bad\" */\n";
         assert!(parse(zero_max, Path::new("fixture.h")).is_err());
+        let unterminated = "/** @struct Bad  @packet 0x20\n * @doc \"oops\"\n";
+        assert!(parse(unterminated, Path::new("fixture.h")).is_err());
+        let non_hex_packet = "/** @struct Bad  @packet 32  @doc \"typo\" */\n";
+        assert!(parse(non_hex_packet, Path::new("fixture.h")).is_err());
+        let dup_in_block = "/** @struct Bad  @packet 0x20  @packet 0x21  @doc \"dup\" */\n";
+        assert!(parse(dup_in_block, Path::new("fixture.h")).is_err());
     }
 }

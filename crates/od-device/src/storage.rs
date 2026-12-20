@@ -410,6 +410,7 @@ impl PersistentConfigStore {
             .map_err(StorageError::Flash)?;
         flash.write(base, &header).map_err(StorageError::Flash)?;
 
+        self.failed_sectors.clear(sector_index);
         self.active_slot = Some(target_slot);
         self.active_generation = next_gen;
         Ok(next_gen)
@@ -439,9 +440,18 @@ impl PersistentConfigStore {
             .await
             .map_err(StorageError::Flash)?;
 
+        self.failed_sectors.clear(sector_index);
         self.active_slot = Some(target_slot);
         self.active_generation = next_gen;
         Ok(next_gen)
+    }
+
+    /// Currently active config slot sector (`Some(0)` or `Some(1)`), or `None` when running on defaults.
+    pub const fn active_slot(&self) -> Option<u32> {
+        match self.active_slot {
+            Some(slot) => Some(slot as u32),
+            None => None,
+        }
     }
 
     /// Inactive sector for the next commit. A blocking driver may reclaim
@@ -604,14 +614,19 @@ enum BootLogScan {
 }
 
 fn scan_boot_log(log: &[u8; SECTOR_SIZE]) -> BootLogScan {
-    if log[..BOOT_LOG_FIRST_ENTRY] != BOOT_LOG_MAGIC {
+    scan_boot_log_slice(log)
+}
+
+fn scan_boot_log_slice(log: &[u8]) -> BootLogScan {
+    if log.len() < BOOT_LOG_FIRST_ENTRY || log[..BOOT_LOG_FIRST_ENTRY] != BOOT_LOG_MAGIC {
         return BootLogScan::Unformatted;
     }
+    let end = log.len() - (log.len() - BOOT_LOG_FIRST_ENTRY) % BOOT_ENTRY_STRIDE;
     let state_at = |offset: usize| log[offset];
-    let first_erased = (BOOT_LOG_FIRST_ENTRY..SECTOR_SIZE)
+    let first_erased = (BOOT_LOG_FIRST_ENTRY..end)
         .step_by(BOOT_ENTRY_STRIDE)
         .find(|&offset| state_at(offset) == BOOT_ENTRY_ERASED)
-        .unwrap_or(SECTOR_SIZE);
+        .unwrap_or(end);
 
     let mut streak = 0u16;
     for offset in (BOOT_LOG_FIRST_ENTRY..first_erased)
@@ -1416,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn power_loss_between_reclaim_erase_and_healthy_mark_keeps_recovered_config() {
+    fn transient_write_error_after_reclaim_erase_retries_and_keeps_recovered_config() {
         let mut flash = AsyncMemFlash::new();
         let (def_cfg, def_len) = make_config(1, 0);
         let (cfg_v1, v1_len) = make_config(2, 0);
@@ -1440,7 +1455,7 @@ mod tests {
             assert_eq!(o.generation, 2);
         }
 
-        // Boot 4 recovers to v1 and schedules Slot B for reclaim. Inject power loss
+        // Boot 4 recovers to v1 and schedules Slot B for reclaim. Inject transient write error
         // right after erasing Slot B (before writing BOOT_ENTRY_HEALTHY).
         let mut s4 = PersistentConfigStore::new();
         let o4 = block_on_ready(s4.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
@@ -1459,16 +1474,12 @@ mod tests {
         assert!(!s4.is_boot_healthy());
         flash.fail_write_after = None;
 
-        // Boot 5 sees the crash streak still >= threshold and Slot B already erased:
-        // must stay on safe defaults (not resurrect v2), and once healthy, never loops.
-        // Better yet, if Boot 4 had retried mark_boot_healthy_async before power loss,
-        // v1 would stay active; here verify Slot B is truly gone and cannot be resurrected.
+        // Slot B is already erased; same-boot retry marks healthy without re-erasing.
         assert_eq!(
             &flash.inner.data
                 [SECTOR_SLOT_B as usize * SECTOR_SIZE..SECTOR_SLOT_B as usize * SECTOR_SIZE + 4],
             &[0xFF; 4]
         );
-        // Retry mark_boot_healthy_async on s4 succeeds cleanly without re-erasing.
         block_on_ready(s4.mark_boot_healthy_async(&mut flash)).unwrap();
         assert!(s4.is_boot_healthy());
 
@@ -1478,6 +1489,99 @@ mod tests {
         assert_eq!(o5.recovery, BootRecovery::None);
         assert_eq!(o5.generation, 1);
         assert_eq!(&buf[..o5.len], &cfg_v1[..v1_len]);
+    }
+
+    #[test]
+    fn power_loss_reboot_between_reclaim_erase_and_healthy_mark_never_resurrects_bad_slot() {
+        let mut flash = AsyncMemFlash::new();
+        let (def_cfg, def_len) = make_config(1, 0);
+        let (cfg_v1, v1_len) = make_config(2, 0);
+        let (cfg_v2, v2_len) = make_config(3, 0);
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        let mut store = PersistentConfigStore::new();
+        block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
+        block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
+        block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])).unwrap();
+
+        for _ in 0..BOOT_LOOP_THRESHOLD {
+            let mut s = PersistentConfigStore::new();
+            block_on_ready(s.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+                .unwrap();
+        }
+
+        // Boot 4 erases crashing Slot B, then loses power before writing BOOT_ENTRY_HEALTHY.
+        let mut s4 = PersistentConfigStore::new();
+        block_on_ready(s4.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf)).unwrap();
+        flash.writes = 0;
+        flash.fail_write_after = Some(0);
+        assert!(block_on_ready(s4.mark_boot_healthy_async(&mut flash)).is_err());
+        flash.fail_write_after = None;
+
+        // Actual reboot (Boot 5): Slot B is already gone and streak == 4 >= 3, so Boot 5
+        // falls back safely to defaults (never resurrecting crashing v2) and stabilizes.
+        let mut s5 = PersistentConfigStore::new();
+        let o5 = block_on_ready(s5.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(o5.recovery, BootRecovery::FellBackToDefaults);
+        assert_eq!(o5.generation, 0);
+        assert_eq!(&buf[..o5.len], &def_cfg[..def_len]);
+        block_on_ready(s5.mark_boot_healthy_async(&mut flash)).unwrap();
+
+        // Boot 6 stays cleanly on defaults with zero crash streak.
+        let mut s6 = PersistentConfigStore::new();
+        let o6 = block_on_ready(s6.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(o6.recovery, BootRecovery::DefaultInitial);
+        assert_eq!(o6.unconfirmed_boots, 0);
+        assert_eq!(&buf[..o6.len], &def_cfg[..def_len]);
+    }
+
+    #[test]
+    fn commit_over_failed_slot_clears_failed_sectors_so_healthy_mark_keeps_new_config() {
+        let mut flash = AsyncMemFlash::new();
+        let (def_cfg, def_len) = make_config(1, 0);
+        let (cfg_v1, v1_len) = make_config(2, 0);
+        let (cfg_v2, v2_len) = make_config(3, 0);
+        let (cfg_v3, v3_len) = make_config(4, 0);
+        let mut buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+        let mut store = PersistentConfigStore::new();
+        block_on_ready(store.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        block_on_ready(store.commit_async(&mut flash, &cfg_v1[..v1_len])).unwrap();
+        block_on_ready(store.mark_boot_healthy_async(&mut flash)).unwrap();
+        block_on_ready(store.commit_async(&mut flash, &cfg_v2[..v2_len])).unwrap();
+
+        for _ in 0..BOOT_LOOP_THRESHOLD {
+            let mut s = PersistentConfigStore::new();
+            block_on_ready(s.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+                .unwrap();
+        }
+
+        // Boot 4 rolls back to v1 (Slot A), marking Slot B as failed.
+        let mut s4 = PersistentConfigStore::new();
+        let o4 = block_on_ready(s4.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(o4.recovery, BootRecovery::RolledBackToPrevious);
+        assert_eq!(s4.failed_sectors(), FailedSectors::SLOT_B);
+
+        // Before mark_boot_healthy runs, a new config v3 is committed into inactive Slot B.
+        let gen3 = block_on_ready(s4.commit_async(&mut flash, &cfg_v3[..v3_len])).unwrap();
+        assert_eq!(gen3, 2);
+        assert_eq!(s4.failed_sectors(), FailedSectors::NONE);
+
+        // Subsequent mark_boot_healthy MUST NOT erase the newly committed Slot B!
+        block_on_ready(s4.mark_boot_healthy_async(&mut flash)).unwrap();
+
+        let mut s5 = PersistentConfigStore::new();
+        let o5 = block_on_ready(s5.boot_and_load_async(&mut flash, &def_cfg[..def_len], &mut buf))
+            .unwrap();
+        assert_eq!(o5.recovery, BootRecovery::None);
+        assert_eq!(o5.generation, 2);
+        assert_eq!(&buf[..o5.len], &cfg_v3[..v3_len]);
     }
 
     #[test]
@@ -1761,8 +1865,9 @@ mod kani_proofs {
     }
 
     /// Closed-loop inductive proof that NO boot loop can occur for any initial slot state,
-    /// arbitrary crash streak, arbitrary crashing-slot subset, arbitrary boot-log rollover
-    /// timing, or mid-reclaim power loss (assuming firmware defaults are healthy):
+    /// arbitrary crash streak, arbitrary crashing-slot subset, arbitrary completed boot-log
+    /// rollover timing, or mid-reclaim power loss—assuming firmware defaults are healthy and
+    /// power is not pulled mid-erase of the boot-log sector itself (once every 1023 boots):
     ///
     /// 1. **Bounded termination:** From any `(slot_a, slot_b, streak)`, the device reaches a
     ///    healthy boot in at most `BOOT_LOOP_DEFAULTS_THRESHOLD + 1` (7) boots.
@@ -1898,18 +2003,109 @@ mod kani_proofs {
         kani::cover!(mid_reclaim_power_loss);
     }
 
+    /// Prove that `scan_boot_log_slice` accurately computes `first_erased` and trailing
+    /// unconfirmed `streak`, and that appending `BOOT_ENTRY_UNCONFIRMED` increments `streak`
+    /// by 1 while overwriting it with `BOOT_ENTRY_HEALTHY` resets `streak` to 0.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_scan_boot_log_transitions_match_streak_model() {
+        const WORDS: usize = 6;
+        const LOG_LEN: usize = BOOT_LOG_FIRST_ENTRY + WORDS * BOOT_ENTRY_STRIDE;
+        let mut log = [BOOT_ENTRY_ERASED; LOG_LEN];
+
+        let formatted: bool = kani::any();
+        if !formatted {
+            let bad_magic: [u8; 4] = kani::any();
+            kani::assume(bad_magic != BOOT_LOG_MAGIC);
+            log[..4].copy_from_slice(&bad_magic);
+            assert!(matches!(
+                scan_boot_log_slice(&log),
+                BootLogScan::Unformatted
+            ));
+            return;
+        }
+
+        log[..4].copy_from_slice(&BOOT_LOG_MAGIC);
+        let used: usize = kani::any();
+        kani::assume(used <= WORDS);
+        let mut expected_streak = 0u16;
+        for i in 0..used {
+            let is_unconfirmed: bool = kani::any();
+            let state = if is_unconfirmed {
+                expected_streak += 1;
+                BOOT_ENTRY_UNCONFIRMED
+            } else {
+                expected_streak = 0;
+                BOOT_ENTRY_HEALTHY
+            };
+            let off = BOOT_LOG_FIRST_ENTRY + i * BOOT_ENTRY_STRIDE;
+            log[off..off + BOOT_ENTRY_STRIDE].copy_from_slice(&boot_entry_word(state));
+        }
+
+        let BootLogScan::Entries {
+            first_erased,
+            streak,
+        } = scan_boot_log_slice(&log)
+        else {
+            panic!("formatted boot log must scan as Entries");
+        };
+        assert_eq!(
+            first_erased,
+            BOOT_LOG_FIRST_ENTRY + used * BOOT_ENTRY_STRIDE
+        );
+        assert_eq!(streak, expected_streak);
+
+        if used < WORDS {
+            log[first_erased..first_erased + BOOT_ENTRY_STRIDE]
+                .copy_from_slice(&boot_entry_word(BOOT_ENTRY_UNCONFIRMED));
+            let BootLogScan::Entries {
+                first_erased: next_erased,
+                streak: next_streak,
+            } = scan_boot_log_slice(&log)
+            else {
+                panic!("appended boot log must scan as Entries");
+            };
+            assert_eq!(next_erased, first_erased + BOOT_ENTRY_STRIDE);
+            assert_eq!(next_streak, expected_streak + 1);
+
+            log[first_erased..first_erased + BOOT_ENTRY_STRIDE]
+                .copy_from_slice(&boot_entry_word(BOOT_ENTRY_HEALTHY));
+            let BootLogScan::Entries {
+                first_erased: healthy_erased,
+                streak: healthy_streak,
+            } = scan_boot_log_slice(&log)
+            else {
+                panic!("healthy boot log must scan as Entries");
+            };
+            assert_eq!(healthy_erased, next_erased);
+            assert_eq!(healthy_streak, 0);
+        }
+        kani::cover!(used == 0);
+        kani::cover!(used == WORDS);
+        kani::cover!(expected_streak >= BOOT_LOOP_THRESHOLD);
+    }
+
     /// Prove that [`encode_slot_header`] / [`decode_slot_header`] round-trips every valid
-    /// `(generation, payload_len, payload_crc)` and rejects ANY single-bit flip across all 16
-    /// header bytes (bytes `0..4` via `SLOT_MAGIC`, `2..14` via `config_crc`, `14..16` via CRC).
+    /// `(generation, payload_len, payload_crc)`, rejects ANY single-bit flip across all 16
+    /// header bytes, and rejects invalid metadata (`generation == 0`, `payload_len == 0`,
+    /// `payload_len > MAX_PERSISTED_CONFIG_LEN`) even with valid magic and CRC.
     #[kani::proof]
     fn prove_slot_header_encode_preserves_fields_and_detects_bitflip() {
         let generation: u32 = kani::any();
         let payload_len: u16 = kani::any();
         let payload_crc: u16 = kani::any();
-        kani::assume(generation > 0);
-        kani::assume(payload_len > 0 && usize::from(payload_len) <= MAX_PERSISTED_CONFIG_LEN);
-
         let header = encode_slot_header(generation, payload_len, payload_crc);
+        let is_valid = generation > 0
+            && payload_len > 0
+            && usize::from(payload_len) <= MAX_PERSISTED_CONFIG_LEN;
+        if !is_valid {
+            assert!(decode_slot_header(&header).is_none());
+            kani::cover!(generation == 0);
+            kani::cover!(payload_len == 0);
+            kani::cover!(usize::from(payload_len) > MAX_PERSISTED_CONFIG_LEN);
+            return;
+        }
+
         let decoded = decode_slot_header(&header).expect("valid encoded header must decode");
         assert_eq!(decoded.generation, generation);
         assert_eq!(decoded.payload_len, usize::from(payload_len));

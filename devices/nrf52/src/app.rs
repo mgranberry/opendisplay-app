@@ -48,6 +48,7 @@ struct NrfConfigPersistence<'d> {
     reboot_flag: bool,
     has_wake_source: bool,
     config_loaded: bool,
+    ota_settled: bool,
 }
 
 impl<'d> NrfConfigPersistence<'d> {
@@ -93,6 +94,7 @@ impl<'d> NrfConfigPersistence<'d> {
             reboot_flag: true,
             has_wake_source: false,
             config_loaded,
+            ota_settled: false,
         }
     }
 }
@@ -107,14 +109,14 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         // display configs before erasing the inactive slot.
         if !self.config_loaded
             || blob.len() > MAX_PERSISTED_CONFIG_LEN
-            || od_device::DisplayProfile::validate_for_commit(blob).is_none()
+            || od_device::DisplayProfile::validate_for_commit(blob, FRAME_CAPACITY).is_none()
         {
-            return Err(ConfigCommitError);
+            return Err(ConfigCommitError::Failed);
         }
         self.store
             .commit_async(&mut self.flash, blob)
             .await
-            .map_err(|_| ConfigCommitError)?;
+            .map_err(|_| ConfigCommitError::Failed)?;
         self.config_buf[..blob.len()].copy_from_slice(blob);
         self.config_len = blob.len();
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
@@ -156,26 +158,31 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     async fn confirm_advertising_healthy(&mut self) -> bool {
+        if !self.allow_write() {
+            return false;
+        }
         let mut settled = true;
-        if self.config_loaded {
-            if !self.allow_write() {
-                settled = false;
-            } else if self
+        if self.config_loaded
+            && !self.store.is_boot_healthy()
+            && self
                 .store
                 .mark_boot_healthy_async(&mut self.flash)
                 .await
                 .is_err()
-            {
-                defmt::warn!("mark_boot_healthy_async failed");
-                settled = false;
+        {
+            defmt::warn!("mark_boot_healthy_async failed");
+            settled = false;
+        }
+        if !self.ota_settled {
+            if let Some(ota_flash) = self.ota_flash {
+                let outcome = crate::ota::mark_ota_booted(ota_flash).await;
+                crate::usb_println!("ble: advertising confirmed, ota={outcome:?}");
+                self.ota_settled = outcome.is_settled();
+            } else {
+                self.ota_settled = true;
             }
         }
-        if let Some(ota_flash) = self.ota_flash {
-            let outcome = crate::ota::mark_ota_booted(ota_flash).await;
-            crate::usb_println!("ble: advertising confirmed, ota={outcome:?}");
-            settled &= outcome.is_settled();
-        }
-        settled
+        settled && self.ota_settled
     }
 
     fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
@@ -247,7 +254,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         let record = encode_bond_record(bond);
         if self.flash.write_bond(&record).await.is_err() {
             defmt::warn!("save_bond failed");
-            return Err(ConfigCommitError);
+            return Err(ConfigCommitError::Failed);
         }
         Ok(())
     }
@@ -302,6 +309,9 @@ impl ConfigPersistence for NrfFallbackPersistence<'_> {
     async fn mark_healthy(&mut self) {}
 
     async fn confirm_advertising_healthy(&mut self) -> bool {
+        if !self.allow_write() {
+            return false;
+        }
         let outcome = crate::ota::mark_ota_booted(self.ota_flash).await;
         crate::usb_println!("ble: advertising confirmed (fallback), ota={outcome:?}");
         outcome.is_settled()

@@ -630,4 +630,50 @@ fn raw_deflate_inflate_and_error_bounds() {
     assert_eq!(prog.consumed, raw_stream.len());
     assert_eq!(prog.written, payload.len());
     assert_eq!(&out[..prog.written], payload.as_slice());
+
+    // NeedOutput on small output buffer (even when BitReader eagerly buffers all input),
+    // NeedInput on truncated stream, and zero sticky state across abandoned zlib sessions!
+    let mut small = vec![0u8; 4];
+    let p_small = inf.decode_raw(raw_stream, &mut small).unwrap();
+    assert_eq!(p_small.status, RawDeflateStatus::NeedOutput);
+
+    let p_trunc = inf
+        .decode_raw(&raw_stream[..raw_stream.len() - 1], &mut out)
+        .unwrap();
+    assert_eq!(p_trunc.status, RawDeflateStatus::NeedInput);
+
+    inf.begin(100).unwrap();
+    let p_ok = inf.decode_raw(raw_stream, &mut out).unwrap();
+    assert_eq!(p_ok.status, RawDeflateStatus::Finished);
+    assert_eq!(p_ok.written, payload.len());
+    assert_eq!(p_ok.consumed, raw_stream.len());
+    assert_eq!(&out[..p_ok.written], payload.as_slice());
+
+    // Raw DEFLATE with distance = 600 (> 512, <= 1024): decode_raw must accept 1024 B window!
+    let mut wide_payload = vec![0u8; 605];
+    for (i, b) in wide_payload[..600].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    for i in 0..5 {
+        wide_payload[600 + i] = wide_payload[i];
+    }
+    let mut ww = BitWriter::new(0x18);
+    ww.write_bits_lsb(1, 1); // bfinal
+    ww.write_bits_lsb(1, 2); // fixed
+    for &b in &wide_payload[..600] {
+        ww.write_fixed_literal(u16::from(b));
+    }
+    // len 5 = sym 259 (base 5, 0 extra); dist 600 = sym 18 (base 513, 8 extra bits = 87).
+    ww.write_fixed_literal(259);
+    ww.write_fixed_dist(18);
+    ww.write_bits_lsb(600 - 513, 8);
+    ww.write_fixed_literal(256); // EOB
+    let wide_zlib = ww.finish(&wide_payload);
+    let wide_raw = &wide_zlib[2..wide_zlib.len() - 4];
+
+    let mut wide_out = vec![0u8; wide_payload.len()];
+    let p_wide = inf.decode_raw(wide_raw, &mut wide_out).unwrap();
+    assert_eq!(p_wide.status, RawDeflateStatus::Finished);
+    assert_eq!(p_wide.written, wide_payload.len());
+    assert_eq!(wide_out, wide_payload);
 }

@@ -100,7 +100,10 @@ pub fn generate(
                     "packet {id:#04x} ({name}) missing @packet declaration in opendisplay_structs.h"
                 )
             })?;
-            if let Some(yaml_required) = packet["required"].as_bool() {
+            if !packet["required"].is_null() {
+                let yaml_required = packet["required"].as_bool().ok_or_else(|| {
+                    format!("packet {id:#04x} ({name}): config.yaml required must be boolean")
+                })?;
                 if yaml_required != spec.required {
                     return Err(format!(
                         "packet {id:#04x} ({name}): config.yaml required={yaml_required} disagrees with opendisplay_structs.h @required={}",
@@ -108,8 +111,16 @@ pub fn generate(
                     )
                     .into());
                 }
+            } else if spec.required {
+                return Err(format!(
+                    "packet {id:#04x} ({name}): opendisplay_structs.h marks @required, but config.yaml omits required: true"
+                )
+                .into());
             }
-            if let Some(yaml_repeatable) = packet["repeatable"].as_bool() {
+            if !packet["repeatable"].is_null() {
+                let yaml_repeatable = packet["repeatable"].as_bool().ok_or_else(|| {
+                    format!("packet {id:#04x} ({name}): config.yaml repeatable must be boolean")
+                })?;
                 if yaml_repeatable != spec.repeatable {
                     return Err(format!(
                         "packet {id:#04x} ({name}): config.yaml repeatable={yaml_repeatable} disagrees with opendisplay_structs.h @repeatable={}",
@@ -118,7 +129,10 @@ pub fn generate(
                     .into());
                 }
             }
-            if let Some(yaml_max) = packet["max_instances"].as_u64() {
+            if !packet["max_instances"].is_null() {
+                let yaml_max = packet["max_instances"].as_u64().ok_or_else(|| {
+                    format!("packet {id:#04x} ({name}): config.yaml max_instances must be integer")
+                })?;
                 if yaml_max != u64::from(spec.max_instances) {
                     return Err(format!(
                         "packet {id:#04x} ({name}): config.yaml max_instances={yaml_max} disagrees with opendisplay_structs.h max={}",
@@ -788,5 +802,11 @@ ble_proto:
         assert!(out.contains("pub const MAX_INSTANCES: u8 = 1;"));
         assert!(out.contains("pub const MAX_INSTANCES: u8 = 8;"));
         assert!(out.contains("pub const KNOWN_PACKET_COUNT: usize = 2;"));
+
+        // Mistyped YAML values (string instead of bool/int) and omitted required:true must fail.
+        let mistyped_yaml = yaml.replace("max_instances: 8", "max_instances: \"8\"");
+        assert!(generate(&mistyped_yaml, &specs).is_err());
+        let missing_required_yaml = yaml.replace("required: true\n", "");
+        assert!(generate(&missing_required_yaml, &specs).is_err());
     }
 }

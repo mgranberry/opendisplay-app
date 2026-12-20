@@ -321,23 +321,25 @@ fn is_named_fast_mode(name: &[u8; 12]) -> bool {
 mod kani_proofs {
     use super::*;
 
-    /// Prove that [`ConfiguredDriveMode::validate_rectangle`] enforces mode support,
-    /// non-empty dimensions, X/width alignment (rejecting alignment 0), checked in-bounds
-    /// coordinates without `u16` overflow, and exact full-frame coverage for `FullFrameOnly`.
+    /// Prove that [`ConfiguredDriveMode::validate_rectangle`] returns the exact
+    /// [`DriveModeError`] variant for every combination of mode support, empty dimensions,
+    /// X/width alignment (including 0 and non-power-of-two alignments), checked `u16` bounds,
+    /// and `FullFrameOnly` coverage.
     #[kani::proof]
     fn prove_validate_rectangle_bounds_alignment_and_full_frame_only() {
         let width: u16 = kani::any();
         let height: u16 = kani::any();
         let align_sel: u8 = kani::any();
-        kani::assume(align_sel <= 5);
-        // Covers 0 (invalid) plus all power-of-two alignments (1, 2, 4, 8, 16)
-        // so CBMC lowers modulo to bitmasks and proves full u16 overflow bounds in <1s.
+        kani::assume(align_sel <= 6);
+        // Covers 0 (invalid), power-of-two alignments (1, 2, 4, 8, 16), and a non-power-of-two
+        // alignment (3) so modulo logic is checked beyond bitmasks while staying < 1 s.
         let align: u8 = match align_sel {
             0 => 0,
             1 => 1,
             2 => 2,
-            3 => 4,
-            4 => 8,
+            3 => 3,
+            4 => 4,
+            5 => 8,
             _ => 16,
         };
         let support_sel: u8 = kani::any();
@@ -373,31 +375,36 @@ mod kani_proofs {
         let res = mode.validate_rectangle(rect);
 
         let align_u16 = u16::from(align);
-        let valid_dims = rect.w > 0 && rect.h > 0;
-        let valid_align = align_u16 != 0 && rect.x % align_u16 == 0 && rect.w % align_u16 == 0;
         let in_bounds = rect.x.checked_add(rect.w).is_some_and(|e| e <= width)
             && rect.y.checked_add(rect.h).is_some_and(|e| e <= height);
         let is_full_frame = rect.x == 0 && rect.y == 0 && rect.w == width && rect.h == height;
 
-        match rectangle_support {
+        let expected = match rectangle_support {
             RectangleModeSupport::Unsupported
             | RectangleModeSupport::CompressedSequenceUninspected => {
-                assert_eq!(res, Err(DriveModeError::UnsupportedMode));
+                Err(DriveModeError::UnsupportedMode)
             }
-            RectangleModeSupport::FullFrameOnly => {
-                if valid_dims && valid_align && in_bounds && is_full_frame {
-                    assert_eq!(res, Ok(()));
+            RectangleModeSupport::FullFrameOnly | RectangleModeSupport::Supported => {
+                if rect.w == 0 || rect.h == 0 {
+                    Err(DriveModeError::EmptyRect)
+                } else if align_u16 == 0 || rect.x % align_u16 != 0 || rect.w % align_u16 != 0 {
+                    Err(DriveModeError::RectUnaligned)
+                } else if !in_bounds {
+                    Err(DriveModeError::RectOutOfBounds)
+                } else if matches!(rectangle_support, RectangleModeSupport::FullFrameOnly)
+                    && !is_full_frame
+                {
+                    Err(DriveModeError::UnsupportedMode)
                 } else {
-                    assert!(res.is_err());
+                    Ok(())
                 }
             }
-            RectangleModeSupport::Supported => {
-                if valid_dims && valid_align && in_bounds {
-                    assert_eq!(res, Ok(()));
-                } else {
-                    assert!(res.is_err());
-                }
-            }
-        }
+        };
+        assert_eq!(res, expected);
+        kani::cover!(res == Ok(()) && align == 3);
+        kani::cover!(res == Err(DriveModeError::UnsupportedMode));
+        kani::cover!(res == Err(DriveModeError::EmptyRect));
+        kani::cover!(res == Err(DriveModeError::RectUnaligned));
+        kani::cover!(res == Err(DriveModeError::RectOutOfBounds));
     }
 }

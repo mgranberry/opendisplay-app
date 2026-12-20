@@ -59,16 +59,46 @@ const SET_PIN_STATE_MAX: u8 = 2;
 const DRIVE_SEQ_SCRATCH_LEN: usize = 16;
 /// Maximum command+arg pairs in `Subst` / `Window` escapes.
 const DRIVE_SEQ_MAX_PAIRS: usize = 32;
-/// `Subst` kind byte for literal byte value.
+/// `Subst` kind byte for literal byte value (`DriveSeqEscape::Subst`, `opendisplay_structs.h`).
 const SUBST_KIND_LITERAL: u8 = 0;
-/// `Subst` kind byte for signed integer panel temperature (°C).
-const SUBST_KIND_TEMPERATURE: u8 = wire::OD_DRIVE_TEMP_SUBSTITUTE as u8;
+/// `Subst` kind byte for signed integer panel temperature (°C) (`DriveSeqEscape::Subst`).
+const SUBST_KIND_TEMPERATURE: u8 = 1;
 /// `Subst` kind byte for active-pass LUT header byte (`val` = byte index, `0xFF` = VCOM slot byte 5).
 const SUBST_KIND_LUT: u8 = 0xFF;
 const SUBST_LUT_VCOM_OFFSET: usize = 5;
 const LUT_VSN1_PATCH_OFFSET: usize = 3;
+/// Reserved bits `6..4` of `DisplayLutHead.lut_slot`: must be 0 or the LUT packet is ignored.
+const LUT_SLOT_RESERVED_MASK: u8 = 0x70;
 /// Default ambient temperature (°C) used by `Subst` when caller has not supplied one.
 const DEFAULT_SUBST_TEMP_C: i8 = 25;
+
+/// Partition `stage_len` into `[0..seq_start)` for DMA staging and `[seq_start..stage_len)`
+/// for a decompressed `DisplayMode` sequence, returning `None` if insufficient headroom remains.
+const fn compressed_stage_partition(stage_len: usize) -> Option<usize> {
+    if stage_len < MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ {
+        None
+    } else {
+        Some(stage_len - MODE_SEQUENCE_OUTPUT_MAX)
+    }
+}
+
+/// Compute per-`Image`-escape plane byte count without silent truncation.
+const fn compute_plane_bytes(
+    frame_bytes: usize,
+    image_count: usize,
+    is_differential_2plane: bool,
+) -> Option<usize> {
+    if frame_bytes == 0 || image_count == 0 {
+        return None;
+    }
+    if is_differential_2plane {
+        Some(frame_bytes)
+    } else if frame_bytes.is_multiple_of(image_count) {
+        Some(frame_bytes / image_count)
+    } else {
+        None
+    }
+}
 
 struct ScanStep {
     next_pos: usize,
@@ -441,21 +471,6 @@ where
         Ok(())
     }
 
-    async fn spi_read_active(
-        &mut self,
-        data: &mut [u8],
-    ) -> Result<(), FlexEpdError<SPI::Error, P>> {
-        if self.active_cs == 1 {
-            self.spi2
-                .read_secondary(data)
-                .await
-                .map_err(EpdError::Spi)?;
-        } else {
-            self.spi.read(data).await.map_err(EpdError::Spi)?;
-        }
-        Ok(())
-    }
-
     async fn send_command(&mut self, cmd: u8) -> Result<(), FlexEpdError<SPI::Error, P>> {
         self.dc.set_low().map_err(EpdError::Pin)?;
         self.spi_write_active(&[cmd]).await
@@ -679,6 +694,7 @@ where
         let passes = usize::from(self.active_passes).min(self.active_lut_slots.len());
         if fast.passes != self.active_passes
             || fast.lut_slots[..passes] != self.active_lut_slots[..passes]
+            || fast.vsn1[..passes] != self.active_vsn1[..passes]
         {
             return;
         }
@@ -722,15 +738,17 @@ where
         config_blob: &[u8],
         slot: u8,
     ) -> Result<(usize, usize, bool), FlexEpdError<SPI::Error, P>> {
-        if slot == LUT_SLOT_NONE {
+        if slot == LUT_SLOT_NONE || slot > LUT_SLOT_ID_MASK {
             return Err(FlexEpdError::InvalidSequence);
         }
-        let target_id = slot & LUT_SLOT_ID_MASK;
         let env = FlexEnvelope::parse(config_blob).map_err(|_| FlexEpdError::InvalidSequence)?;
         let base_ptr = config_blob.as_ptr() as usize;
         for item in env.tlvs().iter_of::<DisplayLut<'_>>() {
             let Ok((_, lut)) = item else { continue };
-            if (lut.lut_slot() & LUT_SLOT_ID_MASK) == target_id {
+            if lut.instance_number() != 0 || (lut.lut_slot() & LUT_SLOT_RESERVED_MASK) != 0 {
+                continue;
+            }
+            if (lut.lut_slot() & LUT_SLOT_ID_MASK) == slot {
                 let compressed = (lut.lut_slot() & LUT_SLOT_FLAG_COMPRESSED) != 0;
                 let tail = lut.tail();
                 let offset = (tail.as_ptr() as usize)
@@ -782,10 +800,8 @@ where
         &mut self,
         span: ModeSpan,
     ) -> Result<(usize, usize), FlexEpdError<SPI::Error, P>> {
-        if self.stage.len() < MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ {
-            return Err(FlexEpdError::InvalidSequence);
-        }
-        let seq_start = self.stage.len() - MODE_SEQUENCE_OUTPUT_MAX;
+        let seq_start =
+            compressed_stage_partition(self.stage.len()).ok_or(FlexEpdError::InvalidSequence)?;
         let compressed = self
             .config_blob
             .get(span.offset..span.offset + span.len)
@@ -849,6 +865,9 @@ where
                 (3, false)
             }
             wire::DriveSeqEscape::ReadScratch => {
+                let pin_ref = *seq.get(pos + 2).ok_or(FlexEpdError::InvalidSequence)?;
+                wire::DriveSeqPinRef::try_from(u32::from(pin_ref))
+                    .map_err(|_| FlexEpdError::InvalidSequence)?;
                 let len = usize::from(*seq.get(pos + 3).ok_or(FlexEpdError::InvalidSequence)?);
                 if len == 0 || len > DRIVE_SEQ_SCRATCH_LEN {
                     return Err(FlexEpdError::InvalidSequence);
@@ -1097,12 +1116,18 @@ where
                     wire::DriveSeqEscape::CsSelect => {
                         let _ = Self::validate_cs_select(seq[pos + 2], has_secondary_spi)?;
                     }
+                    wire::DriveSeqEscape::ReadScratch => {
+                        // OD_SEQ_ESC_READ_SCRATCH takes [pin_ref][len] and requires pin-selectable
+                        // MISO sampling, which FlexDisplaySink does not yet wire. Fail closed upfront.
+                        return Err(FlexEpdError::UnsupportedEscape(
+                            wire::DriveSeqEscape::ReadScratch as u8,
+                        ));
+                    }
                     wire::DriveSeqEscape::End
                     | wire::DriveSeqEscape::Busy
                     | wire::DriveSeqEscape::Image
                     | wire::DriveSeqEscape::Delay
                     | wire::DriveSeqEscape::SetPin
-                    | wire::DriveSeqEscape::ReadScratch
                     | wire::DriveSeqEscape::WriteScratch => {}
                 }
             }
@@ -1494,7 +1519,10 @@ where
                     self.flush_stage().await?;
                     self.send_command(cmd).await?;
                     self.dc.set_high().map_err(EpdError::Pin)?;
-                    let chunk = self.dma_stage_cap().clamp(1, 512);
+                    let chunk = self.dma_stage_cap().min(512);
+                    if chunk == 0 {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
                     self.stage[..chunk].fill(fill_byte);
                     while remaining > 0 {
                         let n = remaining.min(chunk);
@@ -1522,23 +1550,11 @@ where
                     self.seq_cursor += 3;
                 }
                 wire::DriveSeqEscape::ReadScratch => {
-                    let cmd = *seq
-                        .get(self.seq_cursor + 2)
-                        .ok_or(FlexEpdError::InvalidSequence)?;
-                    let len = usize::from(
-                        *seq.get(self.seq_cursor + 3)
-                            .ok_or(FlexEpdError::InvalidSequence)?,
-                    );
-                    if len == 0 || len > DRIVE_SEQ_SCRATCH_LEN {
-                        return Err(FlexEpdError::InvalidSequence);
-                    }
-                    self.seq_cursor += 4;
-                    self.flush_stage().await?;
-                    self.send_command(cmd).await?;
-                    self.dc.set_high().map_err(EpdError::Pin)?;
-                    let mut tmp = [0u8; DRIVE_SEQ_SCRATCH_LEN];
-                    self.spi_read_active(&mut tmp[..len]).await?;
-                    self.scratch[..len].copy_from_slice(&tmp[..len]);
+                    // OD_SEQ_ESC_READ_SCRATCH takes [pin_ref][len] (DriveSeqPinRef), not a
+                    // command byte; fail closed until pin-selectable MISO sampling is wired.
+                    return Err(FlexEpdError::UnsupportedEscape(
+                        wire::DriveSeqEscape::ReadScratch as u8,
+                    ));
                 }
                 wire::DriveSeqEscape::WriteScratch => {
                     let cmd = *seq
@@ -1568,8 +1584,20 @@ where
         }
     }
 
+    fn reset_active_frame_state(&mut self) {
+        self.stage_len = 0;
+        self.active_cs = 0;
+        self.scratch = [0u8; DRIVE_SEQ_SCRATCH_LEN];
+        self.active_mode_in_stage = false;
+        self.active_explicit_mode = false;
+        self.active_is_partial = false;
+        self.selected_mode = None;
+        self.plane_remaining = 0;
+    }
+
     async fn run_sleep_sequence(&mut self) {
         self.active_cs = 0;
+        self.scratch = [0u8; DRIVE_SEQ_SCRATCH_LEN];
         self.active_mode_in_stage = false;
         let Some(panel) = self.find_panel() else {
             let _ = self.send_command(0x10).await;
@@ -1608,6 +1636,7 @@ where
     ) -> Result<(), Self::Error> {
         self.stage_len = 0;
         self.active_cs = 0;
+        self.scratch = [0u8; DRIVE_SEQ_SCRATCH_LEN];
         self.active_mode_in_stage = false;
         let selected_mode = self.selected_mode.take();
         if let Some(panel) = self.find_panel() {
@@ -1682,11 +1711,8 @@ where
         let is_differential_2plane = display.color_scheme == wire::ColorScheme::Mono as u8
             && image_count == 2
             && (partial_rect.is_some() || summary.has_window || mode_span.is_fast_ext);
-        self.plane_bytes = if is_differential_2plane {
-            frame_bytes
-        } else {
-            frame_bytes / image_count
-        };
+        self.plane_bytes = compute_plane_bytes(frame_bytes, image_count, is_differential_2plane)
+            .ok_or(FlexEpdError::InvalidSequence)?;
         self.plane_remaining = self.plane_bytes;
 
         self.power_gate.power_on().await;
@@ -1713,6 +1739,9 @@ where
                     if self.current_pass + 1 < self.active_passes {
                         self.current_pass += 1;
                         self.seq_cursor = 0;
+                        // Per opendisplay_structs.h: every sequence starts with CS 0 and zeroed scratch.
+                        self.active_cs = 0;
+                        self.scratch = [0u8; DRIVE_SEQ_SCRATCH_LEN];
                         if !self.step_until_image_or_end().await? {
                             return Err(FlexEpdError::InvalidSequence);
                         }
@@ -1731,26 +1760,28 @@ where
     }
 
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
-        self.flush_stage().await?;
-        if mode == RefreshMode::Fast && !self.active_explicit_mode && !self.active_is_partial {
-            self.try_switch_to_fast_tail();
+        let res = async {
+            self.flush_stage().await?;
+            if self.plane_remaining != 0 {
+                return Err(FlexEpdError::InvalidSequence);
+            }
+            if mode == RefreshMode::Fast && !self.active_explicit_mode && !self.active_is_partial {
+                self.try_switch_to_fast_tail();
+            }
+            while self.step_until_image_or_end().await? {}
+            if !self.keep_awake {
+                self.run_sleep_sequence().await;
+                self.power_off_idle().await;
+            }
+            Ok(())
         }
-        while self.step_until_image_or_end().await? {}
-        if !self.keep_awake {
-            self.run_sleep_sequence().await;
-            self.power_off_idle().await;
-        }
-        self.selected_mode = None;
-        self.active_explicit_mode = false;
-        self.active_is_partial = false;
-        Ok(())
+        .await;
+        self.reset_active_frame_state();
+        res
     }
 
     async fn abort(&mut self) {
-        self.stage_len = 0;
-        self.selected_mode = None;
-        self.active_explicit_mode = false;
-        self.active_is_partial = false;
+        self.reset_active_frame_state();
         self.keep_awake = false;
         self.run_sleep_sequence().await;
         self.power_off_idle().await;
@@ -1804,17 +1835,22 @@ where
         if summary.image_count == 0 {
             return Err(FlexEpdError::InvalidSequence);
         }
-        if let Some(rect) = partial_rect {
+        let frame_bytes = if let Some(rect) = partial_rect {
             let rect_disp = DisplayConfiguration {
                 width: rect.w,
                 height: rect.h,
                 color_scheme: display.color_scheme,
                 supports_partial: display.supports_partial,
             };
-            rect_disp.frame_len().ok_or(FlexEpdError::InvalidSequence)?;
+            rect_disp.frame_len().ok_or(FlexEpdError::InvalidSequence)?
         } else {
-            display.frame_len().ok_or(FlexEpdError::InvalidSequence)?;
-        }
+            display.frame_len().ok_or(FlexEpdError::InvalidSequence)?
+        };
+        let is_differential_2plane = display.color_scheme == wire::ColorScheme::Mono as u8
+            && summary.image_count == 2
+            && (partial_rect.is_some() || summary.has_window || mode_span.is_fast_ext);
+        compute_plane_bytes(frame_bytes, summary.image_count, is_differential_2plane)
+            .ok_or(FlexEpdError::InvalidSequence)?;
         Ok(())
     }
 }
@@ -2479,6 +2515,385 @@ mod tests {
         );
         assert!(ok_sink.spi.writes.iter().any(|w| w == &[0xB2]));
     }
+
+    #[test]
+    fn dual_cs_resets_to_cs0_on_pass2_and_routes_secondary_spi_bytes() {
+        // Two-pass mode ending on CS(1) (`0x00, 0x08, 0x01`): pass 2 must reset back to CS(0)
+        // so its initial command goes to primary SPI, not spi2.
+        let mut mode_body = Vec::new();
+        mode_body.push(0); // instance_number
+        mode_body.push(0); // mode_index
+        let mut name = [0u8; 12];
+        name[..4].copy_from_slice(b"full");
+        mode_body.extend_from_slice(&name);
+        mode_body.push(0); // color_scheme = Mono
+        mode_body.push(2); // passes = 2
+        mode_body.extend_from_slice(&[0u8; 3]); // flags/temp
+        mode_body.extend_from_slice(&[0xFF; 8]); // lut_slots
+        mode_body.extend_from_slice(&[0u8; 8]); // vsn1
+        let seq: &[u8] = &[
+            1, 0xA1, // primary cmd 0xA1
+            1, 0x24, 0x00, 0x03, // Image on CS 0
+            0x00, 0x08, 0x01, // CsSelect(1)
+            1, 0xB2, // secondary cmd 0xB2 (stays on CS 1 at pass end)
+            0x00, 0x00, // End
+        ];
+        mode_body.extend_from_slice(&(seq.len() as u16).to_le_bytes());
+        mode_body.extend_from_slice(seq);
+
+        let mut pkts = Vec::new();
+        pkts.push(0);
+        pkts.push(0xAE);
+        pkts.extend_from_slice(&(mode_body.len() as u16).to_le_bytes());
+        pkts.extend_from_slice(&mode_body);
+        let mut cfg = [0u8; 256];
+        let cfg_len = encode_config(&pkts, &mut cfg).unwrap();
+
+        let disp = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+        let mut stage = [0u8; 64];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &cfg[..cfg_len],
+        )
+        .with_secondary_spi(MockSpi::default());
+
+        block_on_ready(sink.begin_frame(disp, None)).unwrap();
+        // Pass 1 (8 bytes) + Pass 2 (8 bytes)
+        block_on_ready(sink.write_chunk(0, &[0x11; 8])).unwrap();
+        block_on_ready(sink.write_chunk(8, &[0x22; 8])).unwrap();
+        block_on_ready(sink.refresh(RefreshMode::Full)).unwrap();
+
+        // Both passes must have sent 0xA1 to primary SPI (proving CS reset to 0 on pass 2),
+        // and both passes must have sent 0xB2 to secondary SPI2!
+        let primary_a1 = sink.spi.writes.iter().filter(|w| *w == &[0xA1]).count();
+        let secondary_a1 = sink.spi2.0.writes.iter().filter(|w| *w == &[0xA1]).count();
+        let secondary_b2 = sink.spi2.0.writes.iter().filter(|w| *w == &[0xB2]).count();
+        assert_eq!(primary_a1, 2);
+        assert_eq!(secondary_a1, 0);
+        assert_eq!(secondary_b2, 2);
+    }
+
+    #[test]
+    fn subst_lut_vcom_and_vsn1_patch_and_lut_slot_filtering() {
+        // LUT header: [0x10, 0x20, 0x30, 0x40 (patched by vsn1), 0x50, 0x66 (VCOM)].
+        let lut_bytes = [0x10u8, 0x20, 0x30, 0x40, 0x50, 0x66];
+        let lut_crc = od_proto::config::crc16_ccitt_false(&lut_bytes);
+        let make_lut = |inst: u8, slot_byte: u8| {
+            let mut body = Vec::new();
+            body.push(inst);
+            body.push(slot_byte);
+            body.extend_from_slice(&lut_crc.to_le_bytes());
+            body.extend_from_slice(&lut_bytes);
+            body
+        };
+
+        // Include an ignored LUT with reserved bits set (0x10 | 0x02) and non-zero instance (inst=1, slot=2),
+        // plus the valid LUT (inst=0, slot=2).
+        let bad_res_lut = make_lut(0, 0x12);
+        let bad_inst_lut = make_lut(1, 0x02);
+        let good_lut = make_lut(0, 0x02);
+
+        let mut mode_body = Vec::new();
+        mode_body.push(0); // instance
+        mode_body.push(0); // mode_index
+        let mut name = [0u8; 12];
+        name[..4].copy_from_slice(b"full");
+        mode_body.extend_from_slice(&name);
+        mode_body.push(0); // Mono
+        mode_body.push(1); // passes = 1
+        mode_body.extend_from_slice(&[0u8; 3]);
+        mode_body.extend_from_slice(&[2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]); // lut_slots[0]=2
+        mode_body.extend_from_slice(&[0x99, 0, 0, 0, 0, 0, 0, 0]); // vsn1[0] = 0x99
+        let esc_subst = wire::DriveSeqEscape::Subst as u8;
+        let esc_image = wire::DriveSeqEscape::Image as u8;
+        let esc_end = wire::DriveSeqEscape::End as u8;
+        let seq: &[u8] = &[
+            0x00, esc_subst, 2, 0x00, 0x82, 0xFF,
+            0xFF, // Subst: cmd 0x82 <- VCOM (LUT[5] = 0x66)
+            0x00, esc_subst, 2, 0x00, 0x83, 0xFF,
+            0x03, // Subst: cmd 0x83 <- LUT[3] patched with vsn1[0] = 0x99
+            1, 0x24, 0x00, esc_image, // Image
+            0x00, esc_end, // End
+        ];
+        mode_body.extend_from_slice(&(seq.len() as u16).to_le_bytes());
+        mode_body.extend_from_slice(seq);
+
+        let mut pkts = Vec::new();
+        for (idx, (id, body)) in [
+            (0xAEu8, mode_body),
+            (0xAF, bad_res_lut),
+            (0xAF, bad_inst_lut),
+            (0xAF, good_lut),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pkts.push(idx as u8);
+            pkts.push(id);
+            pkts.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            pkts.extend_from_slice(&body);
+        }
+        let mut cfg = [0u8; 512];
+        let cfg_len = encode_config(&pkts, &mut cfg).unwrap();
+
+        // Slot > 0x0F (e.g., 0xFE native load state or 0x12) must be rejected, not aliased.
+        assert!(
+            FlexDisplaySink::<MockSpi, MockPin, MockPin, MockPin>::find_lut_span_in(
+                &cfg[..cfg_len],
+                0xFE
+            )
+            .is_err()
+        );
+        assert!(
+            FlexDisplaySink::<MockSpi, MockPin, MockPin, MockPin>::find_lut_span_in(
+                &cfg[..cfg_len],
+                0x12
+            )
+            .is_err()
+        );
+
+        let disp = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+        let mut stage = [0u8; 64];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &cfg[..cfg_len],
+        );
+        block_on_ready(sink.begin_frame(disp, None)).unwrap();
+        block_on_ready(sink.write_chunk(0, &[0x55; 8])).unwrap();
+        block_on_ready(sink.refresh(RefreshMode::Full)).unwrap();
+
+        // Verify cmd 0x82 received VCOM 0x66 and cmd 0x83 received vsn1-patched 0x99!
+        let pos_82 = sink.spi.writes.iter().position(|w| w == &[0x82]).unwrap();
+        assert_eq!(sink.spi.writes[pos_82 + 1], &[0x66]);
+        let pos_83 = sink.spi.writes.iter().position(|w| w == &[0x83]).unwrap();
+        assert_eq!(sink.spi.writes[pos_83 + 1], &[0x99]);
+
+        // Also check Fill with empty stage returns InvalidSequence instead of panicking.
+        let mut empty_stage = [];
+        let mut fill_seq = Vec::new();
+        fill_seq.extend_from_slice(&[
+            0u8,
+            wire::DriveSeqEscape::Fill as u8,
+            0x24,
+            0xFF,
+            0x00,
+            1,
+            0x24,
+            0x00,
+            esc_image,
+            0x00,
+            esc_end,
+        ]);
+        let mut fmode = Vec::new();
+        fmode.push(0);
+        fmode.push(0);
+        fmode.extend_from_slice(&name);
+        fmode.push(0);
+        fmode.push(1);
+        fmode.extend_from_slice(&[0u8; 3]);
+        fmode.extend_from_slice(&[0xFF; 8]);
+        fmode.extend_from_slice(&[0u8; 8]);
+        fmode.extend_from_slice(&(fill_seq.len() as u16).to_le_bytes());
+        fmode.extend_from_slice(&fill_seq);
+        let mut fpkts = std::vec![0u8, 0xAE];
+        fpkts.extend_from_slice(&(fmode.len() as u16).to_le_bytes());
+        fpkts.extend_from_slice(&fmode);
+        let mut fcfg = [0u8; 256];
+        let flen = encode_config(&fpkts, &mut fcfg).unwrap();
+        let mut empty_sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut empty_stage,
+            &fcfg[..flen],
+        );
+        assert!(matches!(
+            block_on_ready(empty_sink.begin_frame(disp, None)),
+            Err(FlexEpdError::InvalidSequence)
+        ));
+    }
+
+    #[test]
+    fn compressed_mode_and_lut_execute_without_clobbering_stage_and_read_scratch_fails_closed() {
+        fn raw_deflate_stored(data: &[u8]) -> Vec<u8> {
+            let len = data.len() as u16;
+            let nlen = !len;
+            let mut out = Vec::with_capacity(5 + data.len());
+            out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+
+        // Compressed LUT (slot 1, LUT_SLOT_FLAG_COMPRESSED = 0x80):
+        // bytes [0x11, 0x22, 0x33, 0x44 (vsn1 patch), 0x55, 0x77 (VCOM)]
+        let raw_lut = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x77];
+        let comp_lut = raw_deflate_stored(&raw_lut);
+        let comp_lut_crc = od_proto::config::crc16_ccitt_false(&comp_lut);
+        let mut lut_body = Vec::new();
+        lut_body.push(0); // instance_number
+        lut_body.push(LUT_SLOT_FLAG_COMPRESSED | 0x01);
+        lut_body.extend_from_slice(&comp_lut_crc.to_le_bytes());
+        lut_body.extend_from_slice(&comp_lut);
+
+        let esc_subst = wire::DriveSeqEscape::Subst as u8;
+        let esc_lut = wire::DriveSeqEscape::Lut as u8;
+        let esc_lut_slice = wire::DriveSeqEscape::LutSlice as u8;
+        let esc_image = wire::DriveSeqEscape::Image as u8;
+        let esc_end = wire::DriveSeqEscape::End as u8;
+        let raw_seq: &[u8] = &[
+            0x00,
+            esc_subst,
+            2,
+            0x00,
+            0x82,
+            0xFF,
+            0xFF, // cmd 0x82 <- VCOM (0x77)
+            1,
+            0x32,
+            0x00,
+            esc_lut, // whole compressed LUT with vsn1[0]=0xAA at offset 3
+            1,
+            0x33,
+            0x00,
+            esc_lut_slice,
+            2,
+            0,
+            3,
+            0, // LUT[2..5] = [0x33, 0xAA, 0x55]
+            1,
+            0x24,
+            0x00,
+            esc_image, // Image (streams via front DMA stage)
+            1,
+            0x20, // Post-image refresh cmd (proves tail sequence wasn't clobbered)
+            0x00,
+            esc_end,
+        ];
+        let comp_seq = raw_deflate_stored(raw_seq);
+
+        let mut mode_body = Vec::new();
+        mode_body.push(0); // instance
+        mode_body.push(0); // mode_index
+        let mut name = [0u8; 12];
+        name[..4].copy_from_slice(b"full");
+        mode_body.extend_from_slice(&name);
+        mode_body.push(0); // Mono
+        mode_body.push(1); // passes = 1
+        mode_body.extend_from_slice(&[0u8; 3]);
+        mode_body.extend_from_slice(&[1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]); // slot 1
+        mode_body.extend_from_slice(&[0xAA, 0, 0, 0, 0, 0, 0, 0]); // vsn1[0] = 0xAA
+        let seq_len_wire = (comp_seq.len() as u16) | MODE_FLAG_COMPRESSED_SEQ;
+        mode_body.extend_from_slice(&seq_len_wire.to_le_bytes());
+        mode_body.extend_from_slice(&comp_seq);
+
+        let mut pkts = Vec::new();
+        pkts.push(0);
+        pkts.push(0xAF);
+        pkts.extend_from_slice(&(lut_body.len() as u16).to_le_bytes());
+        pkts.extend_from_slice(&lut_body);
+        pkts.push(0);
+        pkts.push(0xAE);
+        pkts.extend_from_slice(&(mode_body.len() as u16).to_le_bytes());
+        pkts.extend_from_slice(&mode_body);
+
+        let mut cfg = [0u8; 256];
+        let cfg_len = encode_config(&pkts, &mut cfg).unwrap();
+        let disp = DisplayConfiguration {
+            width: 8,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        };
+        let mut stage = [0u8; MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ];
+        let mut sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut stage,
+            &cfg[..cfg_len],
+        );
+
+        block_on_ready(sink.begin_frame(disp, None)).unwrap();
+        block_on_ready(sink.write_chunk(0, &[0xCC; 8])).unwrap();
+        block_on_ready(sink.refresh(RefreshMode::Full)).unwrap();
+
+        let pos_82 = sink.spi.writes.iter().position(|w| w == &[0x82]).unwrap();
+        assert_eq!(sink.spi.writes[pos_82 + 1], &[0x77]);
+        let pos_32 = sink.spi.writes.iter().position(|w| w == &[0x32]).unwrap();
+        assert_eq!(
+            sink.spi.writes[pos_32 + 1],
+            &[0x11, 0x22, 0x33, 0xAA, 0x55, 0x77]
+        );
+        let pos_33 = sink.spi.writes.iter().position(|w| w == &[0x33]).unwrap();
+        assert_eq!(sink.spi.writes[pos_33 + 1], &[0x33, 0xAA, 0x55]);
+        assert!(sink.spi.writes.iter().any(|w| w == &[0x20]));
+
+        // ReadScratch must fail closed upfront with UnsupportedEscape(9) without emitting SPI bytes.
+        let rs_seq: &[u8] = &[
+            0x00,
+            wire::DriveSeqEscape::ReadScratch as u8,
+            wire::DriveSeqPinRef::Dc as u8,
+            2,
+            1,
+            0x24,
+            0x00,
+            esc_image,
+            0x00,
+            esc_end,
+        ];
+        let mut rs_mode = Vec::new();
+        rs_mode.push(0);
+        rs_mode.push(0);
+        rs_mode.extend_from_slice(&name);
+        rs_mode.push(0);
+        rs_mode.push(1);
+        rs_mode.extend_from_slice(&[0u8; 3]);
+        rs_mode.extend_from_slice(&[0xFF; 8]);
+        rs_mode.extend_from_slice(&[0u8; 8]);
+        rs_mode.extend_from_slice(&(rs_seq.len() as u16).to_le_bytes());
+        rs_mode.extend_from_slice(rs_seq);
+        let mut rs_pkts = std::vec![0u8, 0xAE];
+        rs_pkts.extend_from_slice(&(rs_mode.len() as u16).to_le_bytes());
+        rs_pkts.extend_from_slice(&rs_mode);
+        let mut rs_cfg = [0u8; 256];
+        let rs_len = encode_config(&rs_pkts, &mut rs_cfg).unwrap();
+        let mut rs_stage = [0u8; 64];
+        let mut rs_sink = FlexDisplaySink::new(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            &mut rs_stage,
+            &rs_cfg[..rs_len],
+        );
+        assert!(matches!(
+            rs_sink.validate_begin_frame(disp, None),
+            Err(FlexEpdError::UnsupportedEscape(9))
+        ));
+        assert!(rs_sink.spi.writes.is_empty());
+    }
 }
 
 #[cfg(kani)]
@@ -2717,25 +3132,32 @@ mod kani_proofs {
     }
 
     /// Prove that when a compressed `DisplayMode` sequence occupies the top
-    /// [`MODE_SEQUENCE_OUTPUT_MAX`] bytes of `stage`, `dma_stage_cap()` and
-    /// `plan_staged_write` stay strictly disjoint from `[seq_start..stage.len())`.
+    /// [`MODE_SEQUENCE_OUTPUT_MAX`] bytes of `stage`, `FlexDisplaySink::dma_stage_cap()`
+    /// and `plan_staged_write` stay strictly disjoint from `[seq_start..stage.len())`.
     #[kani::proof]
     fn prove_compressed_stage_partition_never_aliases_mode_sequence() {
-        let total_stage_len: usize = kani::any();
-        kani::assume(
-            total_stage_len >= MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ
-                && total_stage_len <= 8192,
-        );
-        let seq_start = total_stage_len - MODE_SEQUENCE_OUTPUT_MAX;
-        let seq_len: usize = kani::any();
-        kani::assume(seq_len <= MODE_SEQUENCE_OUTPUT_MAX);
+        const TOTAL_STAGE_LEN: usize = MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ;
+        let mut stage = [0u8; TOTAL_STAGE_LEN];
+        let mut sink =
+            FlexDisplaySink::new(DummySpi, DummyPin, DummyPin, DummyPin, &mut stage, &[]);
+        let seq_start = compressed_stage_partition(TOTAL_STAGE_LEN)
+            .expect("minimum compressed stage length must partition");
+        sink.active_mode_in_stage = true;
+        sink.active_mode_stage_start = seq_start;
+        let cap = sink.dma_stage_cap();
+        assert_eq!(cap, seq_start);
+        assert_eq!(cap, MIN_DMA_STAGE_WITH_COMPRESSED_SEQ);
+        assert_eq!(seq_start + MODE_SEQUENCE_OUTPUT_MAX, TOTAL_STAGE_LEN);
+
+        // One byte shorter must be rejected by compressed_stage_partition.
+        assert_eq!(compressed_stage_partition(TOTAL_STAGE_LEN - 1), None);
 
         let stage_used: usize = kani::any();
         let incoming: usize = kani::any();
-        kani::assume(stage_used <= seq_start);
+        kani::assume(stage_used <= cap);
         kani::assume(incoming <= 4096);
 
-        let plan = plan_staged_write(stage_used, seq_start, DIRECT_WRITE_MIN_LEN, incoming);
+        let plan = plan_staged_write(stage_used, cap, DIRECT_WRITE_MIN_LEN, incoming);
         let post_flush_used = if plan.flush_staged_first {
             0
         } else {
@@ -2745,42 +3167,36 @@ mod kani_proofs {
             let new_end = post_flush_used + incoming;
             assert!(new_end <= seq_start);
         }
-        assert!(seq_start >= MIN_DMA_STAGE_WITH_COMPRESSED_SEQ);
-        assert!(seq_start + seq_len <= total_stage_len);
+        kani::cover!(plan.flush_staged_first);
+        kani::cover!(plan.write_packed_direct);
+        kani::cover!(!plan.write_packed_direct && !plan.flush_staged_first);
     }
 
-    /// Prove upfront `CsSelect` validation across single-CS and dual-CS sinks, plus
-    /// safe clamping of `active_vsn1_byte()` for arbitrary pass indices.
+    /// Prove upfront `CsSelect` validation across single-CS and dual-CS sinks using
+    /// independent wire literals (`0x08` = CsSelect, `0x00` = End), plus safe clamping
+    /// of `active_vsn1_byte()` for arbitrary pass indices.
     #[kani::proof]
     fn prove_cs_select_validation_and_vsn1_clamping() {
+        const WIRE_ESC_CS_SELECT: u8 = 0x08;
+        const WIRE_ESC_END: u8 = 0x00;
+
         let has_secondary_spi: bool = kani::any();
         let sel: u8 = kani::any();
         let res = FlexDisplaySink::<DummySpi, DummyPin, DummyPin, DummyPin>::validate_cs_select(
             sel,
             has_secondary_spi,
         );
-        if sel == 0 {
-            assert_eq!(res, Ok(0));
-        } else if sel == 1 && has_secondary_spi {
-            assert_eq!(res, Ok(1));
-        } else if sel == 1 {
-            assert_eq!(
+        match (sel, has_secondary_spi) {
+            (0, _) => assert_eq!(res, Ok(0)),
+            (1, true) => assert_eq!(res, Ok(1)),
+            (1, false) => assert_eq!(
                 res,
-                Err(FlexEpdError::UnsupportedEscape(
-                    wire::DriveSeqEscape::CsSelect as u8
-                ))
-            );
-        } else {
-            assert_eq!(res, Err(FlexEpdError::InvalidSequence));
+                Err(FlexEpdError::UnsupportedEscape(WIRE_ESC_CS_SELECT))
+            ),
+            _ => assert_eq!(res, Err(FlexEpdError::InvalidSequence)),
         }
 
-        let seq = [
-            0x00,
-            wire::DriveSeqEscape::CsSelect as u8,
-            sel,
-            0x00,
-            wire::DriveSeqEscape::End as u8,
-        ];
+        let seq = [0x00, WIRE_ESC_CS_SELECT, sel, 0x00, WIRE_ESC_END];
         let scan =
             FlexDisplaySink::<DummySpi, DummyPin, DummyPin, DummyPin>::step_image_escape_scan(
                 &seq, 0,
@@ -2799,10 +3215,11 @@ mod kani_proofs {
         sink.active_vsn1 = vsn1;
         sink.current_pass = pass;
         let got = sink.active_vsn1_byte();
-        if pass < 8 {
-            assert_eq!(got, vsn1[usize::from(pass)]);
-        } else {
-            assert_eq!(got, vsn1[7]);
-        }
+        let expected_idx = if pass < 8 { usize::from(pass) } else { 7 };
+        assert_eq!(got, vsn1[expected_idx]);
+        kani::cover!(sel == 0);
+        kani::cover!(sel == 1 && has_secondary_spi);
+        kani::cover!(sel == 1 && !has_secondary_spi);
+        kani::cover!(sel > 1);
     }
 }

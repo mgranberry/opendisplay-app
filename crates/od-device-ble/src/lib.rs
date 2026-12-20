@@ -299,7 +299,12 @@ impl TransferTimings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConfigCommitError;
+pub enum ConfigCommitError {
+    /// Storage is temporarily busy or awaiting post-startup offline preparation; retry shortly.
+    Busy,
+    /// Validation or flash persistence failed.
+    Failed,
+}
 
 /// Platform persistence hook for `CMD_CONFIG_READ`, `CMD_CONFIG_WRITE`, and `CMD_REBOOT`.
 ///
@@ -346,6 +351,11 @@ pub trait ConfigPersistence {
     async fn confirm_advertising_healthy(&mut self) -> bool {
         true
     }
+    /// Called offline (after a connection has fully disconnected and drained,
+    /// before advertising resumes) so platforms with offline flash preparation
+    /// can flush queued bond compactions or re-prepare a consumed scratch slot
+    /// once the boot is already confirmed healthy.
+    async fn on_ble_offline(&mut self) {}
     /// Called when BLE startup or the BLE runner encounters an unrecoverable
     /// failure (e.g. server init failure or repeated startup advertising failures).
     /// Platforms with pending OTA rollback should reset so the bootloader can recover.
@@ -423,6 +433,10 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
         (**self).confirm_advertising_healthy().await
     }
 
+    async fn on_ble_offline(&mut self) {
+        (**self).on_ble_offline().await
+    }
+
     fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
         (**self).on_ble_fatal(msg)
     }
@@ -470,7 +484,7 @@ impl ConfigPersistence for NoopConfigPersistence<'_> {
     }
 
     async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
-        Err(ConfigCommitError)
+        Err(ConfigCommitError::Failed)
     }
 
     fn reboot(&mut self) -> ! {
@@ -972,6 +986,7 @@ async fn run_with_sink_impl<
                 &mut ota_sink,
                 ota_rx,
                 &monitor,
+                &mut startup,
                 session_scratch,
                 wire_stage,
             )
@@ -1137,6 +1152,7 @@ async fn run_peripheral_loop<
                 &mut ota_sink,
                 ota_rx,
                 &monitor,
+                &mut startup,
                 session_scratch,
                 wire_stage,
             ),
@@ -1145,6 +1161,7 @@ async fn run_peripheral_loop<
         .await;
         ready = drain_disconnect(connection, active).await;
         persistence.on_ble_connected(false);
+        persistence.on_ble_offline().await;
     }
 }
 
@@ -1210,6 +1227,10 @@ const HEALTHY_STABLE_WINDOW: Duration = ADV_FAST_WINDOW;
 /// Backoff interval when `confirm_advertising_healthy()` is temporarily unsettled
 /// (e.g. low battery or transient flash error), preventing any tight retry loop.
 const HEALTHY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Drain window after dropping an active `Advertiser` so `trouble-host`'s runner
+/// finishes `LE Set Advertising Enable (false)` in the controller before blocking
+/// flash erases execute inside `confirm_advertising_healthy()`.
+const ADV_STOP_DRAIN: Duration = Duration::from_millis(50);
 
 struct AdvStartupSupervisor {
     ever_advertised: bool,
@@ -1267,6 +1288,9 @@ impl AdvStartupSupervisor {
 
     fn on_accept_err(&mut self) {
         self.last_adv_ok = false;
+        if !self.confirmed {
+            self.next_confirm_at = None;
+        }
     }
 
     fn on_confirm_result(&mut self, settled: bool, now: Instant) {
@@ -1280,6 +1304,9 @@ impl AdvStartupSupervisor {
 
     fn on_advertise_err(&mut self, now: Instant) -> AdvStartupAction {
         self.last_adv_ok = false;
+        if !self.confirmed {
+            self.next_confirm_at = None;
+        }
         if self.ever_advertised {
             return AdvStartupAction::None;
         }
@@ -1319,8 +1346,15 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
     // the advertisement for sensor changes must preserve the original deadline.
     let mut fast_until = Instant::now() + ADV_FAST_WINDOW;
     let mut previous_press = persistence.msd_telemetry().loop_counter;
+    let mut advertiser_stop_pending = false;
     loop {
         if startup.confirm_due(Instant::now()) {
+            if advertiser_stop_pending {
+                // Dropping `Advertiser` only queues `LeSetAdvEnable(false)` in
+                // `trouble-host`'s runner; yield and wait briefly so the controller
+                // finishes disabling advertising before any blocking flash erase.
+                Timer::after(ADV_STOP_DRAIN).await;
+            }
             let settled = persistence.confirm_advertising_healthy().await;
             startup.on_confirm_result(settled, Instant::now());
         }
@@ -1356,11 +1390,20 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
                     ));
                     *adv_logged = true;
                 }
+                let was_unconfirmed_start = startup.confirm_deadline().is_none();
                 startup.on_advertise_ok(Instant::now());
+                // Align `fast_until` with the freshly armed `confirm_deadline` so
+                // routine boots wake once at the exact 3 s boundary instead of twice.
+                if fast_adv && was_unconfirmed_start {
+                    if let Some(cd) = startup.confirm_deadline() {
+                        fast_until = fast_until.max(cd);
+                    }
+                }
                 adv
             }
             Ok(Err(err)) => {
                 *adv_logged = false;
+                advertiser_stop_pending = false;
                 persistence.on_ble_status(format_args!("advertise failed: {err:?}"));
                 if startup.on_advertise_err(Instant::now()) == AdvStartupAction::FatalUnreachable {
                     persistence.on_ble_fatal(format_args!(
@@ -1373,6 +1416,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
             }
             Err(StartupAdvTimeout) => {
                 *adv_logged = false;
+                advertiser_stop_pending = false;
                 if startup.on_advertise_timeout() == AdvStartupAction::FatalUnreachable {
                     persistence.on_ble_fatal(format_args!(
                         "BLE startup advertising timed out after {}s",
@@ -1397,16 +1441,24 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
             )
             .await
             {
-                Either3::First(Ok(conn)) => conn,
+                Either3::First(Ok(conn)) => {
+                    advertiser_stop_pending = false;
+                    conn
+                }
                 Either3::First(Err(err)) => {
                     *adv_logged = false;
+                    advertiser_stop_pending = false;
                     startup.on_accept_err();
                     persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                     Timer::after(Duration::from_millis(100)).await;
                     continue;
                 }
-                Either3::Second(()) => continue,
+                Either3::Second(()) => {
+                    advertiser_stop_pending = true;
+                    continue;
+                }
                 Either3::Third(()) => {
+                    advertiser_stop_pending = true;
                     continue;
                 }
             }
@@ -1417,15 +1469,20 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
             )
             .await
             {
-                Either::First(Ok(conn)) => conn,
+                Either::First(Ok(conn)) => {
+                    advertiser_stop_pending = false;
+                    conn
+                }
                 Either::First(Err(err)) => {
                     *adv_logged = false;
+                    advertiser_stop_pending = false;
                     startup.on_accept_err();
                     persistence.on_ble_status(format_args!("accept failed: {err:?}"));
                     Timer::after(Duration::from_millis(100)).await;
                     continue;
                 }
                 Either::Second(()) => {
+                    advertiser_stop_pending = true;
                     continue;
                 }
             }
@@ -1434,6 +1491,7 @@ async fn accept_next_connection<'stack, 'server, 'values, C: Controller, P: Conf
             Ok(connection) => return (connection, ActiveConnection(())),
             Err(err) => {
                 *adv_logged = false;
+                startup.on_accept_err();
                 persistence.on_ble_status(format_args!("gatt server attach failed: {err:?}"));
                 Timer::after(Duration::from_millis(250)).await;
             }
@@ -1670,6 +1728,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     ota_sink: &mut O,
     ota_rx: &mut OtaReceiver,
     monitor: &LinkMonitor,
+    startup: &mut AdvStartupSupervisor,
     session_scratch: &mut [u8],
     wire_stage: &mut [u8],
 ) where
@@ -2004,17 +2063,29 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                             &[wire::RESP_ACK as u8, bytes[1]]
                                         }
                                         ConfigWriteStep::Complete(blob) => {
-                                            if persistence.allow_write()
-                                                && persistence.commit_config(blob).await.is_ok()
-                                            {
-                                                should_reboot = true;
-                                                &[wire::RESP_ACK as u8, bytes[1]]
-                                            } else {
+                                            if !persistence.allow_write() {
                                                 &[
                                                     wire::RESP_NACK as u8,
                                                     bytes[1],
                                                     wire::OD_ERR_CONFIG_WRITE_FAILED as u8,
                                                 ]
+                                            } else {
+                                                match persistence.commit_config(blob).await {
+                                                    Ok(()) => {
+                                                        should_reboot = true;
+                                                        &[wire::RESP_ACK as u8, bytes[1]]
+                                                    }
+                                                    Err(ConfigCommitError::Busy) => &[
+                                                        wire::RESP_NACK as u8,
+                                                        bytes[1],
+                                                        wire::OD_ERR_CONFIG_WRITE_BUSY as u8,
+                                                    ],
+                                                    Err(ConfigCommitError::Failed) => &[
+                                                        wire::RESP_NACK as u8,
+                                                        bytes[1],
+                                                        wire::OD_ERR_CONFIG_WRITE_FAILED as u8,
+                                                    ],
+                                                }
                                             }
                                         }
                                         ConfigWriteStep::Nack(code) => {
@@ -2022,7 +2093,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                         }
                                     }
                                 };
-                            if !notify_or_teardown(
+                            let notified = notify_or_teardown(
                                 command,
                                 connection,
                                 send_slice,
@@ -2032,13 +2103,21 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                                 persistence,
                                 &mut timings,
                             )
-                            .await
-                            {
-                                break;
-                            }
+                            .await;
                             if should_reboot {
-                                Timer::after(REBOOT_FLUSH_DELAY).await;
+                                if notified {
+                                    Timer::after(REBOOT_FLUSH_DELAY).await;
+                                }
+                                if startup.confirm_due(Instant::now()) {
+                                    connection.raw().disconnect();
+                                    Timer::after(ADV_STOP_DRAIN).await;
+                                    let settled = persistence.confirm_advertising_healthy().await;
+                                    startup.on_confirm_result(settled, Instant::now());
+                                }
                                 persistence.reboot();
+                            }
+                            if !notified {
+                                break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
@@ -2145,6 +2224,12 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                             )
                             .await;
                             Timer::after(REBOOT_FLUSH_DELAY).await;
+                            if startup.confirm_due(Instant::now()) {
+                                connection.raw().disconnect();
+                                Timer::after(ADV_STOP_DRAIN).await;
+                                let settled = persistence.confirm_advertising_healthy().await;
+                                startup.on_confirm_result(settled, Instant::now());
+                            }
                             persistence.reboot();
                         }
                     }
@@ -2301,9 +2386,11 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
                         let temp_c = live_temp_c(persistence);
                         client.set_temperature_c(temp_c);
                         sink.set_temperature_c(temp_c);
-                        if let Ok((result, initial_offset)) =
-                            client.handle_drive_write_start(pkt_bytes, persistence.current_config())
-                        {
+                        if let Ok((result, initial_offset)) = client.handle_drive_write_start(
+                            pkt_bytes,
+                            persistence.current_config(),
+                            Some(session_scratch),
+                        ) {
                             let reply_bytes = result.response();
                             response_len = reply_bytes.len();
                             response[..response_len].copy_from_slice(reply_bytes);
@@ -3034,10 +3121,16 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         &self,
         request: &[u8],
         config_blob: &[u8],
+        sequence_scratch: Option<&mut [u8]>,
     ) -> Result<(DeviceReply, usize), DeviceError> {
         self.device
             .borrow_mut()
-            .handle_drive_write_start(self.generation, request, config_blob)
+            .handle_drive_write_start_with_scratch(
+                self.generation,
+                request,
+                config_blob,
+                sequence_scratch,
+            )
     }
 
     fn handle_direct_or_partial_start(
@@ -3546,19 +3639,24 @@ mod tests {
         assert_eq!(sup.confirm_deadline(), Some(t_stable));
         // Before the stable runtime interval elapses, do not confirm yet.
         assert!(!sup.confirm_due(t0 + Duration::from_secs(1)));
-        // An accept/advertise error clears last_adv_ok so confirmation waits for a clean advertise.
+        // An accept/advertise error clears last_adv_ok AND resets next_confirm_at so
+        // confirmation requires a full fresh HEALTHY_STABLE_WINDOW of clean advertising.
         sup.on_accept_err();
+        assert_eq!(sup.confirm_deadline(), None);
         assert!(!sup.confirm_due(t_stable));
         sup.on_advertise_ok(t_stable);
-        assert!(sup.confirm_due(t_stable));
+        let t_stable_after_err = t_stable + HEALTHY_STABLE_WINDOW;
+        assert_eq!(sup.confirm_deadline(), Some(t_stable_after_err));
+        assert!(!sup.confirm_due(t_stable));
+        assert!(sup.confirm_due(t_stable_after_err));
         // Unsettled confirmation (e.g. transient flash error or low battery) backs off before retrying.
-        sup.on_confirm_result(false, t_stable);
+        sup.on_confirm_result(false, t_stable_after_err);
         assert_eq!(
             sup.confirm_deadline(),
-            Some(t_stable + HEALTHY_RETRY_INTERVAL)
+            Some(t_stable_after_err + HEALTHY_RETRY_INTERVAL)
         );
-        assert!(!sup.confirm_due(t_stable + Duration::from_secs(1)));
-        let t_retry = t_stable + HEALTHY_RETRY_INTERVAL;
+        assert!(!sup.confirm_due(t_stable_after_err + Duration::from_secs(1)));
+        let t_retry = t_stable_after_err + HEALTHY_RETRY_INTERVAL;
         assert!(sup.confirm_due(t_retry));
         sup.on_confirm_result(true, t_retry);
         assert_eq!(sup.confirm_deadline(), None);
