@@ -182,10 +182,19 @@ class NotificationMirrorService : NotificationListenerService() {
             return
         }
         push(encoded.first, encoded.second)
-        if (!MainActivity.isInForeground &&
-            MirrorJobScheduler.hasDueNotificationRuleFor(applicationContext, sbn.packageName)
-        ) {
-            MirrorJobScheduler.scheduleImmediate(applicationContext)
+        if (!MainActivity.isInForeground) {
+            val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
+                applicationContext,
+                sbn.packageName,
+            )
+            if (delayMs != null) {
+                if (delayMs == 0L) {
+                    MirrorJobScheduler.scheduleImmediate(applicationContext)
+                } else {
+                    // Queue update until the minimum refresh cooldown expires.
+                    MirrorJobScheduler.scheduleDelayed(applicationContext, delayMs)
+                }
+            }
         }
     }
 

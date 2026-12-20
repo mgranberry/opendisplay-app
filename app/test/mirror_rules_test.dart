@@ -163,4 +163,44 @@ void main() {
     );
     expect(picked?.key, readingCard.key);
   });
+
+  test('MirrorRule supports refreshMode, content gating, and queued pending targets', () async {
+    final persistence = _InMemoryRulePersistence();
+    final store = MirrorRuleStore(persistence: persistence);
+    await store.load();
+
+    final rule = MirrorRule(
+      id: MirrorRule.notificationId('com.dexcom.g7'),
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom G7',
+      targetDeviceKeys: const ['TAG-A'],
+      minIntervalSeconds: 60,
+      refreshMode: 'partial',
+      onlyOnUpdate: true,
+    );
+    await store.upsert(rule);
+    await store.recordSent(rule.id, 'TAG-A', 100_000, contentKey: 'v1');
+
+    final afterSend = store.ruleForId(rule.id)!;
+    expect(afterSend.refreshMode, 'partial');
+    expect(afterSend.hasNewContentFor('TAG-A', 'v1'), isFalse);
+    expect(afterSend.hasNewContentFor('TAG-A', 'v2'), isTrue);
+    expect(afterSend.remainingCooldownMs('TAG-A', 140_000), 20_000);
+
+    await store.markPending(rule.id, const ['TAG-A']);
+    final queued = store.ruleForId(rule.id)!;
+    expect(queued.nextPendingDelayMs(140_000), 20_000);
+
+    final reloaded = MirrorRuleStore(persistence: persistence);
+    await reloaded.load();
+    final r2 = reloaded.ruleForId(rule.id)!;
+    expect(r2.refreshMode, 'partial');
+    expect(r2.onlyOnUpdate, isTrue);
+    expect(r2.pendingTargets, {'TAG-A'});
+    expect(r2.lastContentKeyByTarget['TAG-A'], 'v1');
+
+    store.dispose();
+    reloaded.dispose();
+  });
 }

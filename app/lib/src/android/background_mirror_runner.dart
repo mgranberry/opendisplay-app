@@ -96,6 +96,7 @@ Future<void> runBackgroundMirror() async {
         );
 
         Uint8List? png;
+        String? contentKey;
         if (rule.kind == MirrorRuleKind.notification) {
           final match = CapturedNotification.selectBestForPackage(
             capturedNotifs,
@@ -113,11 +114,20 @@ Future<void> runBackgroundMirror() async {
               (match.hasVisuals || match.hasLargeIcon)) {
             assets = await notifDriver.getNotificationAssets(match.key);
           }
+          contentKey =
+              '${match.key}:${match.postTimeMs}:${match.title}:${match.text}:${assets?.remoteViewPng?.length ?? 0}';
+          if (!rule.hasNewContentFor(targetKey, contentKey)) {
+            debugPrint(
+              '[bg_mirror] rule=${rule.id} target=$targetKey skipped: unchanged',
+            );
+            skippedCount++;
+            continue;
+          }
           debugPrint(
             '[bg_mirror] rule=${rule.id} picked key=${match.key} '
             'rv=${match.hasRemoteView}(${assets?.remoteViewPng?.length ?? 0}B) '
             'pic=${match.hasPicture}(${assets?.picturePng?.length ?? 0}B) '
-            'title="${match.title}"',
+            'mode=${rule.refreshMode} title="${match.title}"',
           );
           png = await renderNotificationCardPng(
             match,
@@ -198,9 +208,14 @@ Future<void> runBackgroundMirror() async {
           continue;
         }
 
+        final matchingMode = cfg?.driveModes
+            .where((m) => m.supported && m.name == rule.refreshMode)
+            .firstOrNull;
         final report = await ble.sendTestPattern(
+          refreshMode: rule.refreshMode,
           algorithm: rule.algorithm,
           colorSchemeWire: colorSchemeWire,
+          driveMode: matchingMode?.modeIndex,
           encodedImage: png,
           rotationDeg: 0,
           fitMode: 'contain',
@@ -209,7 +224,7 @@ Future<void> runBackgroundMirror() async {
           trigger: 'background_mirror',
         );
         debugPrint(
-          '[bg_mirror] rule=${rule.id} target=$targetKey '
+          '[bg_mirror] rule=${rule.id} target=$targetKey mode=${rule.refreshMode} '
           'outcome=${report?.outcome ?? "null"}',
         );
         if (report != null && report.outcome == 'completed') {
@@ -218,6 +233,7 @@ Future<void> runBackgroundMirror() async {
             rule.id,
             targetKey,
             DateTime.now().millisecondsSinceEpoch,
+            contentKey: contentKey,
           );
         } else {
           failCount++;

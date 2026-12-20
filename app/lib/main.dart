@@ -244,6 +244,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   bool _layoutRefreshing = false;
   Map<String, Object?> _bgMirrorStatus = const {};
   Timer? _autoMirrorTimer;
+  Timer? _coalesceTimer;
+  String _lastNotifSnapshotSig = '';
   bool _autoMirrorBusy = false;
   Uint8List? _lastMirrorPreviewPng;
   String? _lastMirrorPreviewLabel;
@@ -289,7 +291,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       driver:
           widget.notificationMirrorDriver ??
           MethodChannelNotificationMirrorDriver(),
-    )..addListener(_onMirrorChanged);
+    )..addListener(_onNotificationFeedChanged);
     _widgetMirror = WidgetMirrorController(
       driver: widget.widgetMirrorDriver ?? MethodChannelWidgetMirrorDriver(),
     )..addListener(_onMirrorChanged);
@@ -517,6 +519,9 @@ class _StudioShellPageState extends State<StudioShellPage>
       _lastSelectedTagKey = selectedKey;
       _selectedDriveMode = null;
       _colorModeWire = 0xFF;
+      if (selectedKey != null && _widgetLayouts.defaultBoard.items.isNotEmpty) {
+        unawaited(_refreshLayoutPreviews());
+      }
     }
     final target = _resolvedBleTarget();
     if (target != null) {
@@ -620,7 +625,8 @@ class _StudioShellPageState extends State<StudioShellPage>
       _mocks.dispose();
     }
     _autoMirrorTimer?.cancel();
-    _notificationMirror.removeListener(_onMirrorChanged);
+    _coalesceTimer?.cancel();
+    _notificationMirror.removeListener(_onNotificationFeedChanged);
     _notificationMirror.dispose();
     _widgetMirror.removeListener(_onMirrorChanged);
     _widgetMirror.dispose();
@@ -1231,7 +1237,7 @@ class _StudioShellPageState extends State<StudioShellPage>
               sourceId: item.packageName,
               label: item.appLabel,
               targetDeviceKeys: seedTargets,
-              minIntervalSeconds: 300,
+              minIntervalSeconds: 60,
               privacyFilter: _mocks.privacyFilter,
               autoContrast: false,
             ))
@@ -1363,11 +1369,90 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
+  void _onNotificationFeedChanged() {
+    if (!mounted) return;
+    setState(() {});
+    final sig = _notificationMirror.notifications
+        .map((n) => '${n.key}:${n.postTimeMs}:${n.title}:${n.text}')
+        .join('|');
+    if (sig == _lastNotifSnapshotSig) return;
+    _lastNotifSnapshotSig = sig;
+
+    // Auto-refresh any layout items backed by updated notifications.
+    final board = _widgetLayouts.defaultBoard;
+    for (final item in board.items) {
+      if (item.kind == LayoutItemKind.notification) {
+        unawaited(_refreshSingleLayoutItem(item));
+      }
+    }
+
+    // Push-driven auto-mirror: send immediately if ready, otherwise queue
+    // for the exact remaining minimum-refresh cooldown.
+    _schedulePushMirrorFlush();
+  }
+
+  void _schedulePushMirrorFlush() {
+    if (!mounted || !_mocks.mirrorNotificationsEnabled) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    int? soonestDelay;
+    for (final rule in _mirrorRules.rules) {
+      if (!rule.enabled || rule.kind != MirrorRuleKind.notification) continue;
+      final match = CapturedNotification.selectBestForPackage(
+        _notificationMirror.notifications,
+        rule.sourceId,
+      );
+      if (match == null) continue;
+      final dueNow = rule.dueTargets(nowMs);
+      if (dueNow.isNotEmpty) {
+        soonestDelay = 0;
+        break;
+      }
+      final waiting = <String>[];
+      for (final key in rule.targetDeviceKeys) {
+        final rem = rule.remainingCooldownMs(key, nowMs);
+        if (rem > 0) {
+          waiting.add(key);
+          if (soonestDelay == null || rem < soonestDelay) {
+            soonestDelay = rem;
+          }
+        }
+      }
+      if (waiting.isNotEmpty) {
+        unawaited(_mirrorRules.markPending(rule.id, waiting));
+      }
+    }
+    if (soonestDelay == null) return;
+    if (soonestDelay == 0) {
+      _coalesceTimer?.cancel();
+      _coalesceTimer = null;
+      unawaited(_runDueAutoMirrorRules());
+    } else {
+      _coalesceTimer?.cancel();
+      _coalesceTimer = Timer(
+        Duration(milliseconds: soonestDelay + 150),
+        () {
+          _coalesceTimer = null;
+          if (mounted) {
+            unawaited(_runDueAutoMirrorRules());
+          }
+        },
+      );
+    }
+  }
+
   Future<void> _cycleRuleInterval(MirrorRule rule) async {
-    const options = [60, 300, 900, 1800];
+    const options = [30, 60, 120, 300, 900, 1800];
     final idx = options.indexOf(rule.minIntervalSeconds);
     final next = options[(idx + 1) % options.length];
     await _mirrorRules.upsert(rule.copyWith(minIntervalSeconds: next));
+    _schedulePushMirrorFlush();
+  }
+
+  Future<void> _cycleRuleRefreshMode(MirrorRule rule) async {
+    const options = ['full', 'partial', 'fast'];
+    final idx = options.indexOf(rule.refreshMode);
+    final next = options[(idx + 1) % options.length];
+    await _mirrorRules.upsert(rule.copyWith(refreshMode: next));
   }
 
   static const MethodChannel _deviceStoreChannel = MethodChannel(
@@ -1731,6 +1816,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       try {
         final dims = _activeMirrorDimensions();
         Uint8List? png;
+        String? contentKey;
         if (rule.kind == MirrorRuleKind.notification &&
             _mocks.mirrorNotificationsEnabled &&
             _notificationMirror.accessEnabled) {
@@ -1743,6 +1829,11 @@ class _StudioShellPageState extends State<StudioShellPage>
           if (rule.privacyFilter == MirrorPrivacyFilter.full &&
               (match.hasVisuals || match.hasLargeIcon)) {
             assets = await _notificationMirror.getAssets(match.key);
+          }
+          contentKey =
+              '${match.key}:${match.postTimeMs}:${match.title}:${match.text}:${assets?.remoteViewPng?.length ?? 0}';
+          if (!rule.hasNewContentFor(selected.deviceKey, contentKey)) {
+            continue;
           }
           png = await renderNotificationCardPng(
             match,
@@ -1775,8 +1866,16 @@ class _StudioShellPageState extends State<StudioShellPage>
         await _intake.setAutoContrast(rule.autoContrast);
         await _intake.setAlgorithm(rule.algorithm);
         await _intake.loadInMemoryImage(png, id: 'auto-${rule.id}-$nowMs');
-        await _mirrorRules.recordSent(rule.id, selected.deviceKey, nowMs);
-        await _sendToSelectedTag(trigger: 'auto_mirror');
+        await _mirrorRules.recordSent(
+          rule.id,
+          selected.deviceKey,
+          nowMs,
+          contentKey: contentKey,
+        );
+        await _sendToSelectedTag(
+          trigger: 'auto_mirror',
+          refreshModeOverride: rule.refreshMode,
+        );
         break; // Push at most one due rule per tick.
       } finally {
         _autoMirrorBusy = false;
@@ -1861,10 +1960,31 @@ class _StudioShellPageState extends State<StudioShellPage>
                       ActionChip(
                         avatar: const Icon(Icons.schedule, size: 14),
                         label: Text(
-                          _formatInterval(rule.minIntervalSeconds),
+                          'Min ${_formatInterval(rule.minIntervalSeconds)}',
                           style: const TextStyle(fontSize: 11),
                         ),
                         onPressed: () => unawaited(_cycleRuleInterval(rule)),
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.bolt_outlined, size: 14),
+                        label: Text(
+                          rule.refreshMode,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        onPressed: () => unawaited(_cycleRuleRefreshMode(rule)),
+                      ),
+                      FilterChip(
+                        label: const Text(
+                          'On update',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                        selected: rule.onlyOnUpdate,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (v) => unawaited(
+                          _mirrorRules.upsert(
+                            rule.copyWith(onlyOnUpdate: v),
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -2774,7 +2894,10 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
-  Future<void> _sendToSelectedTag({String trigger = 'foreground'}) async {
+  Future<void> _sendToSelectedTag({
+    String trigger = 'foreground',
+    String refreshModeOverride = 'full',
+  }) async {
     final photo = _intake.selectedBytes;
     final tag = _ble.selectedTag;
     if (photo == null || tag == null) return;
@@ -2785,12 +2908,21 @@ class _StudioShellPageState extends State<StudioShellPage>
     final capturedPreview = _intake.preview;
     final capturedAlgorithm = _intake.algorithm;
     final target = _resolvedBleTarget();
+    final cfg = _ble.selectedTagConfig;
+    final driveModeOverride = refreshModeOverride == 'full'
+        ? _selectedDriveMode
+        : (cfg?.driveModes
+                  .where((m) => m.supported && m.name == refreshModeOverride)
+                  .firstOrNull
+                  ?.modeIndex ??
+              _selectedDriveMode);
 
     try {
       final report = await _ble.sendTestPattern(
+        refreshMode: refreshModeOverride,
         algorithm: capturedAlgorithm,
         colorSchemeWire: _colorModeWire,
-        driveMode: _selectedDriveMode,
+        driveMode: driveModeOverride,
         encodedImage: photo,
         rotationDeg: _intake.rotationDeg,
         fitMode: _intake.fitMode,

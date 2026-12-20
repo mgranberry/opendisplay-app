@@ -25,11 +25,17 @@ class MirrorRule {
     this.privacyFilter = MirrorPrivacyFilter.full,
     this.autoContrast = false,
     this.algorithm = 'floyd_steinberg',
+    this.refreshMode = 'full',
+    this.onlyOnUpdate = true,
     Map<String, int> lastSentByTargetMs = const {},
+    Map<String, String> lastContentKeyByTarget = const {},
+    Set<String> pendingTargets = const {},
   }) : targetDeviceKeys = List.unmodifiable(
          targetDeviceKeys.where((k) => k.isNotEmpty).toSet(),
        ),
-       lastSentByTargetMs = Map.unmodifiable(lastSentByTargetMs);
+       lastSentByTargetMs = Map.unmodifiable(lastSentByTargetMs),
+       lastContentKeyByTarget = Map.unmodifiable(lastContentKeyByTarget),
+       pendingTargets = Set.unmodifiable(pendingTargets);
 
   final String id;
   final MirrorRuleKind kind;
@@ -41,7 +47,16 @@ class MirrorRule {
   final MirrorPrivacyFilter privacyFilter;
   final bool autoContrast;
   final String algorithm;
+  /// Preferred EPD refresh style (`full`, `fast`, `partial`, etc.).
+  final String refreshMode;
+  /// When true, only pushes when source content/timestamp has changed since
+  /// the last push to that target (avoids redundant e-paper flashes).
+  final bool onlyOnUpdate;
   final Map<String, int> lastSentByTargetMs;
+  final Map<String, String> lastContentKeyByTarget;
+  /// Targets that received a push update during cooldown and should send the
+  /// latest data as soon as [minIntervalSeconds] elapses.
+  final Set<String> pendingTargets;
 
   static String notificationId(String packageName) => 'notif:$packageName';
   static String widgetId(int appWidgetId) => 'widget:$appWidgetId';
@@ -61,7 +76,11 @@ class MirrorRule {
     MirrorPrivacyFilter? privacyFilter,
     bool? autoContrast,
     String? algorithm,
+    String? refreshMode,
+    bool? onlyOnUpdate,
     Map<String, int>? lastSentByTargetMs,
+    Map<String, String>? lastContentKeyByTarget,
+    Set<String>? pendingTargets,
   }) {
     return MirrorRule(
       id: id,
@@ -74,8 +93,40 @@ class MirrorRule {
       privacyFilter: privacyFilter ?? this.privacyFilter,
       autoContrast: autoContrast ?? this.autoContrast,
       algorithm: algorithm ?? this.algorithm,
+      refreshMode: refreshMode ?? this.refreshMode,
+      onlyOnUpdate: onlyOnUpdate ?? this.onlyOnUpdate,
       lastSentByTargetMs: lastSentByTargetMs ?? this.lastSentByTargetMs,
+      lastContentKeyByTarget:
+          lastContentKeyByTarget ?? this.lastContentKeyByTarget,
+      pendingTargets: pendingTargets ?? this.pendingTargets,
     );
+  }
+
+  /// Returns remaining cooldown milliseconds for [targetKey] at [nowMs] (`0` if ready).
+  int remainingCooldownMs(String targetKey, int nowMs) {
+    final last = lastSentByTargetMs[targetKey];
+    if (last == null) return 0;
+    final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
+    final remaining = minMs - (nowMs - last);
+    return remaining > 0 ? remaining : 0;
+  }
+
+  /// Smallest positive cooldown across all pending targets, or `null` if none.
+  int? nextPendingDelayMs(int nowMs) {
+    if (!enabled || pendingTargets.isEmpty) return null;
+    int? soonest;
+    for (final key in pendingTargets) {
+      if (!targetDeviceKeys.contains(key)) continue;
+      final rem = remainingCooldownMs(key, nowMs);
+      if (soonest == null || rem < soonest) soonest = rem;
+    }
+    return soonest;
+  }
+
+  /// Checks whether [contentKey] differs from the last sent value for [targetKey].
+  bool hasNewContentFor(String targetKey, String? contentKey) {
+    if (!onlyOnUpdate || contentKey == null || contentKey.isEmpty) return true;
+    return lastContentKeyByTarget[targetKey] != contentKey;
   }
 
   /// Returns all configured target keys whose debounce interval has elapsed at [nowMs].
@@ -113,7 +164,11 @@ class MirrorRule {
     'privacyFilter': privacyFilter.name,
     'autoContrast': autoContrast,
     'algorithm': algorithm,
+    'refreshMode': refreshMode,
+    'onlyOnUpdate': onlyOnUpdate,
     'lastSentByTargetMs': lastSentByTargetMs,
+    'lastContentKeyByTarget': lastContentKeyByTarget,
+    'pendingTargets': pendingTargets.toList(growable: false),
   };
 
   factory MirrorRule.fromJson(Map<String, Object?> json) {
@@ -147,6 +202,24 @@ class MirrorRule {
       sentMap[targets.first] = legacyTs;
     }
 
+    final contentMap = <String, String>{};
+    final rawContent = json['lastContentKeyByTarget'];
+    if (rawContent is Map<String, Object?>) {
+      for (final entry in rawContent.entries) {
+        if (entry.value is String) {
+          contentMap[entry.key] = entry.value as String;
+        }
+      }
+    }
+
+    final pending = <String>{};
+    final rawPending = json['pendingTargets'];
+    if (rawPending is List<Object?>) {
+      for (final entry in rawPending) {
+        if (entry is String && entry.isNotEmpty) pending.add(entry);
+      }
+    }
+
     return MirrorRule(
       id: (json['id'] as String?) ?? '',
       kind: switch (kindStr) {
@@ -166,7 +239,11 @@ class MirrorRule {
       ),
       autoContrast: (json['autoContrast'] as bool?) ?? false,
       algorithm: (json['algorithm'] as String?) ?? 'floyd_steinberg',
+      refreshMode: (json['refreshMode'] as String?) ?? 'full',
+      onlyOnUpdate: (json['onlyOnUpdate'] as bool?) ?? true,
       lastSentByTargetMs: sentMap,
+      lastContentKeyByTarget: contentMap,
+      pendingTargets: pending,
     );
   }
 }
@@ -287,12 +364,39 @@ class MirrorRuleStore extends ChangeNotifier {
     await _persist();
   }
 
-  Future<void> recordSent(String id, String targetKey, int nowMs) async {
+  Future<void> recordSent(
+    String id,
+    String targetKey,
+    int nowMs, {
+    String? contentKey,
+  }) async {
     final existing = _rules[id];
     if (existing == null) return;
     final nextMap = Map<String, int>.of(existing.lastSentByTargetMs)
       ..[targetKey] = nowMs;
-    _rules[id] = existing.copyWith(lastSentByTargetMs: nextMap);
+    final nextContent = Map<String, String>.of(existing.lastContentKeyByTarget);
+    if (contentKey != null && contentKey.isNotEmpty) {
+      nextContent[targetKey] = contentKey;
+    }
+    final nextPending = Set<String>.of(existing.pendingTargets)
+      ..remove(targetKey);
+    _rules[id] = existing.copyWith(
+      lastSentByTargetMs: nextMap,
+      lastContentKeyByTarget: nextContent,
+      pendingTargets: nextPending,
+    );
+    _safeNotify();
+    await _persist();
+  }
+
+  /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
+  Future<void> markPending(String id, Iterable<String> targetKeys) async {
+    final existing = _rules[id];
+    if (existing == null) return;
+    final nextPending = Set<String>.of(existing.pendingTargets)
+      ..addAll(targetKeys.where(existing.targetDeviceKeys.contains));
+    if (nextPending.length == existing.pendingTargets.length) return;
+    _rules[id] = existing.copyWith(pendingTargets: nextPending);
     _safeNotify();
     await _persist();
   }

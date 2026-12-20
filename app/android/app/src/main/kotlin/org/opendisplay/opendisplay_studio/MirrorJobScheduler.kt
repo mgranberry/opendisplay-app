@@ -57,6 +57,70 @@ object MirrorJobScheduler {
      * whose target(s) are currently due (when [checkDebounce] is true),
      * preventing unnecessary headless Flutter engine wakeups during cooldown.
      */
+    /**
+     * Returns the soonest delay in milliseconds before an enabled notification
+     * rule matching [packageName] is allowed to fire (`0L` = due now,
+     * `> 0L` = queued until cooldown ends, `null` = no enabled rule matches).
+     */
+    fun nextNotificationDelayMs(context: Context, packageName: String): Long? {
+        if (packageName.isEmpty()) return null
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_MIRROR_RULES, null) ?: return null
+        val nowMs = System.currentTimeMillis()
+        var soonest: Long? = null
+        return try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (!obj.optBoolean("enabled", true)) continue
+                if (obj.optString("kind") != "notification") continue
+                if (obj.optString("sourceId") != packageName) continue
+                val targets = obj.optJSONArray("targetDeviceKeys")
+                val minMs = obj.optInt("minIntervalSeconds", 300).coerceIn(10, 86400) * 1000L
+                val sentMap = obj.optJSONObject("lastSentByTargetMs")
+                if (targets != null && targets.length() > 0) {
+                    for (t in 0 until targets.length()) {
+                        val key = targets.optString(t, "")
+                        if (key.isEmpty()) continue
+                        val lastMs = if (sentMap != null && sentMap.has(key)) {
+                            sentMap.optLong(key, 0L)
+                        } else {
+                            0L
+                        }
+                        val rem = if (lastMs == 0L) 0L else (minMs - (nowMs - lastMs)).coerceAtLeast(0L)
+                        if (soonest == null || rem < soonest) soonest = rem
+                    }
+                } else {
+                    val legacy = obj.optString("targetDeviceKey", "")
+                    if (legacy.isNotEmpty()) {
+                        val lastMs = obj.optLong("lastSentAtMs", 0L)
+                        val rem = if (lastMs == 0L) 0L else (minMs - (nowMs - lastMs)).coerceAtLeast(0L)
+                        if (soonest == null || rem < soonest) soonest = rem
+                    }
+                }
+            }
+            soonest
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Schedules a coalesced one-shot background mirror run delayed by
+     * [delayMs] so updates arriving during cooldown are queued and flushed
+     * with the latest data right after the minimum refresh window expires.
+     */
+    fun scheduleDelayed(context: Context, delayMs: Long): Boolean {
+        val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+            ?: return false
+        val latency = delayMs.coerceAtLeast(1_500L)
+        val component = ComponentName(context, MirrorJobService::class.java)
+        val builder = JobInfo.Builder(JOB_IMMEDIATE_ID, component)
+            .setMinimumLatency(latency)
+            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
+        return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
+    }
+
     fun hasDueNotificationRuleFor(
         context: Context,
         packageName: String,
