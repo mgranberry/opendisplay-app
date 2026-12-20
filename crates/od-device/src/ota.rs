@@ -46,26 +46,79 @@ impl OtaConfirmOutcome {
 /// Classification of a successfully parsed and checksum-verified partition table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OtaPartitionLayout {
-    /// Valid table with no OTA data partition and no OTA app slots.
+    /// Valid table with a factory app, no OTA data partition, and no OTA app slots.
     FactoryOnly,
-    /// Valid dual-slot (or multi-slot) OTA layout with an OTA data partition.
+    /// Valid dual-slot (or multi-slot) OTA layout with one OTA data partition and
+    /// distinct contiguous OTA slot IDs starting at `0` (`ota_0`, `ota_1`, ...).
     DualSlot,
-    /// Incomplete or inconsistent OTA layout (e.g. OTA data without >=2 slots,
-    /// or OTA slots without an OTA data partition).
+    /// Incomplete, sparse, duplicate, or data-only partition layout.
     Malformed,
 }
 
-/// Classify a verified partition table's OTA layout from its partition counts.
-pub const fn classify_ota_partition_layout(
-    has_ota_data: bool,
-    ota_app_count: usize,
-) -> OtaPartitionLayout {
-    if !has_ota_data && ota_app_count == 0 {
-        OtaPartitionLayout::FactoryOnly
-    } else if has_ota_data && ota_app_count >= 2 {
-        OtaPartitionLayout::DualSlot
-    } else {
-        OtaPartitionLayout::Malformed
+/// Accumulator for validating a checksum-verified partition table's OTA layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OtaPartitionSummary {
+    has_factory_app: bool,
+    ota_data_count: u8,
+    ota_slot_mask: u16,
+    malformed_slot: bool,
+}
+
+impl OtaPartitionSummary {
+    pub const fn new() -> Self {
+        Self {
+            has_factory_app: false,
+            ota_data_count: 0,
+            ota_slot_mask: 0,
+            malformed_slot: false,
+        }
+    }
+
+    pub const fn record_factory_app(&mut self) {
+        self.has_factory_app = true;
+    }
+
+    pub const fn record_ota_data(&mut self) {
+        self.ota_data_count = self.ota_data_count.saturating_add(1);
+    }
+
+    /// Record an OTA app slot index (`0..16` for `ota_0..=ota_15`).
+    /// Out-of-range or duplicate slot indices mark the layout malformed.
+    pub const fn record_ota_slot(&mut self, slot: u8) {
+        if slot >= 16 {
+            self.malformed_slot = true;
+            return;
+        }
+        let bit = 1u16 << slot;
+        if (self.ota_slot_mask & bit) != 0 {
+            self.malformed_slot = true;
+        } else {
+            self.ota_slot_mask |= bit;
+        }
+    }
+
+    /// Classify the accumulated partition entries.
+    pub const fn classify(self) -> OtaPartitionLayout {
+        if self.malformed_slot {
+            return OtaPartitionLayout::Malformed;
+        }
+        if self.ota_data_count == 0 && self.ota_slot_mask == 0 {
+            return if self.has_factory_app {
+                OtaPartitionLayout::FactoryOnly
+            } else {
+                OtaPartitionLayout::Malformed
+            };
+        }
+        let mask = self.ota_slot_mask as u32;
+        let is_contiguous_from_zero = mask != 0 && (mask & (mask + 1)) == 0;
+        if self.ota_data_count == 1
+            && self.ota_slot_mask.count_ones() >= 2
+            && is_contiguous_from_zero
+        {
+            OtaPartitionLayout::DualSlot
+        } else {
+            OtaPartitionLayout::Malformed
+        }
     }
 }
 
@@ -861,6 +914,20 @@ mod tests {
 
     #[test]
     fn partitioned_ota_confirmation_distinguishes_factory_only_from_corrupt_or_malformed_tables() {
+        fn build_summary(factory: bool, ota_data: u8, slots: &[u8]) -> OtaPartitionSummary {
+            let mut s = OtaPartitionSummary::new();
+            if factory {
+                s.record_factory_app();
+            }
+            for _ in 0..ota_data {
+                s.record_ota_data();
+            }
+            for &slot in slots {
+                s.record_ota_slot(slot);
+            }
+            s
+        }
+
         // 1. Valid factory-only table settles immediately without calling confirm_dual_slot.
         let mut inspect_calls = 0u8;
         let mut confirm_calls = 0u8;
@@ -868,7 +935,7 @@ mod tests {
             OTA_CONFIRM_MAX_ATTEMPTS,
             || {
                 inspect_calls += 1;
-                Ok(classify_ota_partition_layout(false, 0))
+                Ok(build_summary(true, 0, &[]).classify())
             },
             || {
                 confirm_calls += 1;
@@ -891,7 +958,7 @@ mod tests {
                 if inspect_calls == 1 {
                     Err(())
                 } else {
-                    Ok(classify_ota_partition_layout(true, 2))
+                    Ok(build_summary(false, 1, &[0, 1]).classify())
                 }
             },
             || {
@@ -903,6 +970,21 @@ mod tests {
         assert!(out.is_settled());
         assert_eq!(inspect_calls, 2);
         assert_eq!(confirm_calls, 1);
+
+        // Also accept contiguous multi-slot layouts up to all 16 slots (ota_0..=ota_15).
+        assert_eq!(
+            build_summary(false, 1, &[0, 1, 2]).classify(),
+            OtaPartitionLayout::DualSlot
+        );
+        assert_eq!(
+            build_summary(
+                false,
+                1,
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            )
+            .classify(),
+            OtaPartitionLayout::DualSlot
+        );
 
         // 3. Persistent invalid table checksum exhausts retries and remains unsettled (retryable).
         let mut inspect_calls = 0u8;
@@ -918,19 +1000,32 @@ mod tests {
         assert!(!out.is_settled());
         assert_eq!(inspect_calls, OTA_CONFIRM_MAX_ATTEMPTS);
 
-        // 4. Incomplete / malformed OTA layouts (1 slot with OTA data, or slots without OTA data)
-        //    are treated as failures and never misclassified as FactoryOnly.
-        for (has_ota_data, ota_app_count) in [(true, 0), (true, 1), (false, 1), (false, 2)] {
+        // 4. Malformed layouts: missing factory (data-only), incomplete slots, missing OTA data,
+        //    sparse slot IDs ({0, 2}, {1, 2}), duplicate slot IDs ({0, 0, 1}), duplicate OTA data,
+        //    and out-of-range slot indices must all fail and remain retryable.
+        let malformed_cases: &[(bool, u8, &[u8])] = &[
+            (false, 0, &[]),         // data-only (no factory app, no OTA slots)
+            (false, 1, &[]),         // OTA data without OTA slots
+            (false, 1, &[0]),        // single OTA slot
+            (false, 0, &[0, 1]),     // OTA slots without OTA data
+            (false, 1, &[0, 2]),     // sparse slot IDs (missing ota_1)
+            (false, 1, &[1, 2]),     // missing ota_0
+            (false, 1, &[0, 0, 1]),  // duplicate ota_0
+            (false, 2, &[0, 1]),     // duplicate OTA data
+            (false, 1, &[0, 1, 16]), // out-of-range slot index
+        ];
+        for &(factory, ota_data, slots) in malformed_cases {
             assert_eq!(
-                classify_ota_partition_layout(has_ota_data, ota_app_count),
-                OtaPartitionLayout::Malformed
+                build_summary(factory, ota_data, slots).classify(),
+                OtaPartitionLayout::Malformed,
+                "case factory={factory} ota_data={ota_data} slots={slots:?}"
             );
             let mut calls = 0u8;
             let out = confirm_partitioned_ota_with_retries(
                 OTA_CONFIRM_MAX_ATTEMPTS,
                 || {
                     calls += 1;
-                    Ok(classify_ota_partition_layout(has_ota_data, ota_app_count))
+                    Ok(build_summary(factory, ota_data, slots).classify())
                 },
                 || OtaConfirmOutcome::Confirmed,
             );

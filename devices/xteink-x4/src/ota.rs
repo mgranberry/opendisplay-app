@@ -9,8 +9,8 @@ use esp_bootloader_esp_idf::partitions::{
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
 use od_device::ota::{
-    classify_ota_partition_layout, confirm_partitioned_ota_with_retries, OtaConfirmOutcome,
-    OtaPartitionLayout, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
+    confirm_partitioned_ota_with_retries, OtaConfirmOutcome, OtaPartitionLayout,
+    OtaPartitionSummary, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
@@ -24,21 +24,21 @@ fn inspect_partition_layout() -> Result<OtaPartitionLayout, ()> {
     // Validate partition table magic + MD5 checksum before classifying the OTA layout,
     // so a corrupted table read returns Err(()) (retryable Failed) rather than FactoryOnly.
     let pt = read_partition_table(&mut flash, &mut pt_buf).map_err(|_| ())?;
-    let mut has_ota_data = false;
-    let mut ota_app_count = 0usize;
+    let mut summary = OtaPartitionSummary::new();
     for part in pt.iter() {
         match part.partition_type() {
+            PartitionType::App(AppPartitionSubType::Factory) => summary.record_factory_app(),
             PartitionType::App(sub)
                 if (AppPartitionSubType::Ota0 as u8..=AppPartitionSubType::Ota15 as u8)
                     .contains(&(sub as u8)) =>
             {
-                ota_app_count += 1
+                summary.record_ota_slot(sub as u8 - AppPartitionSubType::Ota0 as u8);
             }
-            PartitionType::Data(DataPartitionSubType::Ota) => has_ota_data = true,
+            PartitionType::Data(DataPartitionSubType::Ota) => summary.record_ota_data(),
             _ => {}
         }
     }
-    Ok(classify_ota_partition_layout(has_ota_data, ota_app_count))
+    Ok(summary.classify())
 }
 
 fn confirm_dual_slot_once() -> OtaConfirmOutcome {
