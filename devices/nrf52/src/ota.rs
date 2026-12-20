@@ -1,6 +1,7 @@
 //! nRF52840 Unified Compressed BLE OTA sink backed by `embassy-boot` + `nrf_mpsl::Flash`
 //! (timeslot-safe NOR flash writes while BLE is connected).
 
+use crate::reset_log::{self, Phase};
 use embassy_boot::{AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig, State};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
@@ -26,11 +27,13 @@ static ERASE_RESULT: Signal<CriticalSectionRawMutex, Result<(), OtaErrorCode>> =
 pub async fn erase_worker(flash: &'static SharedFlash) {
     loop {
         let start = ERASE_REQUEST.wait().await;
+        reset_log::erase(Some(start));
         let mut dfu = FirmwareUpdaterConfig::from_linkerfile(flash, flash).dfu;
         let result = dfu
             .erase(start, start + ERASE_SIZE)
             .await
             .map_err(|_| OtaErrorCode::FlashError);
+        reset_log::erase(None);
         ERASE_RESULT.signal(result);
     }
 }
@@ -108,12 +111,15 @@ impl<'a> NrfOtaSink<'a> {
         stage[self.stage_len..aligned_len].fill(0xFF);
 
         if self.next_erase <= self.stage_base {
+            reset_log::progress(Phase::WaitingForErase, self.stage_base);
             self.wait_for_erase().await?;
         }
         let mut dfu = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash).dfu;
+        reset_log::progress(Phase::Writing, self.stage_base);
         dfu.write(self.stage_base, &stage[..aligned_len])
             .await
             .map_err(|_| OtaErrorCode::FlashError)?;
+        reset_log::progress(Phase::Verifying, self.stage_base);
         let mut written = [0u8; READBACK_LEN];
         for (index, expected) in stage[..aligned_len].chunks(READBACK_LEN).enumerate() {
             let offset = self.stage_base + (index * READBACK_LEN) as u32;
@@ -165,6 +171,7 @@ impl OtaSink for NrfOtaSink<'_> {
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = total_len;
+        reset_log::progress(Phase::Receiving, 0);
         self.next_erase = 0;
         self.schedule_erase();
         Ok(())
@@ -193,10 +200,12 @@ impl OtaSink for NrfOtaSink<'_> {
             stage[self.stage_len..self.stage_len + take].copy_from_slice(&data[..take]);
             self.stage_len += take;
             data = &data[take..];
+            reset_log::progress(Phase::Receiving, self.stage_base + self.stage_len as u32);
             if self.stage_len == STAGE_LEN {
                 self.flush_stage(stage).await?;
                 // Give the controller a chance to receive the next frames while
                 // MPSL schedules the erase for the next page in the DFU slot.
+                reset_log::progress(Phase::Receiving, self.stage_base);
                 self.schedule_erase();
             }
         }
@@ -211,15 +220,18 @@ impl OtaSink for NrfOtaSink<'_> {
         let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
         let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
+        reset_log::progress(Phase::MarkingUpdated, self.image_len);
         updater
             .mark_updated()
             .await
             .map_err(|_| OtaErrorCode::FlashError)?;
+        reset_log::progress(Phase::UpdateReady, self.image_len);
         self.image_len = 0;
         Ok(())
     }
 
     async fn abort(&mut self) {
+        reset_log::progress(Phase::Idle, 0);
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = 0;

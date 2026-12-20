@@ -34,6 +34,7 @@ use static_cell::StaticCell;
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
+    reset_log::panic();
     // Brief Red LED flash if USB-powered (P0.26 active-low), then clean system reset
     // so battery units never sit draining the cell and boot-loop recovery can run.
     if od_nrf::power::usb_vbus_present() {
@@ -47,7 +48,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 #[cortex_m_rt::exception]
-unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    reset_log::hard_fault(ef.pc());
     // Brief Magenta flash if USB-powered, then clean system reset.
     if od_nrf::power::usb_vbus_present() {
         od_nrf::power::drive_pin_level(30, true);
@@ -63,6 +65,7 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
 mod app;
 mod en04;
 mod ota;
+mod reset_log;
 mod usb_serial;
 
 // Linker symbols are addresses, never dereferenced.
@@ -312,6 +315,7 @@ async fn main(spawner: Spawner) {
     nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
     let boot_usb = od_nrf::power::usb_vbus_present();
     let p = embassy_nrf::init(nrf_cfg);
+    reset_log::report_and_arm();
     // Arm the 32.768 kHz hardware WDT (120 s timeout, runs in System ON sleep, pauses under debugger).
     let mut wdt_cfg = WdtConfig::default();
     wdt_cfg.timeout_ticks = WDT_TIMEOUT_SECS * 32_768;
