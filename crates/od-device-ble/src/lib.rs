@@ -2593,8 +2593,7 @@ async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
 /// Transport-independent connection boundary. The generation is captured when
 /// the connection is accepted and travels with every request.
 fn live_temp_c<P: ConfigPersistence>(persistence: &P) -> i8 {
-    let half_c = persistence.msd_telemetry().temperature_half_c;
-    (half_c / 2).clamp(i16::from(i8::MIN), 126) as i8
+    od_device::temp_c_from_half_c(persistence.msd_telemetry().temperature_half_c)
 }
 
 struct Client<'a, const FRAME: usize> {

@@ -426,7 +426,9 @@ impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
     ) -> Result<(), Self::Error> {
         let t0 = Instant::now();
         self.inner
-            .set_temperature_c((TELEMETRY.snapshot().temperature_half_c / 2) as i8);
+            .set_temperature_c(od_device::temp_c_from_half_c(
+                TELEMETRY.snapshot().temperature_half_c,
+            ));
         let res = self.inner.begin_frame(display, partial_rect).await;
         self.init_us += t0.elapsed().as_micros();
         res

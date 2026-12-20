@@ -639,6 +639,32 @@ pub struct DeviceCore<const CAPACITY: usize> {
     inflater: NoInflater,
 }
 
+/// Sentinel temperature (`0x7f` / `127 °C`) indicating no valid temperature reading
+/// in OpenDisplay `CMD_DRIVE_WRITE_START` ACKs and temperature-policy checks.
+pub const UNKNOWN_TEMPERATURE_C: i8 = 0x7f;
+
+/// Convert a 0.5 °C telemetry reading (`i16`) to whole °C (`i8`), clamped to
+/// `[-128, 126]` so a valid sensor reading never aliases [`UNKNOWN_TEMPERATURE_C`].
+pub const fn temp_c_from_half_c(half_c: i16) -> i8 {
+    let whole = half_c / 2;
+    if whole < i8::MIN as i16 {
+        i8::MIN
+    } else if whole > (UNKNOWN_TEMPERATURE_C - 1) as i16 {
+        UNKNOWN_TEMPERATURE_C - 1
+    } else {
+        whole as i8
+    }
+}
+
+/// Returns `true` when `CMD_DRIVE_WRITE_START` (`0x0085`) must reject the write
+/// with `OD_ERR_DRIVE_TEMP_RANGE` for the given live temperature and mode policy.
+pub const fn is_drive_temp_rejected(temp_c: i8, policy: u8, min_c: i8, max_c: i8) -> bool {
+    temp_c != UNKNOWN_TEMPERATURE_C
+        && (policy as u32) == wire::DriveTempPolicy::Reject as u32
+        && (min_c != 0 || max_c != 0)
+        && (temp_c < min_c || temp_c > max_c)
+}
+
 impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
     pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
         let expected = display.frame_len().ok_or(DeviceError::UnsupportedDisplay)?;
@@ -758,12 +784,12 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_MODE, config.mode, request.len());
         };
 
-        if self.temperature_c != 0x7f
-            && u32::from(mode_meta.temp_policy()) == wire::DriveTempPolicy::Reject as u32
-            && (mode_meta.temp_min_c() != 0 || mode_meta.temp_max_c() != 0)
-            && (self.temperature_c < mode_meta.temp_min_c()
-                || self.temperature_c > mode_meta.temp_max_c())
-        {
+        if is_drive_temp_rejected(
+            self.temperature_c,
+            mode_meta.temp_policy(),
+            mode_meta.temp_min_c(),
+            mode_meta.temp_max_c(),
+        ) {
             return Self::drive_start_nack(
                 wire::OD_ERR_DRIVE_TEMP_RANGE,
                 config.mode,
@@ -3143,5 +3169,50 @@ mod tests {
             assert!(end_out.reply_len >= 2);
             assert_eq!(resp[0], wire::RESP_NACK as u8);
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_drive_temp_gating_and_conversion() {
+        let half_c: i16 = kani::any();
+        let converted = temp_c_from_half_c(half_c);
+        // Valid sensor conversions must never alias the 0x7f unknown sentinel.
+        assert!(converted != 0x7f);
+        let expected_whole = half_c / 2;
+        if expected_whole < -128 {
+            assert_eq!(converted, -128);
+        } else if expected_whole > 126 {
+            assert_eq!(converted, 126);
+        } else {
+            assert_eq!(i16::from(converted), expected_whole);
+        }
+        kani::cover!(expected_whole < -128);
+        kani::cover!(expected_whole > 126);
+        kani::cover!(expected_whole == 22);
+
+        let temp_c: i8 = kani::any();
+        let policy: u8 = kani::any();
+        let min_c: i8 = kani::any();
+        let max_c: i8 = kani::any();
+        let rejected = is_drive_temp_rejected(temp_c, policy, min_c, max_c);
+
+        // Independent wire-level expectation (DriveTempPolicy::Reject == 2, unknown == 0x7f).
+        let expect_reject = temp_c != 0x7f
+            && policy == 2
+            && (min_c != 0 || max_c != 0)
+            && (temp_c < min_c || temp_c > max_c);
+        assert_eq!(rejected, expect_reject);
+
+        kani::cover!(temp_c == 0x7f && policy == 2 && !rejected);
+        kani::cover!(policy == 2 && min_c == 0 && max_c == 0 && !rejected);
+        kani::cover!(policy == 2 && min_c == 15 && max_c == 30 && temp_c == 14 && rejected);
+        kani::cover!(policy == 2 && min_c == 15 && max_c == 30 && temp_c == 15 && !rejected);
+        kani::cover!(policy == 2 && min_c == 15 && max_c == 30 && temp_c == 30 && !rejected);
+        kani::cover!(policy == 2 && min_c == 15 && max_c == 30 && temp_c == 31 && rejected);
+        kani::cover!(policy != 2 && min_c == 15 && max_c == 30 && temp_c == 10 && !rejected);
     }
 }
