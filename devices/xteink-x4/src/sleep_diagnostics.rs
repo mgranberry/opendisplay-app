@@ -3,19 +3,33 @@ compile_error!("`fast-guard` and `sleep-trial` are mutually exclusive experiment
 
 #[cfg(all(
     feature = "fast-guard",
-    any(feature = "leak-miso", feature = "leak-busy")
+    any(
+        feature = "leak-miso",
+        feature = "leak-busy",
+        feature = "leak-schedule"
+    )
 ))]
 compile_error!(
-    "`fast-guard` cannot be combined with fixed-guard leakage controls (`leak-miso` / `leak-busy`)"
+    "`fast-guard` cannot be combined with fixed-guard leakage controls (`leak-miso` / `leak-busy` / `leak-schedule`)"
 );
 
 #[cfg(all(
     feature = "sleep-trial",
-    any(feature = "leak-miso", feature = "leak-busy")
+    any(
+        feature = "leak-miso",
+        feature = "leak-busy",
+        feature = "leak-schedule"
+    )
 ))]
 compile_error!(
-    "`sleep-trial` cannot be combined with fixed-guard leakage controls (`leak-miso` / `leak-busy`)"
+    "`sleep-trial` cannot be combined with fixed-guard leakage controls (`leak-miso` / `leak-busy` / `leak-schedule`)"
 );
+
+#[cfg(all(
+    feature = "leak-schedule",
+    any(feature = "leak-miso", feature = "leak-busy")
+))]
+compile_error!("`leak-schedule` cannot be combined with static `leak-miso` / `leak-busy` features");
 
 use core::cell::Cell;
 
@@ -90,6 +104,14 @@ pub struct Reporter {
     trial: Trial,
     #[cfg(feature = "calibrated-guard")]
     guard: Guard,
+    #[cfg(feature = "leak-schedule")]
+    leak_schedule: od_device::power::LeakageSchedule,
+    #[cfg(feature = "leak-schedule")]
+    leak_frame: [u8; 10],
+    #[cfg(feature = "leak-schedule")]
+    leak_gpio7_bits: u8,
+    #[cfg(feature = "leak-schedule")]
+    leak_gpio6_bits: u8,
     wake: [u8; 10],
     fast: u16,
     detail: [u8; 10],
@@ -116,6 +138,16 @@ impl Reporter {
             trial: Trial::default(),
             #[cfg(feature = "calibrated-guard")]
             guard: Guard::default(),
+            #[cfg(feature = "leak-schedule")]
+            leak_schedule: od_device::power::LeakageSchedule::new(
+                od_device::power::LeakageSchedule::DEFAULT_STEP_SECS,
+            ),
+            #[cfg(feature = "leak-schedule")]
+            leak_frame: [0; 10],
+            #[cfg(feature = "leak-schedule")]
+            leak_gpio7_bits: 0,
+            #[cfg(feature = "leak-schedule")]
+            leak_gpio6_bits: 0,
             wake: [0; 10],
             fast: 0,
             detail: [0; 10],
@@ -158,6 +190,13 @@ impl Reporter {
         if self.wake[0] != 0 && now.saturating_duration_since(self.last_report).as_secs() >= 40 {
             PAYLOAD.lock(|p| p.set(self.wake));
             self.wake[0] = 0;
+        }
+        #[cfg(feature = "leak-schedule")]
+        if self.leak_frame[0] != 0
+            && now.saturating_duration_since(self.last_report).as_secs() >= 50
+        {
+            PAYLOAD.lock(|p| p.set(self.leak_frame));
+            self.leak_frame[0] = 0;
         }
         if now.saturating_duration_since(self.last_report) < REPORT_INTERVAL {
             return;
@@ -210,6 +249,25 @@ impl Reporter {
             .zip([timer, bt, gpio, other])
         {
             dst.copy_from_slice(&((n / 1000).min(u16::MAX as u32) as u16).to_le_bytes());
+        }
+        #[cfg(feature = "leak-schedule")]
+        {
+            let trans_min = (self.leak_schedule.transition_uptime_s() / 60).min(u16::MAX as u64) as u16;
+            let [tm0, tm1] = trans_min.to_le_bytes();
+            let (boot_id, _, _) = esp_hal::rtc_cntl::sleep::od_trace::bounds();
+            let [b0, b1] = (boot_id as u16).to_le_bytes();
+            self.leak_frame = [
+                b'L',
+                self.leak_schedule.current_step(),
+                self.leak_schedule.current_arm() as u8,
+                self.leak_gpio7_bits,
+                self.leak_gpio6_bits,
+                tm0,
+                tm1,
+                b0,
+                b1,
+                0,
+            ];
         }
         #[cfg(feature = "sleep-trial")]
         if self.trial.minute <= TRIAL_MINUTES {
@@ -313,6 +371,25 @@ impl Reporter {
         // window before 1 s idle advertising begins.
         #[cfg(not(feature = "sleep-trial"))]
         let idle_guard = !busy;
+        #[cfg(feature = "leak-schedule")]
+        {
+            let uptime_s = Instant::now().saturating_duration_since(self.boot).as_secs();
+            if let Some((step, arm)) = self.leak_schedule.maybe_advance(uptime_s, !busy) {
+                let (g7, g6) = apply_and_readback_leak_pulls(arm);
+                self.leak_gpio7_bits = g7;
+                self.leak_gpio6_bits = g6;
+                let (boot_id, _, _) = esp_hal::rtc_cntl::sleep::od_trace::bounds();
+                esp_println::println!(
+                    "OD-139 leak-schedule: boot={} step={} arm={:?} t_s={} gpio7={:#04x} gpio6={:#04x}",
+                    boot_id,
+                    step,
+                    arm,
+                    uptime_s,
+                    g7,
+                    g6,
+                );
+            }
+        }
         let remaining = self.guard.sync(
             Instant::now().as_micros(),
             esp_hal::rtc_cntl::sleep::od_rtc_generation(),
@@ -481,4 +558,36 @@ pub fn page(request: &[u8], out: &mut [u8]) -> Option<usize> {
         }
     }
     Some(w.written().len())
+}
+
+#[cfg(feature = "leak-schedule")]
+fn pack_io_mux_pad_bits(pin: usize) -> u8 {
+    let r = esp_hal::peripherals::IO_MUX::regs().gpio(pin).read();
+    u8::from(r.fun_wpu().bit_is_set())
+        | (u8::from(r.fun_wpd().bit_is_set()) << 1)
+        | (u8::from(r.fun_ie().bit_is_set()) << 2)
+        | (u8::from(r.slp_sel().bit_is_set()) << 3)
+        | (u8::from(r.mcu_wpu().bit_is_set()) << 4)
+        | (u8::from(r.mcu_wpd().bit_is_set()) << 5)
+        | (u8::from(r.mcu_ie().bit_is_set()) << 6)
+}
+
+#[cfg(feature = "leak-schedule")]
+fn apply_and_readback_leak_pulls(arm: od_device::power::LeakageArm) -> (u8, u8) {
+    // Only adjust weak pull-up/pull-down on GPIO7 (MISO) and GPIO6 (BUSY);
+    // never change direction or disable input-enable.
+    let io_mux = esp_hal::peripherals::IO_MUX::regs();
+    io_mux.gpio(7).modify(|_, w| {
+        w.fun_wpu()
+            .bit(arm.miso_pull_up())
+            .fun_wpd()
+            .clear_bit()
+    });
+    io_mux.gpio(6).modify(|_, w| {
+        w.fun_wpu()
+            .clear_bit()
+            .fun_wpd()
+            .bit(arm.busy_pull_down())
+    });
+    (pack_io_mux_pad_bits(7), pack_io_mux_pad_bits(6))
 }

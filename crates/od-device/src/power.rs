@@ -872,6 +872,100 @@ impl SleepPinPlan {
     }
 }
 
+/// Input-pull configuration arm for the OD-139 GPIO7 (MISO) / GPIO6 (BUSY)
+/// single-image leakage schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LeakageArm {
+    /// GPIO7 no pull, GPIO6 no pull.
+    Control = 0,
+    /// GPIO7 weak pull-up, GPIO6 no pull.
+    MisoPullUp = 1,
+    /// GPIO7 no pull, GPIO6 weak pull-down.
+    BusyPullDown = 2,
+    /// GPIO7 weak pull-up, GPIO6 weak pull-down.
+    Both = 3,
+}
+
+impl LeakageArm {
+    pub const fn miso_pull_up(self) -> bool {
+        matches!(self, Self::MisoPullUp | Self::Both)
+    }
+
+    pub const fn busy_pull_down(self) -> bool {
+        matches!(self, Self::BusyPullDown | Self::Both)
+    }
+}
+
+/// Timed input-pull schedule for single-image leakage screening without OTA/reboot
+/// discontinuities. Starts with two identical controls to measure repeatability,
+/// then flanks each pull arm with adjacent controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeakageSchedule {
+    step_secs: u64,
+    applied_step: Option<usize>,
+    transition_uptime_s: u64,
+}
+
+impl LeakageSchedule {
+    /// 4 hours per arm (`14,400 s`), clearing `leakage.sql`'s 4-hour minimum per arm.
+    pub const DEFAULT_STEP_SECS: u64 = 4 * 3600;
+
+    /// Arm order: two controls for repeatability, then MISO, BUSY, and Both each
+    /// flanked by adjacent controls (8 steps = 32 h full cycle).
+    pub const SEQUENCE: [LeakageArm; 8] = [
+        LeakageArm::Control,
+        LeakageArm::Control,
+        LeakageArm::MisoPullUp,
+        LeakageArm::Control,
+        LeakageArm::BusyPullDown,
+        LeakageArm::Control,
+        LeakageArm::Both,
+        LeakageArm::Control,
+    ];
+
+    pub const fn new(step_secs: u64) -> Self {
+        Self {
+            step_secs: if step_secs == 0 { 1 } else { step_secs },
+            applied_step: None,
+            transition_uptime_s: 0,
+        }
+    }
+
+    /// Check whether a new arm should be applied at `uptime_s`. Only transitions
+    /// when `idle` is `true` so SPI and panel pins are never modified mid-transfer.
+    pub fn maybe_advance(&mut self, uptime_s: u64, idle: bool) -> Option<(u8, LeakageArm)> {
+        if !idle {
+            return None;
+        }
+        let target = ((uptime_s / self.step_secs) as usize) % Self::SEQUENCE.len();
+        if self.applied_step == Some(target) {
+            return None;
+        }
+        self.applied_step = Some(target);
+        self.transition_uptime_s = uptime_s;
+        Some((target as u8, Self::SEQUENCE[target]))
+    }
+
+    pub const fn current_step(&self) -> u8 {
+        match self.applied_step {
+            Some(s) => s as u8,
+            None => 0,
+        }
+    }
+
+    pub const fn current_arm(&self) -> LeakageArm {
+        match self.applied_step {
+            Some(s) => Self::SEQUENCE[s],
+            None => LeakageArm::Control,
+        }
+    }
+
+    pub const fn transition_uptime_s(&self) -> u64 {
+        self.transition_uptime_s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1228,5 +1322,49 @@ mod tests {
         assert!(board.is_safe_for_write());
         assert_eq!(board.update_power_direct_mv(3150, false), 3150);
         assert!(!board.is_safe_for_write());
+    }
+
+    #[test]
+    fn leakage_schedule_rotates_arms_only_when_idle() {
+        let mut sched = LeakageSchedule::new(LeakageSchedule::DEFAULT_STEP_SECS);
+        // Never transitions while busy.
+        assert_eq!(sched.maybe_advance(0, false), None);
+        // First idle tick applies step 0 (Control).
+        assert_eq!(
+            sched.maybe_advance(10, true),
+            Some((0, LeakageArm::Control))
+        );
+        assert_eq!(sched.transition_uptime_s(), 10);
+        // Same step does not re-fire.
+        assert_eq!(sched.maybe_advance(100, true), None);
+
+        // Crossing into step 1 while busy defers transition until idle.
+        let step1_t = LeakageSchedule::DEFAULT_STEP_SECS;
+        assert_eq!(sched.maybe_advance(step1_t, false), None);
+        assert_eq!(sched.current_step(), 0);
+        assert_eq!(
+            sched.maybe_advance(step1_t + 5, true),
+            Some((1, LeakageArm::Control))
+        );
+        assert_eq!(sched.transition_uptime_s(), step1_t + 5);
+
+        // Step through remaining arms and wrap back to 0.
+        let expected = [
+            (2u8, LeakageArm::MisoPullUp, true, false),
+            (3, LeakageArm::Control, false, false),
+            (4, LeakageArm::BusyPullDown, false, true),
+            (5, LeakageArm::Control, false, false),
+            (6, LeakageArm::Both, true, true),
+            (7, LeakageArm::Control, false, false),
+            (0, LeakageArm::Control, false, false),
+        ];
+        for (idx, (exp_step, exp_arm, miso_pu, busy_pd)) in expected.into_iter().enumerate() {
+            let t = (idx as u64 + 2) * LeakageSchedule::DEFAULT_STEP_SECS;
+            assert_eq!(sched.maybe_advance(t, true), Some((exp_step, exp_arm)));
+            assert_eq!(sched.current_step(), exp_step);
+            assert_eq!(sched.current_arm(), exp_arm);
+            assert_eq!(exp_arm.miso_pull_up(), miso_pu);
+            assert_eq!(exp_arm.busy_pull_down(), busy_pd);
+        }
     }
 }

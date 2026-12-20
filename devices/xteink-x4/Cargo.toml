@@ -14,6 +14,7 @@ margin-shadow = ["calibrated-guard"]
 # OD-139 leakage controls. Keep BLE timing identical to the fixed guard run.
 leak-miso = ["calibrated-guard"]
 leak-busy = ["calibrated-guard"]
+leak-schedule = ["calibrated-guard"]
 sleep-trial = ["calibrated-guard"]
 dynamic-cpu-clock = []
 

@@ -34,7 +34,7 @@ WITH buckets AS (
            median(battery_last_mv) AS mv
     FROM leakage_intervals
     WHERE card <> 'transition' AND reason = 'refresh' AND battery_count > 0
-      AND span_ms BETWEEN 25000 AND 35000 AND start_ms >= 600000
+      AND span_ms BETWEEN 20000 AND 35000 AND start_ms >= 600000
     GROUP BY ALL
 ), summary AS (
     SELECT firmware, boot_id, card, count(*) AS buckets,
