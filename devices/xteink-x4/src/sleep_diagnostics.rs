@@ -373,7 +373,8 @@ impl Reporter {
         let idle_guard = !busy;
         #[cfg(feature = "leak-schedule")]
         {
-            let uptime_s = Instant::now().saturating_duration_since(self.boot).as_secs();
+            // Match `od_trace` (`start_ms`/`end_ms`) which uses `esp_hal::time::Instant` since epoch.
+            let uptime_s = esp_hal::time::Instant::now().duration_since_epoch().as_secs();
             if let Some((step, arm)) = self.leak_schedule.maybe_advance(uptime_s, !busy) {
                 let (g7, g6) = apply_and_readback_leak_pulls(arm);
                 self.leak_gpio7_bits = g7;
