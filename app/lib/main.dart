@@ -241,6 +241,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final bool _ownsMirrorRules;
   late final WidgetLayoutStore _widgetLayouts;
   final Map<String, Uint8List> _layoutItemPreviews = {};
+  final Map<String, Uint8List> _notifCardPreviews = {};
+  final Set<String> _notifCardLoading = {};
   bool _layoutRefreshing = false;
   Map<String, Object?> _bgMirrorStatus = const {};
   Timer? _autoMirrorTimer;
@@ -1479,22 +1481,19 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   Future<void> _triggerBackgroundMirrorNow() async {
-    try {
-      final ok = await _deviceStoreChannel.invokeMethod<bool>(
-        'triggerBackgroundMirrorNow',
-      );
-      if (!mounted) return;
-      _showSnack(
-        ok == true
-            ? 'Background mirror scheduled'
-            : 'Background mirror unavailable',
-      );
-      unawaited(_refreshBgMirrorStatus());
-    } on MissingPluginException {
-      _showSnack('Background mirror requires Android');
-    } on PlatformException catch (err) {
-      _showSnack('Background mirror failed: ${err.message ?? err.code}');
+    if (_ble.isUploading || _autoMirrorBusy) {
+      _showSnack('Transfer already in progress');
+      return;
     }
+    final enabled = _mirrorRules.rules.where(
+      (r) => r.enabled && r.targetDeviceKeys.isNotEmpty,
+    );
+    if (enabled.isEmpty) {
+      _showSnack('No enabled auto-mirror rules');
+      return;
+    }
+    _showSnack('Sending enabled mirror rules now…');
+    await _runDueAutoMirrorRules(force: true);
   }
 
   DisplayMetricsSpec _activeDisplayMetrics() {
@@ -1802,84 +1801,107 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
-  Future<void> _runDueAutoMirrorRules() async {
+  Future<void> _runDueAutoMirrorRules({bool force = false}) async {
     if (_autoMirrorBusy || _ble.isUploading || !mounted) return;
-    final selected = _ble.selectedTag;
-    if (selected == null) return;
+    final originalSelected = _ble.selectedTag;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
+    var sentAny = 0;
 
-    for (final rule in _mirrorRules.rules) {
-      if (!rule.isTargetDue(selected.deviceKey, nowMs)) {
-        continue;
-      }
-      _autoMirrorBusy = true;
-      try {
-        final dims = _activeMirrorDimensions();
-        Uint8List? png;
-        String? contentKey;
-        if (rule.kind == MirrorRuleKind.notification &&
-            _mocks.mirrorNotificationsEnabled &&
-            _notificationMirror.accessEnabled) {
-          final match = CapturedNotification.selectBestForPackage(
-            _notificationMirror.notifications,
-            rule.sourceId,
-          );
-          if (match == null) continue;
-          NotificationAssets? assets;
-          if (rule.privacyFilter == MirrorPrivacyFilter.full &&
-              (match.hasVisuals || match.hasLargeIcon)) {
-            assets = await _notificationMirror.getAssets(match.key);
+    _autoMirrorBusy = true;
+    try {
+      for (final rule in _mirrorRules.rules) {
+        if (!rule.enabled || rule.targetDeviceKeys.isEmpty) continue;
+        final targets = force
+            ? rule.targetDeviceKeys
+            : rule.dueTargets(nowMs);
+        if (targets.isEmpty) continue;
+
+        for (final targetKey in targets) {
+          if (!mounted || _ble.isUploading) break;
+          final targetTag = _ble.visibleTags
+              .where((t) => t.deviceKey == targetKey)
+              .firstOrNull;
+          if (targetTag == null) continue;
+
+          _ble.selectTag(targetTag, autoProbe: false);
+          final metrics = _activeDisplayMetrics();
+          Uint8List? png;
+          String? contentKey;
+          if (rule.kind == MirrorRuleKind.notification &&
+              _mocks.mirrorNotificationsEnabled &&
+              _notificationMirror.accessEnabled) {
+            final match = CapturedNotification.selectBestForPackage(
+              _notificationMirror.notifications,
+              rule.sourceId,
+            );
+            if (match == null) continue;
+            NotificationAssets? assets;
+            if (rule.privacyFilter == MirrorPrivacyFilter.full &&
+                (match.hasVisuals || match.hasLargeIcon)) {
+              assets = await _notificationMirror.getAssets(match.key);
+            }
+            contentKey =
+                '${match.key}:${match.postTimeMs}:${match.title}:${match.text}:${assets?.remoteViewPng?.length ?? 0}';
+            if (!force && !rule.hasNewContentFor(targetKey, contentKey)) {
+              continue;
+            }
+            png = await renderNotificationCardPng(
+              match,
+              width: metrics.panelWidth,
+              height: metrics.panelHeight,
+              privacyFilter: rule.privacyFilter,
+              assets: assets,
+            );
+          } else if (rule.kind == MirrorRuleKind.widget &&
+              _mocks.widgetMirrorEnabled) {
+            final appWidgetId = int.tryParse(rule.sourceId);
+            if (appWidgetId == null) continue;
+            png = await _widgetMirror.captureSnapshot(
+              appWidgetId: appWidgetId,
+              width: metrics.panelWidth,
+              height: metrics.panelHeight,
+              targetDensity: metrics.effectiveDensity,
+            );
+          } else if (rule.kind == MirrorRuleKind.layout) {
+            final board = _widgetLayouts.boardForId(rule.sourceId) ??
+                _widgetLayouts.defaultBoard;
+            png = await _renderLayoutPng(
+              board,
+              width: metrics.panelWidth,
+              height: metrics.panelHeight,
+            );
           }
-          contentKey =
-              '${match.key}:${match.postTimeMs}:${match.title}:${match.text}:${assets?.remoteViewPng?.length ?? 0}';
-          if (!rule.hasNewContentFor(selected.deviceKey, contentKey)) {
+          if (png == null || png.isEmpty || !mounted || _ble.isUploading) {
             continue;
           }
-          png = await renderNotificationCardPng(
-            match,
-            width: dims.width,
-            height: dims.height,
-            privacyFilter: rule.privacyFilter,
-            assets: assets,
+          await _intake.setAutoContrast(rule.autoContrast);
+          await _intake.setAlgorithm(rule.algorithm);
+          await _intake.loadInMemoryImage(png, id: 'auto-${rule.id}-$nowMs');
+          await _mirrorRules.recordSent(
+            rule.id,
+            targetKey,
+            DateTime.now().millisecondsSinceEpoch,
+            contentKey: contentKey,
           );
-        } else if (rule.kind == MirrorRuleKind.widget &&
-            _mocks.widgetMirrorEnabled) {
-          final appWidgetId = int.tryParse(rule.sourceId);
-          if (appWidgetId == null) continue;
-          png = await _widgetMirror.captureSnapshot(
-            appWidgetId: appWidgetId,
-            width: dims.width,
-            height: dims.height,
+          await _sendToSelectedTag(
+            trigger: force ? 'manual_mirror_now' : 'auto_mirror',
+            refreshModeOverride: rule.refreshMode,
           );
-        } else if (rule.kind == MirrorRuleKind.layout) {
-          final board = _widgetLayouts.boardForId(rule.sourceId) ??
-              _widgetLayouts.defaultBoard;
-          png = await _renderLayoutPng(
-            board,
-            width: dims.width,
-            height: dims.height,
-          );
+          sentAny++;
         }
-        if (png == null || png.isEmpty || !mounted || _ble.isUploading) {
-          continue;
-        }
-        await _intake.setAutoContrast(rule.autoContrast);
-        await _intake.setAlgorithm(rule.algorithm);
-        await _intake.loadInMemoryImage(png, id: 'auto-${rule.id}-$nowMs');
-        await _mirrorRules.recordSent(
-          rule.id,
-          selected.deviceKey,
-          nowMs,
-          contentKey: contentKey,
-        );
-        await _sendToSelectedTag(
-          trigger: 'auto_mirror',
-          refreshModeOverride: rule.refreshMode,
-        );
-        break; // Push at most one due rule per tick.
-      } finally {
-        _autoMirrorBusy = false;
       }
+      if (force && mounted) {
+        _showSnack(
+          sentAny > 0
+              ? 'Sent $sentAny mirror update(s)'
+              : 'No matching content to send',
+        );
+      }
+    } finally {
+      if (originalSelected != null && mounted && !_ble.isUploading) {
+        _ble.selectTag(originalSelected, autoProbe: false);
+      }
+      _autoMirrorBusy = false;
     }
   }
 
@@ -2305,11 +2327,63 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
+  String _notifPreviewCacheKey(CapturedNotification item) {
+    final dims = _activeMirrorDimensions();
+    final filter = _mocks.privacyFilter;
+    return '${item.key}:${item.postTimeMs}:${filter.name}:${dims.width}x${dims.height}';
+  }
+
+  void _ensureNotifCardPreview(CapturedNotification item) {
+    final cacheKey = _notifPreviewCacheKey(item);
+    if (_notifCardPreviews.containsKey(cacheKey) ||
+        _notifCardLoading.contains(cacheKey)) {
+      return;
+    }
+    _notifCardLoading.add(cacheKey);
+    unawaited(() async {
+      try {
+        final dims = _activeMirrorDimensions();
+        final filter = _mocks.privacyFilter;
+        NotificationAssets? assets;
+        if (filter == MirrorPrivacyFilter.full &&
+            (item.hasVisuals || item.hasLargeIcon)) {
+          assets = await _notificationMirror.getAssets(item.key);
+        }
+        final png = await renderNotificationCardPng(
+          item,
+          width: dims.width,
+          height: dims.height,
+          privacyFilter: filter,
+          assets: assets,
+        );
+        if (!mounted) return;
+        setState(() {
+          _notifCardPreviews[cacheKey] = png;
+        });
+      } catch (_) {
+        // Ignore transient render failure for one notification.
+      } finally {
+        _notifCardLoading.remove(cacheKey);
+      }
+    }());
+  }
+
+  List<CapturedNotification> _dedupedCapturedNotifications() {
+    final seenPackages = <String>{};
+    final out = <CapturedNotification>[];
+    for (final n in _notificationMirror.notifications) {
+      if (!seenPackages.add(n.packageName)) continue;
+      final best = CapturedNotification.selectBestForPackage(
+        _notificationMirror.notifications,
+        n.packageName,
+      );
+      if (best != null) out.add(best);
+    }
+    return out;
+  }
+
   Widget _buildNotificationMirrorSection() {
-    final notificationFixtures = kMockMirrorFixtures
-        .where((f) => f.id != 'calendar-widget')
-        .toList(growable: false);
-    final captured = _notificationMirror.notifications;
+    final captured = _dedupedCapturedNotifications();
     return Column(
       children: [
         StudioCardSection(
@@ -2328,7 +2402,10 @@ class _StudioShellPageState extends State<StudioShellPage>
                 onChanged: (enabled) {
                   _mocks.setMirrorNotificationsEnabled(enabled);
                   if (!enabled) {
-                    setState(() => _clearMirrorPreview(onlyNotification: true));
+                    setState(() {
+                    _clearMirrorPreview(onlyNotification: true);
+                    _notifCardPreviews.clear();
+                  });
                   }
                 },
               ),
@@ -2400,7 +2477,10 @@ class _StudioShellPageState extends State<StudioShellPage>
                   _mocks.setPrivacyFilter(filter);
                   // Finding #2: invalidate notification draft preview whenever
                   // privacy policy changes so stale full-content images cannot persist.
-                  setState(() => _clearMirrorPreview(onlyNotification: true));
+                  setState(() {
+                    _clearMirrorPreview(onlyNotification: true);
+                    _notifCardPreviews.clear();
+                  });
                 },
               ),
             ],
@@ -2411,7 +2491,7 @@ class _StudioShellPageState extends State<StudioShellPage>
           const SizedBox(height: 12),
           StudioCardSection(
             title: 'Live Captured Notifications',
-            subtitle: 'Tap Preview to render onto your active tag',
+            subtitle: 'Live e-paper previews · toggle to auto-send updates',
             child: captured.isEmpty
                 ? const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
@@ -2428,105 +2508,183 @@ class _StudioShellPageState extends State<StudioShellPage>
                       for (final item in captured) ...[
                         Builder(
                           builder: (context) {
-                            final view = item.applyPrivacy(
-                              _mocks.privacyFilter,
-                            );
+                            _ensureNotifCardPreview(item);
+                            final cacheKey = _notifPreviewCacheKey(item);
+                            final previewPng = _notifCardPreviews[cacheKey];
+                            final dims = _activeMirrorDimensions();
+                            final aspect = (dims.width /
+                                    dims.height.clamp(1, 10000))
+                                .clamp(0.6, 2.6);
                             final rule = _mirrorRules.ruleForNotification(
                               item.packageName,
                             );
                             final autoOn = rule?.enabled ?? false;
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                ListTile(
-                                  contentPadding: EdgeInsets.zero,
-                                  title: Text(
-                                    '${item.appLabel} · ${view.headline}',
-                                    style: const TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                            return Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: StudioColors.canvas,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: autoOn
+                                      ? StudioColors.terracotta.withValues(
+                                          alpha: 0.65,
+                                        )
+                                      : StudioColors.hairline,
+                                  width: autoOn ? 1.5 : 1,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          item.appLabel,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                      const Text(
+                                        'Auto',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: StudioColors.mutedInk,
+                                        ),
+                                      ),
+                                      Switch(
+                                        value: autoOn,
+                                        onChanged: (v) => unawaited(
+                                          _toggleNotificationAutoRule(item, v),
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                  subtitle: Text(
-                                    view.body,
-                                    style: const TextStyle(fontSize: 12),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  trailing: FilledButton.tonal(
-                                    onPressed: () => unawaited(
+                                  const SizedBox(height: 4),
+                                  GestureDetector(
+                                    onTap: () => unawaited(
                                       _previewCapturedNotification(item),
                                     ),
-                                    child: const Text('Preview'),
-                                  ),
-                                ),
-                                Row(
-                                  children: [
-                                    const Text(
-                                      'Auto-update',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: StudioColors.mutedInk,
+                                    child: Container(
+                                      padding: const EdgeInsets.all(6),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF1F1D1B),
+                                        borderRadius: BorderRadius.circular(10),
                                       ),
-                                    ),
-                                    Switch(
-                                      value: autoOn,
-                                      onChanged: (v) => unawaited(
-                                        _toggleNotificationAutoRule(item, v),
-                                      ),
-                                    ),
-                                    if (rule != null && autoOn)
-                                      ActionChip(
-                                        label: Text(
-                                          'Every ${_formatInterval(rule.minIntervalSeconds)}',
-                                          style: const TextStyle(fontSize: 11),
+                                      child: AspectRatio(
+                                        aspectRatio: aspect,
+                                        child: ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
+                                          child: Container(
+                                            color: Colors.white,
+                                            child: previewPng != null
+                                                ? Image.memory(
+                                                    previewPng,
+                                                    fit: BoxFit.contain,
+                                                    gaplessPlayback: true,
+                                                  )
+                                                : const Center(
+                                                    child: Icon(
+                                                      Icons
+                                                          .notifications_outlined,
+                                                      size: 22,
+                                                      color: StudioColors
+                                                          .mutedInk,
+                                                    ),
+                                                  ),
+                                          ),
                                         ),
-                                        onPressed: () =>
-                                            unawaited(_cycleRuleInterval(rule)),
                                       ),
-                                  ],
-                                ),
-                              ],
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      if (rule != null && autoOn) ...[
+                                        ActionChip(
+                                          avatar: const Icon(
+                                            Icons.devices_outlined,
+                                            size: 13,
+                                          ),
+                                          label: Text(
+                                            '${rule.targetDeviceKeys.length} tag(s)',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () =>
+                                              unawaited(_editRuleTargets(rule)),
+                                        ),
+                                        ActionChip(
+                                          avatar: const Icon(
+                                            Icons.schedule,
+                                            size: 13,
+                                          ),
+                                          label: Text(
+                                            'Min ${_formatInterval(rule.minIntervalSeconds)}',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () => unawaited(
+                                            _cycleRuleInterval(rule),
+                                          ),
+                                        ),
+                                        ActionChip(
+                                          avatar: const Icon(
+                                            Icons.bolt_outlined,
+                                            size: 13,
+                                          ),
+                                          label: Text(
+                                            rule.refreshMode,
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () => unawaited(
+                                            _cycleRuleRefreshMode(rule),
+                                          ),
+                                        ),
+                                      ] else
+                                        TextButton.icon(
+                                          onPressed: () => unawaited(
+                                            _previewCapturedNotification(item),
+                                          ),
+                                          icon: const Icon(
+                                            Icons.send_outlined,
+                                            size: 15,
+                                          ),
+                                          label: const Text(
+                                            'Send to Tag',
+                                            style: TextStyle(fontSize: 12),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
                             );
                           },
                         ),
-                        if (item != captured.last) const Divider(height: 12),
+                        if (item != captured.last) const SizedBox(height: 10),
                       ],
                     ],
                   ),
           ),
         ],
-        const SizedBox(height: 12),
-        StudioCardSection(
-          title: 'Active Deep Mirrors',
-          subtitle: 'Structured notification cards',
-          child: Column(
-            children: [
-              for (final fixture in notificationFixtures) ...[
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    fixture.title,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  subtitle: Text(
-                    '${fixture.headline} · ${fixture.detail}',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  value: _mocks.isFixtureActive(fixture.id),
-                  onChanged: (v) => _mocks.toggleFixture(fixture.id, v),
-                ),
-                if (fixture != notificationFixtures.last)
-                  const Divider(height: 12),
-              ],
-            ],
-          ),
-        ),
       ],
     );
   }

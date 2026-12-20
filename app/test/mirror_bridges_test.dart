@@ -495,10 +495,14 @@ void main() {
     await tester.pumpAndSettle();
 
     // Preview notification -> inline preview appears, Studio intake stays untouched.
+    await tester.ensureVisible(find.text('Send to Tag').first);
+    await tester.pumpAndSettle();
     await tester.runAsync(() async {
-      await tester.tap(find.text('Preview'));
+      await tester.tap(find.text('Send to Tag').first);
       await Future<void>.delayed(const Duration(milliseconds: 50));
     });
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, 600));
     await tester.pumpAndSettle();
     expect(find.text('Open in Studio'), findsOneWidget);
     expect(intake.selectedBytes, isNull);

@@ -227,7 +227,7 @@ void main() {
       // Switch to Notification Mirror.
       await tester.tap(find.text('Notification Mirror'));
       await tester.pumpAndSettle();
-      expect(find.text('Dexcom CGM'), findsOneWidget);
+      expect(find.text('Mirror Notifications'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
