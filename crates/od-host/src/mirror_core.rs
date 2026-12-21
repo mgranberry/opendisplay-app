@@ -16,11 +16,12 @@ pub const MIRROR_SCHEMA_VERSION: u32 = 1;
 /// Default lease lifetime for an in-flight delivery claim if an engine crashes.
 pub const DEFAULT_CLAIM_TTL_MS: i64 = 120_000;
 
-pub use od_host::mirror_kernel::{
-    admission_eligible_at_ms_for, backoff_duration_ms, backoff_ready_at_ms_for,
-    cooldown_ready_at_ms_for, effective_heartbeat_ms_for, lease_release, lease_retire_owner,
-    lease_try_acquire, next_heartbeat_at_ms_for, normalized_min_ms_for,
-    should_clear_pending_on_complete, ClaimFenceTuple, InboxWatermarkState, TargetLeaseSlot,
+use crate::mirror_kernel::{
+    admission_eligible_at_ms_for, backoff_ready_at_ms_for, compute_repaired_next_event_seq,
+    cooldown_ready_at_ms_for, effective_heartbeat_ms_for, inbox_entry_should_accept,
+    inbox_rescan_should_accept, is_heartbeat_due_for, next_heartbeat_at_ms_for,
+    normalized_min_ms_for, outstanding_deadline_at_ms_for, resolved_heartbeat_anchor_on_unchanged,
+    should_clear_pending_on_complete_seq, ClaimFenceMismatch, ClaimFenceTuple,
     MAX_INTERVAL_SECONDS_CEIL, MIN_HEARTBEAT_SECONDS_FLOOR, MIN_INTERVAL_SECONDS_FLOOR,
 };
 
@@ -306,8 +307,15 @@ impl MirrorRule {
     }
 
     pub fn is_heartbeat_due(&self, target_key: &str, now_ms: i64) -> bool {
-        self.next_heartbeat_at_ms(target_key)
-            .is_some_and(|hb_at| now_ms >= hb_at)
+        is_heartbeat_due_for(
+            self.min_interval_seconds,
+            self.max_interval_seconds,
+            self.last_sent_by_target_ms.get(target_key).copied(),
+            self.heartbeat_resolved_at_by_target_ms
+                .get(target_key)
+                .copied(),
+            now_ms,
+        )
     }
 
     /// Earliest timestamp of *outstanding* work for `target_key` (pending
@@ -318,37 +326,25 @@ impl MirrorRule {
     /// via send, failure backoff, explicit deferral, or claim-checked
     /// unchanged/missing-source resolution.
     pub fn outstanding_deadline_at_ms(&self, target_key: &str, now_ms: i64) -> Option<i64> {
-        let backoff_at = self.backoff_ready_at_ms(target_key);
-        let retry_at = self
-            .retry_after_by_target_ms
-            .get(target_key)
-            .copied()
-            .unwrap_or(0);
-        let floor_at = backoff_at.max(retry_at);
-
-        let mut soonest: Option<i64> = None;
-        let mut consider = |ts: i64| {
-            soonest = Some(match soonest {
-                Some(prev) => prev.min(ts),
-                None => ts,
-            });
-        };
-
-        if self.pending_targets.contains(target_key) {
-            consider(self.cooldown_ready_at_ms(target_key).max(floor_at));
-        } else if floor_at > now_ms {
-            // Backoff or bounded invalid-frame retry still in the future.
-            consider(floor_at);
-        } else if retry_at > 0 && retry_at <= now_ms {
-            // Explicit deferred retry is now due.
-            consider(retry_at);
-        }
-
-        if let Some(hb_at) = self.next_heartbeat_at_ms(target_key) {
-            consider(hb_at.max(floor_at));
-        }
-
-        soonest
+        outstanding_deadline_at_ms_for(
+            self.min_interval_seconds,
+            self.max_interval_seconds,
+            self.last_sent_by_target_ms.get(target_key).copied(),
+            self.heartbeat_resolved_at_by_target_ms
+                .get(target_key)
+                .copied(),
+            self.failure_count_by_target
+                .get(target_key)
+                .copied()
+                .unwrap_or(0),
+            self.last_failed_by_target_ms.get(target_key).copied(),
+            self.retry_after_by_target_ms
+                .get(target_key)
+                .copied()
+                .unwrap_or(0),
+            self.pending_targets.contains(target_key),
+            now_ms,
+        )
     }
 }
 
@@ -700,16 +696,18 @@ impl MirrorState {
             .map(|c| c.source_seq)
             .max()
             .unwrap_or(0);
-        let max_seen = max_pkg_seq.max(max_claim_seq);
-        let required_next = max_seen.checked_add(1).ok_or_else(|| {
-            MirrorError::CorruptDocument("event sequence counter exhausted (u64::MAX)".to_owned())
-        })?;
-        if self.next_event_seq < required_next {
-            self.next_event_seq = required_next;
+        let (repaired_next, changed) =
+            compute_repaired_next_event_seq(self.next_event_seq, max_pkg_seq, max_claim_seq)
+                .ok_or_else(|| {
+                    MirrorError::CorruptDocument(
+                        "event sequence counter exhausted (u64::MAX)".to_owned(),
+                    )
+                })?;
+        if changed {
+            self.next_event_seq = repaired_next;
             self.bump_state_generation();
-            return Ok(true);
         }
-        Ok(false)
+        Ok(changed)
     }
 
     /// Reconciles orphan `board_notification_packages` entries and clears stale
@@ -1385,7 +1383,7 @@ impl MirrorState {
         }
 
         for entry in entries {
-            if entry.package_name.is_empty() || entry.event_number == 0 {
+            if entry.package_name.is_empty() {
                 continue;
             }
             let prev = self
@@ -1393,7 +1391,7 @@ impl MirrorState {
                 .get(&entry.package_name)
                 .copied()
                 .unwrap_or(0);
-            if prev >= entry.event_number {
+            if !inbox_entry_should_accept(prev, entry.event_number) {
                 continue;
             }
             self.imported_package_events
@@ -1402,7 +1400,11 @@ impl MirrorState {
             accepted = accepted.saturating_add(1);
         }
 
-        if rescan_required && rescan_event_number > self.imported_rescan_event {
+        if inbox_rescan_should_accept(
+            rescan_required,
+            self.imported_rescan_event,
+            rescan_event_number,
+        ) {
             self.imported_rescan_event = rescan_event_number;
             // Collect all interested packages across enabled rules and bump
             // demand once for each so in-flight claims cannot swallow the rescan.
@@ -1623,47 +1625,59 @@ impl MirrorState {
                 "policy disallows rule kind".to_owned(),
             ));
         }
-        if rule.revision != claim.rule_revision {
+        let is_layout = rule.kind == MirrorRuleKind::Layout;
+        if is_layout && !self.boards.contains_key(&rule.source_id) {
             return Err(MirrorError::StaleClaim(format!(
-                "rule revision changed ({} -> {})",
-                claim.rule_revision, rule.revision
+                "layout board '{}' deleted",
+                rule.source_id
             )));
         }
-        if self.policy.policy_generation != claim.policy_generation {
-            return Err(MirrorError::StaleClaim(format!(
-                "policy generation changed ({} -> {})",
-                claim.policy_generation, self.policy.policy_generation
-            )));
-        }
-        if rule.kind == MirrorRuleKind::Layout {
-            if !self.boards.contains_key(&rule.source_id) {
-                return Err(MirrorError::StaleClaim(format!(
-                    "layout board '{}' deleted",
-                    rule.source_id
-                )));
-            }
-            let cur_board_gen = self
-                .board_generations
+        let cur_board_gen = if is_layout {
+            self.board_generations
                 .get(&rule.source_id)
                 .copied()
-                .unwrap_or(0);
-            if cur_board_gen != claim.board_generation {
-                return Err(MirrorError::StaleClaim(format!(
-                    "board generation changed ({} -> {})",
-                    claim.board_generation, cur_board_gen
-                )));
-            }
-        }
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let cur_cp = rule
             .checkpoint_version_by_target
             .get(&claim.target_key)
             .copied()
             .unwrap_or(0);
-        if cur_cp != claim.checkpoint_version {
-            return Err(MirrorError::StaleClaim(format!(
-                "checkpoint version changed ({} -> {})",
-                claim.checkpoint_version, cur_cp
-            )));
+        let claim_fence = ClaimFenceTuple {
+            policy_gen: claim.policy_generation,
+            rule_rev: claim.rule_revision,
+            board_gen: claim.board_generation,
+            checkpoint_ver: claim.checkpoint_version,
+            is_layout,
+        };
+        let live_fence = ClaimFenceTuple {
+            policy_gen: self.policy.policy_generation,
+            rule_rev: rule.revision,
+            board_gen: cur_board_gen,
+            checkpoint_ver: cur_cp,
+            is_layout,
+        };
+        if let Err(mismatch) = claim_fence.check_live(live_fence) {
+            return Err(match mismatch {
+                ClaimFenceMismatch::RuleRevision => MirrorError::StaleClaim(format!(
+                    "rule revision changed ({} -> {})",
+                    claim.rule_revision, rule.revision
+                )),
+                ClaimFenceMismatch::PolicyGeneration => MirrorError::StaleClaim(format!(
+                    "policy generation changed ({} -> {})",
+                    claim.policy_generation, self.policy.policy_generation
+                )),
+                ClaimFenceMismatch::BoardGeneration => MirrorError::StaleClaim(format!(
+                    "board generation changed ({} -> {})",
+                    claim.board_generation, cur_board_gen
+                )),
+                ClaimFenceMismatch::CheckpointVersion => MirrorError::StaleClaim(format!(
+                    "checkpoint version changed ({} -> {})",
+                    claim.checkpoint_version, cur_cp
+                )),
+            });
         }
         Ok(claim)
     }
@@ -1718,7 +1732,7 @@ impl MirrorState {
             let next_cp = claim.checkpoint_version.saturating_add(1);
             rule.checkpoint_version_by_target
                 .insert(claim.target_key.clone(), next_cp);
-            if current_seq == claim.source_seq {
+            if should_clear_pending_on_complete_seq(claim.source_seq, current_seq) {
                 rule.pending_targets.remove(&claim.target_key);
             }
         }
@@ -1755,11 +1769,19 @@ impl MirrorState {
             rule.retry_after_by_target_ms.remove(&claim.target_key);
             rule.last_failed_by_target_ms.remove(&claim.target_key);
             rule.failure_count_by_target.remove(&claim.target_key);
-            if rule.is_heartbeat_due(&claim.target_key, now_ms) {
+            if let Some(resolved_at) = resolved_heartbeat_anchor_on_unchanged(
+                rule.min_interval_seconds,
+                rule.max_interval_seconds,
+                rule.last_sent_by_target_ms.get(&claim.target_key).copied(),
                 rule.heartbeat_resolved_at_by_target_ms
-                    .insert(claim.target_key.clone(), now_ms);
+                    .get(&claim.target_key)
+                    .copied(),
+                now_ms,
+            ) {
+                rule.heartbeat_resolved_at_by_target_ms
+                    .insert(claim.target_key.clone(), resolved_at);
             }
-            if current_seq == claim.source_seq {
+            if should_clear_pending_on_complete_seq(claim.source_seq, current_seq) {
                 rule.pending_targets.remove(&claim.target_key);
             }
         }

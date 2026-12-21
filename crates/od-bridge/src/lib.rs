@@ -16,5 +16,4 @@ pub mod ble;
 )]
 mod frb_generated;
 pub mod lan;
-pub mod mirror_core;
 pub mod mirror_store;

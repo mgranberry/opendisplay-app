@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::mirror_core::{
+use od_host::mirror_core::{
     CommittedMirrorDocument, DemandInboxEntry, MirrorClaim, MirrorError, MirrorPrivacy,
     MirrorRuleUpsert, MirrorState, WakeupPlan, DEFAULT_CLAIM_TTL_MS,
 };
@@ -518,7 +518,7 @@ pub fn parse_wake_plan_only(raw: &str) -> Result<WakeupPlan, MirrorError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mirror_core::MirrorRuleKind;
+    use od_host::mirror_core::MirrorRuleKind;
 
     fn temp_store_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

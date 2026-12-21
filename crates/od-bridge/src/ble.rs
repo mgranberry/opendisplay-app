@@ -441,19 +441,24 @@ pub struct TargetLeaseGrant {
     pub holder_retiring: bool,
 }
 
-#[derive(Clone, Debug)]
-struct TargetLeaseEntry {
-    owner_id: u64,
-    attempt_id: u64,
-    job_id: u64,
-    connection_generation: u64,
-    route_kind: String,
-    retiring: bool,
+impl From<od_host::target_lease::TargetLeaseOutcome> for TargetLeaseGrant {
+    fn from(o: od_host::target_lease::TargetLeaseOutcome) -> Self {
+        Self {
+            acquired: o.acquired,
+            canonical_target_id: o.canonical_target_id,
+            owner_id: o.owner_id,
+            attempt_id: o.attempt_id,
+            connection_generation: o.connection_generation,
+            holder_owner_id: o.holder_owner_id,
+            holder_route: o.holder_route,
+            holder_retiring: o.holder_retiring,
+        }
+    }
 }
 
 #[derive(Default)]
 struct TargetLeaseRegistry {
-    leases: HashMap<String, TargetLeaseEntry>,
+    leases: od_host::target_lease::TargetLeaseTable,
     active_links: HashMap<(u64, u64), Weak<Mutex<BleLinkInner>>>,
 }
 
@@ -474,42 +479,16 @@ pub fn transport_try_acquire_target_lease(
     let mut reg = target_lease_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    match reg.leases.entry(canonical_target_id.clone()) {
-        std::collections::hash_map::Entry::Vacant(v) => {
-            let connection_generation = next_connection_generation();
-            v.insert(TargetLeaseEntry {
-                owner_id,
-                attempt_id,
-                job_id,
-                connection_generation,
-                route_kind,
-                retiring: false,
-            });
-            TargetLeaseGrant {
-                acquired: true,
-                canonical_target_id,
-                owner_id,
-                attempt_id,
-                connection_generation,
-                holder_owner_id: Some(owner_id),
-                holder_route: None,
-                holder_retiring: false,
-            }
-        }
-        std::collections::hash_map::Entry::Occupied(o) => {
-            let existing = o.get();
-            TargetLeaseGrant {
-                acquired: false,
-                canonical_target_id,
-                owner_id,
-                attempt_id,
-                connection_generation: 0,
-                holder_owner_id: Some(existing.owner_id),
-                holder_route: Some(existing.route_kind.clone()),
-                holder_retiring: existing.retiring,
-            }
-        }
-    }
+    reg.leases
+        .try_acquire(
+            canonical_target_id,
+            owner_id,
+            attempt_id,
+            job_id,
+            route_kind,
+            next_connection_generation,
+        )
+        .into()
 }
 
 /// Marks an active lease as retiring while keeping the target reservation HELD
@@ -523,16 +502,12 @@ pub fn transport_mark_lease_retiring(
     let mut reg = target_lease_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = reg.leases.get_mut(&canonical_target_id) {
-        if entry.owner_id == owner_id
-            && entry.attempt_id == attempt_id
-            && entry.connection_generation == connection_generation
-        {
-            entry.retiring = true;
-            return true;
-        }
-    }
-    false
+    reg.leases.mark_retiring(
+        &canonical_target_id,
+        owner_id,
+        attempt_id,
+        connection_generation,
+    )
 }
 
 /// Releases the target lease iff `(owner_id, attempt_id, connection_generation)`
@@ -546,15 +521,13 @@ pub fn transport_release_target_lease(
     let mut reg = target_lease_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let matches = reg.leases.get(&canonical_target_id).is_some_and(|e| {
-        e.owner_id == owner_id
-            && e.attempt_id == attempt_id
-            && e.connection_generation == connection_generation
-    });
-    if matches {
-        if let Some(removed) = reg.leases.remove(&canonical_target_id) {
-            reg.active_links.remove(&(removed.owner_id, removed.job_id));
-        }
+    if let Some(removed) = reg.leases.release(
+        &canonical_target_id,
+        owner_id,
+        attempt_id,
+        connection_generation,
+    ) {
+        reg.active_links.remove(&(removed.owner_id, removed.job_id));
         true
     } else {
         false
@@ -570,15 +543,7 @@ pub fn transport_retire_owner_leases(owner_id: u64) -> u32 {
         let mut reg = target_lease_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut jobs = Vec::new();
-        reg.leases.retain(|_, entry| {
-            if entry.owner_id == owner_id {
-                jobs.push(entry.job_id);
-                false
-            } else {
-                true
-            }
-        });
+        let jobs = reg.leases.retire_owner(owner_id);
         let mut links = Vec::new();
         reg.active_links.retain(|(link_owner, _), weak| {
             if *link_owner == owner_id {
@@ -618,7 +583,7 @@ pub fn transport_is_target_leased(canonical_target_id: String) -> bool {
     let reg = target_lease_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    reg.leases.contains_key(&canonical_target_id)
+    reg.leases.is_leased(&canonical_target_id)
 }
 
 /// RAII lease guard used by direct Rust LAN entrypoints when no outer caller lease
@@ -652,33 +617,20 @@ pub(crate) fn check_or_acquire_route_lease(
     let mut reg = target_lease_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = reg.leases.get(canonical_target_id) {
-        if existing.job_id == job_id && job_id != 0 {
-            return Ok(None);
-        }
-        return Err(format!(
-            "device busy: target '{}' is leased by owner {} on route '{}'",
-            canonical_target_id, existing.owner_id, existing.route_kind
-        ));
-    }
-    let connection_generation = next_connection_generation();
-    reg.leases.insert(
-        canonical_target_id.to_owned(),
-        TargetLeaseEntry {
+    match reg.leases.check_or_acquire_route(
+        canonical_target_id,
+        job_id,
+        route_kind,
+        next_connection_generation,
+    )? {
+        None => Ok(None),
+        Some(connection_generation) => Ok(Some(ScopedTargetLease {
+            canonical_target_id: canonical_target_id.to_owned(),
             owner_id: 0,
             attempt_id: job_id,
-            job_id,
             connection_generation,
-            route_kind: route_kind.to_owned(),
-            retiring: false,
-        },
-    );
-    Ok(Some(ScopedTargetLease {
-        canonical_target_id: canonical_target_id.to_owned(),
-        owner_id: 0,
-        attempt_id: job_id,
-        connection_generation,
-    }))
+        })),
+    }
 }
 
 /// Acquires a process-wide per-device exclusive BLE lease for `device_key`
@@ -693,12 +645,10 @@ pub fn ble_release_device_lease(device_key: String, owner_id: u64, job_id: u64) 
     let mut reg = target_lease_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let matches = reg
+    if reg
         .leases
-        .get(&device_key)
-        .is_some_and(|e| e.owner_id == owner_id && e.job_id == job_id);
-    if matches {
-        reg.leases.remove(&device_key);
+        .release_by_owner_job(&device_key, owner_id, job_id)
+    {
         reg.active_links.remove(&(owner_id, job_id));
         true
     } else {

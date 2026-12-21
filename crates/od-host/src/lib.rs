@@ -4,10 +4,12 @@
 pub mod ble;
 pub mod coordinator;
 pub mod lan;
+pub mod mirror_core;
 pub mod mirror_kernel;
 pub mod raw_deflate;
 pub mod report;
 pub mod scripted;
 pub mod shadow;
+pub mod target_lease;
 pub mod update;
 pub mod zlib;

@@ -1381,6 +1381,7 @@ dependencies = [
  "od-ota",
  "od-photo",
  "od-proto",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
