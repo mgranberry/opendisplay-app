@@ -1,4 +1,5 @@
 // ignore_for_file: deprecated_member_use
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -119,7 +120,18 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
   @override
   void initState() {
     super.initState();
+    CompanionDeviceBridge.revision.addListener(_onCompanionRevision);
     _refreshCompanionState();
+  }
+
+  @override
+  void dispose() {
+    CompanionDeviceBridge.revision.removeListener(_onCompanionRevision);
+    super.dispose();
+  }
+
+  void _onCompanionRevision() {
+    unawaited(_refreshCompanionState());
   }
 
   Future<void> _refreshCompanionState() async {

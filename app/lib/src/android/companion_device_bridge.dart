@@ -14,6 +14,10 @@ class CompanionDeviceBridge {
     'org.opendisplay.studio/companion_device',
   );
 
+  /// Bumped whenever an association or disassociation settles so cards refresh
+  /// their CDM badge immediately.
+  static final ValueNotifier<int> revision = ValueNotifier<int>(0);
+
   static bool get _isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
@@ -56,8 +60,12 @@ class CompanionDeviceBridge {
       final res = await _channel.invokeMapMethod<String, dynamic>('associate', {
         'address': ?address,
       });
+      final associated = res?['associated'] == true;
+      if (associated) {
+        revision.value += 1;
+      }
       return (
-        associated: res?['associated'] == true,
+        associated: associated,
         address: res?['address'] as String?,
         error: res?['error'] as String?,
       );
@@ -69,10 +77,15 @@ class CompanionDeviceBridge {
   static Future<bool> disassociate(String address) async {
     if (!_isAndroid) return false;
     try {
-      return await _channel.invokeMethod<bool>('disassociate', {
+      final ok =
+          await _channel.invokeMethod<bool>('disassociate', {
             'address': address,
           }) ??
           false;
+      if (ok) {
+        revision.value += 1;
+      }
+      return ok;
     } catch (_) {
       return false;
     }
