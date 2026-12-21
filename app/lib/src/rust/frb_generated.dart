@@ -180,6 +180,7 @@ abstract class RustLibApi extends BaseApi {
     required String storePath,
     String? legacyRulesJson,
     String? legacyPolicyJson,
+    String? legacyLayoutsJson,
     required PlatformInt64 nowMs,
   });
 
@@ -991,6 +992,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String storePath,
     String? legacyRulesJson,
     String? legacyPolicyJson,
+    String? legacyLayoutsJson,
     required PlatformInt64 nowMs,
   }) {
     return handler.executeNormal(
@@ -1000,6 +1002,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(storePath, serializer);
           sse_encode_opt_String(legacyRulesJson, serializer);
           sse_encode_opt_String(legacyPolicyJson, serializer);
+          sse_encode_opt_String(legacyLayoutsJson, serializer);
           sse_encode_i_64(nowMs, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -1013,7 +1016,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiMirrorStoreInitConstMeta,
-        argValues: [storePath, legacyRulesJson, legacyPolicyJson, nowMs],
+        argValues: [
+          storePath,
+          legacyRulesJson,
+          legacyPolicyJson,
+          legacyLayoutsJson,
+          nowMs,
+        ],
         apiImpl: this,
       ),
     );
@@ -1021,7 +1030,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiMirrorStoreInitConstMeta => const TaskConstMeta(
     debugName: "mirror_store_init",
-    argNames: ["storePath", "legacyRulesJson", "legacyPolicyJson", "nowMs"],
+    argNames: [
+      "storePath",
+      "legacyRulesJson",
+      "legacyPolicyJson",
+      "legacyLayoutsJson",
+      "nowMs",
+    ],
   );
 
   @override

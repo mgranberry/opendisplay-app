@@ -38,6 +38,7 @@
 - **Suggest improvements to rules when wrapping up task**: If a rule in this file led you astray, call it up in your wrap-up summary.  If a rule would have prevented a problem you encoundered or an issue you fixed, include a suggestion in the summary.
 - **Never weaken a negative test or proof**: if a behavior change makes an old negative test or proof input valid, keep or replace that negative check with a genuinely invalid input so the rejection invariant stays proved, and add a separate positive check for the newly accepted case.
 - **Verify every edited proof and checkbox**: run every modified Kani harness and report its timing, and resolve every unchecked requirement or caveat in a task card before presenting it as complete.
+- **Verify Android cold launch and on-device state**: after editing Android startup, channel, or storage code, always verify a real `am force-stop` + `am start -W` cold launch with empty `adb logcat -b crash -d` and confirm on-device state migration/persistence before committing (since JVM tests do not execute `Activity.onCreate()` or FFI init ordering).
 
 # Embedded devices
 - Aim to put what you can at the od-device layer instead of an arch-specific or board-specific crate.  We want to reuse what we can.

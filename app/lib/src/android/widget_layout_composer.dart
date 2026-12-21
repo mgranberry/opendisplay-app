@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../mock/studio_mocks.dart';
+import 'mirror_rules.dart';
 
 enum LayoutItemKind { widget, notification }
 
@@ -406,11 +407,23 @@ class MethodChannelWidgetLayoutPersistence implements WidgetLayoutPersistence {
 }
 
 /// Persisted store of editable multi-widget dashboard layouts.
+///
+/// When bound to a Rust-backed [MirrorRuleStore] (`OD-145`), reads and commits
+/// boards atomically inside `mirror_state_v1.json` (so board geometry, item
+/// privacy filters, notification dependencies, and `board_generation` never
+/// split across separate writes).
 class WidgetLayoutStore extends ChangeNotifier {
-  WidgetLayoutStore({WidgetLayoutPersistence? persistence})
-    : _persistence = persistence ?? MethodChannelWidgetLayoutPersistence();
+  WidgetLayoutStore({
+    WidgetLayoutPersistence? persistence,
+    MirrorRuleStore? mirrorRuleStore,
+  }) : _persistence = persistence ?? MethodChannelWidgetLayoutPersistence(),
+       // ignore: prefer_initializing_formals
+       _mirrorRuleStore = mirrorRuleStore {
+    _mirrorRuleStore?.addListener(_onMirrorRuleStoreChanged);
+  }
 
   final WidgetLayoutPersistence _persistence;
+  final MirrorRuleStore? _mirrorRuleStore;
   final Map<String, WidgetLayoutBoard> _boards = {};
   bool _loaded = false;
   bool _disposed = false;
@@ -434,7 +447,41 @@ class WidgetLayoutStore extends ChangeNotifier {
     }
   }
 
+  void _syncFromMirrorRuleStore() {
+    final store = _mirrorRuleStore;
+    if (store == null || !store.usesRustEngine) return;
+    _boards.clear();
+    for (final entry in store.committedBoardsJson.entries) {
+      try {
+        final board = WidgetLayoutBoard.fromJson(entry.value);
+        if (board.id.isNotEmpty) {
+          _boards[board.id] = board;
+        }
+      } catch (_) {}
+    }
+  }
+
+  void _onMirrorRuleStoreChanged() {
+    if (_disposed) return;
+    final store = _mirrorRuleStore;
+    if (store == null || !store.usesRustEngine) return;
+    _syncFromMirrorRuleStore();
+    _loaded = true;
+    _safeNotify();
+  }
+
   Future<void> load() async {
+    final store = _mirrorRuleStore;
+    if (store != null) {
+      await store.load();
+      if (_disposed) return;
+      if (store.usesRustEngine || store.isFailedClosed) {
+        _syncFromMirrorRuleStore();
+        _loaded = true;
+        _safeNotify();
+        return;
+      }
+    }
     final raw = await _persistence.loadJson();
     if (_disposed) return;
     _boards.clear();
@@ -460,6 +507,22 @@ class WidgetLayoutStore extends ChangeNotifier {
   }
 
   Future<void> saveBoard(WidgetLayoutBoard board) async {
+    final store = _mirrorRuleStore;
+    if (store != null) {
+      if (!store.isLoaded) {
+        await store.load();
+      }
+      if (store.usesRustEngine) {
+        await store.saveBoard(board.id, board.toJson());
+        if (_disposed) return;
+        _syncFromMirrorRuleStore();
+        _safeNotify();
+        return;
+      }
+      if (store.isFailedClosed) {
+        return;
+      }
+    }
     _boards[board.id] = board;
     _safeNotify();
     final encoded = jsonEncode(
@@ -469,6 +532,22 @@ class WidgetLayoutStore extends ChangeNotifier {
   }
 
   Future<void> removeBoard(String id) async {
+    final store = _mirrorRuleStore;
+    if (store != null) {
+      if (!store.isLoaded) {
+        await store.load();
+      }
+      if (store.usesRustEngine) {
+        await store.removeBoard(id);
+        if (_disposed) return;
+        _syncFromMirrorRuleStore();
+        _safeNotify();
+        return;
+      }
+      if (store.isFailedClosed) {
+        return;
+      }
+    }
     if (_boards.remove(id) == null) return;
     _safeNotify();
     final encoded = jsonEncode(
@@ -480,6 +559,7 @@ class WidgetLayoutStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _mirrorRuleStore?.removeListener(_onMirrorRuleStoreChanged);
     super.dispose();
   }
 }

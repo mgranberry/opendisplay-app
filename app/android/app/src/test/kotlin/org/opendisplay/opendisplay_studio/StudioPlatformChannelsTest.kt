@@ -106,6 +106,8 @@ class StudioPlatformChannelsTest {
         var lastSyncInterval = -1
         var triggerImmediateCalls = 0
         var lastMutationArgs: Map<String, Any?>? = null
+        var storePathValue: String? = "/tmp/mirror_state_v1.json"
+        var bootstrapThrows = false
 
         override fun loadDevices(): String? = devicesJson
         override fun saveDevices(json: String?) { devicesJson = json }
@@ -122,6 +124,10 @@ class StudioPlatformChannelsTest {
         override fun saveMirrorPolicy(json: String?) { policyJson = json }
         override fun loadWidgetLayouts(): String? = layoutsJson
         override fun saveWidgetLayouts(json: String?) { layoutsJson = json }
+        override fun getMirrorStatePath(): String? {
+            if (bootstrapThrows) throw IllegalStateException("prefs unavailable")
+            return storePathValue
+        }
         override fun syncBackgroundMirror(intervalSeconds: Int): Boolean {
             syncPeriodicCalls++
             lastSyncInterval = intervalSeconds
@@ -612,5 +618,44 @@ class StudioPlatformChannelsTest {
         )
         assertFalse(state3.isBusy)
         assertEquals(listOf(103), deleted3)
+    }
+
+    @Test
+    fun typedMirrorBootstrapReturnsAllFieldsAndSurfacesReadErrors() {
+        val messenger = FakeMessenger()
+        val store = FakeDeviceStore().apply {
+            rulesJson = "[{\"id\":\"r1\"}]"
+            policyJson = "{\"notificationsEnabled\":true,\"widgetsEnabled\":false,\"privacyFilter\":\"icon\"}"
+            layoutsJson = "[{\"id\":\"default\",\"items\":[]}]"
+        }
+        val reg = StudioChannelRegistration(
+            registrar = messenger,
+            capabilities = StudioChannelCapabilities.HEADLESS,
+            executor = ManualExecutor(),
+            deviceStore = store,
+            notifications = FakeNotifications(),
+            widgets = FakeWidgets(),
+            multicastLock = FakeMulticastLock(),
+            ownWidgetHostLifecycle = false,
+            isOwnerAlive = { true },
+        )
+
+        val okRes = messenger.invoke(StudioChannelNames.DEVICE_STORE, "loadMirrorBootstrap")
+        assertEquals(1, okRes.successCount)
+        @Suppress("UNCHECKED_CAST")
+        val payload = okRes.lastSuccess as Map<String, Any?>
+        assertEquals("/tmp/mirror_state_v1.json", payload["storePath"])
+        assertEquals(store.rulesJson, payload["legacyRulesJson"])
+        assertEquals(store.policyJson, payload["legacyPolicyJson"])
+        assertEquals(store.layoutsJson, payload["legacyLayoutsJson"])
+
+        // When reading prefs fails, channel returns explicit error (NOT null!).
+        store.bootstrapThrows = true
+        val errRes = messenger.invoke(StudioChannelNames.DEVICE_STORE, "loadMirrorBootstrap")
+        assertEquals(0, errRes.successCount)
+        assertEquals(1, errRes.errorCount)
+        assertEquals("bootstrap_failed", errRes.lastErrorCode)
+
+        reg.close()
     }
 }

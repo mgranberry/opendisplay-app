@@ -251,6 +251,7 @@ class _StudioShellPageState extends State<StudioShellPage>
   Map<String, Object?> _bgMirrorStatus = const {};
   Timer? _mirrorWorkTimer;
   String _lastNotifSnapshotSig = '';
+  Map<String, String> _lastNotifSigByPackage = const {};
   bool _autoMirrorBusy = false;
   Uint8List? _lastMirrorPreviewPng;
   String? _lastMirrorPreviewLabel;
@@ -303,25 +304,32 @@ class _StudioShellPageState extends State<StudioShellPage>
     _ownsMirrorRules = widget.mirrorRuleStore == null;
     _mirrorRules = (widget.mirrorRuleStore ?? MirrorRuleStore())
       ..addListener(_onMirrorChanged);
-    _widgetLayouts = WidgetLayoutStore()..addListener(_onMirrorChanged);
+    _widgetLayouts = WidgetLayoutStore(mirrorRuleStore: _mirrorRules)
+      ..addListener(_onMirrorChanged);
 
     unawaited(_controller.initialize());
     unawaited(_intake.initialize());
     unawaited(_ble.loadRememberedDevices());
     if (widget.mirrorRuleStore == null) {
       unawaited(
-        _mirrorRules.load().then((_) {
-          if (mounted) return _loadPersistedMirrorPolicy();
+        _mirrorRules.load().then((_) async {
+          if (!mounted) return;
+          await _loadPersistedMirrorPolicy();
+          await _widgetLayouts.load();
+          if (mounted && _widgetLayouts.defaultBoard.items.isNotEmpty) {
+            unawaited(_refreshLayoutPreviews());
+          }
+        }),
+      );
+    } else {
+      unawaited(
+        _widgetLayouts.load().then((_) {
+          if (mounted && _widgetLayouts.defaultBoard.items.isNotEmpty) {
+            unawaited(_refreshLayoutPreviews());
+          }
         }),
       );
     }
-    unawaited(
-      _widgetLayouts.load().then((_) {
-        if (mounted && _widgetLayouts.defaultBoard.items.isNotEmpty) {
-          unawaited(_refreshLayoutPreviews());
-        }
-      }),
-    );
     unawaited(_refreshBgMirrorStatus());
     if (widget.notificationMirrorDriver != null ||
         (widget.bleController == null && widget.bridge == null)) {
@@ -1516,15 +1524,34 @@ class _StudioShellPageState extends State<StudioShellPage>
       }
     }
 
-    // Record per-package events in Rust (when active) or mark cooling-down
-    // targets pending in legacy mode so coalesced updates flush right when
-    // minIntervalSeconds expires and in-flight claims never clear newer demand.
+    // Record per-package events ONLY for packages whose notification snapshot
+    // actually changed (or disappeared), avoiding false demand on unrelated
+    // feed updates (`OD-145` #3).
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final activePackages = _notificationMirror.notifications
-        .map((n) => n.packageName)
-        .toSet();
+    final nextSigByPackage = <String, String>{};
+    for (final n in _notificationMirror.notifications) {
+      final itemSig = n.contentFingerprint.isNotEmpty
+          ? '${n.key}:${n.contentFingerprint}'
+          : '${n.key}:${n.title}:${n.text}';
+      final prev = nextSigByPackage[n.packageName];
+      nextSigByPackage[n.packageName] =
+          prev == null ? itemSig : '$prev|$itemSig';
+    }
+    final changedPackages = <String>{};
+    for (final entry in nextSigByPackage.entries) {
+      if (_lastNotifSigByPackage[entry.key] != entry.value) {
+        changedPackages.add(entry.key);
+      }
+    }
+    for (final prevPkg in _lastNotifSigByPackage.keys) {
+      if (!nextSigByPackage.containsKey(prevPkg)) {
+        changedPackages.add(prevPkg);
+      }
+    }
+    _lastNotifSigByPackage = nextSigByPackage;
+
     if (_mirrorRules.usesRustEngine) {
-      for (final pkg in activePackages) {
+      for (final pkg in changedPackages) {
         final hasRule = _mirrorRules.rules.any(
           (r) =>
               r.enabled &&
@@ -1547,7 +1574,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     } else {
       for (final rule in _mirrorRules.rules) {
         if (!rule.enabled || rule.kind != MirrorRuleKind.notification) continue;
-        if (!activePackages.contains(rule.sourceId)) continue;
+        if (!changedPackages.contains(rule.sourceId)) continue;
         final cooling = [
           for (final key in rule.targetDeviceKeys)
             if (rule.remainingCooldownMs(key, nowMs) > 0) key,
@@ -1781,13 +1808,10 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   Future<void> _saveLayoutBoard(WidgetLayoutBoard board) async {
+    // When backed by Rust (`OD-145`), saveBoard commits board geometry, item
+    // privacy filters, notification dependencies, and board_generation in ONE
+    // atomic write inside mirror_state_v1.json.
     await _widgetLayouts.saveBoard(board);
-    final notifPackages = board.items
-        .where((it) => it.kind == LayoutItemKind.notification)
-        .map((it) => it.sourceId)
-        .toSet()
-        .toList(growable: false);
-    await _mirrorRules.updateBoardMetadata(board.id, notifPackages);
   }
 
   Future<void> _addNotificationToLayout() async {
@@ -1886,12 +1910,7 @@ class _StudioShellPageState extends State<StudioShellPage>
           targetDeviceKeys: seedTargets,
           enabled: true,
         );
-    final notifPackages = board.items
-        .where((it) => it.kind == LayoutItemKind.notification)
-        .map((it) => it.sourceId)
-        .toSet()
-        .toList(growable: false);
-    await _mirrorRules.updateBoardMetadata(board.id, notifPackages);
+    await _widgetLayouts.saveBoard(board);
     await _mirrorRules.upsert(rule);
     _showSnack(
       'Auto-updating layout → ${rule.targetDeviceKeys.length} tag(s) every ${_formatInterval(rule.minIntervalSeconds)}',

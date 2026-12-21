@@ -164,6 +164,8 @@ pub struct MirrorRule {
     #[serde(default)]
     pub retry_after_by_target_ms: BTreeMap<String, i64>,
     #[serde(default)]
+    pub heartbeat_resolved_at_by_target_ms: BTreeMap<String, i64>,
+    #[serde(default)]
     pub checkpoint_version_by_target: BTreeMap<String, u64>,
     #[serde(default)]
     pub revision: u64,
@@ -208,8 +210,9 @@ pub struct MirrorRuleUpsert {
     pub full_refresh_every: u32,
     #[serde(default = "default_true")]
     pub only_on_update: bool,
-    /// Revision the editor originally opened; if `< existing.revision`,
-    /// `enabled` is preserved from the newer committed state.
+    /// Expected current revision when updating an existing rule, or `None` when
+    /// creating a new rule. Mismatches (stale edits, concurrent creates, or
+    /// updates targeting a deleted rule) are rejected with [`MirrorError::Conflict`].
     #[serde(default)]
     pub base_revision: Option<u64>,
 }
@@ -302,13 +305,37 @@ impl MirrorRule {
         }
     }
 
+    /// Timestamp when the next heartbeat is due for `target_key`, anchored at
+    /// `max(last_sent, last_heartbeat_resolved)` once the target has sent at
+    /// least once.
+    pub fn next_heartbeat_at_ms(&self, target_key: &str) -> Option<i64> {
+        let hb_ms = self.effective_heartbeat_ms()?;
+        let last_sent = self
+            .last_sent_by_target_ms
+            .get(target_key)
+            .copied()
+            .filter(|&t| t >= 0)?;
+        let last_resolved = self
+            .heartbeat_resolved_at_by_target_ms
+            .get(target_key)
+            .copied()
+            .unwrap_or(i64::MIN);
+        let anchor = last_sent.max(last_resolved);
+        Some(anchor.saturating_add(hb_ms))
+    }
+
+    pub fn is_heartbeat_due(&self, target_key: &str, now_ms: i64) -> bool {
+        self.next_heartbeat_at_ms(target_key)
+            .is_some_and(|hb_at| now_ms >= hb_at)
+    }
+
     /// Earliest timestamp of *outstanding* work for `target_key` (pending
-    /// demand, retry floor, backoff retry, or scheduled heartbeat), or `None`
-    /// if `target_key` is idle with no scheduled work.
+    /// demand, retry floor, backoff retry, or scheduled/due heartbeat), or
+    /// `None` if `target_key` is idle with no scheduled work.
     ///
-    /// Overdue timestamps (`<= now_ms`) are only returned when explicit pending
-    /// work or an unblocked retry exists; overdue heartbeats when nothing is
-    /// pending do not spin-loop once suppressed.
+    /// Due heartbeats (`hb_at <= now_ms`) stay outstanding until acknowledged
+    /// via send, failure backoff, explicit deferral, or claim-checked
+    /// unchanged/missing-source resolution.
     pub fn outstanding_deadline_at_ms(&self, target_key: &str, now_ms: i64) -> Option<i64> {
         let backoff_at = self.backoff_ready_at_ms(target_key);
         let retry_at = self
@@ -336,24 +363,26 @@ impl MirrorRule {
             consider(retry_at);
         }
 
-        if let Some(hb_ms) = self.effective_heartbeat_ms() {
-            if let Some(last_sent) = self.last_sent_by_target_ms.get(target_key).copied() {
-                if last_sent >= 0 {
-                    let hb_at = last_sent.saturating_add(hb_ms).max(floor_at);
-                    // Only schedule future heartbeats or heartbeats gated by future backoff.
-                    if hb_at > now_ms {
-                        consider(hb_at);
-                    }
-                }
-            }
+        if let Some(hb_at) = self.next_heartbeat_at_ms(target_key) {
+            consider(hb_at.max(floor_at));
         }
 
         soonest
     }
 }
 
+/// Atomically persisted layout board definition + derived metadata.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorBoardRecord {
+    pub generation: u64,
+    pub board_json: serde_json::Value,
+    #[serde(default)]
+    pub notification_packages: Vec<String>,
+}
+
 /// Active delivery claim authorizing one `(rule_id, target_key)` attempt.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MirrorClaim {
     pub attempt_id: u64,
@@ -366,6 +395,8 @@ pub struct MirrorClaim {
     pub checkpoint_version: u64,
     pub claimed_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_json: Option<serde_json::Value>,
 }
 
 /// Compact wake projection written at the top of the single versioned commit
@@ -397,7 +428,11 @@ pub struct MirrorState {
     pub state_generation: u64,
     pub next_config_generation: u64,
     pub next_attempt_id: u64,
+    #[serde(default = "default_event_seq")]
+    pub next_event_seq: u64,
     pub policy: MirrorPolicy,
+    #[serde(default)]
+    pub boards: BTreeMap<String, MirrorBoardRecord>,
     #[serde(default)]
     pub board_generations: BTreeMap<String, u64>,
     #[serde(default)]
@@ -410,8 +445,14 @@ pub struct MirrorState {
     pub active_claims: BTreeMap<String, MirrorClaim>,
     #[serde(default)]
     pub legacy_migrated: bool,
+    #[serde(default)]
+    pub layouts_migrated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_status: Option<String>,
+}
+
+fn default_event_seq() -> u64 {
+    1
 }
 
 impl Default for MirrorState {
@@ -420,13 +461,16 @@ impl Default for MirrorState {
             state_generation: 0,
             next_config_generation: 1,
             next_attempt_id: 1,
+            next_event_seq: 1,
             policy: MirrorPolicy::default(),
+            boards: BTreeMap::new(),
             board_generations: BTreeMap::new(),
             board_notification_packages: BTreeMap::new(),
             package_sequences: BTreeMap::new(),
             rules: BTreeMap::new(),
             active_claims: BTreeMap::new(),
             legacy_migrated: false,
+            layouts_migrated: false,
             repair_status: None,
         }
     }
@@ -453,6 +497,8 @@ pub enum MirrorError {
     CorruptDocument(String),
     PolicyClosed(String),
     RuleNotFound(String),
+    Conflict(String),
+    Deferred { eligible_at_ms: i64, reason: String },
     StaleClaim(String),
     AlreadyClaimed(String),
     InvalidArgument(String),
@@ -465,6 +511,11 @@ impl std::fmt::Display for MirrorError {
             Self::CorruptDocument(msg) => write!(f, "corrupt mirror document: {msg}"),
             Self::PolicyClosed(msg) => write!(f, "mirror policy closed: {msg}"),
             Self::RuleNotFound(id) => write!(f, "mirror rule not found: {id}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::Deferred {
+                eligible_at_ms,
+                reason,
+            } => write!(f, "deferred until {eligible_at_ms}: {reason}"),
             Self::StaleClaim(msg) => write!(f, "stale mirror claim: {msg}"),
             Self::AlreadyClaimed(msg) => write!(f, "mirror target already claimed: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
@@ -642,7 +693,7 @@ impl MirrorState {
         Ok(doc)
     }
 
-    /// Imports legacy `SharedPreferences` rules and policy JSON **once**.
+    /// Imports legacy `SharedPreferences` rules, policy, and layout boards **once**.
     ///
     /// - If already migrated (`self.legacy_migrated`), does nothing so deleted
     ///   rules are never resurrected.
@@ -655,6 +706,7 @@ impl MirrorState {
         &mut self,
         legacy_rules_json: Option<&str>,
         legacy_policy_json: Option<&str>,
+        legacy_layouts_json: Option<&str>,
     ) {
         if self.legacy_migrated {
             return;
@@ -693,7 +745,44 @@ impl MirrorState {
             }
         }
 
+        // Parse legacy layout boards so migrated layout rules immediately have
+        // committed board definitions and notification package dependencies.
+        if let Some(raw_layouts) = legacy_layouts_json.map(str::trim).filter(|s| !s.is_empty()) {
+            match parse_legacy_boards(raw_layouts) {
+                Ok(boards) => {
+                    for (board_id, board_json) in boards {
+                        let pkgs = extract_board_notification_packages(&board_json);
+                        let gen = self
+                            .board_generations
+                            .get(&board_id)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        self.board_generations.insert(board_id.clone(), gen);
+                        if pkgs.is_empty() {
+                            self.board_notification_packages.remove(&board_id);
+                        } else {
+                            self.board_notification_packages
+                                .insert(board_id.clone(), pkgs.clone());
+                        }
+                        self.boards.insert(
+                            board_id,
+                            MirrorBoardRecord {
+                                generation: gen,
+                                board_json,
+                                notification_packages: pkgs,
+                            },
+                        );
+                    }
+                }
+                Err(reason) => {
+                    repair_notes.push(format!("layouts_corrupt: {reason}"));
+                }
+            }
+        }
+
         self.legacy_migrated = true;
+        self.layouts_migrated = true;
         self.repair_status = if repair_notes.is_empty() {
             None
         } else {
@@ -702,13 +791,62 @@ impl MirrorState {
         self.bump_state_generation();
     }
 
-    /// Upserts configuration fields while preserving live runtime checkpoints
-    /// and never reusing a previous `revision` across edits or delete/recreate.
-    pub fn upsert_rule(&mut self, input: MirrorRuleUpsert) -> Result<MirrorRule, MirrorError> {
+    /// One-shot upgrade path for already-migrated v1 stores that predate
+    /// embedded `boards`: imports legacy `widget_layouts_json` once without
+    /// overwriting any board already committed in Rust.
+    pub fn import_legacy_layouts_once(&mut self, legacy_layouts_json: Option<&str>) -> bool {
+        if self.layouts_migrated {
+            return false;
+        }
+        if let Some(raw_layouts) = legacy_layouts_json.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(boards) = parse_legacy_boards(raw_layouts) {
+                for (board_id, board_json) in boards {
+                    if self.boards.contains_key(&board_id) {
+                        continue;
+                    }
+                    let pkgs = extract_board_notification_packages(&board_json);
+                    let gen = self
+                        .board_generations
+                        .get(&board_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    self.board_generations.insert(board_id.clone(), gen);
+                    if pkgs.is_empty() {
+                        self.board_notification_packages.remove(&board_id);
+                    } else {
+                        self.board_notification_packages
+                            .insert(board_id.clone(), pkgs.clone());
+                    }
+                    self.boards.insert(
+                        board_id,
+                        MirrorBoardRecord {
+                            generation: gen,
+                            board_json,
+                            notification_packages: pkgs,
+                        },
+                    );
+                }
+            }
+        }
+        self.layouts_migrated = true;
+        self.bump_state_generation();
+        true
+    }
+
+    /// Creates a new rule. Rejects duplicate IDs with [`MirrorError::Conflict`]
+    /// so concurrent first creates cannot silently overwrite each other.
+    pub fn create_rule(&mut self, input: MirrorRuleUpsert) -> Result<MirrorRule, MirrorError> {
         if input.id.is_empty() || input.source_id.is_empty() {
             return Err(MirrorError::InvalidArgument(
                 "rule id and sourceId must be non-empty".to_owned(),
             ));
+        }
+        if self.rules.contains_key(&input.id) {
+            return Err(MirrorError::Conflict(format!(
+                "rule '{}' already exists",
+                input.id
+            )));
         }
         let targets = dedup_non_empty(&input.target_device_keys);
         let min_sec = input
@@ -723,112 +861,163 @@ impl MirrorState {
             });
         let watch = input.watch_region.map(WatchRegion::normalized);
         let new_rev = self.alloc_config_generation();
-
-        let next = if let Some(prev) = self.rules.get(&input.id) {
-            let valid: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
-            let stale_edit = input.base_revision.is_some_and(|b| b < prev.revision);
-            MirrorRule {
-                id: prev.id.clone(),
-                kind: input.kind,
-                source_id: input.source_id,
-                label: input.label,
-                target_device_keys: targets.clone(),
-                enabled: if stale_edit {
-                    prev.enabled
-                } else {
-                    input.enabled
-                },
-                min_interval_seconds: min_sec,
-                max_interval_seconds: max_sec,
-                watch_region: watch,
-                privacy_filter: input.privacy_filter,
-                auto_contrast: input.auto_contrast,
-                algorithm: input.algorithm,
-                refresh_mode: input.refresh_mode,
-                full_refresh_every: input.full_refresh_every.min(100),
-                only_on_update: input.only_on_update,
-                last_sent_by_target_ms: prev
-                    .last_sent_by_target_ms
-                    .iter()
-                    .filter(|(k, _)| valid.contains(k.as_str()))
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect(),
-                last_content_key_by_target: prev
-                    .last_content_key_by_target
-                    .iter()
-                    .filter(|(k, _)| valid.contains(k.as_str()))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                partial_count_by_target: prev
-                    .partial_count_by_target
-                    .iter()
-                    .filter(|(k, _)| valid.contains(k.as_str()))
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect(),
-                last_failed_by_target_ms: prev
-                    .last_failed_by_target_ms
-                    .iter()
-                    .filter(|(k, _)| valid.contains(k.as_str()))
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect(),
-                failure_count_by_target: prev
-                    .failure_count_by_target
-                    .iter()
-                    .filter(|(k, _)| valid.contains(k.as_str()))
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect(),
-                pending_targets: prev
-                    .pending_targets
-                    .iter()
-                    .filter(|k| valid.contains(k.as_str()))
-                    .cloned()
-                    .collect(),
-                retry_after_by_target_ms: prev
-                    .retry_after_by_target_ms
-                    .iter()
-                    .filter(|(k, _)| valid.contains(k.as_str()))
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect(),
-                checkpoint_version_by_target: prev
-                    .checkpoint_version_by_target
-                    .iter()
-                    .filter(|(k, _)| valid.contains(k.as_str()))
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect(),
-                revision: new_rev,
-            }
-        } else {
-            MirrorRule {
-                id: input.id.clone(),
-                kind: input.kind,
-                source_id: input.source_id,
-                label: input.label,
-                target_device_keys: targets,
-                enabled: input.enabled,
-                min_interval_seconds: min_sec,
-                max_interval_seconds: max_sec,
-                watch_region: watch,
-                privacy_filter: input.privacy_filter,
-                auto_contrast: input.auto_contrast,
-                algorithm: input.algorithm,
-                refresh_mode: input.refresh_mode,
-                full_refresh_every: input.full_refresh_every.min(100),
-                only_on_update: input.only_on_update,
-                last_sent_by_target_ms: BTreeMap::new(),
-                last_content_key_by_target: BTreeMap::new(),
-                partial_count_by_target: BTreeMap::new(),
-                last_failed_by_target_ms: BTreeMap::new(),
-                failure_count_by_target: BTreeMap::new(),
-                pending_targets: BTreeSet::new(),
-                retry_after_by_target_ms: BTreeMap::new(),
-                checkpoint_version_by_target: BTreeMap::new(),
-                revision: new_rev,
-            }
+        let next = MirrorRule {
+            id: input.id.clone(),
+            kind: input.kind,
+            source_id: input.source_id,
+            label: input.label,
+            target_device_keys: targets.clone(),
+            enabled: input.enabled,
+            min_interval_seconds: min_sec,
+            max_interval_seconds: max_sec,
+            watch_region: watch,
+            privacy_filter: input.privacy_filter,
+            auto_contrast: input.auto_contrast,
+            algorithm: input.algorithm,
+            refresh_mode: input.refresh_mode,
+            full_refresh_every: input.full_refresh_every.min(100),
+            only_on_update: input.only_on_update,
+            last_sent_by_target_ms: BTreeMap::new(),
+            last_content_key_by_target: BTreeMap::new(),
+            partial_count_by_target: BTreeMap::new(),
+            last_failed_by_target_ms: BTreeMap::new(),
+            failure_count_by_target: BTreeMap::new(),
+            pending_targets: BTreeSet::new(),
+            retry_after_by_target_ms: BTreeMap::new(),
+            heartbeat_resolved_at_by_target_ms: BTreeMap::new(),
+            checkpoint_version_by_target: BTreeMap::new(),
+            revision: new_rev,
         };
-
         self.rules.insert(next.id.clone(), next.clone());
         self.bump_state_generation();
         Ok(next)
+    }
+
+    /// Updates an existing rule with strict optimistic concurrency (`base_revision`
+    /// MUST match `prev.revision`). Rejects stale edits (preventing privacy or
+    /// target reversals) and rejects updates targeting deleted rules.
+    pub fn update_rule(
+        &mut self,
+        input: MirrorRuleUpsert,
+        expected_revision: u64,
+    ) -> Result<MirrorRule, MirrorError> {
+        if input.id.is_empty() || input.source_id.is_empty() {
+            return Err(MirrorError::InvalidArgument(
+                "rule id and sourceId must be non-empty".to_owned(),
+            ));
+        }
+        let Some(prev) = self.rules.get(&input.id).cloned() else {
+            return Err(MirrorError::Conflict(format!(
+                "rule '{}' no longer exists (expected revision {expected_revision})",
+                input.id
+            )));
+        };
+        if prev.revision != expected_revision {
+            return Err(MirrorError::Conflict(format!(
+                "stale rule '{}' edit: expected revision {expected_revision}, current is {}",
+                input.id, prev.revision
+            )));
+        }
+        let targets = dedup_non_empty(&input.target_device_keys);
+        let min_sec = input
+            .min_interval_seconds
+            .clamp(MIN_INTERVAL_SECONDS_FLOOR, MAX_INTERVAL_SECONDS_CEIL);
+        let max_sec = input
+            .max_interval_seconds
+            .filter(|&m| m >= MIN_HEARTBEAT_SECONDS_FLOOR)
+            .map(|m| {
+                m.clamp(MIN_HEARTBEAT_SECONDS_FLOOR, MAX_INTERVAL_SECONDS_CEIL)
+                    .max(min_sec)
+            });
+        let watch = input.watch_region.map(WatchRegion::normalized);
+        let new_rev = self.alloc_config_generation();
+        let valid: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+        let next = MirrorRule {
+            id: prev.id.clone(),
+            kind: input.kind,
+            source_id: input.source_id,
+            label: input.label,
+            target_device_keys: targets.clone(),
+            enabled: input.enabled,
+            min_interval_seconds: min_sec,
+            max_interval_seconds: max_sec,
+            watch_region: watch,
+            privacy_filter: input.privacy_filter,
+            auto_contrast: input.auto_contrast,
+            algorithm: input.algorithm,
+            refresh_mode: input.refresh_mode,
+            full_refresh_every: input.full_refresh_every.min(100),
+            only_on_update: input.only_on_update,
+            last_sent_by_target_ms: prev
+                .last_sent_by_target_ms
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            last_content_key_by_target: prev
+                .last_content_key_by_target
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            partial_count_by_target: prev
+                .partial_count_by_target
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            last_failed_by_target_ms: prev
+                .last_failed_by_target_ms
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            failure_count_by_target: prev
+                .failure_count_by_target
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            pending_targets: prev
+                .pending_targets
+                .iter()
+                .filter(|k| valid.contains(k.as_str()))
+                .cloned()
+                .collect(),
+            retry_after_by_target_ms: prev
+                .retry_after_by_target_ms
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            heartbeat_resolved_at_by_target_ms: prev
+                .heartbeat_resolved_at_by_target_ms
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            checkpoint_version_by_target: prev
+                .checkpoint_version_by_target
+                .iter()
+                .filter(|(k, _)| valid.contains(k.as_str()))
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            revision: new_rev,
+        };
+        self.rules.insert(next.id.clone(), next.clone());
+        self.bump_state_generation();
+        Ok(next)
+    }
+
+    /// Strict create-or-update entrypoint:
+    /// - `base_revision == None` creates a new rule (conflicts if ID exists).
+    /// - `base_revision == Some(rev)` updates an existing rule (conflicts if
+    ///   deleted or if current revision differs).
+    pub fn upsert_rule(&mut self, input: MirrorRuleUpsert) -> Result<MirrorRule, MirrorError> {
+        match input.base_revision {
+            None => self.create_rule(input),
+            Some(expected) => self.update_rule(input, expected),
+        }
     }
 
     pub fn set_rule_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MirrorError> {
@@ -856,7 +1045,16 @@ impl MirrorState {
         notifications_enabled: bool,
         widgets_enabled: bool,
         privacy_filter: MirrorPrivacy,
-    ) -> MirrorPolicy {
+        expected_policy_generation: Option<u64>,
+    ) -> Result<MirrorPolicy, MirrorError> {
+        if let Some(exp) = expected_policy_generation {
+            if self.policy.policy_generation != exp {
+                return Err(MirrorError::Conflict(format!(
+                    "stale policy edit: expected generation {exp}, current is {}",
+                    self.policy.policy_generation
+                )));
+            }
+        }
         let next_gen = self.policy.policy_generation.saturating_add(1).max(1);
         self.policy = MirrorPolicy {
             notifications_enabled,
@@ -867,7 +1065,73 @@ impl MirrorState {
         };
         self.repair_status = None;
         self.bump_state_generation();
-        self.policy.clone()
+        Ok(self.policy.clone())
+    }
+
+    /// Atomically persists a layout board's full definition, derives its
+    /// referenced notification packages, and advances its monotonic
+    /// `board_generation` (invalidating any in-flight layout claims).
+    pub fn save_board(
+        &mut self,
+        board_id: &str,
+        board_json: serde_json::Value,
+        expected_board_generation: Option<u64>,
+    ) -> Result<MirrorBoardRecord, MirrorError> {
+        if board_id.is_empty() {
+            return Err(MirrorError::InvalidArgument(
+                "board_id must be non-empty".to_owned(),
+            ));
+        }
+        let cur_gen = self.board_generations.get(board_id).copied().unwrap_or(0);
+        if let Some(exp) = expected_board_generation {
+            if cur_gen != exp {
+                return Err(MirrorError::Conflict(format!(
+                    "stale board '{board_id}' edit: expected generation {exp}, current is {cur_gen}"
+                )));
+            }
+        }
+        let next_gen = cur_gen.saturating_add(1);
+        let pkgs = extract_board_notification_packages(&board_json);
+        self.board_generations.insert(board_id.to_owned(), next_gen);
+        if pkgs.is_empty() {
+            self.board_notification_packages.remove(board_id);
+        } else {
+            self.board_notification_packages
+                .insert(board_id.to_owned(), pkgs.clone());
+        }
+        let rec = MirrorBoardRecord {
+            generation: next_gen,
+            board_json,
+            notification_packages: pkgs,
+        };
+        self.boards.insert(board_id.to_owned(), rec.clone());
+        self.bump_state_generation();
+        Ok(rec)
+    }
+
+    /// Atomically removes a layout board and advances its generation so any
+    /// in-flight layout claims immediately become stale.
+    pub fn remove_board(
+        &mut self,
+        board_id: &str,
+        expected_board_generation: Option<u64>,
+    ) -> Result<(), MirrorError> {
+        let cur_gen = self.board_generations.get(board_id).copied().unwrap_or(0);
+        if let Some(exp) = expected_board_generation {
+            if cur_gen != exp {
+                return Err(MirrorError::Conflict(format!(
+                    "stale board '{board_id}' remove: expected generation {exp}, current is {cur_gen}"
+                )));
+            }
+        }
+        if self.boards.remove(board_id).is_some()
+            || self.board_notification_packages.remove(board_id).is_some()
+        {
+            self.board_generations
+                .insert(board_id.to_owned(), cur_gen.saturating_add(1));
+            self.bump_state_generation();
+        }
+        Ok(())
     }
 
     /// Updates a layout board's generation and its referenced notification
@@ -876,35 +1140,40 @@ impl MirrorState {
         &mut self,
         board_id: &str,
         notification_packages: Vec<String>,
-    ) -> u64 {
-        let next_gen = self
-            .board_generations
-            .get(board_id)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
+        expected_board_generation: Option<u64>,
+    ) -> Result<u64, MirrorError> {
+        let cur_gen = self.board_generations.get(board_id).copied().unwrap_or(0);
+        if let Some(exp) = expected_board_generation {
+            if cur_gen != exp {
+                return Err(MirrorError::Conflict(format!(
+                    "stale board '{board_id}' metadata: expected generation {exp}, current is {cur_gen}"
+                )));
+            }
+        }
+        let next_gen = cur_gen.saturating_add(1);
         self.board_generations.insert(board_id.to_owned(), next_gen);
         let pkgs = dedup_non_empty(&notification_packages);
         if pkgs.is_empty() {
             self.board_notification_packages.remove(board_id);
         } else {
             self.board_notification_packages
-                .insert(board_id.to_owned(), pkgs);
+                .insert(board_id.to_owned(), pkgs.clone());
+        }
+        if let Some(rec) = self.boards.get_mut(board_id) {
+            rec.generation = next_gen;
+            rec.notification_packages = pkgs;
         }
         self.bump_state_generation();
-        next_gen
+        Ok(next_gen)
     }
 
-    /// Records a new notification event for `package_name` (idempotent sequence
-    /// bump) and marks all targets of interested enabled rules pending so
-    /// demand survives handoff, cooldowns, and in-flight sends.
+    /// Records a new notification event for `package_name` using a single
+    /// globally monotonic event sequence (so mixed-package layouts always
+    /// advance their `rule_source_seq` regardless of which package fired) and
+    /// marks all targets of interested enabled rules pending.
     pub fn record_package_event(&mut self, package_name: &str) -> u64 {
-        let next_seq = self
-            .package_sequences
-            .get(package_name)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let next_seq = self.next_event_seq.max(1);
+        self.next_event_seq = next_seq.saturating_add(1);
         self.package_sequences
             .insert(package_name.to_owned(), next_seq);
 
@@ -978,15 +1247,26 @@ impl MirrorState {
         }
     }
 
-    /// Atomically claims one `(rule_id, target_key)` delivery attempt, capturing
-    /// its current `(rule_revision, policy_generation, board_generation,
-    /// source_seq, checkpoint_version)`.
+    /// Atomically claims one `(rule_id, target_key)` delivery attempt under the
+    /// single-writer lock.
+    ///
+    /// Enforces:
+    /// - Policy and rule/target liveness
+    /// - Single active lease per `(rule_id, target_key)`
+    /// - Optional `expected_checkpoint_version` (preventing dual-engine duplicate
+    ///   sends when both preselected before either completed)
+    /// - Automatic eligibility gate (`now_ms >= admission_eligible_at_ms`)
+    ///   unless explicit manual `force == true`
+    /// - For layout rules, binds the exact committed board JSON + generation to
+    ///   the claim (rejecting absent or mismatched boards).
     pub fn claim_attempt(
         &mut self,
         rule_id: &str,
         target_key: &str,
         now_ms: i64,
         claim_ttl_ms: i64,
+        force: bool,
+        expected_checkpoint_version: Option<u64>,
     ) -> Result<MirrorClaim, MirrorError> {
         let Some(rule) = self.rules.get(rule_id) else {
             return Err(MirrorError::RuleNotFound(rule_id.to_owned()));
@@ -1010,20 +1290,52 @@ impl MirrorState {
                 )));
             }
         }
-        let board_gen = if rule.kind == MirrorRuleKind::Layout {
-            self.board_generations
-                .get(&rule.source_id)
-                .copied()
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let source_seq = self.rule_source_seq(rule);
         let checkpoint_ver = rule
             .checkpoint_version_by_target
             .get(target_key)
             .copied()
             .unwrap_or(0);
+        if let Some(exp_cp) = expected_checkpoint_version {
+            if checkpoint_ver != exp_cp {
+                return Err(MirrorError::StaleClaim(format!(
+                    "checkpoint version changed ({exp_cp} -> {checkpoint_ver})"
+                )));
+            }
+        }
+        if !force {
+            let eligible_at = rule.admission_eligible_at_ms(target_key);
+            if now_ms < eligible_at {
+                return Err(MirrorError::Deferred {
+                    eligible_at_ms: eligible_at,
+                    reason: format!(
+                        "target '{target_key}' ineligible until {eligible_at} (now={now_ms})"
+                    ),
+                });
+            }
+        }
+        let (board_gen, board_json) = if rule.kind == MirrorRuleKind::Layout {
+            let Some(board_rec) = self.boards.get(&rule.source_id) else {
+                return Err(MirrorError::StaleClaim(format!(
+                    "layout board '{}' missing",
+                    rule.source_id
+                )));
+            };
+            let cur_gen = self
+                .board_generations
+                .get(&rule.source_id)
+                .copied()
+                .unwrap_or(0);
+            if board_rec.generation != cur_gen || cur_gen == 0 {
+                return Err(MirrorError::StaleClaim(format!(
+                    "layout board '{}' generation mismatch ({} != {})",
+                    rule.source_id, board_rec.generation, cur_gen
+                )));
+            }
+            (cur_gen, Some(board_rec.board_json.clone()))
+        } else {
+            (0, None)
+        };
+        let source_seq = self.rule_source_seq(rule);
         let attempt_id = self.next_attempt_id.max(1);
         self.next_attempt_id = attempt_id.saturating_add(1);
         let claim = MirrorClaim {
@@ -1037,6 +1349,7 @@ impl MirrorState {
             checkpoint_version: checkpoint_ver,
             claimed_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(claim_ttl_ms.max(1_000)),
+            board_json,
         };
         self.active_claims.insert(key, claim.clone());
         self.bump_state_generation();
@@ -1088,6 +1401,12 @@ impl MirrorState {
             )));
         }
         if rule.kind == MirrorRuleKind::Layout {
+            if !self.boards.contains_key(&rule.source_id) {
+                return Err(MirrorError::StaleClaim(format!(
+                    "layout board '{}' deleted",
+                    rule.source_id
+                )));
+            }
             let cur_board_gen = self
                 .board_generations
                 .get(&rule.source_id)
@@ -1159,9 +1478,52 @@ impl MirrorState {
             rule.last_failed_by_target_ms.remove(&claim.target_key);
             rule.failure_count_by_target.remove(&claim.target_key);
             rule.retry_after_by_target_ms.remove(&claim.target_key);
+            rule.heartbeat_resolved_at_by_target_ms
+                .remove(&claim.target_key);
             let next_cp = claim.checkpoint_version.saturating_add(1);
             rule.checkpoint_version_by_target
                 .insert(claim.target_key.clone(), next_cp);
+            if current_seq == claim.source_seq {
+                rule.pending_targets.remove(&claim.target_key);
+            }
+        }
+        self.bump_state_generation();
+        Ok(())
+    }
+
+    /// Single claim-checked terminal resolution for unchanged content, missing
+    /// source, or empty layout.
+    ///
+    /// - Rejects stale claims (`validate_claim`).
+    /// - Clears consumed retry floor (`retry_after_by_target_ms`) and prior
+    ///   backoff state so resolved retries never spin-loop.
+    /// - Preserves `pending_targets` if a newer `source_seq` arrived after the
+    ///   claim was captured.
+    /// - If a heartbeat was already due (`hb_at <= now_ms`), advances the
+    ///   heartbeat anchor so a dismissed/missing source schedules the next
+    ///   heartbeat interval instead of spinning every 1.5 s.
+    pub fn complete_claim_unchanged(
+        &mut self,
+        attempt_id: u64,
+        now_ms: i64,
+    ) -> Result<(), MirrorError> {
+        let claim = self.validate_claim(attempt_id, now_ms)?;
+        let current_seq = self
+            .rules
+            .get(&claim.rule_id)
+            .map(|r| self.rule_source_seq(r))
+            .unwrap_or(0);
+        let key = claim_key(&claim.rule_id, &claim.target_key);
+        self.active_claims.remove(&key);
+
+        if let Some(rule) = self.rules.get_mut(&claim.rule_id) {
+            rule.retry_after_by_target_ms.remove(&claim.target_key);
+            rule.last_failed_by_target_ms.remove(&claim.target_key);
+            rule.failure_count_by_target.remove(&claim.target_key);
+            if rule.is_heartbeat_due(&claim.target_key, now_ms) {
+                rule.heartbeat_resolved_at_by_target_ms
+                    .insert(claim.target_key.clone(), now_ms);
+            }
             if current_seq == claim.source_seq {
                 rule.pending_targets.remove(&claim.target_key);
             }
@@ -1494,9 +1856,52 @@ fn parse_legacy_rules(raw: &str, next_gen: &mut u64) -> Result<Vec<MirrorRule>, 
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default(),
             retry_after_by_target_ms: BTreeMap::new(),
+            heartbeat_resolved_at_by_target_ms: BTreeMap::new(),
             checkpoint_version_by_target: BTreeMap::new(),
             revision: rev,
         });
+    }
+    Ok(out)
+}
+
+fn extract_board_notification_packages(board_json: &serde_json::Value) -> Vec<String> {
+    let Some(items) = board_json.get("items").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("kind").and_then(|v| v.as_str()) == Some("notification") {
+            if let Some(src) = obj.get("sourceId").and_then(|v| v.as_str()) {
+                if !src.is_empty() {
+                    raw.push(src.to_owned());
+                }
+            }
+        }
+    }
+    dedup_non_empty(&raw)
+}
+
+fn parse_legacy_boards(raw: &str) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "legacy layouts JSON is not an array".to_owned())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if !id.is_empty() {
+            out.push((id, entry.clone()));
+        }
     }
     Ok(out)
 }
@@ -1526,6 +1931,31 @@ mod tests {
         }
     }
 
+    fn sample_board_json(id: &str, pkgs: &[&str]) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = pkgs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                serde_json::json!({
+                    "id": format!("item-{i}"),
+                    "kind": "notification",
+                    "sourceId": p,
+                    "label": p,
+                    "x": 0.0,
+                    "y": 0.0,
+                    "w": 0.5,
+                    "h": 0.5,
+                    "privacyFilter": "full",
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": id,
+            "name": "Board",
+            "items": items,
+        })
+    }
+
     #[test]
     fn eligibility_and_global_deadline_stay_separate() {
         // OD-145 AC #3 exact timeline:
@@ -1537,7 +1967,9 @@ mod tests {
         st.upsert_rule(sample_rule("r1", "com.dexcom.g7", &["A", "B"], 60))
             .unwrap();
         // Claimed send at t=0 -> cooldown_ready_at(A) = 60_000 (verifies t=0 is stored, not treated as absent).
-        let c0 = st.claim_attempt("r1", "A", 0, 60_000).unwrap();
+        let c0 = st
+            .claim_attempt("r1", "A", 0, 60_000, false, Some(0))
+            .unwrap();
         st.complete_claim_sent(c0.attempt_id, 0, Some("s1".into()), true)
             .unwrap();
         assert_eq!(st.rules["r1"].last_sent_by_target_ms.get("A"), Some(&0));
@@ -1573,9 +2005,16 @@ mod tests {
         let plan_301 = st.project_wake_plan(301_000);
         assert_eq!(plan_301.next_global_wake_at_ms, Some(901_000));
 
-        // Overdue heartbeat at t=950_000 with no pending demand does NOT spin-loop.
-        let plan_950 = st.project_wake_plan(950_000);
-        assert_eq!(plan_950.next_global_wake_at_ms, None);
+        // Finding #5: Due/overdue heartbeat stays outstanding at t=901_000 and
+        // t=950_000 (even across unrelated mutations!) until acknowledged or deferred.
+        assert_eq!(
+            st.project_wake_plan(901_000).next_global_wake_at_ms,
+            Some(901_000)
+        );
+        assert_eq!(
+            st.project_wake_plan(950_000).next_global_wake_at_ms,
+            Some(901_000)
+        );
 
         // Overdue heartbeat blocked by failure backoff at t=950_000 waits for backoff (950_000 + 120_000).
         st.record_failed_direct("r1", "A", 950_000, None);
@@ -1583,7 +2022,9 @@ mod tests {
         assert_eq!(plan_backoff.next_global_wake_at_ms, Some(1_070_000));
 
         // Deferred 5s retry floor after invalid frame participates in WakeupPlan.
-        let claim = st.claim_attempt("r1", "A", 1_080_000, 60_000).unwrap();
+        let claim = st
+            .claim_attempt("r1", "A", 1_080_000, 60_000, false, None)
+            .unwrap();
         st.complete_claim_deferred(claim.attempt_id, 1_080_000, 5_000)
             .unwrap();
         let plan_retry = st.project_wake_plan(1_080_000);
@@ -1591,6 +2032,19 @@ mod tests {
         // Overdue deferred retry at t=1_090_000 stays scheduled (never silently dropped).
         let plan_overdue_retry = st.project_wake_plan(1_090_000);
         assert_eq!(plan_overdue_retry.next_global_wake_at_ms, Some(1_085_000));
+
+        // Finding #5: Resolving the due retry via complete_claim_unchanged clears
+        // retry_after_by_target_ms AND advances the overdue heartbeat anchor so
+        // there is no 1.5s spin-loop!
+        let claim_due = st
+            .claim_attempt("r1", "A", 1_090_000, 60_000, false, None)
+            .unwrap();
+        st.complete_claim_unchanged(claim_due.attempt_id, 1_090_000)
+            .unwrap();
+        assert_eq!(
+            st.project_wake_plan(1_091_000).next_global_wake_at_ms,
+            Some(1_090_000 + 900_000)
+        );
     }
 
     #[test]
@@ -1603,7 +2057,18 @@ mod tests {
                 ..sample_rule("layout:board-1", "board-1", &["A"], 60)
             })
             .unwrap();
-        st.update_board_metadata("board-1", vec!["com.dexcom.g7".to_owned()]);
+        // Claiming a layout before its board exists fails closed!
+        assert!(matches!(
+            st.claim_attempt("layout:board-1", "A", 50, 60_000, false, None),
+            Err(MirrorError::StaleClaim(_))
+        ));
+
+        st.save_board(
+            "board-1",
+            sample_board_json("board-1", &["com.dexcom.g7"]),
+            None,
+        )
+        .unwrap();
         // Layout package is indexed in package_eligibility_at_ms!
         assert!(st
             .project_wake_plan(100)
@@ -1611,10 +2076,12 @@ mod tests {
             .contains_key("com.dexcom.g7"));
 
         let claim = st
-            .claim_attempt("layout:board-1", "A", 1_000, 60_000)
+            .claim_attempt("layout:board-1", "A", 1_000, 60_000, false, None)
             .unwrap();
+        assert!(claim.board_json.is_some());
         // Board edit invalidates active claim!
-        st.update_board_metadata("board-1", vec![]);
+        st.save_board("board-1", sample_board_json("board-1", &[]), Some(1))
+            .unwrap();
         assert!(matches!(
             st.validate_claim(claim.attempt_id, 1_500),
             Err(MirrorError::StaleClaim(_))
@@ -1623,9 +2090,10 @@ mod tests {
 
         // Policy change invalidates active claim!
         let claim2 = st
-            .claim_attempt("layout:board-1", "A", 2_000, 60_000)
+            .claim_attempt("layout:board-1", "A", 2_000, 60_000, false, None)
             .unwrap();
-        st.set_policy(true, true, MirrorPrivacy::Icon);
+        st.set_policy(true, true, MirrorPrivacy::Icon, Some(1))
+            .unwrap();
         assert!(matches!(
             st.validate_claim(claim2.attempt_id, 2_500),
             Err(MirrorError::StaleClaim(_))
@@ -1634,7 +2102,7 @@ mod tests {
 
         // Delete & recreate with same ID NEVER reuses previous revision!
         let claim3 = st
-            .claim_attempt("layout:board-1", "A", 3_000, 60_000)
+            .claim_attempt("layout:board-1", "A", 3_000, 60_000, false, None)
             .unwrap();
         st.remove_rule("layout:board-1");
         let recreated = st
@@ -1654,7 +2122,9 @@ mod tests {
         st.upsert_rule(sample_rule("n1", "com.dexcom.g7", &["A"], 60))
             .unwrap();
         st.record_package_event("com.dexcom.g7");
-        let c_upload = st.claim_attempt("n1", "A", 10_000, 60_000).unwrap();
+        let c_upload = st
+            .claim_attempt("n1", "A", 10_000, 60_000, false, None)
+            .unwrap();
         // Fresh event arrives mid-upload!
         st.record_package_event("com.dexcom.g7");
         st.complete_claim_sent(c_upload.attempt_id, 11_000, Some("sig1".into()), true)
@@ -1664,20 +2134,203 @@ mod tests {
     }
 
     #[test]
+    fn finding1_stale_edit_cannot_reverse_privacy_or_resurrect_deleted_rule() {
+        let mut st = MirrorState::default();
+        let mut base = sample_rule("r1", "com.dexcom.g7", &["A", "B"], 60);
+        base.privacy_filter = MirrorPrivacy::Full;
+        let created = st.create_rule(base.clone()).unwrap();
+
+        // Concurrent second create with same ID must conflict!
+        assert!(matches!(
+            st.create_rule(base.clone()),
+            Err(MirrorError::Conflict(_))
+        ));
+
+        // Two editors copy rule at rev1; editor 1 restricts to Icon & removes B.
+        let mut editor1 = base.clone();
+        editor1.base_revision = Some(created.revision);
+        editor1.privacy_filter = MirrorPrivacy::Icon;
+        editor1.target_device_keys = vec!["A".to_owned()];
+        let restricted = st.upsert_rule(editor1).unwrap();
+        assert_eq!(restricted.privacy_filter, MirrorPrivacy::Icon);
+
+        // Editor 2 submits stale Full copy with old base_revision -> MUST conflict!
+        let mut editor2 = base.clone();
+        editor2.base_revision = Some(created.revision);
+        editor2.privacy_filter = MirrorPrivacy::Full;
+        assert!(matches!(
+            st.upsert_rule(editor2.clone()),
+            Err(MirrorError::Conflict(_))
+        ));
+        assert_eq!(st.rules["r1"].privacy_filter, MirrorPrivacy::Icon);
+        assert_eq!(st.rules["r1"].target_device_keys, vec!["A".to_owned()]);
+
+        // Delete rule -> stale update MUST conflict and NOT resurrect it!
+        st.remove_rule("r1");
+        let mut stale_after_delete = base.clone();
+        stale_after_delete.base_revision = Some(restricted.revision);
+        assert!(matches!(
+            st.upsert_rule(stale_after_delete),
+            Err(MirrorError::Conflict(_))
+        ));
+        assert!(!st.rules.contains_key("r1"));
+
+        // Policy & board optimistic concurrency conflicts too!
+        let p2 = st
+            .set_policy(true, true, MirrorPrivacy::Icon, Some(1))
+            .unwrap();
+        assert_eq!(p2.policy_generation, 2);
+        assert!(matches!(
+            st.set_policy(true, true, MirrorPrivacy::Full, Some(1)),
+            Err(MirrorError::Conflict(_))
+        ));
+        assert_eq!(st.policy.privacy_filter, MirrorPrivacy::Icon);
+
+        let b1 = st
+            .save_board("b1", sample_board_json("b1", &["a"]), Some(0))
+            .unwrap();
+        assert_eq!(b1.generation, 1);
+        assert!(matches!(
+            st.save_board("b1", sample_board_json("b1", &["b"]), Some(0)),
+            Err(MirrorError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn finding3_mixed_layout_retains_newer_package_event_in_all_orders() {
+        // Case 1: A=2/B=0 -> claim -> B=1 (Astra exact probe!)
+        let mut s = MirrorState::default();
+        let mut r = sample_rule("r", "board", &["t"], 60);
+        r.kind = MirrorRuleKind::Layout;
+        s.upsert_rule(r).unwrap();
+        s.save_board("board", sample_board_json("board", &["a", "b"]), None)
+            .unwrap();
+        s.record_package_event("a");
+        s.record_package_event("a");
+        let c = s.claim_attempt("r", "t", 0, 60_000, false, None).unwrap();
+        s.record_package_event("b");
+        s.complete_claim_sent(c.attempt_id, 1, None, true).unwrap();
+        assert!(s.rules["r"].pending_targets.contains("t"));
+
+        // Case 2: Reverse order (B twice -> claim -> A once -> unchanged completion preserves pending!)
+        let c2 = s
+            .claim_attempt("r", "t", 60_001, 60_000, false, None)
+            .unwrap();
+        s.record_package_event("b");
+        s.complete_claim_unchanged(c2.attempt_id, 60_002).unwrap();
+        assert!(s.rules["r"].pending_targets.contains("t"));
+
+        let c3 = s
+            .claim_attempt("r", "t", 60_003, 60_000, false, None)
+            .unwrap();
+        s.record_package_event("a");
+        s.complete_claim_unchanged(c3.attempt_id, 60_004).unwrap();
+        assert!(s.rules["r"].pending_targets.contains("t"));
+
+        // Case 3: Unrelated package C does NOT falsely preserve pending!
+        let c4 = s
+            .claim_attempt("r", "t", 60_005, 60_000, false, None)
+            .unwrap();
+        s.record_package_event("unrelated.pkg");
+        s.complete_claim_unchanged(c4.attempt_id, 60_006).unwrap();
+        assert!(!s.rules["r"].pending_targets.contains("t"));
+    }
+
+    #[test]
+    fn finding4_and_5_claim_admission_boundaries_and_retry_and_heartbeat_lifecycle() {
+        let mut s = MirrorState::default();
+        let mut r = sample_rule("r", "a", &["t"], 60);
+        r.max_interval_seconds = Some(120);
+        s.upsert_rule(r).unwrap();
+
+        // 1) Deferred retry floor boundary: deferred at t=1 for 5_000ms -> eligible at 5_001.
+        s.record_package_event("a");
+        let c = s
+            .claim_attempt("r", "t", 0, 60_000, false, Some(0))
+            .unwrap();
+        s.complete_claim_deferred(c.attempt_id, 1, 5_000).unwrap();
+        // 1 ms before boundary (5_000) -> Deferred { eligible_at_ms: 5_001 }!
+        assert_eq!(
+            s.claim_attempt("r", "t", 5_000, 60_000, false, Some(0)),
+            Err(MirrorError::Deferred {
+                eligible_at_ms: 5_001,
+                reason: "target 't' ineligible until 5001 (now=5000)".to_owned(),
+            })
+        );
+        // Manual force bypasses deferral explicitly.
+        let forced = s.claim_attempt("r", "t", 2, 60_000, true, Some(0)).unwrap();
+        s.release_claim(forced.attempt_id);
+
+        // Exactly at boundary (5_001) -> admitted! Unchanged resolution clears retry_after!
+        let due = s
+            .claim_attempt("r", "t", 5_001, 60_000, false, Some(0))
+            .unwrap();
+        s.complete_claim_unchanged(due.attempt_id, 5_001).unwrap();
+        // No 1.5s retry spin-loop at t=6_000!
+        assert_eq!(s.project_wake_plan(6_000).next_global_wake_at_ms, None);
+
+        // 2) Send at t=1 (on fresh rule) with 60s min & 120s heartbeat:
+        let mut s2 = MirrorState::default();
+        let mut r2 = sample_rule("r", "a", &["t"], 60);
+        r2.max_interval_seconds = Some(120);
+        s2.upsert_rule(r2).unwrap();
+        let c_a = s2
+            .claim_attempt("r", "t", 0, 60_000, false, Some(0))
+            .unwrap();
+        s2.complete_claim_sent(c_a.attempt_id, 1, None, true)
+            .unwrap();
+
+        // Two engines both preselected at checkpoint 0: engine B tries to claim with expected_cp=0 -> StaleClaim!
+        assert!(matches!(
+            s2.claim_attempt("r", "t", 60_001, 60_000, false, Some(0)),
+            Err(MirrorError::StaleClaim(_))
+        ));
+        // Cooldown boundary: at t=60_000 (1ms before 60_001) -> Deferred!
+        assert!(matches!(
+            s2.claim_attempt("r", "t", 60_000, 60_000, false, Some(1)),
+            Err(MirrorError::Deferred {
+                eligible_at_ms: 60_001,
+                ..
+            })
+        ));
+        // Heartbeat stays scheduled at t=120_000 AND t=120_001 AND after an unrelated mutation!
+        assert_eq!(
+            s2.project_wake_plan(120_000).next_global_wake_at_ms,
+            Some(120_001)
+        );
+        assert_eq!(
+            s2.project_wake_plan(120_001).next_global_wake_at_ms,
+            Some(120_001)
+        );
+        s2.record_package_event("unrelated.app");
+        assert_eq!(
+            s2.project_wake_plan(120_001).next_global_wake_at_ms,
+            Some(120_001)
+        );
+    }
+
+    #[test]
     fn legacy_import_fails_closed_on_ambiguous_policy_and_runs_once() {
         // Syntactically valid empty {} policy is ambiguous -> must fail closed!
         let mut st = MirrorState::default();
+        let legacy_layouts = r#"[{"id":"default","name":"Dash","items":[{"id":"i1","kind":"notification","sourceId":"com.dexcom.g7"}]}]"#;
         st.import_legacy_once(
             Some(r#"[{"id":"n1","kind":"notification","sourceId":"com.dexcom.g7","targetDeviceKeys":["A"],"enabled":true}]"#),
             Some("{}"),
+            Some(legacy_layouts),
         );
         assert!(st.policy.fail_closed);
         assert!(!st.policy.notifications_enabled);
         assert!(!st.policy.widgets_enabled);
         assert_eq!(st.policy.privacy_filter, MirrorPrivacy::Icon);
         assert!(st.repair_status.is_some());
-        // Recoverable rule preserved, but WakeupPlan admits nothing while closed.
+        // Recoverable rule & board preserved, but WakeupPlan admits nothing while closed.
         assert!(st.rules.contains_key("n1"));
+        assert!(st.boards.contains_key("default"));
+        assert_eq!(
+            st.board_notification_packages.get("default"),
+            Some(&vec!["com.dexcom.g7".to_owned()])
+        );
         assert!(!st.project_wake_plan(1000).has_enabled_rules);
 
         // Delete rule and call import_legacy_once again -> NEVER resurrects legacy rule!
@@ -1685,6 +2338,7 @@ mod tests {
         st.import_legacy_once(
             Some(r#"[{"id":"n1","kind":"notification","sourceId":"com.dexcom.g7","targetDeviceKeys":["A"],"enabled":true}]"#),
             Some(r#"{"notificationsEnabled":true,"widgetsEnabled":true,"privacyFilter":"full"}"#),
+            Some(legacy_layouts),
         );
         assert!(!st.rules.contains_key("n1"));
     }

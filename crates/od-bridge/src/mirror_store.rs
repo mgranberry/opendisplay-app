@@ -40,10 +40,25 @@ pub enum MirrorOp {
         notifications_enabled: bool,
         widgets_enabled: bool,
         privacy_filter: MirrorPrivacy,
+        #[serde(default)]
+        expected_policy_generation: Option<u64>,
+    },
+    SaveBoard {
+        board_id: String,
+        board_json: serde_json::Value,
+        #[serde(default)]
+        expected_board_generation: Option<u64>,
+    },
+    RemoveBoard {
+        board_id: String,
+        #[serde(default)]
+        expected_board_generation: Option<u64>,
     },
     UpdateBoardMetadata {
         board_id: String,
         notification_packages: Vec<String>,
+        #[serde(default)]
+        expected_board_generation: Option<u64>,
     },
     RecordPackageEvent {
         package_name: String,
@@ -65,6 +80,10 @@ pub enum MirrorOp {
         target_key: String,
         #[serde(default)]
         claim_ttl_ms: Option<i64>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        expected_checkpoint_version: Option<u64>,
     },
     ValidateClaim {
         attempt_id: u64,
@@ -74,6 +93,9 @@ pub enum MirrorOp {
         #[serde(default)]
         content_key: Option<String>,
         used_full_refresh: bool,
+    },
+    CompleteClaimUnchanged {
+        attempt_id: u64,
     },
     CompleteClaimFailed {
         attempt_id: u64,
@@ -109,6 +131,10 @@ pub struct MirrorStoreResult {
     pub document: CommittedMirrorDocument,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<MirrorClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
 }
 
 struct StoreSlot {
@@ -203,6 +229,7 @@ pub fn mirror_store_init(
     path: &Path,
     legacy_rules_json: Option<&str>,
     legacy_policy_json: Option<&str>,
+    legacy_layouts_json: Option<&str>,
     now_ms: i64,
 ) -> Result<CommittedMirrorDocument, String> {
     let slot = slot_for_path(path);
@@ -217,7 +244,15 @@ pub fn mirror_store_init(
     match read_existing_file(path)? {
         Some(raw) => match MirrorState::from_committed_json(&raw) {
             Ok(doc) => {
-                let st = doc.state;
+                let mut st = doc.state;
+                if !st.layouts_migrated {
+                    let mut candidate = st.clone();
+                    if candidate.import_legacy_layouts_once(legacy_layouts_json) {
+                        let upgraded = candidate.to_committed_document(now_ms);
+                        write_document_atomic(path, &upgraded)?;
+                        st = candidate;
+                    }
+                }
                 let refreshed = st.to_committed_document(now_ms);
                 guard.committed = Some(st);
                 Ok(refreshed)
@@ -231,7 +266,7 @@ pub fn mirror_store_init(
         },
         None => {
             let mut st = MirrorState::default();
-            st.import_legacy_once(legacy_rules_json, legacy_policy_json);
+            st.import_legacy_once(legacy_rules_json, legacy_policy_json, legacy_layouts_json);
             let doc = st.to_committed_document(now_ms);
             write_document_atomic(path, &doc)?;
             guard.committed = Some(st);
@@ -277,6 +312,8 @@ pub fn mirror_store_mutate(
         return Ok(MirrorStoreResult {
             document: committed.to_committed_document(now_ms),
             claim: Some(claim),
+            deferred_until_ms: None,
+            rejection_reason: None,
         });
     }
 
@@ -295,17 +332,33 @@ pub fn mirror_store_mutate(
             notifications_enabled,
             widgets_enabled,
             privacy_filter,
-        } => {
-            candidate.set_policy(notifications_enabled, widgets_enabled, privacy_filter);
-            Ok(())
-        }
+            expected_policy_generation,
+        } => candidate
+            .set_policy(
+                notifications_enabled,
+                widgets_enabled,
+                privacy_filter,
+                expected_policy_generation,
+            )
+            .map(|_| ()),
+        MirrorOp::SaveBoard {
+            board_id,
+            board_json,
+            expected_board_generation,
+        } => candidate
+            .save_board(&board_id, board_json, expected_board_generation)
+            .map(|_| ()),
+        MirrorOp::RemoveBoard {
+            board_id,
+            expected_board_generation,
+        } => candidate.remove_board(&board_id, expected_board_generation),
         MirrorOp::UpdateBoardMetadata {
             board_id,
             notification_packages,
-        } => {
-            candidate.update_board_metadata(&board_id, notification_packages);
-            Ok(())
-        }
+            expected_board_generation,
+        } => candidate
+            .update_board_metadata(&board_id, notification_packages, expected_board_generation)
+            .map(|_| ()),
         MirrorOp::RecordPackageEvent { package_name } => {
             candidate.record_package_event(&package_name);
             Ok(())
@@ -327,22 +380,42 @@ pub fn mirror_store_mutate(
             rule_id,
             target_key,
             claim_ttl_ms,
-        } => candidate
-            .claim_attempt(
-                &rule_id,
-                &target_key,
-                now_ms,
-                claim_ttl_ms.unwrap_or(DEFAULT_CLAIM_TTL_MS),
-            )
-            .map(|c| {
+            force,
+            expected_checkpoint_version,
+        } => match candidate.claim_attempt(
+            &rule_id,
+            &target_key,
+            now_ms,
+            claim_ttl_ms.unwrap_or(DEFAULT_CLAIM_TTL_MS),
+            force,
+            expected_checkpoint_version,
+        ) {
+            Ok(c) => {
                 out_claim = Some(c);
-            }),
+                Ok(())
+            }
+            Err(MirrorError::Deferred {
+                eligible_at_ms,
+                reason,
+            }) => {
+                return Ok(MirrorStoreResult {
+                    document: committed.to_committed_document(now_ms),
+                    claim: None,
+                    deferred_until_ms: Some(eligible_at_ms),
+                    rejection_reason: Some(reason),
+                });
+            }
+            Err(e) => Err(e),
+        },
         MirrorOp::ValidateClaim { .. } => unreachable!(),
         MirrorOp::CompleteClaimSent {
             attempt_id,
             content_key,
             used_full_refresh,
         } => candidate.complete_claim_sent(attempt_id, now_ms, content_key, used_full_refresh),
+        MirrorOp::CompleteClaimUnchanged { attempt_id } => {
+            candidate.complete_claim_unchanged(attempt_id, now_ms)
+        }
         MirrorOp::CompleteClaimFailed { attempt_id } => {
             candidate.complete_claim_failed(attempt_id, now_ms)
         }
@@ -393,6 +466,8 @@ pub fn mirror_store_mutate(
     Ok(MirrorStoreResult {
         document: doc,
         claim: out_claim,
+        deferred_until_ms: None,
+        rejection_reason: None,
     })
 }
 
@@ -431,10 +506,10 @@ mod tests {
         let p1 = path.clone();
         let p2 = path.clone();
         let t1 = std::thread::spawn(move || {
-            mirror_store_init(&p1, Some(legacy_rules), Some(legacy_policy), 10_000)
+            mirror_store_init(&p1, Some(legacy_rules), Some(legacy_policy), None, 10_000)
         });
         let t2 = std::thread::spawn(move || {
-            mirror_store_init(&p2, Some(legacy_rules), Some(legacy_policy), 10_000)
+            mirror_store_init(&p2, Some(legacy_rules), Some(legacy_policy), None, 10_000)
         });
         let d1 = t1.join().unwrap().unwrap();
         let d2 = t2.join().unwrap().unwrap();
@@ -459,7 +534,8 @@ mod tests {
         reset_in_memory_slot(&path);
 
         let restarted =
-            mirror_store_init(&path, Some(legacy_rules), Some(legacy_policy), 30_000).unwrap();
+            mirror_store_init(&path, Some(legacy_rules), Some(legacy_policy), None, 30_000)
+                .unwrap();
         assert!(restarted.state.rules.is_empty());
         assert!(!restarted.wake_plan.has_enabled_rules);
         assert!(restarted.state.legacy_migrated);
@@ -473,7 +549,7 @@ mod tests {
         let future_json = r#"{"schemaVersion":99,"stateGeneration":5,"wakePlan":{},"state":{}}"#;
         std::fs::write(&path, future_json).unwrap();
 
-        let err = mirror_store_init(&path, None, None, 1_000).unwrap_err();
+        let err = mirror_store_init(&path, None, None, None, 1_000).unwrap_err();
         assert!(err.contains("unsupported mirror schema version 99"));
         // File on disk must be untouched!
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future_json);
@@ -486,7 +562,7 @@ mod tests {
     #[test]
     fn write_failure_preserves_previous_committed_memory_snapshot() {
         let path = temp_store_path("write_fail");
-        let init_doc = mirror_store_init(&path, None, None, 1_000).unwrap();
+        let init_doc = mirror_store_init(&path, None, None, None, 1_000).unwrap();
         assert_eq!(init_doc.state_generation, 1);
 
         // Make parent directory read-only so writing the temp file fails!
@@ -504,6 +580,7 @@ mod tests {
                     notifications_enabled: false,
                     widgets_enabled: false,
                     privacy_filter: MirrorPrivacy::Icon,
+                    expected_policy_generation: None,
                 },
                 2_000,
             );
@@ -530,14 +607,14 @@ mod tests {
             ro.set_mode(0o555);
             std::fs::set_permissions(&fresh_dir, ro).unwrap();
             let legacy_rules = r#"[{"id":"n1","kind":"notification","sourceId":"com.dexcom.g7","targetDeviceKeys":["A"],"enabled":true}]"#;
-            assert!(mirror_store_init(&fresh_path, Some(legacy_rules), None, 1_000).is_err());
+            assert!(mirror_store_init(&fresh_path, Some(legacy_rules), None, None, 1_000).is_err());
             assert!(!fresh_path.exists());
             let mut rw2 = std::fs::metadata(&fresh_dir).unwrap().permissions();
             rw2.set_mode(0o755);
             std::fs::set_permissions(&fresh_dir, rw2).unwrap();
             reset_in_memory_slot(&fresh_path);
             let recovered =
-                mirror_store_init(&fresh_path, Some(legacy_rules), None, 2_000).unwrap();
+                mirror_store_init(&fresh_path, Some(legacy_rules), None, None, 2_000).unwrap();
             assert!(recovered.state.rules.contains_key("n1"));
             assert!(recovered.state.legacy_migrated);
             let _ = std::fs::remove_dir_all(&fresh_dir);
@@ -549,7 +626,7 @@ mod tests {
     #[test]
     fn concurrent_disable_vs_checkpoint_and_wake_plan_header_order() {
         let path = temp_store_path("concurrent_disable");
-        mirror_store_init(&path, None, None, 1_000).unwrap();
+        mirror_store_init(&path, None, None, None, 1_000).unwrap();
         let res = mirror_store_mutate(
             &path,
             MirrorOp::UpsertRule {
@@ -584,6 +661,8 @@ mod tests {
                 rule_id: "x".to_owned(),
                 target_key: "A".to_owned(),
                 claim_ttl_ms: Some(60_000),
+                force: false,
+                expected_checkpoint_version: Some(0),
             },
             3_000,
         )
@@ -633,6 +712,108 @@ mod tests {
         let wake_pos = disk.find("\"wakePlan\"").unwrap();
         let state_pos = disk.find("\"state\"").unwrap();
         assert!(wake_pos < state_pos);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn deferred_claim_returns_typed_deadline_and_persists_across_restart() {
+        let path = temp_store_path("deferred_restart");
+        let legacy_layouts = r#"[{"id":"b1","name":"Dash","items":[{"id":"i1","kind":"notification","sourceId":"com.dexcom.g7"}]}]"#;
+        let init = mirror_store_init(&path, None, None, Some(legacy_layouts), 1_000).unwrap();
+        assert!(init.state.boards.contains_key("b1"));
+
+        mirror_store_mutate(
+            &path,
+            MirrorOp::UpsertRule {
+                rule: MirrorRuleUpsert {
+                    id: "r1".to_owned(),
+                    kind: MirrorRuleKind::Notification,
+                    source_id: "com.dexcom.g7".to_owned(),
+                    label: "Dex".to_owned(),
+                    target_device_keys: vec!["A".to_owned()],
+                    enabled: true,
+                    min_interval_seconds: 60,
+                    max_interval_seconds: Some(120),
+                    watch_region: None,
+                    privacy_filter: MirrorPrivacy::Full,
+                    auto_contrast: false,
+                    algorithm: "floyd_steinberg".to_owned(),
+                    refresh_mode: "fast".to_owned(),
+                    full_refresh_every: 5,
+                    only_on_update: true,
+                    base_revision: None,
+                },
+            },
+            1_000,
+        )
+        .unwrap();
+
+        let c1 = mirror_store_mutate(
+            &path,
+            MirrorOp::ClaimAttempt {
+                rule_id: "r1".to_owned(),
+                target_key: "A".to_owned(),
+                claim_ttl_ms: Some(60_000),
+                force: false,
+                expected_checkpoint_version: Some(0),
+            },
+            1_000,
+        )
+        .unwrap();
+        mirror_store_mutate(
+            &path,
+            MirrorOp::CompleteClaimDeferred {
+                attempt_id: c1.claim.unwrap().attempt_id,
+                retry_delay_ms: 5_000,
+            },
+            1_000,
+        )
+        .unwrap();
+
+        // Simulate full restart -> deferral & next deadline survive and block early claim!
+        reset_in_memory_slot(&path);
+        let booted = mirror_store_init(&path, None, None, None, 2_000).unwrap();
+        assert_eq!(booted.wake_plan.next_global_wake_at_ms, Some(6_000));
+        let early = mirror_store_mutate(
+            &path,
+            MirrorOp::ClaimAttempt {
+                rule_id: "r1".to_owned(),
+                target_key: "A".to_owned(),
+                claim_ttl_ms: Some(60_000),
+                force: false,
+                expected_checkpoint_version: Some(0),
+            },
+            5_999,
+        )
+        .unwrap();
+        assert!(early.claim.is_none());
+        assert_eq!(early.deferred_until_ms, Some(6_000));
+
+        // At 6_000 claim succeeds, unchanged resolution clears retry_after across restart!
+        let ok = mirror_store_mutate(
+            &path,
+            MirrorOp::ClaimAttempt {
+                rule_id: "r1".to_owned(),
+                target_key: "A".to_owned(),
+                claim_ttl_ms: Some(60_000),
+                force: false,
+                expected_checkpoint_version: Some(0),
+            },
+            6_000,
+        )
+        .unwrap();
+        mirror_store_mutate(
+            &path,
+            MirrorOp::CompleteClaimUnchanged {
+                attempt_id: ok.claim.unwrap().attempt_id,
+            },
+            6_000,
+        )
+        .unwrap();
+        reset_in_memory_slot(&path);
+        let after = mirror_store_init(&path, None, None, None, 7_000).unwrap();
+        assert_eq!(after.wake_plan.next_global_wake_at_ms, None);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

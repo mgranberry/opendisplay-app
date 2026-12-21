@@ -698,12 +698,14 @@ pub fn mirror_store_init(
     store_path: String,
     legacy_rules_json: Option<String>,
     legacy_policy_json: Option<String>,
+    legacy_layouts_json: Option<String>,
     now_ms: i64,
 ) -> Result<String, String> {
     let doc = crate::mirror_store::mirror_store_init(
         std::path::Path::new(&store_path),
         legacy_rules_json.as_deref(),
         legacy_policy_json.as_deref(),
+        legacy_layouts_json.as_deref(),
         now_ms,
     )?;
     serde_json::to_string(&doc).map_err(|e| e.to_string())

@@ -1024,6 +1024,7 @@ fn wire__crate__api__mirror_store_init_impl(
             let api_store_path = <String>::sse_decode(&mut deserializer);
             let api_legacy_rules_json = <Option<String>>::sse_decode(&mut deserializer);
             let api_legacy_policy_json = <Option<String>>::sse_decode(&mut deserializer);
+            let api_legacy_layouts_json = <Option<String>>::sse_decode(&mut deserializer);
             let api_now_ms = <i64>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
@@ -1032,6 +1033,7 @@ fn wire__crate__api__mirror_store_init_impl(
                         api_store_path,
                         api_legacy_rules_json,
                         api_legacy_policy_json,
+                        api_legacy_layouts_json,
                         api_now_ms,
                     )?;
                     std::result::Result::Ok(output_ok)

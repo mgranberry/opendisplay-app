@@ -159,9 +159,8 @@ class MirrorDispatcher {
       );
     }
 
-    final capturedNotifs = notificationsEnabled
-        ? await getCapturedNotifications()
-        : const <CapturedNotification>[];
+    // Track the soonest typed deferral deadline reported by Rust claim admission.
+    int? deferredWakeAtMs;
 
     Future<void> runDevice(String targetKey, List<MirrorRule> rulesForDevice) async {
       if (shouldContinue != null && !shouldContinue()) return;
@@ -180,8 +179,23 @@ class MirrorDispatcher {
         if (ble.isUploadingDevice(targetKey)) break;
         int? capturedRevision;
         MirrorAttemptClaim? activeClaim;
+        Future<void> resolveNoSend(
+          String ruleId,
+          MirrorAttemptClaim? claim,
+        ) async {
+          if (claim != null) {
+            await ruleStore.completeClaimUnchanged(claim.attemptId);
+          } else {
+            await ruleStore.clearPending(
+              ruleId,
+              targetKey,
+              expectedRevision: capturedRevision,
+            );
+          }
+        }
+
         try {
-          // Check latest persisted rule state right before rendering/sending.
+          // Check latest persisted rule state right before claiming/rendering.
           final liveRule = ruleStore.ruleForId(rule.id);
           final policyAtStart = await _loadLivePolicy();
           if (liveRule == null ||
@@ -203,12 +217,38 @@ class MirrorDispatcher {
             continue;
           }
           if (ruleStore.usesRustEngine) {
-            activeClaim = await ruleStore.claimAttempt(liveRule.id, targetKey);
-            if (activeClaim == null) {
+            // Acquire the atomic claim BEFORE capturing notifications or layout
+            // inputs so the claim's source_seq and board_json are never newer
+            // than the rendered pixels (`OD-145` #2/#4).
+            final outcome = await ruleStore.claimAttempt(
+              liveRule.id,
+              targetKey,
+              force: force,
+              expectedCheckpointVersion:
+                  liveRule.checkpointVersionByTarget[targetKey] ?? 0,
+            );
+            if (outcome.claim == null) {
+              if (outcome.deferredUntilMs != null) {
+                final d = outcome.deferredUntilMs!;
+                if (deferredWakeAtMs == null || d < deferredWakeAtMs!) {
+                  deferredWakeAtMs = d;
+                }
+              }
               skipped++;
               continue;
             }
+            activeClaim = outcome.claim;
           }
+
+          // Snapshot live notifications AFTER claim admission so any event
+          // recorded before the claim is visible here, and any event recorded
+          // after the claim bumps source_seq and survives completion.
+          final capturedNotifs =
+              (liveRule.kind == MirrorRuleKind.notification ||
+                      liveRule.kind == MirrorRuleKind.layout) &&
+                  policyAtStart.notificationsEnabled
+              ? await getCapturedNotifications()
+              : const <CapturedNotification>[];
 
           final cfg = ble.cachedConfigFor(targetKey);
           final width = (cfg != null && cfg.panelWidth > 0)
@@ -241,11 +281,9 @@ class MirrorDispatcher {
             );
             if (match == null) {
               skipped++;
-              await ruleStore.clearPending(
-                liveRule.id,
-                targetKey,
-                expectedRevision: capturedRevision,
-              );
+              final c = activeClaim;
+              activeClaim = null;
+              await resolveNoSend(liveRule.id, c);
               continue;
             }
             // Never fall back to a mismatched picture-only card when a custom
@@ -295,11 +333,9 @@ class MirrorDispatcher {
             final appWidgetId = int.tryParse(liveRule.sourceId);
             if (appWidgetId == null) {
               skipped++;
-              await ruleStore.clearPending(
-                liveRule.id,
-                targetKey,
-                expectedRevision: capturedRevision,
-              );
+              final c = activeClaim;
+              activeClaim = null;
+              await resolveNoSend(liveRule.id, c);
               continue;
             }
             png = await captureWidgetSnapshot(
@@ -311,15 +347,19 @@ class MirrorDispatcher {
             );
           } else if (liveRule.kind == MirrorRuleKind.layout &&
               policyAtStart.widgetsEnabled) {
-            final board = layoutStore.boardForId(liveRule.sourceId);
+            // Render strictly from the immutable board snapshot bound to the
+            // active Rust claim (never a stale cached board from layoutStore).
+            final board = activeClaim != null
+                ? (activeClaim.boardJson != null
+                      ? WidgetLayoutBoard.fromJson(activeClaim.boardJson!)
+                      : null)
+                : layoutStore.boardForId(liveRule.sourceId);
             if (board == null || board.items.isEmpty) {
               // Never fall back to another board if the configured one is missing.
               skipped++;
-              await ruleStore.clearPending(
-                liveRule.id,
-                targetKey,
-                expectedRevision: capturedRevision,
-              );
+              final c = activeClaim;
+              activeClaim = null;
+              await resolveNoSend(liveRule.id, c);
               continue;
             }
             final itemPngs = <String, Uint8List>{};
@@ -374,11 +414,9 @@ class MirrorDispatcher {
             }
             if (itemPngs.isEmpty) {
               skipped++;
-              await ruleStore.clearPending(
-                liveRule.id,
-                targetKey,
-                expectedRevision: capturedRevision,
-              );
+              final c = activeClaim;
+              activeClaim = null;
+              await resolveNoSend(liveRule.id, c);
               continue;
             }
             png = await composeLayoutPng(
@@ -391,11 +429,9 @@ class MirrorDispatcher {
 
           if (png == null || png.isEmpty) {
             skipped++;
-            await ruleStore.clearPending(
-              liveRule.id,
-              targetKey,
-              expectedRevision: capturedRevision,
-            );
+            final c = activeClaim;
+            activeClaim = null;
+            await resolveNoSend(liveRule.id, c);
             continue;
           }
 
@@ -441,16 +477,9 @@ class MirrorDispatcher {
             debugPrint(
               '[mirror] rule=${liveRule.id} target=$targetKey skipped: unchanged',
             );
-            await ruleStore.clearPending(
-              liveRule.id,
-              targetKey,
-              expectedRevision: capturedRevision,
-              expectedSourceSeq: activeClaim?.sourceSeq,
-            );
-            if (activeClaim != null) {
-              await ruleStore.releaseClaim(activeClaim.attemptId);
-              activeClaim = null;
-            }
+            final c = activeClaim;
+            activeClaim = null;
+            await resolveNoSend(liveRule.id, c);
             skipped++;
             continue;
           }
@@ -634,9 +663,15 @@ class MirrorDispatcher {
       ]);
     }
 
-    var nextDelay = _computeSoonestCooldownDelay(
-      DateTime.now().millisecondsSinceEpoch,
-    );
+    final finishMs = DateTime.now().millisecondsSinceEpoch;
+    var nextDelay = _computeSoonestCooldownDelay(finishMs);
+    if (deferredWakeAtMs != null) {
+      final rem = deferredWakeAtMs! - finishMs;
+      final d = rem > 0 ? rem : 1000;
+      if (nextDelay == null || d < nextDelay) {
+        nextDelay = d;
+      }
+    }
     if (invalidFrameDeferred && (nextDelay == null || nextDelay > 5000)) {
       nextDelay = 5000;
     }

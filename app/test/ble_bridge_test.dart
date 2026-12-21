@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
+import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
 import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
@@ -682,10 +683,12 @@ void main() {
           ),
         );
         await s2.load();
-        final claim = await s2.claimAttempt(
+        final claimOutcome = await s2.claimAttempt(
           MirrorRule.notificationId('com.dexcom.g7'),
           'A',
+          expectedCheckpointVersion: 0,
         );
+        final claim = claimOutcome.claim;
         expect(claim, isNotNull);
         expect(await s2.validateClaim(claim!.attemptId), isTrue);
 
@@ -706,10 +709,12 @@ void main() {
 
         // Fresh claim succeeds, advances checkpoint, and persists single versioned document.
         nowMs = 2000;
-        final c2 = await s2.claimAttempt(
+        final c2Outcome = await s2.claimAttempt(
           MirrorRule.notificationId('com.dexcom.g7'),
           'A',
+          expectedCheckpointVersion: 0,
         );
+        final c2 = c2Outcome.claim;
         expect(c2, isNotNull);
         expect(
           await s2.completeClaimSent(
@@ -719,6 +724,100 @@ void main() {
           ),
           isTrue,
         );
+
+        // Finding #4: Second engine preselected at checkpoint 0 cannot claim
+        // after s2 advanced checkpoint to 1, and inside 60s cooldown receives
+        // typed deferredUntilMs = 62_000!
+        final staleCp = await s1.claimAttempt(
+          MirrorRule.notificationId('com.dexcom.g7'),
+          'A',
+          expectedCheckpointVersion: 0,
+        );
+        expect(staleCp.claim, isNull);
+        final cooling = await s1.claimAttempt(
+          MirrorRule.notificationId('com.dexcom.g7'),
+          'A',
+          expectedCheckpointVersion: 1,
+        );
+        expect(cooling.claim, isNull);
+        expect(cooling.deferredUntilMs, 62000);
+
+        // Finding #1: Stale editor cannot weaken rule privacy from icon -> full!
+        await s1.load();
+        final ruleAtRev1 = s1.ruleForNotification('com.dexcom.g7')!;
+        await s1.upsert(
+          ruleAtRev1.copyWith(privacyFilter: MirrorPrivacyFilter.icon),
+        );
+        await expectLater(
+          s2.upsert(
+            ruleAtRev1.copyWith(privacyFilter: MirrorPrivacyFilter.full),
+          ),
+          throwsA(anything),
+        );
+        await s1.load();
+        expect(
+          s1.ruleForNotification('com.dexcom.g7')!.privacyFilter,
+          MirrorPrivacyFilter.icon,
+        );
+
+        // Finding #2: Atomic board storage binds immutable boardJson to layout
+        // claims and invalidates claims when Studio edits a tile mid-render!
+        final layoutStore1 = WidgetLayoutStore(mirrorRuleStore: s1);
+        final layoutStore2 = WidgetLayoutStore(mirrorRuleStore: s2);
+        await layoutStore1.saveBoard(
+          WidgetLayoutBoard(
+            id: 'default',
+            name: 'Dash',
+            items: const [
+              WidgetLayoutItem(
+                id: 'n-dex',
+                kind: LayoutItemKind.notification,
+                sourceId: 'com.dexcom.g7',
+                label: 'Dex',
+                x: 0,
+                y: 0,
+                w: 0.5,
+                h: 0.5,
+                privacyFilter: MirrorPrivacyFilter.full,
+              ),
+            ],
+          ),
+        );
+        await layoutStore2.load();
+        expect(layoutStore2.defaultBoard.items.length, 1);
+
+        await s1.upsert(
+          MirrorRule(
+            id: MirrorRule.layoutId('default'),
+            kind: MirrorRuleKind.layout,
+            sourceId: 'default',
+            label: 'Dash',
+            targetDeviceKeys: const ['A'],
+            minIntervalSeconds: 60,
+          ),
+        );
+        // Studio removes sensitive tile BEFORE s2 claims -> s2 claim binds v2 (empty items)!
+        await layoutStore1.saveBoard(
+          WidgetLayoutBoard(id: 'default', name: 'Dash', items: const []),
+        );
+        final layoutClaim = await s2.claimAttempt(
+          MirrorRule.layoutId('default'),
+          'A',
+        );
+        expect(layoutClaim.claim, isNotNull);
+        final boundBoard = WidgetLayoutBoard.fromJson(
+          layoutClaim.claim!.boardJson!,
+        );
+        expect(boundBoard.items, isEmpty);
+        // If Studio edits again during render, validateClaim rejects!
+        await layoutStore1.saveBoard(
+          WidgetLayoutBoard(id: 'default', name: 'Dash Renamed', items: const []),
+        );
+        expect(await s2.validateClaim(layoutClaim.claim!.attemptId), isFalse);
+        await s2.releaseClaim(layoutClaim.claim!.attemptId);
+        layoutStore1.dispose();
+        layoutStore2.dispose();
+
         final diskFile = File(storePath);
         expect(await diskFile.exists(), isTrue);
         final diskText = await diskFile.readAsString();
@@ -752,4 +851,90 @@ void main() {
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
         : false,
   );
+
+  test(
+    'OD-145 Finding #6: Android bootstrap channel error fails closed without legacy writes and recovers on retry',
+    () async {
+      await ensureRustLibInitialized(
+        externalLibrary: ExternalLibrary.open(libPath!),
+      );
+      final tmpDir = await Directory.systemTemp.createTemp('od145_boot_');
+      final storePath = '${tmpDir.path}/mirror_state_v1.json';
+      try {
+        final fakePersistence = _FaultyBootstrapPersistence(storePath);
+        final store = MirrorRuleStore(persistence: fakePersistence);
+
+        // 1) Injected bootstrap error -> fails closed, zero legacy writes, no migration file!
+        await store.load();
+        expect(store.isFailedClosed, isTrue);
+        expect(store.usesRustEngine, isFalse);
+        final policyWhileFailed = await store.loadPolicy();
+        expect(policyWhileFailed.notificationsEnabled, isFalse);
+        expect(policyWhileFailed.widgetsEnabled, isFalse);
+        expect(policyWhileFailed.privacyFilter, MirrorPrivacyFilter.icon);
+        await store.savePolicy(
+          const MirrorPolicy(
+            notificationsEnabled: true,
+            widgetsEnabled: true,
+            privacyFilter: MirrorPrivacyFilter.full,
+          ),
+        );
+        expect(fakePersistence.legacySaveJsonCalls, 0);
+        expect(fakePersistence.legacySavePolicyCalls, 0);
+        expect(await File(storePath).exists(), isFalse);
+
+        // 2) Channel recovers -> retry load() migrates legacy policy/rules once!
+        fakePersistence.failBootstrap = false;
+        await store.load();
+        expect(store.isFailedClosed, isFalse);
+        expect(store.usesRustEngine, isTrue);
+        expect(store.currentPolicy.privacyFilter, MirrorPrivacyFilter.sender);
+        expect(store.rules.length, 1);
+        expect(await File(storePath).exists(), isTrue);
+
+        store.dispose();
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+}
+
+class _FaultyBootstrapPersistence extends MirrorRulePersistence {
+  _FaultyBootstrapPersistence(this.storePath);
+
+  final String storePath;
+  bool failBootstrap = true;
+  int legacySaveJsonCalls = 0;
+  int legacySavePolicyCalls = 0;
+
+  @override
+  Future<MirrorBootstrapResult> loadBootstrap() async {
+    if (failBootstrap) {
+      return const MirrorBootstrapResult.error('PlatformException(io_error)');
+    }
+    return MirrorBootstrapResult.ready(
+      storePath: storePath,
+      legacyRulesJson:
+          '[{"id":"notif:com.dexcom.g7","kind":"notification","sourceId":"com.dexcom.g7","label":"Dex","targetDeviceKeys":["A"],"enabled":true,"minIntervalSeconds":60}]',
+      legacyPolicyJson:
+          '{"notificationsEnabled":true,"widgetsEnabled":false,"privacyFilter":"sender"}',
+    );
+  }
+
+  @override
+  Future<String?> loadJson() async => null;
+
+  @override
+  Future<void> saveJson(String json) async {
+    legacySaveJsonCalls++;
+  }
+
+  @override
+  Future<void> savePolicyJson(String json) async {
+    legacySavePolicyCalls++;
+  }
 }

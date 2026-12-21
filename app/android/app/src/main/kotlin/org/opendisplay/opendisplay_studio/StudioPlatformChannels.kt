@@ -101,6 +101,14 @@ interface StudioDeviceStoreBackend {
     fun triggerBackgroundMirrorNow(): Boolean
     fun getBackgroundMirrorStatus(): Map<String, Any?>
     fun getMirrorStatePath(): String? = null
+    fun loadMirrorBootstrap(): Map<String, Any?>? = getMirrorStatePath()?.let { path ->
+        mapOf(
+            "storePath" to path,
+            "legacyRulesJson" to loadMirrorRules(),
+            "legacyPolicyJson" to loadMirrorPolicy(),
+            "legacyLayoutsJson" to loadWidgetLayouts(),
+        )
+    }
     fun reconcileMirrorSchedule(stateGeneration: Long?): Boolean = false
 }
 
@@ -260,6 +268,13 @@ class StudioChannelRegistration(
             }
             "getBackgroundMirrorStatus" -> result.success(deviceStore.getBackgroundMirrorStatus())
             "getMirrorStatePath" -> result.success(deviceStore.getMirrorStatePath())
+            "loadMirrorBootstrap" -> {
+                try {
+                    result.success(deviceStore.loadMirrorBootstrap())
+                } catch (err: Exception) {
+                    result.error("bootstrap_failed", err.message, null)
+                }
+            }
             "reconcileMirrorSchedule" -> {
                 val gen = (call.argument<Number>("stateGeneration"))?.toLong()
                 result.success(deviceStore.reconcileMirrorSchedule(gen))

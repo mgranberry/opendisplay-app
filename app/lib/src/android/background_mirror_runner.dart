@@ -30,14 +30,14 @@ Future<void> runBackgroundMirror() async {
     await ensureRustLibInitialized();
 
     final ruleStore = MirrorRuleStore();
-    final layoutStore = WidgetLayoutStore();
+    final layoutStore = WidgetLayoutStore(mirrorRuleStore: ruleStore);
     final notifDriver = MethodChannelNotificationMirrorDriver();
     final widgetDriver = MethodChannelWidgetMirrorDriver();
     final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
 
     try {
+      await ruleStore.load();
       await Future.wait([
-        ruleStore.load(),
         layoutStore.load(),
         ble.loadRememberedDevices(),
       ]);

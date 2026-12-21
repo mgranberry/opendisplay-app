@@ -350,6 +350,8 @@ class MirrorRule {
     Map<String, int> lastFailedByTargetMs = const {},
     Map<String, int> failureCountByTarget = const {},
     Set<String> pendingTargets = const {},
+    Map<String, int> retryAfterByTargetMs = const {},
+    Map<String, int> checkpointVersionByTarget = const {},
     this.revision = 0,
   }) : targetDeviceKeys = List.unmodifiable(
          targetDeviceKeys.where((k) => k.isNotEmpty).toSet(),
@@ -359,7 +361,9 @@ class MirrorRule {
        partialCountByTarget = Map.unmodifiable(partialCountByTarget),
        lastFailedByTargetMs = Map.unmodifiable(lastFailedByTargetMs),
        failureCountByTarget = Map.unmodifiable(failureCountByTarget),
-       pendingTargets = Set.unmodifiable(pendingTargets);
+       pendingTargets = Set.unmodifiable(pendingTargets),
+       retryAfterByTargetMs = Map.unmodifiable(retryAfterByTargetMs),
+       checkpointVersionByTarget = Map.unmodifiable(checkpointVersionByTarget);
 
   final String id;
   final MirrorRuleKind kind;
@@ -395,6 +399,8 @@ class MirrorRule {
   /// Targets that received a push update during cooldown and should send the
   /// latest data as soon as [minIntervalSeconds] elapses.
   final Set<String> pendingTargets;
+  final Map<String, int> retryAfterByTargetMs;
+  final Map<String, int> checkpointVersionByTarget;
 
   /// Monotonic configuration revision incremented on user edits/toggles so
   /// stale in-flight background sends cannot resurrect or overwrite newer state.
@@ -431,6 +437,8 @@ class MirrorRule {
     Map<String, int>? lastFailedByTargetMs,
     Map<String, int>? failureCountByTarget,
     Set<String>? pendingTargets,
+    Map<String, int>? retryAfterByTargetMs,
+    Map<String, int>? checkpointVersionByTarget,
     int? revision,
   }) {
     return MirrorRule(
@@ -460,6 +468,9 @@ class MirrorRule {
       lastFailedByTargetMs: lastFailedByTargetMs ?? this.lastFailedByTargetMs,
       failureCountByTarget: failureCountByTarget ?? this.failureCountByTarget,
       pendingTargets: pendingTargets ?? this.pendingTargets,
+      retryAfterByTargetMs: retryAfterByTargetMs ?? this.retryAfterByTargetMs,
+      checkpointVersionByTarget:
+          checkpointVersionByTarget ?? this.checkpointVersionByTarget,
       revision: revision ?? this.revision,
     );
   }
@@ -556,14 +567,22 @@ class MirrorRule {
     );
   }
 
-  /// Returns all configured target keys whose debounce interval and failure
-  /// backoff have elapsed at [nowMs].
+  /// Remaining persisted retry floor (e.g., 5 s invalid-frame deferral) for [targetKey].
+  int remainingRetryFloorMs(String targetKey, int nowMs) {
+    final retryAt = retryAfterByTargetMs[targetKey];
+    if (retryAt == null || retryAt <= nowMs) return 0;
+    return retryAt - nowMs;
+  }
+
+  /// Returns all configured target keys whose debounce interval, failure
+  /// backoff, and retry floor have elapsed at [nowMs].
   List<String> dueTargets(int nowMs) {
     if (!enabled || targetDeviceKeys.isEmpty) return const [];
     final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
     return targetDeviceKeys
         .where((key) {
           if (remainingBackoffMs(key, nowMs) > 0) return false;
+          if (remainingRetryFloorMs(key, nowMs) > 0) return false;
           final last = lastSentByTargetMs[key];
           return last == null || nowMs - last >= minMs;
         })
@@ -577,6 +596,7 @@ class MirrorRule {
   bool isTargetDue(String targetKey, int nowMs) {
     if (!enabled || !targetDeviceKeys.contains(targetKey)) return false;
     if (remainingBackoffMs(targetKey, nowMs) > 0) return false;
+    if (remainingRetryFloorMs(targetKey, nowMs) > 0) return false;
     final last = lastSentByTargetMs[targetKey];
     if (last == null) return true;
     final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
@@ -690,6 +710,26 @@ class MirrorRule {
       }
     }
 
+    final retryMap = <String, int>{};
+    final rawRetry = json['retryAfterByTargetMs'];
+    if (rawRetry is Map<String, Object?>) {
+      for (final entry in rawRetry.entries) {
+        if (entry.value is num) {
+          retryMap[entry.key] = (entry.value as num).toInt();
+        }
+      }
+    }
+
+    final cpMap = <String, int>{};
+    final rawCp = json['checkpointVersionByTarget'];
+    if (rawCp is Map<String, Object?>) {
+      for (final entry in rawCp.entries) {
+        if (entry.value is num) {
+          cpMap[entry.key] = (entry.value as num).toInt();
+        }
+      }
+    }
+
     final rawMaxSec = (json['maxIntervalSeconds'] as num?)?.toInt();
     final maxSec = (rawMaxSec != null && rawMaxSec >= 30)
         ? rawMaxSec.clamp(30, 86400)
@@ -726,9 +766,47 @@ class MirrorRule {
       lastFailedByTargetMs: failedMap,
       failureCountByTarget: failCountMap,
       pendingTargets: pending,
+      retryAfterByTargetMs: retryMap,
+      checkpointVersionByTarget: cpMap,
       revision: (json['revision'] as num?)?.toInt() ?? 0,
     );
   }
+}
+
+/// Outcome of resolving Android's single typed bootstrap payload (`OD-145`).
+enum MirrorBootstrapStatus { ready, unsupported, error }
+
+@immutable
+class MirrorBootstrapResult {
+  const MirrorBootstrapResult.ready({
+    required this.storePath,
+    this.legacyRulesJson,
+    this.legacyPolicyJson,
+    this.legacyLayoutsJson,
+  }) : status = MirrorBootstrapStatus.ready,
+       errorMessage = null;
+
+  const MirrorBootstrapResult.unsupported()
+    : status = MirrorBootstrapStatus.unsupported,
+      storePath = null,
+      legacyRulesJson = null,
+      legacyPolicyJson = null,
+      legacyLayoutsJson = null,
+      errorMessage = null;
+
+  const MirrorBootstrapResult.error(this.errorMessage)
+    : status = MirrorBootstrapStatus.error,
+      storePath = null,
+      legacyRulesJson = null,
+      legacyPolicyJson = null,
+      legacyLayoutsJson = null;
+
+  final MirrorBootstrapStatus status;
+  final String? storePath;
+  final String? legacyRulesJson;
+  final String? legacyPolicyJson;
+  final String? legacyLayoutsJson;
+  final String? errorMessage;
 }
 
 /// Persistence adapter for [MirrorRuleStore].
@@ -747,6 +825,20 @@ abstract class MirrorRulePersistence {
   /// (`OD-145`). When non-null, [MirrorRuleStore] delegates all transitions,
   /// claims, and wake-plan projection to Rust's single-writer store.
   Future<String?> getMirrorStatePath() async => null;
+
+  /// Typed single-call bootstrap distinguishing unsupported hosts (e.g., tests
+  /// and desktop), absent legacy keys, and channel read errors (`OD-145` #6).
+  Future<MirrorBootstrapResult> loadBootstrap() async {
+    final path = await getMirrorStatePath();
+    if (path == null || path.isEmpty) {
+      return const MirrorBootstrapResult.unsupported();
+    }
+    return MirrorBootstrapResult.ready(
+      storePath: path,
+      legacyRulesJson: await loadJson(),
+      legacyPolicyJson: await loadPolicyJson(),
+    );
+  }
 
   /// Notifies the host OS scheduler to reconcile from the latest committed
   /// `mirror_state_v1.json` after a Rust commit succeeds.
@@ -827,6 +919,50 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
   }
 
   @override
+  Future<MirrorBootstrapResult> loadBootstrap() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'loadMirrorBootstrap',
+      );
+      if (raw == null) {
+        return const MirrorBootstrapResult.error(
+          'Android bootstrap returned null payload',
+        );
+      }
+      final storePath = raw['storePath'];
+      if (storePath is! String || storePath.isEmpty) {
+        return const MirrorBootstrapResult.error(
+          'Android bootstrap missing storePath',
+        );
+      }
+      final legacyRules = raw['legacyRulesJson'];
+      final legacyPolicy = raw['legacyPolicyJson'];
+      final legacyLayouts = raw['legacyLayoutsJson'];
+      if ((legacyRules != null && legacyRules is! String) ||
+          (legacyPolicy != null && legacyPolicy is! String) ||
+          (legacyLayouts != null && legacyLayouts is! String)) {
+        return const MirrorBootstrapResult.error(
+          'Android bootstrap returned non-string legacy field',
+        );
+      }
+      return MirrorBootstrapResult.ready(
+        storePath: storePath,
+        legacyRulesJson: legacyRules as String?,
+        legacyPolicyJson: legacyPolicy as String?,
+        legacyLayoutsJson: legacyLayouts as String?,
+      );
+    } on MissingPluginException {
+      return const MirrorBootstrapResult.unsupported();
+    } on PlatformException catch (err) {
+      return MirrorBootstrapResult.error(
+        'bootstrap PlatformException(${err.code}): ${err.message}',
+      );
+    } catch (err) {
+      return MirrorBootstrapResult.error('bootstrap error: $err');
+    }
+  }
+
+  @override
   Future<void> reconcileMirrorSchedule(int stateGeneration) async {
     try {
       await _channel.invokeMethod<bool>('reconcileMirrorSchedule', {
@@ -852,6 +988,7 @@ class MirrorAttemptClaim {
     required this.boardGeneration,
     required this.sourceSeq,
     required this.checkpointVersion,
+    this.boardJson,
   });
 
   final int attemptId;
@@ -862,18 +999,36 @@ class MirrorAttemptClaim {
   final int boardGeneration;
   final int sourceSeq;
   final int checkpointVersion;
+  final Map<String, Object?>? boardJson;
 
-  factory MirrorAttemptClaim.fromJson(Map<String, Object?> json) =>
-      MirrorAttemptClaim(
-        attemptId: (json['attemptId'] as num).toInt(),
-        ruleId: json['ruleId'] as String,
-        targetKey: json['targetKey'] as String,
-        ruleRevision: (json['ruleRevision'] as num).toInt(),
-        policyGeneration: (json['policyGeneration'] as num).toInt(),
-        boardGeneration: (json['boardGeneration'] as num).toInt(),
-        sourceSeq: (json['sourceSeq'] as num).toInt(),
-        checkpointVersion: (json['checkpointVersion'] as num).toInt(),
-      );
+  factory MirrorAttemptClaim.fromJson(Map<String, Object?> json) {
+    final rawBoard = json['boardJson'];
+    return MirrorAttemptClaim(
+      attemptId: (json['attemptId'] as num).toInt(),
+      ruleId: json['ruleId'] as String,
+      targetKey: json['targetKey'] as String,
+      ruleRevision: (json['ruleRevision'] as num).toInt(),
+      policyGeneration: (json['policyGeneration'] as num).toInt(),
+      boardGeneration: (json['boardGeneration'] as num).toInt(),
+      sourceSeq: (json['sourceSeq'] as num).toInt(),
+      checkpointVersion: (json['checkpointVersion'] as num).toInt(),
+      boardJson: rawBoard is Map<String, Object?> ? rawBoard : null,
+    );
+  }
+}
+
+/// Typed result of attempting an automatic or manual Rust delivery claim.
+@immutable
+class MirrorClaimOutcome {
+  const MirrorClaimOutcome({
+    this.claim,
+    this.deferredUntilMs,
+    this.rejectionReason,
+  });
+
+  final MirrorAttemptClaim? claim;
+  final int? deferredUntilMs;
+  final String? rejectionReason;
 }
 
 /// Stores and debounces persistent multi-target notification and AppWidget
@@ -893,22 +1048,32 @@ class MirrorRuleStore extends ChangeNotifier {
   final MirrorRulePersistence _persistence;
   final int Function() _clockMs;
   String? _rustStorePath;
-  bool _rustResolved = false;
+  bool _rustUnsupported = false;
   bool _rustInitialized = false;
   bool _rustFailedClosed = false;
+  bool _rustBootstrapError = false;
   int _stateGeneration = -1;
+  int _policyGeneration = 0;
   MirrorPolicy _cachedPolicy = const MirrorPolicy();
   int? _nextGlobalWakeAtMs;
   final Map<String, MirrorRule> _rules = {};
+  final Map<String, Map<String, Object?>> _boardsJson = {};
+  final Map<String, int> _boardGenerations = {};
   bool _loaded = false;
   bool _disposed = false;
 
   bool get isLoaded => _loaded;
-  bool get usesRustEngine => _rustStorePath != null && !_rustFailedClosed;
+  bool get isFailedClosed => _rustFailedClosed || _rustBootstrapError;
+  bool get usesRustEngine =>
+      _rustStorePath != null && !_rustFailedClosed && !_rustBootstrapError;
   int get stateGeneration => _stateGeneration;
+  int get policyGeneration => _policyGeneration;
   MirrorPolicy get currentPolicy => _cachedPolicy;
   int? get nextGlobalWakeAtMs => _nextGlobalWakeAtMs;
   List<MirrorRule> get rules => _rules.values.toList(growable: false);
+  Map<String, Map<String, Object?>> get committedBoardsJson =>
+      Map.unmodifiable(_boardsJson);
+  int boardGenerationFor(String boardId) => _boardGenerations[boardId] ?? 0;
 
   MirrorRule? ruleForId(String id) => _rules[id];
 
@@ -994,6 +1159,8 @@ class MirrorRuleStore extends ChangeNotifier {
 
     final policyMap = state['policy'];
     if (policyMap is Map<String, Object?>) {
+      _policyGeneration =
+          (policyMap['policyGeneration'] as num?)?.toInt() ?? _policyGeneration;
       final failClosed = (policyMap['failClosed'] as bool?) ?? false;
       if (failClosed) {
         _cachedPolicy = const MirrorPolicy(
@@ -1003,6 +1170,33 @@ class MirrorRuleStore extends ChangeNotifier {
         );
       } else {
         _cachedPolicy = MirrorPolicy.fromJson(policyMap);
+      }
+    }
+
+    _boardsJson.clear();
+    _boardGenerations.clear();
+    final rawBoardGens = state['boardGenerations'];
+    if (rawBoardGens is Map<String, Object?>) {
+      for (final entry in rawBoardGens.entries) {
+        if (entry.value is num) {
+          _boardGenerations[entry.key] = (entry.value as num).toInt();
+        }
+      }
+    }
+    final rawBoards = state['boards'];
+    if (rawBoards is Map<String, Object?>) {
+      for (final entry in rawBoards.entries) {
+        final rec = entry.value;
+        if (rec is Map<String, Object?>) {
+          final bj = rec['boardJson'];
+          if (bj is Map<String, Object?>) {
+            _boardsJson[entry.key] = bj;
+          }
+          final gen = (rec['generation'] as num?)?.toInt();
+          if (gen != null) {
+            _boardGenerations[entry.key] = gen;
+          }
+        }
       }
     }
 
@@ -1020,30 +1214,72 @@ class MirrorRuleStore extends ChangeNotifier {
     }
   }
 
+  void _enterFailClosed({required bool retryable}) {
+    if (retryable) {
+      _rustBootstrapError = true;
+    } else {
+      _rustFailedClosed = true;
+    }
+    _cachedPolicy = const MirrorPolicy(
+      notificationsEnabled: false,
+      widgetsEnabled: false,
+      privacyFilter: MirrorPrivacyFilter.icon,
+    );
+    _rules.clear();
+    _boardsJson.clear();
+  }
+
   Future<bool> _ensureRustReady() async {
     if (_rustFailedClosed) return false;
     if (_rustInitialized) return true;
-    if (!_rustResolved) {
-      _rustResolved = true;
-      _rustStorePath ??= await _persistence.getMirrorStatePath();
+    if (_rustUnsupported) return false;
+
+    String? legacyRules;
+    String? legacyPolicy;
+    String? legacyLayouts;
+
+    if (_rustStorePath == null || _rustStorePath!.isEmpty) {
+      final boot = await _persistence.loadBootstrap();
+      switch (boot.status) {
+        case MirrorBootstrapStatus.unsupported:
+          _rustUnsupported = true;
+          _rustBootstrapError = false;
+          return false;
+        case MirrorBootstrapStatus.error:
+          // Fail closed on Android channel error; leave migration incomplete so
+          // a subsequent load can retry without falling back to legacy writes!
+          _enterFailClosed(retryable: true);
+          return false;
+        case MirrorBootstrapStatus.ready:
+          _rustBootstrapError = false;
+          _rustStorePath = boot.storePath;
+          legacyRules = boot.legacyRulesJson;
+          legacyPolicy = boot.legacyPolicyJson;
+          legacyLayouts = boot.legacyLayoutsJson;
+      }
+    } else {
+      legacyRules = await _persistence.loadJson();
+      legacyPolicy = await _persistence.loadPolicyJson();
     }
+
     final path = _rustStorePath;
     if (path == null || path.isEmpty) {
+      _enterFailClosed(retryable: true);
       return false;
     }
     try {
       if (!RustLib.instance.initialized) {
         await ensureRustLibInitialized();
       }
-      final legacyRules = await _persistence.loadJson();
-      final legacyPolicy = await _persistence.loadPolicyJson();
       final rawDoc = await frb.mirrorStoreInit(
         storePath: path,
         legacyRulesJson: legacyRules,
         legacyPolicyJson: legacyPolicy,
+        legacyLayoutsJson: legacyLayouts,
         nowMs: PlatformInt64Util.from(_clockMs()),
       );
       _rustInitialized = true;
+      _rustBootstrapError = false;
       if (_disposed) return true;
       final decoded = jsonDecode(rawDoc);
       if (decoded is Map<String, Object?>) {
@@ -1054,13 +1290,7 @@ class MirrorRuleStore extends ChangeNotifier {
     } catch (_) {
       // Fail closed on corrupt on-disk state, unsupported future schema, or
       // native library load failure when a durable Rust store path is active.
-      _rustFailedClosed = true;
-      _cachedPolicy = const MirrorPolicy(
-        notificationsEnabled: false,
-        widgetsEnabled: false,
-        privacyFilter: MirrorPrivacyFilter.icon,
-      );
-      _rules.clear();
+      _enterFailClosed(retryable: false);
       return false;
     }
   }
@@ -1123,7 +1353,7 @@ class MirrorRuleStore extends ChangeNotifier {
       _safeNotify();
       return;
     }
-    if (_rustFailedClosed) {
+    if (isFailedClosed) {
       if (_disposed) return;
       _loaded = true;
       _safeNotify();
@@ -1161,7 +1391,7 @@ class MirrorRuleStore extends ChangeNotifier {
       }
       return _cachedPolicy;
     }
-    if (_rustFailedClosed) {
+    if (isFailedClosed) {
       return const MirrorPolicy(
         notificationsEnabled: false,
         widgetsEnabled: false,
@@ -1189,7 +1419,10 @@ class MirrorRuleStore extends ChangeNotifier {
     }
   });
 
-  Future<void> savePolicy(MirrorPolicy policy) => _withPersistenceLock(() async {
+  Future<void> savePolicy(
+    MirrorPolicy policy, {
+    int? expectedPolicyGeneration,
+  }) => _withPersistenceLock(() async {
     if (_rustFailedClosed) return;
     if (await _ensureRustReady()) {
       await _runRustOp({
@@ -1197,24 +1430,57 @@ class MirrorRuleStore extends ChangeNotifier {
         'notifications_enabled': policy.notificationsEnabled,
         'widgets_enabled': policy.widgetsEnabled,
         'privacy_filter': policy.privacyFilter.name,
+        'expected_policy_generation': ?expectedPolicyGeneration,
       });
       return;
     }
-    if (_rustFailedClosed) return;
+    if (isFailedClosed || _rustStorePath != null) return;
     _cachedPolicy = policy;
     await _persistence.savePolicyJson(jsonEncode(policy.toJson()));
   });
 
+  Future<void> saveBoard(
+    String boardId,
+    Map<String, Object?> boardJson, {
+    int? expectedBoardGeneration,
+  }) => _withPersistenceLock(() async {
+    if (_rustFailedClosed) return;
+    if (await _ensureRustReady()) {
+      await _runRustOp({
+        'op': 'saveBoard',
+        'board_id': boardId,
+        'board_json': boardJson,
+        'expected_board_generation': ?expectedBoardGeneration,
+      });
+    }
+  });
+
+  Future<void> removeBoard(
+    String boardId, {
+    int? expectedBoardGeneration,
+  }) => _withPersistenceLock(() async {
+    if (_rustFailedClosed) return;
+    if (await _ensureRustReady()) {
+      await _runRustOp({
+        'op': 'removeBoard',
+        'board_id': boardId,
+        'expected_board_generation': ?expectedBoardGeneration,
+      });
+    }
+  });
+
   Future<void> updateBoardMetadata(
     String boardId,
-    List<String> notificationPackages,
-  ) => _withPersistenceLock(() async {
+    List<String> notificationPackages, {
+    int? expectedBoardGeneration,
+  }) => _withPersistenceLock(() async {
     if (_rustFailedClosed) return;
     if (await _ensureRustReady()) {
       await _runRustOp({
         'op': 'updateBoardMetadata',
         'board_id': boardId,
         'notification_packages': notificationPackages,
+        'expected_board_generation': ?expectedBoardGeneration,
       });
     }
   });
@@ -1230,26 +1496,37 @@ class MirrorRuleStore extends ChangeNotifier {
         }
       });
 
-  Future<MirrorAttemptClaim?> claimAttempt(
+  Future<MirrorClaimOutcome> claimAttempt(
     String ruleId,
     String targetKey, {
     int? claimTtlMs,
+    bool force = false,
+    int? expectedCheckpointVersion,
   }) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return null;
+    if (!usesRustEngine || !RustLib.instance.initialized) {
+      return const MirrorClaimOutcome();
+    }
     try {
       final res = await _runRustOp({
         'op': 'claimAttempt',
         'rule_id': ruleId,
         'target_key': targetKey,
         'claim_ttl_ms': ?claimTtlMs,
+        'force': force,
+        'expected_checkpoint_version': ?expectedCheckpointVersion,
       });
       final claimJson = res?['claim'];
-      if (claimJson is Map<String, Object?>) {
-        return MirrorAttemptClaim.fromJson(claimJson);
-      }
-      return null;
-    } catch (_) {
-      return null;
+      final deferredUntil = (res?['deferredUntilMs'] as num?)?.toInt();
+      final reason = res?['rejectionReason'] as String?;
+      return MirrorClaimOutcome(
+        claim: claimJson is Map<String, Object?>
+            ? MirrorAttemptClaim.fromJson(claimJson)
+            : null,
+        deferredUntilMs: deferredUntil,
+        rejectionReason: reason,
+      );
+    } catch (err) {
+      return MirrorClaimOutcome(rejectionReason: err.toString());
     }
   }
 
@@ -1275,6 +1552,19 @@ class MirrorRuleStore extends ChangeNotifier {
         'attempt_id': attemptId,
         'content_key': ?contentKey,
         'used_full_refresh': usedFullRefresh,
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> completeClaimUnchanged(int attemptId) async {
+    if (!usesRustEngine || !RustLib.instance.initialized) return false;
+    try {
+      await _runRustOp({
+        'op': 'completeClaimUnchanged',
+        'attempt_id': attemptId,
       });
       return true;
     } catch (_) {
@@ -1327,7 +1617,9 @@ class MirrorRuleStore extends ChangeNotifier {
       await _runRustOp(rustOp);
       return;
     }
-    if (_rustFailedClosed) return;
+    // Never fall back to legacy SharedPreferences after a Rust store path or
+    // Android bootstrap error has been observed!
+    if (isFailedClosed || _rustStorePath != null) return;
     if (nativeOp != null) {
       final nativeResult = await _persistence.mutateNative(nativeOp);
       if (nativeResult != null) {

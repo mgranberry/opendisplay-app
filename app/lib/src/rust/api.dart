@@ -140,11 +140,13 @@ Future<String> mirrorStoreInit({
   required String storePath,
   String? legacyRulesJson,
   String? legacyPolicyJson,
+  String? legacyLayoutsJson,
   required PlatformInt64 nowMs,
 }) => RustLib.instance.api.crateApiMirrorStoreInit(
   storePath: storePath,
   legacyRulesJson: legacyRulesJson,
   legacyPolicyJson: legacyPolicyJson,
+  legacyLayoutsJson: legacyLayoutsJson,
   nowMs: nowMs,
 );
 
