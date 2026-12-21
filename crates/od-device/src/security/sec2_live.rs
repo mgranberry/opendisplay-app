@@ -14,11 +14,11 @@ use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, RustCry
 use od_proto::crypto::{sec2_nonce, CryptoOpenError, CRYPTO_KEY_LEN, CRYPTO_TAG_LEN};
 use od_proto::generated::wire_constants as wire;
 
-use crate::control::{BlockCipher128, DeviceControl};
-use crate::sec2_dispatch::{
+use super::sec2_dispatch::{
     commit_claimed_security_config, Sec2CommitError, Sec2DispatchOutcome, Sec2SessionDispatcher,
 };
-use crate::security::DeviceSecurityConfig;
+use super::v1::DeviceSecurityConfig;
+use crate::control::{BlockCipher128, DeviceControl};
 
 const SINGLE_REPLY_CAP: usize = SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN;
 

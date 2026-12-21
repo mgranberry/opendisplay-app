@@ -14,7 +14,7 @@ use od_crypto_rust::handshake::{
 use od_crypto_rust::{RandomSource, RustCryptoBackend};
 use od_device::control::{ControlCommitError, DeviceControl, DeviceIdentConfig, TransferTransport};
 use od_device::ota::{NoopOtaSink, OtaReceiver};
-use od_device::sec2_dispatch::{
+use od_device::security::{
     build_claimed_security_config, seal_v1_reply, try_open_v1_command, Sec2DispatchOutcome,
     Sec2SessionDispatcher, V1UnwrapOutcome,
 };
@@ -522,16 +522,15 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
         commits: 0,
     };
     let mut commit_scratch = [0u8; 512];
-    let failed =
-        futures::executor::block_on(od_device::sec2_dispatch::commit_claimed_security_config(
-            &mut store,
-            &claim_outcome.k_new,
-            claim_outcome.session_timeout_s,
-            &mut commit_scratch,
-        ));
+    let failed = futures::executor::block_on(od_device::security::commit_claimed_security_config(
+        &mut store,
+        &claim_outcome.k_new,
+        claim_outcome.session_timeout_s,
+        &mut commit_scratch,
+    ));
     assert!(matches!(
         failed,
-        Err(od_device::sec2_dispatch::Sec2CommitError::Commit(
+        Err(od_device::security::Sec2CommitError::Commit(
             ControlCommitError::Failed
         ))
     ));
@@ -542,7 +541,7 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     );
 
     store.fail_commit = false;
-    futures::executor::block_on(od_device::sec2_dispatch::commit_claimed_security_config(
+    futures::executor::block_on(od_device::security::commit_claimed_security_config(
         &mut store,
         &claim_outcome.k_new,
         claim_outcome.session_timeout_s,

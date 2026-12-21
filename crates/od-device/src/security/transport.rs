@@ -4,11 +4,11 @@
 
 use od_proto::generated::wire_constants as wire;
 
+use super::sec2_dispatch::{seal_v1_reply_session, v1_sealed_fits};
+use super::v1::DeviceAuthSession;
 use crate::control::{
     config_read_chunk_count, encode_config_chunk, BlockCipher128, MAX_CONFIG_CHUNK_FRAME_LEN,
 };
-use crate::sec2_dispatch::{seal_v1_reply_session, v1_sealed_fits};
-use crate::security::DeviceAuthSession;
 
 /// Error returned by [`stream_encrypted_config_read`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,14 +62,14 @@ pub async fn stream_encrypted_config_read<E>(
 /// fragments at the live negotiated `frag_max` (`A12`).
 #[cfg(feature = "sec2-ecdh")]
 pub async fn dispatch_sec2_transport_frame<C: crate::control::DeviceControl, E>(
-    sec2: &mut crate::sec2_live::LiveSec2Session,
+    sec2: &mut super::sec2_live::LiveSec2Session,
     frame: &[u8],
     frag_max: usize,
     busy_for_commit: bool,
     control: &mut C,
     config_scratch: &mut [u8],
     mut send_reply: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
-) -> Result<crate::sec2_live::LiveSec2Outcome, E> {
+) -> Result<super::sec2_live::LiveSec2Outcome, E> {
     sec2.set_claim_mode(control.sec2_claim_mode());
     let (outcome, reply) = sec2
         .step_fragment(frame, busy_for_commit, control, config_scratch)
@@ -80,9 +80,9 @@ pub async fn dispatch_sec2_transport_frame<C: crate::control::DeviceControl, E>(
             .await?;
     }
     let err_code = match outcome {
-        crate::sec2_live::LiveSec2Outcome::Error(c) => Some(c),
-        crate::sec2_live::LiveSec2Outcome::CommitFailed(_)
-        | crate::sec2_live::LiveSec2Outcome::RngUnavailable => {
+        super::sec2_live::LiveSec2Outcome::Error(c) => Some(c),
+        super::sec2_live::LiveSec2Outcome::CommitFailed(_)
+        | super::sec2_live::LiveSec2Outcome::RngUnavailable => {
             Some(wire::OD_SEC_ERR_CRYPTO_ERROR as u8)
         }
         _ => None,

@@ -9,11 +9,10 @@ use od_device::control::{
     TransferTransport,
 };
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
-use od_device::sec2_dispatch::{
-    seal_v1_reply_session, try_open_v1_command_session, V1UnwrapOutcome,
+use od_device::security::{
+    seal_v1_reply_session, stream_encrypted_config_read, try_open_v1_command_session,
+    DeviceAuthSession, DeviceSecurityConfig, EncryptedConfigReadError, V1UnwrapOutcome,
 };
-use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
-use od_device::security_transport::{stream_encrypted_config_read, EncryptedConfigReadError};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DeviceError, DisplaySink, PipeLimits, SharedDevice};
 use od_proto::generated::wire_constants as wire;
@@ -656,7 +655,7 @@ where
     let mut auth =
         DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()));
     #[cfg(feature = "sec2-ecdh")]
-    let mut sec2 = od_device::sec2_live::LiveSec2Session::new_from_control(control, 98);
+    let mut sec2 = od_device::security::LiveSec2Session::new_from_control(control, 98);
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut pending_reboot = false;
 
@@ -671,10 +670,10 @@ where
 
             let t_rx = now_ms();
             #[cfg(feature = "sec2-ecdh")]
-            if od_device::sec2_live::is_sec2_frame(&rx_buf[..len]) {
+            if od_device::security::is_sec2_frame(&rx_buf[..len]) {
                 let busy =
                     device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
-                let sec2_out = od_device::security_transport::dispatch_sec2_transport_frame(
+                let sec2_out = od_device::security::dispatch_sec2_transport_frame(
                     &mut sec2,
                     &rx_buf[..len],
                     100,
@@ -687,8 +686,8 @@ where
                 .map_err(TcpSessionError::Frame)?;
                 if matches!(
                     sec2_out,
-                    od_device::sec2_live::LiveSec2Outcome::Claimed { .. }
-                        | od_device::sec2_live::LiveSec2Outcome::Authenticated { .. }
+                    od_device::security::LiveSec2Outcome::Claimed { .. }
+                        | od_device::security::LiveSec2Outcome::Authenticated { .. }
                 ) {
                     auth.mark_sec2_authenticated(t_rx);
                 }
@@ -700,11 +699,11 @@ where
             #[cfg(feature = "sec2-ecdh")]
             let (dispatch_slice, sec2_sealed_mode) = if sec2.is_active() {
                 match sec2.open_record(control.aes_engine(), &rx_buf[..len], &mut sec2_plain) {
-                    od_device::sec2_live::Sec2UnwrapOutcome::Plaintext => (&rx_buf[..len], false),
-                    od_device::sec2_live::Sec2UnwrapOutcome::Decrypted { plain_len } => {
+                    od_device::security::Sec2UnwrapOutcome::Plaintext => (&rx_buf[..len], false),
+                    od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len } => {
                         (&sec2_plain[..plain_len], true)
                     }
-                    od_device::sec2_live::Sec2UnwrapOutcome::Rejected { code, teardown } => {
+                    od_device::security::Sec2UnwrapOutcome::Rejected { code, teardown } => {
                         let nack = [
                             wire::RESP_NACK as u8,
                             rx_buf.get(1).copied().unwrap_or(0),
@@ -823,7 +822,7 @@ pub struct UdpSession<P: Copy + Eq> {
     gen_id: Option<u32>,
     auth: Option<DeviceAuthSession>,
     #[cfg(feature = "sec2-ecdh")]
-    sec2: Option<od_device::sec2_live::LiveSec2Session>,
+    sec2: Option<od_device::security::LiveSec2Session>,
     tracker: NetTransferTracker,
     pipe_limits: PipeLimits,
 }
@@ -984,13 +983,13 @@ impl<P: Copy + Eq> UdpSession<P> {
             DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()))
         });
         #[cfg(feature = "sec2-ecdh")]
-        if od_device::sec2_live::is_sec2_frame(frame) {
+        if od_device::security::is_sec2_frame(frame) {
             let sec2 = self.sec2.get_or_insert_with(|| {
-                od_device::sec2_live::LiveSec2Session::new_from_control(control, 100)
+                od_device::security::LiveSec2Session::new_from_control(control, 100)
             });
             let busy =
                 device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
-            let _ = od_device::security_transport::dispatch_sec2_transport_frame(
+            let _ = od_device::security::dispatch_sec2_transport_frame(
                 sec2,
                 frame,
                 100,

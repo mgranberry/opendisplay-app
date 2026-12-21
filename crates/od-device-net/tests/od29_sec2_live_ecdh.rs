@@ -9,7 +9,7 @@ use od_crypto_rust::handshake::{
 use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
 use od_crypto_rust::RandomSource;
 use od_device::control::{ControlCommitError, DeviceControl, DeviceIdentConfig};
-use od_device::sec2_live::{LiveSec2Outcome, LiveSec2Session};
+use od_device::security::{LiveSec2Outcome, LiveSec2Session};
 use od_device::DisplayConfiguration;
 use od_proto::config::FlexEnvelope;
 use od_proto::generated::tlv_schema::SecurityConfig;
@@ -87,8 +87,8 @@ fn send_live(
     let mut reply_body = Vec::new();
     for f in &frags {
         let mut out_frags: Vec<Vec<u8>> = Vec::new();
-        last_outcome = futures::executor::block_on(
-            od_device::security_transport::dispatch_sec2_transport_frame(
+        last_outcome =
+            futures::executor::block_on(od_device::security::dispatch_sec2_transport_frame(
                 sess,
                 f,
                 frag_max,
@@ -99,9 +99,8 @@ fn send_live(
                     out_frags.push(rf.to_vec());
                     Ok(())
                 },
-            ),
-        )
-        .unwrap();
+            ))
+            .unwrap();
         for rf in &out_frags {
             assert!(
                 rf.len() <= frag_max,
@@ -386,14 +385,14 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
     let mut plain_cmd = [0u8; 64];
     assert_eq!(
         dev_after.open_record(&aes, &h2d_frame, &mut plain_cmd),
-        od_device::sec2_live::Sec2UnwrapOutcome::Decrypted { plain_len: 2 }
+        od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len: 2 }
     );
     assert_eq!(&plain_cmd[..2], &[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
 
     // Replaying counter 1 returns OD_SEC_NACK_REPLAY.
     assert_eq!(
         dev_after.open_record(&aes, &h2d_frame, &mut plain_cmd),
-        od_device::sec2_live::Sec2UnwrapOutcome::Rejected {
+        od_device::security::Sec2UnwrapOutcome::Rejected {
             code: wire::OD_SEC_NACK_REPLAY as u8,
             teardown: false,
         }
@@ -439,7 +438,7 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
         *bad.last_mut().unwrap() ^= 0xFF;
         assert_eq!(
             dev_after.open_record(&aes, &bad, &mut plain_cmd),
-            od_device::sec2_live::Sec2UnwrapOutcome::Rejected {
+            od_device::security::Sec2UnwrapOutcome::Rejected {
                 code: wire::OD_SEC_NACK_INTEGRITY as u8,
                 teardown: attempt == 3,
             }

@@ -8,8 +8,7 @@
 use embassy_futures::select::{select, Either};
 use embassy_time::{Instant, Timer};
 use od_device::control::TransferTimings;
-use od_device::sec2_dispatch::seal_v1_reply_session;
-use od_device::security::DeviceAuthSession;
+use od_device::security::{seal_v1_reply_session, DeviceAuthSession};
 use od_device::DisplaySink;
 use trouble_host::prelude::*;
 

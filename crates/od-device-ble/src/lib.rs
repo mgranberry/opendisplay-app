@@ -1436,7 +1436,7 @@ where
             od_device::security::DeviceSecurityConfig::from_blob(persistence.current_config());
         let existing_key = sec_cfg.is_locked().then_some(&sec_cfg.encryption_key);
         let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
-        let mut s = od_device::sec2_live::LiveSec2Session::new(
+        let mut s = od_device::security::LiveSec2Session::new(
             persistence.sec2_uid(),
             persistence.sec2_dflags(),
             timeout_s,
@@ -1607,7 +1607,7 @@ where
                     let now_ms = Instant::now().as_millis();
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         #[cfg(feature = "sec2-ecdh")]
-                        if od_device::sec2_live::is_sec2_frame(bytes) {
+                        if od_device::security::is_sec2_frame(bytes) {
                             struct BleSec2Control<'a, P>(&'a mut P);
                             impl<P: ConfigPersistence> od_device::control::DeviceControl for BleSec2Control<'_, P> {
                                 fn ident(&self) -> od_device::control::DeviceIdentConfig {
@@ -1664,7 +1664,7 @@ where
                                 || config_writer.is_active();
                             let sec2_res = {
                                 let mut sec2_ctrl = BleSec2Control(persistence);
-                                od_device::security_transport::dispatch_sec2_transport_frame(
+                                od_device::security::dispatch_sec2_transport_frame(
                                     &mut sec2,
                                     bytes,
                                     live_frag_max,
@@ -1725,7 +1725,7 @@ where
                             continue;
                         }
                         let mut enc_err = [0u8; 3];
-                        match od_device::sec2_dispatch::try_open_v1_command_session(
+                        match od_device::security::try_open_v1_command_session(
                             &mut auth,
                             persistence.aes_engine(),
                             bytes,
@@ -1733,7 +1733,7 @@ where
                             &mut enc_plain,
                             &mut enc_err,
                         ) {
-                            od_device::sec2_dispatch::V1UnwrapOutcome::Plaintext => {
+                            od_device::security::V1UnwrapOutcome::Plaintext => {
                                 let mut auth_reply = [0u8; 2];
                                 if let Some(n) =
                                     auth.check_frame_plaintext(bytes, now_ms, &mut auth_reply)
@@ -1756,14 +1756,14 @@ where
                                     continue;
                                 }
                             }
-                            od_device::sec2_dispatch::V1UnwrapOutcome::Decrypted {
+                            od_device::security::V1UnwrapOutcome::Decrypted {
                                 opcode,
                                 plain_len,
                             } => {
                                 encrypted_opcode = Some(opcode);
                                 packet = DevicePacket::copy_from(&enc_plain[..plain_len]).ok();
                             }
-                            od_device::sec2_dispatch::V1UnwrapOutcome::Rejected { reply_len } => {
+                            od_device::security::V1UnwrapOutcome::Rejected { reply_len } => {
                                 if !notify_or_teardown(
                                     command,
                                     connection,
@@ -1808,7 +1808,7 @@ where
                                             blob, idx, &mut cbuf,
                                         )
                                         .unwrap_or(2);
-                                        if !od_device::sec2_dispatch::v1_sealed_fits(
+                                        if !od_device::security::v1_sealed_fits(
                                             plain_len,
                                             att_payload_cap,
                                         ) {
@@ -1843,7 +1843,7 @@ where
                                             Ok(n) => &cbuf[..n],
                                             Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
                                         };
-                                        od_device::sec2_dispatch::seal_v1_reply_session(
+                                        od_device::security::seal_v1_reply_session(
                                             &mut auth,
                                             persistence.aes_engine(),
                                             op,
@@ -1939,7 +1939,7 @@ where
                                     let mut sealed_ota = [0u8; 288];
                                     let tx_slice: Option<&[u8]> = if let Some(op) = encrypted_opcode
                                     {
-                                        od_device::sec2_dispatch::seal_v1_reply_session(
+                                        od_device::security::seal_v1_reply_session(
                                             &mut auth,
                                             persistence.aes_engine(),
                                             op,
@@ -1971,7 +1971,7 @@ where
                             let att_cap = usize::from(raw.att_mtu().saturating_sub(3))
                                 .min(CHARACTERISTIC_CAPACITY);
                             let budget = if encrypted_opcode.is_some() {
-                                od_device::sec2_dispatch::v1_plaintext_budget(att_cap)
+                                od_device::security::v1_plaintext_budget(att_cap)
                             } else {
                                 att_cap
                             };
@@ -2113,7 +2113,7 @@ where
                         .await;
                         if let (Some(op), Some(len)) = (encrypted_opcode, ctrl_plain_len.take()) {
                             let mut sealed_ctrl = [0u8; 288];
-                            let Some(n) = od_device::sec2_dispatch::seal_v1_reply_session(
+                            let Some(n) = od_device::security::seal_v1_reply_session(
                                 &mut auth,
                                 persistence.aes_engine(),
                                 op,
@@ -2387,7 +2387,7 @@ where
                 if has_command && response_len > 0 {
                     let mut sealed_buf = [0u8; 288];
                     let tx_slice: &[u8] = if let Some(op) = encrypted_opcode {
-                        let Some(n) = od_device::sec2_dispatch::seal_v1_reply_session(
+                        let Some(n) = od_device::security::seal_v1_reply_session(
                             &mut auth,
                             persistence.aes_engine(),
                             op,
