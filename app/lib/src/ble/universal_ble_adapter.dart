@@ -273,6 +273,11 @@ class _BusyBleException implements Exception {
   String toString() => 'device busy';
 }
 
+class _UploadAttempt {
+  bool cancelled = false;
+  BigInt? jobId;
+}
+
 /// Bridges `universal_ble` (or a test `BlePlatformDriver`) to per-connection
 /// Rust `BleLink` handles, keeping protocol state, retries, timeouts, and
 /// image encoding in Rust with zero process-global session locks or sinks.
@@ -298,6 +303,7 @@ class BleBridgeController extends ChangeNotifier {
 
   bool _disposed = false;
   bool _bound = false;
+  BigInt _ownerId = BigInt.zero;
   bool _rememberedLoaded = false;
   BleAdapterStatus _status = BleAdapterStatus.ready;
   BigInt? _scanGeneration;
@@ -312,6 +318,7 @@ class BleBridgeController extends ChangeNotifier {
   BigInt? _activeJobId;
   String? _activeUploadDeviceKey;
   final Set<String> _uploadingDeviceKeys = {};
+  final Map<String, _UploadAttempt> _activeAttempts = {};
   final Map<String, BigInt> _activeJobIdByDevice = {};
   final Map<String, frb_ble.BleProgressEvent> _progressByDevice = {};
   final Map<String, frb_ble.BleSessionReport> _reportByDevice = {};
@@ -431,6 +438,7 @@ class BleBridgeController extends ChangeNotifier {
     await ensureRustLibInitialized(externalLibrary: externalLibrary);
     if (_disposed || _bound) return;
     _bound = true;
+    _ownerId = frb.bleAllocateOwnerId();
     _timeoutBudget = frb.bleTimeoutBudget();
 
     _availSub = _driver.availabilityStream.listen((next) {
@@ -451,12 +459,19 @@ class BleBridgeController extends ChangeNotifier {
   Future<T> _withBleLink<T>(
     String deviceKey,
     BigInt jobId,
-    Future<T> Function(frb.BleLink link) run,
-  ) async {
-    if (_disposed || frb.isJobCancelled(jobId: jobId)) {
+    Future<T> Function(frb.BleLink link) run, {
+    _UploadAttempt? attempt,
+  }) async {
+    if (_disposed ||
+        (attempt?.cancelled ?? false) ||
+        frb.isJobCancelled(jobId: jobId)) {
       throw const _CancelledBleException();
     }
-    if (!frb.bleTryAcquireDeviceLease(deviceKey: deviceKey, jobId: jobId)) {
+    if (!frb.bleTryAcquireDeviceLease(
+      deviceKey: deviceKey,
+      ownerId: _ownerId,
+      jobId: jobId,
+    )) {
       throw const _BusyBleException();
     }
 
@@ -471,7 +486,9 @@ class BleBridgeController extends ChangeNotifier {
     var writeChain = Future<void>.value();
 
     void checkCancelledOrDisconnected() {
-      if (_disposed || frb.isJobCancelled(jobId: jobId)) {
+      if (_disposed ||
+          (attempt?.cancelled ?? false) ||
+          frb.isJobCancelled(jobId: jobId)) {
         throw const _CancelledBleException();
       }
       if (earlyDisconnected) {
@@ -627,7 +644,11 @@ class BleBridgeController extends ChangeNotifier {
         await _driver.disconnect(deviceKey).timeout(_gattDisconnectTimeout);
       } catch (_) {}
       try {
-        frb.bleReleaseDeviceLease(deviceKey: deviceKey, jobId: jobId);
+        frb.bleReleaseDeviceLease(
+          deviceKey: deviceKey,
+          ownerId: _ownerId,
+          jobId: jobId,
+        );
       } catch (_) {}
     }
   }
@@ -1349,9 +1370,10 @@ class BleBridgeController extends ChangeNotifier {
       );
     }
     final lanEndpoint = _lanEndpoints[tag.deviceKey];
-    // Mark this device uploading synchronously before the first await so
-    // double-taps on the same tag cannot re-enter, while distinct tags can run
-    // concurrently.
+    // Register a synchronously cancellable attempt BEFORE notifying listeners
+    // or awaiting bind/stopScan so same-turn cancelUpload(deviceKey:) is never lost.
+    final attempt = _UploadAttempt();
+    _activeAttempts[tag.deviceKey] = attempt;
     _uploadingDeviceKeys.add(tag.deviceKey);
     _activeUploadDeviceKey = tag.deviceKey;
     _lastUploadTrigger = trigger;
@@ -1362,21 +1384,30 @@ class BleBridgeController extends ChangeNotifier {
 
     BigInt? allocatedJobId;
     try {
+      if (attempt.cancelled) throw const _CancelledBleException();
       if (_probing && _probingDeviceKey == tag.deviceKey) {
         await _cancelInFlightProbe();
         if (_disposed) return null;
+        if (attempt.cancelled) throw const _CancelledBleException();
       }
       await bind();
+      if (attempt.cancelled) throw const _CancelledBleException();
       if (lanEndpoint == null) {
         await stopScan();
       }
       if (_disposed) return null;
+      if (attempt.cancelled) throw const _CancelledBleException();
 
       final jobId = frb.allocateJobId();
       allocatedJobId = jobId;
+      attempt.jobId = jobId;
       _activeJobId = jobId;
       _activeJobIdByDevice[tag.deviceKey] = jobId;
       _progressByDevice.remove(tag.deviceKey);
+      if (attempt.cancelled) {
+        frb.cancelUpload(jobId: jobId);
+        throw const _CancelledBleException();
+      }
 
       final cached = _tagConfigs[tag.deviceKey];
       final fallbackReport = (_lastReport != null &&
@@ -1434,6 +1465,7 @@ class BleBridgeController extends ChangeNotifier {
                   refreshMode: refreshMode,
                 ),
               ),
+              attempt: attempt,
             );
       if (_disposed) return null;
       _lastReport = report;
@@ -1524,6 +1556,9 @@ class BleBridgeController extends ChangeNotifier {
       if (allocatedJobId != null && _bound) {
         frb.releaseJobId(jobId: allocatedJobId);
       }
+      if (identical(_activeAttempts[tag.deviceKey], attempt)) {
+        _activeAttempts.remove(tag.deviceKey);
+      }
       _uploadingDeviceKeys.remove(tag.deviceKey);
       final finishedJobId = _activeJobIdByDevice.remove(tag.deviceKey);
       _progressByDevice.remove(tag.deviceKey);
@@ -1543,18 +1578,30 @@ class BleBridgeController extends ChangeNotifier {
 
   Future<void> cancelUpload({String? deviceKey}) async {
     if (deviceKey != null) {
-      final jobId = _activeJobIdByDevice[deviceKey];
-      if (jobId != null) {
+      final attempt = _activeAttempts[deviceKey];
+      final jobId = attempt?.jobId ?? _activeJobIdByDevice[deviceKey];
+      if (attempt == null && jobId == null && !_activeLinks.containsKey(deviceKey)) {
+        // This controller owns no active attempt or link for deviceKey; never
+        // issue an unrelated platform disconnect.
+        return;
+      }
+      attempt?.cancelled = true;
+      if (jobId != null && _bound) {
         frb.cancelUpload(jobId: jobId);
       }
-      await _retireDevice(deviceKey, 'user_cancelled');
+      if (_activeLinks.containsKey(deviceKey)) {
+        await _retireDevice(deviceKey, 'user_cancelled');
+      }
       return;
     }
+    for (final attempt in _activeAttempts.values) {
+      attempt.cancelled = true;
+    }
     for (final jobId in _activeJobIdByDevice.values.toList(growable: false)) {
-      frb.cancelUpload(jobId: jobId);
+      if (_bound) frb.cancelUpload(jobId: jobId);
     }
     final jobId = _activeJobId;
-    if (jobId != null) {
+    if (jobId != null && _bound) {
       frb.cancelUpload(jobId: jobId);
     }
     await retireAll('user_cancelled', newStatus: BleAdapterStatus.ready);
@@ -1593,6 +1640,9 @@ class BleBridgeController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    for (final attempt in _activeAttempts.values) {
+      attempt.cancelled = true;
+    }
     if (_bound) {
       for (final jobId in _activeJobIdByDevice.values.toList(growable: false)) {
         frb.cancelUpload(jobId: jobId);
@@ -1604,6 +1654,9 @@ class BleBridgeController extends ChangeNotifier {
       final probeId = _probingJobId;
       if (probeId != null) {
         frb.cancelUpload(jobId: probeId);
+      }
+      if (_ownerId > BigInt.zero) {
+        frb.bleReleaseOwnerLeases(ownerId: _ownerId);
       }
     }
     unawaited(_availSub?.cancel());

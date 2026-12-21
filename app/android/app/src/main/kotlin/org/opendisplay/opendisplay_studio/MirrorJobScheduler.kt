@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Build
 import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Schedules headless background mirror runs via Android's [JobScheduler]
@@ -26,6 +27,204 @@ object MirrorJobScheduler {
     // Android enforces a 15-minute minimum for periodic JobScheduler jobs.
     private const val MIN_PERIODIC_MS = 15L * 60L * 1000L
     private const val IMMEDIATE_COOLDOWN_MS = 15_000L
+
+    private val rulesLock = Any()
+
+    /**
+     * Atomically mutates the persisted mirror rules JSON inside a single
+     * process-wide lock backed by synchronous `SharedPreferences.commit()`,
+     * preventing cross-engine (UI + headless) lost updates and revision races.
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun applyRuleMutation(context: Context, args: Map<String, Any?>): String = synchronized(rulesLock) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_MIRROR_RULES, null)
+        val arr = try {
+            if (!raw.isNullOrEmpty()) JSONArray(raw) else JSONArray()
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        val op = args["op"] as? String ?: return@synchronized arr.toString()
+        val id = args["id"] as? String ?: return@synchronized arr.toString()
+
+        var idx = -1
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optString("id") == id) {
+                idx = i
+                break
+            }
+        }
+
+        fun filterObjByTargets(src: JSONObject?, valid: Set<String>): JSONObject {
+            val out = JSONObject()
+            if (src == null) return out
+            val keys = src.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (valid.contains(k)) out.put(k, src.get(k))
+            }
+            return out
+        }
+
+        when (op) {
+            "remove" -> {
+                if (idx >= 0) arr.remove(idx)
+            }
+            "setEnabled" -> {
+                if (idx >= 0) {
+                    val obj = arr.getJSONObject(idx)
+                    obj.put("enabled", args["enabled"] as? Boolean ?: true)
+                    obj.put("revision", obj.optInt("revision", 0) + 1)
+                }
+            }
+            "upsert" -> {
+                val ruleJson = args["ruleJson"] as? String
+                if (!ruleJson.isNullOrEmpty()) {
+                    val incoming = JSONObject(ruleJson)
+                    val minSec = incoming.optInt("minIntervalSeconds", 300).coerceIn(10, 86400)
+                    if (incoming.has("maxIntervalSeconds") && !incoming.isNull("maxIntervalSeconds")) {
+                        val maxSec = incoming.optInt("maxIntervalSeconds", minSec)
+                        incoming.put("maxIntervalSeconds", maxOf(maxSec, minSec))
+                    }
+                    if (idx < 0) {
+                        incoming.put("revision", incoming.optInt("revision", 0) + 1)
+                        arr.put(incoming)
+                    } else {
+                        val prev = arr.getJSONObject(idx)
+                        val prevRev = prev.optInt("revision", 0)
+                        val inRev = incoming.optInt("revision", 0)
+                        val validTargets = HashSet<String>()
+                        val tArr = incoming.optJSONArray("targetDeviceKeys")
+                        if (tArr != null) {
+                            for (t in 0 until tArr.length()) {
+                                val k = tArr.optString(t, "")
+                                if (k.isNotEmpty()) validTargets.add(k)
+                            }
+                        }
+                        if (inRev < prevRev) {
+                            incoming.put("enabled", prev.optBoolean("enabled", true))
+                        }
+                        incoming.put("lastSentByTargetMs", filterObjByTargets(prev.optJSONObject("lastSentByTargetMs"), validTargets))
+                        incoming.put("lastContentKeyByTarget", filterObjByTargets(prev.optJSONObject("lastContentKeyByTarget"), validTargets))
+                        incoming.put("partialCountByTarget", filterObjByTargets(prev.optJSONObject("partialCountByTarget"), validTargets))
+                        incoming.put("lastFailedByTargetMs", filterObjByTargets(prev.optJSONObject("lastFailedByTargetMs"), validTargets))
+                        incoming.put("failureCountByTarget", filterObjByTargets(prev.optJSONObject("failureCountByTarget"), validTargets))
+                        val prevPending = prev.optJSONArray("pendingTargets")
+                        val nextPending = JSONArray()
+                        if (prevPending != null) {
+                            for (p in 0 until prevPending.length()) {
+                                val k = prevPending.optString(p, "")
+                                if (validTargets.contains(k)) nextPending.put(k)
+                            }
+                        }
+                        incoming.put("pendingTargets", nextPending)
+                        incoming.put("revision", prevRev + 1)
+                        arr.put(idx, incoming)
+                    }
+                }
+            }
+            "recordSent" -> {
+                if (idx >= 0) {
+                    val obj = arr.getJSONObject(idx)
+                    val targetKey = args["targetKey"] as? String ?: ""
+                    val nowMs = (args["nowMs"] as? Number)?.toLong() ?: 0L
+                    val expectedRev = (args["expectedRevision"] as? Number)?.toInt()
+                    val curRev = obj.optInt("revision", 0)
+                    if (targetKey.isNotEmpty() && (expectedRev == null || expectedRev == curRev)) {
+                        val sentMap = obj.optJSONObject("lastSentByTargetMs") ?: JSONObject()
+                        val prevTs = if (sentMap.has(targetKey)) sentMap.optLong(targetKey, 0L) else -1L
+                        if (prevTs < nowMs) {
+                            sentMap.put(targetKey, nowMs)
+                            obj.put("lastSentByTargetMs", sentMap)
+                            val contentKey = args["contentKey"] as? String
+                            if (!contentKey.isNullOrEmpty()) {
+                                val contentMap = obj.optJSONObject("lastContentKeyByTarget") ?: JSONObject()
+                                contentMap.put(targetKey, contentKey)
+                                obj.put("lastContentKeyByTarget", contentMap)
+                            }
+                            val partialMap = obj.optJSONObject("partialCountByTarget") ?: JSONObject()
+                            val usedFull = args["usedFullRefresh"] as? Boolean ?: true
+                            partialMap.put(targetKey, if (usedFull) 0 else partialMap.optInt(targetKey, 0) + 1)
+                            obj.put("partialCountByTarget", partialMap)
+                            obj.optJSONObject("lastFailedByTargetMs")?.remove(targetKey)
+                            obj.optJSONObject("failureCountByTarget")?.remove(targetKey)
+                            val pend = obj.optJSONArray("pendingTargets")
+                            if (pend != null) {
+                                val kept = JSONArray()
+                                for (p in 0 until pend.length()) {
+                                    val k = pend.optString(p, "")
+                                    if (k.isNotEmpty() && k != targetKey) kept.put(k)
+                                }
+                                obj.put("pendingTargets", kept)
+                            }
+                        }
+                    }
+                }
+            }
+            "recordFailed" -> {
+                if (idx >= 0) {
+                    val obj = arr.getJSONObject(idx)
+                    val targetKey = args["targetKey"] as? String ?: ""
+                    val nowMs = (args["nowMs"] as? Number)?.toLong() ?: 0L
+                    val expectedRev = (args["expectedRevision"] as? Number)?.toInt()
+                    val curRev = obj.optInt("revision", 0)
+                    if (targetKey.isNotEmpty() && (expectedRev == null || expectedRev == curRev)) {
+                        val failedMap = obj.optJSONObject("lastFailedByTargetMs") ?: JSONObject()
+                        failedMap.put(targetKey, nowMs)
+                        obj.put("lastFailedByTargetMs", failedMap)
+                        val countMap = obj.optJSONObject("failureCountByTarget") ?: JSONObject()
+                        countMap.put(targetKey, (countMap.optInt(targetKey, 0) + 1).coerceIn(1, 10))
+                        obj.put("failureCountByTarget", countMap)
+                    }
+                }
+            }
+            "markPending" -> {
+                if (idx >= 0) {
+                    val obj = arr.getJSONObject(idx)
+                    if (obj.optBoolean("enabled", true)) {
+                        val keysToAdd = args["targetKeys"] as? List<*> ?: emptyList<Any>()
+                        val existing = HashSet<String>()
+                        val pend = obj.optJSONArray("pendingTargets") ?: JSONArray()
+                        for (p in 0 until pend.length()) {
+                            val k = pend.optString(p, "")
+                            if (k.isNotEmpty()) existing.add(k)
+                        }
+                        for (k in keysToAdd) {
+                            if (k is String && k.isNotEmpty() && existing.add(k)) {
+                                pend.put(k)
+                            }
+                        }
+                        obj.put("pendingTargets", pend)
+                    }
+                }
+            }
+            "clearPending" -> {
+                if (idx >= 0) {
+                    val obj = arr.getJSONObject(idx)
+                    val targetKey = args["targetKey"] as? String ?: ""
+                    val expectedRev = (args["expectedRevision"] as? Number)?.toInt()
+                    val curRev = obj.optInt("revision", 0)
+                    if (targetKey.isNotEmpty() && (expectedRev == null || expectedRev == curRev)) {
+                        val pend = obj.optJSONArray("pendingTargets")
+                        if (pend != null) {
+                            val kept = JSONArray()
+                            for (p in 0 until pend.length()) {
+                                val k = pend.optString(p, "")
+                                if (k.isNotEmpty() && k != targetKey) kept.put(k)
+                            }
+                            obj.put("pendingTargets", kept)
+                        }
+                    }
+                }
+            }
+        }
+
+        val outJson = arr.toString()
+        prefs.edit().putString(KEY_MIRROR_RULES, outJson).commit()
+        syncPeriodic(context)
+        outJson
+    }
 
     @Volatile
     private var lastImmediateScheduleMs: Long = 0L
@@ -355,8 +554,11 @@ object MirrorJobScheduler {
                         consider(backoffRem)
                     }
                     if (maxMs > 0L && lastSent > 0L) {
-                        val hbRem = (maxMs - (nowMs - lastSent)).coerceAtLeast(0L)
-                        consider(maxOf(hbRem, backoffRem).coerceAtLeast(1_500L))
+                        val effMaxMs = maxOf(maxMs, minMs)
+                        val hbRem = effMaxMs - (nowMs - lastSent)
+                        if (hbRem > 0L) {
+                            consider(maxOf(hbRem, backoffRem))
+                        }
                     }
                 }
             }

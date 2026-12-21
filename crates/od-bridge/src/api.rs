@@ -133,14 +133,14 @@ fn next_job_counter() -> &'static AtomicU64 {
     &COUNTER
 }
 
-fn cancel_registry() -> &'static Mutex<HashMap<u64, Arc<AtomicBool>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
+type CancelState = (
+    HashMap<u64, Arc<AtomicBool>>,
+    std::collections::HashSet<u64>,
+);
 
-fn early_cancelled_jobs() -> &'static Mutex<std::collections::HashSet<u64>> {
-    static SET: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+fn cancel_state() -> &'static Mutex<CancelState> {
+    static STATE: OnceLock<Mutex<CancelState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new((HashMap::new(), std::collections::HashSet::new())))
 }
 
 struct JobGuard {
@@ -150,14 +150,10 @@ struct JobGuard {
 
 impl JobGuard {
     fn register(job_id: u64) -> Self {
-        let already_cancelled = early_cancelled_jobs()
-            .lock()
-            .map(|mut s| s.remove(&job_id))
-            .unwrap_or(false);
+        let mut st = cancel_state().lock().unwrap_or_else(|e| e.into_inner());
+        let already_cancelled = st.1.remove(&job_id);
         let flag = Arc::new(AtomicBool::new(already_cancelled));
-        if let Ok(mut map) = cancel_registry().lock() {
-            map.insert(job_id, Arc::clone(&flag));
-        }
+        st.0.insert(job_id, Arc::clone(&flag));
         Self {
             job_id,
             cancelled: flag,
@@ -171,12 +167,9 @@ impl JobGuard {
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = cancel_registry().lock() {
-            map.remove(&self.job_id);
-        }
-        if let Ok(mut set) = early_cancelled_jobs().lock() {
-            set.remove(&self.job_id);
-        }
+        let mut st = cancel_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.0.remove(&self.job_id);
+        st.1.remove(&self.job_id);
     }
 }
 
@@ -187,33 +180,27 @@ pub fn allocate_job_id() -> u64 {
 }
 
 /// Request cancellation of a job. Returns `true` if the job was already active
-/// inside Rust, and always retains early cancellation if it is still in setup.
+/// inside Rust, and atomically retains early cancellation if still in setup.
 #[flutter_rust_bridge::frb(sync)]
 pub fn cancel_upload(job_id: u64) -> bool {
-    if let Ok(mut set) = early_cancelled_jobs().lock() {
-        set.insert(job_id);
+    let mut st = cancel_state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(flag) = st.0.get(&job_id) {
+        flag.store(true, Ordering::SeqCst);
+        return true;
     }
-    if let Ok(map) = cancel_registry().lock() {
-        if let Some(flag) = map.get(&job_id) {
-            flag.store(true, Ordering::SeqCst);
-            return true;
-        }
-    }
+    st.1.insert(job_id);
     false
 }
 
 /// Returns `true` if cancellation was requested for `job_id`.
 #[flutter_rust_bridge::frb(sync)]
 pub fn is_job_cancelled(job_id: u64) -> bool {
-    if let Ok(set) = early_cancelled_jobs().lock() {
-        if set.contains(&job_id) {
-            return true;
-        }
+    let st = cancel_state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.1.contains(&job_id) {
+        return true;
     }
-    if let Ok(map) = cancel_registry().lock() {
-        if let Some(flag) = map.get(&job_id) {
-            return flag.load(Ordering::SeqCst);
-        }
+    if let Some(flag) = st.0.get(&job_id) {
+        return flag.load(Ordering::SeqCst);
     }
     false
 }
@@ -221,22 +208,34 @@ pub fn is_job_cancelled(job_id: u64) -> bool {
 /// Releases any early-cancellation marker when a job exits before entering Rust.
 #[flutter_rust_bridge::frb(sync)]
 pub fn release_job_id(job_id: u64) {
-    if let Ok(mut set) = early_cancelled_jobs().lock() {
-        set.remove(&job_id);
-    }
+    let mut st = cancel_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.1.remove(&job_id);
+}
+
+/// Allocates a unique controller/engine owner ID for per-device BLE leases.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_allocate_owner_id() -> u64 {
+    crate::ble::ble_allocate_owner_id()
 }
 
 /// Acquires the process-wide per-device exclusive BLE lease for `device_key`.
 /// Returns `false` if another controller or engine already holds the lease.
 #[flutter_rust_bridge::frb(sync)]
-pub fn ble_try_acquire_device_lease(device_key: String, job_id: u64) -> bool {
-    crate::ble::ble_try_acquire_device_lease(device_key, job_id)
+pub fn ble_try_acquire_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
+    crate::ble::ble_try_acquire_device_lease(device_key, owner_id, job_id)
 }
 
-/// Releases the process-wide per-device BLE lease iff held by `job_id`.
+/// Releases the process-wide per-device BLE lease iff held by `(owner_id, job_id)`.
 #[flutter_rust_bridge::frb(sync)]
-pub fn ble_release_device_lease(device_key: String, job_id: u64) -> bool {
-    crate::ble::ble_release_device_lease(device_key, job_id)
+pub fn ble_release_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
+    crate::ble::ble_release_device_lease(device_key, owner_id, job_id)
+}
+
+/// Releases all per-device BLE leases held by `owner_id` (e.g., on controller
+/// disposal or forced engine retirement). Returns the number of leases freed.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_release_owner_leases(owner_id: u64) -> u32 {
+    crate::ble::ble_release_owner_leases(owner_id)
 }
 
 /// List built-in scripted Rust devices for the `OD-42` A1 Studio shell and tests.

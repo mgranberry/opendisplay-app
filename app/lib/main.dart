@@ -1884,6 +1884,7 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   Future<void> _runDueAutoMirrorRules({bool force = false}) async {
     if (_autoMirrorBusy || !mounted) return;
+    if (!force && (!_policyHydrated || !_mirrorRules.isLoaded)) return;
     _autoMirrorBusy = true;
     try {
       final dispatcher = MirrorDispatcher(

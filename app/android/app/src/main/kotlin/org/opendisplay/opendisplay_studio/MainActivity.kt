@@ -212,6 +212,13 @@ class MainActivity : FlutterActivity() {
                         MirrorJobScheduler.syncPeriodic(applicationContext)
                         result.success(true)
                     }
+                    "mutateMirrorRule" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                        result.success(
+                            MirrorJobScheduler.applyRuleMutation(applicationContext, args),
+                        )
+                    }
                     "loadMirrorPolicy" -> result.success(
                         prefs.getString(MirrorJobScheduler.KEY_MIRROR_POLICY, null),
                     )

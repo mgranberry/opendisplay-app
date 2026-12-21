@@ -148,12 +148,16 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
 
   void _save() {
     final targetList = _selectedTargets.toList(growable: false);
+    final effectiveMax = (_maxIntervalSeconds != null &&
+            _maxIntervalSeconds! < _minIntervalSeconds)
+        ? _minIntervalSeconds
+        : _maxIntervalSeconds;
     final updated = widget.rule.copyWith(
       targetDeviceKeys: targetList,
       enabled: targetList.isNotEmpty ? widget.rule.enabled : false,
       minIntervalSeconds: _minIntervalSeconds,
-      maxIntervalSeconds: _maxIntervalSeconds,
-      clearMaxInterval: _maxIntervalSeconds == null,
+      maxIntervalSeconds: effectiveMax,
+      clearMaxInterval: effectiveMax == null,
       watchRegion: _watchRegion,
       clearWatchRegion: _watchRegion == null,
       onlyOnUpdate: true,

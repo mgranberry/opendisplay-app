@@ -410,34 +410,52 @@ pub(crate) fn device_cache() -> &'static Mutex<DeviceCache> {
     CACHE.get_or_init(|| Mutex::new(DeviceCache::default()))
 }
 
-fn device_leases() -> &'static Mutex<HashMap<String, u64>> {
-    static LEASES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+fn next_owner_counter() -> &'static std::sync::atomic::AtomicU64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    &COUNTER
+}
+
+pub fn ble_allocate_owner_id() -> u64 {
+    next_owner_counter().fetch_add(1, Ordering::Relaxed)
+}
+
+fn device_leases() -> &'static Mutex<HashMap<String, (u64, u64)>> {
+    static LEASES: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
     LEASES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Acquires a process-wide per-device exclusive BLE lease for `device_key`.
-/// Distinct devices never block each other; competing controllers/engines
-/// targeting the same `device_key` are serialized cleanly.
-pub fn ble_try_acquire_device_lease(device_key: String, job_id: u64) -> bool {
+/// Acquires a process-wide per-device exclusive BLE lease for `device_key`
+/// bound to `(owner_id, job_id)`. Distinct devices never block each other;
+/// competing controllers/engines targeting the same `device_key` are
+/// serialized cleanly.
+pub fn ble_try_acquire_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
     let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
     match leases.entry(device_key) {
         std::collections::hash_map::Entry::Vacant(v) => {
-            v.insert(job_id);
+            v.insert((owner_id, job_id));
             true
         }
         std::collections::hash_map::Entry::Occupied(_) => false,
     }
 }
 
-/// Releases the per-device BLE lease iff currently held by `job_id`.
-pub fn ble_release_device_lease(device_key: String, job_id: u64) -> bool {
+/// Releases the per-device BLE lease iff currently held by `(owner_id, job_id)`.
+pub fn ble_release_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
     let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
-    if leases.get(&device_key).copied() == Some(job_id) {
+    if leases.get(&device_key).copied() == Some((owner_id, job_id)) {
         leases.remove(&device_key);
         true
     } else {
         false
     }
+}
+
+/// Releases all per-device BLE leases held by `owner_id`.
+pub fn ble_release_owner_leases(owner_id: u64) -> u32 {
+    let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
+    let before = leases.len();
+    leases.retain(|_, (owner, _)| *owner != owner_id);
+    u32::try_from(before - leases.len()).unwrap_or(u32::MAX)
 }
 
 type TxSinkFn = Arc<dyn Fn(BleTxCommand) + Send + Sync>;

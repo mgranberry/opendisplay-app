@@ -678,7 +678,18 @@ void main() {
       await store1.load();
       expect(store1.ruleForId(rule.id)!.enabled, isFalse);
 
-      // MirrorPolicy persistence round-trip.
+      // Stale edit from an older copy must preserve live checkpoints, disabled state,
+      // and normalize incompatible maxIntervalSeconds < minIntervalSeconds.
+      final staleCopy = rule.copyWith(minIntervalSeconds: 900, maxIntervalSeconds: 300);
+      await store1.upsert(staleCopy);
+      await store1.load();
+      final afterEdit = store1.ruleForId(rule.id)!;
+      expect(afterEdit.enabled, isFalse);
+      expect(afterEdit.lastSentByTargetMs, {'tag-A': 100, 'tag-B': 100});
+      expect(afterEdit.maxIntervalSeconds, 900);
+      expect(afterEdit.isHeartbeatDue('tag-A', 301000), isFalse);
+
+      // MirrorPolicy persistence round-trip + fail-closed on corrupt JSON.
       const policy = MirrorPolicy(
         notificationsEnabled: false,
         widgetsEnabled: false,
@@ -687,8 +698,67 @@ void main() {
       await store1.savePolicy(policy);
       expect(await store2.loadPolicy(), policy);
 
+      persistence._policyJson = '{corrupt';
+      final failClosed = await store2.loadPolicy();
+      expect(failClosed.notificationsEnabled, isFalse);
+      expect(failClosed.widgetsEnabled, isFalse);
+      expect(failClosed.privacyFilter, MirrorPrivacyFilter.icon);
+
       store1.dispose();
       store2.dispose();
+    },
+  );
+
+  test(
+    'OD-131 inspectRenderedMirrorFrame rejects all-transparent blank frame (91cd05a5 incident)',
+    () async {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      // Draw nothing -> 16x16 all-zero transparent RGBA pixels.
+      canvas.drawRect(
+        const Rect.fromLTWH(0, 0, 16, 16),
+        Paint()..color = const Color(0x00000000),
+      );
+      final pic = recorder.endRecording();
+      final img = await pic.toImage(16, 16);
+      final png = (await img.toByteData(format: ui.ImageByteFormat.png))!
+          .buffer
+          .asUint8List();
+      img.dispose();
+      pic.dispose();
+
+      final bad = await inspectRenderedMirrorFrame(
+        png,
+        expectedWidth: 16,
+        expectedHeight: 16,
+        requireOpaqueBackground: true,
+      );
+      expect(bad.isValid, isFalse);
+      expect(bad.alphaZeroCount, 16 * 16);
+
+      // Opaque white frame passes inspection.
+      final rec2 = ui.PictureRecorder();
+      final c2 = Canvas(rec2);
+      c2.drawRect(
+        const Rect.fromLTWH(0, 0, 16, 16),
+        Paint()..color = const Color(0xFFFFFFFF),
+      );
+      final pic2 = rec2.endRecording();
+      final img2 = await pic2.toImage(16, 16);
+      final png2 = (await img2.toByteData(format: ui.ImageByteFormat.png))!
+          .buffer
+          .asUint8List();
+      img2.dispose();
+      pic2.dispose();
+
+      final good = await inspectRenderedMirrorFrame(
+        png2,
+        expectedWidth: 16,
+        expectedHeight: 16,
+        requireOpaqueBackground: true,
+      );
+      expect(good.isValid, isTrue);
+      expect(good.alphaZeroCount, 0);
     },
   );
 }

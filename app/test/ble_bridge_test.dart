@@ -573,24 +573,71 @@ void main() {
 
       // Lease must be cleanly released so a subsequent attempt can proceed.
       sharedDriver.connectGate = null;
+      final testOwner = frb.bleAllocateOwnerId();
       expect(
         frb.bleTryAcquireDeviceLease(
           deviceKey: 'AA:BB:CC:DD:EE:99',
+          ownerId: testOwner,
           jobId: BigInt.from(99999),
         ),
         isTrue,
       );
-      expect(
-        frb.bleReleaseDeviceLease(
-          deviceKey: 'AA:BB:CC:DD:EE:99',
-          jobId: BigInt.from(99999),
-        ),
-        isTrue,
-      );
+      // Owner-scoped retirement frees stranded leases cleanly.
+      expect(frb.bleReleaseOwnerLeases(ownerId: testOwner), 1);
 
       c1.dispose();
       c2.dispose();
       await sharedDriver.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  test(
+    'OD-141 same-turn cancel before bind issues zero writes and idle controller cancel issues zero disconnects',
+    () async {
+      final d = _FakeBlePlatformDriver();
+      final gate = Completer<void>();
+      d.connectGate = gate;
+      const key = 'AA:BB:CC:DD:EE:98';
+      final c1 = BleBridgeController(
+        driver: d,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath!),
+      );
+      final c2 = BleBridgeController(
+        driver: d,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath),
+      );
+      const adv = BlePlatformAdv(
+        deviceKey: key,
+        localName: 'Immediate-Cancel',
+        serviceUuids16: [0x2446],
+      );
+      await c1.startScan();
+      d.emitAdv(adv);
+      await Future<void>.delayed(Duration.zero);
+      await c1.stopScan();
+      c2.selectTag(c1.selectedTag!, autoProbe: false);
+
+      // Cancel in the same Dart turn before yielding to bind/connect.
+      final f = c1.sendTestPattern();
+      await c1.cancelUpload(deviceKey: key);
+      gate.complete();
+      final result = await f.timeout(const Duration(seconds: 5));
+
+      final disconnectsBefore = d.disconnectCount;
+      await c2.cancelUpload(deviceKey: key);
+      expect(
+        [result?.outcome, d.writeCount, d.disconnectCount - disconnectsBefore],
+        ['cancelled', 0, 0],
+      );
+
+      c1.dispose();
+      c2.dispose();
+      await d.dispose();
     },
     skip: libPath == null
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'

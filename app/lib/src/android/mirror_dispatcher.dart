@@ -96,13 +96,21 @@ class MirrorDispatcher {
   final bool widgetsEnabled;
   final MirrorPolicy Function()? getLivePolicy;
 
-  MirrorPolicy _effectivePolicy() =>
-      getLivePolicy?.call() ??
-      MirrorPolicy(
-        notificationsEnabled: notificationsEnabled,
-        widgetsEnabled: widgetsEnabled,
-        privacyFilter: globalPrivacyFilter,
-      );
+  Future<MirrorPolicy> _loadLivePolicy() async {
+    if (getLivePolicy != null) {
+      return getLivePolicy!();
+    }
+    final persisted = await ruleStore.loadPolicy();
+    return MirrorPolicy(
+      notificationsEnabled:
+          notificationsEnabled && persisted.notificationsEnabled,
+      widgetsEnabled: widgetsEnabled && persisted.widgetsEnabled,
+      privacyFilter: mostRestrictivePrivacy(
+        globalPrivacyFilter,
+        persisted.privacyFilter,
+      ),
+    );
+  }
 
   /// Dispatches all due (or all enabled when [force] is true) rules grouped by
   /// device: pick a device, run its pending mirror updates, disconnect cleanly
@@ -118,6 +126,7 @@ class MirrorDispatcher {
     var sent = 0;
     var failed = 0;
     var skipped = 0;
+    var invalidFrameDeferred = false;
 
     // Group work by target device so we process one device at a time.
     final byDevice = <String, List<MirrorRule>>{};
@@ -126,6 +135,16 @@ class MirrorDispatcher {
       final targets = force ? rule.targetDeviceKeys : rule.dueTargets(nowMs);
       for (final targetKey in targets) {
         (byDevice[targetKey] ??= []).add(rule);
+      }
+      // Mark cooling sibling targets pending when another target is due so
+      // headless-only posts never strand target B after target A finishes.
+      if (!force && targets.isNotEmpty) {
+        final coolingSiblings = rule.targetDeviceKeys
+            .where((k) => !targets.contains(k) && rule.remainingCooldownMs(k, nowMs) > 0)
+            .toList(growable: false);
+        if (coolingSiblings.isNotEmpty) {
+          await ruleStore.markPending(rule.id, coolingSiblings);
+        }
       }
     }
 
@@ -159,17 +178,18 @@ class MirrorDispatcher {
       for (final rule in rulesForDevice) {
         if (shouldContinue != null && !shouldContinue()) break;
         if (ble.isUploadingDevice(targetKey)) break;
+        int? capturedRevision;
         try {
           // Check latest persisted rule state right before rendering/sending.
           final liveRule = ruleStore.ruleForId(rule.id);
-          final policyAtStart = _effectivePolicy();
+          final policyAtStart = await _loadLivePolicy();
           if (liveRule == null ||
               !liveRule.enabled ||
               !liveRule.targetDeviceKeys.contains(targetKey)) {
             skipped++;
             continue;
           }
-          final capturedRevision = liveRule.revision;
+          capturedRevision = liveRule.revision;
           if (liveRule.kind == MirrorRuleKind.notification &&
               !policyAtStart.notificationsEnabled) {
             skipped++;
@@ -203,16 +223,21 @@ class MirrorDispatcher {
           );
 
           Uint8List? png;
+          var layoutIncludedNotifications = false;
 
           if (liveRule.kind == MirrorRuleKind.notification &&
-              notificationsEnabled) {
+              policyAtStart.notificationsEnabled) {
             final match = CapturedNotification.selectBestForPackage(
               capturedNotifs,
               liveRule.sourceId,
             );
             if (match == null) {
               skipped++;
-              await ruleStore.clearPending(liveRule.id, targetKey);
+              await ruleStore.clearPending(
+                liveRule.id,
+                targetKey,
+                expectedRevision: capturedRevision,
+              );
               continue;
             }
             // Never fall back to a mismatched picture-only card when a custom
@@ -230,6 +255,18 @@ class MirrorDispatcher {
             if (effectivePrivacy == MirrorPrivacyFilter.full &&
                 (match.hasVisuals || match.hasLargeIcon)) {
               assets = await getNotificationAssets(match.key);
+              // Capture-race guard: if metadata promised a RemoteView but the
+              // asset disappeared/replaced before lookup, defer rather than
+              // silently sending a text fallback.
+              if (match.hasRemoteView &&
+                  (assets == null || assets.remoteViewPng == null)) {
+                debugPrint(
+                  '[mirror] rule=${liveRule.id} target=$targetKey deferred: remoteView asset missing on lookup',
+                );
+                invalidFrameDeferred = true;
+                skipped++;
+                continue;
+              }
             }
             png = await renderNotificationCardPng(
               match,
@@ -238,11 +275,16 @@ class MirrorDispatcher {
               privacyFilter: effectivePrivacy,
               assets: assets,
             );
-          } else if (liveRule.kind == MirrorRuleKind.widget && widgetsEnabled) {
+          } else if (liveRule.kind == MirrorRuleKind.widget &&
+              policyAtStart.widgetsEnabled) {
             final appWidgetId = int.tryParse(liveRule.sourceId);
             if (appWidgetId == null) {
               skipped++;
-              await ruleStore.clearPending(liveRule.id, targetKey);
+              await ruleStore.clearPending(
+                liveRule.id,
+                targetKey,
+                expectedRevision: capturedRevision,
+              );
               continue;
             }
             png = await captureWidgetSnapshot(
@@ -252,12 +294,17 @@ class MirrorDispatcher {
               scaleFactor: 1.0,
               targetDensity: metrics.effectiveDensity,
             );
-          } else if (liveRule.kind == MirrorRuleKind.layout && widgetsEnabled) {
+          } else if (liveRule.kind == MirrorRuleKind.layout &&
+              policyAtStart.widgetsEnabled) {
             final board = layoutStore.boardForId(liveRule.sourceId);
             if (board == null || board.items.isEmpty) {
               // Never fall back to another board if the configured one is missing.
               skipped++;
-              await ruleStore.clearPending(liveRule.id, targetKey);
+              await ruleStore.clearPending(
+                liveRule.id,
+                targetKey,
+                expectedRevision: capturedRevision,
+              );
               continue;
             }
             final itemPngs = <String, Uint8List>{};
@@ -276,14 +323,14 @@ class MirrorDispatcher {
                 if (snap != null && snap.isNotEmpty) {
                   itemPngs[item.id] = snap;
                 }
-              } else if (notificationsEnabled) {
+              } else if (policyAtStart.notificationsEnabled) {
                 final match = CapturedNotification.selectBestForPackage(
                   capturedNotifs,
                   item.sourceId,
                 );
                 if (match == null) continue;
                 final itemPrivacy = mostRestrictivePrivacy(
-                  globalPrivacyFilter,
+                  policyAtStart.privacyFilter,
                   item.privacyFilter,
                 );
                 if (itemPrivacy == MirrorPrivacyFilter.full &&
@@ -295,6 +342,10 @@ class MirrorDispatcher {
                 if (itemPrivacy == MirrorPrivacyFilter.full &&
                     (match.hasVisuals || match.hasLargeIcon)) {
                   assets = await getNotificationAssets(match.key);
+                  if (match.hasRemoteView &&
+                      (assets == null || assets.remoteViewPng == null)) {
+                    continue;
+                  }
                 }
                 itemPngs[item.id] = await renderNotificationCardPng(
                   match,
@@ -303,11 +354,16 @@ class MirrorDispatcher {
                   privacyFilter: itemPrivacy,
                   assets: assets,
                 );
+                layoutIncludedNotifications = true;
               }
             }
             if (itemPngs.isEmpty) {
               skipped++;
-              await ruleStore.clearPending(liveRule.id, targetKey);
+              await ruleStore.clearPending(
+                liveRule.id,
+                targetKey,
+                expectedRevision: capturedRevision,
+              );
               continue;
             }
             png = await composeLayoutPng(
@@ -320,7 +376,11 @@ class MirrorDispatcher {
 
           if (png == null || png.isEmpty) {
             skipped++;
-            await ruleStore.clearPending(liveRule.id, targetKey);
+            await ruleStore.clearPending(
+              liveRule.id,
+              targetKey,
+              expectedRevision: capturedRevision,
+            );
             continue;
           }
 
@@ -329,11 +389,29 @@ class MirrorDispatcher {
           );
           final renderTag =
               '${colorSchemeWire}_${liveRule.algorithm}_${effectivePrivacy.name}_${liveRule.autoContrast}';
-          final contentKey = await mirrorVisualSignature(
+          final inspection = await inspectRenderedMirrorFrame(
             png,
             tag: renderTag,
             watchRegion: liveRule.watchRegion,
+            expectedWidth: liveRule.kind == MirrorRuleKind.widget ? null : width,
+            expectedHeight: liveRule.kind == MirrorRuleKind.widget ? null : height,
+            requireOpaqueBackground: liveRule.kind != MirrorRuleKind.widget,
           );
+          if (!inspection.isValid) {
+            // Immediate containment for blank/transparent raster readback failures:
+            // reject before signature comparison, heartbeat, or upload, preserve
+            // last good checkpoint, and request a short bounded retry.
+            debugPrint(
+              '[mirror] rule=${liveRule.id} target=$targetKey rejected invalid frame: '
+              'reason=${inspection.invalidReason} dims=${inspection.width}x${inspection.height} '
+              'alphaZero=${inspection.alphaZeroCount} nonWhite=${inspection.nonWhiteCount} '
+              'sig=${inspection.signature}',
+            );
+            invalidFrameDeferred = true;
+            skipped++;
+            continue;
+          }
+          final contentKey = inspection.signature;
           final heartbeatDue = liveRule.isHeartbeatDue(targetKey, nowMs);
           if (!force &&
               !heartbeatDue &&
@@ -341,15 +419,23 @@ class MirrorDispatcher {
             debugPrint(
               '[mirror] rule=${liveRule.id} target=$targetKey skipped: unchanged',
             );
-            await ruleStore.clearPending(liveRule.id, targetKey);
+            await ruleStore.clearPending(
+              liveRule.id,
+              targetKey,
+              expectedRevision: capturedRevision,
+            );
             skipped++;
             continue;
           }
 
-          // Re-verify policy, rule revision, and cancellation immediately before transmission.
+          // Re-verify live persisted policy, layout notification permissions,
+          // rule revision, and cancellation immediately before transmission.
           if (shouldContinue != null && !shouldContinue()) break;
           if (ble.isUploadingDevice(targetKey)) break;
-          final policyBeforeSend = _effectivePolicy();
+          final policyBeforeSend = await _loadLivePolicy();
+          if (getLivePolicy == null) {
+            await ruleStore.load();
+          }
           final freshRule = ruleStore.ruleForId(liveRule.id);
           if (freshRule == null ||
               !freshRule.enabled ||
@@ -366,6 +452,13 @@ class MirrorDispatcher {
           if ((freshRule.kind == MirrorRuleKind.widget ||
                   freshRule.kind == MirrorRuleKind.layout) &&
               !policyBeforeSend.widgetsEnabled) {
+            skipped++;
+            continue;
+          }
+          if (layoutIncludedNotifications &&
+              (!policyBeforeSend.notificationsEnabled ||
+                  policyBeforeSend.privacyFilter !=
+                      policyAtStart.privacyFilter)) {
             skipped++;
             continue;
           }
@@ -437,6 +530,7 @@ class MirrorDispatcher {
             rule.id,
             targetKey,
             DateTime.now().millisecondsSinceEpoch,
+            expectedRevision: capturedRevision,
           );
           debugPrint(
             '[mirror] rule=${rule.id} target=$targetKey error=$err',
@@ -458,13 +552,17 @@ class MirrorDispatcher {
       ]);
     }
 
+    var nextDelay = _computeSoonestCooldownDelay(
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    if (invalidFrameDeferred && (nextDelay == null || nextDelay > 5000)) {
+      nextDelay = 5000;
+    }
     return MirrorDispatchReport(
       sent: sent,
       failed: failed,
       skipped: skipped,
-      nextPendingDelayMs: _computeSoonestCooldownDelay(
-        DateTime.now().millisecondsSinceEpoch,
-      ),
+      nextPendingDelayMs: nextDelay,
     );
   }
 

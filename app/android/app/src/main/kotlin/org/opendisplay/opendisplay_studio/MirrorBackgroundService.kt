@@ -158,6 +158,7 @@ class MirrorBackgroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private var runActive = false
+    private var runGeneration: Long = 0L
     private var pendingRerun = false
     private var persistentMode = false
     private var scheduledDelayedAtMs = 0L
@@ -169,9 +170,10 @@ class MirrorBackgroundService : Service() {
     }
 
     private val timeoutRunnable = Runnable {
+        val gen = runGeneration
         val msg = "Headless mirror run timed out after ${SAFETY_TIMEOUT_MS / 1000}s"
         MirrorJobScheduler.recordStatus(applicationContext, "timeout", msg)
-        finishActiveRun("timeout", msg)
+        finishActiveRun(gen, "timeout", msg)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -188,6 +190,10 @@ class MirrorBackgroundService : Service() {
             lastIdleStatusText
         }
         if (!startForegroundCompat(initialText, useConnectedDeviceOnly = canPersist)) {
+            if (rulesEnabled && action != ACTION_ENSURE_PERSISTENT) {
+                // Retain the trigger when OS FGS promotion fails after start acceptance.
+                MirrorJobScheduler.scheduleDelayed(applicationContext, 15_000L)
+            }
             stopServiceCompletely()
             return START_NOT_STICKY
         }
@@ -268,6 +274,7 @@ class MirrorBackgroundService : Service() {
         scheduledDelayedAtMs = 0L
         MirrorJobScheduler.cancelImmediate(applicationContext)
         runActive = true
+        val myGen = ++runGeneration
         isRunning = true
         pendingRerun = false
 
@@ -281,11 +288,11 @@ class MirrorBackgroundService : Service() {
         mainHandler.postDelayed(timeoutRunnable, SAFETY_TIMEOUT_MS)
 
         try {
-            launchHeadlessEngine()
+            launchHeadlessEngine(myGen)
         } catch (err: Exception) {
             val msg = err.message ?: "Failed to start headless Flutter engine"
             MirrorJobScheduler.recordStatus(applicationContext, "error", msg)
-            finishActiveRun("error", msg)
+            finishActiveRun(myGen, "error", msg)
         }
     }
 
@@ -368,7 +375,7 @@ class MirrorBackgroundService : Service() {
         }
     }
 
-    private fun launchHeadlessEngine() {
+    private fun launchHeadlessEngine(myGen: Long) {
         val loader = FlutterInjector.instance().flutterLoader()
         if (!loader.initialized()) {
             loader.startInitialization(applicationContext)
@@ -392,7 +399,7 @@ class MirrorBackgroundService : Service() {
                     val nextDelayMs = (call.argument<Number>("nextDelayMs"))?.toLong()
                     MirrorJobScheduler.recordStatus(applicationContext, status, summary)
                     result.success(true)
-                    mainHandler.post { finishActiveRun(status, summary, nextDelayMs) }
+                    mainHandler.post { finishActiveRun(myGen, status, summary, nextDelayMs) }
                 }
                 else -> result.notImplemented()
             }
@@ -410,6 +417,13 @@ class MirrorBackgroundService : Service() {
                 "saveMirrorRules" -> {
                     prefs.edit().putString(MirrorJobScheduler.KEY_MIRROR_RULES, call.argument<String>("json")).apply()
                     result.success(true)
+                }
+                "mutateMirrorRule" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                    result.success(
+                        MirrorJobScheduler.applyRuleMutation(applicationContext, args),
+                    )
                 }
                 "loadMirrorPolicy" -> result.success(
                     prefs.getString(MirrorJobScheduler.KEY_MIRROR_POLICY, null),
@@ -475,11 +489,13 @@ class MirrorBackgroundService : Service() {
                             try {
                                 val png = host.encodeAndRecyclePng(bitmap)
                                 mainHandler.post {
-                                    if (runActive) result.success(png)
+                                    if (runActive && runGeneration == myGen) result.success(png)
                                 }
                             } catch (err: Exception) {
                                 mainHandler.post {
-                                    if (runActive) result.error("snapshot_failed", err.message, null)
+                                    if (runActive && runGeneration == myGen) {
+                                        result.error("snapshot_failed", err.message, null)
+                                    }
                                 }
                             }
                         }
@@ -561,8 +577,13 @@ class MirrorBackgroundService : Service() {
         isRunning = false
     }
 
-    private fun finishActiveRun(status: String, summary: String, nextDelayMs: Long? = null) {
-        if (!runActive) return
+    private fun finishActiveRun(
+        expectedGen: Long,
+        status: String,
+        summary: String,
+        nextDelayMs: Long? = null,
+    ) {
+        if (!runActive || runGeneration != expectedGen) return
         val shouldRerun = pendingRerun
         pendingRerun = false
         teardownActiveEngine()
@@ -574,11 +595,17 @@ class MirrorBackgroundService : Service() {
             "Auto-mirror active · Watching for updates ($timeStr)"
         }
 
-        val durableNextDelay = nextDelayMs
-            ?: MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
+        val nativeDelay = MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
+        val durableNextDelay = when {
+            nextDelayMs != null && nextDelayMs > 0L && nativeDelay != null && nativeDelay > 0L ->
+                minOf(nextDelayMs, nativeDelay)
+            nextDelayMs != null && nextDelayMs > 0L -> nextDelayMs
+            nativeDelay != null && nativeDelay > 0L -> nativeDelay
+            else -> null
+        }
         if (shouldRerun && !MainActivity.isInForeground) {
             MirrorJobScheduler.scheduleDelayed(applicationContext, IMMEDIATE_TRIGGER_DEBOUNCE_MS)
-        } else if (durableNextDelay != null && durableNextDelay > 0L) {
+        } else if (durableNextDelay != null) {
             MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
         }
 
@@ -590,7 +617,7 @@ class MirrorBackgroundService : Service() {
         updateNotification(lastIdleStatusText)
         if (shouldRerun && !MainActivity.isInForeground) {
             scheduleInServiceDelay(IMMEDIATE_TRIGGER_DEBOUNCE_MS)
-        } else if (durableNextDelay != null && durableNextDelay > 0L) {
+        } else if (durableNextDelay != null) {
             scheduleInServiceDelay(durableNextDelay)
         }
     }

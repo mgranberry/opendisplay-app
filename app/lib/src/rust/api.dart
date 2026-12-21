@@ -9,15 +9,15 @@ import 'lan.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_registry`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`, `resolve_render_settings`
+// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`, `resolve_render_settings`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `JobGuard`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
-/// Allocate a fresh monotonic job identifier and pre-register its cancellation
-/// flag so early cancellation before entering Rust is never lost.
+/// Allocate a fresh monotonic job identifier for Flutter upload requests.
 BigInt allocateJobId() => RustLib.instance.api.crateApiAllocateJobId();
 
-/// Request cancellation of a job (even if it is still in platform GATT setup).
+/// Request cancellation of a job. Returns `true` if the job was already active
+/// inside Rust, and atomically retains early cancellation if still in setup.
 bool cancelUpload({required BigInt jobId}) =>
     RustLib.instance.api.crateApiCancelUpload(jobId: jobId);
 
@@ -25,29 +25,41 @@ bool cancelUpload({required BigInt jobId}) =>
 bool isJobCancelled({required BigInt jobId}) =>
     RustLib.instance.api.crateApiIsJobCancelled(jobId: jobId);
 
-/// Releases a pre-registered job cancellation entry when a job exits before
-/// entering a Rust `JobGuard`.
+/// Releases any early-cancellation marker when a job exits before entering Rust.
 void releaseJobId({required BigInt jobId}) =>
     RustLib.instance.api.crateApiReleaseJobId(jobId: jobId);
+
+/// Allocates a unique controller/engine owner ID for per-device BLE leases.
+BigInt bleAllocateOwnerId() =>
+    RustLib.instance.api.crateApiBleAllocateOwnerId();
 
 /// Acquires the process-wide per-device exclusive BLE lease for `device_key`.
 /// Returns `false` if another controller or engine already holds the lease.
 bool bleTryAcquireDeviceLease({
   required String deviceKey,
+  required BigInt ownerId,
   required BigInt jobId,
 }) => RustLib.instance.api.crateApiBleTryAcquireDeviceLease(
   deviceKey: deviceKey,
+  ownerId: ownerId,
   jobId: jobId,
 );
 
-/// Releases the process-wide per-device BLE lease iff held by `job_id`.
+/// Releases the process-wide per-device BLE lease iff held by `(owner_id, job_id)`.
 bool bleReleaseDeviceLease({
   required String deviceKey,
+  required BigInt ownerId,
   required BigInt jobId,
 }) => RustLib.instance.api.crateApiBleReleaseDeviceLease(
   deviceKey: deviceKey,
+  ownerId: ownerId,
   jobId: jobId,
 );
+
+/// Releases all per-device BLE leases held by `owner_id` (e.g., on controller
+/// disposal or forced engine retirement). Returns the number of leases freed.
+int bleReleaseOwnerLeases({required BigInt ownerId}) =>
+    RustLib.instance.api.crateApiBleReleaseOwnerLeases(ownerId: ownerId);
 
 /// List built-in scripted Rust devices for the `OD-42` A1 Studio shell and tests.
 List<BridgeDeviceInfo> listScriptedDevices() =>

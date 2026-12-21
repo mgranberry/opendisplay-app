@@ -145,59 +145,170 @@ class WatchRegion {
   );
 }
 
-/// Computes an exact FNV-1a 32-bit digest over raw decoded RGBA pixel bytes
-/// plus render-context metadata ([tag]).
-///
-/// When [watchRegion] is provided, hashes only the RGBA pixels inside that
-/// normalized rectangle so scrolling elements outside the region (such as
-/// Dexcom G7's 30 s 1-px chart drift) do not trigger redundant refreshes.
-///
-/// Unlike compressed PNG hashing, this ignores zlib/metadata differences and
-/// `sbn.postTime` bumps. Unlike a coarse `48×30` thumbnail, this catches
-/// single-digit BG changes (`8 -> 9`), arrow rotations, and thin graph ticks.
-Future<String> mirrorVisualSignature(
+/// Result of decoding and validating an automatically rendered mirror PNG
+/// before signature comparison or upload (`OD-131` / `OD-132`).
+@immutable
+class MirrorFrameInspection {
+  const MirrorFrameInspection({
+    required this.signature,
+    required this.width,
+    required this.height,
+    required this.alphaZeroCount,
+    required this.nonWhiteCount,
+    required this.isValid,
+    this.invalidReason,
+  });
+
+  final String signature;
+  final int width;
+  final int height;
+  final int alphaZeroCount;
+  final int nonWhiteCount;
+  final bool isValid;
+  final String? invalidReason;
+}
+
+/// Decodes [pngBytes] once to raw RGBA, validates dimensions and alpha
+/// integrity (catching blank/transparent raster readback failures such as
+/// `91cd05a5`), and computes the exact visual signature over [watchRegion].
+Future<MirrorFrameInspection> inspectRenderedMirrorFrame(
   Uint8List pngBytes, {
   String tag = '',
   WatchRegion? watchRegion,
+  int? expectedWidth,
+  int? expectedHeight,
+  bool requireOpaqueBackground = true,
 }) async {
+  if (pngBytes.isEmpty) {
+    return MirrorFrameInspection(
+      signature: '${mirrorContentHash(pngBytes)}:$tag',
+      width: 0,
+      height: 0,
+      alphaZeroCount: 0,
+      nonWhiteCount: 0,
+      isValid: false,
+      invalidReason: 'empty_png',
+    );
+  }
   ui.Codec? codec;
   ui.Image? image;
   try {
     codec = await ui.instantiateImageCodec(pngBytes);
     final frame = await codec.getNextFrame();
     image = frame.image;
-    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-    if (data == null) return '${mirrorContentHash(pngBytes)}:$tag';
-    final rgba = data.buffer.asUint8List();
-    if (watchRegion == null) {
-      return 'rgba:${image.width}x${image.height}:${mirrorContentHash(rgba)}:$tag';
-    }
-    final r = watchRegion.normalized();
     final w = image.width;
     final h = image.height;
-    final x0 = (r.left * w).round().clamp(0, w - 1);
-    final y0 = (r.top * h).round().clamp(0, h - 1);
-    final x1 = (r.right * w).round().clamp(x0 + 1, w);
-    final y1 = (r.bottom * h).round().clamp(y0 + 1, h);
-    var hash = 0x811c9dc5;
-    var count = 0;
-    for (var y = y0; y < y1; y++) {
-      final rowStart = (y * w + x0) * 4;
-      final rowEnd = (y * w + x1) * 4;
-      for (var i = rowStart; i < rowEnd; i++) {
-        hash ^= rgba[i];
-        hash = (hash * 0x01000193) & 0xFFFFFFFF;
-        count++;
+    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (data == null || w <= 0 || h <= 0) {
+      return MirrorFrameInspection(
+        signature: '${mirrorContentHash(pngBytes)}:$tag',
+        width: w,
+        height: h,
+        alphaZeroCount: 0,
+        nonWhiteCount: 0,
+        isValid: false,
+        invalidReason: 'rgba_readback_null',
+      );
+    }
+    final rgba = data.buffer.asUint8List();
+    final pixelCount = w * h;
+    if (rgba.length < pixelCount * 4) {
+      return MirrorFrameInspection(
+        signature: '${mirrorContentHash(pngBytes)}:$tag',
+        width: w,
+        height: h,
+        alphaZeroCount: pixelCount,
+        nonWhiteCount: 0,
+        isValid: false,
+        invalidReason: 'rgba_truncated',
+      );
+    }
+
+    var alphaZeroCount = 0;
+    var nonWhiteCount = 0;
+    for (var i = 0; i < pixelCount * 4; i += 4) {
+      final a = rgba[i + 3];
+      if (a == 0) {
+        alphaZeroCount++;
+      } else if (rgba[i] < 250 || rgba[i + 1] < 250 || rgba[i + 2] < 250) {
+        nonWhiteCount++;
       }
     }
-    final digest = '$count:${hash.toRadixString(16).padLeft(8, '0')}';
-    return 'rgba:${w}x$h:wr(${r.tag}):$digest:$tag';
+
+    String signature;
+    if (watchRegion == null) {
+      signature = 'rgba:${w}x$h:${mirrorContentHash(rgba)}:$tag';
+    } else {
+      final r = watchRegion.normalized();
+      final x0 = (r.left * w).round().clamp(0, w - 1);
+      final y0 = (r.top * h).round().clamp(0, h - 1);
+      final x1 = (r.right * w).round().clamp(x0 + 1, w);
+      final y1 = (r.bottom * h).round().clamp(y0 + 1, h);
+      var hash = 0x811c9dc5;
+      var count = 0;
+      for (var y = y0; y < y1; y++) {
+        final rowStart = (y * w + x0) * 4;
+        final rowEnd = (y * w + x1) * 4;
+        for (var i = rowStart; i < rowEnd; i++) {
+          hash ^= rgba[i];
+          hash = (hash * 0x01000193) & 0xFFFFFFFF;
+          count++;
+        }
+      }
+      final digest = '$count:${hash.toRadixString(16).padLeft(8, '0')}';
+      signature = 'rgba:${w}x$h:wr(${r.tag}):$digest:$tag';
+    }
+
+    String? reason;
+    if (expectedWidth != null &&
+        expectedHeight != null &&
+        (w != expectedWidth || h != expectedHeight)) {
+      reason = 'dimension_mismatch(${w}x$h!=${expectedWidth}x$expectedHeight)';
+    } else if (requireOpaqueBackground && alphaZeroCount > 0) {
+      reason = 'transparent_pixels($alphaZeroCount/$pixelCount)';
+    } else if (!requireOpaqueBackground && alphaZeroCount >= pixelCount) {
+      reason = 'fully_transparent($pixelCount)';
+    }
+
+    return MirrorFrameInspection(
+      signature: signature,
+      width: w,
+      height: h,
+      alphaZeroCount: alphaZeroCount,
+      nonWhiteCount: nonWhiteCount,
+      isValid: reason == null,
+      invalidReason: reason,
+    );
   } catch (_) {
-    return '${mirrorContentHash(pngBytes)}:$tag';
+    return MirrorFrameInspection(
+      signature: '${mirrorContentHash(pngBytes)}:$tag',
+      width: 0,
+      height: 0,
+      alphaZeroCount: 0,
+      nonWhiteCount: 0,
+      isValid: false,
+      invalidReason: 'decode_failed',
+    );
   } finally {
     image?.dispose();
     codec?.dispose();
   }
+}
+
+/// Computes an exact FNV-1a 32-bit digest over raw decoded RGBA pixel bytes
+/// plus render-context metadata ([tag]).
+Future<String> mirrorVisualSignature(
+  Uint8List pngBytes, {
+  String tag = '',
+  WatchRegion? watchRegion,
+}) async {
+  final info = await inspectRenderedMirrorFrame(
+    pngBytes,
+    tag: tag,
+    watchRegion: watchRegion,
+    requireOpaqueBackground: false,
+  );
+  return info.signature;
 }
 
 /// Returns true if two frame signatures differ.
@@ -368,25 +479,34 @@ class MirrorRule {
     return rem > 0 ? rem : 0;
   }
 
-  /// Returns true when [maxIntervalSeconds] is configured and [targetKey] has
-  /// gone at least that long since its last send.
-  bool isHeartbeatDue(String targetKey, int nowMs) {
+  /// Effective heartbeat interval in ms, guaranteed `>= minIntervalSeconds` so
+  /// a heartbeat can never be overdue while the target is still in cooldown.
+  int? _effectiveHeartbeatMs() {
     final maxSec = maxIntervalSeconds;
-    if (maxSec == null || maxSec < 30) return false;
+    if (maxSec == null || maxSec < 30) return null;
+    final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
+    final maxMs = maxSec.clamp(30, 86400) * 1000;
+    return maxMs >= minMs ? maxMs : minMs;
+  }
+
+  /// Returns true when [maxIntervalSeconds] is configured and [targetKey] has
+  /// gone at least `max(maxIntervalSeconds, minIntervalSeconds)` since its last send.
+  bool isHeartbeatDue(String targetKey, int nowMs) {
+    final effMaxMs = _effectiveHeartbeatMs();
+    if (effMaxMs == null) return false;
     final last = lastSentByTargetMs[targetKey];
     if (last == null) return false;
-    return nowMs - last >= maxSec.clamp(30, 86400) * 1000;
+    return nowMs - last >= effMaxMs;
   }
 
   /// Remaining milliseconds until the next heartbeat for [targetKey], or `null`
   /// if heartbeat is disabled or [targetKey] has never been sent.
   int? remainingHeartbeatMs(String targetKey, int nowMs) {
-    final maxSec = maxIntervalSeconds;
-    if (maxSec == null || maxSec < 30) return null;
+    final effMaxMs = _effectiveHeartbeatMs();
+    if (effMaxMs == null) return null;
     final last = lastSentByTargetMs[targetKey];
     if (last == null) return null;
-    final maxMs = maxSec.clamp(30, 86400) * 1000;
-    final rem = maxMs - (nowMs - last);
+    final rem = effMaxMs - (nowMs - last);
     return rem > 0 ? rem : 0;
   }
 
@@ -613,6 +733,11 @@ abstract class MirrorRulePersistence {
   Future<void> saveJson(String json);
   Future<String?> loadPolicyJson() async => null;
   Future<void> savePolicyJson(String json) async {}
+  /// Optional atomic mutation hook for cross-engine/native owners (e.g.
+  /// Android `SharedPreferences` synchronized in Kotlin). Returns the updated
+  /// full rules JSON if handled natively, or `null` to fall back to the
+  /// in-process serialized load-modify-save path.
+  Future<String?> mutateNative(Map<String, Object?> op) async => null;
 }
 
 class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
@@ -665,6 +790,17 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
       // Best-effort persistence.
     }
   }
+
+  @override
+  Future<String?> mutateNative(Map<String, Object?> op) async {
+    try {
+      return await _channel.invokeMethod<String>('mutateMirrorRule', op);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 }
 
 /// Stores and debounces persistent multi-target notification and AppWidget
@@ -695,9 +831,7 @@ class MirrorRuleStore extends ChangeNotifier {
     }
   }
 
-  Future<void> _reloadIntoMap() async {
-    final raw = await _persistence.loadJson();
-    if (_disposed) return;
+  void _applyRulesJson(String? raw) {
     _rules.clear();
     if (raw != null && raw.isNotEmpty) {
       try {
@@ -716,6 +850,12 @@ class MirrorRuleStore extends ChangeNotifier {
         // Ignore corrupt stored JSON rather than crashing startup.
       }
     }
+  }
+
+  Future<void> _reloadIntoMap() async {
+    final raw = await _persistence.loadJson();
+    if (_disposed) return;
+    _applyRulesJson(raw);
   }
 
   static final Expando<Future<void>> _persistenceLocks = Expando<Future<void>>();
@@ -748,16 +888,29 @@ class MirrorRuleStore extends ChangeNotifier {
     _safeNotify();
   });
 
+  /// Loads the persisted [MirrorPolicy]. First-use (`null`/empty) returns the
+  /// default policy; corrupt JSON or read exceptions fail closed (disabled +
+  /// icon-only) so background delivery cannot bypass privacy settings.
   Future<MirrorPolicy> loadPolicy() async {
-    final raw = await _persistence.loadPolicyJson();
-    if (raw == null || raw.isEmpty) return const MirrorPolicy();
     try {
+      final raw = await _persistence.loadPolicyJson();
+      if (raw == null || raw.isEmpty) return const MirrorPolicy();
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, Object?>) {
         return MirrorPolicy.fromJson(decoded);
       }
-    } catch (_) {}
-    return const MirrorPolicy();
+      return const MirrorPolicy(
+        notificationsEnabled: false,
+        widgetsEnabled: false,
+        privacyFilter: MirrorPrivacyFilter.icon,
+      );
+    } catch (_) {
+      return const MirrorPolicy(
+        notificationsEnabled: false,
+        widgetsEnabled: false,
+        privacyFilter: MirrorPrivacyFilter.icon,
+      );
+    }
   }
 
   Future<void> savePolicy(MirrorPolicy policy) async {
@@ -771,7 +924,20 @@ class MirrorRuleStore extends ChangeNotifier {
     await _persistence.saveJson(encoded);
   }
 
-  Future<void> _mutate(void Function() fn) => _withPersistenceLock(() async {
+  Future<void> _mutate(
+    void Function() fn, {
+    Map<String, Object?>? nativeOp,
+  }) => _withPersistenceLock(() async {
+    if (nativeOp != null) {
+      final nativeResult = await _persistence.mutateNative(nativeOp);
+      if (nativeResult != null) {
+        if (_disposed) return;
+        _applyRulesJson(nativeResult);
+        _loaded = true;
+        _safeNotify();
+        return;
+      }
+    }
     if (_loaded) {
       await _reloadIntoMap();
       if (_disposed) return;
@@ -781,24 +947,81 @@ class MirrorRuleStore extends ChangeNotifier {
     await _persist();
   });
 
-  Future<void> upsert(MirrorRule rule) => _mutate(() {
-    final prev = _rules[rule.id];
-    final nextRev = (prev != null ? prev.revision : rule.revision) + 1;
-    _rules[rule.id] = rule.copyWith(revision: nextRev);
-  });
+  /// Merges configuration fields from [rule] into any existing rule while
+  /// preserving live runtime delivery checkpoints (`lastSentByTargetMs`,
+  /// `lastContentKeyByTarget`, `partialCountByTarget`, failure backoffs,
+  /// `pendingTargets`) and preserving a newer `enabled` state when editing
+  /// from an older revision.
+  Future<void> upsert(MirrorRule rule) => _mutate(
+    () {
+      final prev = _rules[rule.id];
+      final normalizedMax = (rule.maxIntervalSeconds != null &&
+              rule.maxIntervalSeconds! < rule.minIntervalSeconds)
+          ? rule.minIntervalSeconds
+          : rule.maxIntervalSeconds;
+      if (prev == null) {
+        _rules[rule.id] = rule.copyWith(
+          maxIntervalSeconds: normalizedMax,
+          clearMaxInterval: normalizedMax == null,
+          revision: rule.revision + 1,
+        );
+        return;
+      }
+      final validTargets = rule.targetDeviceKeys.toSet();
+      Map<String, T> keepValid<T>(Map<String, T> m) => {
+        for (final e in m.entries)
+          if (validTargets.contains(e.key)) e.key: e.value,
+      };
+      final staleEdit = rule.revision < prev.revision;
+      _rules[rule.id] = prev.copyWith(
+        label: rule.label,
+        targetDeviceKeys: rule.targetDeviceKeys,
+        enabled: staleEdit ? prev.enabled : rule.enabled,
+        minIntervalSeconds: rule.minIntervalSeconds,
+        maxIntervalSeconds: normalizedMax,
+        clearMaxInterval: normalizedMax == null,
+        watchRegion: rule.watchRegion,
+        clearWatchRegion: rule.watchRegion == null,
+        privacyFilter: rule.privacyFilter,
+        autoContrast: rule.autoContrast,
+        algorithm: rule.algorithm,
+        refreshMode: rule.refreshMode,
+        fullRefreshEvery: rule.fullRefreshEvery,
+        onlyOnUpdate: rule.onlyOnUpdate,
+        lastSentByTargetMs: keepValid(prev.lastSentByTargetMs),
+        lastContentKeyByTarget: keepValid(prev.lastContentKeyByTarget),
+        partialCountByTarget: keepValid(prev.partialCountByTarget),
+        lastFailedByTargetMs: keepValid(prev.lastFailedByTargetMs),
+        failureCountByTarget: keepValid(prev.failureCountByTarget),
+        pendingTargets: prev.pendingTargets.where(validTargets.contains).toSet(),
+        revision: prev.revision + 1,
+      );
+    },
+    nativeOp: {
+      'op': 'upsert',
+      'id': rule.id,
+      'ruleJson': jsonEncode(rule.toJson()),
+    },
+  );
 
-  Future<void> remove(String id) => _mutate(() {
-    _rules.remove(id);
-  });
+  Future<void> remove(String id) => _mutate(
+    () {
+      _rules.remove(id);
+    },
+    nativeOp: {'op': 'remove', 'id': id},
+  );
 
-  Future<void> setEnabled(String id, bool enabled) => _mutate(() {
-    final existing = _rules[id];
-    if (existing == null) return;
-    _rules[id] = existing.copyWith(
-      enabled: enabled,
-      revision: existing.revision + 1,
-    );
-  });
+  Future<void> setEnabled(String id, bool enabled) => _mutate(
+    () {
+      final existing = _rules[id];
+      if (existing == null) return;
+      _rules[id] = existing.copyWith(
+        enabled: enabled,
+        revision: existing.revision + 1,
+      );
+    },
+    nativeOp: {'op': 'setEnabled', 'id': id, 'enabled': enabled},
+  );
 
   /// Records a completed send against the latest persisted state without
   /// resurrecting a removed rule, re-enabling a disabled rule, overwriting
@@ -810,45 +1033,56 @@ class MirrorRuleStore extends ChangeNotifier {
     String? contentKey,
     bool usedFullRefresh = true,
     int? expectedRevision,
-  }) => _mutate(() {
-    final existing = _rules[id];
-    if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
-      return;
-    }
-    if (expectedRevision != null && existing.revision != expectedRevision) {
-      return;
-    }
-    final prevTs = existing.lastSentByTargetMs[targetKey];
-    if (prevTs != null && prevTs >= nowMs) {
-      return;
-    }
-    final nextMap = Map<String, int>.of(existing.lastSentByTargetMs)
-      ..[targetKey] = nowMs;
-    final nextContent = Map<String, String>.of(existing.lastContentKeyByTarget);
-    if (contentKey != null && contentKey.isNotEmpty) {
-      nextContent[targetKey] = contentKey;
-    }
-    final nextPartial = Map<String, int>.of(existing.partialCountByTarget);
-    if (usedFullRefresh) {
-      nextPartial[targetKey] = 0;
-    } else {
-      nextPartial[targetKey] = (nextPartial[targetKey] ?? 0) + 1;
-    }
-    final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
-      ..remove(targetKey);
-    final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
-      ..remove(targetKey);
-    final nextPending = Set<String>.of(existing.pendingTargets)
-      ..remove(targetKey);
-    _rules[id] = existing.copyWith(
-      lastSentByTargetMs: nextMap,
-      lastContentKeyByTarget: nextContent,
-      partialCountByTarget: nextPartial,
-      lastFailedByTargetMs: nextFailed,
-      failureCountByTarget: nextFailCount,
-      pendingTargets: nextPending,
-    );
-  });
+  }) => _mutate(
+    () {
+      final existing = _rules[id];
+      if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
+        return;
+      }
+      if (expectedRevision != null && existing.revision != expectedRevision) {
+        return;
+      }
+      final prevTs = existing.lastSentByTargetMs[targetKey];
+      if (prevTs != null && prevTs >= nowMs) {
+        return;
+      }
+      final nextMap = Map<String, int>.of(existing.lastSentByTargetMs)
+        ..[targetKey] = nowMs;
+      final nextContent = Map<String, String>.of(existing.lastContentKeyByTarget);
+      if (contentKey != null && contentKey.isNotEmpty) {
+        nextContent[targetKey] = contentKey;
+      }
+      final nextPartial = Map<String, int>.of(existing.partialCountByTarget);
+      if (usedFullRefresh) {
+        nextPartial[targetKey] = 0;
+      } else {
+        nextPartial[targetKey] = (nextPartial[targetKey] ?? 0) + 1;
+      }
+      final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
+        ..remove(targetKey);
+      final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
+        ..remove(targetKey);
+      final nextPending = Set<String>.of(existing.pendingTargets)
+        ..remove(targetKey);
+      _rules[id] = existing.copyWith(
+        lastSentByTargetMs: nextMap,
+        lastContentKeyByTarget: nextContent,
+        partialCountByTarget: nextPartial,
+        lastFailedByTargetMs: nextFailed,
+        failureCountByTarget: nextFailCount,
+        pendingTargets: nextPending,
+      );
+    },
+    nativeOp: {
+      'op': 'recordSent',
+      'id': id,
+      'targetKey': targetKey,
+      'nowMs': nowMs,
+      'contentKey': ?contentKey,
+      'usedFullRefresh': usedFullRefresh,
+      'expectedRevision': ?expectedRevision,
+    },
+  );
 
   /// Records a failed upload for [targetKey] so out-of-range devices back off
   /// (`2m -> 5m -> 15m`) instead of hammering BLE connects on every trigger.
@@ -857,24 +1091,33 @@ class MirrorRuleStore extends ChangeNotifier {
     String targetKey,
     int nowMs, {
     int? expectedRevision,
-  }) => _mutate(() {
-    final existing = _rules[id];
-    if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
-      return;
-    }
-    if (expectedRevision != null && existing.revision != expectedRevision) {
-      return;
-    }
-    final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
-      ..[targetKey] = nowMs;
-    final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
-      ..[targetKey] = ((existing.failureCountByTarget[targetKey] ?? 0) + 1)
-          .clamp(1, 10);
-    _rules[id] = existing.copyWith(
-      lastFailedByTargetMs: nextFailed,
-      failureCountByTarget: nextFailCount,
-    );
-  });
+  }) => _mutate(
+    () {
+      final existing = _rules[id];
+      if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
+        return;
+      }
+      if (expectedRevision != null && existing.revision != expectedRevision) {
+        return;
+      }
+      final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
+        ..[targetKey] = nowMs;
+      final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
+        ..[targetKey] = ((existing.failureCountByTarget[targetKey] ?? 0) + 1)
+            .clamp(1, 10);
+      _rules[id] = existing.copyWith(
+        lastFailedByTargetMs: nextFailed,
+        failureCountByTarget: nextFailCount,
+      );
+    },
+    nativeOp: {
+      'op': 'recordFailed',
+      'id': id,
+      'targetKey': targetKey,
+      'nowMs': nowMs,
+      'expectedRevision': ?expectedRevision,
+    },
+  );
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
   Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate(
@@ -886,6 +1129,11 @@ class MirrorRuleStore extends ChangeNotifier {
       if (nextPending.length == existing.pendingTargets.length) return;
       _rules[id] = existing.copyWith(pendingTargets: nextPending);
     },
+    nativeOp: {
+      'op': 'markPending',
+      'id': id,
+      'targetKeys': targetKeys.toList(growable: false),
+    },
   );
 
   /// Removes [targetKey] from pendingTargets (e.g., when skipped as unchanged).
@@ -893,18 +1141,26 @@ class MirrorRuleStore extends ChangeNotifier {
     String id,
     String targetKey, {
     int? expectedRevision,
-  }) => _mutate(() {
-    final existing = _rules[id];
-    if (existing == null || !existing.pendingTargets.contains(targetKey)) {
-      return;
-    }
-    if (expectedRevision != null && existing.revision != expectedRevision) {
-      return;
-    }
-    final nextPending = Set<String>.of(existing.pendingTargets)
-      ..remove(targetKey);
-    _rules[id] = existing.copyWith(pendingTargets: nextPending);
-  });
+  }) => _mutate(
+    () {
+      final existing = _rules[id];
+      if (existing == null || !existing.pendingTargets.contains(targetKey)) {
+        return;
+      }
+      if (expectedRevision != null && existing.revision != expectedRevision) {
+        return;
+      }
+      final nextPending = Set<String>.of(existing.pendingTargets)
+        ..remove(targetKey);
+      _rules[id] = existing.copyWith(pendingTargets: nextPending);
+    },
+    nativeOp: {
+      'op': 'clearPending',
+      'id': id,
+      'targetKey': targetKey,
+      'expectedRevision': ?expectedRevision,
+    },
+  );
 
   @override
   void dispose() {
