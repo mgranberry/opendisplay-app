@@ -115,9 +115,23 @@ object MirrorJobScheduler {
                 val maxSec = obj.optInt("maxIntervalSeconds", 0)
                 val maxMs = if (maxSec >= 30) maxSec.coerceIn(30, 86400) * 1000L else 0L
                 val sentMap = obj.optJSONObject("lastSentByTargetMs")
+                val failedMap = obj.optJSONObject("lastFailedByTargetMs")
+                val failCountMap = obj.optJSONObject("failureCountByTarget")
 
-                fun evalTarget(lastMs: Long) {
-                    val rem: Long? = when {
+                fun backoffRemMs(key: String): Long {
+                    val count = failCountMap?.optInt(key, 0) ?: 0
+                    val lastFail = failedMap?.optLong(key, 0L) ?: 0L
+                    if (count <= 0 || lastFail <= 0L) return 0L
+                    val backoffMs = when {
+                        count == 1 -> 120_000L
+                        count == 2 -> 300_000L
+                        else -> 900_000L
+                    }
+                    return (backoffMs - (nowMs - lastFail)).coerceAtLeast(0L)
+                }
+
+                fun evalTarget(key: String, lastMs: Long) {
+                    val baseRem: Long? = when {
                         lastMs == 0L -> 0L
                         !hasWatchRegion || watchRegionChanged ->
                             (minMs - (nowMs - lastMs)).coerceAtLeast(0L)
@@ -125,6 +139,7 @@ object MirrorJobScheduler {
                             (maxMs - (nowMs - lastMs)).coerceAtLeast(0L)
                         else -> null
                     }
+                    val rem = baseRem?.let { maxOf(it, backoffRemMs(key)) }
                     if (rem != null && (soonest == null || rem < soonest!!)) {
                         soonest = rem
                     }
@@ -140,12 +155,12 @@ object MirrorJobScheduler {
                         } else {
                             0L
                         }
-                        evalTarget(lastMs)
+                        evalTarget(key, lastMs)
                     }
                 } else {
                     val legacy = obj.optString("targetDeviceKey", "")
                     if (legacy.isNotEmpty()) {
-                        evalTarget(obj.optLong("lastSentAtMs", 0L))
+                        evalTarget(legacy, obj.optLong("lastSentAtMs", 0L))
                     }
                 }
             }

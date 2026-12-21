@@ -410,4 +410,49 @@ void main() {
     expect(find.text('0% – 100%'), findsOneWidget);
     expect(find.text('0% – 48%'), findsOneWidget);
   });
+
+  test('MirrorRule applies per-target failure backoff (2m -> 5m -> 15m) and clears on success', () async {
+    final persistence = _InMemoryRulePersistence();
+    final store = MirrorRuleStore(persistence: persistence);
+    await store.load();
+
+    final rule = MirrorRule(
+      id: MirrorRule.notificationId('com.dexcom.g7'),
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom G7',
+      targetDeviceKeys: const ['TAG-A', 'TAG-B'],
+      minIntervalSeconds: 30,
+    );
+    await store.upsert(rule);
+
+    // 1st failure on TAG-A -> 2m backoff; TAG-B stays due.
+    await store.recordFailed(rule.id, 'TAG-A', 10000);
+    var live = store.ruleForId(rule.id)!;
+    expect(live.dueTargets(10000 + 60000), ['TAG-B']);
+    expect(live.dueTargets(10000 + 120000), ['TAG-A', 'TAG-B']);
+
+    // 2nd failure -> 5m backoff.
+    await store.recordFailed(rule.id, 'TAG-A', 200000);
+    live = store.ruleForId(rule.id)!;
+    expect(live.remainingBackoffMs('TAG-A', 200000 + 299000), 1000);
+    expect(live.remainingBackoffMs('TAG-A', 200000 + 300000), 0);
+
+    // 3rd failure -> 15m backoff (persisted across reload).
+    await store.recordFailed(rule.id, 'TAG-A', 600000);
+    final reloaded = MirrorRuleStore(persistence: persistence);
+    await reloaded.load();
+    final r2 = reloaded.ruleForId(rule.id)!;
+    expect(r2.remainingBackoffMs('TAG-A', 600000 + 899000), 1000);
+    expect(r2.remainingBackoffMs('TAG-A', 600000 + 900000), 0);
+
+    // Success clears backoff completely.
+    await reloaded.recordSent(rule.id, 'TAG-A', 1600000, contentKey: 'ok');
+    final r3 = reloaded.ruleForId(rule.id)!;
+    expect(r3.failureCountByTarget, isEmpty);
+    expect(r3.lastFailedByTargetMs, isEmpty);
+
+    store.dispose();
+    reloaded.dispose();
+  });
 }

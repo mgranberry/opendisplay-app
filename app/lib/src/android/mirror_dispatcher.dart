@@ -366,12 +366,26 @@ class MirrorDispatcher {
             );
           } else {
             failed++;
+            await ruleStore.recordFailed(
+              liveRule.id,
+              targetKey,
+              DateTime.now().millisecondsSinceEpoch,
+            );
+            // Device is likely out of range or unreachable; skip remaining
+            // rules for this target in the current pass and move to next tag.
+            break;
           }
         } catch (err) {
           failed++;
+          await ruleStore.recordFailed(
+            rule.id,
+            targetKey,
+            DateTime.now().millisecondsSinceEpoch,
+          );
           debugPrint(
             '[mirror] rule=${rule.id} target=$targetKey error=$err',
           );
+          break;
         }
       }
     }
@@ -396,12 +410,16 @@ class MirrorDispatcher {
     for (final rule in ruleStore.rules) {
       if (!rule.enabled) continue;
       for (final key in rule.targetDeviceKeys) {
+        final backoff = rule.remainingBackoffMs(key, nowMs);
         if (rule.pendingTargets.contains(key)) {
-          consider(rule.remainingCooldownMs(key, nowMs));
+          final rem = rule.remainingCooldownMs(key, nowMs);
+          consider(rem > backoff ? rem : backoff);
+        } else if (backoff > 0) {
+          consider(backoff);
         }
         final hb = rule.remainingHeartbeatMs(key, nowMs);
         if (hb != null && hb > 0) {
-          consider(hb);
+          consider(hb > backoff ? hb : backoff);
         }
       }
     }

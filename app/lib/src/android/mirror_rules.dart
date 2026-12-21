@@ -187,6 +187,8 @@ class MirrorRule {
     Map<String, int> lastSentByTargetMs = const {},
     Map<String, String> lastContentKeyByTarget = const {},
     Map<String, int> partialCountByTarget = const {},
+    Map<String, int> lastFailedByTargetMs = const {},
+    Map<String, int> failureCountByTarget = const {},
     Set<String> pendingTargets = const {},
   }) : targetDeviceKeys = List.unmodifiable(
          targetDeviceKeys.where((k) => k.isNotEmpty).toSet(),
@@ -194,6 +196,8 @@ class MirrorRule {
        lastSentByTargetMs = Map.unmodifiable(lastSentByTargetMs),
        lastContentKeyByTarget = Map.unmodifiable(lastContentKeyByTarget),
        partialCountByTarget = Map.unmodifiable(partialCountByTarget),
+       lastFailedByTargetMs = Map.unmodifiable(lastFailedByTargetMs),
+       failureCountByTarget = Map.unmodifiable(failureCountByTarget),
        pendingTargets = Set.unmodifiable(pendingTargets);
 
   final String id;
@@ -225,6 +229,8 @@ class MirrorRule {
   final Map<String, int> lastSentByTargetMs;
   final Map<String, String> lastContentKeyByTarget;
   final Map<String, int> partialCountByTarget;
+  final Map<String, int> lastFailedByTargetMs;
+  final Map<String, int> failureCountByTarget;
   /// Targets that received a push update during cooldown and should send the
   /// latest data as soon as [minIntervalSeconds] elapses.
   final Set<String> pendingTargets;
@@ -257,6 +263,8 @@ class MirrorRule {
     Map<String, int>? lastSentByTargetMs,
     Map<String, String>? lastContentKeyByTarget,
     Map<String, int>? partialCountByTarget,
+    Map<String, int>? lastFailedByTargetMs,
+    Map<String, int>? failureCountByTarget,
     Set<String>? pendingTargets,
   }) {
     return MirrorRule(
@@ -283,8 +291,29 @@ class MirrorRule {
       lastContentKeyByTarget:
           lastContentKeyByTarget ?? this.lastContentKeyByTarget,
       partialCountByTarget: partialCountByTarget ?? this.partialCountByTarget,
+      lastFailedByTargetMs: lastFailedByTargetMs ?? this.lastFailedByTargetMs,
+      failureCountByTarget: failureCountByTarget ?? this.failureCountByTarget,
       pendingTargets: pendingTargets ?? this.pendingTargets,
     );
+  }
+
+  /// Failure backoff duration in milliseconds for [failureCount]:
+  /// `0 -> 0`, `1 -> 2m`, `2 -> 5m`, `3+ -> 15m`.
+  static int backoffDurationMsForFailures(int failureCount) {
+    if (failureCount <= 0) return 0;
+    if (failureCount == 1) return 120 * 1000;
+    if (failureCount == 2) return 300 * 1000;
+    return 900 * 1000;
+  }
+
+  /// Remaining failure backoff milliseconds for [targetKey] at [nowMs].
+  int remainingBackoffMs(String targetKey, int nowMs) {
+    final count = failureCountByTarget[targetKey] ?? 0;
+    final lastFail = lastFailedByTargetMs[targetKey];
+    if (count <= 0 || lastFail == null) return 0;
+    final backoffMs = backoffDurationMsForFailures(count);
+    final rem = backoffMs - (nowMs - lastFail);
+    return rem > 0 ? rem : 0;
   }
 
   /// Returns true when [maxIntervalSeconds] is configured and [targetKey] has
@@ -348,12 +377,14 @@ class MirrorRule {
     );
   }
 
-  /// Returns all configured target keys whose debounce interval has elapsed at [nowMs].
+  /// Returns all configured target keys whose debounce interval and failure
+  /// backoff have elapsed at [nowMs].
   List<String> dueTargets(int nowMs) {
     if (!enabled || targetDeviceKeys.isEmpty) return const [];
     final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
     return targetDeviceKeys
         .where((key) {
+          if (remainingBackoffMs(key, nowMs) > 0) return false;
           final last = lastSentByTargetMs[key];
           return last == null || nowMs - last >= minMs;
         })
@@ -366,6 +397,7 @@ class MirrorRule {
   /// Returns `true` iff [targetKey] is configured on this rule and due at [nowMs].
   bool isTargetDue(String targetKey, int nowMs) {
     if (!enabled || !targetDeviceKeys.contains(targetKey)) return false;
+    if (remainingBackoffMs(targetKey, nowMs) > 0) return false;
     final last = lastSentByTargetMs[targetKey];
     if (last == null) return true;
     final minMs = minIntervalSeconds.clamp(10, 86400) * 1000;
@@ -392,6 +424,10 @@ class MirrorRule {
     'lastContentKeyByTarget': lastContentKeyByTarget,
     if (partialCountByTarget.isNotEmpty)
       'partialCountByTarget': partialCountByTarget,
+    if (lastFailedByTargetMs.isNotEmpty)
+      'lastFailedByTargetMs': lastFailedByTargetMs,
+    if (failureCountByTarget.isNotEmpty)
+      'failureCountByTarget': failureCountByTarget,
     'pendingTargets': pendingTargets.toList(growable: false),
   };
 
@@ -454,6 +490,26 @@ class MirrorRule {
       }
     }
 
+    final failedMap = <String, int>{};
+    final rawFailed = json['lastFailedByTargetMs'];
+    if (rawFailed is Map<String, Object?>) {
+      for (final entry in rawFailed.entries) {
+        if (entry.value is num) {
+          failedMap[entry.key] = (entry.value as num).toInt();
+        }
+      }
+    }
+
+    final failCountMap = <String, int>{};
+    final rawFailCount = json['failureCountByTarget'];
+    if (rawFailCount is Map<String, Object?>) {
+      for (final entry in rawFailCount.entries) {
+        if (entry.value is num) {
+          failCountMap[entry.key] = (entry.value as num).toInt().clamp(0, 100);
+        }
+      }
+    }
+
     final rawMaxSec = (json['maxIntervalSeconds'] as num?)?.toInt();
     final maxSec = (rawMaxSec != null && rawMaxSec >= 30)
         ? rawMaxSec.clamp(30, 86400)
@@ -487,6 +543,8 @@ class MirrorRule {
       lastSentByTargetMs: sentMap,
       lastContentKeyByTarget: contentMap,
       partialCountByTarget: partialMap,
+      lastFailedByTargetMs: failedMap,
+      failureCountByTarget: failCountMap,
       pendingTargets: pending,
     );
   }
@@ -647,15 +705,41 @@ class MirrorRuleStore extends ChangeNotifier {
     } else {
       nextPartial[targetKey] = (nextPartial[targetKey] ?? 0) + 1;
     }
+    final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
+      ..remove(targetKey);
+    final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
+      ..remove(targetKey);
     final nextPending = Set<String>.of(existing.pendingTargets)
       ..remove(targetKey);
     _rules[id] = existing.copyWith(
       lastSentByTargetMs: nextMap,
       lastContentKeyByTarget: nextContent,
       partialCountByTarget: nextPartial,
+      lastFailedByTargetMs: nextFailed,
+      failureCountByTarget: nextFailCount,
       pendingTargets: nextPending,
     );
   });
+
+  /// Records a failed upload for [targetKey] so out-of-range devices back off
+  /// (`2m -> 5m -> 15m`) instead of hammering BLE connects on every trigger.
+  Future<void> recordFailed(String id, String targetKey, int nowMs) => _mutate(
+    () {
+      final existing = _rules[id];
+      if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
+        return;
+      }
+      final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
+        ..[targetKey] = nowMs;
+      final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
+        ..[targetKey] = ((existing.failureCountByTarget[targetKey] ?? 0) + 1)
+            .clamp(1, 10);
+      _rules[id] = existing.copyWith(
+        lastFailedByTargetMs: nextFailed,
+        failureCountByTarget: nextFailCount,
+      );
+    },
+  );
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
   Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate(
