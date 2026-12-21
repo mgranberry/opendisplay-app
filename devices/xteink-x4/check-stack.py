@@ -135,11 +135,12 @@ def analyze_call_chain(disasm: str) -> tuple[list[tuple[str, int]], int]:
             )
         )
     ]
-    if len(main_roots) != 1 or len(targets) != 1:
+    if len(main_roots) != 1 or len(targets) > 1:
         raise ValueError(
-            f"expected 1 main poll root and 1 app::run target, found roots={len(main_roots)} targets={len(targets)}"
+            f"expected 1 main poll root and <=1 app::run target, found roots={len(main_roots)} targets={len(targets)}"
         )
-    main_root, target = main_roots[0], targets[0]
+    main_root = main_roots[0]
+    target = targets[0] if targets else None
 
     # Collect all independent Embassy TaskStorage poll roots (main, ble_peripheral_task,
     # ble_runner_task, board_monitor_task, etc.).

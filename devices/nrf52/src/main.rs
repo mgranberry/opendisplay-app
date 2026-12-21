@@ -541,12 +541,23 @@ async fn main(spawner: Spawner) {
     spawner.spawn(ota::erase_worker(shared_flash).unwrap());
     #[cfg(od_board_qspi_dfu)]
     spawner.spawn(ota::erase_worker(qspi_dfu, shared_flash).unwrap());
+    static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
+    let epd_stage = {
+        let slot = EPD_STAGE.uninit();
+        // SAFETY: `[u8; N]` is valid for all-zero bit patterns; zeroing in place keeps
+        // the 4 KiB staging buffer off `embassy_main_task`'s stack.
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
     let flash_region = NrfFlashRegion::new(
         shared_flash,
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
-    let mut boot_cfg = app::boot_config_async(flash_region).await;
+    // Reuse `epd_stage` as boot-only scratch to encode the default EN04 config before panel init.
+    let mut boot_cfg = app::boot_config_async(flash_region, epd_stage).await;
     usb_println!("stage 4: gpio+rail");
     Timer::after_millis(20).await;
     let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
@@ -743,9 +754,6 @@ async fn main(spawner: Spawner) {
     let spim = Spim::new_txonly(p.SPI2, Irqs, p.P1_13, p.P1_15, spim_cfg);
     let spi_bus = Mutex::<NoopRawMutex, _>::new(spim);
     let epd_spi = SpiDevice::new(&spi_bus, epd_cs);
-
-    static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
-    let epd_stage = EPD_STAGE.init([0u8; WRITE_STAGE_LEN]);
 
     // SAADC battery measurement (external divider or internal VDD fallback).
     // Take the first battery and temperature reading before starting BLE so

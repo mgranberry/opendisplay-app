@@ -596,6 +596,16 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     const DEFAULT_SPI_SPEED_HZ: u32 = parse_spi_mhz_env() * 1_000_000;
 
+    static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
+    let epd_stage = {
+        let slot = EPD_STAGE.uninit();
+        // SAFETY: `[u8; N]` is valid for all-zero bit patterns; zeroing in place keeps
+        // the 4 KiB staging buffer off `embassy_main_task`'s stack.
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
     let flash_region = match EspFlashRegion::new(peripherals.FLASH, CONFIG_FLASH_OFFSET) {
         Ok(region) => Some(region),
         Err(err) => {
@@ -603,7 +613,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             None
         }
     };
-    let boot_cfg = app::boot_config(flash_region);
+    // Reuse `epd_stage` as boot-only scratch to encode the default X4 config before panel init.
+    let boot_cfg = app::boot_config(flash_region, epd_stage);
     let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
 
     // with_miso applies the default input config. A frozen signal preserves
@@ -655,8 +666,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         peripherals.GPIO6,
         InputConfig::default().with_pull(busy_pull),
     );
-    static EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]> = StaticCell::new();
-    let epd_stage = EPD_STAGE.init([0u8; WRITE_STAGE_LEN]);
 
     let pwr_btn = Input::new(
         peripherals.GPIO3,

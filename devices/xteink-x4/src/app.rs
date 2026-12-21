@@ -107,8 +107,7 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
 struct X4ConfigPersistence<'d> {
     flash: Option<OfflineEraseFlash<EspFlashRegion<'d>>>,
     store: PersistentConfigStore,
-    config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
-    config_len: usize,
+    active_config: &'static [u8],
     reboot_flag: bool,
     boot_loaded: bool,
     ota_settled: bool,
@@ -116,7 +115,12 @@ struct X4ConfigPersistence<'d> {
 }
 
 impl<'d> X4ConfigPersistence<'d> {
-    fn init_in_place(&mut self, flash: Option<EspFlashRegion<'d>>, default_blob: &[u8]) {
+    fn init_in_place(
+        &mut self,
+        flash: Option<EspFlashRegion<'d>>,
+        default_blob: &[u8],
+        config_buf: &'static mut [u8; MAX_PERSISTED_CONFIG_LEN],
+    ) {
         self.flash = None;
         self.store = PersistentConfigStore::new();
         self.reboot_flag = true;
@@ -127,7 +131,7 @@ impl<'d> X4ConfigPersistence<'d> {
             Some(mut region) => match self.store.boot_and_load(
                 &mut region,
                 default_blob,
-                &mut self.config_buf,
+                config_buf,
             ) {
                 Ok(outcome) => {
                     self.boot_loaded = true;
@@ -149,23 +153,23 @@ impl<'d> X4ConfigPersistence<'d> {
                     esp_println::println!("config boot_and_load failed: {:?}", err);
                     // No known active slot: never guess which sector is safe to erase.
                     let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
-                    self.config_buf[..len].copy_from_slice(&default_blob[..len]);
+                    config_buf[..len].copy_from_slice(&default_blob[..len]);
                     len
                 }
             },
             None => {
                 let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
-                self.config_buf[..len].copy_from_slice(&default_blob[..len]);
+                config_buf[..len].copy_from_slice(&default_blob[..len]);
                 len
             }
         };
-        self.config_len = len;
+        self.active_config = &config_buf[..len];
     }
 }
 
 impl ConfigPersistence for X4ConfigPersistence<'_> {
     fn current_config(&self) -> &[u8] {
-        &self.config_buf[..self.config_len]
+        self.active_config
     }
 
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
@@ -185,8 +189,8 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
                 ) => ConfigCommitError::Busy,
                 _ => ConfigCommitError::Failed,
             })?;
-        self.config_buf[..blob.len()].copy_from_slice(blob);
-        self.config_len = blob.len();
+        // `CMD_CONFIG_WRITE` always reboots immediately after committing to flash,
+        // so `active_config` stays frozen for the rest of this boot.
         self.committed_new_config = true;
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
         Ok(())
@@ -354,7 +358,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 }
 
-fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
+fn build_x4_config(out: &mut [u8]) -> Result<usize, ConfigError> {
     let mut sys = SystemConfig::zeroed();
     sys.set_ic_type(wire::OD_IC_TYPE_ESP32C3 as u16);
     sys.set_communication_modes(wire::OD_COMM_MODE_BLE as u8);
@@ -429,13 +433,12 @@ fn build_x4_config(out: &mut [u8; 1280]) -> Result<usize, ConfigError> {
 
 pub struct BootConfig<'d> {
     persistence: X4ConfigPersistence<'d>,
-    default_buf: [u8; 1280],
     default_len: usize,
 }
 
 impl<'d> BootConfig<'d> {
-    pub fn current_config(&self) -> &[u8] {
-        self.persistence.current_config()
+    pub fn current_config(&self) -> &'static [u8] {
+        self.persistence.active_config
     }
 
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
@@ -444,23 +447,34 @@ impl<'d> BootConfig<'d> {
 }
 
 #[inline(never)]
-pub fn boot_config(flash: Option<EspFlashRegion<'static>>) -> &'static mut BootConfig<'static> {
+pub fn boot_config(
+    flash: Option<EspFlashRegion<'static>>,
+    default_scratch: &mut [u8],
+) -> &'static mut BootConfig<'static> {
+    static ACTIVE_CONFIG_BUF: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
+    let config_buf = {
+        let slot = ACTIVE_CONFIG_BUF.uninit();
+        // SAFETY: `[u8; N]` is valid for all-zero bit patterns; zeroing in place keeps
+        // the 4 KiB config buffer off `embassy_main_task`'s stack.
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
     static BOOT_CONFIG: StaticCell<BootConfig<'static>> = StaticCell::new();
     let boot = BOOT_CONFIG.init_with(|| BootConfig {
         persistence: X4ConfigPersistence {
             flash: None,
             store: PersistentConfigStore::new(),
-            config_buf: [0u8; MAX_PERSISTED_CONFIG_LEN],
-            config_len: 0,
+            active_config: &[],
             reboot_flag: true,
             boot_loaded: false,
             ota_settled: false,
             committed_new_config: false,
         },
-        default_buf: [0u8; 1280],
         default_len: 0,
     });
-    boot.default_len = match build_x4_config(&mut boot.default_buf) {
+    boot.default_len = match build_x4_config(default_scratch) {
         Ok(len) => len,
         Err(err) => {
             esp_println::println!("config encode error: {:?}", err);
@@ -468,7 +482,7 @@ pub fn boot_config(flash: Option<EspFlashRegion<'static>>) -> &'static mut BootC
         }
     };
     boot.persistence
-        .init_in_place(flash, &boot.default_buf[..boot.default_len]);
+        .init_in_place(flash, &default_scratch[..boot.default_len], config_buf);
     boot
 }
 
@@ -651,26 +665,15 @@ pub async fn run(
     stage: &'static mut [u8],
     boot: &'static mut BootConfig<'static>,
 ) {
-    let default_blob = &boot.default_buf[..boot.default_len];
+    let active_slice = boot.current_config();
     let mut app_cfg = od_device_ble::ApplicationConfiguration {
         name: "OD-X4",
         display: DISPLAY_CONFIG,
         target: FirmwareTarget::Esp32,
         panel_ic_type: X4_PANEL_IC_TYPE,
         board: Some("x4"),
-        config_blob: default_blob,
+        config_blob: active_slice,
         random_address: None,
-    };
-
-    static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
-    let active_storage = {
-        let slot = ACTIVE_FLEX_CONFIG.uninit();
-        // SAFETY: `[u8; N]` is valid for all-zero bit patterns; writing in place avoids
-        // a 4 KiB stack temporary inside `app::run::poll`.
-        unsafe {
-            slot.as_mut_ptr().write_bytes(0, 1);
-            slot.assume_init_mut()
-        }
     };
 
     let snap = TELEMETRY.snapshot();
@@ -691,9 +694,7 @@ pub async fn run(
         animate_frames: 2,
     };
 
-    let active_len = boot.persistence.current_config().len();
-    active_storage[..active_len].copy_from_slice(boot.persistence.current_config());
-    let active_slice: &'static [u8] = &active_storage[..active_len];
+    let active_len = active_slice.len();
     app_cfg.apply_config(active_slice);
     esp_println::println!(
         "flex config active_len={} default_len={} parse_ok={} color_scheme={}",

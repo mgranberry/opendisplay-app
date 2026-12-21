@@ -72,8 +72,7 @@ struct NrfConfigPersistence<'d> {
     flash: Option<NrfFlashRegion<'d>>,
     ota_flash: Option<&'d SharedFlash>,
     store: PersistentConfigStore,
-    config_buf: &'static mut [u8; MAX_PERSISTED_CONFIG_LEN],
-    config_len: usize,
+    active_config: &'static [u8],
     reboot_flag: bool,
     has_wake_source: bool,
     config_loaded: bool,
@@ -82,10 +81,9 @@ struct NrfConfigPersistence<'d> {
 
 impl<'d> NrfConfigPersistence<'d> {
     async fn boot(mut flash: Option<NrfFlashRegion<'d>>, default_blob: &[u8]) -> Self {
-        static PERSISTENCE_CONFIG_BUF: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> =
-            StaticCell::new();
+        static ACTIVE_CONFIG_BUF: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
         let config_buf = {
-            let slot = PERSISTENCE_CONFIG_BUF.uninit();
+            let slot = ACTIVE_CONFIG_BUF.uninit();
             // SAFETY: `[u8; N]` is valid for all-zero bit patterns; zeroing in place keeps
             // the 4 KiB config buffer off `embassy_main_task` and `app::run` stacks (`OD-156`).
             unsafe {
@@ -131,12 +129,12 @@ impl<'d> NrfConfigPersistence<'d> {
                 len
             }
         };
+        let active_config: &'static [u8] = &config_buf[..config_len];
         Self {
             flash,
             ota_flash: None,
             store,
-            config_buf,
-            config_len,
+            active_config,
             reboot_flag: true,
             has_wake_source: false,
             config_loaded,
@@ -147,7 +145,7 @@ impl<'d> NrfConfigPersistence<'d> {
 
 impl ConfigPersistence for NrfConfigPersistence<'_> {
     fn current_config(&self) -> &[u8] {
-        &self.config_buf[..self.config_len]
+        self.active_config
     }
 
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
@@ -169,8 +167,8 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
                 od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
                 _ => ConfigCommitError::Failed,
             })?;
-        self.config_buf[..blob.len()].copy_from_slice(blob);
-        self.config_len = blob.len();
+        // `CMD_CONFIG_WRITE` always reboots immediately after committing to flash,
+        // so `active_config` stays frozen for the rest of this boot.
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
         Ok(())
     }
@@ -666,14 +664,12 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
 }
 
 pub struct BootConfig<'d> {
-    #[cfg(feature = "ble")]
-    default_blob: &'static [u8],
     persistence: NrfConfigPersistence<'d>,
 }
 
 impl BootConfig<'_> {
-    pub fn current_config(&self) -> &[u8] {
-        self.persistence.current_config()
+    pub fn current_config(&self) -> &'static [u8] {
+        self.persistence.active_config
     }
 
     pub fn set_has_wake_source(&mut self, has_wake_source: bool) {
@@ -685,31 +681,19 @@ impl BootConfig<'_> {
     }
 }
 
-pub async fn boot_config_async<'d>(flash: Option<NrfFlashRegion<'d>>) -> BootConfig<'d> {
-    static DEFAULT_CONFIG: StaticCell<[u8; 2048]> = StaticCell::new();
-    let default_storage = {
-        let slot = DEFAULT_CONFIG.uninit();
-        // SAFETY: `[u8; 2048]` is valid for all-zero bit patterns; zeroing in place keeps
-        // the 2 KiB default config buffer off `embassy_main_task` stack (`OD-156`).
-        unsafe {
-            slot.as_mut_ptr().write_bytes(0, 1);
-            slot.assume_init_mut()
-        }
-    };
-    let default_len = match build_en04_config(default_storage) {
+pub async fn boot_config_async<'d>(
+    flash: Option<NrfFlashRegion<'d>>,
+    default_scratch: &mut [u8],
+) -> BootConfig<'d> {
+    let default_len = match build_en04_config(default_scratch) {
         Ok(len) => len,
         Err(_) => {
             defmt::warn!("default EN04 config encode error");
             0
         }
     };
-    let default_blob: &'static [u8] = &default_storage[..default_len];
-    let persistence = NrfConfigPersistence::boot(flash, default_blob).await;
-    BootConfig {
-        #[cfg(feature = "ble")]
-        default_blob,
-        persistence,
-    }
+    let persistence = NrfConfigPersistence::boot(flash, &default_scratch[..default_len]).await;
+    BootConfig { persistence }
 }
 
 struct TimedBootSink<'a, S> {
@@ -899,7 +883,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     BUSY: InputPin<Error = P> + Wait,
     PWR: od_device::flex_epd::PanelPowerGate,
 {
-    let default_blob = boot.default_blob;
+    let active_blob = boot.current_config();
 
     let ble_addr = od_nrf::ble::ficr_static_random_address();
     crate::usb_println!(
@@ -917,19 +901,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         target: FirmwareTarget::Nrf52840,
         panel_ic_type: PANEL.panel_ic_type,
         board: Some("en04"),
-        config_blob: default_blob,
+        config_blob: active_blob,
         random_address: Some(ble_addr),
-    };
-
-    static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
-    let active_storage = {
-        let slot = ACTIVE_FLEX_CONFIG.uninit();
-        // SAFETY: `[u8; N]` is valid for all-zero bit patterns; writing in place avoids
-        // a 4 KiB stack temporary inside `app::run::poll`.
-        unsafe {
-            slot.as_mut_ptr().write_bytes(0, 1);
-            slot.assume_init_mut()
-        }
     };
 
     let snap = TELEMETRY.snapshot();
@@ -954,12 +927,9 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     };
 
     let mut persistence = boot.persistence;
-    let active_len = persistence.current_config().len();
-    active_storage[..active_len].copy_from_slice(persistence.current_config());
-    let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
-    app_cfg.apply_config(&active_storage[..active_len]);
-    apply_friendly_name(&mut app_cfg, &mut boot_info, &active_storage[..active_len]);
-    let mut sink = panel.into_sink(&active_storage[..active_len]);
+    app_cfg.apply_config(active_blob);
+    apply_friendly_name(&mut app_cfg, &mut boot_info, active_blob);
+    let mut sink = panel.into_sink(active_blob);
     let boot_display = app_cfg.display.for_boot_screen(
         sink.has_color_scheme(od_proto::generated::wire_constants::ColorScheme::Gray4 as u8),
     );
@@ -986,7 +956,6 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
                 persistence,
             );
-        let active_blob = &active_storage[..active_len];
 
         let ble_sink = SharedDisplaySink {
             inner: &sink_mutex,
@@ -1098,23 +1067,12 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     BUSY: InputPin<Error = P> + Wait,
     PWR: od_device::flex_epd::PanelPowerGate,
 {
-    static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
-    let active_storage = {
-        let slot = ACTIVE_FLEX_CONFIG.uninit();
-        unsafe {
-            slot.as_mut_ptr().write_bytes(0, 1);
-            slot.assume_init_mut()
-        }
-    };
-
+    let active_blob = boot.current_config();
     let mut persistence = boot.persistence;
     persistence.ota_flash = Some(shared_flash);
-    let active_len = persistence.current_config().len();
-    active_storage[..active_len].copy_from_slice(persistence.current_config());
-    let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
 
     let mut display = DISPLAY_CONFIG;
-    if let Some(profile) = od_device::DisplayProfile::from_blob(&active_storage[..active_len]) {
+    if let Some(profile) = od_device::DisplayProfile::from_blob(active_blob) {
         display = profile.display;
     }
 
@@ -1140,7 +1098,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         animate_frames: 2,
     };
 
-    let mut sink = panel.into_sink(&active_storage[..active_len]);
+    let mut sink = panel.into_sink(active_blob);
     let boot_display = display.for_boot_screen(
         sink.has_color_scheme(od_proto::generated::wire_constants::ColorScheme::Gray4 as u8),
     );
@@ -1151,7 +1109,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         crate::usb_println!("thread: init_shared_device failed, rebooting");
         od_nrf::power::reboot();
     };
-    let Some(tcfg) = crate::thread::extract_thread_config(&active_storage[..active_len]) else {
+    let Some(tcfg) = crate::thread::extract_thread_config(active_blob) else {
         // Do NOT confirm an unconfigured Thread-only trial (`T7`): reboot so
         // boot-loop rollback can revert to the previous healthy config/image.
         crate::usb_println!("thread: missing 0xF0 ThreadDatasetTlv, rebooting");
@@ -1173,7 +1131,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         );
     let mut control = NrfThreadControl {
         mutex: &persistence_mutex,
-        active_blob: &active_storage[..active_len],
+        active_blob,
         reboot_flag: &reboot_flag,
         has_wake_source,
         ident: od_device::control::DeviceIdentConfig {
