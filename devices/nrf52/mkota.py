@@ -73,8 +73,9 @@ def main() -> None:
         raise SystemExit("stage-2 bootloader exceeds its flash slot")
     if len(app_data) > ACTIVE_SLOT_END - APP_ORIGIN:
         raise SystemExit("application exceeds the active flash slot")
+    checker = Path(__file__).resolve().parents[2] / "tools" / "check_stack.py"
     subprocess.run(
-        [sys.executable, str(Path(__file__).with_name("check-stack.py")), str(app_elf)],
+        [sys.executable, str(checker), str(app_elf)],
         check=True,
     )
     out_bin.write_bytes(app_data)

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, ExitCode},
 };
 
@@ -359,19 +359,24 @@ fn write_or_check_artifact(
     }
 }
 
+const UNIFIED_STACK_CHECKER: &str = "tools/check_stack.py";
+const UNIFIED_STACK_CHECKER_TEST: &str = "tools/test_check_stack.py";
+
 struct BoardStackSpec {
     name: &'static str,
     dir: &'static str,
+    target_triple: &'static str,
     cargo_args: &'static [&'static str],
-    elf_rel: &'static str,
-    checker_rel: &'static str,
+    bin_name: &'static str,
     needs_nrf_bindgen: bool,
+    needs_rustc_bootstrap: bool,
 }
 
 const BOARD_STACK_SPECS: &[BoardStackSpec] = &[
     BoardStackSpec {
         name: "nrf52",
         dir: "devices/nrf52",
+        target_triple: "thumbv7em-none-eabihf",
         cargo_args: &[
             "build",
             "--target",
@@ -380,13 +385,14 @@ const BOARD_STACK_SPECS: &[BoardStackSpec] = &[
             "--offline",
             "--release",
         ],
-        elf_rel: "devices/nrf52/target/thumbv7em-none-eabihf/release/od-device-nrf52",
-        checker_rel: "devices/nrf52/check-stack.py",
+        bin_name: "od-device-nrf52",
         needs_nrf_bindgen: true,
+        needs_rustc_bootstrap: true,
     },
     BoardStackSpec {
         name: "xiao-nrf52",
         dir: "devices/xiao-nrf52",
+        target_triple: "thumbv7em-none-eabihf",
         cargo_args: &[
             "build",
             "--target",
@@ -395,17 +401,18 @@ const BOARD_STACK_SPECS: &[BoardStackSpec] = &[
             "--offline",
             "--release",
         ],
-        elf_rel: "devices/xiao-nrf52/target/thumbv7em-none-eabihf/release/od-device-xiao-nrf52",
-        checker_rel: "devices/nrf52/check-stack.py",
+        bin_name: "od-device-xiao-nrf52",
         needs_nrf_bindgen: true,
+        needs_rustc_bootstrap: true,
     },
     BoardStackSpec {
         name: "xteink-x4",
         dir: "devices/xteink-x4",
+        target_triple: "riscv32imc-unknown-none-elf",
         cargo_args: &["build", "--release", "--offline"],
-        elf_rel: "devices/xteink-x4/target/riscv32imc-unknown-none-elf/release/od-device-xteink-x4",
-        checker_rel: "devices/xteink-x4/check-stack.py",
+        bin_name: "od-device-xteink-x4",
         needs_nrf_bindgen: false,
+        needs_rustc_bootstrap: false,
     },
 ];
 
@@ -449,26 +456,49 @@ fn check_stacks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn st
         .into());
     }
 
-    // 1. Run Python unit tests for each checker used by the selected boards.
-    let mut tested_checkers = Vec::new();
-    for spec in &selected {
-        let test_script = Path::new(spec.checker_rel).with_file_name("test_check_stack.py");
-        if !tested_checkers.contains(&test_script) {
-            tested_checkers.push(test_script.clone());
-            println!("=== {} ===", test_script.display());
-            let mut cmd = Command::new("python3");
-            cmd.arg(root.join(&test_script));
-            run_checked(&mut cmd, &test_script.display().to_string())?;
-        }
-    }
+    // 1. Run Python unit tests for the unified stack checker.
+    println!("=== {UNIFIED_STACK_CHECKER_TEST} ===");
+    let mut test_cmd = Command::new("python3");
+    test_cmd.arg(root.join(UNIFIED_STACK_CHECKER_TEST));
+    run_checked(&mut test_cmd, UNIFIED_STACK_CHECKER_TEST)?;
 
-    // 2. Build (unless --no-build) and audit each selected board ELF.
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    // 2. Build with LLVM `-Z emit-stack-sizes` into `target/stack-check` (unless
+    //    `--no-build`) and audit each selected board ELF.
+    //    Use the `cargo` proxy on PATH (clearing inherited `CARGO`/`RUSTC`) so
+    //    per-board `rust-toolchain.toml` files (e.g. nightly for `xteink-x4`) are honored.
     for spec in selected {
         println!("=== stack check: {} ===", spec.name);
-        if !no_build {
-            let mut build = Command::new(&cargo);
-            build.current_dir(root.join(spec.dir)).args(spec.cargo_args);
+        let board_dir = root.join(spec.dir);
+        let stack_check_elf = board_dir
+            .join("target/stack-check")
+            .join(spec.target_triple)
+            .join("release")
+            .join(spec.bin_name);
+        let default_elf = board_dir
+            .join("target")
+            .join(spec.target_triple)
+            .join("release")
+            .join(spec.bin_name);
+
+        let (elf_path, require_stack_sizes) = if !no_build {
+            let mut build = Command::new("cargo");
+            build
+                .env_remove("CARGO")
+                .env_remove("RUSTC")
+                .env_remove("RUSTUP_TOOLCHAIN");
+            let rustflags_cfg = format!(
+                "target.{}.rustflags=[\"-Z\",\"emit-stack-sizes\"]",
+                spec.target_triple
+            );
+            build.current_dir(&board_dir).args(spec.cargo_args).args([
+                "--target-dir",
+                "target/stack-check",
+                "--config",
+                &rustflags_cfg,
+            ]);
+            if spec.needs_rustc_bootstrap {
+                build.env("RUSTC_BOOTSTRAP", "1");
+            }
             if spec.needs_nrf_bindgen && env::var_os("BINDGEN_EXTRA_CLANG_ARGS").is_none() {
                 build.env(
                     "BINDGEN_EXTRA_CLANG_ARGS",
@@ -476,11 +506,21 @@ fn check_stacks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn st
                 );
             }
             run_checked(&mut build, &format!("cargo build ({})", spec.name))?;
-        }
+            (stack_check_elf, true)
+        } else if stack_check_elf.is_file() {
+            (stack_check_elf, true)
+        } else {
+            (default_elf, false)
+        };
+
         let mut check = Command::new("python3");
         check
-            .arg(root.join(spec.checker_rel))
-            .arg(root.join(spec.elf_rel));
+            .arg(root.join(UNIFIED_STACK_CHECKER))
+            .arg(&elf_path)
+            .args(["--label", spec.name]);
+        if require_stack_sizes {
+            check.arg("--require-stack-sizes");
+        }
         run_checked(&mut check, &format!("check-stack ({})", spec.name))?;
     }
     Ok(())
