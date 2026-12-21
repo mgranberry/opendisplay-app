@@ -408,7 +408,13 @@ class NotificationMirrorService : NotificationListenerService() {
     private var enumRetryAttempt = 0
     private val enumRetryRunnable = Runnable {
         if (activeInstance !== this || snapshotReady) return@Runnable
-        if (!tryEnumerateActiveNotifications()) {
+        if (tryEnumerateActiveNotifications()) {
+            val appCtx = applicationContext
+            inboxExecutor.execute {
+                MirrorDemandInbox.recordRescan(appCtx)
+                MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
+            }
+        } else {
             scheduleEnumerationRetry()
         }
     }

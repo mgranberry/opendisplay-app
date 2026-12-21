@@ -1422,10 +1422,10 @@ class TransportRunner {
     var deferredRelease = false;
     if (attempt.connectAttempted && bleAddress != null) {
       var lastDisconnectSeq = attempt.connectSeq;
-      final disconnectFuture = _driver.disconnect(bleAddress);
+      var activeDisconnect = _driver.disconnect(bleAddress);
       var disconnectSettled = false;
       try {
-        await disconnectFuture.timeout(_gattDisconnectTimeout);
+        await activeDisconnect.timeout(_gattDisconnectTimeout);
         disconnectSettled = true;
       } on TimeoutException {
         disconnectSettled = false;
@@ -1452,9 +1452,9 @@ class TransportRunner {
           attempt.isConnected &&
           attempt.connectSeq > lastDisconnectSeq) {
         lastDisconnectSeq = attempt.connectSeq;
-        final followUp = _driver.disconnect(bleAddress);
+        activeDisconnect = _driver.disconnect(bleAddress);
         try {
-          await followUp.timeout(_gattDisconnectTimeout);
+          await activeDisconnect.timeout(_gattDisconnectTimeout);
           disconnectSettled = true;
           await Future<void>.delayed(Duration.zero);
         } on TimeoutException {
@@ -1479,7 +1479,7 @@ class TransportRunner {
           attempt: attempt,
           bleAddress: bleAddress,
           pendingConnect: pendingConnect,
-          initialDisconnect: disconnectSettled ? null : disconnectFuture,
+          initialDisconnect: disconnectSettled ? null : activeDisconnect,
           initialDisconnectSeq: lastDisconnectSeq,
         );
         _recoveringTargets[attempt.canonicalTargetId] = recoveryToken;

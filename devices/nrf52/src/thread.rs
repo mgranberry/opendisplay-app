@@ -586,12 +586,17 @@ pub async fn run_thread_server<
 
         const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(2);
         const THREAD_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-        if embassy_time::with_timeout(THREAD_STARTUP_TIMEOUT, stack.wait_config_up())
-            .await
-            .is_err()
-        {
-            crate::usb_println!("thread: IPv6 startup timed out; rebooting for rollback");
-            od_nrf::power::reboot();
+        if cfg.ready_flag.is_some() {
+            if embassy_time::with_timeout(THREAD_STARTUP_TIMEOUT, stack.wait_config_up())
+                .await
+                .is_err()
+            {
+                crate::usb_println!("thread: IPv6 startup timed out; rebooting for rollback");
+                od_nrf::power::reboot();
+            }
+        } else {
+            // Dual-mode BLE+Thread: never reboot BLE if the Thread border router is absent.
+            stack.wait_config_up().await;
         }
         let mut udp_sock = UdpSocket::new(
             stack,
@@ -602,8 +607,10 @@ pub async fn run_thread_server<
         );
         if cfg.enable_udp {
             if let Err(err) = udp_sock.bind(OPENDISPLAY_TCP_PORT) {
-                crate::usb_println!("thread: udp bind failed: {:?}; rebooting", err);
-                od_nrf::power::reboot();
+                crate::usb_println!("thread: udp bind failed: {:?}", err);
+                if cfg.ready_flag.is_some() {
+                    od_nrf::power::reboot();
+                }
             }
         }
         let mut ready_published = false;
@@ -631,7 +638,7 @@ pub async fn run_thread_server<
                 })
                 .await;
                 if let Some(Err(err)) = immediate_accept {
-                    if !ready_published {
+                    if !ready_published && cfg.ready_flag.is_some() {
                         crate::usb_println!("thread: tcp listen failed: {:?}; rebooting", err);
                         od_nrf::power::reboot();
                     }

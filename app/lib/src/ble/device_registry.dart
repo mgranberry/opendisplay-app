@@ -53,6 +53,7 @@ class DeviceRegistry {
   RegistryError? _lastError;
   bool _loaded = false;
   Future<void>? _loadFuture;
+  int? _loadFutureEpoch;
   Future<void> _mutationChain = Future<void>.value();
   int _localMutationEpoch = 0;
 
@@ -94,9 +95,20 @@ class DeviceRegistry {
   /// Reloads the latest durable snapshot from the store (e.g. on resume or
   /// after another engine committed a newer revision).
   Future<void> reload() {
-    return _loadFuture ??= _loadImpl(force: true).whenComplete(() {
-      _loadFuture = null;
+    if (_loadFuture != null && _loadFutureEpoch == _localMutationEpoch) {
+      return _loadFuture!;
+    }
+    final epoch = _localMutationEpoch;
+    late final Future<void> future;
+    future = _loadImpl(force: true).whenComplete(() {
+      if (identical(_loadFuture, future)) {
+        _loadFuture = null;
+        _loadFutureEpoch = null;
+      }
     });
+    _loadFuture = future;
+    _loadFutureEpoch = epoch;
+    return future;
   }
 
   Future<void> _loadImpl({required bool force}) async {
