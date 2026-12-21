@@ -22,3 +22,19 @@ Install the diagnostic image as the **receiver** before another transfer. Save i
 - erase is the independent worker's DFU byte offset during an erase call. 0xffffffff means idle. Neither task marker proves that NVMC was busy.
 
 The record uses 20 bytes of uninitialized RAM. Only interpret it across a warm restart of the same binary. Bootloader memory use, image changes or loss of power may invalidate it. A second reset replaces the evidence. Validate on a spare with a known software reset, then interrupt a transfer and check that ordinary BLE disconnect alone leaves the device running. Hardware validation is pending.
+
+## 2026-12-20 09:15 CST · confirmed panic on Bedroom Mono
+
+The receiver and payload were both the diagnostic image, SHA-256 c96dbd2f1a46fad3813c23389bfe59580f8515bf7c1cd8d2dccc19c38728aeac. Four office runs on USB finished in 66.38–66.39 s. An intentional BlueZ disconnect requested at 106,560 bytes ended at 119,040 bytes with the same USB enumeration and successful BLE reconnection. The next upload succeeded. This exercises an orderly disconnect only.
+
+After moving to the bedroom on battery, three uploads completed in 67.07, 67.02 and 88.09 s. The fourth stopped after 163,200 of 322,617 compressed bytes. BlueZ reported disconnect at 09:15:21.184 and advertised RSSI −95 dBm at 09:15:22.501. The user saw the reboot and attached USB without resetting. Captured lines from E1:96:E3:FA:E5:EC follow.
+
+```
+resetreas=0x4 ota_phase=3 offset=196608 erase=0xffffffff panicked=1 fault_pc=0x0
+stage 1: mpsl vddh=false usb=false pwr_int=0x0 clk_int=0x0 lf=0x10001 hf=0x10001
+ble: advertising confirmed, ota=AlreadyValid
+```
+
+The panic handler requested reset while the OTA sink was inside the write of zero-based DFU page 48. The erase worker was idle. This records the suspended async operation, not the panic call site. The old image remained bootable. The host reported a failed write of sequence 168. The CLI retries the entire unacknowledged batch after a 3 s timeout, so this does not identify the last frame delivered. Replay places the page crossing at zero-based frame 681 (wire sequence 169), inside that batch. The 6 s gap is consistent with two ACK timeouts.
+
+Inspect nrf-mpsl 0.4.0 flash.rs timeslot_session_callback (OVERSTAYED panic), the MPSL and SDC assertion handlers and concurrent tasks. Capture the panic site before changing timing. Weak reception and battery power are still confounded. Local logs are target/nrf-ota-eo22x0ck/{usb,bluez}.log and target/nrf-ota-xt18u679/ota-1.log.

@@ -84,10 +84,7 @@ pub fn panic(lr: u32, sp: u32, ipsr: u32, nvmc_cfg: u32) {
             // SAFETY: `addr` is 4-byte aligned and bounded within nRF52840 RAM
             // (`0x2000_0000..0x2004_0000`), and interrupts are already disabled in `panic`.
             let word = unsafe { core::ptr::read_volatile(addr as *const u32) };
-            if (word & 1) == 1
-                && (APP_FLASH_START..APP_FLASH_END).contains(&word)
-                && word != prev
-            {
+            if (word & 1) == 1 && (APP_FLASH_START..APP_FLASH_END).contains(&word) && word != prev {
                 LAST.panic_bt[found].store(word, SeqCst);
                 prev = word;
                 found += 1;
