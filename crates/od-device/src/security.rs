@@ -214,6 +214,15 @@ impl DeviceAuthSession {
         self.on_disconnect();
     }
 
+    /// Marks this connection as authenticated by an active SEC2 (`0x0055`/`0x0056`)
+    /// session so decrypted SEC2 application commands pass the v1 plaintext gate.
+    #[cfg(feature = "sec2-ecdh")]
+    pub fn mark_sec2_authenticated(&mut self, now_ms: u64) {
+        self.authenticated = true;
+        self.v1_session_key = None;
+        self.expires_ms = now_ms.saturating_add(self.config.session_timeout_ms());
+    }
+
     /// Revokes session authorization on transport disconnect so the next connection
     /// generation never inherits prior auth state (`OD-102`).
     pub fn on_disconnect(&mut self) {

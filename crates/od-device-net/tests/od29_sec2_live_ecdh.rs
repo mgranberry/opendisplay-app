@@ -346,4 +346,92 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
         dev_after.session_keys(),
         Some((cli_auth.session_keys.k_h2d, cli_auth.session_keys.k_d2h))
     );
+
+    // Post-handshake SEC2 sealed application record (SECTION 10):
+    // Seal H->D CMD_DIRECT_WRITE_START, open on device, seal D->H ACK, open with od_proto::crypto::open_sec2_record.
+    let aes = od_device::control::SoftwareAes128;
+    let h2d_ctr = 1u32;
+    let mut h2d_frame = Vec::new();
+    h2d_frame.extend_from_slice(&(wire::CMD_DIRECT_WRITE_START as u16).to_be_bytes());
+    h2d_frame.extend_from_slice(&h2d_ctr.to_le_bytes());
+    let mut empty_ct = [];
+    let mut h2d_tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
+    od_crypto_rust::ccm_seal_in_place(
+        &aes,
+        &cli_auth.session_keys.k_h2d,
+        &od_proto::crypto::sec2_nonce(false, h2d_ctr),
+        &[
+            wire::OD_SEC2_VERSION as u8,
+            0x00,
+            wire::CMD_DIRECT_WRITE_START as u8,
+        ],
+        &mut empty_ct,
+        &mut h2d_tag,
+    )
+    .unwrap();
+    h2d_frame.extend_from_slice(&h2d_tag);
+
+    let mut plain_cmd = [0u8; 64];
+    assert_eq!(
+        dev_after.open_record(&aes, &h2d_frame, &mut plain_cmd),
+        od_device::sec2_live::Sec2UnwrapOutcome::Decrypted { plain_len: 2 }
+    );
+    assert_eq!(&plain_cmd[..2], &[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
+
+    // Replaying counter 1 returns OD_SEC_NACK_REPLAY.
+    assert_eq!(
+        dev_after.open_record(&aes, &h2d_frame, &mut plain_cmd),
+        od_device::sec2_live::Sec2UnwrapOutcome::Rejected {
+            code: wire::OD_SEC_NACK_REPLAY as u8,
+            teardown: false,
+        }
+    );
+
+    // Device seals D->H ACK and client verifies via od_proto::crypto::open_sec2_record.
+    let mut d2h_wire = [0u8; 64];
+    let d2h_len = dev_after
+        .seal_reply(
+            &aes,
+            &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+            &mut d2h_wire,
+        )
+        .expect("SEC2 D->H seal succeeds");
+    let mut cli_backend: od_crypto_rust::RustCryptoBackend<DeterministicRng, 4> =
+        od_crypto_rust::RustCryptoBackend::new(DeterministicRng(7));
+    cli_backend
+        .set_key::<()>(
+            od_crypto_rust::handshake::D2H_KEY_SLOT,
+            cli_auth.session_keys.k_d2h,
+        )
+        .unwrap();
+    let mut cli_plain = [0u8; 32];
+    let mut cli_last_ctr = 0u32;
+    let opened = od_proto::crypto::open_sec2_record(
+        &mut cli_backend,
+        od_crypto_rust::handshake::D2H_KEY_SLOT,
+        &d2h_wire[..d2h_len],
+        &mut cli_plain,
+        &mut cli_last_ctr,
+    )
+    .expect("client opens SEC2 D->H sealed ACK");
+    assert_eq!(
+        &cli_plain[..opened],
+        &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+    );
+    assert_eq!(cli_last_ctr, 1);
+
+    // Three bad tags tear down the SEC2 session and wipe keys.
+    for attempt in 1..=3u32 {
+        let mut bad = h2d_frame.clone();
+        bad[2..6].copy_from_slice(&(10 + attempt).to_le_bytes());
+        *bad.last_mut().unwrap() ^= 0xFF;
+        assert_eq!(
+            dev_after.open_record(&aes, &bad, &mut plain_cmd),
+            od_device::sec2_live::Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_INTEGRITY as u8,
+                teardown: attempt == 3,
+            }
+        );
+    }
+    assert!(dev_after.session_keys().is_none());
 }

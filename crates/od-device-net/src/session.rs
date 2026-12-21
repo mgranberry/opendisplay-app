@@ -674,7 +674,7 @@ where
             if od_device::sec2_live::is_sec2_frame(&rx_buf[..len]) {
                 let busy =
                     device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
-                let _ = od_device::security_transport::dispatch_sec2_transport_frame(
+                let sec2_out = od_device::security_transport::dispatch_sec2_transport_frame(
                     &mut sec2,
                     &rx_buf[..len],
                     100,
@@ -685,28 +685,92 @@ where
                 )
                 .await
                 .map_err(TcpSessionError::Frame)?;
+                if matches!(
+                    sec2_out,
+                    od_device::sec2_live::LiveSec2Outcome::Claimed { .. }
+                        | od_device::sec2_live::LiveSec2Outcome::Authenticated { .. }
+                ) {
+                    auth.mark_sec2_authenticated(t_rx);
+                }
                 cadence.on_activity(t_rx, false);
                 continue;
             }
-            let step = dispatch_frame(
-                generation,
-                &rx_buf[..len],
-                t_rx,
-                device,
-                sink,
-                control,
-                ota_sink,
-                &mut config_writer,
-                &mut ota_rx,
-                &mut auth,
-                cadence,
-                &mut tracker,
-                chunk_buf,
-                config_scratch,
-                &mut now_ms,
-                async |reply| write_frame(stream, reply).await,
-            )
-            .await?;
+            #[cfg(feature = "sec2-ecdh")]
+            let mut sec2_plain = [0u8; 256];
+            #[cfg(feature = "sec2-ecdh")]
+            let (dispatch_slice, sec2_sealed_mode) = if sec2.is_active() {
+                match sec2.open_record(control.aes_engine(), &rx_buf[..len], &mut sec2_plain) {
+                    od_device::sec2_live::Sec2UnwrapOutcome::Plaintext => (&rx_buf[..len], false),
+                    od_device::sec2_live::Sec2UnwrapOutcome::Decrypted { plain_len } => {
+                        (&sec2_plain[..plain_len], true)
+                    }
+                    od_device::sec2_live::Sec2UnwrapOutcome::Rejected { code, teardown } => {
+                        let nack = [
+                            wire::RESP_NACK as u8,
+                            rx_buf.get(1).copied().unwrap_or(0),
+                            code,
+                        ];
+                        let mut sealed_nack = [0u8; 32];
+                        if let Some(sn) =
+                            sec2.seal_reply(control.aes_engine(), &nack, &mut sealed_nack)
+                        {
+                            write_frame(stream, &sealed_nack[..sn])
+                                .await
+                                .map_err(TcpSessionError::Frame)?;
+                        }
+                        if teardown {
+                            return Ok(());
+                        }
+                        cadence.on_activity(t_rx, false);
+                        continue;
+                    }
+                }
+            } else {
+                (&rx_buf[..len], false)
+            };
+            #[cfg(not(feature = "sec2-ecdh"))]
+            let dispatch_slice = &rx_buf[..len];
+
+            let step = {
+                #[cfg(feature = "sec2-ecdh")]
+                let mut sec2_reply_buf = [0u8; 288];
+                dispatch_frame(
+                    generation,
+                    dispatch_slice,
+                    t_rx,
+                    device,
+                    sink,
+                    control,
+                    ota_sink,
+                    &mut config_writer,
+                    &mut ota_rx,
+                    &mut auth,
+                    cadence,
+                    &mut tracker,
+                    chunk_buf,
+                    config_scratch,
+                    &mut now_ms,
+                    async |reply| {
+                        #[cfg(feature = "sec2-ecdh")]
+                        if sec2_sealed_mode {
+                            let Some(sn) = sec2.seal_reply(
+                                &od_device::control::SoftwareAes128,
+                                reply,
+                                &mut sec2_reply_buf,
+                            ) else {
+                                return Err(StreamFrameError::Frame(
+                                    crate::framing::FrameError::FrameTooLarge {
+                                        declared: reply.len(),
+                                    },
+                                ));
+                            };
+                            return write_frame(stream, &sec2_reply_buf[..sn]).await;
+                        }
+                        write_frame(stream, reply).await
+                    },
+                )
+                .await?
+            };
 
             match step {
                 FrameOutcome::Continue => {}

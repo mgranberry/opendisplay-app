@@ -10,11 +10,11 @@ use od_crypto_rust::handshake::{
 };
 use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
 use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
-use od_crypto_rust::{RandomSource, RustCryptoBackend};
-use od_proto::crypto::CRYPTO_KEY_LEN;
+use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, RustCryptoBackend};
+use od_proto::crypto::{sec2_nonce, CryptoOpenError, CRYPTO_KEY_LEN, CRYPTO_TAG_LEN};
 use od_proto::generated::wire_constants as wire;
 
-use crate::control::DeviceControl;
+use crate::control::{BlockCipher128, DeviceControl};
 use crate::sec2_dispatch::{
     commit_claimed_security_config, Sec2CommitError, Sec2DispatchOutcome, Sec2SessionDispatcher,
 };
@@ -142,11 +142,25 @@ impl Sec2LogicalReply {
     }
 }
 
+/// Outcome of attempting to unwrap an incoming SEC2 H->D sealed application record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sec2UnwrapOutcome {
+    /// Frame is an always-plaintext opcode or no SEC2 session is active.
+    Plaintext,
+    /// Decrypted `[cmd_hi, cmd_lo, payload...]` written into `plain_out[..plain_len]`.
+    Decrypted { plain_len: usize },
+    /// Malformed/replay/integrity failure (`code` is `OD_SEC_NACK_*`; `teardown` on 3 bad tags).
+    Rejected { code: u8, teardown: bool },
+}
+
 /// Per-connection live SEC2 session owning its fragment reassembler, claim/auth
 /// state machines, and active ECDH session keys (zeroized on drop / disconnect).
 pub struct LiveSec2Session {
     dispatcher: Sec2SessionDispatcher,
     session_keys: Option<([u8; CRYPTO_KEY_LEN], [u8; CRYPTO_KEY_LEN])>,
+    rx_counter: u32,
+    tx_counter: u32,
+    bad_tags: u8,
 }
 
 impl Drop for LiveSec2Session {
@@ -175,6 +189,9 @@ impl LiveSec2Session {
                 clamped_frag,
             ),
             session_keys: None,
+            rx_counter: 0,
+            tx_counter: 0,
+            bad_tags: 0,
         }
     }
 
@@ -220,6 +237,146 @@ impl LiveSec2Session {
             h2d.fill(0);
             d2h.fill(0);
         }
+        self.rx_counter = 0;
+        self.tx_counter = 0;
+        self.bad_tags = 0;
+    }
+
+    fn install_keys(&mut self, k_h2d: [u8; CRYPTO_KEY_LEN], k_d2h: [u8; CRYPTO_KEY_LEN]) {
+        self.session_keys = Some((k_h2d, k_d2h));
+        self.rx_counter = 0;
+        self.tx_counter = 0;
+        self.bad_tags = 0;
+    }
+
+    /// Unwraps an incoming SEC2 H->D sealed application record (`SECTION 10`):
+    /// `[cmd_hi][cmd_lo][ctr:4 LE][C][T:12]`, `aad = [0x02, cmd_hi, cmd_lo]`.
+    pub fn open_record(
+        &mut self,
+        aes: &dyn BlockCipher128,
+        frame: &[u8],
+        plain_out: &mut [u8],
+    ) -> Sec2UnwrapOutcome {
+        let Some((k_h2d, _)) = self.session_keys else {
+            return Sec2UnwrapOutcome::Plaintext;
+        };
+        if frame.len() < 2 {
+            return Sec2UnwrapOutcome::Plaintext;
+        }
+        let opcode = u16::from_be_bytes([frame[0], frame[1]]);
+        if matches!(
+            u32::from(opcode),
+            wire::CMD_AUTHENTICATE
+                | wire::CMD_SEC_STATUS
+                | wire::CMD_SEC_CLAIM
+                | wire::CMD_SEC_AUTH
+                | wire::CMD_FIRMWARE_VERSION
+                | wire::CMD_READ_MSD
+                | wire::CMD_READ_IDENT
+        ) {
+            return Sec2UnwrapOutcome::Plaintext;
+        }
+        let overhead = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
+        if frame.len() < overhead {
+            return Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_RECORD as u8,
+                teardown: false,
+            };
+        }
+        let ctr = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
+        if ctr == 0 || ctr == u32::MAX || ctr <= self.rx_counter {
+            return Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_REPLAY as u8,
+                teardown: false,
+            };
+        }
+        let payload_len = frame.len() - overhead;
+        if 2 + payload_len > plain_out.len() {
+            return Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_RECORD as u8,
+                teardown: false,
+            };
+        }
+        plain_out[0] = frame[0];
+        plain_out[1] = frame[1];
+        plain_out[2..2 + payload_len].copy_from_slice(&frame[6..6 + payload_len]);
+        let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
+            .try_into()
+            .expect("12-byte tag");
+        let nonce = sec2_nonce(false, ctr);
+        let aad = [wire::OD_SEC2_VERSION as u8, frame[0], frame[1]];
+        match ccm_open_in_place(
+            &aes,
+            &k_h2d,
+            &nonce,
+            &aad,
+            &mut plain_out[2..2 + payload_len],
+            &tag,
+        ) {
+            Ok(()) => {
+                self.rx_counter = ctr;
+                self.bad_tags = 0;
+                Sec2UnwrapOutcome::Decrypted {
+                    plain_len: 2 + payload_len,
+                }
+            }
+            Err(CryptoOpenError::AuthenticationFailed) => {
+                self.bad_tags = self.bad_tags.saturating_add(1);
+                let teardown = self.bad_tags >= 3;
+                if teardown {
+                    self.clear_session_keys();
+                }
+                Sec2UnwrapOutcome::Rejected {
+                    code: wire::OD_SEC_NACK_INTEGRITY as u8,
+                    teardown,
+                }
+            }
+            Err(CryptoOpenError::Backend(_)) => Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_RECORD as u8,
+                teardown: false,
+            },
+        }
+    }
+
+    /// Seals a D->H application response frame (`[status][cmd_echo][data...]`) into
+    /// `[0xE5][ctr:4 LE][C][T:12]`, `aad = [0x02, 0xE5]` (`SECTION 10`).
+    pub fn seal_reply(
+        &mut self,
+        aes: &dyn BlockCipher128,
+        plain_reply: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let (_, k_d2h) = self.session_keys?;
+        let overhead = wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize;
+        let total = plain_reply.len().checked_add(overhead)?;
+        if out.len() < total {
+            return None;
+        }
+        let next_ctr = self.tx_counter.checked_add(1)?;
+        if next_ctr == u32::MAX {
+            return None;
+        }
+        out[0] = wire::OD_SEC2_SEALED_STATUS as u8;
+        out[1..5].copy_from_slice(&next_ctr.to_le_bytes());
+        out[5..5 + plain_reply.len()].copy_from_slice(plain_reply);
+        let nonce = sec2_nonce(true, next_ctr);
+        let aad = [
+            wire::OD_SEC2_VERSION as u8,
+            wire::OD_SEC2_SEALED_STATUS as u8,
+        ];
+        let mut tag = [0u8; CRYPTO_TAG_LEN];
+        ccm_seal_in_place(
+            &aes,
+            &k_d2h,
+            &nonce,
+            &aad,
+            &mut out[5..5 + plain_reply.len()],
+            &mut tag,
+        )
+        .ok()?;
+        out[5 + plain_reply.len()..total].copy_from_slice(&tag);
+        self.tx_counter = next_ctr;
+        Some(total)
     }
 
     /// Processes one incoming SEC2 fragment, returning an optional staged logical
@@ -309,7 +466,7 @@ impl LiveSec2Session {
                     // Discard confirmation reply so client cannot accept an unpersisted claim.
                     return (LiveSec2Outcome::CommitFailed(err), None);
                 }
-                self.session_keys = Some((session_keys.k_h2d, session_keys.k_d2h));
+                self.install_keys(session_keys.k_h2d, session_keys.k_d2h);
                 (
                     LiveSec2Outcome::Claimed {
                         session_timeout_s,
@@ -324,7 +481,7 @@ impl LiveSec2Session {
                 k_h2d,
                 k_d2h,
             } => {
-                self.session_keys = Some((k_h2d, k_d2h));
+                self.install_keys(k_h2d, k_d2h);
                 (
                     LiveSec2Outcome::Authenticated {
                         session_timeout_s,
