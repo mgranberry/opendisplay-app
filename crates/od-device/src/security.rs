@@ -311,6 +311,32 @@ impl DeviceAuthSession {
         3
     }
 
+    /// Dispatches a `CMD_AUTHENTICATE` (`0x0050`) frame through the shared session
+    /// handler used by BLE, TCP, and UDP (`A1`).
+    ///
+    /// Returns `Some(reply_len)` when `frame` is an auth command and a reply was
+    /// written into `out`, or `None` if `frame` should proceed to normal dispatch.
+    pub fn dispatch_auth_frame(
+        &mut self,
+        frame: &[u8],
+        now_ms: u64,
+        fill_random: impl FnOnce(&mut [u8]) -> bool,
+        out: &mut [u8; 23],
+    ) -> Option<usize> {
+        if frame.len() < 2
+            || frame[0] != (wire::CMD_AUTHENTICATE >> 8) as u8
+            || frame[1] != (wire::CMD_AUTHENTICATE & 0xFF) as u8
+        {
+            return None;
+        }
+        let outcome = self.handle_authenticate_with_rng(fill_random, &frame[2..], now_ms, out);
+        match outcome {
+            AuthStepOutcome::ChallengeIssued(n)
+            | AuthStepOutcome::Rejected(n)
+            | AuthStepOutcome::Authenticated { reply_len: n, .. } => Some(n),
+        }
+    }
+
     /// Handles a `CMD_AUTHENTICATE` (`0x0050`) payload (everything after the 2-byte opcode).
     ///
     /// - Empty payload (`len == 0`): Step 1 — issues a 16-byte random server nonce + 4-byte device ID.
@@ -323,39 +349,72 @@ impl DeviceAuthSession {
         now_ms: u64,
         out: &mut [u8],
     ) -> Result<AuthStepOutcome, B::Error> {
+        let mut rng_err = None;
+        let outcome = self.handle_authenticate_with_rng(
+            |dest| match backend.fill_random(dest) {
+                Ok(()) => true,
+                Err(e) => {
+                    rng_err = Some(e);
+                    false
+                }
+            },
+            payload,
+            now_ms,
+            out,
+        );
+        if let Some(e) = rng_err {
+            return Err(e);
+        }
+        Ok(outcome)
+    }
+
+    fn handle_authenticate_with_rng(
+        &mut self,
+        fill_random: impl FnOnce(&mut [u8]) -> bool,
+        payload: &[u8],
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> AuthStepOutcome {
         let cmd_hi = (wire::CMD_AUTHENTICATE >> 8) as u8;
         let cmd_lo = (wire::CMD_AUTHENTICATE & 0xFF) as u8;
 
         if !self.config.is_locked() {
-            return Ok(AuthStepOutcome::Rejected(write_auth_status(
+            return AuthStepOutcome::Rejected(write_auth_status(
                 out,
                 cmd_hi,
                 cmd_lo,
                 wire::AUTH_STATUS_NOT_CONFIG as u8,
-            )));
+            ));
         }
 
         if now_ms < self.rate_limit_until_ms {
-            return Ok(AuthStepOutcome::Rejected(write_auth_status(
+            return AuthStepOutcome::Rejected(write_auth_status(
                 out,
                 cmd_hi,
                 cmd_lo,
                 wire::AUTH_STATUS_RATE_LIMIT as u8,
-            )));
+            ));
         }
 
         // Step 1: Challenge request (empty payload).
         if payload.is_empty() {
             if out.len() < 23 {
-                return Ok(AuthStepOutcome::Rejected(write_auth_status(
+                return AuthStepOutcome::Rejected(write_auth_status(
                     out,
                     cmd_hi,
                     cmd_lo,
                     wire::AUTH_STATUS_ERROR as u8,
-                )));
+                ));
             }
             let mut server_nonce = [0u8; 16];
-            backend.fill_random(&mut server_nonce)?;
+            if !fill_random(&mut server_nonce) {
+                return AuthStepOutcome::Rejected(write_auth_status(
+                    out,
+                    cmd_hi,
+                    cmd_lo,
+                    wire::AUTH_STATUS_ERROR as u8,
+                ));
+            }
             self.pending = Some(PendingChallenge {
                 server_nonce,
                 issued_ms: now_ms,
@@ -365,36 +424,36 @@ impl DeviceAuthSession {
             out[2] = wire::AUTH_STATUS_CHALLENGE as u8;
             out[3..19].copy_from_slice(&server_nonce);
             out[19..23].copy_from_slice(&self.device_id);
-            return Ok(AuthStepOutcome::ChallengeIssued(23));
+            return AuthStepOutcome::ChallengeIssued(23);
         }
 
         // Step 2: Challenge response (`client_nonce[16] || mac[16]`).
         if payload.len() != 32 || out.len() < 19 {
             self.pending = None;
-            return Ok(AuthStepOutcome::Rejected(write_auth_status(
+            return AuthStepOutcome::Rejected(write_auth_status(
                 out,
                 cmd_hi,
                 cmd_lo,
                 wire::AUTH_STATUS_FAILED as u8,
-            )));
+            ));
         }
 
         let Some(pending) = self.pending.take() else {
-            return Ok(AuthStepOutcome::Rejected(write_auth_status(
+            return AuthStepOutcome::Rejected(write_auth_status(
                 out,
                 cmd_hi,
                 cmd_lo,
                 wire::AUTH_STATUS_FAILED as u8,
-            )));
+            ));
         };
 
         if now_ms.saturating_sub(pending.issued_ms) > AUTH_CHALLENGE_TTL_MS {
-            return Ok(AuthStepOutcome::Rejected(write_auth_status(
+            return AuthStepOutcome::Rejected(write_auth_status(
                 out,
                 cmd_hi,
                 cmd_lo,
                 wire::AUTH_STATUS_FAILED as u8,
-            )));
+            ));
         }
 
         let client_nonce: [u8; 16] = payload[0..16].try_into().expect("16-byte client nonce");
@@ -415,9 +474,7 @@ impl DeviceAuthSession {
             } else {
                 wire::AUTH_STATUS_FAILED as u8
             };
-            return Ok(AuthStepOutcome::Rejected(write_auth_status(
-                out, cmd_hi, cmd_lo, status,
-            )));
+            return AuthStepOutcome::Rejected(write_auth_status(out, cmd_hi, cmd_lo, status));
         }
 
         let session_key = v1::derive_session_key(
@@ -445,10 +502,10 @@ impl DeviceAuthSession {
         out[1] = cmd_lo;
         out[2] = wire::AUTH_STATUS_SUCCESS as u8;
         out[3..19].copy_from_slice(&server_proof);
-        Ok(AuthStepOutcome::Authenticated {
+        AuthStepOutcome::Authenticated {
             reply_len: 19,
             session_key,
-        })
+        }
     }
 
     /// Decrypts and authenticates a v1 encrypted command frame:

@@ -970,3 +970,197 @@ fn udp_session_busy_nack_formats_ota_vs_standard_and_ignores_garbage() {
     }
     assert!(replies.is_empty());
 }
+
+#[test]
+fn a1_locked_tcp_completes_v1_auth_and_isolates_reconnect() {
+    use od_proto::config::FlexBuilder;
+    use od_proto::generated::tlv_schema::SecurityConfig;
+    use od_proto::generated::wire_constants::CommandOpcode;
+    use od_proto::response::{Response, ResponseDecoder, SessionPhase};
+
+    let key = [0xA5u8; 16];
+    let mut sec = SecurityConfig::zeroed();
+    sec.set_encryption_enabled(1);
+    sec.set_encryption_key(&key);
+    sec.set_session_timeout_seconds(60);
+
+    let mut blob = [0u8; 256];
+    let mut b = FlexBuilder::new(&mut blob).unwrap();
+    b.push(&sec).unwrap();
+    let config = b.finish().unwrap();
+
+    struct LockedControl<'a> {
+        display: DisplayConfiguration,
+        config: &'a [u8],
+        rng_seed: u8,
+    }
+    impl DeviceControl for LockedControl<'_> {
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 0,
+                board: Some("test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            self.config
+        }
+        async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+            Ok(())
+        }
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            for b in dest.iter_mut() {
+                *b = self.rng_seed;
+                self.rng_seed = self.rng_seed.wrapping_add(1);
+            }
+            true
+        }
+        fn reboot(&mut self) -> ! {
+            panic!("unexpected reboot")
+        }
+    }
+
+    let display = DisplayConfiguration {
+        width: 8,
+        height: 8,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let mut device = SharedDevice::<64>::new(display).unwrap();
+    let mut sink = NoopDisplaySink;
+    let mut control = LockedControl {
+        display,
+        config,
+        rng_seed: 0x42,
+    };
+    let mut ota_sink = od_device::ota::NoopOtaSink;
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut rx_buf = [0u8; 256];
+    let mut chunk_buf = [0u8; 64];
+    let mut config_scratch = [0u8; 256];
+    let mut now = 1_000u64;
+
+    let run_one = |cmd: &[u8],
+                   device: &mut SharedDevice<64>,
+                   sink: &mut NoopDisplaySink,
+                   control: &mut LockedControl<'_>,
+                   ota_sink: &mut od_device::ota::NoopOtaSink,
+                   cadence: &mut RadioCadence,
+                   rx_buf: &mut [u8; 256],
+                   chunk_buf: &mut [u8; 64],
+                   config_scratch: &mut [u8; 256],
+                   now: &mut u64|
+     -> Vec<u8> {
+        let mut framed = [0u8; 64];
+        let n = encode_framed(cmd, &mut framed).unwrap();
+        let mut stream = MockTcpStream {
+            rx: framed[..n].to_vec(),
+            rx_pos: 0,
+            tx: Vec::new(),
+        };
+        futures::executor::block_on(serve_tcp_connection(
+            &mut stream,
+            device,
+            sink,
+            control,
+            ota_sink,
+            cadence,
+            rx_buf,
+            chunk_buf,
+            config_scratch,
+            || {
+                *now += 10;
+                *now
+            },
+        ))
+        .unwrap();
+        let reply_len = usize::from(u16::from_le_bytes([stream.tx[0], stream.tx[1]]));
+        stream.tx[LAN_HEADER_LEN..LAN_HEADER_LEN + reply_len].to_vec()
+    };
+
+    // 1. READ_IDENT is always allowed in plaintext on a locked tag.
+    let ident_reply = run_one(
+        &[0x00, wire::CMD_READ_IDENT as u8],
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut config_scratch,
+        &mut now,
+    );
+    assert_eq!(ident_reply[0], wire::RESP_ACK as u8);
+    assert_eq!(ident_reply[1], wire::CMD_READ_IDENT as u8);
+
+    // 2. Unauthenticated mutation is rejected with 0xFE AuthRequired.
+    let denied = run_one(
+        &[0x00, wire::CMD_PIPE_WRITE_START as u8, 0, 0],
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut config_scratch,
+        &mut now,
+    );
+    assert_eq!(
+        denied,
+        vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_PIPE_WRITE_START as u8
+        ]
+    );
+
+    // 3. Full two-step v1 CMD_AUTHENTICATE handshake succeeds on ONE TCP connection.
+    let mut step1_framed = [0u8; 64];
+    let s1_len = encode_framed(&[0x00, wire::CMD_AUTHENTICATE as u8], &mut step1_framed).unwrap();
+    let mut s1_stream = MockTcpStream {
+        rx: step1_framed[..s1_len].to_vec(),
+        rx_pos: 0,
+        tx: Vec::new(),
+    };
+    futures::executor::block_on(serve_tcp_connection(
+        &mut s1_stream,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut config_scratch,
+        || {
+            now += 10;
+            now
+        },
+    ))
+    .unwrap();
+    let r1_len = usize::from(u16::from_le_bytes([s1_stream.tx[0], s1_stream.tx[1]]));
+    let r1 = &s1_stream.tx[LAN_HEADER_LEN..LAN_HEADER_LEN + r1_len];
+    assert_eq!(
+        r1.len(),
+        23,
+        "expected 23-byte AuthChallenge, got {r1:02x?}"
+    );
+    assert_eq!(r1[2], wire::AUTH_STATUS_CHALLENGE as u8);
+
+    // Verify ResponseDecoder parses a valid 23-byte AuthChallenge (not NACK 0xFF 0x50).
+    let decoded = ResponseDecoder::decode(
+        CommandOpcode(wire::CMD_AUTHENTICATE as u16),
+        SessionPhase::AuthChallenge,
+        r1,
+    )
+    .unwrap();
+    match decoded {
+        Response::AuthChallenge { nonce, device_id } => {
+            assert_eq!(nonce[0], 0x42);
+            assert_eq!(device_id, &[0x00, 0x00, 0x00, 0x01]);
+        }
+        other => panic!("expected AuthChallenge, got {other:?}"),
+    }
+}

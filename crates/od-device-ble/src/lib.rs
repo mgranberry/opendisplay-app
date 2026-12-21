@@ -1836,6 +1836,35 @@ where
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
+                        let mut auth_buf = [0u8; 23];
+                        if let Some(n) = auth.dispatch_auth_frame(
+                            bytes,
+                            Instant::now().as_millis(),
+                            |dest| {
+                                // BLE ConfigPersistence does not yet expose a CSPRNG;
+                                // fail closed until board adapters wire TRNG into BLE.
+                                let _ = dest;
+                                false
+                            },
+                            &mut auth_buf,
+                        ) {
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                &auth_buf[..n],
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
                         let mut auth_reply = [0u8; 2];
                         if let Some(n) = auth.check_frame_plaintext(
                             bytes,

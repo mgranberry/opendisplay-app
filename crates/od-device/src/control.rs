@@ -274,6 +274,12 @@ pub trait DeviceControl {
     fn msd_payload(&self) -> Option<[u8; 14]> {
         None
     }
+    /// Fill `dest` with cryptographically strong random bytes for authentication
+    /// challenges (`CMD_AUTHENTICATE` / `0x0050`). Returns `false` when unavailable
+    /// so authentication fails closed (`A1`).
+    fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
+        false
+    }
     fn temperature_c(&self) -> i8 {
         0x7f
     }

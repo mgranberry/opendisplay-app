@@ -225,6 +225,18 @@ where
     O: OtaSink,
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
 {
+    let mut auth_buf = [0u8; 23];
+    if let Some(n) = auth.dispatch_auth_frame(
+        frame,
+        t_rx,
+        |dest| control.fill_auth_random(dest),
+        &mut auth_buf,
+    ) {
+        send_reply(&auth_buf[..n])
+            .await
+            .map_err(TcpSessionError::Frame)?;
+        return Ok(FrameOutcome::Continue);
+    }
     let mut auth_reply = [0u8; 2];
     if let Some(n) = auth.check_frame_plaintext(frame, t_rx, &mut auth_reply) {
         send_reply(&auth_reply[..n])
