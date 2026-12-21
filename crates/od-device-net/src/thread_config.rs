@@ -1,0 +1,175 @@
+//! Private-use variable-length Flex TLV (`0xF0`) for Thread Active Operational
+//! Dataset persistence and radio transport mode selection (`OD-137`).
+//!
+//! Layout (`HEADER_LEN = 6` + `dataset_len` bytes, max dataset = `254` bytes
+//! per Thread 1.3 spec `kMaxSize`):
+//! - `[0]`     `flags: u8` (`ThreadTransportFlags` bitmask)
+//! - `[1..3]`  `idle_poll_ms: u16` LE (SED slow parent poll period)
+//! - `[3..5]`  `active_poll_ms: u16` LE (SED active/grace poll period)
+//! - `[5]`     `dataset_len: u8` (`0..=254`)
+//! - `[6..6+dataset_len]` raw Thread Active Operational Dataset TLVs
+
+use od_proto::config::{ConfigError, TlvDecode, TlvEncode};
+use od_proto::wire::{WireReader, WireWriter};
+
+/// Private-use variable-length Flex TLV packet ID (`0xF0`, in the `0xF0..=0xFE`
+/// vendor/private range so it cannot collide with upstream OpenDisplay TLV
+/// allocations) for Thread dataset & radio mode configuration (`OD-137`).
+pub const THREAD_DATASET_TLV_ID: u8 = 0xF0;
+
+/// Maximum Thread Active Operational Dataset TLV length per Thread 1.3 spec.
+pub const MAX_THREAD_DATASET_LEN: usize = 254;
+pub const THREAD_DATASET_HEADER_LEN: usize = 6;
+
+/// Transport enablement & radio mode flags stored in [`ThreadDatasetTlv`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadTransportFlags(pub u8);
+
+impl ThreadTransportFlags {
+    pub const ENABLE_THREAD: u8 = 1 << 0;
+    pub const ENABLE_BLE_WHILE_JOINED: u8 = 1 << 1;
+    pub const ENABLE_UDP_TELEMETRY: u8 = 1 << 2;
+    pub const PREFER_UDP_BULK: u8 = 1 << 3;
+
+    pub const fn thread_enabled(self) -> bool {
+        (self.0 & Self::ENABLE_THREAD) != 0
+    }
+
+    pub const fn ble_while_joined(self) -> bool {
+        (self.0 & Self::ENABLE_BLE_WHILE_JOINED) != 0
+    }
+
+    pub const fn udp_telemetry(self) -> bool {
+        (self.0 & Self::ENABLE_UDP_TELEMETRY) != 0
+    }
+
+    pub const fn prefer_udp_bulk(self) -> bool {
+        (self.0 & Self::PREFER_UDP_BULK) != 0
+    }
+}
+
+/// Zero-copy borrowed Flex TLV view for Thread operational dataset & SED config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadDatasetTlv<'a> {
+    pub flags: ThreadTransportFlags,
+    pub idle_poll_ms: u16,
+    pub active_poll_ms: u16,
+    pub dataset: &'a [u8],
+}
+
+impl<'a> ThreadDatasetTlv<'a> {
+    pub const ID: u8 = THREAD_DATASET_TLV_ID;
+
+    pub const fn encoded_len(&self) -> usize {
+        THREAD_DATASET_HEADER_LEN + self.dataset.len()
+    }
+}
+
+impl<'a> TlvDecode<'a, u8> for ThreadDatasetTlv<'a> {
+    const ID: u8 = THREAD_DATASET_TLV_ID;
+
+    fn decode_tlv(body: &'a [u8]) -> Result<Self, ConfigError> {
+        let mut r = WireReader::new(body);
+        let flags = ThreadTransportFlags(r.u8().map_err(|_| ConfigError::Truncated)?);
+        let idle_poll_ms = r.u16_le().map_err(|_| ConfigError::Truncated)?;
+        let active_poll_ms = r.u16_le().map_err(|_| ConfigError::Truncated)?;
+        let dataset_len = usize::from(r.u8().map_err(|_| ConfigError::Truncated)?);
+        if dataset_len > MAX_THREAD_DATASET_LEN {
+            return Err(ConfigError::InvalidBody);
+        }
+        let dataset = r.take(dataset_len).map_err(|_| ConfigError::Truncated)?;
+        if !r.remaining().is_empty() {
+            return Err(ConfigError::InvalidBody);
+        }
+        Ok(Self {
+            flags,
+            idle_poll_ms,
+            active_poll_ms,
+            dataset,
+        })
+    }
+}
+
+impl TlvEncode<u8> for ThreadDatasetTlv<'_> {
+    const ID: u8 = THREAD_DATASET_TLV_ID;
+
+    fn encoded_len(&self) -> usize {
+        THREAD_DATASET_HEADER_LEN + self.dataset.len()
+    }
+
+    fn encode_tlv(&self, out: &mut [u8]) -> Result<usize, ConfigError> {
+        if self.dataset.len() > MAX_THREAD_DATASET_LEN {
+            return Err(ConfigError::InvalidBody);
+        }
+        let total = THREAD_DATASET_HEADER_LEN
+            .checked_add(self.dataset.len())
+            .ok_or(ConfigError::InvalidBody)?;
+        if out.len() < total {
+            return Err(ConfigError::BufferTooShort);
+        }
+        let mut w = WireWriter::new(out);
+        w.u8(self.flags.0)
+            .map_err(|_| ConfigError::BufferTooShort)?;
+        w.u16_le(self.idle_poll_ms)
+            .map_err(|_| ConfigError::BufferTooShort)?;
+        w.u16_le(self.active_poll_ms)
+            .map_err(|_| ConfigError::BufferTooShort)?;
+        w.u8(self.dataset.len() as u8)
+            .map_err(|_| ConfigError::BufferTooShort)?;
+        w.write(self.dataset)
+            .map_err(|_| ConfigError::BufferTooShort)?;
+        Ok(w.written().len())
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn check_roundtrip<const N: usize>() {
+        let mut ds = [0u8; N];
+        let mut i = 0;
+        while i < N {
+            ds[i] = kani::any();
+            i += 1;
+        }
+        let tlv = ThreadDatasetTlv {
+            flags: ThreadTransportFlags(kani::any()),
+            idle_poll_ms: kani::any(),
+            active_poll_ms: kani::any(),
+            dataset: &ds,
+        };
+        let mut buf = [0u8; 32];
+        let total = THREAD_DATASET_HEADER_LEN + N;
+        let written = tlv.encode_tlv(&mut buf[..total]).unwrap();
+        assert!(written == total);
+
+        let decoded = ThreadDatasetTlv::decode_tlv(&buf[..total]).unwrap();
+        assert!(decoded.flags.0 == tlv.flags.0);
+        assert!(decoded.idle_poll_ms == tlv.idle_poll_ms);
+        assert!(decoded.active_poll_ms == tlv.active_poll_ms);
+        assert!(decoded.dataset.len() == N);
+        if N > 0 {
+            let witness: usize = kani::any();
+            kani::assume(witness < N);
+            assert!(decoded.dataset[witness] == ds[witness]);
+        }
+
+        // One-byte-short buffer is rejected without panicking.
+        assert!(tlv.encode_tlv(&mut buf[..total - 1]) == Err(ConfigError::BufferTooShort));
+        // Trailing garbage byte is rejected.
+        assert!(ThreadDatasetTlv::decode_tlv(&buf[..total + 1]) == Err(ConfigError::InvalidBody));
+    }
+
+    #[kani::proof]
+    fn proof_thread_dataset_tlv_roundtrip() {
+        check_roundtrip::<0>();
+        check_roundtrip::<1>();
+        check_roundtrip::<16>();
+
+        // Oversized dataset_len (255 > MAX_THREAD_DATASET_LEN) is rejected.
+        let bad_header = [0u8, 0, 0, 0, 0, 255];
+        assert!(ThreadDatasetTlv::decode_tlv(&bad_header) == Err(ConfigError::InvalidBody));
+        kani::cover!(true);
+    }
+}

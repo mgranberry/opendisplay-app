@@ -1,0 +1,17 @@
+[package]
+name = "od-device-net"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Allocation-free no_std IP (Thread TCPlp/UDPv6 + Wi-Fi TCP) transport layer for OpenDisplay embedded devices"
+
+[dependencies]
+embedded-io-async = "0.7"
+od-device = { path = "../od-device" }
+od-proto = { path = "../od-proto" }
+
+[dev-dependencies]
+futures = "0.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
