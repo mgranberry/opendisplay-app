@@ -5,14 +5,15 @@
 
 use embedded_io_async::{Read, Write};
 use od_device::control::{
-    config_read_chunk_count, dispatch_control_frame, encode_config_chunk, ControlDispatchOutcome,
-    DeviceControl, TransferTimings, TransferTransport, MAX_CONFIG_CHUNK_FRAME_LEN,
+    dispatch_control_frame, ControlDispatchOutcome, DeviceControl, TransferTimings,
+    TransferTransport,
 };
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
 use od_device::sec2_dispatch::{
     seal_v1_reply_session, try_open_v1_command_session, V1UnwrapOutcome,
 };
 use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
+use od_device::security_transport::{stream_encrypted_config_read, EncryptedConfigReadError};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DeviceError, DisplaySink, PipeLimits, SharedDevice};
 use od_proto::generated::wire_constants as wire;
@@ -320,32 +321,25 @@ where
     };
 
     // Stream encrypted multi-chunk CMD_CONFIG_READ replies chunk-by-chunk before
-    // clearing the reboot flag (A9), using immutable borrows of
-    // `control.current_config()` and `control.aes_engine()`.
+    // clearing the reboot flag (A9), via the shared transport-neutral helper.
     if let Some(op) = encrypted_opcode {
         if frame.len() == 2 && frame[0] == 0 && u32::from(frame[1]) == wire::CMD_CONFIG_READ {
-            let blob = control.current_config();
-            let chunks = config_read_chunk_count(blob.len());
-            for idx in 0..chunks {
-                let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
-                let plain = match encode_config_chunk(blob, idx, &mut cbuf) {
-                    Ok(n) => &cbuf[..n],
-                    Err(_) => &[wire::RESP_NACK as u8, frame[1]],
-                };
-                let Some(n) = seal_v1_reply_session(
-                    auth,
-                    control.aes_engine(),
-                    op,
-                    plain,
-                    t_rx,
-                    &mut sealed_reply,
-                ) else {
-                    return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
-                };
-                send_reply(&sealed_reply[..n])
-                    .await
-                    .map_err(TcpSessionError::Frame)?;
-            }
+            stream_encrypted_config_read(
+                auth,
+                control.aes_engine(),
+                op,
+                control.current_config(),
+                usize::MAX,
+                t_rx,
+                &mut send_reply,
+            )
+            .await
+            .map_err(|err| match err {
+                EncryptedConfigReadError::CapacityOrSeal => {
+                    TcpSessionError::Device(DeviceError::FrameTooLarge)
+                }
+                EncryptedConfigReadError::Send(io) => TcpSessionError::Frame(io),
+            })?;
             control.clear_reboot_flag();
             cadence.on_activity(t_rx, false);
             return Ok(FrameOutcome::Continue);
@@ -678,45 +672,19 @@ where
             let t_rx = now_ms();
             #[cfg(feature = "sec2-ecdh")]
             if od_device::sec2_live::is_sec2_frame(&rx_buf[..len]) {
-                sec2.set_claim_mode(control.sec2_claim_mode());
-                let mut reply_bufs = [[0u8; 102]; 4];
-                let mut reply_lens = [0usize; 4];
-                let mut reply_count = 0usize;
-                let sec2_out = sec2
-                    .handle_fragment(&rx_buf[..len], control, config_scratch, |frag| {
-                        if reply_count >= reply_bufs.len() || frag.len() > reply_bufs[0].len() {
-                            return Err(());
-                        }
-                        reply_bufs[reply_count][..frag.len()].copy_from_slice(frag);
-                        reply_lens[reply_count] = frag.len();
-                        reply_count += 1;
-                        Ok(())
-                    })
-                    .await;
-                for i in 0..reply_count {
-                    write_frame(stream, &reply_bufs[i][..reply_lens[i]])
-                        .await
-                        .map_err(TcpSessionError::Frame)?;
-                }
-                if let od_device::sec2_live::LiveSec2Outcome::Error(code) = sec2_out {
-                    let err_reply = [wire::RESP_NACK as u8, rx_buf[1], code];
-                    write_frame(stream, &err_reply)
-                        .await
-                        .map_err(TcpSessionError::Frame)?;
-                } else if matches!(
-                    sec2_out,
-                    od_device::sec2_live::LiveSec2Outcome::CommitFailed(_)
-                        | od_device::sec2_live::LiveSec2Outcome::RngUnavailable
-                ) {
-                    let err_reply = [
-                        wire::RESP_NACK as u8,
-                        rx_buf[1],
-                        wire::OD_SEC_ERR_CRYPTO_ERROR as u8,
-                    ];
-                    write_frame(stream, &err_reply)
-                        .await
-                        .map_err(TcpSessionError::Frame)?;
-                }
+                let busy =
+                    device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
+                let _ = od_device::security_transport::dispatch_sec2_transport_frame(
+                    &mut sec2,
+                    &rx_buf[..len],
+                    100,
+                    busy,
+                    control,
+                    config_scratch,
+                    async |reply| write_frame(stream, reply).await,
+                )
+                .await
+                .map_err(TcpSessionError::Frame)?;
                 cadence.on_activity(t_rx, false);
                 continue;
             }
@@ -954,40 +922,20 @@ impl<P: Copy + Eq> UdpSession<P> {
         #[cfg(feature = "sec2-ecdh")]
         if od_device::sec2_live::is_sec2_frame(frame) {
             let sec2 = self.sec2.get_or_insert_with(|| {
-                od_device::sec2_live::LiveSec2Session::new_from_control(control, 98)
+                od_device::sec2_live::LiveSec2Session::new_from_control(control, 100)
             });
-            sec2.set_claim_mode(control.sec2_claim_mode());
-            let mut reply_bufs = [[0u8; 102]; 4];
-            let mut reply_lens = [0usize; 4];
-            let mut reply_count = 0usize;
-            let sec2_out = sec2
-                .handle_fragment(frame, control, config_scratch, |frag| {
-                    if reply_count >= reply_bufs.len() || frag.len() > reply_bufs[0].len() {
-                        return Err(());
-                    }
-                    reply_bufs[reply_count][..frag.len()].copy_from_slice(frag);
-                    reply_lens[reply_count] = frag.len();
-                    reply_count += 1;
-                    Ok(())
-                })
-                .await;
-            for i in 0..reply_count {
-                let _ = send_reply(&reply_bufs[i][..reply_lens[i]]).await;
-            }
-            if let od_device::sec2_live::LiveSec2Outcome::Error(code) = sec2_out {
-                let _ = send_reply(&[wire::RESP_NACK as u8, frame[1], code]).await;
-            } else if matches!(
-                sec2_out,
-                od_device::sec2_live::LiveSec2Outcome::CommitFailed(_)
-                    | od_device::sec2_live::LiveSec2Outcome::RngUnavailable
-            ) {
-                let _ = send_reply(&[
-                    wire::RESP_NACK as u8,
-                    frame[1],
-                    wire::OD_SEC_ERR_CRYPTO_ERROR as u8,
-                ])
-                .await;
-            }
+            let busy =
+                device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
+            let _ = od_device::security_transport::dispatch_sec2_transport_frame(
+                sec2,
+                frame,
+                100,
+                busy,
+                control,
+                config_scratch,
+                send_reply,
+            )
+            .await;
             cadence.on_activity(t_rx, false);
             return UdpStep::Active;
         }

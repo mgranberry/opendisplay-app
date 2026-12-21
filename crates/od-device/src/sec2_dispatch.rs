@@ -312,6 +312,11 @@ impl Sec2SessionDispatcher {
         self.claim.set_claim_mode(active);
     }
 
+    /// Updates the outbound fragment ceiling (e.g. after a BLE ATT MTU exchange, `A12`).
+    pub fn set_frag_max(&mut self, frag_max: usize) {
+        self.frag_max = frag_max;
+    }
+
     /// Clears all in-flight fragment and handshake state on transport disconnect.
     pub fn on_disconnect(&mut self) {
         self.reassembler.reset();

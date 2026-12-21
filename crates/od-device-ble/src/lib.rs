@@ -1965,77 +1965,54 @@ where
                                     self.0.reboot()
                                 }
                             }
-                            sec2.set_claim_mode(persistence.sec2_claim_mode());
-                            let mut reply_bufs = [[0u8; 102]; 4];
-                            let mut reply_lens = [0usize; 4];
-                            let mut reply_count = 0usize;
-                            let sec2_out = {
+                            let live_frag_max =
+                                usize::from(connection.raw().att_mtu().saturating_sub(3))
+                                    .min(CHARACTERISTIC_CAPACITY);
+                            let busy = client.is_upload_active()
+                                || ota_rx.is_active()
+                                || config_writer.is_active();
+                            let sec2_res = {
                                 let mut sec2_ctrl = BleSec2Control(persistence);
-                                sec2.handle_fragment(
+                                od_device::security_transport::dispatch_sec2_transport_frame(
+                                    &mut sec2,
                                     bytes,
+                                    live_frag_max,
+                                    busy,
                                     &mut sec2_ctrl,
                                     session_scratch,
-                                    |frag| {
-                                        if reply_count >= reply_bufs.len()
-                                            || frag.len() > reply_bufs[0].len()
-                                        {
+                                    async |frag| {
+                                        if !can_send_notify(command, connection, frag.len()) {
                                             return Err(());
                                         }
-                                        reply_bufs[reply_count][..frag.len()].copy_from_slice(frag);
-                                        reply_lens[reply_count] = frag.len();
-                                        reply_count += 1;
-                                        Ok(())
+                                        if matches!(
+                                            select(
+                                                command.notify_raw(connection, frag, false),
+                                                Timer::at(deadline)
+                                            )
+                                            .await,
+                                            Either::First(Ok(()))
+                                        ) {
+                                            Ok(())
+                                        } else {
+                                            Err(())
+                                        }
                                     },
                                 )
                                 .await
                             };
-                            let mut sec2_ok = true;
-                            for i in 0..reply_count {
-                                if !notify_or_teardown(
-                                    command,
-                                    connection,
-                                    &reply_bufs[i][..reply_lens[i]],
-                                    deadline,
-                                    &mut client,
-                                    sink,
-                                    persistence,
-                                    &mut timings,
-                                )
-                                .await
-                                {
-                                    sec2_ok = false;
-                                    break;
-                                }
-                            }
-                            if !sec2_ok {
+                            if sec2_res.is_err() {
                                 sec2.on_disconnect();
-                                break;
-                            }
-                            let err_code = match sec2_out {
-                                od_device::sec2_live::LiveSec2Outcome::Error(c) => Some(c),
-                                od_device::sec2_live::LiveSec2Outcome::CommitFailed(_)
-                                | od_device::sec2_live::LiveSec2Outcome::RngUnavailable => {
-                                    Some(wire::OD_SEC_ERR_CRYPTO_ERROR as u8)
-                                }
-                                _ => None,
-                            };
-                            if let Some(code) = err_code {
-                                let err_reply = [wire::RESP_NACK as u8, bytes[1], code];
-                                if !notify_or_teardown(
-                                    command,
-                                    connection,
-                                    &err_reply,
-                                    deadline,
+                                ota_rx.abort_if_active(ota_sink).await;
+                                teardown_session(
                                     &mut client,
                                     sink,
                                     persistence,
                                     &mut timings,
+                                    connection,
+                                    true,
                                 )
-                                .await
-                                {
-                                    sec2.on_disconnect();
-                                    break;
-                                }
+                                .await;
+                                break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;

@@ -24,6 +24,7 @@ pub mod sec2_dispatch;
 #[cfg(feature = "sec2-ecdh")]
 pub mod sec2_live;
 pub mod security;
+pub mod security_transport;
 pub mod storage;
 pub mod wake_hooks;
 

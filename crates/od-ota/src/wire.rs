@@ -381,3 +381,135 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_ota_start_and_data_command_roundtrip_and_capacity() {
+        let total_len: u32 = kani::any();
+        let sha_first: u8 = kani::any();
+        let sha_last: u8 = kani::any();
+        let mut sha256 = [0x5Au8; SHA256_LEN];
+        sha256[0] = sha_first;
+        sha256[SHA256_LEN - 1] = sha_last;
+        let flags: u8 = kani::any();
+        let target_wire: u8 = kani::any();
+
+        if let Some(target) = OtaTarget::from_wire(target_wire) {
+            let req = OtaStartRequest {
+                total_len,
+                sha256,
+                flags,
+                target,
+            };
+            let mut exact = [0u8; 40];
+            let n = encode_start(&req, &mut exact).expect("40-byte buffer fits CMD_OTA_START");
+            assert!(n == 40);
+            assert!(is_ota_command_frame(&exact));
+            match decode_command(&exact) {
+                Ok(OtaCommand::Start(got)) => {
+                    assert!(got.total_len == req.total_len);
+                    assert!(got.flags == req.flags);
+                    assert!(got.target == req.target);
+                    let w: usize = kani::any();
+                    kani::assume(w < SHA256_LEN);
+                    assert!(got.sha256[w] == req.sha256[w]);
+                }
+                _ => panic!("expected OtaCommand::Start"),
+            }
+
+            // One byte short must fail cleanly.
+            let mut short = [0u8; 39];
+            assert!(encode_start(&req, &mut short) == Err(WireError::BufferTooSmall));
+            assert!(decode_command(&exact[..39]) == Err(WireError::TooShort));
+            kani::cover!(true);
+        } else {
+            // Invalid target byte must be rejected by decode_command.
+            let mut frame = [0u8; 40];
+            frame[0] = (CMD_OTA_START >> 8) as u8;
+            frame[1] = CMD_OTA_START as u8;
+            frame[39] = target_wire;
+            assert!(decode_command(&frame) == Err(WireError::InvalidField));
+            kani::cover!(true);
+        }
+
+        // Fixed-size CMD_OTA_DATA round-trip and one-byte-short rejection.
+        let seq: u8 = kani::any();
+        let payload: [u8; 8] = kani::any();
+        let mut data_buf = [0u8; 11];
+        let dn = encode_data(seq, &payload, &mut data_buf).expect("11-byte buffer fits 8B data");
+        assert!(dn == 11);
+        assert!(is_ota_command_frame(&data_buf));
+        match decode_command(&data_buf) {
+            Ok(OtaCommand::Data {
+                seq: got_seq,
+                payload: got_payload,
+            }) => {
+                assert!(got_seq == seq);
+                let w: usize = kani::any();
+                kani::assume(w < 8);
+                assert!(got_payload[w] == payload[w]);
+            }
+            _ => panic!("expected OtaCommand::Data"),
+        }
+        let mut data_short = [0u8; 10];
+        assert!(encode_data(seq, &payload, &mut data_short) == Err(WireError::BufferTooSmall));
+    }
+
+    #[kani::proof]
+    fn proof_ota_reply_roundtrip_error_codes_and_capacity() {
+        let ready = OtaReadyReply {
+            version: kani::any(),
+            max_window: kani::any(),
+            max_ack_every: kani::any(),
+            max_frame: kani::any(),
+            slot_size: kani::any(),
+            flags: kani::any(),
+        };
+        let mut rbuf = [0u8; 12];
+        let rn = encode_ready_reply(&ready, &mut rbuf).expect("12-byte buffer fits Ready");
+        assert!(rn == 12);
+        assert!(is_ota_reply_frame(&rbuf));
+        assert!(decode_reply(&rbuf) == Ok(OtaReply::Ready(ready)));
+        let mut rshort = [0u8; 11];
+        assert!(encode_ready_reply(&ready, &mut rshort) == Err(WireError::BufferTooSmall));
+        assert!(decode_reply(&rbuf[..11]) == Err(WireError::TooShort));
+
+        let ack = OtaDataAck {
+            highest_seq: kani::any(),
+            ack_mask: kani::any(),
+        };
+        let mut abuf = [0u8; 7];
+        let an = encode_data_ack(&ack, &mut abuf).expect("7-byte buffer fits DataAck");
+        assert!(an == 7);
+        assert!(is_ota_reply_frame(&abuf));
+        assert!(decode_reply(&abuf) == Ok(OtaReply::DataAck(ack)));
+        let mut ashort = [0u8; 6];
+        assert!(encode_data_ack(&ack, &mut ashort) == Err(WireError::BufferTooSmall));
+
+        let op_lo: u8 = kani::any();
+        let code_wire: u8 = kani::any();
+        if let Some(code) = OtaErrorCode::from_wire(code_wire) {
+            let mut ebuf = [0u8; 3];
+            let en = encode_error_reply(op_lo, code, &mut ebuf).expect("3-byte buffer fits Error");
+            assert!(en == 3);
+            assert!(is_ota_reply_frame(&ebuf) == (0xA0..=0xA3).contains(&op_lo));
+            assert!(decode_reply(&ebuf) == Ok(OtaReply::Error { op_lo, code }));
+            let mut eshort = [0u8; 2];
+            assert!(encode_error_reply(op_lo, code, &mut eshort) == Err(WireError::BufferTooSmall));
+            kani::cover!(true);
+        } else {
+            let bad = [RESP_OTA_ERR_PREFIX, op_lo, code_wire];
+            assert!(decode_reply(&bad) == Err(WireError::InvalidField));
+            kani::cover!(true);
+        }
+
+        let mut fbuf = [0u8; 2];
+        assert!(encode_finish_ok(&mut fbuf) == Ok(2));
+        assert!(decode_reply(&fbuf) == Ok(OtaReply::FinishOk));
+        assert!(encode_abort_ok(&mut fbuf) == Ok(2));
+        assert!(decode_reply(&fbuf) == Ok(OtaReply::AbortOk));
+    }
+}

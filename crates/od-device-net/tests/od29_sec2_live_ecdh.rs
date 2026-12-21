@@ -85,6 +85,8 @@ fn send_live(
         let mut out_frags: Vec<Vec<u8>> = Vec::new();
         last_outcome = futures::executor::block_on(sess.handle_fragment(
             f,
+            frag_max,
+            false,
             control,
             scratch,
             |rf| -> Result<(), ()> {
@@ -93,6 +95,12 @@ fn send_live(
             },
         ));
         for rf in &out_frags {
+            assert!(
+                rf.len() <= frag_max,
+                "outbound fragment {} exceeded live frag_max {}",
+                rf.len(),
+                frag_max
+            );
             if let Ok(Some(msg)) = reply_reasm.push(rf) {
                 reply_body = msg.body.to_vec();
             }
@@ -112,7 +120,8 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
     let uid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
     let dflags = 0u8;
     let timeout_s = 120u16;
-    let frag_max = 64usize;
+    // Exercise BLE default ATT MTU 23 => 20-byte fragment cap (6 fragments for 96B reply, A12).
+    let frag_max = 20usize;
 
     let mut control = FakePersistentControl {
         display,
@@ -120,9 +129,34 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
         rng: DeterministicRng(0x23),
         fail_commit: true,
     };
-    let mut scratch = [0u8; 512];
+    let mut scratch = [0xA5u8; 512];
     let mut dev = LiveSec2Session::new(uid, dflags, timeout_s, None, frag_max);
     dev.set_claim_mode(true);
+
+    // A13: when busy_for_commit is true (active upload/OTA/config write), claim is rejected
+    // with OD_SEC_ERR_BAD_STATE and sentinel scratch bytes remain completely untouched.
+    let busy_probe = [
+        0x00,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        0x00,
+    ];
+    let busy_out = futures::executor::block_on(dev.handle_fragment(
+        &busy_probe,
+        frag_max,
+        true,
+        &mut control,
+        &mut scratch,
+        |_| -> Result<(), ()> { Ok(()) },
+    ));
+    assert!(
+        matches!(busy_out, LiveSec2Outcome::Error(c) if c == wire::OD_SEC_ERR_BAD_STATE as u8),
+        "busy claim must return BAD_STATE (A13), got {busy_out:?}"
+    );
+    assert!(
+        scratch.iter().all(|&b| b == 0xA5),
+        "busy claim must not overwrite active transfer scratch (A13)"
+    );
 
     let mut cli_rng = DeterministicRng(0x91);
     let cli_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();

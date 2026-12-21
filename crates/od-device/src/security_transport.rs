@@ -1,0 +1,99 @@
+//! Shared transport-neutral security dispatch helpers (`OD-29`) used by both
+//! `od-device-net` (TCP/UDP) and `od-device-ble` (GATT) so encrypted multi-chunk
+//! config reads and live SEC2 fragment streaming stay single-source-of-truth.
+
+use od_proto::generated::wire_constants as wire;
+
+use crate::control::{
+    config_read_chunk_count, encode_config_chunk, BlockCipher128, MAX_CONFIG_CHUNK_FRAME_LEN,
+};
+use crate::sec2_dispatch::{seal_v1_reply_session, v1_sealed_fits};
+use crate::security::DeviceAuthSession;
+
+/// Error returned by [`stream_encrypted_config_read`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncryptedConfigReadError<E> {
+    /// At least one sealed chunk exceeds `wire_cap` (`A10`) or failed to seal (`A8`).
+    CapacityOrSeal,
+    /// Underlying transport send failed.
+    Send(E),
+}
+
+/// Streams an encrypted `CMD_CONFIG_READ` (`0x0040`) response chunk-by-chunk (`A9`),
+/// preflighting every chunk against `wire_cap` before sending any byte (`A10`) and
+/// failing closed without clearing `reboot_flag` on any seal or send error.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_encrypted_config_read<E>(
+    auth: &mut DeviceAuthSession,
+    aes: &dyn BlockCipher128,
+    opcode: u16,
+    blob: &[u8],
+    wire_cap: usize,
+    now_ms: u64,
+    mut send_chunk: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), EncryptedConfigReadError<E>> {
+    let chunks = config_read_chunk_count(blob.len());
+    let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
+    for idx in 0..chunks {
+        let plain_len = encode_config_chunk(blob, idx, &mut cbuf).unwrap_or(2);
+        if !v1_sealed_fits(plain_len, wire_cap) {
+            return Err(EncryptedConfigReadError::CapacityOrSeal);
+        }
+    }
+    let mut sealed_buf = [0u8; 288];
+    for idx in 0..chunks {
+        let plain = match encode_config_chunk(blob, idx, &mut cbuf) {
+            Ok(n) => &cbuf[..n],
+            Err(_) => &[wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8],
+        };
+        let Some(n) = seal_v1_reply_session(auth, aes, opcode, plain, now_ms, &mut sealed_buf)
+        else {
+            return Err(EncryptedConfigReadError::CapacityOrSeal);
+        };
+        send_chunk(&sealed_buf[..n])
+            .await
+            .map_err(EncryptedConfigReadError::Send)?;
+    }
+    Ok(())
+}
+
+/// Dispatches one incoming SEC2 (`0x0055` / `0x0056`) fragment over any async
+/// transport, enforcing `busy_for_commit` (`A13`) and streaming outbound
+/// fragments at the live negotiated `frag_max` (`A12`).
+#[cfg(feature = "sec2-ecdh")]
+pub async fn dispatch_sec2_transport_frame<C: crate::control::DeviceControl, E>(
+    sec2: &mut crate::sec2_live::LiveSec2Session,
+    frame: &[u8],
+    frag_max: usize,
+    busy_for_commit: bool,
+    control: &mut C,
+    config_scratch: &mut [u8],
+    mut send_reply: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+) -> Result<crate::sec2_live::LiveSec2Outcome, E> {
+    sec2.set_claim_mode(control.sec2_claim_mode());
+    let (outcome, reply) = sec2
+        .step_fragment(frame, busy_for_commit, control, config_scratch)
+        .await;
+    if let Some(logical) = reply {
+        logical
+            .send_fragments_async(frag_max, &mut send_reply)
+            .await?;
+    }
+    let err_code = match outcome {
+        crate::sec2_live::LiveSec2Outcome::Error(c) => Some(c),
+        crate::sec2_live::LiveSec2Outcome::CommitFailed(_)
+        | crate::sec2_live::LiveSec2Outcome::RngUnavailable => {
+            Some(wire::OD_SEC_ERR_CRYPTO_ERROR as u8)
+        }
+        _ => None,
+    };
+    if let Some(code) = err_code {
+        let nack = [
+            wire::RESP_NACK as u8,
+            frame.get(1).copied().unwrap_or(0),
+            code,
+        ];
+        send_reply(&nack).await?;
+    }
+    Ok(outcome)
+}
