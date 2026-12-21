@@ -12,7 +12,7 @@ use embassy_sync::signal::Signal;
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use od_device::ota::{
     confirm_ota_async_with_retries, OtaConfirmOutcome, OtaEraseRequest, OtaEraseResponse, OtaSink,
-    OtaSlotGuard, OTA_CONFIRM_MAX_ATTEMPTS,
+    OtaSlotGuard, OtaSlotLease, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_nrf::storage::SharedFlash;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
@@ -186,7 +186,7 @@ pub async fn mark_ota_booted(state_flash: &SharedFlash) -> OtaConfirmOutcome {
 pub struct NrfOtaSink<'a> {
     state_flash: &'a SharedFlash,
     transport_tag: u8,
-    active_gen: Option<u32>,
+    active_lease: Option<OtaSlotLease<'static>>,
     stage_len: usize,
     stage_base: u32,
     image_len: u32,
@@ -204,7 +204,7 @@ impl<'a> NrfOtaSink<'a> {
         Self {
             state_flash,
             transport_tag,
-            active_gen: None,
+            active_lease: None,
             stage_len: 0,
             stage_base: 0,
             image_len: 0,
@@ -214,24 +214,21 @@ impl<'a> NrfOtaSink<'a> {
     }
 
     fn schedule_erase(&mut self) {
-        if let Some(gen) = self.active_gen {
+        if let Some(lease) = self.active_lease.as_ref() {
             if self.next_erase < self.image_len && !self.erase_pending {
                 self.erase_pending = true;
-                ERASE_REQUEST.signal(OtaEraseRequest {
-                    generation: gen,
-                    offset: self.next_erase,
-                });
+                ERASE_REQUEST.signal(lease.erase_request(self.next_erase));
             }
         }
     }
 
     async fn wait_for_erase(&mut self) -> Result<(), OtaErrorCode> {
         if self.erase_pending {
-            let expected_gen = self.active_gen.ok_or(OtaErrorCode::BadState)?;
+            let lease = self.active_lease.as_ref().ok_or(OtaErrorCode::BadState)?;
             let expected_offset = self.next_erase;
             let result = loop {
                 let resp = ERASE_RESULT.wait().await;
-                if let Some(matched) = resp.matches(expected_gen, expected_offset) {
+                if let Some(matched) = lease.match_erase_response(resp, expected_offset) {
                     break matched;
                 }
             };
@@ -299,28 +296,22 @@ impl OtaSink for NrfOtaSink<'_> {
         if total_len == 0 {
             return Err(OtaErrorCode::LengthMismatch);
         }
-        let gen = OTA_SLOT
-            .try_acquire(self.transport_tag)
+        let lease = OTA_SLOT
+            .try_acquire_lease(self.transport_tag)
             .ok_or(OtaErrorCode::Busy)?;
-        let Some(dfu_flash) = qspi_dfu() else {
-            OTA_SLOT.release(self.transport_tag, gen);
-            return Err(OtaErrorCode::FlashError);
-        };
+        // Any early `?` return or cancellation drops `lease` and releases `OTA_SLOT`.
+        let dfu_flash = qspi_dfu().ok_or(OtaErrorCode::FlashError)?;
         let config = FirmwareUpdaterConfig::from_linkerfile(dfu_flash, self.state_flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
         let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
-        let state = match updater.get_state().await {
-            Ok(s) => s,
-            Err(_) => {
-                OTA_SLOT.release(self.transport_tag, gen);
-                return Err(OtaErrorCode::FlashError);
-            }
-        };
+        let state = updater
+            .get_state()
+            .await
+            .map_err(|_| OtaErrorCode::FlashError)?;
         if state != State::Boot {
-            OTA_SLOT.release(self.transport_tag, gen);
             return Err(OtaErrorCode::BadState);
         }
-        self.active_gen = Some(gen);
+        self.active_lease = Some(lease);
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = total_len;
@@ -388,8 +379,7 @@ impl OtaSink for NrfOtaSink<'_> {
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = 0;
-        if let Some(gen) = self.active_gen.take() {
-            OTA_SLOT.release(self.transport_tag, gen);
-        }
+        // Release `OTA_SLOT` only after draining any in-flight erase above.
+        self.active_lease = None;
     }
 }

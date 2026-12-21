@@ -314,8 +314,19 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
 #[cfg(all(feature = "ble", feature = "thread"))]
 struct SharedDisplaySink<'a, S> {
     inner: &'a embassy_sync::mutex::Mutex<embassy_sync::blocking_mutex::raw::NoopRawMutex, S>,
-    owner: &'a core::sync::atomic::AtomicU8,
+    owner: &'a od_device::lease::ExclusiveOwner,
     tag: u8,
+    lease: Option<od_device::lease::OwnerLease<'a>>,
+}
+
+#[cfg(all(feature = "ble", feature = "thread"))]
+impl<S> SharedDisplaySink<'_, S> {
+    fn ensure_lease(&mut self) -> bool {
+        if self.lease.is_none() {
+            self.lease = self.owner.try_acquire(self.tag);
+        }
+        self.lease.is_some()
+    }
 }
 
 #[cfg(all(feature = "ble", feature = "thread"))]
@@ -327,8 +338,7 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
         display: DisplayConfiguration,
         partial_rect: Option<od_device::PartialRect>,
     ) -> Result<(), ()> {
-        let cur = self.owner.load(core::sync::atomic::Ordering::Acquire);
-        if cur != 0 && cur != self.tag {
+        if !self.owner.is_available_for(self.tag) {
             return Err(());
         }
         let Ok(mut g) = self.inner.try_lock() else {
@@ -341,17 +351,7 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
     async fn preheat(&mut self) {
         // Reserve ownership BEFORE powering the rail/HFCLK (`T13`) so a failed
         // start ACK or disconnect before deferred `begin_frame` runs `abort()`.
-        let acquired = self
-            .owner
-            .compare_exchange(
-                0,
-                self.tag,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
-            || self.owner.load(core::sync::atomic::Ordering::Acquire) == self.tag;
-        if acquired {
+        if self.ensure_lease() {
             self.inner.lock().await.preheat().await;
         }
     }
@@ -361,17 +361,7 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
         display: DisplayConfiguration,
         partial_rect: Option<od_device::PartialRect>,
     ) -> Result<(), ()> {
-        let acquired = self
-            .owner
-            .compare_exchange(
-                0,
-                self.tag,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
-            || self.owner.load(core::sync::atomic::Ordering::Acquire) == self.tag;
-        if !acquired {
+        if !self.ensure_lease() {
             return Err(());
         }
         let mut inner = self.inner.lock().await;
@@ -382,13 +372,13 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
         if res.is_err() {
             // Unwind panel power + HFCLK under ownership before releasing (`T13`).
             inner.abort().await;
-            self.owner.store(0, core::sync::atomic::Ordering::Release);
+            self.lease = None;
         }
         res
     }
 
     async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), ()> {
-        if self.owner.load(core::sync::atomic::Ordering::Acquire) != self.tag {
+        if self.lease.is_none() {
             return Err(());
         }
         self.inner
@@ -400,24 +390,18 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
     }
 
     async fn refresh(&mut self, mode: od_device::RefreshMode) -> Result<(), ()> {
-        if self.owner.load(core::sync::atomic::Ordering::Acquire) != self.tag {
-            return Err(());
-        }
-        let res = self
-            .inner
+        let _lease = self.lease.take().ok_or(())?;
+        self.inner
             .lock()
             .await
             .refresh(mode)
             .await
-            .map_err(|_| ());
-        self.owner.store(0, core::sync::atomic::Ordering::Release);
-        res
+            .map_err(|_| ())
     }
 
     async fn abort(&mut self) {
-        if self.owner.load(core::sync::atomic::Ordering::Acquire) == self.tag {
+        if let Some(_lease) = self.lease.take() {
             self.inner.lock().await.abort().await;
-            self.owner.store(0, core::sync::atomic::Ordering::Release);
         }
     }
 
@@ -442,7 +426,7 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
     fn validate_config_commit(&mut self, blob: &[u8]) -> bool {
         // Require idle panel ownership across both transports (`T6` / `OD-97`)
         // before running the real FlexDisplaySink hardware validator.
-        if self.owner.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        if self.owner.current_owner() != 0 {
             return false;
         }
         let Ok(mut g) = self.inner.try_lock() else {
@@ -951,7 +935,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
                 sink,
             );
-        let sink_owner = core::sync::atomic::AtomicU8::new(0);
+        let sink_owner = od_device::lease::ExclusiveOwner::new();
         let persistence_mutex =
             embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
                 persistence,
@@ -961,6 +945,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             inner: &sink_mutex,
             owner: &sink_owner,
             tag: 1,
+            lease: None,
         };
         let mut ble_persistence = SharedBlePersistence {
             mutex: &persistence_mutex,
@@ -990,6 +975,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 inner: &sink_mutex,
                 owner: &sink_owner,
                 tag: 2,
+                lease: None,
             };
             let mut thread_control = SharedThreadControl {
                 mutex: &persistence_mutex,

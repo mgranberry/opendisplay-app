@@ -617,6 +617,17 @@ impl OtaSlotGuard {
         Some(gen)
     }
 
+    /// Reserve the DFU slot for `tag` (`1..=255`) and return an RAII
+    /// [`OtaSlotLease`] that automatically releases the slot on [`Drop`].
+    pub fn try_acquire_lease(&self, tag: u8) -> Option<OtaSlotLease<'_>> {
+        let generation = self.try_acquire(tag)?;
+        Some(OtaSlotLease {
+            guard: self,
+            tag,
+            generation,
+        })
+    }
+
     /// Release the DFU slot iff `(tag, gen)` is still the active owner.
     pub fn release(&self, tag: u8, gen: u32) -> bool {
         if tag == 0 {
@@ -649,6 +660,56 @@ impl OtaSlotGuard {
 impl Default for OtaSlotGuard {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// RAII lease proving exclusive ownership of an [`OtaSlotGuard`] generation (`T5`).
+///
+/// Dropping the lease releases the DFU slot automatically so early `?` returns
+/// or cancelled async futures during `begin()` cannot strand OTA ownership.
+/// Callers with an in-flight background erase must drain that erase *before*
+/// dropping the lease (e.g., in `abort()`).
+#[cfg(target_has_atomic = "32")]
+#[must_use = "dropping an OtaSlotLease immediately releases DFU slot ownership"]
+pub struct OtaSlotLease<'a> {
+    guard: &'a OtaSlotGuard,
+    tag: u8,
+    generation: u32,
+}
+
+#[cfg(target_has_atomic = "32")]
+impl OtaSlotLease<'_> {
+    /// Monotonic generation token associated with this DFU reservation.
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Build a generation-fenced erase request for `offset` using this lease.
+    pub const fn erase_request(&self, offset: u32) -> OtaEraseRequest {
+        OtaEraseRequest {
+            generation: self.generation,
+            offset,
+        }
+    }
+
+    /// Match an erase worker response against this lease's generation and
+    /// `expected_offset`, returning `None` for stale completions.
+    pub fn match_erase_response(
+        &self,
+        resp: OtaEraseResponse,
+        expected_offset: u32,
+    ) -> Option<Result<(), OtaErrorCode>> {
+        resp.matches(self.generation, expected_offset)
+    }
+
+    /// Explicitly release DFU slot ownership (equivalent to `drop(self)`).
+    pub fn release(self) {}
+}
+
+#[cfg(target_has_atomic = "32")]
+impl Drop for OtaSlotLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.guard.release(self.tag, self.generation);
     }
 }
 
@@ -1879,5 +1940,59 @@ mod kani_proofs {
         kani::cover!(out == OtaConfirmOutcome::AlreadyValid);
         kani::cover!(out == OtaConfirmOutcome::Failed && expected_confirms > 0);
         kani::cover!(out == OtaConfirmOutcome::Failed && expected_confirms == 0);
+    }
+
+    #[cfg(target_has_atomic = "32")]
+    #[kani::proof]
+    fn proof_ota_slot_lease_exclusivity_fencing_and_drop() {
+        let tag_a: u8 = kani::any();
+        let tag_b: u8 = kani::any();
+        let offset: u32 = kani::any();
+        let early_error: bool = kani::any();
+        kani::assume(tag_a != 0 && tag_b != 0 && tag_a != tag_b);
+
+        let guard = OtaSlotGuard::new();
+        assert!(guard.try_acquire_lease(0).is_none());
+
+        let gen_a;
+        {
+            let lease_a = guard
+                .try_acquire_lease(tag_a)
+                .expect("first OTA lease succeeds");
+            gen_a = lease_a.generation();
+            assert!(guard.is_owned_by(tag_a, gen_a));
+            assert!(guard.try_acquire_lease(tag_b).is_none());
+            let req = lease_a.erase_request(offset);
+            assert!(req.generation == gen_a && req.offset == offset);
+            let ok_resp = OtaEraseResponse {
+                generation: gen_a,
+                offset,
+                result: Ok(()),
+            };
+            assert!(lease_a.match_erase_response(ok_resp, offset) == Some(Ok(())));
+            if early_error {
+                // Dropping without explicit release (e.g. `?` in `begin()`) frees the slot.
+                drop(lease_a);
+            } else {
+                lease_a.release();
+            }
+        }
+
+        assert!(!guard.is_owned_by(tag_a, gen_a));
+        let lease_b = guard
+            .try_acquire_lease(tag_b)
+            .expect("second OTA lease succeeds after drop");
+        assert!(lease_b.generation() != gen_a);
+        // Stale response from `gen_a` is rejected by `lease_b`.
+        let stale_resp = OtaEraseResponse {
+            generation: gen_a,
+            offset,
+            result: Ok(()),
+        };
+        assert!(lease_b.match_erase_response(stale_resp, offset).is_none());
+        drop(lease_b);
+        assert!(!guard.is_owned_by(tag_b, gen_a.wrapping_add(1)));
+        kani::cover!(early_error);
+        kani::cover!(!early_error);
     }
 }
