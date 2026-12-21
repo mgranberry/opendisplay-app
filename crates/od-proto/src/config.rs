@@ -997,6 +997,57 @@ impl<'a> FlexBuilder<'a> {
         Ok(seq)
     }
 
+    /// Appends a raw packet `(id, body)` preserving ordering, multiplicity,
+    /// capacity, and CRC invariants without mutating state on rejection.
+    pub fn push_raw(&mut self, id: u8, body: &[u8]) -> Result<u8, ConfigError> {
+        let seq = u8::try_from(self.next_seq).map_err(|_| ConfigError::TooLarge)?;
+        let is_extended = id >= LENGTH_PREFIXED_PACKET_ID;
+        if self.extended_seen && !is_extended {
+            return Err(ConfigError::InvalidPacketOrder);
+        }
+        self.multiplicity.can_record(id)?;
+        let hdr_len = header_len(id);
+        let needed = hdr_len
+            .checked_add(body.len())
+            .ok_or(ConfigError::TooLarge)?;
+        let end = self
+            .cursor
+            .checked_add(needed)
+            .ok_or(ConfigError::TooLarge)?;
+        let end_with_crc = end
+            .checked_add(CONFIG_CRC_LEN)
+            .ok_or(ConfigError::TooLarge)?;
+        if end_with_crc > ConfigWriter::MAX_SIZE {
+            return Err(ConfigError::TooLarge);
+        }
+        if end_with_crc > self.output.len() {
+            return Err(ConfigError::BufferTooShort);
+        }
+        let slot = self
+            .output
+            .get_mut(self.cursor..end)
+            .ok_or(ConfigError::BufferTooShort)?;
+        let (header, dst_body) = slot.split_at_mut(hdr_len);
+        if is_extended {
+            let wire_len = u16::try_from(body.len()).map_err(|_| ConfigError::TooLarge)?;
+            let [lo, hi] = wire_len.to_le_bytes();
+            header.copy_from_slice(&[seq, id, lo, hi]);
+        } else {
+            let expected = legacy_body_len(id).ok_or(ConfigError::UnknownPacket)?;
+            if body.len() != expected {
+                return Err(ConfigError::InvalidBody);
+            }
+            header.copy_from_slice(&[seq, id]);
+        }
+        dst_body.copy_from_slice(body);
+        self.multiplicity.record(id)?;
+        self.running_crc = crc16_extend(self.running_crc, slot);
+        self.cursor += needed;
+        self.next_seq += 1;
+        self.extended_seen |= is_extended;
+        Ok(seq)
+    }
+
     /// The outer CRC of everything pushed so far.
     pub const fn running_crc(&self) -> u16 {
         self.running_crc

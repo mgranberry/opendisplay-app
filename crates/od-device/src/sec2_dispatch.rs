@@ -10,7 +10,9 @@ use od_crypto_rust::handshake::{
 };
 use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
 use od_crypto_rust::{RandomSource, RustCryptoBackend};
-use od_proto::config::FlexBuilder;
+use od_proto::config::{
+    FlexBuilder, FlexEnvelope, PacketReader, TlvEncode, LENGTH_PREFIXED_PACKET_ID,
+};
 use od_proto::crypto::{CryptoBackend, CRYPTO_KEY_LEN};
 use od_proto::generated::tlv_schema::SecurityConfig;
 use od_proto::generated::wire_constants as wire;
@@ -369,11 +371,12 @@ fn map_handshake_err<E>(err: HandshakeError<E>) -> u8 {
 }
 
 /// Builds a Flex TLV config blob containing `SecurityConfig` (`0x27`) updated for
-/// a completed SEC2 claim (`k_new`, `encryption_enabled = 1`, `session_timeout_s`).
+/// a completed SEC2 claim (`k_new`, `encryption_enabled = 1`, `session_timeout_s`),
+/// preserving all other legacy and extended TLVs from `base_blob` in valid order.
 pub fn build_claimed_security_config<'a>(
     k_new: &[u8; CRYPTO_KEY_LEN],
     session_timeout_s: u16,
-    _base_blob: &[u8],
+    base_blob: &[u8],
     out: &'a mut [u8],
 ) -> Result<&'a [u8], od_proto::config::ConfigError> {
     let mut sec = SecurityConfig::zeroed();
@@ -383,6 +386,22 @@ pub fn build_claimed_security_config<'a>(
     sec.set_flags(wire::OD_SEC27_AT_REST_SEC2 as u8);
 
     let mut b = FlexBuilder::new(out)?;
-    b.push(&sec)?;
+    let mut sec_written = false;
+    if let Ok(env) = FlexEnvelope::parse(base_blob) {
+        let mut reader = PacketReader::new(env.tlvs().packets());
+        while let Some(pkt) = reader.next_packet()? {
+            if pkt.id == <SecurityConfig as TlvEncode<u8>>::ID {
+                continue;
+            }
+            if !sec_written && pkt.id >= LENGTH_PREFIXED_PACKET_ID {
+                b.push(&sec)?;
+                sec_written = true;
+            }
+            b.push_raw(pkt.id, pkt.body)?;
+        }
+    }
+    if !sec_written {
+        b.push(&sec)?;
+    }
     b.finish()
 }

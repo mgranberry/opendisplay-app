@@ -384,9 +384,13 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     assert_eq!(cli_claim.k_new, k_new);
     assert_eq!(claim_outcome.k_new, k_new);
 
-    // 2. Durably commit SecurityConfig (0x27) into a new Flex config blob.
-    let mut base_buf = [0u8; 64];
-    let base_blob = FlexBuilder::new(&mut base_buf).unwrap().finish().unwrap();
+    // 2. Durably commit SecurityConfig (0x27) while preserving existing TLVs (e.g. SystemConfig).
+    let mut base_buf = [0u8; 128];
+    let mut sys = od_proto::generated::tlv_schema::SystemConfig::zeroed();
+    sys.set_ic_type(0x1234);
+    let mut base_b = FlexBuilder::new(&mut base_buf).unwrap();
+    base_b.push(&sys).unwrap();
+    let base_blob = base_b.finish().unwrap();
     let mut committed_buf = [0u8; 256];
     let committed = build_claimed_security_config(
         &claim_outcome.k_new,
@@ -396,9 +400,15 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     )
     .unwrap();
 
-    // Parse back after simulated restart.
-    let parsed_sec = FlexEnvelope::parse(committed)
+    // Parse back after simulated restart and verify BOTH SecurityConfig and SystemConfig survived.
+    let parsed_env = FlexEnvelope::parse(committed).unwrap();
+    let parsed_sys = parsed_env
+        .tlvs()
+        .get::<od_proto::generated::tlv_schema::SystemConfig>()
         .unwrap()
+        .expect("existing SystemConfig must be preserved across claim commit");
+    assert_eq!(parsed_sys.ic_type(), 0x1234);
+    let parsed_sec = parsed_env
         .tlvs()
         .get::<SecurityConfig>()
         .unwrap()
