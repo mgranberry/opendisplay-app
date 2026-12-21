@@ -1,0 +1,494 @@
+//! Known-answer tests against pinned OpenDisplay SEC2 (`sec2_vectors.json`) and v1 vectors,
+//! plus `CryptoBackend` failure-mode and redaction invariants (`OD-27`).
+
+use od_crypto_rust::sec2::{
+    self, auth_transcript, claim_transcript, code_from_raw, code_raw, commitment, extract,
+    k_v1_at_rest, kdf, kdf_input, key_hierarchy, session_keys, unwrap_claim_key, wrap_claim_key,
+    KdfError,
+};
+use od_crypto_rust::v1;
+use od_crypto_rust::{ct_eq, RandomSource, RustCryptoBackend, RustCryptoError};
+use od_proto::crypto::{
+    open_sec2_record, sec2_nonce, CryptoBackend, CryptoOpenError, KeySlot, Sec2RecordError,
+    CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN, TRANSCRIPT_MAC_LEN,
+};
+use serde::Deserialize;
+
+const SEC2_VECTORS_JSON: &str = include_str!("fixtures/sec2_vectors.json");
+
+fn unhex(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0, "odd hex length: {s}");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+        .collect()
+}
+
+fn unhex_arr<const N: usize>(s: &str) -> [u8; N] {
+    unhex(s).try_into().expect("exact array length")
+}
+
+#[derive(Deserialize)]
+struct VectorsFile {
+    #[serde(rename = "V1_kdf")]
+    v1_kdf: Vec<V1KdfRow>,
+    #[serde(rename = "V2_key_hierarchy")]
+    v2_key_hierarchy: Vec<V2KeyHierarchyRow>,
+    #[serde(rename = "V3_claim")]
+    v3_claim: Vec<V3ClaimRow>,
+    #[serde(rename = "V4_auth")]
+    v4_auth: Vec<V4AuthRow>,
+    #[serde(rename = "V8_code")]
+    v8_code: Vec<V8CodeRow>,
+}
+
+#[derive(Deserialize)]
+struct V1KdfRow {
+    label: String,
+    k_in: String,
+    context: String,
+    cmac_input: String,
+    out: String,
+}
+
+#[derive(Deserialize)]
+struct V2KeyHierarchyRow {
+    origin: String,
+    k_dev: String,
+    uid: String,
+    k_ext: String,
+    k_conf: String,
+    k_lan: String,
+    k_v1_derived: String,
+    k_v1_at_rest: String,
+}
+
+#[derive(Deserialize)]
+struct V3ClaimInputs {
+    uid: String,
+    dflags: String,
+    dc: String,
+    dd: String,
+    #[serde(rename = "Nc")]
+    nc: String,
+    #[serde(rename = "Nd")]
+    nd: String,
+    #[serde(rename = "K_new")]
+    k_new: String,
+}
+
+#[derive(Deserialize)]
+struct V3ClaimRow {
+    inputs: V3ClaimInputs,
+    #[serde(rename = "Qc")]
+    qc: String,
+    #[serde(rename = "Qd")]
+    qd: String,
+    #[serde(rename = "Cd")]
+    cd: String,
+    #[serde(rename = "Tc")]
+    tc: String,
+    #[serde(rename = "Z")]
+    z: String,
+    #[serde(rename = "PRK")]
+    prk: String,
+    k_wrap: String,
+    #[serde(rename = "W")]
+    w: String,
+    code_raw: String,
+    code: String,
+    #[serde(rename = "K_conf")]
+    k_conf: String,
+    tag_c: String,
+    tag_d: String,
+    k_h2d: String,
+    k_d2h: String,
+    sid: String,
+}
+
+#[derive(Deserialize)]
+struct V4AuthInputs {
+    uid: String,
+    dflags: String,
+    k_dev: String,
+    dc: String,
+    dd: String,
+    #[serde(rename = "Nc")]
+    nc: String,
+    #[serde(rename = "Nd")]
+    nd: String,
+}
+
+#[derive(Deserialize)]
+struct V4AuthRow {
+    inputs: V4AuthInputs,
+    #[serde(rename = "K_ext")]
+    k_ext: String,
+    #[serde(rename = "Qc")]
+    qc: String,
+    #[serde(rename = "Qd")]
+    qd: String,
+    #[serde(rename = "Ta")]
+    ta: String,
+    #[serde(rename = "Z")]
+    z: String,
+    #[serde(rename = "PRK")]
+    prk: String,
+    tag_c: String,
+    tag_d: String,
+    k_h2d: String,
+    k_d2h: String,
+    sid: String,
+}
+
+#[derive(Deserialize)]
+struct V8CodeRow {
+    code_raw: String,
+    code: String,
+}
+
+struct StubRng {
+    next: u8,
+    fail: bool,
+}
+
+impl RandomSource for StubRng {
+    type Error = &'static str;
+
+    fn fill_random(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        if self.fail {
+            return Err("rng fault");
+        }
+        for b in dest.iter_mut() {
+            *b = self.next;
+            self.next = self.next.wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn sec2_v1_kdf_and_v2_hierarchy_and_v8_code_vectors() {
+    let vecs: VectorsFile = serde_json::from_str(SEC2_VECTORS_JSON).expect("parse vectors");
+    assert!(!vecs.v1_kdf.is_empty());
+    for row in &vecs.v1_kdf {
+        let mut buf = [0u8; 199];
+        let ctx = unhex(&row.context);
+        let len = kdf_input(&row.label, &ctx, &mut buf).expect("valid KDF input");
+        assert_eq!(&buf[..len], unhex(&row.cmac_input).as_slice());
+        let out = kdf(&unhex_arr(&row.k_in), &row.label, &ctx).expect("kdf");
+        assert_eq!(out, unhex_arr::<16>(&row.out));
+    }
+
+    assert_eq!(
+        kdf(&[0u8; 16], "OD2/nope", &[0u8; 8]),
+        Err(KdfError::UnknownLabel)
+    );
+    assert_eq!(
+        kdf(&[0u8; 16], "OD2/k-ext", &[0u8; 9]),
+        Err(KdfError::InvalidContextLength)
+    );
+
+    for row in &vecs.v2_key_hierarchy {
+        let k_dev = unhex_arr::<16>(&row.k_dev);
+        let uid = unhex_arr::<8>(&row.uid);
+        let h = key_hierarchy(&k_dev, &uid);
+        assert_eq!(h.k_ext, unhex_arr::<16>(&row.k_ext));
+        assert_eq!(h.k_conf, unhex_arr::<16>(&row.k_conf));
+        assert_eq!(h.k_lan, unhex_arr::<16>(&row.k_lan));
+        assert_eq!(h.k_v1_derived, unhex_arr::<16>(&row.k_v1_derived));
+        let legacy_unrotated = row.origin == "LEGACY";
+        assert_eq!(
+            k_v1_at_rest(&k_dev, &uid, legacy_unrotated),
+            unhex_arr::<16>(&row.k_v1_at_rest)
+        );
+        // Debug redaction check: key bytes must not leak into Debug output.
+        let dbg = format!("{h:?}");
+        assert!(!dbg.contains(&row.k_ext) && dbg.contains("redacted"));
+    }
+
+    for row in &vecs.v8_code {
+        let raw = unhex_arr::<16>(&row.code_raw);
+        let expected: u32 = row.code.parse().expect("6-digit code");
+        assert_eq!(code_from_raw(&raw), expected);
+    }
+}
+
+#[test]
+fn sec2_v3_claim_and_v4_auth_vectors() {
+    let vecs: VectorsFile = serde_json::from_str(SEC2_VECTORS_JSON).expect("parse vectors");
+    assert!(!vecs.v3_claim.is_empty());
+    assert!(!vecs.v4_auth.is_empty());
+
+    for row in &vecs.v3_claim {
+        let uid = unhex_arr::<8>(&row.inputs.uid);
+        let dflags = u8::from_str_radix(row.inputs.dflags.trim_start_matches("0x"), 16).unwrap();
+        let qc = unhex_arr::<64>(&row.qc);
+        let qd = unhex_arr::<64>(&row.qd);
+        let nc = unhex_arr::<16>(&row.inputs.nc);
+        let nd = unhex_arr::<16>(&row.inputs.nd);
+        let k_new = unhex_arr::<16>(&row.inputs.k_new);
+        let z = unhex_arr::<32>(&row.z);
+
+        #[cfg(feature = "ecdh")]
+        {
+            let dc = unhex_arr::<32>(&row.inputs.dc);
+            let dd = unhex_arr::<32>(&row.inputs.dd);
+            assert_eq!(sec2::ecdh::public_from_scalar(&dc).unwrap(), qc);
+            assert_eq!(sec2::ecdh::public_from_scalar(&dd).unwrap(), qd);
+            assert!(sec2::ecdh::is_valid_point(&qc));
+            assert!(sec2::ecdh::is_valid_point(&qd));
+            assert_eq!(sec2::ecdh::agree_with_scalar(&dc, &qd).unwrap(), z);
+            assert_eq!(sec2::ecdh::agree_with_scalar(&dd, &qc).unwrap(), z);
+        }
+        let _ = (&row.inputs.dc, &row.inputs.dd);
+
+        assert_eq!(commitment(&nd, &uid, &qd, &qc), unhex_arr::<16>(&row.cd));
+        let tc = claim_transcript(dflags, &uid, &qc, &qd, &nc, &nd);
+        assert_eq!(tc, unhex_arr::<179>(&row.tc));
+
+        let prk = extract(None, &z);
+        assert_eq!(prk, unhex_arr::<16>(&row.prk));
+        let k_wrap = kdf(&prk, "OD2/wrap", &tc).unwrap();
+        assert_eq!(k_wrap, unhex_arr::<16>(&row.k_wrap));
+
+        let wrapped = wrap_claim_key(&k_wrap, &uid, &k_new);
+        assert_eq!(wrapped, unhex_arr::<28>(&row.w));
+        assert_eq!(unwrap_claim_key(&k_wrap, &uid, &wrapped), Some(k_new));
+        let mut tampered_w = wrapped;
+        tampered_w[0] ^= 0x01;
+        assert_eq!(unwrap_claim_key(&k_wrap, &uid, &tampered_w), None);
+
+        let cr = code_raw(&nc, &uid, &qc, &qd, &nd);
+        assert_eq!(cr, unhex_arr::<16>(&row.code_raw));
+        let expected_code: u32 = row.code.parse().unwrap();
+        assert_eq!(code_from_raw(&cr), expected_code);
+
+        let kh = key_hierarchy(&k_new, &uid);
+        assert_eq!(kh.k_conf, unhex_arr::<16>(&row.k_conf));
+        assert_eq!(
+            kdf(&kh.k_conf, "OD2/claim-c", &tc).unwrap(),
+            unhex_arr::<16>(&row.tag_c)
+        );
+        assert_eq!(
+            kdf(&kh.k_conf, "OD2/claim-d", &tc).unwrap(),
+            unhex_arr::<16>(&row.tag_d)
+        );
+
+        let sk = session_keys(&prk, &tc).unwrap();
+        assert_eq!(sk.k_h2d, unhex_arr::<16>(&row.k_h2d));
+        assert_eq!(sk.k_d2h, unhex_arr::<16>(&row.k_d2h));
+        assert_eq!(sk.sid, unhex_arr::<16>(&row.sid));
+    }
+
+    for row in &vecs.v4_auth {
+        let uid = unhex_arr::<8>(&row.inputs.uid);
+        let dflags = u8::from_str_radix(row.inputs.dflags.trim_start_matches("0x"), 16).unwrap();
+        let k_dev = unhex_arr::<16>(&row.inputs.k_dev);
+        let qc = unhex_arr::<64>(&row.qc);
+        let qd = unhex_arr::<64>(&row.qd);
+        let nc = unhex_arr::<16>(&row.inputs.nc);
+        let nd = unhex_arr::<16>(&row.inputs.nd);
+        let z = unhex_arr::<32>(&row.z);
+
+        #[cfg(feature = "ecdh")]
+        {
+            let dc = unhex_arr::<32>(&row.inputs.dc);
+            let dd = unhex_arr::<32>(&row.inputs.dd);
+            assert_eq!(sec2::ecdh::public_from_scalar(&dc).unwrap(), qc);
+            assert_eq!(sec2::ecdh::public_from_scalar(&dd).unwrap(), qd);
+            assert_eq!(sec2::ecdh::agree_with_scalar(&dc, &qd).unwrap(), z);
+        }
+        let _ = (&row.inputs.dc, &row.inputs.dd);
+
+        let k_ext = key_hierarchy(&k_dev, &uid).k_ext;
+        assert_eq!(k_ext, unhex_arr::<16>(&row.k_ext));
+        let ta = auth_transcript(dflags, &uid, &qc, &qd, &nc, &nd);
+        assert_eq!(ta, unhex_arr::<178>(&row.ta));
+
+        let prk = extract(Some(&k_ext), &z);
+        assert_eq!(prk, unhex_arr::<16>(&row.prk));
+        assert_eq!(
+            kdf(&prk, "OD2/auth-c", &ta).unwrap(),
+            unhex_arr::<16>(&row.tag_c)
+        );
+        assert_eq!(
+            kdf(&prk, "OD2/auth-d", &ta).unwrap(),
+            unhex_arr::<16>(&row.tag_d)
+        );
+
+        let sk = session_keys(&prk, &ta).unwrap();
+        assert_eq!(sk.k_h2d, unhex_arr::<16>(&row.k_h2d));
+        assert_eq!(sk.k_d2h, unhex_arr::<16>(&row.k_d2h));
+        assert_eq!(sk.sid, unhex_arr::<16>(&row.sid));
+    }
+}
+
+#[test]
+fn v1_kdf_and_ccm_match_python_reference_vector() {
+    let mk = unhex_arr::<16>("00112233445566778899aabbccddeeff");
+    let cn = unhex_arr::<16>("0102030405060708090a0b0c0d0e0f10");
+    let sn = unhex_arr::<16>("f1e2d3c4b5a69788796a5b4c3d2e1f00");
+
+    let sk = v1::derive_session_key(&mk, &cn, &sn, &v1::V1_DEFAULT_DEVICE_ID);
+    assert_eq!(sk, unhex_arr::<16>("39f16831c2607ab59ec869dea54187d0"));
+    let sid = v1::derive_session_id(&sk, &cn, &sn);
+    assert_eq!(sid, unhex_arr::<8>("f47c64a117346d13"));
+    let cr = v1::challenge_response(&mk, &sn, &cn, &v1::V1_DEFAULT_DEVICE_ID);
+    assert_eq!(cr, unhex_arr::<16>("fb031998872c2e30d2072f17d55c4321"));
+    let sp = v1::server_proof(&sk, &sn, &cn, &v1::V1_DEFAULT_DEVICE_ID);
+    assert_eq!(sp, unhex_arr::<16>("6da96932855a286c4aa1506a75c9615a"));
+
+    // Verify CryptoBackend::seal_in_place matches py-opendisplay encrypt_command(sk, sid, 7, 0070, deadbeef).
+    let expected_wire =
+        unhex("0070f47c64a117346d13000000000000000705c4a6352ddd2e3c34c8dcf05da1d2c338");
+    let mut backend = RustCryptoBackend::<_, 2>::new(StubRng {
+        next: 1,
+        fail: false,
+    });
+    backend.set_key::<&'static str>(KeySlot(0), sk).unwrap();
+    let nonce_full: [u8; 16] = expected_wire[2..18].try_into().unwrap();
+    let ccm_nonce: [u8; CRYPTO_NONCE_LEN] = nonce_full[3..16].try_into().unwrap();
+    let mut buf = [0x04, 0xde, 0xad, 0xbe, 0xef];
+    let mut tag = [0u8; CRYPTO_TAG_LEN];
+    backend
+        .seal_in_place(KeySlot(0), &ccm_nonce, &[0x00, 0x70], &mut buf, &mut tag)
+        .unwrap();
+    assert_eq!(&buf[..], &expected_wire[18..23]);
+    assert_eq!(&tag[..], &expected_wire[23..35]);
+
+    backend
+        .open_in_place(KeySlot(0), &ccm_nonce, &[0x00, 0x70], &mut buf, &tag)
+        .unwrap();
+    assert_eq!(buf, [0x04, 0xde, 0xad, 0xbe, 0xef]);
+}
+
+#[test]
+fn backend_failure_modes_wipe_plaintext_and_open_sec2_record_roundtrip() {
+    let mut backend = RustCryptoBackend::<_, 2>::new(StubRng {
+        next: 0x10,
+        fail: false,
+    });
+    let key = [0x42u8; CRYPTO_KEY_LEN];
+    let slot = KeySlot(1);
+
+    // Invalid / empty slot errors are backend errors, not auth failures.
+    assert_eq!(
+        backend.set_key::<&'static str>(KeySlot(2), key),
+        Err(RustCryptoError::InvalidSlot(2))
+    );
+    let sealed_status = od_proto::generated::wire_constants::OD_SEC2_SEALED_STATUS as u8;
+    let aad = [
+        od_proto::generated::wire_constants::OD_SEC2_VERSION as u8,
+        sealed_status,
+    ];
+    let mut tag = [0u8; CRYPTO_TAG_LEN];
+    let mut buf = *b"hello sec2!";
+    let nonce = sec2_nonce(true, 1);
+    assert_eq!(
+        backend.seal_in_place(slot, &nonce, &aad, &mut buf, &mut tag),
+        Err(RustCryptoError::EmptySlot(1))
+    );
+    assert_eq!(
+        backend.open_in_place(slot, &nonce, &aad, &mut buf, &tag),
+        Err(CryptoOpenError::Backend(RustCryptoError::EmptySlot(1)))
+    );
+
+    // Install key, seal a D->H SEC2 record, and verify open_sec2_record round-trip + replay rejection.
+    backend.set_key::<&'static str>(slot, key).unwrap();
+    assert!(backend.has_key(slot));
+    assert!(!format!("{backend:?}").contains("66"));
+
+    backend
+        .seal_in_place(slot, &nonce, &aad, &mut buf, &mut tag)
+        .unwrap();
+    let mut frame = Vec::new();
+    frame.push(sealed_status);
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(&buf);
+    frame.extend_from_slice(&tag);
+
+    let mut plain = [0u8; 32];
+    let mut last_ctr = 0u32;
+    let n = open_sec2_record(&mut backend, slot, &frame, &mut plain, &mut last_ctr).unwrap();
+    assert_eq!(&plain[..n], b"hello sec2!");
+    assert_eq!(last_ctr, 1);
+
+    // Replayed counter rejected without mutating watermark.
+    assert_eq!(
+        open_sec2_record(&mut backend, slot, &frame, &mut plain, &mut last_ctr),
+        Err(Sec2RecordError::ReplayCounter)
+    );
+
+    // Bad tag returns AuthenticationFailed AND wipes output buffer.
+    let mut bad_buf = buf;
+    let mut bad_tag = tag;
+    bad_tag[0] ^= 0x80;
+    assert_eq!(
+        backend.open_in_place(slot, &nonce, &aad, &mut bad_buf, &bad_tag),
+        Err(CryptoOpenError::AuthenticationFailed)
+    );
+    assert_eq!(bad_buf, [0u8; 11]);
+
+    // Mutated AAD returns AuthenticationFailed AND wipes output buffer.
+    let mut bad_aad_buf = buf;
+    assert_eq!(
+        backend.open_in_place(
+            slot,
+            &nonce,
+            &[aad[0], aad[1] ^ 0x01],
+            &mut bad_aad_buf,
+            &tag
+        ),
+        Err(CryptoOpenError::AuthenticationFailed)
+    );
+    assert_eq!(bad_aad_buf, [0u8; 11]);
+
+    // Empty plaintext seal/open works.
+    let mut empty = [];
+    let mut empty_tag = [0u8; CRYPTO_TAG_LEN];
+    backend
+        .seal_in_place(slot, &nonce, &aad, &mut empty, &mut empty_tag)
+        .unwrap();
+    backend
+        .open_in_place(slot, &nonce, &aad, &mut empty, &empty_tag)
+        .unwrap();
+
+    // Transcript MAC + ct_eq.
+    let mut mac = [0u8; TRANSCRIPT_MAC_LEN];
+    backend
+        .transcript_mac(slot, b"transcript", &mut mac)
+        .unwrap();
+    assert!(ct_eq(&mac, &sec2::aes128_cmac(&key, b"transcript")));
+
+    // RNG fault surfaces as RustCryptoError::Rng.
+    backend.rng_mut().fail = true;
+    let mut rnd = [0u8; 16];
+    assert_eq!(
+        backend.fill_random(&mut rnd),
+        Err(RustCryptoError::Rng("rng fault"))
+    );
+
+    // Clear key leaves slot empty again.
+    backend.clear_key(slot);
+    assert!(!backend.has_key(slot));
+}
+
+#[cfg(feature = "ecdh")]
+#[test]
+fn ecdh_rejects_bad_points_and_ephemeral_keypair_agrees() {
+    assert!(!sec2::ecdh::is_valid_point(&[0u8; 64]));
+    assert!(!sec2::ecdh::is_valid_point(&[0xFFu8; 64]));
+
+    let mut rng = StubRng {
+        next: 7,
+        fail: false,
+    };
+    let a = sec2::ecdh::EphemeralKeyPair::generate(&mut rng).unwrap();
+    let b = sec2::ecdh::EphemeralKeyPair::generate(&mut rng).unwrap();
+    let pub_a = a.public_xy();
+    let pub_b = b.public_xy();
+    let z_ab = a.agree(&pub_b).unwrap();
+    let z_ba = b.agree(&pub_a).unwrap();
+    assert_eq!(z_ab, z_ba);
+}
