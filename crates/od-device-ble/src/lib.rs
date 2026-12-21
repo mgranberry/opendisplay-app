@@ -4,8 +4,16 @@
 
 #[cfg(feature = "bonding")]
 pub mod bond;
+mod gatt_reply;
 #[cfg(feature = "bonding")]
 pub mod offline_erase;
+mod persistence;
+
+pub use persistence::{ConfigCommitError, ConfigPersistence, NoopConfigPersistence};
+
+use gatt_reply::{
+    notify_or_teardown, seal_and_notify_or_teardown, teardown_session, try_notify_bounded,
+};
 
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
@@ -235,253 +243,6 @@ fn phy_to_mbps(phy: PhyKind) -> u8 {
         PhyKind::Le2M => 2,
         PhyKind::Le1M | PhyKind::LeCoded | PhyKind::LeCodedS2 => 1,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigCommitError {
-    /// Storage is temporarily busy or awaiting post-startup offline preparation; retry shortly.
-    Busy,
-    /// Validation or flash persistence failed.
-    Failed,
-}
-
-/// Platform persistence hook for `CMD_CONFIG_READ`, `CMD_CONFIG_WRITE`, and `CMD_REBOOT`.
-///
-/// Mutating flash hooks (`commit_config`, `mark_healthy`, `save_bond`) are `async` so
-/// radio-timeslot flash drivers (such as `nrf-mpsl::Flash`) can yield while servicing BLE
-/// and only report success once durable.
-#[allow(async_fn_in_trait)]
-pub trait ConfigPersistence {
-    /// Optional read-only OD-139 snapshot. Return the encoded length on success.
-    #[cfg(feature = "sleep-trace")]
-    fn sleep_trace(&self, _request: &[u8], _out: &mut [u8]) -> Option<usize> {
-        None
-    }
-    fn current_config(&self) -> &[u8];
-    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError>;
-    fn reboot(&mut self) -> !;
-    fn power_off(&mut self) -> bool {
-        false
-    }
-    fn on_ble_connected(&mut self, _connected: bool) {}
-    /// Called whenever a BLE display upload, refresh, or OTA transfer starts or stops.
-    /// Idle connections keep this `false` so background RC calibration can still run.
-    fn on_ble_transfer_active(&mut self, _active: bool) {}
-    fn allow_write(&self) -> bool {
-        true
-    }
-    fn reboot_flag(&self) -> bool;
-    fn clear_reboot_flag(&mut self);
-    /// Pre-advertising hook run once before BLE advertising starts.
-    ///
-    /// Boot-health confirmation, crashing-slot reclaim, and OTA rollback confirmation
-    /// belong in [`confirm_advertising_healthy`], which runs offline between advertising
-    /// windows once BLE advertising has succeeded and survived the stable runtime window.
-    async fn mark_healthy(&mut self);
-    /// Called offline (between advertising windows, with no active BLE connection)
-    /// once BLE advertising has succeeded and survived the stable runtime window,
-    /// without requiring a central to connect. Platforms with boot-health clearing,
-    /// offline flash reclaim, or OTA rollback confirmation should settle them here
-    /// rather than in [`mark_healthy`].
-    ///
-    /// Return `true` once confirmation is settled (confirmed, already valid, or
-    /// not applicable), or `false` if a transient failure (e.g. low battery or
-    /// flash error) requires retrying after backoff.
-    async fn confirm_advertising_healthy(&mut self) -> bool {
-        true
-    }
-    /// Called offline (after a connection has fully disconnected and drained,
-    /// before advertising resumes) so platforms with offline flash preparation
-    /// can flush queued bond compactions or re-prepare a consumed scratch slot
-    /// once the boot is already confirmed healthy.
-    async fn on_ble_offline(&mut self) {}
-    /// Called when BLE startup or the BLE runner encounters an unrecoverable
-    /// failure (e.g. server init failure or repeated startup advertising failures).
-    /// Platforms with pending OTA rollback should reset so the bootloader can recover.
-    fn on_ble_fatal(&mut self, _msg: core::fmt::Arguments<'_>) {}
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        MsdTelemetry {
-            reboot_flag: self.reboot_flag(),
-            ..Default::default()
-        }
-    }
-    fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
-    /// Called on BLE lifecycle / error diagnostics (advertising start/failure, init errors)
-    /// so platform crates never silently swallow BLE host/controller errors.
-    fn on_ble_status(&mut self, _msg: core::fmt::Arguments<'_>) {}
-    /// Fill `dest` with cryptographically strong random bytes for BLE authentication
-    /// challenges (`CMD_AUTHENTICATE` / `0x0050`). Returns `false` when unavailable
-    /// so authentication fails closed (`A1`).
-    fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
-        false
-    }
-    /// Returns the board's AES-128 block cipher engine for encrypted record
-    /// operations (hardware peripheral on ESP32-C3, software AES-128 by default).
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        &od_device::control::SoftwareAes128
-    }
-    /// 8-byte SEC2 device identifier (`UID`) used for `0x0055` claiming and `0x0056` auth.
-    fn sec2_uid(&self) -> [u8; 8] {
-        [0; 8]
-    }
-    /// SEC2 device flags advertised during `0x0055` / `0x0056` handshakes.
-    fn sec2_dflags(&self) -> u8 {
-        0
-    }
-    /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
-    fn sec2_claim_mode(&self) -> bool {
-        false
-    }
-    #[cfg(feature = "bonding")]
-    fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
-        None
-    }
-    #[cfg(feature = "bonding")]
-    async fn save_bond(
-        &mut self,
-        _bond: &trouble_host::BondInformation,
-    ) -> Result<(), ConfigCommitError> {
-        Ok(())
-    }
-}
-
-impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
-    #[cfg(feature = "sleep-trace")]
-    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
-        (**self).sleep_trace(request, out)
-    }
-
-    fn current_config(&self) -> &[u8] {
-        (**self).current_config()
-    }
-
-    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        (**self).commit_config(blob).await
-    }
-
-    fn reboot(&mut self) -> ! {
-        (**self).reboot()
-    }
-
-    fn power_off(&mut self) -> bool {
-        (**self).power_off()
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        (**self).on_ble_connected(connected)
-    }
-
-    fn on_ble_transfer_active(&mut self, active: bool) {
-        (**self).on_ble_transfer_active(active)
-    }
-
-    fn allow_write(&self) -> bool {
-        (**self).allow_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        (**self).reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        (**self).clear_reboot_flag()
-    }
-
-    async fn mark_healthy(&mut self) {
-        (**self).mark_healthy().await
-    }
-
-    async fn confirm_advertising_healthy(&mut self) -> bool {
-        (**self).confirm_advertising_healthy().await
-    }
-
-    async fn on_ble_offline(&mut self) {
-        (**self).on_ble_offline().await
-    }
-
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        (**self).on_ble_fatal(msg)
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        (**self).msd_telemetry()
-    }
-
-    fn on_transfer_timings(&mut self, timings: &TransferTimings) {
-        (**self).on_transfer_timings(timings)
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        (**self).on_ble_status(msg)
-    }
-
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        (**self).fill_auth_random(dest)
-    }
-
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        (**self).aes_engine()
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        (**self).sec2_uid()
-    }
-
-    fn sec2_dflags(&self) -> u8 {
-        (**self).sec2_dflags()
-    }
-
-    fn sec2_claim_mode(&self) -> bool {
-        (**self).sec2_claim_mode()
-    }
-
-    #[cfg(feature = "bonding")]
-    fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
-        (**self).load_bond()
-    }
-
-    #[cfg(feature = "bonding")]
-    async fn save_bond(
-        &mut self,
-        bond: &trouble_host::BondInformation,
-    ) -> Result<(), ConfigCommitError> {
-        (**self).save_bond(bond).await
-    }
-}
-
-/// Read-only in-memory persistence stub for bring-up boards without flash storage.
-pub struct NoopConfigPersistence<'a> {
-    config_blob: &'a [u8],
-}
-
-impl<'a> NoopConfigPersistence<'a> {
-    pub const fn new(config_blob: &'a [u8]) -> Self {
-        Self { config_blob }
-    }
-}
-
-impl ConfigPersistence for NoopConfigPersistence<'_> {
-    fn current_config(&self) -> &[u8] {
-        self.config_blob
-    }
-
-    async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
-        Err(ConfigCommitError::Failed)
-    }
-
-    fn reboot(&mut self) -> ! {
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-
-    fn reboot_flag(&self) -> bool {
-        false
-    }
-
-    fn clear_reboot_flag(&mut self) {}
-
-    async fn mark_healthy(&mut self) {}
 }
 
 pub fn build_read_msd_reply(telemetry: MsdTelemetry) -> [u8; 4 + MSD_PAYLOAD_LEN] {
@@ -1582,76 +1343,6 @@ fn set_transfer_activity<P: ConfigPersistence>(
 
 /// Abort any active upload/panel rail, flush transfer timings, and initiate
 /// a local disconnect when `initiate_disconnect` is `true`.
-///
-/// Centralizing teardown here guarantees no timeout, notify failure, or
-/// control command (`CMD_POWER_OFF`) can leave a switched panel rail energized
-/// or drop transfer telemetry.
-async fn teardown_session<const FRAME: usize, S: DisplaySink, P: ConfigPersistence>(
-    client: &mut Client<'_, FRAME>,
-    sink: &mut S,
-    persistence: &mut P,
-    timings: &mut TransferTimings,
-    connection: &GattConnection<'_, '_, DefaultPacketPool>,
-    initiate_disconnect: bool,
-) {
-    if client.disconnect() {
-        sink.abort().await;
-    }
-    persistence.on_ble_transfer_active(false);
-    if timings.has_activity() {
-        persistence.on_transfer_timings(timings);
-        timings.reset();
-    }
-    if initiate_disconnect {
-        connection.raw().disconnect();
-    }
-}
-
-/// Returns `true` when CCCD notifications are enabled and `payload_len` fits
-/// inside the negotiated ATT notification value capacity (`trouble-host 0.8.0`
-/// returns `Ok(())` when unsubscribed and silently truncates oversized values, `A10`).
-fn can_send_notify(
-    command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
-    connection: &GattConnection<'_, '_, DefaultPacketPool>,
-    payload_len: usize,
-) -> bool {
-    let att_payload_cap =
-        usize::from(connection.raw().att_mtu().saturating_sub(3)).min(CHARACTERISTIC_CAPACITY);
-    command.should_notify(connection) && payload_len <= att_payload_cap
-}
-
-/// Send a GATT notification bounded by `deadline`, running [`teardown_session`]
-/// and returning `false` if the notification fails or times out.
-#[allow(clippy::too_many_arguments)]
-async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: ConfigPersistence>(
-    command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
-    connection: &GattConnection<'_, '_, DefaultPacketPool>,
-    payload: &[u8],
-    deadline: Instant,
-    client: &mut Client<'_, FRAME>,
-    sink: &mut S,
-    persistence: &mut P,
-    timings: &mut TransferTimings,
-) -> bool {
-    if !can_send_notify(command, connection, payload.len()) {
-        teardown_session(client, sink, persistence, timings, connection, true).await;
-        return false;
-    }
-    if matches!(
-        select(
-            command.notify_raw(connection, payload, false),
-            Timer::at(deadline)
-        )
-        .await,
-        Either::First(Ok(()))
-    ) {
-        true
-    } else {
-        teardown_session(client, sink, persistence, timings, connection, true).await;
-        false
-    }
-}
-
 /// Bounded FIFO of raw BLE command frames (`[len: u16 LE, bytes...]`) used
 /// only during `DisplaySink::begin_frame()` so incoming `CMD_PIPE_WRITE_DATA`
 /// packets can be buffered and SACKed live while the panel rail & controller wake.
@@ -1981,17 +1672,9 @@ where
                                     &mut sec2_ctrl,
                                     session_scratch,
                                     async |frag| {
-                                        if !can_send_notify(command, connection, frag.len()) {
-                                            return Err(());
-                                        }
-                                        if matches!(
-                                            select(
-                                                command.notify_raw(connection, frag, false),
-                                                Timer::at(deadline)
-                                            )
-                                            .await,
-                                            Either::First(Ok(()))
-                                        ) {
+                                        if try_notify_bounded(command, connection, frag, deadline)
+                                            .await
+                                        {
                                             Ok(())
                                         } else {
                                             Err(())
@@ -2234,38 +1917,12 @@ where
                             match action {
                                 OtaAction::None => {}
                                 OtaAction::Reply(n) => {
-                                    let mut sealed_ota = [0u8; 288];
-                                    let tx_slice: &[u8] = if let Some(op) = encrypted_opcode {
-                                        let Some(sn) =
-                                            od_device::sec2_dispatch::seal_v1_reply_session(
-                                                &mut auth,
-                                                persistence.aes_engine(),
-                                                op,
-                                                &ota_reply[..n],
-                                                Instant::now().as_millis(),
-                                                &mut sealed_ota,
-                                            )
-                                        else {
-                                            ota_rx.abort_if_active(ota_sink).await;
-                                            teardown_session(
-                                                &mut client,
-                                                sink,
-                                                persistence,
-                                                &mut timings,
-                                                connection,
-                                                true,
-                                            )
-                                            .await;
-                                            break;
-                                        };
-                                        &sealed_ota[..sn]
-                                    } else {
-                                        &ota_reply[..n]
-                                    };
-                                    if !notify_or_teardown(
+                                    if !seal_and_notify_or_teardown(
                                         command,
                                         connection,
-                                        tx_slice,
+                                        &mut auth,
+                                        encrypted_opcode,
+                                        &ota_reply[..n],
                                         deadline,
                                         &mut client,
                                         sink,
@@ -2274,6 +1931,7 @@ where
                                     )
                                     .await
                                     {
+                                        ota_rx.abort_if_active(ota_sink).await;
                                         break;
                                     }
                                 }
@@ -2294,13 +1952,10 @@ where
                                         Some(&ota_reply[..n])
                                     };
                                     if let Some(slice) = tx_slice {
-                                        if can_send_notify(command, connection, slice.len()) {
-                                            let _ = select(
-                                                command.notify_raw(connection, slice, false),
-                                                Timer::at(deadline),
-                                            )
-                                            .await;
-                                        }
+                                        let _ = try_notify_bounded(
+                                            command, connection, slice, deadline,
+                                        )
+                                        .await;
                                     }
                                     Timer::after(REBOOT_FLUSH_DELAY).await;
                                     persistence.reboot();
@@ -2344,36 +1999,12 @@ where
                             ];
                             let payload =
                                 len.and_then(|n| reply[..limit].get(..n)).unwrap_or(&nack);
-                            let mut sealed_trace = [0u8; 288];
-                            let tx_slice: &[u8] = if let Some(op) = encrypted_opcode {
-                                let Some(sn) = od_device::sec2_dispatch::seal_v1_reply_session(
-                                    &mut auth,
-                                    persistence.aes_engine(),
-                                    op,
-                                    payload,
-                                    Instant::now().as_millis(),
-                                    &mut sealed_trace,
-                                ) else {
-                                    ota_rx.abort_if_active(ota_sink).await;
-                                    teardown_session(
-                                        &mut client,
-                                        sink,
-                                        persistence,
-                                        &mut timings,
-                                        connection,
-                                        true,
-                                    )
-                                    .await;
-                                    break;
-                                };
-                                &sealed_trace[..sn]
-                            } else {
-                                payload
-                            };
-                            if !notify_or_teardown(
+                            if !seal_and_notify_or_teardown(
                                 command,
                                 connection,
-                                tx_slice,
+                                &mut auth,
+                                encrypted_opcode,
+                                payload,
                                 deadline,
                                 &mut client,
                                 sink,
@@ -2382,6 +2013,7 @@ where
                             )
                             .await
                             {
+                                ota_rx.abort_if_active(ota_sink).await;
                                 break;
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -2471,17 +2103,7 @@ where
                                     ctrl_plain_len = Some(reply.len());
                                     return Ok(());
                                 }
-                                if !can_send_notify(command, connection, reply.len()) {
-                                    return Err(());
-                                }
-                                if matches!(
-                                    select(
-                                        command.notify_raw(connection, reply, false),
-                                        Timer::at(deadline)
-                                    )
-                                    .await,
-                                    Either::First(Ok(()))
-                                ) {
+                                if try_notify_bounded(command, connection, reply, deadline).await {
                                     Ok(())
                                 } else {
                                     Err(())
@@ -2887,19 +2509,13 @@ where
                                                         &mut sack_buf,
                                                     )
                                                 {
-                                                    if !can_send_notify(command, connection, len)
-                                                        || !matches!(
-                                                            select(
-                                                                command.notify_raw(
-                                                                    connection,
-                                                                    &sack_buf[..len],
-                                                                    false
-                                                                ),
-                                                                Timer::at(deadline),
-                                                            )
-                                                            .await,
-                                                            Either::First(Ok(()))
-                                                        )
+                                                    if !try_notify_bounded(
+                                                        command,
+                                                        connection,
+                                                        &sack_buf[..len],
+                                                        deadline,
+                                                    )
+                                                    .await
                                                     {
                                                         peer_failed = true;
                                                         break None;
