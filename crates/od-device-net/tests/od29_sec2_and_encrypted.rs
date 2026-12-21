@@ -476,18 +476,106 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     let parsed_policy = DeviceSecurityConfig::from_blob(committed);
     assert!(!parsed_policy.show_key_on_screen());
     assert!(parsed_policy.boot_display_key().is_none());
+
+    // 2b. Durable commit helper: failed commit preserves old config verbatim,
+    // and successful commit persists cleanly for fresh reload below.
+    struct PersistentFakeControl {
+        display: DisplayConfiguration,
+        stored: Vec<u8>,
+        fail_commit: bool,
+        commits: usize,
+    }
+    impl DeviceControl for PersistentFakeControl {
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 0,
+                board: Some("test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &self.stored
+        }
+        async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
+            self.commits += 1;
+            if self.fail_commit {
+                return Err(ControlCommitError::Failed);
+            }
+            self.stored = blob.to_vec();
+            Ok(())
+        }
+        fn reboot(&mut self) -> ! {
+            panic!("unexpected reboot")
+        }
+    }
+
+    let mut store = PersistentFakeControl {
+        display: DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: 0,
+            supports_partial: false,
+        },
+        stored: base_blob.to_vec(),
+        fail_commit: true,
+        commits: 0,
+    };
+    let mut commit_scratch = [0u8; 512];
+    let failed =
+        futures::executor::block_on(od_device::sec2_dispatch::commit_claimed_security_config(
+            &mut store,
+            &claim_outcome.k_new,
+            claim_outcome.session_timeout_s,
+            &mut commit_scratch,
+        ));
+    assert!(matches!(
+        failed,
+        Err(od_device::sec2_dispatch::Sec2CommitError::Commit(
+            ControlCommitError::Failed
+        ))
+    ));
+    assert_eq!(store.commits, 1);
+    assert_eq!(
+        store.stored, base_blob,
+        "failed commit must leave stored config completely untouched"
+    );
+
+    store.fail_commit = false;
+    futures::executor::block_on(od_device::sec2_dispatch::commit_claimed_security_config(
+        &mut store,
+        &claim_outcome.k_new,
+        claim_outcome.session_timeout_s,
+        &mut commit_scratch,
+    ))
+    .expect("durable claim commit should succeed");
+    assert_eq!(store.commits, 2);
+    let reloaded_env = FlexEnvelope::parse(&store.stored).unwrap();
+    let reloaded_sec = reloaded_env
+        .tlvs()
+        .get::<SecurityConfig>()
+        .unwrap()
+        .expect("reloaded SecurityConfig present");
+    assert_eq!(reloaded_sec.encryption_enabled(), 1);
+    assert_eq!(reloaded_sec.encryption_key(), &k_new);
+    assert_eq!(reloaded_sec.flags(), 0);
+    assert_eq!(reloaded_sec.reset_pin(), 12);
+    assert_eq!(
+        reloaded_sec.reserved()[0],
+        wire::OD_SEC27_AT_REST_SEC2 as u8
+    );
     assert_eq!(parsed_sec.session_timeout_seconds(), timeout_s);
 
-    // 3. Reopen after restart with a fresh Sec2SessionDispatcher and run 0x0056 AUTH.
+    // 3. Reopen after restart with a fresh Sec2SessionDispatcher loaded from durable store.
     let mut dev_after = Sec2SessionDispatcher::new(
         uid,
         dflags,
-        parsed_sec.session_timeout_seconds(),
-        Some(parsed_sec.encryption_key()),
+        reloaded_sec.session_timeout_seconds(),
+        Some(reloaded_sec.encryption_key()),
         frag_max,
     );
     let mut dev_backend_after = RustCryptoBackend::new(SeqRng(3));
-    let mut auth_cli = Sec2AuthClient::new(uid, parsed_sec.encryption_key(), qc, nc);
+    let mut auth_cli = Sec2AuthClient::new(uid, reloaded_sec.encryption_key(), qc, nc);
 
     let hello_len = auth_cli
         .encode_hello_body(frag_max as u8, &mut buf)

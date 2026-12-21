@@ -511,6 +511,41 @@ fn map_handshake_err<E>(err: HandshakeError<E>) -> u8 {
     }
 }
 
+/// Error returned by [`commit_claimed_security_config`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sec2CommitError {
+    /// Existing config was malformed or output scratch was too small (`A7`).
+    Config(od_proto::config::ConfigError),
+    /// Backing store rejected the commit (old config remains active).
+    Commit(crate::control::ControlCommitError),
+}
+
+/// Builds the updated Flex config blob (`A6`/`A7`) for a completed SEC2 claim and
+/// commits it through [`crate::control::DeviceControl::commit_config`].
+///
+/// Leaves stored config untouched if encoding or persistence fails.
+pub async fn commit_claimed_security_config<C: crate::control::DeviceControl>(
+    control: &mut C,
+    k_new: &[u8; CRYPTO_KEY_LEN],
+    session_timeout_s: u16,
+    scratch: &mut [u8],
+) -> Result<(), Sec2CommitError> {
+    let base_len = control.current_config().len();
+    if base_len > scratch.len() {
+        return Err(Sec2CommitError::Config(
+            od_proto::config::ConfigError::BufferTooShort,
+        ));
+    }
+    let (base_copy, out_buf) = scratch.split_at_mut(base_len);
+    base_copy.copy_from_slice(control.current_config());
+    let committed = build_claimed_security_config(k_new, session_timeout_s, base_copy, out_buf)
+        .map_err(Sec2CommitError::Config)?;
+    control
+        .commit_config(committed)
+        .await
+        .map_err(Sec2CommitError::Commit)
+}
+
 /// Builds a Flex TLV config blob containing `SecurityConfig` (`0x27`) updated for
 /// a completed SEC2 claim (`k_new`, `encryption_enabled = 1`, `session_timeout_s`,
 /// `reserved[0] = OD_SEC27_AT_REST_SEC2`).
