@@ -132,6 +132,33 @@ class NotificationMirrorService : NotificationListenerService() {
             snapshotReady = ready
         }
 
+        private val ENUM_RETRY_BACKOFF_MS = longArrayOf(500L, 1_000L, 2_000L, 4_000L)
+
+        internal fun enumerationBackoffMs(attempt: Int): Long? =
+            ENUM_RETRY_BACKOFF_MS.getOrNull(attempt)
+
+        internal fun retryEnumerationUntilReadyForTests(
+            readActive: () -> List<Map<String, Any?>>?,
+            maxAttempts: Int = ENUM_RETRY_BACKOFF_MS.size + 1,
+        ): Pair<Boolean, Int> {
+            var attempts = 0
+            while (attempts < maxAttempts) {
+                attempts += 1
+                val active = readActive()
+                if (active != null) {
+                    replaceAll(active.map { it to null })
+                    snapshotReady = true
+                    return true to attempts
+                }
+                snapshotReady = false
+                clearCaptured()
+                if (enumerationBackoffMs(attempts - 1) == null) {
+                    break
+                }
+            }
+            return false to attempts
+        }
+
         fun getAssets(key: String): Map<String, ByteArray?>? {
             val assets = assetsByKey[key] ?: return null
             return mapOf(
@@ -377,15 +404,21 @@ class NotificationMirrorService : NotificationListenerService() {
         }
     }
 
-    override fun onListenerConnected() {
-        super.onListenerConnected()
-        activeInstance = this
-        connectedAtMs = System.currentTimeMillis()
-        try {
+    private val enumRetryHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var enumRetryAttempt = 0
+    private val enumRetryRunnable = Runnable {
+        if (activeInstance !== this || snapshotReady) return@Runnable
+        if (!tryEnumerateActiveNotifications()) {
+            scheduleEnumerationRetry()
+        }
+    }
+
+    private fun tryEnumerateActiveNotifications(): Boolean {
+        return try {
             val active = activeNotifications ?: run {
                 snapshotReady = false
                 clearCaptured()
-                return
+                return false
             }
             val encoded = active
                 .mapNotNull { sbn -> encodeNotification(sbn) }
@@ -393,10 +426,31 @@ class NotificationMirrorService : NotificationListenerService() {
                 .take(MAX_CAPTURED)
             replaceAll(encoded)
             snapshotReady = true
+            enumRetryAttempt = 0
+            true
         } catch (_: SecurityException) {
             // Permission revoked concurrently.
             snapshotReady = false
             clearCaptured()
+            false
+        }
+    }
+
+    private fun scheduleEnumerationRetry() {
+        val backoffMs = enumerationBackoffMs(enumRetryAttempt) ?: return
+        enumRetryAttempt += 1
+        enumRetryHandler.removeCallbacks(enumRetryRunnable)
+        enumRetryHandler.postDelayed(enumRetryRunnable, backoffMs)
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        activeInstance = this
+        connectedAtMs = System.currentTimeMillis()
+        enumRetryAttempt = 0
+        enumRetryHandler.removeCallbacks(enumRetryRunnable)
+        if (!tryEnumerateActiveNotifications()) {
+            scheduleEnumerationRetry()
         }
         val appCtx = applicationContext
         inboxExecutor.execute {
@@ -406,6 +460,8 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        enumRetryHandler.removeCallbacks(enumRetryRunnable)
+        enumRetryAttempt = 0
         snapshotReady = false
         if (activeInstance === this) {
             activeInstance = null
@@ -416,6 +472,8 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        enumRetryHandler.removeCallbacks(enumRetryRunnable)
+        enumRetryAttempt = 0
         snapshotReady = false
         if (activeInstance === this) {
             activeInstance = null

@@ -394,4 +394,35 @@ class NotificationMirrorInboxPolicyTest {
         assertEquals(emptyList<Map<String, Any?>>(), NotificationMirrorService.getCapturedOrNull())
         NotificationMirrorService.setSnapshotReadyForTests(false)
     }
+
+    @Test
+    fun m5_initialEnumerationRetry_recoversFromNullWithoutSecondConnectCallback() {
+        NotificationMirrorService.setSnapshotReadyForTests(false)
+        NotificationMirrorService.clearCaptured()
+
+        var reads = 0
+        val (ready, attempts) = NotificationMirrorService.retryEnumerationUntilReadyForTests(
+            readActive = {
+                reads++
+                if (reads < 3) {
+                    assertEquals(null, NotificationMirrorService.getCapturedOrNull())
+                    null
+                } else {
+                    emptyList()
+                }
+            },
+        )
+        assertTrue(ready)
+        assertEquals(3, attempts)
+        assertEquals(emptyList<Map<String, Any?>>(), NotificationMirrorService.getCapturedOrNull())
+        NotificationMirrorService.setSnapshotReadyForTests(false)
+
+        // Bounded exhaustion leaves snapshots unavailable.
+        val (exhaustedReady, exhaustedAttempts) = NotificationMirrorService.retryEnumerationUntilReadyForTests(
+            readActive = { null },
+        )
+        assertFalse(exhaustedReady)
+        assertEquals(5, exhaustedAttempts)
+        assertEquals(null, NotificationMirrorService.getCapturedOrNull())
+    }
 }

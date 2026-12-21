@@ -54,6 +54,7 @@ class DeviceRegistry {
   bool _loaded = false;
   Future<void>? _loadFuture;
   Future<void> _mutationChain = Future<void>.value();
+  int _localMutationEpoch = 0;
 
   // Ephemeral observations separated from remembered membership.
   final Map<String, DiscoveryObservation> _observations = {};
@@ -100,7 +101,13 @@ class DeviceRegistry {
 
   Future<void> _loadImpl({required bool force}) async {
     if (_loaded && !force) return;
+    final startEpoch = _localMutationEpoch;
     final res = await _store.load();
+    // Discard stale load/reload responses if a local CAS mutation committed
+    // while `_store.load()` was in flight (`S1`).
+    if (_localMutationEpoch != startEpoch) {
+      return;
+    }
     _applyStoreLoadResult(res);
     _loaded = true;
     onChanged?.call();
@@ -703,6 +710,7 @@ class DeviceRegistry {
       );
 
       if (commitRes.committed) {
+        _localMutationEpoch += 1;
         _snapshot = nextSnapshot;
         _status = commitRes.status == DeviceStoreStatus.sessionOnly
             ? DeviceStoreStatus.sessionOnly

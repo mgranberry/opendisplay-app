@@ -1215,6 +1215,117 @@ mod tests {
         assert!(guard.release(2, gen_b));
         assert!(!guard.is_owned_by(2, gen_b));
     }
+
+    #[test]
+    fn t5_interleaved_transports_and_abort_draining_with_fake_flash() {
+        use core::cell::RefCell;
+
+        struct TrackingFlash {
+            buf: [u8; 32],
+            begins: usize,
+            writes: usize,
+            aborts: usize,
+            active_ops: usize,
+            max_active_ops: usize,
+            last_writer: Option<&'static str>,
+        }
+        struct FakeOtaSink<'a> {
+            tag: &'static str,
+            inner: &'a RefCell<TrackingFlash>,
+        }
+        impl OtaSink for FakeOtaSink<'_> {
+            fn target(&self) -> Option<OtaTarget> {
+                Some(OtaTarget::Nrf52840)
+            }
+            fn slot_size(&self) -> u32 {
+                32
+            }
+            async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
+                let mut st = self.inner.borrow_mut();
+                st.active_ops += 1;
+                st.max_active_ops = st.max_active_ops.max(st.active_ops);
+                st.begins += 1;
+                st.last_writer = Some(self.tag);
+                st.buf.fill(0xFF);
+                st.active_ops -= 1;
+                Ok(())
+            }
+            async fn write_chunk(
+                &mut self,
+                offset: u32,
+                data: &[u8],
+                _stage: &mut [u8],
+            ) -> Result<(), OtaErrorCode> {
+                let mut st = self.inner.borrow_mut();
+                st.active_ops += 1;
+                st.max_active_ops = st.max_active_ops.max(st.active_ops);
+                st.writes += 1;
+                st.last_writer = Some(self.tag);
+                let start = offset as usize;
+                st.buf[start..start + data.len()].copy_from_slice(data);
+                st.active_ops -= 1;
+                Ok(())
+            }
+            async fn finish(&mut self, _stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+                Ok(())
+            }
+            async fn abort(&mut self) {
+                self.inner.borrow_mut().aborts += 1;
+            }
+        }
+
+        let guard = OtaSlotGuard::new();
+        let flash = RefCell::new(TrackingFlash {
+            buf: [0xFF; 32],
+            begins: 0,
+            writes: 0,
+            aborts: 0,
+            active_ops: 0,
+            max_active_ops: 0,
+            last_writer: None,
+        });
+        let mut ble_sink = FakeOtaSink {
+            tag: "ble",
+            inner: &flash,
+        };
+        let mut thread_sink = FakeOtaSink {
+            tag: "thread",
+            inner: &flash,
+        };
+        let mut stage = [0u8; 16];
+
+        // 1. BLE starts OTA and reserves slot + writes first chunk.
+        let gen_ble = guard.try_acquire(1).expect("BLE acquires slot");
+        block_on(ble_sink.begin(8)).unwrap();
+        let payload_ble = [0xAAu8; 8];
+        block_on(ble_sink.write_chunk(0, &payload_ble, &mut stage)).unwrap();
+
+        // 2. While BLE owns the slot, Thread cannot acquire or release BLE's slot.
+        assert_eq!(guard.try_acquire(2), None);
+        assert!(!guard.release(2, gen_ble));
+        assert_eq!(flash.borrow().last_writer, Some("ble"));
+        assert_eq!(flash.borrow().begins, 1);
+        assert_eq!(flash.borrow().writes, 1);
+
+        // 3. BLE aborts -> drains and releases its own generation.
+        block_on(ble_sink.abort());
+        assert!(guard.release(1, gen_ble));
+        assert!(!guard.is_owned_by(1, gen_ble));
+        assert_eq!(flash.borrow().aborts, 1);
+
+        // 4. Thread now acquires cleanly, writes, finishes, and releases with zero overlap.
+        let gen_thread = guard
+            .try_acquire(2)
+            .expect("Thread acquires after BLE abort");
+        assert_ne!(gen_ble, gen_thread);
+        let payload_thread = [0x55u8; 8];
+        block_on(thread_sink.begin(8)).unwrap();
+        block_on(thread_sink.write_chunk(0, &payload_thread, &mut stage)).unwrap();
+        block_on(thread_sink.finish(&mut stage)).unwrap();
+        assert_eq!(&flash.borrow().buf[..8], &payload_thread);
+        assert_eq!(flash.borrow().max_active_ops, 1);
+        assert!(guard.release(2, gen_thread));
+    }
 }
 
 #[cfg(kani)]

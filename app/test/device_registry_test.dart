@@ -806,5 +806,85 @@ void main() {
       expect(missingRes.isDeliverable, isFalse);
       expect(missingRes.targetId, isNull);
     });
+
+    test('S1: delayed reload returning stale absent, stale nonempty, or stale error cannot overwrite a committed mutation', () async {
+      for (final scenario in ['absent', 'nonempty', 'error']) {
+        final store = _DelayedReloadDeviceStore(
+          initialJson: scenario == 'nonempty'
+              ? DeviceRegistryCodec.encode(
+                  DeviceRegistrySnapshot(
+                    schemaVersion: DeviceRegistryCodec.currentSchemaVersion,
+                    revision: 0,
+                    nextMembershipGeneration: 1,
+                    targets: const [],
+                  ),
+                )
+              : null,
+          overrideResultOnSecondLoad: scenario == 'error'
+              ? const DeviceStoreLoadResult(
+                  status: DeviceStoreStatus.ioError,
+                  errorMessage: 'transient read failure',
+                )
+              : null,
+        );
+        final reg = DeviceRegistry(store: store);
+        await reg.load();
+
+        final reloadFuture = reg.reload();
+        await store.secondLoadEntered.future;
+
+        final mutation = await reg.execute(
+          const ClaimTargetCommand(deviceKey: 'ble:RETRY'),
+        );
+        expect(mutation.committed, isTrue, reason: 'scenario=$scenario');
+        expect(reg.revision, 1, reason: 'scenario=$scenario');
+
+        store.secondLoadGate.complete();
+        await reloadFuture;
+
+        expect(reg.revision, 1, reason: 'scenario=$scenario');
+        expect(reg.status, DeviceStoreStatus.ok, reason: 'scenario=$scenario');
+        expect(
+          reg.resolveTarget('ble:RETRY').isDeliverable,
+          isTrue,
+          reason: 'scenario=$scenario',
+        );
+      }
+
+      // A fresh reload after the mutation sees a genuinely removed store.
+      final removedStore = _ControllableDeviceStore();
+      final reg = DeviceRegistry(store: removedStore);
+      await reg.load();
+      await reg.execute(const ClaimTargetCommand(deviceKey: 'ble:CLEAR'));
+      expect(reg.revision, 1);
+      removedStore.setRawForTest(null);
+      await reg.reload();
+      expect(reg.revision, 0);
+      expect(reg.status, DeviceStoreStatus.absent);
+    });
   });
+}
+
+class _DelayedReloadDeviceStore extends _ControllableDeviceStore {
+  _DelayedReloadDeviceStore({
+    String? initialJson,
+    this.overrideResultOnSecondLoad,
+  }) : super(initialJson);
+
+  final DeviceStoreLoadResult? overrideResultOnSecondLoad;
+  final Completer<void> secondLoadEntered = Completer<void>();
+  final Completer<void> secondLoadGate = Completer<void>();
+
+  @override
+  Future<DeviceStoreLoadResult> load() async {
+    final saved = await super.load();
+    if (loadCalls == 2) {
+      if (!secondLoadEntered.isCompleted) {
+        secondLoadEntered.complete();
+      }
+      await secondLoadGate.future;
+      return overrideResultOnSecondLoad ?? saved;
+    }
+    return saved;
+  }
 }

@@ -1,8 +1,10 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/main.dart';
 import 'package:opendisplay_studio/src/android/android_mirror_feature.dart';
@@ -13,6 +15,7 @@ import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
 import 'package:opendisplay_studio/src/android/widget_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
+import 'package:opendisplay_studio/src/rust/frb_generated.dart' show RustLib;
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/platform/studio_platform_config.dart';
@@ -548,7 +551,10 @@ class _RemoteDeliveryRequest {
 }
 
 class _FakeRendezvousCoordinator {
-  int activeDeviceLeases = 0;
+  _FakeRendezvousCoordinator({required this.ownerId});
+
+  final BigInt ownerId;
+  int _nextAttemptId = 1;
   int totalDeviceLeasesDuringWait = 0;
   final Map<String, _RemoteDeliveryRequest> _requests = {};
   final Set<String> _inFlightTransfers = {};
@@ -568,15 +574,15 @@ class _FakeRendezvousCoordinator {
       isProxyForPhysicalPanel: isProxyForPhysicalPanel,
     );
     _requests[requestId] = req;
-    // Deferred offline submission acquires zero transport/device leases.
-    totalDeviceLeasesDuringWait += activeDeviceLeases;
+    // Deferred offline submission acquires zero leases in the production Rust table.
+    totalDeviceLeasesDuringWait += frb.transportActiveLeaseCount();
     return req;
   }
 
-  /// Handles an incoming emulator connection offer with the peer's live
-  /// [liveProfileRevision]. Deduplicates duplicate offers, rejects stale
-  /// renders and rerenders from retained source, and separates emulator commit
-  /// from downstream physical confirmation.
+  /// Handles an incoming emulator connection offer through the production Rust
+  /// target-lease admission table (`S2`). Deduplicates duplicate offers, rejects
+  /// stale renders and rerenders from retained source, and separates emulator
+  /// commit from downstream physical confirmation.
   Future<bool> onEmulatorOffer({
     required String requestId,
     required int liveProfileRevision,
@@ -588,7 +594,20 @@ class _FakeRendezvousCoordinator {
     if (claimingBindingId != activeBindingId) return false;
     if (!_inFlightTransfers.add(requestId)) return false;
 
-    activeDeviceLeases += 1;
+    final attemptId = BigInt.from(_nextAttemptId++);
+    final jobId = frb.allocateJobId();
+    final grant = frb.transportTryAcquireTargetLease(
+      canonicalTargetId: req.targetId,
+      ownerId: ownerId,
+      attemptId: attemptId,
+      jobId: jobId,
+      routeKind: 'lan',
+    );
+    if (!grant.acquired) {
+      frb.releaseJobId(jobId: jobId);
+      _inFlightTransfers.remove(requestId);
+      return false;
+    }
     try {
       if (req.renderedProfileRevision != liveProfileRevision) {
         // Stale render rejected; rerender from retained source.
@@ -604,7 +623,13 @@ class _FakeRendezvousCoordinator {
       }
       return true;
     } finally {
-      activeDeviceLeases -= 1;
+      frb.transportReleaseTargetLease(
+        canonicalTargetId: req.targetId,
+        ownerId: ownerId,
+        attemptId: attemptId,
+        connectionGeneration: grant.connectionGeneration,
+      );
+      frb.releaseJobId(jobId: jobId);
       _inFlightTransfers.remove(requestId);
     }
   }
@@ -1430,7 +1455,20 @@ void main() {
   test(
     'OD-143 delayed emulator rendezvous rejects stale profile, deduplicates offers, isolates proxy vs physical ack, and drops late receipts after cancel',
     () async {
-      final rendezvous = _FakeRendezvousCoordinator();
+      final libCandidates = [
+        '../target/debug/libod_bridge.so',
+        'target/debug/libod_bridge.so',
+      ];
+      final libPath = libCandidates
+          .where((p) => File(p).existsSync())
+          .map((p) => File(p).absolute.path)
+          .firstOrNull;
+      if (libPath == null) {
+        return;
+      }
+      await RustLib.init(externalLibrary: ExternalLibrary.open(libPath));
+      final ownerId = frb.bleAllocateOwnerId();
+      final rendezvous = _FakeRendezvousCoordinator(ownerId: ownerId);
       final bleDriver = _StubBleDriver();
       final localTag = frb_ble.BleDiscoveredTag(
         deviceKey: 'ble:33:33:33:33:33:01',
@@ -1444,7 +1482,7 @@ void main() {
         initialTags: [localTag],
       );
 
-      // 1. Submit logical proxy destination with no reachable route -> 0 device leases.
+      // 1. Submit logical proxy destination with no reachable route -> 0 production leases.
       final proxyReq = rendezvous.submitDeferred(
         requestId: 'req-proxy-1',
         targetId: 'emu-proxy-1',
@@ -1452,7 +1490,8 @@ void main() {
         initialProfileRevision: 1,
         isProxyForPhysicalPanel: true,
       );
-      expect(rendezvous.activeDeviceLeases, 0);
+      expect(frb.transportActiveLeaseCount(), 0);
+      expect(frb.transportIsTargetLeased(canonicalTargetId: 'emu-proxy-1'), isFalse);
       expect(rendezvous.totalDeviceLeasesDuringWait, 0);
 
       // 2. Complete an unrelated local send while remote request waits.
@@ -1543,7 +1582,7 @@ void main() {
       expect(rendezvous.onPhysicalConfirmation('req-cancel-1'), isFalse);
       expect(cancelledReq.emulatorCommitted, isFalse);
       expect(cancelledReq.panelRefreshCounter, 0);
-      expect(rendezvous.activeDeviceLeases, 0);
+      expect(frb.transportActiveLeaseCount(), 0);
 
       ble.dispose();
       await bleDriver.dispose();
