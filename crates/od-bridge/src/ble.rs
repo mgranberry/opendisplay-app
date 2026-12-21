@@ -160,6 +160,7 @@ pub struct BleEffectiveLimits {
 
 #[derive(Clone, Debug)]
 pub struct BleUploadSessionRequest {
+    pub channel_id: u64,
     pub job_id: u64,
     pub device_key: String,
     pub simulated: bool,
@@ -366,6 +367,8 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
 }
 
 struct ActiveConnection {
+    session_id: u64,
+    channel_id: u64,
     device_id: DeviceId,
     route_id: RouteId,
     device_key: String,
@@ -376,33 +379,84 @@ struct ActiveConnection {
     pending_writes: HashMap<u64, WriteId>, // BleWriteToken.0 -> Coordinator WriteId
 }
 
+pub(crate) struct BleSessionState {
+    pub(crate) channel_id: u64,
+    pub(crate) job_id: u64,
+    pub(crate) device_key: String,
+    pub(crate) expected_total_bytes: u64,
+    pub(crate) wire_payload_bytes_sent: u64,
+    pub(crate) wire_payload_bytes_acked: u64,
+    pub(crate) last_progress_emit_ms: u64,
+    pub(crate) last_progress_fraction: f64,
+    pub(crate) active_panel_width: u16,
+    pub(crate) active_panel_height: u16,
+    pub(crate) active_color_scheme_wire: u8,
+    pub(crate) actually_compressed: bool,
+    pub(crate) events: VecDeque<CoordinatorEvent>,
+    pub(crate) waker: Option<Waker>,
+    pub(crate) metrics: TransportMetrics,
+    pub(crate) start_instant: Option<Instant>,
+}
+
+impl BleSessionState {
+    fn new(channel_id: u64, job_id: u64, device_key: String) -> Self {
+        Self {
+            channel_id,
+            job_id,
+            device_key,
+            expected_total_bytes: 0,
+            wire_payload_bytes_sent: 0,
+            wire_payload_bytes_acked: 0,
+            last_progress_emit_ms: 0,
+            last_progress_fraction: 0.0,
+            active_panel_width: 0,
+            active_panel_height: 0,
+            active_color_scheme_wire: 0xFF,
+            actually_compressed: false,
+            events: VecDeque::new(),
+            waker: None,
+            metrics: TransportMetrics::default(),
+            start_instant: Some(Instant::now()),
+        }
+    }
+
+    fn reset_wire_payload_for_start(&mut self) {
+        self.wire_payload_bytes_sent = 0;
+        self.wire_payload_bytes_acked = 0;
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        self.start_instant
+            .map(|t| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
+    fn push_event(&mut self, ev: CoordinatorEvent) {
+        self.events.push_back(ev);
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
+    }
+}
+
+type CommandSinkFn = Box<dyn Fn(BleBridgeCommand) + Send + Sync>;
+type ProgressSinkFn = Box<dyn Fn(BleProgressEvent) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct BridgeHub {
     next_conn_id: u64,
     next_sub_id: u64,
-    active_session_id: u64,
-    session_active: bool,
-    command_sink: Option<Box<dyn Fn(BleBridgeCommand) + Send + Sync>>,
-    pub(crate) progress_sink: Option<Box<dyn Fn(BleProgressEvent) + Send + Sync>>,
-    pub(crate) active_job_id: u64,
-    pub(crate) expected_total_bytes: u64,
-    wire_payload_bytes_sent: u64,
-    wire_payload_bytes_acked: u64,
-    last_progress_emit_ms: u64,
-    last_progress_fraction: f64,
-    pub(crate) active_panel_width: u16,
-    pub(crate) active_panel_height: u16,
-    pub(crate) active_color_scheme_wire: u8,
-    actually_compressed: bool,
+    next_session_id: u64,
+    next_channel_id: u64,
+    command_sinks: HashMap<u64, CommandSinkFn>,
+    progress_sinks: HashMap<u64, ProgressSinkFn>,
+    pub(crate) sessions: HashMap<u64, BleSessionState>,
+    pub(crate) active_devices: HashMap<String, u64>,
     pub(crate) known_panels: HashMap<String, (u16, u16, ColorScheme)>,
     pub(crate) known_palettes: HashMap<(String, u8, Option<u8>), DisplayPalette>,
     pub(crate) known_configs: HashMap<String, BleProbedTagConfig>,
     pub(crate) known_baselines: HashMap<String, (u32, IndexedFrame)>,
     connections: HashMap<u64, ActiveConnection>,
-    events: VecDeque<CoordinatorEvent>,
-    waker: Option<Waker>,
-    metrics: TransportMetrics,
-    pub(crate) start_instant: Option<Instant>,
 }
 
 impl BridgeHub {
@@ -449,32 +503,6 @@ impl BridgeHub {
         }
     }
 
-    pub(crate) fn reset_wire_payload_for_start(&mut self) {
-        self.wire_payload_bytes_sent = 0;
-        self.wire_payload_bytes_acked = 0;
-    }
-
-    /// Emits a terminal progress event (`"completed"`, `"cancelled"`, `"error"`)
-    /// using post-compression `expected_total_bytes` when known (falling back to
-    /// `fallback_total`), preserving `bytes_acked <= bytes_sent <= total_bytes`.
-    pub(crate) fn emit_terminal_progress(&mut self, stage: &str, fallback_total: u64) {
-        let total = if self.expected_total_bytes > 0 {
-            self.expected_total_bytes
-        } else {
-            fallback_total
-        };
-        let (fraction, bytes_sent, bytes_acked) = if stage == "completed" {
-            (1.0, total, total)
-        } else {
-            (
-                self.last_progress_fraction.clamp(0.0, 1.0),
-                self.wire_payload_bytes_sent.min(total),
-                self.wire_payload_bytes_acked.min(total),
-            )
-        };
-        self.emit_progress(stage, fraction, bytes_sent, bytes_acked, total);
-    }
-
     fn alloc_conn_id(&mut self) -> u64 {
         self.next_conn_id += 1;
         self.next_conn_id
@@ -485,21 +513,32 @@ impl BridgeHub {
         self.next_sub_id
     }
 
-    fn emit_command(&self, cmd: BleBridgeCommand) {
-        if let Some(sink) = &self.command_sink {
+    fn emit_command_for(&self, channel_id: u64, cmd: BleBridgeCommand) {
+        if let Some(sink) = self.command_sinks.get(&channel_id) {
             sink(cmd);
         }
     }
 
-    pub(crate) fn emit_progress(
+    /// Broadcasts a LAN progress event to all registered progress sinks.
+    pub(crate) fn emit_lan_progress(&self, ev: BleProgressEvent) {
+        for sink in self.progress_sinks.values() {
+            sink(ev.clone());
+        }
+    }
+
+    pub(crate) fn emit_session_progress(
         &mut self,
+        session_id: u64,
         stage: &str,
         fraction: f64,
         bytes_sent: u64,
         bytes_acked: u64,
         total_bytes: u64,
     ) {
-        let elapsed_ms = self.elapsed_us() / 1_000;
+        let Some(sess) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let elapsed_ms = sess.elapsed_us() / 1_000;
         let clamped = fraction.clamp(0.0, 1.0);
         let clamped_sent = if total_bytes > 0 {
             bytes_sent.min(total_bytes)
@@ -507,40 +546,87 @@ impl BridgeHub {
             bytes_sent
         };
         let clamped_acked = bytes_acked.min(clamped_sent);
-        self.last_progress_emit_ms = elapsed_ms;
-        self.last_progress_fraction = clamped;
-        if let Some(sink) = &self.progress_sink {
-            sink(BleProgressEvent {
-                job_id: self.active_job_id,
-                stage: stage.to_owned(),
-                fraction: clamped,
-                bytes_sent: clamped_sent,
-                bytes_acked: clamped_acked,
-                total_bytes,
-                writes: self.metrics.image_writes as u64,
-                elapsed_ms,
-                panel_width: self.active_panel_width,
-                panel_height: self.active_panel_height,
-                color_scheme_wire: self.active_color_scheme_wire,
-            });
+        sess.last_progress_emit_ms = elapsed_ms;
+        sess.last_progress_fraction = clamped;
+        let channel_id = sess.channel_id;
+        let ev = BleProgressEvent {
+            job_id: sess.job_id,
+            stage: stage.to_owned(),
+            fraction: clamped,
+            bytes_sent: clamped_sent,
+            bytes_acked: clamped_acked,
+            total_bytes,
+            writes: sess.metrics.image_writes as u64,
+            elapsed_ms,
+            panel_width: sess.active_panel_width,
+            panel_height: sess.active_panel_height,
+            color_scheme_wire: sess.active_color_scheme_wire,
+        };
+        if let Some(sink) = self.progress_sinks.get(&channel_id) {
+            sink(ev);
         }
     }
 
-    fn push_event(&mut self, ev: CoordinatorEvent) {
-        self.events.push_back(ev);
-        if let Some(w) = self.waker.take() {
-            w.wake();
-        }
+    /// Emits a terminal progress event (`"completed"`, `"cancelled"`, `"error"`)
+    /// for `session_id` using post-compression `expected_total_bytes` when known.
+    pub(crate) fn emit_session_terminal_progress(
+        &mut self,
+        session_id: u64,
+        stage: &str,
+        fallback_total: u64,
+    ) {
+        let Some(sess) = self.sessions.get(&session_id) else {
+            return;
+        };
+        let total = if sess.expected_total_bytes > 0 {
+            sess.expected_total_bytes
+        } else {
+            fallback_total
+        };
+        let (fraction, bytes_sent, bytes_acked) = if stage == "completed" {
+            (1.0, total, total)
+        } else {
+            (
+                sess.last_progress_fraction.clamp(0.0, 1.0),
+                sess.wire_payload_bytes_sent.min(total),
+                sess.wire_payload_bytes_acked.min(total),
+            )
+        };
+        self.emit_session_progress(session_id, stage, fraction, bytes_sent, bytes_acked, total);
     }
 
-    fn elapsed_us(&self) -> u64 {
-        self.start_instant
-            .map(|t| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+    #[cfg(test)]
+    pub(crate) fn register_test_progress_sink(
+        &mut self,
+        channel_id: u64,
+        handler: impl Fn(BleProgressEvent) + Send + Sync + 'static,
+    ) {
+        self.progress_sinks.insert(channel_id, Box::new(handler));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_session(
+        &mut self,
+        session_id: u64,
+        channel_id: u64,
+        job_id: u64,
+        device_key: &str,
+        expected_total_bytes: u64,
+    ) {
+        let mut s = BleSessionState::new(channel_id, job_id, device_key.to_owned());
+        s.expected_total_bytes = expected_total_bytes;
+        self.sessions.insert(session_id, s);
+    }
+
+    fn push_session_event(&mut self, session_id: u64, ev: CoordinatorEvent) {
+        if let Some(sess) = self.sessions.get_mut(&session_id) {
+            sess.push_event(ev);
+        }
     }
 
     fn dispatch_rx_frames(
         &mut self,
+        session_id: u64,
         device_id: DeviceId,
         handle: ConnectionHandle,
         generation: ConnectionGeneration,
@@ -550,31 +636,49 @@ impl BridgeHub {
         for frame in frames {
             let label = opcode_label("rx", &frame);
             if matches!(label, "DIRECT_END_ACK" | "PIPE_END_ACK") {
-                self.metrics.end_ack_us = Some(elapsed_us);
-                let total = if self.expected_total_bytes > 0 {
-                    self.expected_total_bytes
+                let total = if let Some(sess) = self.sessions.get_mut(&session_id) {
+                    sess.metrics.end_ack_us = Some(elapsed_us);
+                    let t = if sess.expected_total_bytes > 0 {
+                        sess.expected_total_bytes
+                    } else {
+                        sess.wire_payload_bytes_sent
+                            .max(sess.metrics.encoded_bytes as u64)
+                    };
+                    sess.wire_payload_bytes_sent = t;
+                    sess.wire_payload_bytes_acked = t;
+                    Some(t)
                 } else {
-                    self.wire_payload_bytes_sent
-                        .max(self.metrics.encoded_bytes as u64)
+                    None
                 };
-                self.wire_payload_bytes_sent = total;
-                self.wire_payload_bytes_acked = total;
-                self.emit_progress("refreshing", UPLOAD_PROGRESS_END, total, total, total);
+                if let Some(t) = total {
+                    self.emit_session_progress(
+                        session_id,
+                        "refreshing",
+                        UPLOAD_PROGRESS_END,
+                        t,
+                        t,
+                        t,
+                    );
+                }
             } else if label == "REFRESH_COMPLETE" {
-                self.metrics.refresh_us = Some(elapsed_us);
+                if let Some(sess) = self.sessions.get_mut(&session_id) {
+                    sess.metrics.refresh_us = Some(elapsed_us);
+                }
             }
-            self.metrics.record_command(CommandTimingEvent {
-                offset_us: elapsed_us,
-                dir: "rx",
-                label,
-                bytes: frame.len(),
-            });
-            self.push_event(CoordinatorEvent::Notification {
-                device_id,
-                handle,
-                generation,
-                frame,
-            });
+            if let Some(sess) = self.sessions.get_mut(&session_id) {
+                sess.metrics.record_command(CommandTimingEvent {
+                    offset_us: elapsed_us,
+                    dir: "rx",
+                    label,
+                    bytes: frame.len(),
+                });
+                sess.push_event(CoordinatorEvent::Notification {
+                    device_id,
+                    handle,
+                    generation,
+                    frame,
+                });
+            }
         }
     }
 }
@@ -584,24 +688,51 @@ pub(crate) fn bridge_hub() -> &'static Mutex<BridgeHub> {
     HUB.get_or_init(|| Mutex::new(BridgeHub::default()))
 }
 
-pub fn ble_open_command_channel(sink: StreamSink<BleBridgeCommand>) {
+pub fn ble_allocate_channel_id() -> u64 {
     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-    hub.command_sink = Some(Box::new(move |cmd| {
-        let _ = sink.add(cmd);
-    }));
+    hub.next_channel_id += 1;
+    hub.next_channel_id
 }
 
-pub fn ble_open_progress_channel(sink: StreamSink<BleProgressEvent>) {
+pub fn ble_open_command_channel(channel_id: u64, sink: StreamSink<BleBridgeCommand>) {
     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-    hub.progress_sink = Some(Box::new(move |ev| {
-        let _ = sink.add(ev);
-    }));
+    hub.command_sinks.insert(
+        channel_id,
+        Box::new(move |cmd| {
+            let _ = sink.add(cmd);
+        }),
+    );
+}
+
+pub fn ble_open_progress_channel(channel_id: u64, sink: StreamSink<BleProgressEvent>) {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    hub.progress_sinks.insert(
+        channel_id,
+        Box::new(move |ev| {
+            let _ = sink.add(ev);
+        }),
+    );
+}
+
+pub fn ble_close_channel(channel_id: u64) {
+    let _ = ble_retire_channel(channel_id, "channel_closed".to_owned());
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    hub.command_sinks.remove(&channel_id);
+    hub.progress_sinks.remove(&channel_id);
 }
 
 #[cfg(test)]
 fn set_test_command_handler(handler: impl Fn(BleBridgeCommand) + Send + Sync + 'static) {
+    set_test_command_handler_for(0, handler);
+}
+
+#[cfg(test)]
+fn set_test_command_handler_for(
+    channel_id: u64,
+    handler: impl Fn(BleBridgeCommand) + Send + Sync + 'static,
+) {
     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-    hub.command_sink = Some(Box::new(handler));
+    hub.command_sinks.insert(channel_id, Box::new(handler));
 }
 
 pub fn ble_on_connected(connection_id: u64) -> bool {
@@ -612,17 +743,21 @@ pub fn ble_on_connected(connection_id: u64) -> bool {
     };
     conn.subscription_id = sub_id;
     let device_key = conn.device_key.clone();
-    hub.emit_command(BleBridgeCommand {
-        kind: "discover_and_subscribe".to_owned(),
-        connection_id,
-        device_key,
-        subscription_id: sub_id,
-        write_token: 0,
-        with_response: true,
-        requested_mtu: u32::try_from(BLE_MAX_REQUESTED_MTU).unwrap_or(512),
-        data: Vec::new(),
-        reason: None,
-    });
+    let channel_id = conn.channel_id;
+    hub.emit_command_for(
+        channel_id,
+        BleBridgeCommand {
+            kind: "discover_and_subscribe".to_owned(),
+            connection_id,
+            device_key,
+            subscription_id: sub_id,
+            write_token: 0,
+            with_response: true,
+            requested_mtu: u32::try_from(BLE_MAX_REQUESTED_MTU).unwrap_or(512),
+            data: Vec::new(),
+            reason: None,
+        },
+    );
     true
 }
 
@@ -669,9 +804,10 @@ pub fn ble_on_gatt_ready(
         handle: conn.handle,
         generation: conn.generation,
     };
+    let session_id = conn.session_id;
     conn.session = Some(sess);
-    hub.push_event(ev);
-    hub.emit_progress("probing", 0.15, 0, 0, 0);
+    hub.push_session_event(session_id, ev);
+    hub.emit_session_progress(session_id, "probing", 0.15, 0, 0, 0);
 
     Ok(BleEffectiveLimits {
         connection_id,
@@ -689,19 +825,29 @@ pub fn ble_on_gatt_error(connection_id: u64, reason: String) -> bool {
     if let Some(mut sess) = conn.session.take() {
         let _ = sess.retire(&reason);
     }
-    hub.push_event(CoordinatorEvent::ConnectFailed {
-        device_id: conn.device_id,
-        route_id: conn.route_id,
-        generation: conn.generation,
-        kind: ConnectFailureKind::Transport,
-        reason,
-    });
+    hub.push_session_event(
+        conn.session_id,
+        CoordinatorEvent::ConnectFailed {
+            device_id: conn.device_id,
+            route_id: conn.route_id,
+            generation: conn.generation,
+            kind: ConnectFailureKind::Transport,
+            reason,
+        },
+    );
     true
 }
 
 pub fn ble_on_write_complete(connection_id: u64, write_token: u64, error: Option<String>) -> bool {
     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-    let elapsed_us = hub.elapsed_us();
+    let Some(session_id) = hub.connections.get(&connection_id).map(|c| c.session_id) else {
+        return false;
+    };
+    let elapsed_us = hub
+        .sessions
+        .get(&session_id)
+        .map(BleSessionState::elapsed_us)
+        .unwrap_or(0);
     let Some(conn) = hub.connections.get_mut(&connection_id) else {
         return false;
     };
@@ -726,13 +872,16 @@ pub fn ble_on_write_complete(connection_id: u64, write_token: u64, error: Option
 
     if let Some(write_id) = coord_write_id {
         if let Some(err) = error {
-            hub.push_event(CoordinatorEvent::WriteFailed {
-                device_id,
-                handle,
-                generation,
-                write_id,
-                reason: err,
-            });
+            hub.push_session_event(
+                session_id,
+                CoordinatorEvent::WriteFailed {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                    reason: err,
+                },
+            );
         } else {
             // Drain the WriteCompleted from BleAdapterSession rx_queue.
             let mut frames = Vec::new();
@@ -741,14 +890,21 @@ pub fn ble_on_write_complete(connection_id: u64, write_token: u64, error: Option
                     frames.push(frame);
                 }
             }
-            hub.dispatch_rx_frames(device_id, handle, generation, frames, elapsed_us);
-            hub.metrics.last_local_complete_us = Some(elapsed_us);
-            hub.push_event(CoordinatorEvent::WriteCompleted {
-                device_id,
-                handle,
-                generation,
-                write_id,
-            });
+            hub.dispatch_rx_frames(
+                session_id, device_id, handle, generation, frames, elapsed_us,
+            );
+            if let Some(state) = hub.sessions.get_mut(&session_id) {
+                state.metrics.last_local_complete_us = Some(elapsed_us);
+            }
+            hub.push_session_event(
+                session_id,
+                CoordinatorEvent::WriteCompleted {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                },
+            );
         }
     }
     true
@@ -756,7 +912,14 @@ pub fn ble_on_write_complete(connection_id: u64, write_token: u64, error: Option
 
 pub fn ble_on_notification(connection_id: u64, subscription_id: u64, data: Vec<u8>) -> bool {
     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-    let elapsed_us = hub.elapsed_us();
+    let Some(session_id) = hub.connections.get(&connection_id).map(|c| c.session_id) else {
+        return false;
+    };
+    let elapsed_us = hub
+        .sessions
+        .get(&session_id)
+        .map(BleSessionState::elapsed_us)
+        .unwrap_or(0);
     let Some(conn) = hub.connections.get_mut(&connection_id) else {
         return false;
     };
@@ -782,7 +945,9 @@ pub fn ble_on_notification(connection_id: u64, subscription_id: u64, data: Vec<u
             frames.push(frame);
         }
     }
-    hub.dispatch_rx_frames(device_id, handle, generation, frames, elapsed_us);
+    hub.dispatch_rx_frames(
+        session_id, device_id, handle, generation, frames, elapsed_us,
+    );
     true
 }
 
@@ -794,12 +959,56 @@ pub fn ble_on_disconnected(connection_id: u64, reason: String) -> bool {
     if let Some(mut sess) = conn.session.take() {
         let _ = sess.retire(&reason);
     }
-    hub.push_event(CoordinatorEvent::Disconnected {
-        device_id: conn.device_id,
-        handle: conn.handle,
-        generation: conn.generation,
-    });
+    hub.push_session_event(
+        conn.session_id,
+        CoordinatorEvent::Disconnected {
+            device_id: conn.device_id,
+            handle: conn.handle,
+            generation: conn.generation,
+        },
+    );
     true
+}
+
+pub fn ble_retire_channel(channel_id: u64, reason: String) -> u32 {
+    let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let ids: Vec<u64> = hub
+        .connections
+        .iter()
+        .filter(|(_, c)| c.channel_id == channel_id)
+        .map(|(id, _)| *id)
+        .collect();
+    let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+    for id in ids {
+        if let Some(mut conn) = hub.connections.remove(&id) {
+            if let Some(mut sess) = conn.session.take() {
+                let _ = sess.retire(&reason);
+            }
+            hub.emit_command_for(
+                conn.channel_id,
+                BleBridgeCommand {
+                    kind: "disconnect".to_owned(),
+                    connection_id: id,
+                    device_key: conn.device_key.clone(),
+                    subscription_id: conn.subscription_id,
+                    write_token: 0,
+                    with_response: true,
+                    requested_mtu: 0,
+                    data: Vec::new(),
+                    reason: Some(reason.clone()),
+                },
+            );
+            hub.push_session_event(
+                conn.session_id,
+                CoordinatorEvent::Disconnected {
+                    device_id: conn.device_id,
+                    handle: conn.handle,
+                    generation: conn.generation,
+                },
+            );
+        }
+    }
+    count
 }
 
 pub fn ble_retire_all(reason: String) -> u32 {
@@ -815,22 +1024,28 @@ pub fn ble_retire_all(reason: String) -> u32 {
             if let Some(mut sess) = conn.session.take() {
                 let _ = sess.retire(&reason);
             }
-            hub.emit_command(BleBridgeCommand {
-                kind: "disconnect".to_owned(),
-                connection_id: id,
-                device_key: conn.device_key.clone(),
-                subscription_id: conn.subscription_id,
-                write_token: 0,
-                with_response: true,
-                requested_mtu: 0,
-                data: Vec::new(),
-                reason: Some(reason.clone()),
-            });
-            hub.push_event(CoordinatorEvent::Disconnected {
-                device_id: conn.device_id,
-                handle: conn.handle,
-                generation: conn.generation,
-            });
+            hub.emit_command_for(
+                conn.channel_id,
+                BleBridgeCommand {
+                    kind: "disconnect".to_owned(),
+                    connection_id: id,
+                    device_key: conn.device_key.clone(),
+                    subscription_id: conn.subscription_id,
+                    write_token: 0,
+                    with_response: true,
+                    requested_mtu: 0,
+                    data: Vec::new(),
+                    reason: Some(reason.clone()),
+                },
+            );
+            hub.push_session_event(
+                conn.session_id,
+                CoordinatorEvent::Disconnected {
+                    device_id: conn.device_id,
+                    handle: conn.handle,
+                    generation: conn.generation,
+                },
+            );
         }
     }
     count
@@ -838,13 +1053,17 @@ pub fn ble_retire_all(reason: String) -> u32 {
 
 #[derive(Clone, Default)]
 struct BridgedBleTransport {
+    session_id: u64,
+    channel_id: u64,
     device_key: String,
     active_conn_id: Arc<Mutex<Option<u64>>>,
 }
 
 impl BridgedBleTransport {
-    fn new(device_key: impl Into<String>) -> Self {
+    fn new(session_id: u64, channel_id: u64, device_key: impl Into<String>) -> Self {
         Self {
+            session_id,
+            channel_id,
             device_key: device_key.into(),
             active_conn_id: Arc::new(Mutex::new(None)),
         }
@@ -854,14 +1073,18 @@ impl BridgedBleTransport {
         bridge_hub()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .metrics
-            .clone()
+            .sessions
+            .get(&self.session_id)
+            .map(|s| s.metrics.clone())
+            .unwrap_or_default()
     }
 
     fn reset_attempt_metrics(&self) {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.metrics = TransportMetrics::default();
-        hub.start_instant = Some(Instant::now());
+        if let Some(sess) = hub.sessions.get_mut(&self.session_id) {
+            sess.metrics = TransportMetrics::default();
+            sess.start_instant = Some(Instant::now());
+        }
     }
 
     fn current_conn_limits(&self) -> (u64, Option<u32>, u32, u32) {
@@ -903,6 +1126,8 @@ impl AsyncTransport for BridgedBleTransport {
                     hub.connections.insert(
                         conn_id,
                         ActiveConnection {
+                            session_id: self.session_id,
+                            channel_id: self.channel_id,
                             device_id,
                             route_id,
                             device_key: self.device_key.clone(),
@@ -917,17 +1142,20 @@ impl AsyncTransport for BridgedBleTransport {
                         .active_conn_id
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(conn_id);
-                    hub.emit_command(BleBridgeCommand {
-                        kind: "connect".to_owned(),
-                        connection_id: conn_id,
-                        device_key: self.device_key.clone(),
-                        subscription_id: 0,
-                        write_token: 0,
-                        with_response: true,
-                        requested_mtu: u32::try_from(BLE_MAX_REQUESTED_MTU).unwrap_or(512),
-                        data: Vec::new(),
-                        reason: None,
-                    });
+                    hub.emit_command_for(
+                        self.channel_id,
+                        BleBridgeCommand {
+                            kind: "connect".to_owned(),
+                            connection_id: conn_id,
+                            device_key: self.device_key.clone(),
+                            subscription_id: 0,
+                            write_token: 0,
+                            with_response: true,
+                            requested_mtu: u32::try_from(BLE_MAX_REQUESTED_MTU).unwrap_or(512),
+                            data: Vec::new(),
+                            reason: None,
+                        },
+                    );
                 }
                 CoordinatorEffect::Disconnect {
                     device_id,
@@ -940,23 +1168,29 @@ impl AsyncTransport for BridgedBleTransport {
                         if let Some(mut sess) = conn.session.take() {
                             let _ = sess.retire("disconnected");
                         }
-                        hub.emit_command(BleBridgeCommand {
-                            kind: "disconnect".to_owned(),
-                            connection_id: conn_id,
-                            device_key: conn.device_key,
-                            subscription_id: conn.subscription_id,
-                            write_token: 0,
-                            with_response: true,
-                            requested_mtu: 0,
-                            data: Vec::new(),
-                            reason: Some("coordinator_disconnect".to_owned()),
-                        });
+                        hub.emit_command_for(
+                            conn.channel_id,
+                            BleBridgeCommand {
+                                kind: "disconnect".to_owned(),
+                                connection_id: conn_id,
+                                device_key: conn.device_key,
+                                subscription_id: conn.subscription_id,
+                                write_token: 0,
+                                with_response: true,
+                                requested_mtu: 0,
+                                data: Vec::new(),
+                                reason: Some("coordinator_disconnect".to_owned()),
+                            },
+                        );
                     }
-                    hub.push_event(CoordinatorEvent::Disconnected {
-                        device_id,
-                        handle,
-                        generation,
-                    });
+                    hub.push_session_event(
+                        self.session_id,
+                        CoordinatorEvent::Disconnected {
+                            device_id,
+                            handle,
+                            generation,
+                        },
+                    );
                 }
                 CoordinatorEffect::CancelConnect { .. } => {
                     let cid = self
@@ -970,17 +1204,20 @@ impl AsyncTransport for BridgedBleTransport {
                             if let Some(mut sess) = conn.session.take() {
                                 let _ = sess.retire("connect_cancelled");
                             }
-                            hub.emit_command(BleBridgeCommand {
-                                kind: "disconnect".to_owned(),
-                                connection_id: conn_id,
-                                device_key: conn.device_key,
-                                subscription_id: conn.subscription_id,
-                                write_token: 0,
-                                with_response: true,
-                                requested_mtu: 0,
-                                data: Vec::new(),
-                                reason: Some("connect_cancelled".to_owned()),
-                            });
+                            hub.emit_command_for(
+                                conn.channel_id,
+                                BleBridgeCommand {
+                                    kind: "disconnect".to_owned(),
+                                    connection_id: conn_id,
+                                    device_key: conn.device_key,
+                                    subscription_id: conn.subscription_id,
+                                    write_token: 0,
+                                    with_response: true,
+                                    requested_mtu: 0,
+                                    data: Vec::new(),
+                                    reason: Some("connect_cancelled".to_owned()),
+                                },
+                            );
                         }
                     }
                 }
@@ -993,76 +1230,94 @@ impl AsyncTransport for BridgedBleTransport {
                     ..
                 } => {
                     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                    let elapsed_us = hub.elapsed_us();
                     let conn_id = handle.0;
                     let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
-                    if is_write_start_op(op) {
-                        hub.reset_wire_payload_for_start();
-                    }
-                    if op == wire::CMD_PIPE_WRITE_START && frame.len() >= 4 {
-                        hub.actually_compressed =
-                            (frame[3] & (wire::PIPE_FLAG_COMPRESSED as u8)) != 0;
-                    } else if op == wire::CMD_DIRECT_WRITE_START {
-                        hub.actually_compressed = frame.len() >= 6;
-                    }
                     let is_image_data =
                         matches!(op, wire::CMD_DIRECT_WRITE_DATA | wire::CMD_PIPE_WRITE_DATA);
-                    if hub.metrics.first_write_us.is_none() && is_image_data {
-                        hub.metrics.first_write_us = Some(elapsed_us);
-                    }
-                    if is_image_data {
-                        let header_len = wire_data_header_len(op);
-                        let payload_len =
-                            u64::try_from(frame.len().saturating_sub(header_len)).unwrap_or(0);
-                        hub.metrics.image_writes += 1;
-                        hub.metrics.encoded_bytes += frame.len();
-                        hub.wire_payload_bytes_sent =
-                            hub.wire_payload_bytes_sent.saturating_add(payload_len);
-                        hub.metrics.last_data_submit_us = Some(elapsed_us);
-                        let now_ms = elapsed_us / 1_000;
-                        if hub.expected_total_bytes > 0
-                            && (hub.metrics.image_writes % 4 == 1
-                                || now_ms.saturating_sub(hub.last_progress_emit_ms) >= 60)
-                        {
-                            let total = hub.expected_total_bytes;
-                            let sent = hub.wire_payload_bytes_sent.min(total);
-                            let acked = hub.wire_payload_bytes_acked.min(sent);
-                            let acked_ratio = (acked as f64 / total as f64).clamp(0.0, 1.0);
-                            hub.emit_progress(
-                                "uploading",
-                                UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
-                                sent,
-                                acked,
-                                total,
-                            );
+                    let mut progress_to_emit: Option<(f64, u64, u64, u64)> = None;
+                    if let Some(state) = hub.sessions.get_mut(&self.session_id) {
+                        let elapsed_us = state.elapsed_us();
+                        if is_write_start_op(op) {
+                            state.reset_wire_payload_for_start();
                         }
+                        if op == wire::CMD_PIPE_WRITE_START && frame.len() >= 4 {
+                            state.actually_compressed =
+                                (frame[3] & (wire::PIPE_FLAG_COMPRESSED as u8)) != 0;
+                        } else if op == wire::CMD_DIRECT_WRITE_START {
+                            state.actually_compressed = frame.len() >= 6;
+                        }
+                        if state.metrics.first_write_us.is_none() && is_image_data {
+                            state.metrics.first_write_us = Some(elapsed_us);
+                        }
+                        if is_image_data {
+                            let header_len = wire_data_header_len(op);
+                            let payload_len =
+                                u64::try_from(frame.len().saturating_sub(header_len)).unwrap_or(0);
+                            state.metrics.image_writes += 1;
+                            state.metrics.encoded_bytes += frame.len();
+                            state.wire_payload_bytes_sent =
+                                state.wire_payload_bytes_sent.saturating_add(payload_len);
+                            state.metrics.last_data_submit_us = Some(elapsed_us);
+                            let now_ms = elapsed_us / 1_000;
+                            if state.expected_total_bytes > 0
+                                && (state.metrics.image_writes % 4 == 1
+                                    || now_ms.saturating_sub(state.last_progress_emit_ms) >= 60)
+                            {
+                                let total = state.expected_total_bytes;
+                                let sent = state.wire_payload_bytes_sent.min(total);
+                                let acked = state.wire_payload_bytes_acked.min(sent);
+                                let acked_ratio = (acked as f64 / total as f64).clamp(0.0, 1.0);
+                                progress_to_emit = Some((
+                                    UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
+                                    sent,
+                                    acked,
+                                    total,
+                                ));
+                            }
+                        }
+                        state.metrics.record_command(CommandTimingEvent {
+                            offset_us: elapsed_us,
+                            dir: "tx",
+                            label: opcode_label("tx", &frame),
+                            bytes: frame.len(),
+                        });
                     }
-                    hub.metrics.record_command(CommandTimingEvent {
-                        offset_us: elapsed_us,
-                        dir: "tx",
-                        label: opcode_label("tx", &frame),
-                        bytes: frame.len(),
-                    });
+                    if let Some((frac, sent, acked, total)) = progress_to_emit {
+                        hub.emit_session_progress(
+                            self.session_id,
+                            "uploading",
+                            frac,
+                            sent,
+                            acked,
+                            total,
+                        );
+                    }
 
                     let write_res = {
                         let Some(conn) = hub.connections.get_mut(&conn_id) else {
-                            hub.push_event(CoordinatorEvent::WriteFailed {
-                                device_id,
-                                handle,
-                                generation,
-                                write_id,
-                                reason: "missing connection".to_owned(),
-                            });
+                            hub.push_session_event(
+                                self.session_id,
+                                CoordinatorEvent::WriteFailed {
+                                    device_id,
+                                    handle,
+                                    generation,
+                                    write_id,
+                                    reason: "missing connection".to_owned(),
+                                },
+                            );
                             continue;
                         };
                         let Some(sess) = conn.session.as_mut() else {
-                            hub.push_event(CoordinatorEvent::WriteFailed {
-                                device_id,
-                                handle,
-                                generation,
-                                write_id,
-                                reason: "gatt not ready".to_owned(),
-                            });
+                            hub.push_session_event(
+                                self.session_id,
+                                CoordinatorEvent::WriteFailed {
+                                    device_id,
+                                    handle,
+                                    generation,
+                                    write_id,
+                                    reason: "gatt not ready".to_owned(),
+                                },
+                            );
                             continue;
                         };
                         let mode = if is_image_data && sess.props().write_without_response {
@@ -1081,26 +1336,32 @@ impl AsyncTransport for BridgedBleTransport {
                             if let Some(conn) = hub.connections.get_mut(&conn_id) {
                                 conn.pending_writes.insert(tok.0, write_id);
                             }
-                            hub.emit_command(BleBridgeCommand {
-                                kind: "write".to_owned(),
-                                connection_id: conn_id,
-                                device_key,
-                                subscription_id: sub_id,
-                                write_token: tok.0,
-                                with_response: mode == BleWriteMode::WithResponse,
-                                requested_mtu: 0,
-                                data: frame,
-                                reason: None,
-                            });
+                            hub.emit_command_for(
+                                self.channel_id,
+                                BleBridgeCommand {
+                                    kind: "write".to_owned(),
+                                    connection_id: conn_id,
+                                    device_key,
+                                    subscription_id: sub_id,
+                                    write_token: tok.0,
+                                    with_response: mode == BleWriteMode::WithResponse,
+                                    requested_mtu: 0,
+                                    data: frame,
+                                    reason: None,
+                                },
+                            );
                         }
                         Err(err) => {
-                            hub.push_event(CoordinatorEvent::WriteFailed {
-                                device_id,
-                                handle,
-                                generation,
-                                write_id,
-                                reason: err.to_string(),
-                            });
+                            hub.push_session_event(
+                                self.session_id,
+                                CoordinatorEvent::WriteFailed {
+                                    device_id,
+                                    handle,
+                                    generation,
+                                    write_id,
+                                    reason: err.to_string(),
+                                },
+                            );
                         }
                     }
                 }
@@ -1110,20 +1371,28 @@ impl AsyncTransport for BridgedBleTransport {
     }
 
     async fn next_event(&mut self) -> Option<CoordinatorEvent> {
-        struct NextEv;
+        struct NextEv {
+            session_id: u64,
+        }
         impl Future for NextEv {
             type Output = Option<CoordinatorEvent>;
             fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ev) = hub.events.pop_front() {
+                let Some(sess) = hub.sessions.get_mut(&self.session_id) else {
+                    return Poll::Ready(None);
+                };
+                if let Some(ev) = sess.events.pop_front() {
                     Poll::Ready(Some(ev))
                 } else {
-                    hub.waker = Some(cx.waker().clone());
+                    sess.waker = Some(cx.waker().clone());
                     Poll::Pending
                 }
             }
         }
-        NextEv.await
+        NextEv {
+            session_id: self.session_id,
+        }
+        .await
     }
 }
 
@@ -1236,10 +1505,10 @@ impl BleSessionGuard {
 impl Drop for BleSessionGuard {
     fn drop(&mut self) {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        if hub.active_session_id == self.session_id {
-            hub.session_active = false;
-            hub.waker = None;
-            hub.events.clear();
+        if let Some(sess) = hub.sessions.remove(&self.session_id) {
+            if hub.active_devices.get(&sess.device_key) == Some(&self.session_id) {
+                hub.active_devices.remove(&sess.device_key);
+            }
         }
         if !self.disconnect_on_drop {
             return;
@@ -1256,22 +1525,28 @@ impl Drop for BleSessionGuard {
             if let Some(mut sess) = conn.session.take() {
                 let _ = sess.retire("session_dropped");
             }
-            hub.emit_command(BleBridgeCommand {
-                kind: "disconnect".to_owned(),
-                connection_id: conn_id,
-                device_key: conn.device_key,
-                subscription_id: conn.subscription_id,
-                write_token: 0,
-                with_response: true,
-                requested_mtu: 0,
-                data: Vec::new(),
-                reason: Some("session_dropped".to_owned()),
-            });
-            hub.push_event(CoordinatorEvent::Disconnected {
-                device_id: conn.device_id,
-                handle: conn.handle,
-                generation: conn.generation,
-            });
+            hub.emit_command_for(
+                conn.channel_id,
+                BleBridgeCommand {
+                    kind: "disconnect".to_owned(),
+                    connection_id: conn_id,
+                    device_key: conn.device_key,
+                    subscription_id: conn.subscription_id,
+                    write_token: 0,
+                    with_response: true,
+                    requested_mtu: 0,
+                    data: Vec::new(),
+                    reason: Some("session_dropped".to_owned()),
+                },
+            );
+            hub.push_session_event(
+                conn.session_id,
+                CoordinatorEvent::Disconnected {
+                    device_id: conn.device_id,
+                    handle: conn.handle,
+                    generation: conn.generation,
+                },
+            );
         }
     }
 }
@@ -1475,19 +1750,17 @@ enum ProbeResult {
 }
 
 fn begin_ble_session(
+    channel_id: u64,
     job_id: u64,
     device_key: &str,
     initial_stage: Option<&str>,
 ) -> Result<u64, String> {
     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-    if hub.session_active {
-        return Err("BLE session already in progress".to_owned());
+    if hub.active_devices.contains_key(device_key) {
+        return Err(format!("BLE session already in progress for {device_key}"));
     }
-    hub.active_session_id += 1;
-    let sid = hub.active_session_id;
-    hub.session_active = true;
-    hub.waker = None;
-    hub.events.clear();
+    hub.next_session_id += 1;
+    let sid = hub.next_session_id;
     let stale_ids: Vec<u64> = hub
         .connections
         .iter()
@@ -1501,18 +1774,13 @@ fn begin_ble_session(
             }
         }
     }
-    hub.active_job_id = job_id;
-    hub.expected_total_bytes = 0;
-    hub.reset_wire_payload_for_start();
-    hub.last_progress_fraction = 0.0;
-    hub.active_panel_width = 0;
-    hub.active_panel_height = 0;
-    hub.active_color_scheme_wire = 0xFF;
-    hub.actually_compressed = false;
-    hub.metrics = TransportMetrics::default();
-    hub.start_instant = Some(Instant::now());
+    hub.sessions.insert(
+        sid,
+        BleSessionState::new(channel_id, job_id, device_key.to_owned()),
+    );
+    hub.active_devices.insert(device_key.to_owned(), sid);
     if let Some(stage) = initial_stage {
-        hub.emit_progress(stage, 0.05, 0, 0, 0);
+        hub.emit_session_progress(sid, stage, 0.05, 0, 0, 0);
     }
     Ok(sid)
 }
@@ -1729,6 +1997,7 @@ pub(crate) fn mode_requires_old_and_new_planes(
 }
 
 async fn await_ble_upload_job(
+    session_id: u64,
     display: &Display,
     job: od_host::update::UpdateJob,
     cancel_flag: &AtomicBool,
@@ -1751,19 +2020,30 @@ async fn await_ble_upload_job(
             }
             if let Some((completed, total_bytes)) = latest_progress {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.expected_total_bytes = total_bytes;
-                if hub.metrics.end_ack_us.is_none() {
-                    let acked = hub.wire_payload_bytes_acked.max(completed).min(total_bytes);
-                    hub.wire_payload_bytes_acked = acked;
-                    let sent = hub.wire_payload_bytes_sent.max(acked).min(total_bytes);
-                    let acked_ratio = (acked as f64 / total_bytes as f64).clamp(0.0, 1.0);
-                    hub.emit_progress(
-                        "uploading",
-                        UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
-                        sent,
-                        acked,
-                        total_bytes,
-                    );
+                let emit = if let Some(sess) = hub.sessions.get_mut(&session_id) {
+                    sess.expected_total_bytes = total_bytes;
+                    if sess.metrics.end_ack_us.is_none() {
+                        let acked = sess
+                            .wire_payload_bytes_acked
+                            .max(completed)
+                            .min(total_bytes);
+                        sess.wire_payload_bytes_acked = acked;
+                        let sent = sess.wire_payload_bytes_sent.max(acked).min(total_bytes);
+                        let acked_ratio = (acked as f64 / total_bytes as f64).clamp(0.0, 1.0);
+                        Some((
+                            UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
+                            sent,
+                            acked,
+                            total_bytes,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((frac, sent, acked, total)) = emit {
+                    hub.emit_session_progress(session_id, "uploading", frac, sent, acked, total);
                 }
             }
         }
@@ -1959,12 +2239,13 @@ pub(crate) fn remap_gray4_pixels(pixels: &mut [u8], target_map: [u8; 4]) {
 /// Connects to a BLE tag, runs `ReadIdent` + `ReadConfig`, caches panel and
 /// calibration metadata in `BridgeHub`, and disconnects cleanly.
 pub async fn ble_probe_tag(
+    channel_id: u64,
     job_id: u64,
     device_key: String,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<BleProbedTagConfig, String> {
-    let mut transport = BridgedBleTransport::new(device_key.clone());
-    let session_id = begin_ble_session(job_id, &device_key, None)?;
+    let session_id = begin_ble_session(channel_id, job_id, &device_key, None)?;
+    let mut transport = BridgedBleTransport::new(session_id, channel_id, device_key.clone());
     let mut session_guard = BleSessionGuard::new(session_id, Arc::clone(&transport.active_conn_id));
 
     let ProbeOutput {
@@ -2010,8 +2291,14 @@ pub async fn ble_run_upload_session(
     req: BleUploadSessionRequest,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<BleSessionReport, String> {
-    let mut transport = BridgedBleTransport::new(req.device_key.clone());
-    let session_id = begin_ble_session(req.job_id, &req.device_key, Some("connecting"))?;
+    let session_id = begin_ble_session(
+        req.channel_id,
+        req.job_id,
+        &req.device_key,
+        Some("connecting"),
+    )?;
+    let mut transport =
+        BridgedBleTransport::new(session_id, req.channel_id, req.device_key.clone());
     let spec_dither = if req.fixture_name.is_none() {
         let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         let dims = if req.width > 0 && req.height > 0 {
@@ -2090,10 +2377,12 @@ pub async fn ble_run_upload_session(
         );
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.known_configs.insert(req.device_key.clone(), probed_cfg);
-        hub.active_panel_width = panel_w;
-        hub.active_panel_height = panel_h;
-        hub.active_color_scheme_wire = scheme as u8;
-        hub.emit_progress("probing", 0.20, 0, 0, 0);
+        if let Some(sess) = hub.sessions.get_mut(&session_id) {
+            sess.active_panel_width = panel_w;
+            sess.active_panel_height = panel_h;
+            sess.active_color_scheme_wire = scheme as u8;
+        }
+        hub.emit_session_progress(session_id, "probing", 0.20, 0, 0, 0);
     }
     let (conn_id, att_mtu, max_write_value, max_write_nr_value) = transport.current_conn_limits();
 
@@ -2123,14 +2412,14 @@ pub async fn ble_run_upload_session(
             Some(t) if t.matches(panel_w, panel_h, scheme, palette_sha256) => {
                 if !t.is_finished() {
                     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                    hub.emit_progress("dithering", 0.22, 0, 0, 0);
+                    hub.emit_session_progress(session_id, "dithering", 0.22, 0, 0, 0);
                 }
                 t
             }
             _ => {
                 {
                     let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                    hub.emit_progress("dithering", 0.22, 0, 0, 0);
+                    hub.emit_session_progress(session_id, "dithering", 0.22, 0, 0, 0);
                 }
                 spawn_dither_task(
                     panel_w,
@@ -2178,10 +2467,12 @@ pub async fn ble_run_upload_session(
     transport.reset_attempt_metrics();
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.active_job_id = req.job_id;
-        hub.expected_total_bytes = 0;
-        hub.reset_wire_payload_for_start();
-        hub.emit_progress("uploading", 0.25, 0, 0, 0);
+        if let Some(sess) = hub.sessions.get_mut(&session_id) {
+            sess.job_id = req.job_id;
+            sess.expected_total_bytes = 0;
+            sess.reset_wire_payload_for_start();
+        }
+        hub.emit_session_progress(session_id, "uploading", 0.25, 0, 0, 0);
     }
     let (display, mut driver) = Display::new(
         dev,
@@ -2212,7 +2503,9 @@ pub async fn ble_run_upload_session(
                             .submit(UpdateKind::Partial, diff, UpdateOptions::default())
                             .await
                         {
-                            Ok(job) => await_ble_upload_job(&display, job, &cancel_flag).await,
+                            Ok(job) => {
+                                await_ble_upload_job(session_id, &display, job, &cancel_flag).await
+                            }
                             Err(e) => Err(e),
                         },
                         Err(e) => Err(e),
@@ -2235,7 +2528,7 @@ pub async fn ble_run_upload_session(
                                     },
                                 )
                                 .await?;
-                            await_ble_upload_job(&display, job, &cancel_flag).await
+                            await_ble_upload_job(session_id, &display, job, &cancel_flag).await
                         }
                     }
                 }
@@ -2255,7 +2548,7 @@ pub async fn ble_run_upload_session(
                             },
                         )
                         .await?;
-                    await_ble_upload_job(&display, job, &cancel_flag).await
+                    await_ble_upload_job(session_id, &display, job, &cancel_flag).await
                 }
             }
         }),
@@ -2273,7 +2566,10 @@ pub async fn ble_run_upload_session(
         bridge_hub()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .actually_compressed
+            .sessions
+            .get(&session_id)
+            .map(|s| s.actually_compressed)
+            .unwrap_or(false)
     };
     let metrics = transport.metrics_snapshot();
     let transfer_us = metrics
@@ -2293,7 +2589,7 @@ pub async fn ble_run_upload_session(
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
                 hub.record_upload_outcome(&req.device_key, &frame, &out);
-                hub.emit_terminal_progress("completed", raw_bytes);
+                hub.emit_session_terminal_progress(session_id, "completed", raw_bytes);
             }
             Ok(BleSessionReport {
                 job_id: req.job_id,
@@ -2322,7 +2618,7 @@ pub async fn ble_run_upload_session(
         Err(UpdateError::Cancelled) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_terminal_progress("cancelled", raw_bytes);
+                hub.emit_session_terminal_progress(session_id, "cancelled", raw_bytes);
             }
             Ok(cancelled_ble_report(
                 &req,
@@ -2337,7 +2633,7 @@ pub async fn ble_run_upload_session(
         Err(err) => {
             {
                 let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-                hub.emit_terminal_progress("error", raw_bytes);
+                hub.emit_session_terminal_progress(session_id, "error", raw_bytes);
             }
             let last_ops: Vec<String> = metrics
                 .command_trace
@@ -2398,7 +2694,10 @@ fn cancelled_ble_report(
         bridge_hub()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .actually_compressed
+            .sessions
+            .get(&transport.session_id)
+            .map(|s| s.actually_compressed)
+            .unwrap_or(false)
     };
     let metrics = transport.metrics_snapshot();
     BleSessionReport {
@@ -2554,6 +2853,15 @@ mod tests {
         panel_height: u16,
         color_scheme: u8,
     ) -> (Arc<Mutex<u64>>, Arc<Mutex<u64>>) {
+        install_sim_device_handler_for(0, panel_width, panel_height, color_scheme)
+    }
+
+    fn install_sim_device_handler_for(
+        channel_id: u64,
+        panel_width: u16,
+        panel_height: u16,
+        color_scheme: u8,
+    ) -> (Arc<Mutex<u64>>, Arc<Mutex<u64>>) {
         let rx = Arc::new(Mutex::new(
             DirectReceiver::new(DirectReceiverConfig {
                 panel_width,
@@ -2589,7 +2897,7 @@ mod tests {
         let sub_clone = Arc::clone(&active_sub);
         let conn_clone = Arc::clone(&active_conn);
 
-        set_test_command_handler(move |cmd| {
+        set_test_command_handler_for(channel_id, move |cmd| {
             let rx = Arc::clone(&rx);
             let pipe_rx = Arc::clone(&pipe_rx);
             let reorder_buf = Arc::clone(&pipe_reorder);
@@ -2751,6 +3059,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let report = ble_run_upload_session(
                 BleUploadSessionRequest {
+                    channel_id: 0,
                     job_id: 1,
                     device_key: "sim-x4".to_owned(),
                     simulated: true,
@@ -2789,6 +3098,7 @@ mod tests {
             // Back-to-back second session on the same device_key must not wedge.
             let report2 = ble_run_upload_session(
                 BleUploadSessionRequest {
+                    channel_id: 0,
                     job_id: 2,
                     device_key: "sim-x4".to_owned(),
                     simulated: true,
@@ -2828,14 +3138,14 @@ mod tests {
         });
 
         let active = Arc::new(Mutex::new(Some(777u64)));
-        let sid = {
+        let sid = begin_ble_session(0, 98, "drop-test-x4", None).unwrap();
+        {
             let mut hub = bridge_hub().lock().unwrap();
-            hub.active_session_id += 1;
-            let sid = hub.active_session_id;
-            hub.session_active = true;
             hub.connections.insert(
                 777,
                 ActiveConnection {
+                    session_id: sid,
+                    channel_id: 0,
                     device_id: DeviceId(1),
                     route_id: RouteId(1),
                     device_key: "drop-test-x4".to_owned(),
@@ -2846,14 +3156,14 @@ mod tests {
                     pending_writes: HashMap::new(),
                 },
             );
-            sid
-        };
+        }
 
         {
             let _guard = BleSessionGuard::new(sid, Arc::clone(&active));
-            // While session_active == true, a second concurrent session must be rejected.
+            // While drop-test-x4 is active, a second concurrent session to the same device must be rejected.
             let dup = futures::executor::block_on(ble_run_upload_session(
                 BleUploadSessionRequest {
+                    channel_id: 0,
                     job_id: 99,
                     device_key: "drop-test-x4".to_owned(),
                     simulated: true,
@@ -2873,11 +3183,15 @@ mod tests {
                 },
                 Arc::new(AtomicBool::new(false)),
             ));
-            assert_eq!(dup.unwrap_err(), "BLE session already in progress");
-            // Guard dropped without disarm_disconnect() -> must clear session_active and emit disconnect.
+            assert_eq!(
+                dup.unwrap_err(),
+                "BLE session already in progress for drop-test-x4"
+            );
+            // Guard dropped without disarm_disconnect() -> must clear active_devices and emit disconnect.
         }
         let hub = bridge_hub().lock().unwrap();
-        assert!(!hub.session_active);
+        assert!(!hub.active_devices.contains_key("drop-test-x4"));
+        assert!(!hub.sessions.contains_key(&sid));
         assert!(!hub.connections.contains_key(&777));
         drop(hub);
         let cmds = emitted.lock().unwrap();
@@ -2896,14 +3210,17 @@ mod tests {
                 hub.known_panels.remove("probe-x4");
                 hub.known_palettes.remove(&("probe-x4".to_owned(), 0, None));
                 let pe = Arc::clone(&progress_events);
-                hub.progress_sink = Some(Box::new(move |ev| {
-                    pe.lock().unwrap().push(ev);
-                }));
+                hub.progress_sinks.insert(
+                    0,
+                    Box::new(move |ev| {
+                        pe.lock().unwrap().push(ev);
+                    }),
+                );
             }
             let _ = install_sim_device_handler(9, 3, 0);
 
             let cancel = Arc::new(AtomicBool::new(false));
-            let probed = ble_probe_tag(10, "probe-x4".to_owned(), Arc::clone(&cancel))
+            let probed = ble_probe_tag(0, 10, "probe-x4".to_owned(), Arc::clone(&cancel))
                 .await
                 .unwrap();
             assert_eq!(probed.device_key, "probe-x4");
@@ -2921,6 +3238,7 @@ mod tests {
 
             let report = ble_run_upload_session(
                 BleUploadSessionRequest {
+                    channel_id: 0,
                     job_id: 11,
                     device_key: "probe-x4".to_owned(),
                     simulated: true,
@@ -3153,7 +3471,7 @@ mod tests {
             });
 
             let cancel = Arc::new(AtomicBool::new(false));
-            let probed = ble_probe_tag(20, "mode-x4".to_owned(), Arc::clone(&cancel))
+            let probed = ble_probe_tag(0, 20, "mode-x4".to_owned(), Arc::clone(&cancel))
                 .await
                 .unwrap();
             assert!(probed.config_read_ok, "probed={probed:?}");
@@ -3174,6 +3492,7 @@ mod tests {
             // Upload using explicit drive_mode=3 (Gray4).
             let report = ble_run_upload_session(
                 BleUploadSessionRequest {
+                    channel_id: 0,
                     job_id: 21,
                     device_key: "mode-x4".to_owned(),
                     simulated: true,
@@ -3202,6 +3521,7 @@ mod tests {
             // Multi-pass drive_mode=9 must be rejected cleanly.
             let err = ble_run_upload_session(
                 BleUploadSessionRequest {
+                    channel_id: 0,
                     job_id: 22,
                     device_key: "mode-x4".to_owned(),
                     simulated: true,
@@ -3423,6 +3743,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let report = ble_run_upload_session(
                 BleUploadSessionRequest {
+                    channel_id: 0,
                     job_id: 23,
                     device_key: "stock-75".to_owned(),
                     simulated: true,
@@ -3450,5 +3771,59 @@ mod tests {
             assert!(*saw_direct_fallback.lock().unwrap());
             assert_eq!(*saw_direct_payload_bytes.lock().unwrap(), 8);
         });
+    }
+
+    #[test]
+    fn concurrent_distinct_devices_upload_in_parallel_on_separate_channels() {
+        let _hub_guard = TEST_HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ch_a = ble_allocate_channel_id();
+        let ch_b = ble_allocate_channel_id();
+        assert_ne!(ch_a, ch_b);
+
+        let _ = install_sim_device_handler_for(ch_a, 9, 3, 0);
+        let _ = install_sim_device_handler_for(ch_b, 9, 3, 0);
+
+        let make_req = |channel_id: u64, job_id: u64, key: &str| BleUploadSessionRequest {
+            channel_id,
+            job_id,
+            device_key: key.to_owned(),
+            simulated: true,
+            fixture_name: Some("mono_odd".to_owned()),
+            width: 9,
+            height: 3,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rgba: Vec::new(),
+            encoded_image: Vec::new(),
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            auto_contrast: false,
+            algorithm: "ordered".to_owned(),
+            refresh_mode: "full".to_owned(),
+        };
+
+        let t_a = std::thread::spawn(move || {
+            futures::executor::block_on(ble_run_upload_session(
+                make_req(ch_a, 501, "concurrent-tag-a"),
+                Arc::new(AtomicBool::new(false)),
+            ))
+        });
+        let t_b = std::thread::spawn(move || {
+            futures::executor::block_on(ble_run_upload_session(
+                make_req(ch_b, 502, "concurrent-tag-b"),
+                Arc::new(AtomicBool::new(false)),
+            ))
+        });
+
+        let rep_a = t_a.join().unwrap().unwrap();
+        let rep_b = t_b.join().unwrap().unwrap();
+        assert_eq!(rep_a.outcome, "completed", "err={:?}", rep_a.error);
+        assert_eq!(rep_b.outcome, "completed", "err={:?}", rep_b.error);
+        assert_eq!(rep_a.device_key, "concurrent-tag-a");
+        assert_eq!(rep_b.device_key, "concurrent-tag-b");
+
+        ble_close_channel(ch_a);
+        ble_close_channel(ch_b);
     }
 }

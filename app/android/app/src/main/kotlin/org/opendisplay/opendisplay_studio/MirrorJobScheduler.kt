@@ -191,6 +191,7 @@ object MirrorJobScheduler {
         val component = ComponentName(context, MirrorJobService::class.java)
         val builder = JobInfo.Builder(JOB_IMMEDIATE_ID, component)
             .setMinimumLatency(latency)
+            .setOverrideDeadline(latency + 5_000L)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
         return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
     }
@@ -282,8 +283,10 @@ object MirrorJobScheduler {
         val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
             ?: return false
         val component = ComponentName(context, MirrorJobService::class.java)
+        val latency = if (force) 0L else 1_500L
         val builder = JobInfo.Builder(JOB_IMMEDIATE_ID, component)
-            .setMinimumLatency(if (force) 0L else 1_500L)
+            .setMinimumLatency(latency)
+            .setOverrideDeadline(latency + 3_000L)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
         return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
     }

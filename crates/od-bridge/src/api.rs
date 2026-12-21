@@ -521,14 +521,28 @@ pub fn ble_list_discovered_tags() -> Vec<BleDiscoveredTag> {
     crate::ble::ble_list_discovered_tags()
 }
 
-/// Open the Rust -> Flutter BLE GATT command stream.
-pub fn ble_open_command_channel(sink: StreamSink<BleBridgeCommand>) {
-    crate::ble::ble_open_command_channel(sink);
+/// Allocate a unique per-controller BLE channel ID so foreground and
+/// headless background Flutter engines never overwrite each other's sinks.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_allocate_channel_id() -> u64 {
+    crate::ble::ble_allocate_channel_id()
 }
 
-/// Open the Rust -> Flutter live BLE upload progress stream.
-pub fn ble_open_progress_channel(sink: StreamSink<BleProgressEvent>) {
-    crate::ble::ble_open_progress_channel(sink);
+/// Open the Rust -> Flutter BLE GATT command stream for `channel_id`.
+pub fn ble_open_command_channel(channel_id: u64, sink: StreamSink<BleBridgeCommand>) {
+    crate::ble::ble_open_command_channel(channel_id, sink);
+}
+
+/// Open the Rust -> Flutter live BLE upload progress stream for `channel_id`.
+pub fn ble_open_progress_channel(channel_id: u64, sink: StreamSink<BleProgressEvent>) {
+    crate::ble::ble_open_progress_channel(channel_id, sink);
+}
+
+/// Close and unregister a controller's command/progress sinks and retire any
+/// active BLE connections belonging to `channel_id`.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_close_channel(channel_id: u64) {
+    crate::ble::ble_close_channel(channel_id);
 }
 
 /// Notify Rust that the platform BLE link connected for `connection_id`.
@@ -600,6 +614,12 @@ pub fn ble_retire_all(reason: String) -> u32 {
     crate::ble::ble_retire_all(reason)
 }
 
+/// Retire active BLE connections belonging to `channel_id` only.
+#[flutter_rust_bridge::frb(sync)]
+pub fn ble_retire_channel(channel_id: u64, reason: String) -> u32 {
+    crate::ble::ble_retire_channel(channel_id, reason)
+}
+
 /// Return the cached probed configuration (including advertised drive modes)
 /// for a BLE device key if already probed or uploaded in this session.
 #[flutter_rust_bridge::frb(sync)]
@@ -609,9 +629,13 @@ pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfi
 
 /// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration
 /// metadata in `od-bridge`, and cleanly disconnect without uploading an image.
-pub async fn ble_probe_tag(job_id: u64, device_key: String) -> Result<BleProbedTagConfig, String> {
+pub async fn ble_probe_tag(
+    channel_id: u64,
+    job_id: u64,
+    device_key: String,
+) -> Result<BleProbedTagConfig, String> {
     let guard = JobGuard::register(job_id);
-    crate::ble::ble_probe_tag(job_id, device_key, Arc::clone(&guard.cancelled)).await
+    crate::ble::ble_probe_tag(channel_id, job_id, device_key, Arc::clone(&guard.cancelled)).await
 }
 
 /// Run a full `OD-31` + `OD-104` BLE session (`ReadIdent`, `ReadConfig`,

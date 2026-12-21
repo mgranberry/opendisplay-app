@@ -327,9 +327,11 @@ class BleBridgeController extends ChangeNotifier {
   String _lastUploadTrigger = 'foreground';
   String _lastUploadTransport = 'ble';
   frb_ble.BleDiscoveredTag? _selectedTag;
+  BigInt? _channelId;
   BigInt? _activeJobId;
   String? _activeUploadDeviceKey;
-  bool _uploading = false;
+  final Set<String> _uploadingDeviceKeys = {};
+  final Map<String, Future<void>> _cmdQueuesByDevice = {};
   static const MethodChannel _deviceStoreChannel = MethodChannel(
     'org.opendisplay.studio/device_store',
   );
@@ -351,7 +353,6 @@ class BleBridgeController extends ChangeNotifier {
   StreamSubscription<BlePlatformAdv>? _scanSub;
   StreamSubscription<frb_ble.BleBridgeCommand>? _cmdSub;
   StreamSubscription<frb_ble.BleProgressEvent>? _progressSub;
-  Future<void> _cmdQueue = Future<void>.value();
   final Map<BigInt, _ActiveGattBinding> _bindings = {};
 
   BleAdapterStatus get status => _status;
@@ -405,7 +406,9 @@ class BleBridgeController extends ChangeNotifier {
   }
   frb_ble.BleDiscoveredTag? get selectedTag => _selectedTag;
   bool get isScanning => _status == BleAdapterStatus.scanning;
-  bool get isUploading => _uploading;
+  bool get isUploading => _uploadingDeviceKeys.isNotEmpty;
+  bool isUploadingDevice(String deviceKey) =>
+      _uploadingDeviceKeys.contains(deviceKey);
   String? get activeUploadDeviceKey => _activeUploadDeviceKey;
   bool get isProbing => _probing;
   String? get probingDeviceKey => _probingDeviceKey;
@@ -436,21 +439,13 @@ class BleBridgeController extends ChangeNotifier {
   Duration get _cmdQueueDrainTimeout =>
       _budgetDuration(_timeoutBudget?.cmdQueueDrainMs, 4000);
 
-  /// Re-subscribes to Rust's process-global command/progress streams after a
-  /// headless background engine may have replaced them while paused/screen-off.
-  void rebindChannels() {
-    if (_disposed || !_bound || _uploading) return;
-    _cmdSub?.cancel();
-    _progressSub?.cancel();
-    _subscribeBridgeStreams();
-  }
-
   /// Safe to call repeatedly without creating duplicate listeners.
   Future<void> bind() async {
     if (_disposed || _bound) return;
     await ensureRustLibInitialized(externalLibrary: externalLibrary);
     if (_disposed || _bound) return;
     _bound = true;
+    _channelId = frb.bleAllocateChannelId();
     _timeoutBudget = frb.bleTimeoutBudget();
 
     _availSub = _driver.availabilityStream.listen((next) {
@@ -468,9 +463,12 @@ class BleBridgeController extends ChangeNotifier {
   }
 
   void _subscribeBridgeStreams() {
-    _cmdSub = frb.bleOpenCommandChannel().listen((cmd) {
+    final channelId = _channelId ?? BigInt.zero;
+    _cmdSub = frb.bleOpenCommandChannel(channelId: channelId).listen((cmd) {
       if (_disposed) return;
-      _cmdQueue = _cmdQueue.then((_) async {
+      final key = cmd.deviceKey;
+      final prev = _cmdQueuesByDevice[key] ?? Future<void>.value();
+      _cmdQueuesByDevice[key] = prev.then((_) async {
         if (_disposed) return;
         try {
           await _handleRustCommand(cmd);
@@ -483,7 +481,9 @@ class BleBridgeController extends ChangeNotifier {
       });
     });
 
-    _progressSub = frb.bleOpenProgressChannel().listen((ev) {
+    _progressSub = frb.bleOpenProgressChannel(channelId: channelId).listen((
+      ev,
+    ) {
       if (_disposed) return;
       if (_activeJobId == null || ev.jobId != _activeJobId) return;
       _latestProgress = ev;
@@ -645,7 +645,7 @@ class BleBridgeController extends ChangeNotifier {
     _selectedTag = tag;
     _lastError = null;
     _safeNotify();
-    if (autoProbe && !_uploading && _tagConfigs[tag.deviceKey] == null) {
+    if (autoProbe && !isUploading && _tagConfigs[tag.deviceKey] == null) {
       unawaited(probeSelectedTag());
     }
   }
@@ -901,7 +901,7 @@ class BleBridgeController extends ChangeNotifier {
     }
     _persistRememberedDevices();
     _safeNotify();
-    if (!_uploading && _tagConfigs[deviceKey] == null) {
+    if (!isUploading && _tagConfigs[deviceKey] == null) {
       unawaited(probeTagByKey(deviceKey));
     }
   }
@@ -948,7 +948,9 @@ class BleBridgeController extends ChangeNotifier {
     String deviceKey, {
     bool force = false,
   }) async {
-    if (_disposed || _uploading || _ignoredDeviceKeys.contains(deviceKey)) {
+    if (_disposed ||
+        _uploadingDeviceKeys.contains(deviceKey) ||
+        _ignoredDeviceKeys.contains(deviceKey)) {
       return null;
     }
     if (!force && _tagConfigs[deviceKey] != null) {
@@ -960,7 +962,9 @@ class BleBridgeController extends ChangeNotifier {
         return _tagConfigs[deviceKey];
       }
       await _cancelInFlightProbe();
-      if (_disposed || _uploading || _ignoredDeviceKeys.contains(deviceKey)) {
+      if (_disposed ||
+        _uploadingDeviceKeys.contains(deviceKey) ||
+        _ignoredDeviceKeys.contains(deviceKey)) {
         return null;
       }
     }
@@ -979,9 +983,11 @@ class BleBridgeController extends ChangeNotifier {
       final lanEndpoint = _lanEndpoints[deviceKey];
       if (lanEndpoint == null) {
         await stopScan();
-        await _cmdQueue;
+        await (_cmdQueuesByDevice[deviceKey] ?? Future<void>.value());
       }
-      if (_disposed || _uploading || _ignoredDeviceKeys.contains(deviceKey)) {
+      if (_disposed ||
+          _uploadingDeviceKeys.contains(deviceKey) ||
+          _ignoredDeviceKeys.contains(deviceKey)) {
         return null;
       }
 
@@ -994,7 +1000,11 @@ class BleBridgeController extends ChangeNotifier {
               port: lanEndpoint.port,
               deviceKey: deviceKey,
             )
-          : await frb.bleProbeTag(jobId: jobId, deviceKey: deviceKey);
+          : await frb.bleProbeTag(
+              channelId: _channelId ?? BigInt.zero,
+              jobId: jobId,
+              deviceKey: deviceKey,
+            );
       if (_disposed) return null;
       if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
         _tagConfigs[deviceKey] = _mergeCachedConfig(_tagConfigs[deviceKey], cfg);
@@ -1010,7 +1020,7 @@ class BleBridgeController extends ChangeNotifier {
       return null;
     } finally {
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      await _cmdQueue.timeout(
+      await (_cmdQueuesByDevice[deviceKey] ?? Future<void>.value()).timeout(
         _cmdQueueDrainTimeout,
         onTimeout: () {},
       );
@@ -1111,7 +1121,7 @@ class BleBridgeController extends ChangeNotifier {
     _lastError = null;
     _persistRememberedDevices();
     _safeNotify();
-    if (!_uploading) {
+    if (!isUploading) {
       unawaited(probeTagByKey(key, force: true));
     }
     return true;
@@ -1121,9 +1131,9 @@ class BleBridgeController extends ChangeNotifier {
     Duration scanDuration = const Duration(seconds: 15),
     bool requestPermissions = false,
   }) async {
-    if (_disposed || _uploading) return;
+    if (_disposed || isUploading) return;
     await loadRememberedDevices();
-    if (_disposed || _uploading) return;
+    if (_disposed || isUploading) return;
     final lanFuture = discoverLanTags();
     await startScan(requestPermissions: requestPermissions);
     if (_disposed) return;
@@ -1139,7 +1149,7 @@ class BleBridgeController extends ChangeNotifier {
 
     final keys = visibleTags.map((t) => t.deviceKey).toList(growable: false);
     for (final key in keys) {
-      if (_disposed || _uploading || _scanGeneration != myScanGen) break;
+      if (_disposed || isUploading || _scanGeneration != myScanGen) break;
       if (_ignoredDeviceKeys.contains(key)) continue;
       if (!_heardInCurrentScan.contains(key)) continue;
       if (_tagConfigs[key] != null) continue;
@@ -1182,22 +1192,22 @@ class BleBridgeController extends ChangeNotifier {
     final tag = deviceKeyOverride != null
         ? _rememberedTags[deviceKeyOverride]
         : _selectedTag;
-    if (_disposed || tag == null || _uploading) return null;
-    final lanEndpoint = _lanEndpoints[tag.deviceKey];
-    if (lanEndpoint == null && !simulated) {
-      // Reclaim Rust's process-global command/progress sinks in case a
-      // headless background engine replaced them while we were paused.
-      rebindChannels();
+    if (_disposed ||
+        tag == null ||
+        _uploadingDeviceKeys.contains(tag.deviceKey)) {
+      return null;
     }
-    // Set _uploading synchronously before the first await so double-taps cannot re-enter.
-    _uploading = true;
+    final lanEndpoint = _lanEndpoints[tag.deviceKey];
+    // Mark this device uploading synchronously before the first await so
+    // double-taps on the same tag cannot re-enter, while distinct tags can run
+    // concurrently.
+    _uploadingDeviceKeys.add(tag.deviceKey);
     _activeUploadDeviceKey = tag.deviceKey;
     _lastUploadTrigger = trigger;
     _lastUploadTransport = lanEndpoint != null ? 'lan' : 'ble';
     _latestProgress = null;
     _lastError = null;
     _safeNotify();
-    var uploadSucceeded = false;
 
     try {
       if (_probing) {
@@ -1207,7 +1217,7 @@ class BleBridgeController extends ChangeNotifier {
       await bind();
       if (lanEndpoint == null) {
         await stopScan();
-        await _cmdQueue;
+        await (_cmdQueuesByDevice[tag.deviceKey] ?? Future<void>.value());
       }
       if (_disposed) return null;
 
@@ -1249,6 +1259,7 @@ class BleBridgeController extends ChangeNotifier {
             )
           : await frb.bleRunUploadSession(
               req: frb_ble.BleUploadSessionRequest(
+                channelId: _channelId ?? BigInt.zero,
                 jobId: jobId,
                 deviceKey: tag.deviceKey,
                 simulated: simulated,
@@ -1310,7 +1321,6 @@ class BleBridgeController extends ChangeNotifier {
         }
       }
       _lastError = report.error;
-      uploadSucceeded = report.outcome == 'completed';
       debugPrint(
         'BLE upload ${report.outcome} (${tag.deviceKey}): '
         'writes=${report.writes} retx=${report.retransmissions} '
@@ -1328,21 +1338,24 @@ class BleBridgeController extends ChangeNotifier {
       return null;
     } finally {
       // Allow any final Rust disconnect command to enqueue and finish on Android
-      // before re-enabling Send, bounded so a hung GATT callback cannot trap _uploading.
+      // for this device without disturbing concurrent sessions on other tags.
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      if (!uploadSucceeded && lanEndpoint == null) {
-        await retireAll('upload_incomplete', newStatus: null);
-      }
-      await _cmdQueue.timeout(
+      await (_cmdQueuesByDevice[tag.deviceKey] ?? Future<void>.value()).timeout(
         _cmdQueueDrainTimeout,
         onTimeout: () {},
       );
       if (lanEndpoint == null) {
         await _ensureDisconnected(tag.deviceKey);
       }
-      _uploading = false;
-      _activeUploadDeviceKey = null;
-      _activeJobId = null;
+      _uploadingDeviceKeys.remove(tag.deviceKey);
+      if (_activeUploadDeviceKey == tag.deviceKey) {
+        _activeUploadDeviceKey = _uploadingDeviceKeys.isEmpty
+            ? null
+            : _uploadingDeviceKeys.first;
+      }
+      if (_uploadingDeviceKeys.isEmpty) {
+        _activeJobId = null;
+      }
       _safeNotify();
     }
   }
@@ -1372,7 +1385,12 @@ class BleBridgeController extends ChangeNotifier {
       } catch (_) {}
     }
     if (_bound) {
-      frb.bleRetireAll(reason: reason);
+      final ch = _channelId;
+      if (ch != null) {
+        frb.bleRetireChannel(channelId: ch, reason: reason);
+      } else {
+        frb.bleRetireAll(reason: reason);
+      }
     }
     if (!_disposed) {
       if (newStatus != null) {
@@ -1606,7 +1624,12 @@ class BleBridgeController extends ChangeNotifier {
     _cmdSub = null;
     unawaited(_progressSub?.cancel());
     _progressSub = null;
-    unawaited(retireAll('controller_disposed', newStatus: null));
+    final ch = _channelId;
+    if (_bound && ch != null) {
+      frb.bleCloseChannel(channelId: ch);
+    } else {
+      unawaited(retireAll('controller_disposed', newStatus: null));
+    }
     super.dispose();
   }
 }

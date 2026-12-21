@@ -550,6 +550,7 @@ class BleTimeoutBudget {
 }
 
 class BleUploadSessionRequest {
+  final BigInt channelId;
   final BigInt jobId;
   final String deviceKey;
   final bool simulated;
@@ -568,6 +569,7 @@ class BleUploadSessionRequest {
   final String refreshMode;
 
   const BleUploadSessionRequest({
+    required this.channelId,
     required this.jobId,
     required this.deviceKey,
     required this.simulated,
@@ -588,6 +590,7 @@ class BleUploadSessionRequest {
 
   @override
   int get hashCode =>
+      channelId.hashCode ^
       jobId.hashCode ^
       deviceKey.hashCode ^
       simulated.hashCode ^
@@ -610,6 +613,7 @@ class BleUploadSessionRequest {
       identical(this, other) ||
       other is BleUploadSessionRequest &&
           runtimeType == other.runtimeType &&
+          channelId == other.channelId &&
           jobId == other.jobId &&
           deviceKey == other.deviceKey &&
           simulated == other.simulated &&

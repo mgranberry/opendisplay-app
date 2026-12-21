@@ -134,23 +134,21 @@ class MirrorDispatcher {
         ? await getCapturedNotifications()
         : const <CapturedNotification>[];
 
-    for (final entry in byDevice.entries) {
-      final targetKey = entry.key;
-      final rulesForDevice = entry.value;
-      if (shouldContinue != null && !shouldContinue()) break;
-      if (ble.isUploading) break;
+    Future<void> runDevice(String targetKey, List<MirrorRule> rulesForDevice) async {
+      if (shouldContinue != null && !shouldContinue()) return;
+      if (ble.isUploadingDevice(targetKey)) return;
 
       final targetTag = ble.visibleTags
           .where((t) => t.deviceKey == targetKey)
           .firstOrNull;
       if (targetTag == null) {
         skipped += rulesForDevice.length;
-        continue;
+        return;
       }
 
       for (final rule in rulesForDevice) {
         if (shouldContinue != null && !shouldContinue()) break;
-        if (ble.isUploading) break;
+        if (ble.isUploadingDevice(targetKey)) break;
         try {
           // Check latest persisted rule state right before rendering/sending.
           final liveRule = ruleStore.ruleForId(rule.id);
@@ -327,7 +325,7 @@ class MirrorDispatcher {
 
           // Re-verify policy and cancellation immediately before transmission.
           if (shouldContinue != null && !shouldContinue()) break;
-          if (ble.isUploading) break;
+          if (ble.isUploadingDevice(targetKey)) break;
 
           final matchingMode = cfg?.driveModes
               .where((m) => m.supported && m.name == effectiveRefreshMode)
@@ -388,6 +386,18 @@ class MirrorDispatcher {
           break;
         }
       }
+    }
+
+    // Fan out across distinct target devices concurrently (bounded to 3
+    // simultaneous BLE sessions) so reachable tags update in parallel and an
+    // out-of-range tag's 15 s timeout never delays other devices.
+    const maxConcurrentDevices = 3;
+    final entries = byDevice.entries.toList(growable: false);
+    for (var i = 0; i < entries.length; i += maxConcurrentDevices) {
+      final batch = entries.skip(i).take(maxConcurrentDevices);
+      await Future.wait([
+        for (final entry in batch) runDevice(entry.key, entry.value),
+      ]);
     }
 
     return MirrorDispatchReport(

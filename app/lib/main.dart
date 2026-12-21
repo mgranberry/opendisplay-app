@@ -389,7 +389,6 @@ class _StudioShellPageState extends State<StudioShellPage>
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
       _isForeground = true;
-      _ble.rebindChannels();
       unawaited(_checkPendingQuickSend());
       unawaited(_mirrorRules.load());
       unawaited(_notificationMirror.refresh());

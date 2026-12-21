@@ -29,7 +29,7 @@ use crate::api::resolve_render_settings;
 use crate::ble::{
     bridge_hub, build_probed_tag_config, plan_bridge_upload, remap_gray4_pixels,
     resolve_device_palette, resolve_probed_scheme, resolve_upload_scheme_and_mode,
-    BleProbedTagConfig, BleSessionReport, BridgeUploadPlan, BLE_TIMEOUT_BUDGET,
+    BleProbedTagConfig, BleProgressEvent, BleSessionReport, BridgeUploadPlan, BLE_TIMEOUT_BUDGET,
 };
 
 enum Select2<A, B> {
@@ -358,10 +358,20 @@ pub fn lan_run_upload_session(
 ) -> Result<BleSessionReport, String> {
     let started = Instant::now();
     {
-        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.active_job_id = req.job_id;
-        hub.start_instant = Some(started);
-        hub.emit_progress("connecting", 0.05, 0, 0, 0);
+        let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.emit_lan_progress(BleProgressEvent {
+            job_id: req.job_id,
+            stage: "connecting".to_owned(),
+            fraction: 0.05,
+            bytes_sent: 0,
+            bytes_acked: 0,
+            total_bytes: 0,
+            writes: 0,
+            elapsed_ms: 0,
+            panel_width: 0,
+            panel_height: 0,
+            color_scheme_wire: 0xFF,
+        });
     }
 
     let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
@@ -453,16 +463,34 @@ pub fn lan_run_upload_session(
         );
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.known_configs.insert(req.device_key.clone(), probed_cfg);
-        hub.active_panel_width = panel_w;
-        hub.active_panel_height = panel_h;
-        hub.active_color_scheme_wire = scheme as u8;
-        hub.emit_progress("dithering", 0.25, 0, 0, 0);
+        hub.emit_lan_progress(BleProgressEvent {
+            job_id: req.job_id,
+            stage: "dithering".to_owned(),
+            fraction: 0.25,
+            bytes_sent: 0,
+            bytes_acked: 0,
+            total_bytes: 0,
+            writes: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            panel_width: panel_w,
+            panel_height: panel_h,
+            color_scheme_wire: scheme as u8,
+        });
     } else {
-        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.active_panel_width = panel_w;
-        hub.active_panel_height = panel_h;
-        hub.active_color_scheme_wire = scheme as u8;
-        hub.emit_progress("dithering", 0.25, 0, 0, 0);
+        let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.emit_lan_progress(BleProgressEvent {
+            job_id: req.job_id,
+            stage: "dithering".to_owned(),
+            fraction: 0.25,
+            bytes_sent: 0,
+            bytes_acked: 0,
+            total_bytes: 0,
+            writes: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            panel_width: panel_w,
+            panel_height: panel_h,
+            color_scheme_wire: scheme as u8,
+        });
     }
 
     let calibrations = snap_opt
@@ -516,10 +544,20 @@ pub fn lan_run_upload_session(
         .required_len(panel_w, panel_h)
         .map_err(|e| format!("invalid frame dimensions: {e:?}"))? as u64;
     {
-        let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.expected_total_bytes = raw_bytes;
-        hub.reset_wire_payload_for_start();
-        hub.emit_progress("uploading", 0.45, 0, 0, raw_bytes);
+        let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+        hub.emit_lan_progress(BleProgressEvent {
+            job_id: req.job_id,
+            stage: "uploading".to_owned(),
+            fraction: 0.45,
+            bytes_sent: 0,
+            bytes_acked: 0,
+            total_bytes: raw_bytes,
+            writes: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            panel_width: panel_w,
+            panel_height: panel_h,
+            color_scheme_wire: scheme as u8,
+        });
     }
 
     if !config_read_ok {
@@ -635,23 +673,47 @@ pub fn lan_run_upload_session(
     ) {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => {
-            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+            let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
             let stage = if cancel_flag.load(Ordering::SeqCst) {
                 "cancelled"
             } else {
                 "error"
             };
-            hub.emit_terminal_progress(stage, raw_bytes);
+            hub.emit_lan_progress(BleProgressEvent {
+                job_id: req.job_id,
+                stage: stage.to_owned(),
+                fraction: 0.45,
+                bytes_sent: 0,
+                bytes_acked: 0,
+                total_bytes: raw_bytes,
+                writes: 0,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                panel_width: panel_w,
+                panel_height: panel_h,
+                color_scheme_wire: scheme as u8,
+            });
             return Err(format!("LAN upload failed: {e:?}"));
         }
         Err(e) => {
-            let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
+            let hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
             let stage = if e == "cancelled" || cancel_flag.load(Ordering::SeqCst) {
                 "cancelled"
             } else {
                 "error"
             };
-            hub.emit_terminal_progress(stage, raw_bytes);
+            hub.emit_lan_progress(BleProgressEvent {
+                job_id: req.job_id,
+                stage: stage.to_owned(),
+                fraction: 0.45,
+                bytes_sent: 0,
+                bytes_acked: 0,
+                total_bytes: raw_bytes,
+                writes: 0,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                panel_width: panel_w,
+                panel_height: panel_h,
+                color_scheme_wire: scheme as u8,
+            });
             return Err(e);
         }
     };
@@ -659,7 +721,19 @@ pub fn lan_run_upload_session(
     {
         let mut hub = bridge_hub().lock().unwrap_or_else(|e| e.into_inner());
         hub.record_upload_outcome(&req.device_key, &frame, &out);
-        hub.emit_terminal_progress("completed", raw_bytes);
+        hub.emit_lan_progress(BleProgressEvent {
+            job_id: req.job_id,
+            stage: "completed".to_owned(),
+            fraction: 1.0,
+            bytes_sent: raw_bytes,
+            bytes_acked: raw_bytes,
+            total_bytes: raw_bytes,
+            writes: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            panel_width: panel_w,
+            panel_height: panel_h,
+            color_scheme_wire: scheme as u8,
+        });
     }
     let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(BleSessionReport {
@@ -765,13 +839,12 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         let mut hub = crate::ble::BridgeHub::default();
-        hub.progress_sink = Some(Box::new(move |ev| {
+        hub.register_test_progress_sink(7, move |ev| {
             captured.lock().unwrap().push(ev);
-        }));
-        hub.expected_total_bytes = 1_234;
-        hub.reset_wire_payload_for_start();
-        hub.emit_terminal_progress("cancelled", 48_000);
-        hub.emit_terminal_progress("completed", 48_000);
+        });
+        hub.insert_test_session(1, 7, 42, "test-tag", 1_234);
+        hub.emit_session_terminal_progress(1, "cancelled", 48_000);
+        hub.emit_session_terminal_progress(1, "completed", 48_000);
 
         let recorded = events.lock().unwrap();
         assert_eq!(recorded.len(), 2);

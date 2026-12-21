@@ -61,13 +61,23 @@ BleIngestResult bleIngestAdvertisement({required BleAdvInput input}) =>
 List<BleDiscoveredTag> bleListDiscoveredTags() =>
     RustLib.instance.api.crateApiBleListDiscoveredTags();
 
-/// Open the Rust -> Flutter BLE GATT command stream.
-Stream<BleBridgeCommand> bleOpenCommandChannel() =>
-    RustLib.instance.api.crateApiBleOpenCommandChannel();
+/// Allocate a unique per-controller BLE channel ID so foreground and
+/// headless background Flutter engines never overwrite each other's sinks.
+BigInt bleAllocateChannelId() =>
+    RustLib.instance.api.crateApiBleAllocateChannelId();
 
-/// Open the Rust -> Flutter live BLE upload progress stream.
-Stream<BleProgressEvent> bleOpenProgressChannel() =>
-    RustLib.instance.api.crateApiBleOpenProgressChannel();
+/// Open the Rust -> Flutter BLE GATT command stream for `channel_id`.
+Stream<BleBridgeCommand> bleOpenCommandChannel({required BigInt channelId}) =>
+    RustLib.instance.api.crateApiBleOpenCommandChannel(channelId: channelId);
+
+/// Open the Rust -> Flutter live BLE upload progress stream for `channel_id`.
+Stream<BleProgressEvent> bleOpenProgressChannel({required BigInt channelId}) =>
+    RustLib.instance.api.crateApiBleOpenProgressChannel(channelId: channelId);
+
+/// Close and unregister a controller's command/progress sinks and retire any
+/// active BLE connections belonging to `channel_id`.
+void bleCloseChannel({required BigInt channelId}) =>
+    RustLib.instance.api.crateApiBleCloseChannel(channelId: channelId);
 
 /// Notify Rust that the platform BLE link connected for `connection_id`.
 bool bleOnConnected({required BigInt connectionId}) =>
@@ -142,6 +152,13 @@ bool bleOnDisconnected({
 int bleRetireAll({required String reason}) =>
     RustLib.instance.api.crateApiBleRetireAll(reason: reason);
 
+/// Retire active BLE connections belonging to `channel_id` only.
+int bleRetireChannel({required BigInt channelId, required String reason}) =>
+    RustLib.instance.api.crateApiBleRetireChannel(
+      channelId: channelId,
+      reason: reason,
+    );
+
 /// Return the cached probed configuration (including advertised drive modes)
 /// for a BLE device key if already probed or uploaded in this session.
 BleProbedTagConfig? bleGetCachedTagConfig({required String deviceKey}) =>
@@ -150,9 +167,11 @@ BleProbedTagConfig? bleGetCachedTagConfig({required String deviceKey}) =>
 /// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration
 /// metadata in `od-bridge`, and cleanly disconnect without uploading an image.
 Future<BleProbedTagConfig> bleProbeTag({
+  required BigInt channelId,
   required BigInt jobId,
   required String deviceKey,
 }) => RustLib.instance.api.crateApiBleProbeTag(
+  channelId: channelId,
   jobId: jobId,
   deviceKey: deviceKey,
 );
