@@ -12,7 +12,7 @@ use crate::wire::{BufferTooShort, WireReader};
 
 const PIPE_MAX_DATA_PAYLOAD: usize =
     (wire::PIPE_MAX_FRAME as usize) - (wire::PIPE_FRAME_OVERHEAD as usize);
-const DIRECT_MAX_DATA_PAYLOAD: usize = (wire::OD_BLE_MAX_FRAME as usize) - size_of::<u16>();
+const DIRECT_MAX_DATA_PAYLOAD: usize = (wire::OD_LAN_MAX_PAYLOAD as usize) - size_of::<u16>();
 const CONFIG_WRITE_FIRST_HEADER_LEN: usize = size_of::<u16>();
 
 /// Error returned when decoding a host-to-device command frame.
@@ -238,7 +238,7 @@ fn decode_direct_start<'a>(reader: &mut WireReader<'a>) -> Result<Command<'a>, C
     if payload.is_empty() {
         return Ok(Command::DirectWriteStart(DirectStart::Bare));
     }
-    if payload.len() > wire::CONFIG_CHUNK_SIZE as usize {
+    if payload.len() > DIRECT_MAX_DATA_PAYLOAD {
         return Err(CommandDecodeError::InvalidPayload);
     }
     let uncompressed_size = reader.u32_le()?;
@@ -254,7 +254,7 @@ fn decode_direct_start<'a>(reader: &mut WireReader<'a>) -> Result<Command<'a>, C
 fn decode_partial_start<'a>(
     reader: &mut WireReader<'a>,
 ) -> Result<Command<'a>, CommandDecodeError> {
-    if reader.remaining().len() > wire::CONFIG_CHUNK_SIZE as usize {
+    if reader.remaining().len() > DIRECT_MAX_DATA_PAYLOAD {
         return Err(CommandDecodeError::InvalidPayload);
     }
     let flags = reader.u8()?;
@@ -302,7 +302,7 @@ fn decode_partial_start<'a>(
 }
 
 fn decode_drive_start<'a>(reader: &mut WireReader<'a>) -> Result<Command<'a>, CommandDecodeError> {
-    if reader.remaining().len() > wire::CONFIG_CHUNK_SIZE as usize {
+    if reader.remaining().len() > DIRECT_MAX_DATA_PAYLOAD {
         return Err(CommandDecodeError::InvalidPayload);
     }
     let mode = reader.u8()?;

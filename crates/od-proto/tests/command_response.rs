@@ -517,8 +517,14 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
             Err(CommandDecodeError::Truncated)
         );
     }
+    let mut lan_dstart = vec![0x00, 0x70];
+    lan_dstart.extend_from_slice(&[0x01; 4092]); // == OD_LAN_MAX_PAYLOAD - 2
+    assert!(matches!(
+        CommandDecoder::decode(&lan_dstart),
+        Ok(Command::DirectWriteStart(DirectStart::Compressed { .. }))
+    ));
     let mut oversized_dstart = vec![0x00, 0x70];
-    oversized_dstart.extend_from_slice(&[0x01; 201]); // > CONFIG_CHUNK_SIZE (200)
+    oversized_dstart.extend_from_slice(&[0x01; 4093]); // > OD_LAN_MAX_PAYLOAD - 2
     assert_eq!(
         CommandDecoder::decode(&oversized_dstart),
         Err(CommandDecodeError::InvalidPayload)
@@ -559,8 +565,14 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
             Err(CommandDecodeError::Truncated)
         );
     }
+    let mut lan_partial = pinned_partial[..19].to_vec();
+    lan_partial.extend_from_slice(&[0x00; 4075]); // payload = 17 + 4075 = 4092 == OD_LAN_MAX_PAYLOAD - 2
+    assert!(matches!(
+        CommandDecoder::decode(&lan_partial),
+        Ok(Command::PartialWriteStart { .. })
+    ));
     let mut oversized_partial = pinned_partial[..19].to_vec();
-    oversized_partial.extend_from_slice(&[0x00; 184]); // payload = 17 + 184 = 201 > 200
+    oversized_partial.extend_from_slice(&[0x00; 4076]); // payload = 17 + 4076 = 4093 > 4092
     assert_eq!(
         CommandDecoder::decode(&oversized_partial),
         Err(CommandDecodeError::InvalidPayload)
@@ -640,8 +652,14 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
         CommandDecoder::decode(&[0x00, 0x71]),
         Err(CommandDecodeError::InvalidPayload)
     );
+    let mut lan_ddata = vec![0x00, 0x71];
+    lan_ddata.extend_from_slice(&[0xaa; 4092]); // max LAN direct data = 4092 (OD_LAN_MAX_PAYLOAD - 2)
+    assert!(matches!(
+        CommandDecoder::decode(&lan_ddata),
+        Ok(Command::DirectWriteData(d)) if d.len() == 4092
+    ));
     let mut oversized_ddata = vec![0x00, 0x71];
-    oversized_ddata.extend_from_slice(&[0xaa; 255]); // max BLE direct data = 254 (OD_BLE_MAX_FRAME - 2)
+    oversized_ddata.extend_from_slice(&[0xaa; 4093]); // > OD_LAN_MAX_PAYLOAD - 2
     assert_eq!(
         CommandDecoder::decode(&oversized_ddata),
         Err(CommandDecodeError::InvalidPayload)
