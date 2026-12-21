@@ -369,4 +369,90 @@ void main() {
       expect(sendCalls, 1);
     },
   );
+
+  test(
+    'composeLayoutPng alpha-blends transparent top tile without erasing underlying tile',
+    () async {
+      // Bottom tile: solid black 64x64.
+      final recBottom = ui.PictureRecorder();
+      final cBottom = ui.Canvas(recBottom);
+      cBottom.drawRect(
+        const ui.Rect.fromLTWH(0, 0, 64, 64),
+        ui.Paint()..color = const ui.Color(0xFF000000),
+      );
+      final imgBottom = await recBottom.endRecording().toImage(64, 64);
+      final bottomPng = (await imgBottom.toByteData(
+        format: ui.ImageByteFormat.png,
+      ))!.buffer.asUint8List();
+      imgBottom.dispose();
+
+      // Top tile: fully transparent 64x64 with only a small red dot in corner (0..8, 0..8).
+      final recTop = ui.PictureRecorder();
+      final cTop = ui.Canvas(recTop);
+      cTop.drawRect(
+        const ui.Rect.fromLTWH(0, 0, 8, 8),
+        ui.Paint()..color = const ui.Color(0xFFFF0000),
+      );
+      final imgTop = await recTop.endRecording().toImage(64, 64);
+      final topPng = (await imgTop.toByteData(
+        format: ui.ImageByteFormat.png,
+      ))!.buffer.asUint8List();
+      imgTop.dispose();
+
+      final board = WidgetLayoutBoard(
+        id: 'alpha-test',
+        name: 'Alpha Test',
+        items: const [
+          WidgetLayoutItem(
+            id: 'bottom',
+            kind: LayoutItemKind.widget,
+            sourceId: '1',
+            label: 'Bottom',
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+          ),
+          WidgetLayoutItem(
+            id: 'top',
+            kind: LayoutItemKind.widget,
+            sourceId: '2',
+            label: 'Top',
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+          ),
+        ],
+      );
+
+      final composed = await composeLayoutPng(
+        board,
+        width: 64,
+        height: 64,
+        itemPngs: {'bottom': bottomPng, 'top': topPng},
+      );
+      final codec = await ui.instantiateImageCodec(composed);
+      final frame = await codec.getNextFrame();
+      final rgba = (await frame.image.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      ))!.buffer.asUint8List();
+      frame.image.dispose();
+      codec.dispose();
+
+      // Pixel (4, 4) should be red from top tile.
+      final redIdx = (4 * 64 + 4) * 4;
+      expect(rgba[redIdx], 255);
+      expect(rgba[redIdx + 1], 0);
+      expect(rgba[redIdx + 2], 0);
+      expect(rgba[redIdx + 3], 255);
+
+      // Pixel (32, 32) is transparent in top tile -> MUST show black from bottom tile, NOT white!
+      final midIdx = (32 * 64 + 32) * 4;
+      expect(rgba[midIdx], 0);
+      expect(rgba[midIdx + 1], 0);
+      expect(rgba[midIdx + 2], 0);
+      expect(rgba[midIdx + 3], 255);
+    },
+  );
 }

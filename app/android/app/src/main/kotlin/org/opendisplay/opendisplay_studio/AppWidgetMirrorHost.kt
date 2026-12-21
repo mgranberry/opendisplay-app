@@ -261,10 +261,63 @@ class AppWidgetMirrorHost(context: Context) {
 
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        canvas.drawColor(Color.WHITE)
         canvas.scale(widthPx.toFloat() / measureW.toFloat(), heightPx.toFloat() / measureH.toFloat())
         hostView.draw(canvas)
+        normalizeLightInkOnTransparent(bitmap)
         return bitmap
+    }
+
+    /**
+     * Preserves true alpha transparency for widgets (rounded corners, transparent
+     * clocks/overlays) while preventing white-text-on-transparent home-screen
+     * widgets from becoming invisible on a white e-paper canvas.
+     *
+     * When a widget has a mostly transparent background (`>= 25%` transparent)
+     * and its visible foreground is overwhelmingly near-white (`avgLuma >= 210`,
+     * `< 8%` dark pixels), invert foreground RGB while keeping alpha intact so
+     * white-on-transparent ink renders as crisp dark ink on paper.
+     */
+    internal fun normalizeLightInkOnTransparent(bitmap: Bitmap) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val total = w * h
+        if (total <= 0) return
+        val pixels = IntArray(total)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var transparentCount = 0
+        var visibleCount = 0
+        var darkCount = 0
+        var lumaSum = 0L
+        for (px in pixels) {
+            val a = (px ushr 24) and 0xFF
+            if (a < 16) {
+                transparentCount++
+            } else if (a >= 64) {
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val luma = (299 * r + 587 * g + 114 * b) / 1000
+                lumaSum += luma
+                visibleCount++
+                if (luma < 128) darkCount++
+            }
+        }
+        if (visibleCount == 0) return
+        if (transparentCount * 4 < total) return // Opaque/card widget: leave untouched.
+        val avgLuma = lumaSum / visibleCount
+        if (avgLuma < 210 || darkCount * 100 >= visibleCount * 8) return
+
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val a = (px ushr 24) and 0xFF
+            if (a == 0) continue
+            val r = 255 - ((px ushr 16) and 0xFF)
+            val g = 255 - ((px ushr 8) and 0xFF)
+            val b = 255 - (px and 0xFF)
+            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
 
     /** Compresses [bitmap] to PNG bytes and recycles [bitmap]. Safe off the main thread. */

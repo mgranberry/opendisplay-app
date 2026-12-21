@@ -653,7 +653,6 @@ Future<Uint8List> composeLayoutPng(
         rect.width.toDouble(),
         rect.height.toDouble(),
       );
-      canvas.drawRect(dst, ui.Paint()..color = const ui.Color(0xFFFFFFFF));
 
       final srcW = img.width.toDouble();
       final srcH = img.height.toDouble();

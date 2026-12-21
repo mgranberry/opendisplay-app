@@ -353,12 +353,14 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 130),
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: preview != null ? Colors.transparent : Colors.white,
                     borderRadius: BorderRadius.circular(isSelected ? 8 : 4),
                     border: Border.all(
                       color: isSelected
                           ? StudioColors.terracotta
-                          : const Color(0x44000000),
+                          : (preview != null
+                                ? const Color(0x22000000)
+                                : const Color(0x44000000)),
                       width: isSelected ? 2.5 : 1,
                     ),
                     boxShadow: isActive
