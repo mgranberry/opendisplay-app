@@ -31,6 +31,20 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
     }
 }
 
+/// Returns the 14-byte Manufacturer Specific Data (MSD) telemetry payload for
+/// SECTION 9 `msd=` DNS-SD/SRP TXT records (28 lowercase hex digits).
+#[cfg(all(feature = "ble", feature = "thread"))]
+pub fn current_msd_bytes() -> Option<[u8; 14]> {
+    Some(od_device_ble::build_msd_payload_from(current_msd_telemetry(
+        false,
+    )))
+}
+
+#[cfg(all(feature = "thread", not(feature = "ble")))]
+pub fn current_msd_bytes() -> Option<[u8; 14]> {
+    None
+}
+
 const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     width: PANEL.width,
     height: PANEL.height,

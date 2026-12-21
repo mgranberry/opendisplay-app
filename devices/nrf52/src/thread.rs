@@ -84,6 +84,9 @@ const FRAME_RX_BUF_LEN: usize = wire::OD_LAN_MAX_PAYLOAD as usize;
 const CHUNK_BUF_LEN: usize = 256;
 const RAM_SETTINGS_LEN: usize = 512;
 const UDP_PEER_TIMEOUT_MS: u64 = 15_000;
+/// Periodic SRP TXT refresh cadence (4 min) so Home Assistant's 10-minute
+/// `MDNS_FRESHNESS_WINDOW` stays fresh and receives updated `msd=` telemetry.
+const SRP_REFRESH_SECS: u64 = 240;
 
 /// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
 const THREAD_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
@@ -228,7 +231,7 @@ pub async fn run_thread_server<
     let shared_settings = SharedRamSettings::<NoopRawMutex, _>::new(ram_settings);
     let mut settings_ref = &shared_settings;
     let mut ot_resources = OtResources::new();
-    let mut srp_resources = OtSrpResources::<2, 512>::new();
+    let mut srp_resources = OtSrpResources::<2, 640>::new();
     let mut enet_state = EnetDriverState::<ENET_MTU, ENET_RX_BUFS, ENET_TX_BUFS>::new();
 
     let ot = match OpenThread::new_with_srp(
@@ -291,33 +294,72 @@ pub async fn run_thread_server<
     let _ = write!(w_str, "{}", cfg.display.width);
     let _ = write!(h_str, "{}", cfg.display.height);
     let _ = write!(cs_str, "{}", cfg.display.color_scheme);
-    let txt_entries = [
-        ("mac", mac_str.as_bytes()),
-        ("tls", b"0"),
-        ("fw", b"3.0"),
-        ("pv", b"3.0"),
-        ("id", inst_str.as_bytes()),
-        ("w", w_str.as_bytes()),
-        ("h", h_str.as_bytes()),
-        ("cs", cs_str.as_bytes()),
-        ("pipe", b"1"),
-    ];
-    for svc_name in ["_opendisplay._tcp", "_opendisplay._udp"] {
-        let service = SrpService {
-            name: svc_name,
-            instance_name: inst_str.as_str(),
-            subtype_labels: core::iter::empty(),
-            txt_entries: txt_entries.into_iter(),
-            port: OPENDISPLAY_TCP_PORT,
-            priority: 0,
-            weight: 0,
-            lease_secs: 0,
-            key_lease_secs: 0,
-        };
-        if let Err(err) = ot.srp_add_service(&service) {
-            defmt::warn!("thread: srp_add_service {} failed: {:?}", svc_name, err);
+
+    let register_srp = |refresh: bool| {
+        if refresh {
+            let _ = ot.srp_remove_all(true);
         }
-    }
+        let mut msd_hex = heapless::String::<28>::new();
+        if let Some(msd) = crate::app::current_msd_bytes() {
+            for b in msd {
+                let _ = write!(msd_hex, "{:02x}", b);
+            }
+        }
+        let txt_with_msd = [
+            ("mac", mac_str.as_bytes()),
+            ("tls", b"0"),
+            ("fw", b"3.0"),
+            ("pv", b"3.0"),
+            ("msd", msd_hex.as_bytes()),
+            ("id", inst_str.as_bytes()),
+            ("w", w_str.as_bytes()),
+            ("h", h_str.as_bytes()),
+            ("cs", cs_str.as_bytes()),
+            ("pipe", b"1"),
+        ];
+        let txt_no_msd = [
+            ("mac", mac_str.as_bytes()),
+            ("tls", b"0"),
+            ("fw", b"3.0"),
+            ("pv", b"3.0"),
+            ("id", inst_str.as_bytes()),
+            ("w", w_str.as_bytes()),
+            ("h", h_str.as_bytes()),
+            ("cs", cs_str.as_bytes()),
+            ("pipe", b"1"),
+        ];
+        for svc_name in ["_opendisplay._tcp", "_opendisplay._udp"] {
+            let res = if !msd_hex.is_empty() {
+                ot.srp_add_service(&SrpService {
+                    name: svc_name,
+                    instance_name: inst_str.as_str(),
+                    subtype_labels: core::iter::empty(),
+                    txt_entries: txt_with_msd.into_iter(),
+                    port: OPENDISPLAY_TCP_PORT,
+                    priority: 0,
+                    weight: 0,
+                    lease_secs: 0,
+                    key_lease_secs: 0,
+                })
+            } else {
+                ot.srp_add_service(&SrpService {
+                    name: svc_name,
+                    instance_name: inst_str.as_str(),
+                    subtype_labels: core::iter::empty(),
+                    txt_entries: txt_no_msd.into_iter(),
+                    port: OPENDISPLAY_TCP_PORT,
+                    priority: 0,
+                    weight: 0,
+                    lease_secs: 0,
+                    key_lease_secs: 0,
+                })
+            };
+            if let Err(err) = res {
+                defmt::warn!("thread: srp_add_service {} failed: {:?}", svc_name, err);
+            }
+        }
+    };
+    register_srp(false);
 
     let (state_runner, mut enet_runner, enet_driver) =
         openthread::enet::new(ot.clone(), &mut enet_state);
@@ -411,7 +453,13 @@ pub async fn run_thread_server<
                 last_role = Some(role);
                 crate::usb_println!("thread: role={:?}", role);
             }
-            ot.wait_changed().await;
+            if matches!(
+                select(ot.wait_changed(), Timer::after_secs(SRP_REFRESH_SECS)).await,
+                Either::Second(())
+            ) && last_addr.is_some()
+            {
+                register_srp(true);
+            }
         }
     };
 
