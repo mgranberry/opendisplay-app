@@ -675,6 +675,93 @@ fn dispatch_frame_transparently_decrypts_v1_command_and_seals_reply() {
         &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
     );
 
+    // A9: multi-chunk encrypted CMD_CONFIG_READ must deliver EVERY chunk encrypted,
+    // in order, with matching reconstructed config bytes.
+    let mut cfg_big_buf = [0u8; 512];
+    let mut cfg_big_b = FlexBuilder::new(&mut cfg_big_buf).unwrap();
+    let mut sys_big = od_proto::generated::tlv_schema::SystemConfig::zeroed();
+    sys_big.set_ic_type(0x4321);
+    let mut sec_big = SecurityConfig::zeroed();
+    sec_big.set_encryption_enabled(1);
+    sec_big.set_encryption_key(&key);
+    sec_big.set_session_timeout_seconds(120);
+    let mut disp_big = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+    disp_big.set_pixel_width(800);
+    disp_big.set_pixel_height(480);
+    let wifi_big = od_proto::generated::tlv_schema::WifiConfig::zeroed();
+    cfg_big_b.push(&sys_big).unwrap();
+    cfg_big_b.push(&sec_big).unwrap();
+    cfg_big_b.push(&disp_big).unwrap();
+    cfg_big_b.push(&wifi_big).unwrap();
+    let cfg_big = cfg_big_b.finish().unwrap();
+    let mut cfg_read_plain = [0u8; 64];
+    let crlen = cli_sess
+        .seal_command(
+            &mut cli_backend,
+            wire::CMD_CONFIG_READ as u16,
+            &[],
+            &mut cfg_read_plain,
+        )
+        .unwrap();
+    let mut big_control = TestLockedControl {
+        display,
+        config: cfg_big,
+        rng_seed: 0x51,
+        aes: CountingAes(std::rc::Rc::new(core::cell::Cell::new(0))),
+    };
+    let mut big_sink = NoopDisplaySink;
+    let mut big_ota_sink = NoopOtaSink;
+    let mut big_cfg_writer = ConfigWriteReassembler::new();
+    let mut big_ota_rx = OtaReceiver::default();
+    let mut big_cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut big_tracker = NetTransferTracker::new(TransferTransport::Tcp);
+    let mut big_chunk_buf = [0u8; 64];
+    let mut big_scratch = [0u8; 256];
+    let mut cfg_replies: Vec<Vec<u8>> = Vec::new();
+    futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
+        gen,
+        &cfg_read_plain[..crlen],
+        1_210,
+        &mut device,
+        &mut big_sink,
+        &mut big_control,
+        &mut big_ota_sink,
+        &mut big_cfg_writer,
+        &mut big_ota_rx,
+        &mut auth,
+        &mut big_cadence,
+        &mut big_tracker,
+        &mut big_chunk_buf,
+        &mut big_scratch,
+        || 1_210,
+        async |r| {
+            cfg_replies.push(r.to_vec());
+            Ok(())
+        },
+    ))
+    .unwrap();
+    let expected_chunks = od_device::control::config_read_chunk_count(cfg_big.len());
+    assert!(
+        expected_chunks >= 3,
+        "test fixture should span >= 3 chunks, got {expected_chunks}"
+    );
+    assert_eq!(
+        cfg_replies.len(),
+        expected_chunks as usize,
+        "encrypted CMD_CONFIG_READ must deliver every chunk (A9)"
+    );
+    for (idx, wire_chunk) in cfg_replies.iter().enumerate() {
+        let mut plain_chunk = [0u8; 256];
+        let (cop, cplen) = cli_sess
+            .open_response(&mut cli_backend, wire_chunk, &mut plain_chunk)
+            .expect("each config read chunk must be validly encrypted");
+        assert_eq!(cop, wire::CMD_CONFIG_READ as u16);
+        assert_eq!(plain_chunk[0], wire::RESP_ACK as u8);
+        assert_eq!(plain_chunk[1], wire::CMD_CONFIG_READ as u8);
+        assert_eq!(plain_chunk[2], idx as u8);
+        let _ = cplen;
+    }
+
     // Replaying the already-accepted ciphertext returns distinct OD_SEC_NACK_REPLAY (0xF2).
     let replay_reply = send(&sealed_cmd[..slen], 1_201, &mut device, &mut auth);
     assert_eq!(

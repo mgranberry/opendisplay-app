@@ -1945,6 +1945,73 @@ where
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
+                        // Stream encrypted multi-chunk CMD_CONFIG_READ replies chunk-by-chunk
+                        // before clearing the reboot flag (A9).
+                        if let Some(op) = encrypted_opcode {
+                            if bytes.len() == 2 && u32::from(bytes[1]) == wire::CMD_CONFIG_READ {
+                                let chunks = od_device::control::config_read_chunk_count(
+                                    persistence.current_config().len(),
+                                );
+                                let mut all_sent = true;
+                                let mut sealed_buf = [0u8; 288];
+                                for idx in 0..chunks {
+                                    let sealed_len = {
+                                        let blob = persistence.current_config();
+                                        let mut cbuf =
+                                            [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
+                                        let plain = match od_device::control::encode_config_chunk(
+                                            blob, idx, &mut cbuf,
+                                        ) {
+                                            Ok(n) => &cbuf[..n],
+                                            Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
+                                        };
+                                        od_device::sec2_dispatch::seal_v1_reply_session(
+                                            &mut auth,
+                                            persistence.aes_engine(),
+                                            op,
+                                            plain,
+                                            Instant::now().as_millis(),
+                                            &mut sealed_buf,
+                                        )
+                                    };
+                                    let Some(n) = sealed_len else {
+                                        all_sent = false;
+                                        break;
+                                    };
+                                    if !notify_or_teardown(
+                                        command,
+                                        connection,
+                                        &sealed_buf[..n],
+                                        deadline,
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                    )
+                                    .await
+                                    {
+                                        all_sent = false;
+                                        break;
+                                    }
+                                }
+                                if !all_sent {
+                                    ota_rx.abort_if_active(ota_sink).await;
+                                    teardown_session(
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                        connection,
+                                        true,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                persistence.clear_reboot_flag();
+                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                continue;
+                            }
+                        }
                         if od_ota::wire::is_ota_command_frame(bytes) {
                             let mut ota_reply = [0u8; 32];
                             // Publish transfer activity before awaiting flash/OTA setup so
@@ -1970,10 +2037,38 @@ where
                             match action {
                                 OtaAction::None => {}
                                 OtaAction::Reply(n) => {
+                                    let mut sealed_ota = [0u8; 288];
+                                    let tx_slice: &[u8] = if let Some(op) = encrypted_opcode {
+                                        let Some(sn) =
+                                            od_device::sec2_dispatch::seal_v1_reply_session(
+                                                &mut auth,
+                                                persistence.aes_engine(),
+                                                op,
+                                                &ota_reply[..n],
+                                                Instant::now().as_millis(),
+                                                &mut sealed_ota,
+                                            )
+                                        else {
+                                            ota_rx.abort_if_active(ota_sink).await;
+                                            teardown_session(
+                                                &mut client,
+                                                sink,
+                                                persistence,
+                                                &mut timings,
+                                                connection,
+                                                true,
+                                            )
+                                            .await;
+                                            break;
+                                        };
+                                        &sealed_ota[..sn]
+                                    } else {
+                                        &ota_reply[..n]
+                                    };
                                     if !notify_or_teardown(
                                         command,
                                         connection,
-                                        &ota_reply[..n],
+                                        tx_slice,
                                         deadline,
                                         &mut client,
                                         sink,
@@ -1986,11 +2081,28 @@ where
                                     }
                                 }
                                 OtaAction::RebootAfterReply(n) => {
-                                    let _ = select(
-                                        command.notify_raw(connection, &ota_reply[..n], false),
-                                        Timer::at(deadline),
-                                    )
-                                    .await;
+                                    let mut sealed_ota = [0u8; 288];
+                                    let tx_slice: Option<&[u8]> = if let Some(op) = encrypted_opcode
+                                    {
+                                        od_device::sec2_dispatch::seal_v1_reply_session(
+                                            &mut auth,
+                                            persistence.aes_engine(),
+                                            op,
+                                            &ota_reply[..n],
+                                            Instant::now().as_millis(),
+                                            &mut sealed_ota,
+                                        )
+                                        .map(|sn| &sealed_ota[..sn])
+                                    } else {
+                                        Some(&ota_reply[..n])
+                                    };
+                                    if let Some(slice) = tx_slice {
+                                        let _ = select(
+                                            command.notify_raw(connection, slice, false),
+                                            Timer::at(deadline),
+                                        )
+                                        .await;
+                                    }
                                     Timer::after(REBOOT_FLUSH_DELAY).await;
                                     persistence.reboot();
                                 }
@@ -2027,10 +2139,36 @@ where
                             ];
                             let payload =
                                 len.and_then(|n| reply[..limit].get(..n)).unwrap_or(&nack);
+                            let mut sealed_trace = [0u8; 288];
+                            let tx_slice: &[u8] = if let Some(op) = encrypted_opcode {
+                                let Some(sn) = od_device::sec2_dispatch::seal_v1_reply_session(
+                                    &mut auth,
+                                    persistence.aes_engine(),
+                                    op,
+                                    payload,
+                                    Instant::now().as_millis(),
+                                    &mut sealed_trace,
+                                ) else {
+                                    ota_rx.abort_if_active(ota_sink).await;
+                                    teardown_session(
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                        connection,
+                                        true,
+                                    )
+                                    .await;
+                                    break;
+                                };
+                                &sealed_trace[..sn]
+                            } else {
+                                payload
+                            };
                             if !notify_or_teardown(
                                 command,
                                 connection,
-                                payload,
+                                tx_slice,
                                 deadline,
                                 &mut client,
                                 sink,
@@ -2119,7 +2257,11 @@ where
                             &mut config_writer,
                             session_scratch,
                             async |reply| {
-                                if encrypted_opcode.is_some() && reply.len() <= ctrl_plain.len() {
+                                if encrypted_opcode.is_some() {
+                                    if reply.len() > ctrl_plain.len() {
+                                        // Never fall back to unprotected plaintext on overflow (A8).
+                                        return Err(());
+                                    }
                                     ctrl_plain[..reply.len()].copy_from_slice(reply);
                                     ctrl_plain_len = Some(reply.len());
                                     return Ok(());

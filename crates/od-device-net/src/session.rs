@@ -5,8 +5,8 @@
 
 use embedded_io_async::{Read, Write};
 use od_device::control::{
-    dispatch_control_frame, ControlDispatchOutcome, DeviceControl, TransferTimings,
-    TransferTransport,
+    config_read_chunk_count, dispatch_control_frame, encode_config_chunk, ControlDispatchOutcome,
+    DeviceControl, TransferTimings, TransferTransport, MAX_CONFIG_CHUNK_FRAME_LEN,
 };
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
 use od_device::sec2_dispatch::{
@@ -306,14 +306,51 @@ where
                              deferred_len: &mut Option<usize>,
                              deferred_plain: &mut [u8; 256],
                              send_reply: &mut SendFn|
-           -> Result<(), StreamFrameError<IoErr>> {
-        if encrypted_opcode.is_some() && reply.len() <= deferred_plain.len() {
+           -> Result<(), TcpSessionError<IoErr, D::Error>> {
+        if encrypted_opcode.is_some() {
+            if reply.len() > deferred_plain.len() {
+                // Never fall back to unprotected plaintext on overflow (A8).
+                return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
+            }
             deferred_plain[..reply.len()].copy_from_slice(reply);
             *deferred_len = Some(reply.len());
             return Ok(());
         }
-        send_reply(reply).await
+        send_reply(reply).await.map_err(TcpSessionError::Frame)
     };
+
+    // Stream encrypted multi-chunk CMD_CONFIG_READ replies chunk-by-chunk before
+    // clearing the reboot flag (A9), using immutable borrows of
+    // `control.current_config()` and `control.aes_engine()`.
+    if let Some(op) = encrypted_opcode {
+        if frame.len() == 2 && frame[0] == 0 && u32::from(frame[1]) == wire::CMD_CONFIG_READ {
+            let blob = control.current_config();
+            let chunks = config_read_chunk_count(blob.len());
+            for idx in 0..chunks {
+                let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
+                let plain = match encode_config_chunk(blob, idx, &mut cbuf) {
+                    Ok(n) => &cbuf[..n],
+                    Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+                };
+                let Some(n) = seal_v1_reply_session(
+                    auth,
+                    control.aes_engine(),
+                    op,
+                    plain,
+                    t_rx,
+                    &mut sealed_reply,
+                ) else {
+                    return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
+                };
+                send_reply(&sealed_reply[..n])
+                    .await
+                    .map_err(TcpSessionError::Frame)?;
+            }
+            control.clear_reboot_flag();
+            cadence.on_activity(t_rx, false);
+            return Ok(FrameOutcome::Continue);
+        }
+    }
 
     let mut ota_reply = [0u8; 32];
     if let Some(action) = od_device::ota::dispatch_ota_frame(
@@ -338,8 +375,7 @@ where
                     &mut deferred_plain,
                     &mut send_reply,
                 )
-                .await
-                .map_err(TcpSessionError::Frame)?;
+                .await?;
                 flush_deferred(
                     auth,
                     control,
@@ -436,7 +472,6 @@ where
                     &mut send_reply,
                 )
                 .await
-                .map_err(TcpSessionError::Frame)
             },
         )
         .await?
@@ -469,8 +504,7 @@ where
             &mut deferred_plain,
             &mut send_reply,
         )
-        .await
-        .map_err(TcpSessionError::Frame)?;
+        .await?;
         flush_deferred(
             auth,
             control,
@@ -512,8 +546,7 @@ where
                 &mut deferred_plain,
                 &mut send_reply,
             )
-            .await
-            .map_err(TcpSessionError::Frame)?;
+            .await?;
             flush_deferred(
                 auth,
                 control,
@@ -557,8 +590,7 @@ where
             &mut deferred_plain,
             &mut send_reply,
         )
-        .await
-        .map_err(TcpSessionError::Frame)?;
+        .await?;
         flush_deferred(
             auth,
             control,
@@ -584,8 +616,7 @@ where
                 &mut deferred_plain,
                 &mut send_reply,
             )
-            .await
-            .map_err(TcpSessionError::Frame)?;
+            .await?;
             flush_deferred(
                 auth,
                 control,
