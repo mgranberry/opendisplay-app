@@ -329,7 +329,7 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
                         device_cache()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .invalidate_baseline(&input.device_key);
+                            .invalidate_for_reboot(&input.device_key);
                     }
                 }
             }
@@ -463,6 +463,20 @@ impl DeviceCache {
 
     pub(crate) fn invalidate_baseline(&mut self, device_key: &str) {
         self.known_baselines.remove(device_key);
+    }
+
+    /// Invalidates both partial baseline and cached display config/snapshot when
+    /// a tag advertises `reboot_flag` (a reboot may reflect changed Flex display
+    /// parameters such as gray4 <-> mono, `OD-154`).
+    pub(crate) fn invalidate_for_reboot(&mut self, device_key: &str) {
+        self.known_baselines.remove(device_key);
+        let removed_snap = self.known_snapshots.remove(device_key).is_some();
+        self.known_panels.remove(device_key);
+        self.known_configs.remove(device_key);
+        self.known_palettes.retain(|(k, _, _), _| k != device_key);
+        if removed_snap {
+            self.persist_snapshots_best_effort();
+        }
     }
 
     pub(crate) fn record_upload_outcome(
@@ -3364,7 +3378,29 @@ mod tests {
             cache
                 .known_baselines
                 .insert(key.clone(), (0xDEAD_BEEF, frame.clone()));
+            cache
+                .known_panels
+                .insert(key.clone(), (8, 8, ColorScheme::Gray4Bpp2));
+            cache.known_snapshots.insert(
+                key.clone(),
+                od_host::coordinator::types::CachedTagSnapshot {
+                    display_name: None,
+                    panel_width: 8,
+                    panel_height: 8,
+                    supports_pipe: true,
+                    supports_compression: true,
+                    supports_partial: false,
+                    is_1bpp: false,
+                    drive_caps: None,
+                    drive_modes: Vec::new(),
+                    calibrations: Vec::new(),
+                    gray4_code_map: None,
+                    config_metadata: None,
+                }
+                .into_device_snapshot(DeviceId(0)),
+            );
             assert!(cache.lookup_partial_baseline(&key, &frame).is_some());
+            assert!(cache.known_snapshots.contains_key(&key));
         }
 
         let scan_gen = ble_scan_start();
@@ -3396,6 +3432,14 @@ mod tests {
         assert!(
             cache.lookup_partial_baseline(&key, &frame).is_none(),
             "reboot_flag advertisement must invalidate cached partial baseline"
+        );
+        assert!(
+            !cache.known_snapshots.contains_key(&key),
+            "reboot_flag advertisement must invalidate cached DeviceSnapshot so ReadConfig re-runs"
+        );
+        assert!(
+            !cache.known_panels.contains_key(&key),
+            "reboot_flag advertisement must invalidate cached panel dimensions/scheme"
         );
     }
 
