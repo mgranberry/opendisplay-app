@@ -78,6 +78,9 @@ class NotificationMirrorService : NotificationListenerService() {
         private var connectedAtMs: Long = 0L
 
         @Volatile
+        private var snapshotReady: Boolean = false
+
+        @Volatile
         private var activeInstance: NotificationMirrorService? = null
 
         private val lock = Any()
@@ -102,11 +105,31 @@ class NotificationMirrorService : NotificationListenerService() {
             }
         }
 
+        fun isSnapshotReady(): Boolean = snapshotReady
+
         fun getCaptured(): List<Map<String, Any?>> {
             activeInstance?.recaptureMissingRemoteViewsFromActive()
             return synchronized(lock) {
                 captured.toList()
             }
+        }
+
+        /**
+         * Returns the live captured notification list when the listener is
+         * connected and has completed initial enumeration, or `null` when
+         * unavailable (`M5`), so dispatchers never mistake a disconnected
+         * listener for a confirmed empty notification tray.
+         */
+        fun getCapturedOrNull(): List<Map<String, Any?>>? {
+            if (!snapshotReady) return null
+            activeInstance?.recaptureMissingRemoteViewsFromActive()
+            return synchronized(lock) {
+                if (!snapshotReady) null else captured.toList()
+            }
+        }
+
+        internal fun setSnapshotReadyForTests(ready: Boolean) {
+            snapshotReady = ready
         }
 
         fun getAssets(key: String): Map<String, ByteArray?>? {
@@ -359,14 +382,21 @@ class NotificationMirrorService : NotificationListenerService() {
         activeInstance = this
         connectedAtMs = System.currentTimeMillis()
         try {
-            val active = activeNotifications ?: return
+            val active = activeNotifications ?: run {
+                snapshotReady = false
+                clearCaptured()
+                return
+            }
             val encoded = active
                 .mapNotNull { sbn -> encodeNotification(sbn) }
                 .sortedByDescending { (it.first["postTimeMs"] as? Long) ?: 0L }
                 .take(MAX_CAPTURED)
             replaceAll(encoded)
+            snapshotReady = true
         } catch (_: SecurityException) {
             // Permission revoked concurrently.
+            snapshotReady = false
+            clearCaptured()
         }
         val appCtx = applicationContext
         inboxExecutor.execute {
@@ -376,6 +406,7 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        snapshotReady = false
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -385,6 +416,7 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        snapshotReady = false
         if (activeInstance === this) {
             activeInstance = null
         }

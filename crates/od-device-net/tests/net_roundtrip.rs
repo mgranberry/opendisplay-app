@@ -644,3 +644,167 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
     assert_eq!(reply[0], wire::RESP_ACK as u8);
     assert_eq!(ctl.commits, 1);
 }
+
+#[test]
+fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
+    use od_device::ota::{OtaReceiver, OtaSink};
+    use od_device::storage::ConfigWriteReassembler;
+    use od_device_net::session::{dispatch_frame, FrameOutcome};
+    use od_ota::sha256::Sha256;
+    use od_ota::wire::{OtaErrorCode, OtaTarget, CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START};
+
+    struct FakeOtaSink {
+        finished: bool,
+        aborted: bool,
+    }
+    impl OtaSink for FakeOtaSink {
+        fn target(&self) -> Option<OtaTarget> {
+            Some(OtaTarget::Nrf52840)
+        }
+        fn slot_size(&self) -> u32 {
+            4096
+        }
+        async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
+            Ok(())
+        }
+        async fn write_chunk(
+            &mut self,
+            _offset: u32,
+            _data: &[u8],
+            _stage: &mut [u8],
+        ) -> Result<(), OtaErrorCode> {
+            Ok(())
+        }
+        async fn finish(&mut self, _stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+            self.finished = true;
+            Ok(())
+        }
+        async fn abort(&mut self) {
+            self.aborted = true;
+        }
+    }
+
+    struct AllowWriteControl {
+        display: DisplayConfiguration,
+    }
+    impl DeviceControl for AllowWriteControl {
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 0x0013,
+                board: Some("test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &[]
+        }
+        async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+            Ok(())
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!()
+        }
+    }
+
+    let payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
+    let mut sha = Sha256::new();
+    sha.update(&payload);
+    let digest = sha.finalize();
+
+    let mut start_frame = Vec::with_capacity(40);
+    start_frame.extend_from_slice(&CMD_OTA_START.to_be_bytes());
+    start_frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    start_frame.extend_from_slice(&digest);
+    start_frame.push(0); // raw (uncompressed)
+    start_frame.push(OtaTarget::Nrf52840 as u8);
+
+    let mut data_frame = Vec::with_capacity(3 + payload.len());
+    data_frame.extend_from_slice(&CMD_OTA_DATA.to_be_bytes());
+    data_frame.push(0); // seq 0
+    data_frame.extend_from_slice(&payload);
+
+    let finish_frame = CMD_OTA_FINISH.to_be_bytes();
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 8,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let mut d = SharedDevice::<64>::new(display).unwrap();
+    let gen = d.connect().unwrap();
+    let mut sink = NoopDisplaySink;
+    let mut ctl = AllowWriteControl { display };
+    let mut ota_sink = FakeOtaSink {
+        finished: false,
+        aborted: false,
+    };
+    let mut config_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = OtaReceiver::default();
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut chunk_buf = [0u8; 64];
+    let mut scratch = [0u8; 256];
+
+    // START succeeds
+    let out = futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
+        gen,
+        &start_frame,
+        1_000,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut config_writer,
+        &mut ota_rx,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_000,
+        async |_| Ok(()),
+    ))
+    .unwrap();
+    assert_eq!(out, FrameOutcome::Continue);
+
+    // DATA succeeds
+    let out = futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
+        gen,
+        &data_frame,
+        1_010,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut config_writer,
+        &mut ota_rx,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_010,
+        async |_| Ok(()),
+    ))
+    .unwrap();
+    assert_eq!(out, FrameOutcome::Continue);
+
+    // FINISH succeeds inside sink.finish(), but sending the final IP reply FAILS with Io(()).
+    let out = futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
+        gen,
+        &finish_frame,
+        1_020,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut config_writer,
+        &mut ota_rx,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_020,
+        async |_| Err(od_device_net::framing::StreamFrameError::Io(())),
+    ))
+    .unwrap();
+    assert!(ota_sink.finished);
+    assert!(!ota_sink.aborted);
+    assert_eq!(out, FrameOutcome::Reboot);
+}

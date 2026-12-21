@@ -349,19 +349,49 @@ class NotificationMirrorInboxPolicyTest {
     }
 
     @Test
-    fun m4_foregroundWorkBridge_coalescesWhileDetachedAndDeliversOnceAttached() {
-        ForegroundWorkBridge.clearForTests()
-        var delivered = 0
-        assertFalse(ForegroundWorkBridge.notifyForTests { it.run() })
+    fun m4_foregroundWorkBridge_coalescesWhileDetachedAndDeliversOnceAcrossListenerReplacement() {
+        ForegroundWorkBridge.resetForTests()
+        val queue = ArrayDeque<Runnable>()
+        ForegroundWorkBridge.setPosterForTests { queue.addLast(it) }
 
-        // Attach via direct dispatch check (simulates MainActivity EventChannel listener).
-        val listener: () -> Unit = { delivered++ }
-        // Manually trigger a second signal while listener is attached.
-        ForegroundWorkBridge.detach(listener)
-        ForegroundWorkBridge.clearForTests()
-        val dispatched = mutableListOf<Runnable>()
-        assertFalse(ForegroundWorkBridge.notifyForTests { dispatched.add(it) })
-        assertEquals(0, delivered)
-        assertEquals(0, dispatched.size)
+        // 1. Two signals while detached coalesce into a single delivery on attach.
+        ForegroundWorkBridge.notifyWorkAvailable()
+        ForegroundWorkBridge.notifyWorkAvailable()
+        assertTrue(queue.isEmpty())
+
+        var callsA = 0
+        var callsB = 0
+        val listenerA: () -> Unit = { callsA++ }
+        val listenerB: () -> Unit = { callsB++ }
+
+        ForegroundWorkBridge.attach(listenerA)
+        assertEquals(1, queue.size)
+        queue.removeFirst().run()
+        assertEquals(1, callsA)
+        assertEquals(0, callsB)
+
+        // 2. Enqueue for A, detach A before runnable executes, attach B, then drain:
+        //    A MUST get 0 calls and B MUST receive the preserved hint exactly once.
+        ForegroundWorkBridge.notifyWorkAvailable()
+        assertEquals(1, queue.size)
+        ForegroundWorkBridge.detach(listenerA)
+        ForegroundWorkBridge.attach(listenerB)
+        while (queue.isNotEmpty()) {
+            queue.removeFirst().run()
+        }
+        assertEquals(1, callsA)
+        assertEquals(1, callsB)
+        ForegroundWorkBridge.resetForTests()
+    }
+
+    @Test
+    fun m5_getCapturedOrNull_distinguishesDisconnectedListenerFromConfirmedEmpty() {
+        NotificationMirrorService.setSnapshotReadyForTests(false)
+        NotificationMirrorService.clearCaptured()
+        assertEquals(null, NotificationMirrorService.getCapturedOrNull())
+
+        NotificationMirrorService.setSnapshotReadyForTests(true)
+        assertEquals(emptyList<Map<String, Any?>>(), NotificationMirrorService.getCapturedOrNull())
+        NotificationMirrorService.setSnapshotReadyForTests(false)
     }
 }

@@ -37,16 +37,21 @@ internal object ForegroundWorkBridge {
     private val lock = Any()
     private var listener: (() -> Unit)? = null
     private var pendingSignal = false
+    private var deliveryScheduled = false
+    private var poster: (Runnable) -> Unit = { mainHandler.post(it) }
 
     fun attach(onWorkAvailable: () -> Unit) {
-        val shouldEmit = synchronized(lock) {
+        val schedule = synchronized(lock) {
             listener = onWorkAvailable
-            val had = pendingSignal
-            pendingSignal = false
-            had
+            if (pendingSignal && !deliveryScheduled) {
+                deliveryScheduled = true
+                true
+            } else {
+                false
+            }
         }
-        if (shouldEmit) {
-            mainHandler.post { onWorkAvailable() }
+        if (schedule) {
+            postDelivery()
         }
     }
 
@@ -59,36 +64,52 @@ internal object ForegroundWorkBridge {
     }
 
     fun notifyWorkAvailable() {
-        val target = synchronized(lock) {
-            val l = listener
-            if (l == null) {
-                pendingSignal = true
-                null
+        val schedule = synchronized(lock) {
+            pendingSignal = true
+            if (listener != null && !deliveryScheduled) {
+                deliveryScheduled = true
+                true
             } else {
-                l
+                false
             }
-        } ?: return
-        mainHandler.post { target() }
+        }
+        if (schedule) {
+            postDelivery()
+        }
     }
 
-    internal fun notifyForTests(dispatch: (Runnable) -> Unit): Boolean {
-        val target = synchronized(lock) {
-            val l = listener
-            if (l == null) {
-                pendingSignal = true
-                null
-            } else {
-                l
-            }
-        } ?: return false
-        dispatch(Runnable { target() })
-        return true
+    private fun postDelivery() {
+        val dispatch = synchronized(lock) { poster }
+        dispatch(
+            Runnable {
+                val target = synchronized(lock) {
+                    deliveryScheduled = false
+                    val l = listener
+                    if (l == null || !pendingSignal) {
+                        // Keep pendingSignal intact until a live listener actually receives it (`M4`).
+                        null
+                    } else {
+                        pendingSignal = false
+                        l
+                    }
+                }
+                target?.invoke()
+            },
+        )
     }
 
-    internal fun clearForTests() {
+    internal fun setPosterForTests(testPoster: (Runnable) -> Unit) {
+        synchronized(lock) {
+            poster = testPoster
+        }
+    }
+
+    internal fun resetForTests() {
         synchronized(lock) {
             listener = null
             pendingSignal = false
+            deliveryScheduled = false
+            poster = { mainHandler.post(it) }
         }
     }
 }

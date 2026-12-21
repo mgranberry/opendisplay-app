@@ -305,6 +305,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     scratch: [u8; DRIVE_SEQ_SCRATCH_LEN],
     temperature_c: i8,
     keep_awake: bool,
+    powered_on: bool,
 }
 
 impl<'a, SPI, DC, RST, BUSY, P>
@@ -390,6 +391,7 @@ where
             scratch: [0u8; DRIVE_SEQ_SCRATCH_LEN],
             temperature_c: DEFAULT_SUBST_TEMP_C,
             keep_awake: false,
+            powered_on: false,
         }
     }
 
@@ -433,6 +435,7 @@ where
             scratch: self.scratch,
             temperature_c: self.temperature_c,
             keep_awake: self.keep_awake,
+            powered_on: self.powered_on,
         }
     }
 }
@@ -460,6 +463,7 @@ where
 
     /// Park the control pins and turn off the panel rail when it is switched.
     pub async fn power_off_idle(&mut self) {
+        self.powered_on = false;
         let _ = self.dc.set_low();
         if self.power_gate.switches_power_rail() {
             let _ = self.rst.set_low();
@@ -1804,6 +1808,7 @@ where
         self.plane_remaining = self.plane_bytes;
 
         self.power_gate.power_on().await;
+        self.powered_on = true;
         let setup_res = async {
             self.dc.set_low().map_err(EpdError::Pin)?;
             self.rst.set_low().map_err(EpdError::Pin)?;
@@ -1880,8 +1885,10 @@ where
         self.reset_active_frame_state();
         if res.is_err() {
             self.keep_awake = false;
-            self.run_sleep_sequence().await;
-            self.power_off_idle().await;
+            if self.powered_on {
+                self.run_sleep_sequence().await;
+                self.power_off_idle().await;
+            }
         }
         res
     }
@@ -1889,8 +1896,12 @@ where
     async fn abort(&mut self) {
         self.reset_active_frame_state();
         self.keep_awake = false;
-        self.run_sleep_sequence().await;
-        self.power_off_idle().await;
+        // Idempotent cleanup (`T13`): never issue sleep SPI or reset toggles
+        // after power_off_idle() has already cut the rail and released HFCLK.
+        if self.powered_on {
+            self.run_sleep_sequence().await;
+            self.power_off_idle().await;
+        }
     }
 
     fn select_drive_mode(&mut self, mode: Option<u8>) {
@@ -1899,6 +1910,7 @@ where
 
     async fn preheat(&mut self) {
         self.power_gate.power_on().await;
+        self.powered_on = true;
     }
 
     fn set_keep_awake(&mut self, keep_awake: bool) {

@@ -133,7 +133,7 @@ interface StudioDeviceStoreBackend {
 interface StudioNotificationBackend {
     fun isAccessEnabled(): Boolean
     fun openAccessSettings()
-    fun getCapturedNotifications(): List<Map<String, Any?>>
+    fun getCapturedNotifications(): List<Map<String, Any?>>?
     fun getNotificationAssets(key: String): Map<String, ByteArray?>?
     fun clearNotifications()
 }
@@ -736,8 +736,8 @@ object StudioPlatformChannels {
                 launcher()
             }
 
-            override fun getCapturedNotifications(): List<Map<String, Any?>> =
-                NotificationMirrorService.getCaptured()
+            override fun getCapturedNotifications(): List<Map<String, Any?>>? =
+                NotificationMirrorService.getCapturedOrNull()
 
             override fun getNotificationAssets(key: String): Map<String, ByteArray?>? =
                 NotificationMirrorService.getAssets(key)

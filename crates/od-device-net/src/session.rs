@@ -150,9 +150,9 @@ where
                 Ok(FrameOutcome::Continue)
             }
             OtaAction::RebootAfterReply(n) => {
-                send_reply(&ota_reply[..n])
-                    .await
-                    .map_err(TcpSessionError::Frame)?;
+                // Once staging succeeds and the DFU slot is marked updated, preserve
+                // the reboot decision even if delivering the final IP reply fails (`T14`).
+                let _ = send_reply(&ota_reply[..n]).await;
                 Ok(FrameOutcome::Reboot)
             }
         };

@@ -57,6 +57,13 @@ class MainActivity : FlutterActivity() {
     private var quickSendEventChannel: EventChannel? = null
     private var companionMethodChannel: MethodChannel? = null
     private var notificationEventChannel: EventChannel? = null
+    private var mirrorWorkEventChannel: EventChannel? = null
+    private var mirrorWorkSink: EventChannel.EventSink? = null
+    private val mirrorWorkListener: () -> Unit = {
+        if (!isDestroyed && !isFinishing) {
+            mirrorWorkSink?.success(true)
+        }
+    }
     private var widgetListening = false
 
     private var eventSink: EventChannel.EventSink? = null
@@ -181,6 +188,10 @@ class MainActivity : FlutterActivity() {
         quickSendEventChannel = null
         notificationEventChannel?.setStreamHandler(null)
         notificationEventChannel = null
+        mirrorWorkEventChannel?.setStreamHandler(null)
+        mirrorWorkEventChannel = null
+        ForegroundWorkBridge.detach(mirrorWorkListener)
+        mirrorWorkSink = null
         NotificationMirrorService.removeListener(notificationListener)
         notificationEventSink = null
         eventSink = null
@@ -370,26 +381,23 @@ class MainActivity : FlutterActivity() {
             })
         }
 
-        val mirrorWorkEventChannel = EventChannel(messenger, MIRROR_WORK_EVENT_CHANNEL)
-        var mirrorWorkSink: EventChannel.EventSink? = null
-        val mirrorWorkListener: () -> Unit = {
-            if (!isDestroyed && !isFinishing) {
-                mirrorWorkSink?.success(true)
-            }
-        }
-        mirrorWorkEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                mirrorWorkSink = events
-                if (events != null) {
-                    ForegroundWorkBridge.attach(mirrorWorkListener)
+        mirrorWorkEventChannel = EventChannel(messenger, MIRROR_WORK_EVENT_CHANNEL).also { ch ->
+            ch.setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    mirrorWorkSink = events
+                    if (events != null) {
+                        ForegroundWorkBridge.attach(mirrorWorkListener)
+                    } else {
+                        ForegroundWorkBridge.detach(mirrorWorkListener)
+                    }
                 }
-            }
 
-            override fun onCancel(arguments: Any?) {
-                ForegroundWorkBridge.detach(mirrorWorkListener)
-                mirrorWorkSink = null
-            }
-        })
+                override fun onCancel(arguments: Any?) {
+                    ForegroundWorkBridge.detach(mirrorWorkListener)
+                    mirrorWorkSink = null
+                }
+            })
+        }
     }
 
     private fun launchWidgetPickOrBind(providerStr: String?, result: StudioChannelResult) {
