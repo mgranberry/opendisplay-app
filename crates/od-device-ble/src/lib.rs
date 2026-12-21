@@ -2317,11 +2317,13 @@ where
                                         Some(&ota_reply[..n])
                                     };
                                     if let Some(slice) = tx_slice {
-                                        let _ = select(
-                                            command.notify_raw(connection, slice, false),
-                                            Timer::at(deadline),
-                                        )
-                                        .await;
+                                        if can_send_notify(command, connection, slice.len()) {
+                                            let _ = select(
+                                                command.notify_raw(connection, slice, false),
+                                                Timer::at(deadline),
+                                            )
+                                            .await;
+                                        }
                                     }
                                     Timer::after(REBOOT_FLUSH_DELAY).await;
                                     persistence.reboot();
@@ -2334,7 +2336,8 @@ where
                         if bytes[1] == CMD_SLEEP_TRACE {
                             let mut reply = [0; CHARACTERISTIC_CAPACITY];
                             let raw = connection.raw();
-                            let att_cap = usize::from(raw.att_mtu().saturating_sub(3));
+                            let att_cap = usize::from(raw.att_mtu().saturating_sub(3))
+                                .min(CHARACTERISTIC_CAPACITY);
                             let budget = if encrypted_opcode.is_some() {
                                 od_device::sec2_dispatch::v1_plaintext_budget(att_cap)
                             } else {
@@ -2907,18 +2910,20 @@ where
                                                         &mut sack_buf,
                                                     )
                                                 {
-                                                    if !matches!(
-                                                        select(
-                                                            command.notify_raw(
-                                                                connection,
-                                                                &sack_buf[..len],
-                                                                false
-                                                            ),
-                                                            Timer::at(deadline),
+                                                    if !can_send_notify(command, connection, len)
+                                                        || !matches!(
+                                                            select(
+                                                                command.notify_raw(
+                                                                    connection,
+                                                                    &sack_buf[..len],
+                                                                    false
+                                                                ),
+                                                                Timer::at(deadline),
+                                                            )
+                                                            .await,
+                                                            Either::First(Ok(()))
                                                         )
-                                                        .await,
-                                                        Either::First(Ok(()))
-                                                    ) {
+                                                    {
                                                         peer_failed = true;
                                                         break None;
                                                     }

@@ -183,6 +183,11 @@ impl LiveSec2Session {
                 dest.fill(0);
                 false
             }));
+        // Buffer outbound fragments so a failed durable claim commit discards the
+        // CONFIRM success reply instead of letting the client accept it (A1).
+        let mut out_bufs = [[0u8; 102]; 4];
+        let mut out_lens = [0usize; 4];
+        let mut out_count = 0usize;
         let outcome = self.dispatcher.handle_fragment(
             &mut key_capture,
             frame,
@@ -190,12 +195,27 @@ impl LiveSec2Session {
             nd,
             k_new,
             |peer_xy| keypair.agree(peer_xy).map_err(|_| ()),
-            |frag| emit(frag).map_err(|_| ()),
+            |frag| {
+                if out_count >= out_bufs.len() || frag.len() > out_bufs[0].len() {
+                    return Err(());
+                }
+                out_bufs[out_count][..frag.len()].copy_from_slice(frag);
+                out_lens[out_count] = frag.len();
+                out_count += 1;
+                Ok(())
+            },
         );
         match outcome {
             Sec2DispatchOutcome::Unhandled => LiveSec2Outcome::Unhandled,
             Sec2DispatchOutcome::NeedMoreFragments => LiveSec2Outcome::NeedMoreFragments,
-            Sec2DispatchOutcome::Replied => LiveSec2Outcome::Replied,
+            Sec2DispatchOutcome::Replied => {
+                for i in 0..out_count {
+                    if emit(&out_bufs[i][..out_lens[i]]).is_err() {
+                        return LiveSec2Outcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                    }
+                }
+                LiveSec2Outcome::Replied
+            }
             Sec2DispatchOutcome::Error(code) => LiveSec2Outcome::Error(code),
             Sec2DispatchOutcome::Claimed(Sec2ClaimOutcome {
                 k_new: claimed_key,
@@ -211,7 +231,13 @@ impl LiveSec2Session {
                 )
                 .await
                 {
+                    // Discard confirmation fragments so client cannot accept an unpersisted claim.
                     return LiveSec2Outcome::CommitFailed(err);
+                }
+                for i in 0..out_count {
+                    if emit(&out_bufs[i][..out_lens[i]]).is_err() {
+                        return LiveSec2Outcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                    }
                 }
                 self.session_keys = Some((session_keys.k_h2d, session_keys.k_d2h));
                 LiveSec2Outcome::Claimed {
@@ -225,6 +251,11 @@ impl LiveSec2Session {
                 k_h2d,
                 k_d2h,
             } => {
+                for i in 0..out_count {
+                    if emit(&out_bufs[i][..out_lens[i]]).is_err() {
+                        return LiveSec2Outcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                    }
+                }
                 self.session_keys = Some((k_h2d, k_d2h));
                 LiveSec2Outcome::Authenticated {
                     session_timeout_s,

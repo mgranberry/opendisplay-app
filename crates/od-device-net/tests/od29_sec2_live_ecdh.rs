@@ -118,7 +118,7 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
         display,
         stored: Vec::new(),
         rng: DeterministicRng(0x23),
-        fail_commit: false,
+        fail_commit: true,
     };
     let mut scratch = [0u8; 512];
     let mut dev = LiveSec2Session::new(uid, dflags, timeout_s, None, frag_max);
@@ -132,6 +132,65 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
     let mut cli = Sec2ClaimClient::new(uid, cli_qc, cli_nc);
 
     let mut buf = [0u8; SEC2_MAX_BODY_LEN];
+    let begin_len = cli.encode_begin_body(frag_max as u8, &mut buf).unwrap();
+    let (o1, begin_reply) = send_live(
+        &mut dev,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        &buf[..begin_len],
+        frag_max,
+    );
+    assert!(matches!(o1, LiveSec2Outcome::Replied), "got {o1:?}");
+    let nonce_len = cli
+        .handle_begin_reply(&begin_reply, |peer| cli_kp.agree(peer), &mut buf)
+        .unwrap();
+
+    let (o2, nonce_reply) = send_live(
+        &mut dev,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_NONCE as u8,
+        &buf[..nonce_len],
+        frag_max,
+    );
+    assert!(matches!(o2, LiveSec2Outcome::Replied), "got {o2:?}");
+    let (confirm_len, _code) = cli
+        .handle_nonce_reply::<()>(&nonce_reply, &mut buf)
+        .unwrap();
+
+    // Failed durable commit must discard confirmation fragments (client cannot see success) (A1).
+    let (fail_out, fail_reply) = send_live(
+        &mut dev,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_CONFIRM as u8,
+        &buf[..confirm_len],
+        frag_max,
+    );
+    assert!(
+        matches!(fail_out, LiveSec2Outcome::CommitFailed(_)),
+        "expected CommitFailed, got {fail_out:?}"
+    );
+    assert!(
+        fail_reply.is_empty(),
+        "failed durable commit must emit zero confirmation fragments (A1)"
+    );
+    assert!(control.stored.is_empty());
+    assert!(dev.session_keys().is_none());
+
+    // Retry with working store succeeds and commits cleanly.
+    control.fail_commit = false;
+    let mut dev = LiveSec2Session::new(uid, dflags, timeout_s, None, frag_max);
+    dev.set_claim_mode(true);
+    let cli_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let cli_qc = cli_kp.public_xy();
+    cli_rng.fill_random(&mut cli_nc).unwrap();
+    let mut cli = Sec2ClaimClient::new(uid, cli_qc, cli_nc);
+
     let begin_len = cli.encode_begin_body(frag_max as u8, &mut buf).unwrap();
     let (o1, begin_reply) = send_live(
         &mut dev,
