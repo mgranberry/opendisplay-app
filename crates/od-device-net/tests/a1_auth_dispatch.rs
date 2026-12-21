@@ -338,14 +338,15 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
         out
     };
 
-    let pipe_start = [0x00, wire::CMD_PIPE_WRITE_START as u8, 0, 0];
+    // Valid uncompressed direct-write start command (returns ACK once authorized).
+    let direct_start = [0x00, wire::CMD_DIRECT_WRITE_START as u8];
 
-    // 1. Before auth: mutation rejected with 0xFE AuthRequired.
+    // 1. Before auth: valid mutation is rejected with 0xFE AuthRequired.
     assert_eq!(
-        send(&pipe_start, 1_000),
+        send(&direct_start, 1_000),
         vec![
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_PIPE_WRITE_START as u8
+            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
 
@@ -367,10 +368,10 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
         Ok(Response::AuthStatus(wire::AUTH_STATUS_FAILED as u8))
     );
     assert_eq!(
-        send(&pipe_start, 1_201),
+        send(&direct_start, 1_201),
         vec![
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_PIPE_WRITE_START as u8
+            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
 
@@ -386,24 +387,29 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     cli.verify_proof::<()>(&proof_reply)
         .expect("server mutual-auth proof must verify");
 
-    // 4. Post-auth: mutation passes the auth gate (does NOT return 0xFE AuthRequired).
-    let post_auth = send(&pipe_start, 2_200);
-    assert_ne!(post_auth.first(), Some(&(wire::RESP_AUTH_REQUIRED as u8)));
+    // 4. Post-auth: valid mutation MUST actually succeed with RESP_ACK (not just != 0xFE).
+    let post_auth = send(&direct_start, 2_200);
+    assert_eq!(
+        post_auth,
+        vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+        "expected RESP_ACK for authorized direct write start, got {post_auth:02x?}"
+    );
 
     // 5. After 60s timeout: mutation is denied again with 0xFE AuthRequired.
     assert_eq!(
-        send(&pipe_start, 2_100 + 60_000),
+        send(&direct_start, 2_100 + 60_000),
         vec![
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_PIPE_WRITE_START as u8
+            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
+    assert!(device.is_upload_active());
 
     // 6. Reconnect (fresh session state) starts unauthenticated (OD-102).
     let mut fresh_auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
     let mut gate_reply = [0u8; 2];
     assert!(fresh_auth
-        .check_frame_plaintext(&pipe_start, 2_200, &mut gate_reply)
+        .check_frame_plaintext(&direct_start, 2_200, &mut gate_reply)
         .is_some());
     assert_eq!(gate_reply[0], wire::RESP_AUTH_REQUIRED as u8);
 }
