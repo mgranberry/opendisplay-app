@@ -132,6 +132,9 @@ pub async fn run_usb_serial(
                 {
                     od_nrf::power::enter_uf2_bootloader();
                 }
+                if buf[..n].windows(5).any(|w| w == b"RESET") {
+                    od_nrf::power::reboot();
+                }
             }
         }
     };

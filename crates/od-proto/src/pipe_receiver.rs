@@ -14,6 +14,25 @@ use crate::sack::MAX_SACK_WINDOW;
 
 const CURRENT_COMMAND_ENVELOPE_PREFIX: u8 = 0x00;
 
+/// Transport-level negotiation ceilings advertised in `CMD_PIPE_WRITE_START` ACKs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipeLimits {
+    pub max_window: u8,
+    pub max_ack_every: u8,
+    pub max_frame: u16,
+}
+
+impl PipeLimits {
+    pub const fn is_valid(self) -> bool {
+        self.max_window >= PIPE_MIN_WINDOW
+            && self.max_window <= wire::PIPE_ACK_MASK_BITS as u8
+            && self.max_ack_every >= PIPE_MIN_WINDOW
+            && self.max_ack_every <= self.max_window
+            && self.max_frame > wire::PIPE_FRAME_OVERHEAD as u16
+            && self.max_frame <= wire::PIPE_MAX_FRAME as u16
+    }
+}
+
 /// Static panel, window, and capability configuration for [`PipeReceiver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PipeReceiverConfig {
@@ -172,15 +191,15 @@ pub const fn contiguous_sack_mask(contiguous_count: u32) -> u32 {
 impl PipeReceiver {
     /// Creates a new receiver in [`PipeReceivePhase::Idle`].
     pub const fn new(config: PipeReceiverConfig) -> Result<Self, PipeReceiveError> {
+        let limits = PipeLimits {
+            max_window: config.max_window,
+            max_ack_every: config.max_ack_every,
+            max_frame: config.max_frame,
+        };
         if config.panel_width == 0
             || config.panel_height == 0
             || config.expected_frame_bytes == 0
-            || config.max_window < PIPE_MIN_WINDOW
-            || config.max_window > wire::PIPE_ACK_MASK_BITS as u8
-            || config.max_ack_every < PIPE_MIN_WINDOW
-            || config.max_ack_every > config.max_window
-            || config.max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
-            || config.max_frame > wire::PIPE_MAX_FRAME as u16
+            || !limits.is_valid()
         {
             return Err(PipeReceiveError::InvalidConfig);
         }
@@ -217,6 +236,24 @@ impl PipeReceiver {
 
     pub const fn phase(&self) -> PipeReceivePhase {
         self.phase
+    }
+
+    /// Updates transport negotiation ceilings while no Pipe transfer is active.
+    /// Leaves existing limits untouched on error.
+    pub fn set_limits(&mut self, limits: PipeLimits) -> Result<(), PipeReceiveError> {
+        if !limits.is_valid() {
+            return Err(PipeReceiveError::InvalidConfig);
+        }
+        if !matches!(
+            self.phase,
+            PipeReceivePhase::Idle | PipeReceivePhase::Complete | PipeReceivePhase::Failed
+        ) {
+            return Err(PipeReceiveError::WrongPhase);
+        }
+        self.max_window = limits.max_window;
+        self.max_ack_every = limits.max_ack_every;
+        self.max_frame = limits.max_frame;
+        Ok(())
     }
 
     pub const fn expected_seq(&self) -> u8 {

@@ -1,11 +1,16 @@
 //! Allocation-free DNS-SD / Thread 1.3 SRP TXT record encoder (`OD-137`).
 //!
 //! Encodes compact `_opendisplay._tcp.local.` / `_opendisplay._udp.local.`
-//! TXT entries (`id`, `w`, `h`, `cs`, `proto`, `pipe`, `batt`) in standard
-//! RFC 1035 length-prefixed character-string format.
+//! TXT entries (`mac`, `tls`, `fw`, `id`, `w`, `h`, `cs`, `proto`, `pipe`, `batt`)
+//! in standard RFC 1035 length-prefixed character-string format (Protocol SECTION 9).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SrpTxtMetadata<'a> {
+    /// Advertised BLE MAC in lowercase colon-separated form (`aa:bb:cc:dd:ee:ff`),
+    /// required by SECTION 9 (`ha-opendisplay` cross-transport identity anchor).
+    pub mac: &'a str,
+    pub tls: bool,
+    pub fw: &'a str,
     pub id: &'a str,
     pub width: u16,
     pub height: u16,
@@ -75,6 +80,13 @@ pub fn encode_dns_sd_txt(
     let mut pos = 0usize;
     let mut num = [0u8; 5];
 
+    if !meta.mac.is_empty() {
+        push_txt_kv(out, &mut pos, b"mac", meta.mac.as_bytes())?;
+    }
+    push_txt_kv(out, &mut pos, b"tls", if meta.tls { b"1" } else { b"0" })?;
+    if !meta.fw.is_empty() {
+        push_txt_kv(out, &mut pos, b"fw", meta.fw.as_bytes())?;
+    }
     if !meta.id.is_empty() {
         push_txt_kv(out, &mut pos, b"id", meta.id.as_bytes())?;
     }

@@ -37,6 +37,7 @@ use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
 #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
 use od_proto::inflate::BoundedZlibInflater;
 use od_proto::pipe::PipeRefreshMode;
+pub use od_proto::pipe_receiver::PipeLimits;
 use od_proto::pipe_receiver::{
     PipeReceiveError, PipeReceiveEvent, PipeReceivePhase, PipeReceiver, PipeReceiverConfig,
 };
@@ -663,6 +664,13 @@ const PIPE_TX_HEADROOM: u8 = 4;
 const PIPE_MAX_WINDOW: u8 = BLE_PACKET_POOL_SIZE - PIPE_TX_HEADROOM;
 const PIPE_MAX_ACK_EVERY: u8 = 8;
 
+/// Default Pipe negotiation ceilings sized for BLE's 32-slot packet pool.
+pub const PIPE_BLE_LIMITS: PipeLimits = PipeLimits {
+    max_window: PIPE_MAX_WINDOW,
+    max_ack_every: PIPE_MAX_ACK_EVERY,
+    max_frame: wire::PIPE_MAX_FRAME as u16,
+};
+
 /// Direct and Pipe image receiver state shared by all platform applications.
 #[cfg(feature = "zlib-rs")]
 impl ZlibRsInflater {
@@ -759,6 +767,18 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
     /// Update the live board temperature (°C) reported in `CMD_DRIVE_WRITE_START` ACKs.
     pub fn set_temperature_c(&mut self, temp_c: i8) {
         self.temperature_c = temp_c;
+    }
+
+    /// Update the transport-specific Pipe negotiation ceilings while idle.
+    pub fn set_pipe_limits(&mut self, limits: PipeLimits) -> Result<(), DeviceError> {
+        self.pipe_receiver
+            .set_limits(limits)
+            .map_err(|err| match err {
+                PipeReceiveError::InvalidConfig | PipeReceiveError::WrongPhase => {
+                    DeviceError::InvalidRequest
+                }
+                _ => DeviceError::InvalidRequest,
+            })
     }
 
     fn is_active(&self) -> bool {
@@ -1719,6 +1739,10 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
     pub fn set_temperature_c(&mut self, temp_c: i8) {
         self.core.set_temperature_c(temp_c);
+    }
+
+    pub fn set_pipe_limits(&mut self, limits: PipeLimits) -> Result<(), DeviceError> {
+        self.core.set_pipe_limits(limits)
     }
 
     pub fn handle_drive_write_start(

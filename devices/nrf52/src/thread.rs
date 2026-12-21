@@ -17,7 +17,7 @@ use embassy_time::{Duration, Instant, Timer};
 use od_device::control::DeviceControl;
 use od_device::ota::{OtaReceiver, OtaSink};
 use od_device::storage::ConfigWriteReassembler;
-use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
+use od_device::{DisplayConfiguration, DisplaySink, PipeLimits, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
 use od_device_net::framing::StreamFrameError;
 use od_device_net::session::{
@@ -85,6 +85,21 @@ const CHUNK_BUF_LEN: usize = 256;
 const RAM_SETTINGS_LEN: usize = 512;
 const UDP_PEER_TIMEOUT_MS: u64 = 15_000;
 
+/// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
+const THREAD_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
+    max_window: 8,
+    max_ack_every: 4,
+    max_frame: wire::PIPE_MAX_FRAME as u16,
+};
+
+/// Pipe negotiation ceilings tuned for Thread UDPv6 (`ENET_RX_BUFS = 4`, `udp_rx_meta = 8`):
+/// 241 B payload lands cleanly on 3 full 6LoWPAN fragments (~5.3 KiB/s, 0 retx).
+const THREAD_UDP_PIPE_LIMITS: PipeLimits = PipeLimits {
+    max_window: 6,
+    max_ack_every: 3,
+    max_frame: wire::PIPE_MAX_FRAME as u16,
+};
+
 /// Extracts the private-use `0xF0` Thread dataset & radio mode TLV from a
 /// validated Flex configuration blob, if present.
 pub fn extract_thread_config(flex_blob: &[u8]) -> Option<ThreadDatasetTlv<'_>> {
@@ -110,8 +125,6 @@ pub struct ThreadServerConfig<'a> {
     pub dataset: &'a [u8],
     pub idle_poll_ms: u16,
     pub active_poll_ms: u16,
-    pub host_name: &'a str,
-    pub instance_name: &'a str,
     pub display: DisplayConfiguration,
 }
 
@@ -215,7 +228,7 @@ pub async fn run_thread_server<
     let shared_settings = SharedRamSettings::<NoopRawMutex, _>::new(ram_settings);
     let mut settings_ref = &shared_settings;
     let mut ot_resources = OtResources::new();
-    let mut srp_resources = OtSrpResources::<2, 256>::new();
+    let mut srp_resources = OtSrpResources::<2, 512>::new();
     let mut enet_state = EnetDriverState::<ENET_MTU, ENET_RX_BUFS, ENET_TX_BUFS>::new();
 
     let ot = match OpenThread::new_with_srp(
@@ -246,8 +259,29 @@ pub async fn run_thread_server<
     let _ = ot.enable_thread(true);
 
     // Configure SRP client so border routers advertise both TCP and UDP over mDNS.
+    // Derive unique per-device host/instance names from the advertised BLE MAC so
+    // multiple Thread displays on the same mesh never collide on SRP key leases.
+    let ble_addr = od_nrf::ble::ficr_static_random_address();
+    let mut mac_str = heapless::String::<18>::new();
+    let _ = write!(
+        mac_str,
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        ble_addr[5], ble_addr[4], ble_addr[3], ble_addr[2], ble_addr[1], ble_addr[0]
+    );
+    let mut host_str = heapless::String::<24>::new();
+    let _ = write!(
+        host_str,
+        "od-{:02x}{:02x}{:02x}",
+        ble_addr[2], ble_addr[1], ble_addr[0]
+    );
+    let mut inst_str = heapless::String::<24>::new();
+    let _ = write!(
+        inst_str,
+        "OD-{:02X}{:02X}{:02X}",
+        ble_addr[2], ble_addr[1], ble_addr[0]
+    );
     let mut srp_conf = SrpConf::new();
-    srp_conf.host_name = cfg.host_name;
+    srp_conf.host_name = host_str.as_str();
     let _ = ot.srp_set_conf(&srp_conf);
     let _ = ot.srp_autostart();
 
@@ -258,17 +292,20 @@ pub async fn run_thread_server<
     let _ = write!(h_str, "{}", cfg.display.height);
     let _ = write!(cs_str, "{}", cfg.display.color_scheme);
     let txt_entries = [
-        ("id", cfg.instance_name.as_bytes()),
+        ("mac", mac_str.as_bytes()),
+        ("tls", b"0"),
+        ("fw", b"3.0"),
+        ("pv", b"3.0"),
+        ("id", inst_str.as_bytes()),
         ("w", w_str.as_bytes()),
         ("h", h_str.as_bytes()),
         ("cs", cs_str.as_bytes()),
-        ("proto", b"3"),
         ("pipe", b"1"),
     ];
     for svc_name in ["_opendisplay._tcp", "_opendisplay._udp"] {
         let service = SrpService {
             name: svc_name,
-            instance_name: cfg.instance_name,
+            instance_name: inst_str.as_str(),
             subtype_labels: core::iter::empty(),
             txt_entries: txt_entries.into_iter(),
             port: OPENDISPLAY_TCP_PORT,
@@ -304,8 +341,9 @@ pub async fn run_thread_server<
     );
 
     crate::usb_println!(
-        "thread: started SED host={} port={} idle={}ms active={}ms",
-        cfg.host_name,
+        "thread: started SED host={} inst={} port={} idle={}ms active={}ms",
+        host_str.as_str(),
+        inst_str.as_str(),
         OPENDISPLAY_TCP_PORT,
         idle_ms,
         active_ms
@@ -325,7 +363,9 @@ pub async fn run_thread_server<
 
     let ot_addr_fut = async {
         let mut last_addr: Option<Ipv6Addr> = None;
+        let mut last_role = None;
         loop {
+            let role = ot.device_role();
             let ml_prefix = ot.mesh_local_prefix();
             let mut omr: Option<(Ipv6Addr, u8)> = None;
             let mut mesh_local: Option<(Ipv6Addr, u8)> = None;
@@ -348,21 +388,28 @@ pub async fn run_thread_server<
             if let Some((addr, prefix)) = omr.or(mesh_local) {
                 if last_addr != Some(addr) {
                     last_addr = Some(addr);
+                    last_role = Some(role);
                     stack.set_config_v6(ConfigV6::Static(StaticConfigV6 {
                         address: Ipv6Cidr::new(addr, prefix),
                         gateway: None,
                         dns_servers: heapless::Vec::new(),
                     }));
                     state_runner.set_link_state(EnetLinkState::Up);
-                    defmt::info!("thread: ipv6 up role={:?}", ot.device_role());
+                    defmt::info!("thread: ipv6 up role={:?}", role);
                     crate::usb_println!(
                         "thread: ipv6={}/{} role={:?} omr={}",
                         addr,
                         prefix,
-                        ot.device_role(),
+                        role,
                         omr.is_some()
                     );
+                } else if last_role != Some(role) {
+                    last_role = Some(role);
+                    crate::usb_println!("thread: role={:?}", role);
                 }
+            } else if last_role != Some(role) {
+                last_role = Some(role);
+                crate::usb_println!("thread: role={:?}", role);
             }
             ot.wait_changed().await;
         }
@@ -420,6 +467,7 @@ pub async fn run_thread_server<
                         }
                         udp_owner = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
                     }
+                    let _ = device.set_pipe_limits(THREAD_TCP_PIPE_LIMITS);
                     let _ = ot.set_link_mode(true, false, false);
                     let _ = ot.set_poll_period(u32::from(active_ms));
                     let res = serve_tcp_connection(
@@ -464,13 +512,16 @@ pub async fn run_thread_server<
                     }
                     let gen_id = match udp_gen {
                         Some(g) => g,
-                        None => match device.connect() {
-                            Ok(g) => {
-                                udp_gen = Some(g);
-                                g
+                        None => {
+                            let _ = device.set_pipe_limits(THREAD_UDP_PIPE_LIMITS);
+                            match device.connect() {
+                                Ok(g) => {
+                                    udp_gen = Some(g);
+                                    g
+                                }
+                                Err(_) => continue,
                             }
-                            Err(_) => continue,
-                        },
+                        }
                     };
                     let _ = ot.set_link_mode(true, false, false);
                     let _ = ot.set_poll_period(u32::from(active_ms));

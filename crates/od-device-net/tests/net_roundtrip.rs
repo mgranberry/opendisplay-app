@@ -129,6 +129,9 @@ fn thread_dataset_tlv_roundtrips_inside_flex_envelope_with_private_id() {
 #[test]
 fn dns_sd_srp_txt_encodes_compact_records() {
     let meta = SrpTxtMetadata {
+        mac: "df:b0:9c:df:9d:48",
+        tls: false,
+        fw: "3.0",
         id: "OD-A1B2",
         width: 800,
         height: 480,
@@ -137,7 +140,7 @@ fn dns_sd_srp_txt_encodes_compact_records() {
         supports_pipe: true,
         battery_mv: Some(3120),
     };
-    let mut out = [0u8; 128];
+    let mut out = [0u8; 160];
     let len = encode_dns_sd_txt(&meta, &mut out).unwrap();
     let mut entries = Vec::new();
     let mut pos = 0;
@@ -150,6 +153,9 @@ fn dns_sd_srp_txt_encodes_compact_records() {
     assert_eq!(
         entries,
         vec![
+            "mac=df:b0:9c:df:9d:48",
+            "tls=0",
+            "fw=3.0",
             "id=OD-A1B2",
             "w=800",
             "h=480",

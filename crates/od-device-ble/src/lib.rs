@@ -3067,7 +3067,10 @@ struct Client<'a, const FRAME: usize> {
 
 impl<'a, const FRAME: usize> Client<'a, FRAME> {
     fn connect(device: &'a RefCell<SharedDevice<FRAME>>) -> Result<Self, DeviceError> {
-        let generation = device.borrow_mut().connect()?;
+        let mut dev = device.borrow_mut();
+        let _ = dev.set_pipe_limits(od_device::PIPE_BLE_LIMITS);
+        let generation = dev.connect()?;
+        drop(dev);
         Ok(Self { device, generation })
     }
 
