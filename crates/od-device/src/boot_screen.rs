@@ -2716,14 +2716,21 @@ mod tests {
             tag_type: 0,
             manufacturer_id: 0,
         };
+        let lines = FormattedLines::from_info(&info, 800, 480);
+        let mut r0 = [Color::White; 800];
+        let mut r1 = [Color::White; 800];
+        let mut r2 = [Color::White; 800];
         let mut black_p0 = 0usize;
         let mut diff_p0_p1 = 0usize;
         let mut diff_p1_p2 = 0usize;
         for y in (0..480u16).step_by(4) {
-            for x in (0..800u16).step_by(4) {
-                let p0 = sample_pixel(x, y, 800, 480, &info, 0);
-                let p1 = sample_pixel(x, y, 800, 480, &info, 1);
-                let p2 = sample_pixel(x, y, 800, 480, &info, 2);
+            render_semantic_row(&mut r0, y, 800, 480, &lines, 0, false, PaletteTier::Mono);
+            render_semantic_row(&mut r1, y, 800, 480, &lines, 1, false, PaletteTier::Mono);
+            render_semantic_row(&mut r2, y, 800, 480, &lines, 2, true, PaletteTier::Mono);
+            for x in (0..800usize).step_by(4) {
+                let p0 = r0[x] != Color::White;
+                let p1 = r1[x] != Color::White;
+                let p2 = r2[x] != Color::White;
                 if p0 {
                     black_p0 += 1;
                 }

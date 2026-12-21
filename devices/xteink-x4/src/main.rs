@@ -549,6 +549,14 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         .wdt
         .set_timeout(MwdtStage::Stage0, HalDuration::from_secs(WDT_TIMEOUT_SECS));
     timer.wdt.enable();
+    {
+        let mut hw_crypto = od_esp32::crypto::new_hw_crypto_backend::<2>(peripherals.AES);
+        let ok = od_esp32::crypto::verify_hw_aes_matches_software(&mut hw_crypto);
+        esp_println::println!(
+            "crypto: esp32c3 hw-aes vs sw-aes parity {}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
     let (deep_sleep, cpu_pd) =
         od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
     let mut wdt = timer.wdt;
