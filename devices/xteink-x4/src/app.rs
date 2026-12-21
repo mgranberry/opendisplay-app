@@ -835,6 +835,11 @@ impl od_device::control::DeviceControl for SharedWifiControl {
         current_msd_bytes()
     }
 
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        od_esp32::crypto::EspRngSource::new().fill_bytes(dest);
+        true
+    }
+
     fn temperature_c(&self) -> i8 {
         od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
     }

@@ -26,6 +26,11 @@ impl EspRngSource {
     pub fn new() -> Self {
         Self { rng: Rng::new() }
     }
+
+    /// Fills `dest` directly from the ESP32 hardware TRNG.
+    pub fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.rng.read(dest);
+    }
 }
 
 impl Default for EspRngSource {

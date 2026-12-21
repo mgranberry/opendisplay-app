@@ -54,6 +54,11 @@ impl NrfSeededRng {
             inner: ChaCha12Rng::from_seed(seed),
         }
     }
+
+    /// Fills `dest` with CSPRNG bytes derived from the hardware seed.
+    pub fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.inner.fill_bytes(dest);
+    }
 }
 
 impl RandomSource for NrfSeededRng {

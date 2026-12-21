@@ -405,6 +405,7 @@ struct SharedThreadControl<'a, 'd> {
     active_blob: &'static [u8],
     has_wake_source: bool,
     ident: od_device::control::DeviceIdentConfig,
+    auth_rng: od_nrf::crypto::NrfSeededRng,
 }
 
 #[cfg(all(feature = "ble", feature = "thread"))]
@@ -446,6 +447,11 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
         current_msd_bytes()
     }
 
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        self.auth_rng.fill_bytes(dest);
+        true
+    }
+
     fn temperature_c(&self) -> i8 {
         od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
     }
@@ -477,6 +483,7 @@ struct NrfThreadControl<'a, 'd> {
     active_blob: &'static [u8],
     has_wake_source: bool,
     ident: od_device::control::DeviceIdentConfig,
+    auth_rng: od_nrf::crypto::NrfSeededRng,
 }
 
 #[cfg(all(feature = "thread", not(feature = "ble")))]
@@ -516,6 +523,11 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
 
     fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
         current_msd_bytes()
+    }
+
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        self.auth_rng.fill_bytes(dest);
+        true
     }
 
     fn temperature_c(&self) -> i8 {
@@ -883,6 +895,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             Some((radio, seed, tcfg, thread_device))
         });
         if let Some((radio, seed, tcfg, thread_device)) = thread_start {
+            let mut auth_seed = seed;
+            auth_seed[0] ^= 0x5A;
             let mut thread_control = SharedThreadControl {
                 mutex: &persistence_mutex,
                 active_blob,
@@ -893,6 +907,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     panel_ic_type: app_cfg.panel_ic_type,
                     board: app_cfg.board,
                 },
+                auth_rng: od_nrf::crypto::NrfSeededRng::from_seed(auth_seed),
             };
             let mut thread_ota_sink = crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
 
@@ -1041,6 +1056,8 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
             persistence,
         );
+    let mut auth_seed = thread_radio.1;
+    auth_seed[0] ^= 0x5A;
     let mut control = NrfThreadControl {
         mutex: &persistence_mutex,
         active_blob,
@@ -1051,6 +1068,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             panel_ic_type: PANEL.panel_ic_type,
             board: Some("en04"),
         },
+        auth_rng: od_nrf::crypto::NrfSeededRng::from_seed(auth_seed),
     };
     let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
     let confirm_trial_fut = async {
