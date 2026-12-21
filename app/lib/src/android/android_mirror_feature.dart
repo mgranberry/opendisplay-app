@@ -130,6 +130,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
   bool _policyHydrated = false;
   MirrorPolicy? _lastSavedPolicy;
   MirrorPolicy? _pendingPolicySave;
+  MirrorPolicy? _queuedPolicySave;
   int _editorPolicyGeneration = 0;
   bool _disposed = false;
   bool _started = false;
@@ -202,41 +203,60 @@ class AndroidMirrorFeature extends ChangeNotifier {
   /// Called by parent when `StudioMockStore` changes so privacy/master-switch
   /// changes persist with captured optimistic concurrency and immediately
   /// invalidate sensitive previews (`OD-145` #1a).
+  ///
+  /// Serializes rapid consecutive edits from the same editor so each save
+  /// advances `_editorPolicyGeneration` from its own acknowledged commit rather
+  /// than firing two concurrent writes with the same base generation.
   void onMocksChanged() {
-    if (_disposed) return;
-    if (_policyHydrated) {
-      final policy = MirrorPolicy(
-        notificationsEnabled: mocks.mirrorNotificationsEnabled,
-        widgetsEnabled: mocks.widgetMirrorEnabled,
-        privacyFilter: mocks.privacyFilter,
-        generation: _editorPolicyGeneration,
-      );
-      final targetBaseline = _pendingPolicySave ?? _lastSavedPolicy;
-      if (policy != targetBaseline) {
-        _pendingPolicySave = policy;
-        final expectedGen = _editorPolicyGeneration;
-        unawaited(
-          ruleStore
-              .savePolicy(
-                policy,
-                expectedPolicyGeneration: expectedGen > 0 ? expectedGen : null,
-              )
-              .then((_) {
-                if (_disposed) return;
-                _editorPolicyGeneration = ruleStore.policyGeneration;
-                _lastSavedPolicy = policy.copyWith(
-                  generation: _editorPolicyGeneration,
-                );
-                if (_pendingPolicySave == policy) {
-                  _pendingPolicySave = null;
-                }
-              })
-              .catchError((_) async {
-                if (!_disposed) await _loadPersistedMirrorPolicy();
-              }),
-        );
-      }
+    if (_disposed || !_policyHydrated) return;
+    final policy = MirrorPolicy(
+      notificationsEnabled: mocks.mirrorNotificationsEnabled,
+      widgetsEnabled: mocks.widgetMirrorEnabled,
+      privacyFilter: mocks.privacyFilter,
+      generation: _editorPolicyGeneration,
+    );
+    final latestTarget =
+        _queuedPolicySave ?? _pendingPolicySave ?? _lastSavedPolicy;
+    if (policy == latestTarget) return;
+
+    if (_pendingPolicySave != null) {
+      // Coalesce rapid follow-up edits until the in-flight save acknowledges
+      // its new generation (never reuse the in-flight generation!).
+      _queuedPolicySave = policy;
+      return;
     }
+    _startPolicySave(policy);
+  }
+
+  void _startPolicySave(MirrorPolicy policy) {
+    _pendingPolicySave = policy;
+    final expectedGen = _editorPolicyGeneration;
+    unawaited(
+      ruleStore
+          .savePolicy(
+            policy.copyWith(generation: expectedGen),
+            expectedPolicyGeneration: expectedGen > 0 ? expectedGen : null,
+          )
+          .then((_) {
+            if (_disposed) return;
+            _editorPolicyGeneration = ruleStore.policyGeneration;
+            _lastSavedPolicy = policy.copyWith(
+              generation: _editorPolicyGeneration,
+            );
+            _pendingPolicySave = null;
+            final next = _queuedPolicySave;
+            _queuedPolicySave = null;
+            if (next != null && next != _lastSavedPolicy) {
+              _startPolicySave(next);
+            }
+          })
+          .catchError((_) async {
+            if (_disposed) return;
+            _pendingPolicySave = null;
+            _queuedPolicySave = null;
+            await _loadPersistedMirrorPolicy();
+          }),
+    );
   }
 
   void onSelectedTagChanged() {
@@ -346,6 +366,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     );
     _lastSavedPolicy = policy;
     _pendingPolicySave = null;
+    _queuedPolicySave = null;
     _editorPolicyGeneration = policy.generation > 0
         ? policy.generation
         : ruleStore.policyGeneration;

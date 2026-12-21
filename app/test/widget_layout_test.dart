@@ -279,4 +279,94 @@ void main() {
     expect(en04.summaryLabel, contains('7.5″'));
     expect(x4.summaryLabel, contains('4.3″'));
   });
+
+  testWidgets(
+    'Full-screen Layout Stage blocks Send after a failed/conflicted commit and succeeds once resolved',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(900, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final initialBoard = WidgetLayoutBoard(
+        id: 'default',
+        name: 'Dashboard',
+        generation: 2,
+        items: const [
+          WidgetLayoutItem(
+            id: 'tile-1',
+            kind: LayoutItemKind.widget,
+            sourceId: '10',
+            label: 'Clock',
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+          ),
+        ],
+      );
+
+      var failNextCommit = true;
+      var sendCalls = 0;
+      final seenGenerations = <int>[];
+      var serverGen = 2;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: WidgetLayoutEditorCard(
+                board: initialBoard,
+                panelWidth: 800,
+                panelHeight: 480,
+                itemPreviews: const {},
+                onBoardChanged: (_) {},
+                onCommitBoard: (draft) async {
+                  seenGenerations.add(draft.generation);
+                  if (failNextCommit) return null; // conflict/failure!
+                  serverGen++;
+                  return draft.copyWith(generation: serverGen);
+                },
+                onAddWidget: () {},
+                onAddNotification: () {},
+                onRefreshPreviews: () {},
+                onSendLayout: () => sendCalls++,
+                autoRuleEnabled: false,
+                onToggleAutoRule: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open full-screen Layout Stage.
+      await tester.tap(find.byTooltip('Expand full-screen editor'));
+      await tester.pumpAndSettle();
+      expect(find.text('Layout Stage'), findsOneWidget);
+
+      // Select tile and tap 'Full' preset -> commit fails (returns null).
+      await tester.tap(find.text('Clock'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Full'));
+      await tester.pumpAndSettle();
+      expect(seenGenerations, [2]);
+
+      // Tapping Send after a failed commit MUST NOT call onSendLayout or pop!
+      await tester.tap(find.text('Send'));
+      await tester.pumpAndSettle();
+      expect(sendCalls, 0);
+      expect(find.text('Layout Stage'), findsOneWidget);
+
+      // Subsequent successful commits advance generation cleanly and re-enable Send.
+      failNextCommit = false;
+      await tester.tap(find.text('Left ½'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Right ½'));
+      await tester.pumpAndSettle();
+      expect(seenGenerations, [2, 2, 3]);
+
+      await tester.tap(find.text('Send'));
+      await tester.pumpAndSettle();
+      expect(sendCalls, 1);
+    },
+  );
 }

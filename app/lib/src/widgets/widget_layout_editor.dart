@@ -896,11 +896,23 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
   late WidgetLayoutBoard _board = widget.parentWidget.board;
   Future<void> _commitChain = Future<void>.value();
   int _committedGen = 0;
+  bool _lastCommitFailed = false;
 
   @override
   void initState() {
     super.initState();
     _committedGen = _board.generation;
+  }
+
+  void _showConflictBanner() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Layout changed elsewhere — review latest version before sending'),
+        ),
+      );
   }
 
   Future<WidgetLayoutBoard?> _commitDraft(WidgetLayoutBoard draft) {
@@ -919,25 +931,25 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
           final res = await commitFn(toSave);
           if (res != null) {
             _committedGen = res.generation;
+            _lastCommitFailed = false;
             if (mounted) {
               setState(() {
                 _board = _board.copyWith(generation: res.generation);
               });
             }
+          } else {
+            _lastCommitFailed = true;
+            _showConflictBanner();
           }
           if (!completer.isCompleted) completer.complete(res);
         } else {
+          _lastCommitFailed = false;
           widget.parentWidget.onBoardChanged(toSave);
           if (!completer.isCompleted) completer.complete(toSave);
         }
       } catch (_) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Layout changed elsewhere — reloaded latest version'),
-            ),
-          );
-        }
+        _lastCommitFailed = true;
+        _showConflictBanner();
         if (!completer.isCompleted) completer.complete(null);
       }
     });
@@ -963,6 +975,10 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
                 : () async {
                     final nav = Navigator.of(context);
                     await _commitChain;
+                    if (_lastCommitFailed || !mounted) {
+                      _showConflictBanner();
+                      return;
+                    }
                     p.onSendLayout();
                     if (mounted) nav.pop();
                   },

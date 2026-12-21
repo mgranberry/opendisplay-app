@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:opendisplay_studio/src/android/android_mirror_feature.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
 import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
@@ -14,6 +15,7 @@ import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/shell/studio_capabilities.dart';
 import 'package:opendisplay_studio/src/widgets/transfer_progress_card.dart';
 
 String? _locateDebugBridgeLib() {
@@ -1177,6 +1179,59 @@ void main() {
         expect(a.nextGlobalWakeAtMs, 240001);
         expect(a.ruleForId('r')!.isHeartbeatDue('T', 120002), isFalse);
         expect(a.ruleForId('r')!.isHeartbeatDue('T', 240001), isTrue);
+
+        // 4) Two rapid consecutive policy edits in AndroidMirrorFeature serialize
+        //    so the second change uses the first save's acknowledged generation
+        //    instead of colliding with the same base generation!
+        final path3 = '${tmp.path}/mirror_rapid_policy.json';
+        final mocks = StudioMockStore();
+        final bleCtrl = BleBridgeController(
+          driver: _FakeBlePlatformDriver(),
+          simulated: true,
+        );
+        final feature = AndroidMirrorFeature(
+          capabilities: StudioCapabilities.android(),
+          ble: bleCtrl,
+          mocks: mocks,
+          resolveDimensions: () => (width: 800, height: 480),
+          resolveDisplayMetrics: () =>
+              const DisplayMetricsSpec(panelWidth: 800, panelHeight: 480),
+          onShowSnack: (_) {},
+          createRuleStore: () =>
+              MirrorRuleStore(rustStorePath: path3, clockMs: () => now),
+          enableForegroundScheduler: false,
+        );
+        mocks.addListener(feature.onMocksChanged);
+        feature.start();
+        // Wait for initial load & silent policy hydration.
+        for (var i = 0; i < 40 && !feature.ruleStore.isLoaded; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(feature.ruleStore.policyGeneration, 1);
+
+        // Fire two quick policy changes back-to-back without awaiting!
+        mocks.setWidgetMirrorEnabled(false);
+        mocks.setPrivacyFilter(MirrorPrivacyFilter.icon);
+        for (var i = 0;
+            i < 50 &&
+                (feature.ruleStore.currentPolicy.privacyFilter !=
+                        MirrorPrivacyFilter.icon ||
+                    feature.ruleStore.currentPolicy.widgetsEnabled);
+            i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(feature.ruleStore.currentPolicy.widgetsEnabled, isFalse);
+        expect(
+          feature.ruleStore.currentPolicy.privacyFilter,
+          MirrorPrivacyFilter.icon,
+        );
+        expect(feature.ruleStore.policyGeneration, greaterThanOrEqualTo(3));
+
+        mocks.removeListener(feature.onMocksChanged);
+        feature.dispose();
+        bleCtrl.dispose();
+        mocks.dispose();
 
         x.dispose();
         y.dispose();
