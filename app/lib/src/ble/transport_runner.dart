@@ -215,6 +215,9 @@ class TransportAttempt {
   bool get needsClose => isConnected || (connectSucceeded && !closeObserved);
   Future<void>? connectFuture;
   Completer<void>? disconnectConfirmed;
+  /// Wakes `_completeBleTeardown` on every physical connection state transition
+  /// (`true` or `false`) so a late `true` triggers a corrective disconnect (`B1`).
+  Completer<void>? teardownWake;
 
   BigInt? jobId;
   BigInt connectionGeneration = BigInt.zero;
@@ -1171,6 +1174,10 @@ class TransportRunner {
           waiter.complete();
         }
       }
+      final wake = attempt.teardownWake;
+      if (wake != null && !wake.isCompleted) {
+        wake.complete();
+      }
       if (_closing || attempt.isRetiringOrRetired) {
         return;
       }
@@ -1570,10 +1577,9 @@ class TransportRunner {
       if (!attempt.needsClose) {
         break;
       }
-      final waiter = attempt.disconnectConfirmed ??= Completer<void>();
-      if (!waiter.isCompleted) {
-        await waiter.future;
-      }
+      final wake = Completer<void>();
+      attempt.teardownWake = wake;
+      await wake.future;
     }
   }
 

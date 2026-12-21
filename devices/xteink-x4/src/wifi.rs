@@ -305,7 +305,7 @@ pub async fn run_wifi_server<
             };
             let mut all_ok = true;
             for &proto in protos {
-                if let Ok(n) = encode_mdns_service_announcement(
+                match encode_mdns_service_announcement(
                     identity.host(),
                     identity.instance(),
                     proto,
@@ -315,14 +315,21 @@ pub async fn run_wifi_server<
                     &meta,
                     pkt,
                 ) {
-                    // Bound multicast sends so a full mDNS TX queue cannot starve TCP accept,
-                    // UDP session expiry, or idle power transitions (R4).
-                    let sent = embassy_time::with_timeout(
-                        Duration::from_millis(50),
-                        sock.send_to(&pkt[..n], mdns_dest),
-                    )
-                    .await;
-                    if !matches!(sent, Ok(Ok(()))) {
+                    Ok(n) => {
+                        // Bound multicast sends so a full mDNS TX queue cannot starve TCP accept,
+                        // UDP session expiry, or idle power transitions (R4).
+                        let sent = embassy_time::with_timeout(
+                            Duration::from_millis(50),
+                            sock.send_to(&pkt[..n], mdns_dest),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            all_ok = false;
+                        }
+                    }
+                    Err(_) => {
+                        // Treat encoding failure as incomplete publication so dirty state
+                        // is retained for retry rather than silently dropped (R8).
                         all_ok = false;
                     }
                 }

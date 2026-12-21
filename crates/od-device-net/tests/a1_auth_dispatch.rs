@@ -405,11 +405,36 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     );
     assert!(device.is_upload_active());
 
-    // 6. Reconnect (fresh session state) starts unauthenticated (OD-102).
-    let mut fresh_auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
-    let mut gate_reply = [0u8; 2];
-    assert!(fresh_auth
-        .check_frame_plaintext(&direct_start, 2_200, &mut gate_reply)
-        .is_some());
-    assert_eq!(gate_reply[0], wire::RESP_AUTH_REQUIRED as u8);
+    // 6. Reconnect via a real serve_tcp_connection after EOF starts unauthenticated (OD-102).
+    let mut framed = [0u8; 32];
+    let flen = encode_framed(&direct_start, &mut framed).unwrap();
+    let mut reconnect_stream = ScriptedTcpStream {
+        rx: framed[..flen].to_vec(),
+        rx_pos: 0,
+        tx: Vec::new(),
+    };
+    futures::executor::block_on(serve_tcp_connection(
+        &mut reconnect_stream,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut [0u8; 64],
+        &mut scratch,
+        || 2_200,
+    ))
+    .unwrap();
+    let rlen = usize::from(u16::from_le_bytes([
+        reconnect_stream.tx[0],
+        reconnect_stream.tx[1],
+    ]));
+    assert_eq!(
+        &reconnect_stream.tx[LAN_HEADER_LEN..LAN_HEADER_LEN + rlen],
+        &[
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_DIRECT_WRITE_START as u8
+        ]
+    );
 }
