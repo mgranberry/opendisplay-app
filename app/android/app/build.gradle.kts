@@ -49,5 +49,6 @@ flutter {
 }
 
 dependencies {
+    implementation("net.openhft:zero-allocation-hashing:0.16")
     testImplementation("junit:junit:4.13.2")
 }

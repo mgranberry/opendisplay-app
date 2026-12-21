@@ -1,6 +1,7 @@
 package org.opendisplay.opendisplay_studio
 
 import android.content.Context
+import net.openhft.hashing.LongHashFunction
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
@@ -32,36 +33,13 @@ data class WatchRegionRect(
 }
 
 /**
- * Pure, zero-allocation 64-bit MurmurHash3 word mixer over exact ARGB crop
- * pixels and crop bounds (`OD-146` / `OD-131` native watch-region pre-filter).
+ * 64-bit XXH3 hasher (`zero-allocation-hashing`, Java 8 / Android API 24+) over
+ * exact ARGB crop pixels and crop bounds (`OD-146` / `OD-131` native watch-region pre-filter).
  */
 object WatchRegionHasher {
     fun hashArgbRegion(x0: Int, y0: Int, rw: Int, rh: Int, pixels: IntArray): Long {
-        val c1 = -0x783c846eeebdac2bL // 0x87c37b91114253d5
-        val c2 = 0x4cf5ad432745937fL
-        var h1 = (x0.toLong() shl 48) xor (y0.toLong() shl 32) xor (rw.toLong() shl 16) xor rh.toLong()
-        var i = 0
-        val n = pixels.size
-        while (i + 1 < n) {
-            var k1 = (pixels[i].toLong() and 0xFFFFFFFFL) or (pixels[i + 1].toLong() shl 32)
-            k1 *= c1
-            k1 = java.lang.Long.rotateLeft(k1, 31)
-            k1 *= c2
-            h1 = h1 xor k1
-            h1 = java.lang.Long.rotateLeft(h1, 27) * 5L + 0x52dce729L
-            i += 2
-        }
-        if (i < n) {
-            var k1 = pixels[i].toLong() and 0xFFFFFFFFL
-            k1 *= c1
-            k1 = java.lang.Long.rotateLeft(k1, 31)
-            k1 *= c2
-            h1 = h1 xor k1
-        }
-        h1 = h1 xor (n.toLong() * 4L)
-        h1 = (h1 xor (h1 ushr 33)) * -0xae502812aa7333L // 0xff51afd7ed558ccd
-        h1 = (h1 xor (h1 ushr 33)) * -0x3b314601e57a13adL // 0xc4ceb9fe1a85ec53
-        return h1 xor (h1 ushr 33)
+        val seed = (x0.toLong() shl 48) xor (y0.toLong() shl 32) xor (rw.toLong() shl 16) xor rh.toLong()
+        return LongHashFunction.xx3(seed).hashInts(pixels)
     }
 }
 
