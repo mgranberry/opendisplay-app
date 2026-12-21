@@ -3,16 +3,9 @@ import 'package:flutter/material.dart';
 
 import '../theme/studio_theme.dart';
 import '../widgets/studio_primitives.dart';
+import 'studio_capabilities.dart';
 
-/// Destinations shared across mobile (`< 768 px`) and desktop/web (`>= 768 px`) shells.
-enum StudioDestination {
-  studio,
-  widgets,
-  mirror,
-  tags,
-  presets,
-  settings,
-}
+export 'studio_capabilities.dart';
 
 const List<StudioDestination> kMobileDestinations = [
   StudioDestination.studio,
@@ -37,6 +30,7 @@ class StudioShell extends StatefulWidget {
     super.key,
     required this.destination,
     required this.onDestinationChanged,
+    this.capabilities = const StudioCapabilities.android(),
     required this.activeTagLabel,
     required this.activeTagConnected,
     required this.quickPresetTitle,
@@ -48,11 +42,16 @@ class StudioShell extends StatefulWidget {
     required this.onActiveTagTap,
     this.isScanning = false,
     this.onScanPressed,
-    required this.body,
-  });
+    this.body,
+    this.bodyBuilder,
+  }) : assert(
+         body != null || bodyBuilder != null,
+         'Either body or bodyBuilder must be provided',
+       );
 
   final StudioDestination destination;
   final ValueChanged<StudioDestination> onDestinationChanged;
+  final StudioCapabilities capabilities;
   final String? activeTagLabel;
   final bool activeTagConnected;
   final String? quickPresetTitle;
@@ -64,7 +63,9 @@ class StudioShell extends StatefulWidget {
   final VoidCallback onActiveTagTap;
   final bool isScanning;
   final VoidCallback? onScanPressed;
-  final Widget body;
+  final Widget? body;
+  final Widget Function(BuildContext context, ResolvedNavigation nav)?
+  bodyBuilder;
 
   @override
   State<StudioShell> createState() => _StudioShellState();
@@ -92,19 +93,10 @@ class _StudioShellState extends State<StudioShell> {
     super.dispose();
   }
 
-  static String _mobileTitle(StudioDestination dest) {
-    return switch (dest) {
-      StudioDestination.studio => 'OpenDisplay',
-      StudioDestination.tags => 'My Tags',
-      StudioDestination.widgets || StudioDestination.mirror => 'Widgets & Mirror',
-      StudioDestination.presets => 'Presets & Profiles',
-      StudioDestination.settings => 'Settings',
-    };
-  }
-
   static ({IconData icon, IconData selectedIcon, String label}) _mobileMeta(
-    StudioDestination dest,
-  ) {
+    StudioDestination dest, {
+    required bool isGroupedMirrorOnMobile,
+  }) {
     return switch (dest) {
       StudioDestination.studio => (
         icon: Icons.photo_outlined,
@@ -116,20 +108,31 @@ class _StudioShellState extends State<StudioShell> {
         selectedIcon: Icons.sell,
         label: 'My Tags',
       ),
-      StudioDestination.mirror => (
+      StudioDestination.widgets => (
         icon: Icons.widgets_outlined,
         selectedIcon: Icons.widgets,
-        label: 'Widgets & Mirror',
+        label: 'Widgets',
       ),
+      StudioDestination.mirror => isGroupedMirrorOnMobile
+          ? (
+              icon: Icons.widgets_outlined,
+              selectedIcon: Icons.widgets,
+              label: 'Widgets & Mirror',
+            )
+          : (
+              icon: Icons.notifications_none_outlined,
+              selectedIcon: Icons.notifications,
+              label: 'Mirror',
+            ),
       StudioDestination.settings => (
         icon: Icons.settings_outlined,
         selectedIcon: Icons.settings,
         label: 'Settings',
       ),
-      _ => (
-        icon: Icons.dashboard_outlined,
-        selectedIcon: Icons.dashboard,
-        label: 'Studio',
+      StudioDestination.presets => (
+        icon: Icons.tune_outlined,
+        selectedIcon: Icons.tune,
+        label: 'Presets',
       ),
     };
   }
@@ -176,25 +179,34 @@ class _StudioShellState extends State<StudioShell> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final isDesktop = constraints.maxWidth >= StudioBreakpoints.desktop;
+        final nav = StudioNavigationResolver.resolve(
+          destination: widget.destination,
+          capabilities: widget.capabilities,
+          isDesktop: isDesktop,
+        );
+        final resolvedBody = widget.bodyBuilder != null
+            ? widget.bodyBuilder!(context, nav)
+            : widget.body!;
         if (isDesktop) {
-          return _buildDesktopShell(context);
+          return _buildDesktopShell(context, nav, resolvedBody);
         }
-        return _buildMobileShell(context);
+        return _buildMobileShell(context, nav, resolvedBody);
       },
     );
   }
 
-  Widget _buildMobileShell(BuildContext context) {
-    final effectiveDest = kMobileDestinations.contains(widget.destination)
-        ? widget.destination
-        : StudioDestination.mirror;
-    final selectedIndex = kMobileDestinations.indexOf(effectiveDest);
+  Widget _buildMobileShell(
+    BuildContext context,
+    ResolvedNavigation nav,
+    Widget resolvedBody,
+  ) {
+    final destinations = nav.visibleDestinations;
 
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 16,
         title: Text(
-          _mobileTitle(effectiveDest),
+          nav.title,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
@@ -226,21 +238,34 @@ class _StudioShellState extends State<StudioShell> {
           child: Divider(height: 1),
         ),
       ),
-      body: widget.body,
+      body: resolvedBody,
       bottomNavigationBar: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           const Divider(height: 1),
           NavigationBar(
-            selectedIndex: selectedIndex,
+            selectedIndex: nav.selectedIndex,
             onDestinationSelected: (idx) =>
-                widget.onDestinationChanged(kMobileDestinations[idx]),
+                widget.onDestinationChanged(destinations[idx]),
             destinations: [
-              for (final d in kMobileDestinations)
+              for (final d in destinations)
                 NavigationDestination(
-                  icon: Icon(_mobileMeta(d).icon),
-                  selectedIcon: Icon(_mobileMeta(d).selectedIcon),
-                  label: _mobileMeta(d).label,
+                  icon: Icon(
+                    _mobileMeta(
+                      d,
+                      isGroupedMirrorOnMobile: nav.isGroupedMirrorOnMobile,
+                    ).icon,
+                  ),
+                  selectedIcon: Icon(
+                    _mobileMeta(
+                      d,
+                      isGroupedMirrorOnMobile: nav.isGroupedMirrorOnMobile,
+                    ).selectedIcon,
+                  ),
+                  label: _mobileMeta(
+                    d,
+                    isGroupedMirrorOnMobile: nav.isGroupedMirrorOnMobile,
+                  ).label,
                 ),
             ],
           ),
@@ -249,8 +274,12 @@ class _StudioShellState extends State<StudioShell> {
     );
   }
 
-  Widget _buildDesktopShell(BuildContext context) {
-    final selectedIndex = kDesktopDestinations.indexOf(widget.destination);
+  Widget _buildDesktopShell(
+    BuildContext context,
+    ResolvedNavigation nav,
+    Widget resolvedBody,
+  ) {
+    final destinations = nav.visibleDestinations;
 
     return Scaffold(
       body: Column(
@@ -264,11 +293,11 @@ class _StudioShellState extends State<StudioShell> {
                 NavigationRail(
                   extended: true,
                   minExtendedWidth: 236,
-                  selectedIndex: selectedIndex < 0 ? 0 : selectedIndex,
+                  selectedIndex: nav.selectedIndex,
                   onDestinationSelected: (idx) =>
-                      widget.onDestinationChanged(kDesktopDestinations[idx]),
+                      widget.onDestinationChanged(destinations[idx]),
                   destinations: [
-                    for (final d in kDesktopDestinations)
+                    for (final d in destinations)
                       NavigationRailDestination(
                         icon: Icon(_desktopMeta(d).icon),
                         selectedIcon: Icon(_desktopMeta(d).selectedIcon),
@@ -299,7 +328,7 @@ class _StudioShellState extends State<StudioShell> {
                   ),
                 ),
                 const VerticalDivider(width: 1),
-                Expanded(child: widget.body),
+                Expanded(child: resolvedBody),
               ],
             ),
           ),
