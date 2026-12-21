@@ -138,9 +138,10 @@ fn dns_sd_srp_txt_encodes_compact_records() {
         color_scheme: 0,
         proto_version: 3,
         supports_pipe: true,
+        msd: Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x82, 0x98, 0x01]),
         battery_mv: Some(3120),
     };
-    let mut out = [0u8; 160];
+    let mut out = [0u8; 200];
     let len = encode_dns_sd_txt(&meta, &mut out).unwrap();
     let mut entries = Vec::new();
     let mut pos = 0;
@@ -156,11 +157,12 @@ fn dns_sd_srp_txt_encodes_compact_records() {
             "mac=df:b0:9c:df:9d:48",
             "tls=0",
             "fw=3.0",
+            "pv=3",
+            "msd=0000000000000000000000829801",
             "id=OD-A1B2",
             "w=800",
             "h=480",
             "cs=0",
-            "proto=3",
             "pipe=1",
             "batt=3120",
         ]

@@ -19,6 +19,7 @@ use od_device::ota::{OtaReceiver, OtaSink};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, PipeLimits, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
+use od_device_net::discovery::{FormattedTxt, SrpTxtMetadata};
 use od_device_net::framing::StreamFrameError;
 use od_device_net::session::{
     dispatch_frame, serve_tcp_connection, FrameOutcome, PeerDecision, PeerOwnership,
@@ -290,73 +291,38 @@ pub async fn run_thread_server<
     let _ = ot.srp_set_conf(&srp_conf);
     let _ = ot.srp_autostart();
 
-    let mut w_str = heapless::String::<8>::new();
-    let mut h_str = heapless::String::<8>::new();
-    let mut cs_str = heapless::String::<4>::new();
-    let _ = write!(w_str, "{}", cfg.display.width);
-    let _ = write!(h_str, "{}", cfg.display.height);
-    let _ = write!(cs_str, "{}", cfg.display.color_scheme);
-
     let register_srp = |refresh: bool| {
         if refresh {
             let _ = ot.srp_remove_all(true);
         }
-        let mut msd_hex = heapless::String::<28>::new();
-        if let Some(msd) = crate::app::current_msd_bytes() {
-            for b in msd {
-                let _ = write!(msd_hex, "{:02x}", b);
-            }
-        }
-        let txt_with_msd = [
-            ("mac", mac_str.as_bytes()),
-            ("tls", b"0"),
-            ("fw", b"3.0"),
-            ("pv", b"3.0"),
-            ("msd", msd_hex.as_bytes()),
-            ("id", inst_str.as_bytes()),
-            ("w", w_str.as_bytes()),
-            ("h", h_str.as_bytes()),
-            ("cs", cs_str.as_bytes()),
-            ("pipe", b"1"),
-        ];
-        let txt_no_msd = [
-            ("mac", mac_str.as_bytes()),
-            ("tls", b"0"),
-            ("fw", b"3.0"),
-            ("pv", b"3.0"),
-            ("id", inst_str.as_bytes()),
-            ("w", w_str.as_bytes()),
-            ("h", h_str.as_bytes()),
-            ("cs", cs_str.as_bytes()),
-            ("pipe", b"1"),
-        ];
+        let meta = SrpTxtMetadata {
+            mac: mac_str.as_str(),
+            tls: false,
+            fw: "3.0",
+            id: inst_str.as_str(),
+            width: cfg.display.width,
+            height: cfg.display.height,
+            color_scheme: cfg.display.color_scheme,
+            proto_version: 3,
+            supports_pipe: true,
+            msd: crate::app::current_msd_bytes(),
+            battery_mv: None,
+        };
+        let formatted = FormattedTxt::from_metadata(&meta);
+        let mut pairs = [("", &[][..]); 11];
+        let count = formatted.entries(&mut pairs);
         for svc_name in ["_opendisplay._tcp", "_opendisplay._udp"] {
-            let res = if !msd_hex.is_empty() {
-                ot.srp_add_service(&SrpService {
-                    name: svc_name,
-                    instance_name: inst_str.as_str(),
-                    subtype_labels: core::iter::empty(),
-                    txt_entries: txt_with_msd.into_iter(),
-                    port: OPENDISPLAY_TCP_PORT,
-                    priority: 0,
-                    weight: 0,
-                    lease_secs: 0,
-                    key_lease_secs: 0,
-                })
-            } else {
-                ot.srp_add_service(&SrpService {
-                    name: svc_name,
-                    instance_name: inst_str.as_str(),
-                    subtype_labels: core::iter::empty(),
-                    txt_entries: txt_no_msd.into_iter(),
-                    port: OPENDISPLAY_TCP_PORT,
-                    priority: 0,
-                    weight: 0,
-                    lease_secs: 0,
-                    key_lease_secs: 0,
-                })
-            };
-            if let Err(err) = res {
+            if let Err(err) = ot.srp_add_service(&SrpService {
+                name: svc_name,
+                instance_name: inst_str.as_str(),
+                subtype_labels: core::iter::empty(),
+                txt_entries: pairs[..count].iter().copied(),
+                port: OPENDISPLAY_TCP_PORT,
+                priority: 0,
+                weight: 0,
+                lease_secs: 0,
+                key_lease_secs: 0,
+            }) {
                 defmt::warn!("thread: srp_add_service {} failed: {:?}", svc_name, err);
             }
         }

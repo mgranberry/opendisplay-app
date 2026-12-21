@@ -201,94 +201,25 @@ where
         return Ok(FrameOutcome::Continue);
     }
 
-    // Handle Direct (`0x0070`), Partial (`0x0076`), and Drive (`0x0085`) starts with
-    // `sink.begin_frame` BEFORE feeding any inline initial compressed/raw bytes.
-    if frame.len() >= 2
-        && frame[0] == 0x00
-        && matches!(
-            u32::from(frame[1]),
-            wire::CMD_DIRECT_WRITE_START
-                | wire::CMD_PARTIAL_WRITE_START
-                | wire::CMD_DRIVE_WRITE_START
+    if let Some(outcome) = device
+        .dispatch_upload_start_with_sink(
+            generation,
+            frame,
+            control.current_config(),
+            control.temperature_c(),
+            control.ident().display,
+            false,
+            config_scratch,
+            chunk_buf,
+            sink,
         )
+        .await
+        .map_err(TcpSessionError::Device)?
     {
         config_writer.reset();
-        let op_byte = frame[1];
-        let temp_c = control.temperature_c();
-        device.set_temperature_c(temp_c);
-        sink.set_temperature_c(temp_c);
-        let (reply, initial_offset) = if u32::from(op_byte) == wire::CMD_DRIVE_WRITE_START {
-            device
-                .handle_drive_write_start_with_scratch(
-                    generation,
-                    frame,
-                    control.current_config(),
-                    Some(config_scratch),
-                )
-                .map_err(TcpSessionError::Device)?
-        } else {
-            device
-                .handle_direct_or_partial_start(generation, frame)
-                .map_err(TcpSessionError::Device)?
-        };
         cadence.on_activity(t_rx, device.is_upload_active());
-        if reply.abort_pending {
-            sink.abort().await;
-        }
-        if reply.begin_frame_pending {
-            let display = reply.active_display.unwrap_or(control.ident().display);
-            sink.select_drive_mode(reply.drive_mode);
-            if sink.begin_frame(display, reply.partial_rect).await.is_err() {
-                device.abort_upload(generation);
-                sink.abort().await;
-                let mut nack = [wire::RESP_NACK as u8, op_byte, 0, 0];
-                let nack_len = if u32::from(op_byte) == wire::CMD_DRIVE_WRITE_START {
-                    nack[2] = wire::OD_ERR_DRIVE_PANEL_BUSY as u8;
-                    nack[3] = reply.drive_mode.unwrap_or(0);
-                    4
-                } else if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START {
-                    nack[2] = od_proto::direct::PartialNack::Stream.to_wire();
-                    3
-                } else {
-                    2
-                };
-                send_reply(&nack[..nack_len])
-                    .await
-                    .map_err(TcpSessionError::Frame)?;
-                return Ok(FrameOutcome::Continue);
-            }
-            if initial_offset < frame.len()
-                && device
-                    .feed_initial_drive_data_streaming(
-                        generation,
-                        &frame[initial_offset..],
-                        chunk_buf,
-                        async |offset, chunk| sink.write_chunk(offset as usize, chunk).await,
-                    )
-                    .await
-                    .is_err()
-            {
-                device.abort_upload(generation);
-                sink.abort().await;
-                let mut nack = [wire::RESP_NACK as u8, op_byte, 0, 0];
-                let nack_len = if u32::from(op_byte) == wire::CMD_DRIVE_WRITE_START {
-                    nack[2] = wire::OD_ERR_DRIVE_BAD_SIZE as u8;
-                    nack[3] = reply.drive_mode.unwrap_or(0);
-                    4
-                } else if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START {
-                    nack[2] = od_proto::direct::PartialNack::Stream.to_wire();
-                    3
-                } else {
-                    2
-                };
-                send_reply(&nack[..nack_len])
-                    .await
-                    .map_err(TcpSessionError::Frame)?;
-                return Ok(FrameOutcome::Continue);
-            }
-        }
-        if !reply.response().is_empty() {
-            send_reply(reply.response())
+        if !outcome.reply.response().is_empty() {
+            send_reply(outcome.reply.response())
                 .await
                 .map_err(TcpSessionError::Frame)?;
         }

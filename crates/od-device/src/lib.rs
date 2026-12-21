@@ -1568,6 +1568,33 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
 ///
 /// Each live connection must receive a distinct generation from the transport.
 /// The owner is released explicitly on disconnect or after a complete upload.
+/// Outcome of [`SharedDevice::dispatch_upload_start_with_sink`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadStartOutcome {
+    pub reply: DeviceReply,
+    pub deferred_begin_frame: Option<(DisplayConfiguration, Option<PartialRect>)>,
+    pub had_inline_data: bool,
+}
+
+fn encode_upload_start_nack(
+    op_byte: u8,
+    drive_mode: Option<u8>,
+    drive_code: u8,
+) -> Result<DeviceReply, DeviceError> {
+    let mut nack = [wire::RESP_NACK as u8, op_byte, 0, 0];
+    let len = if u32::from(op_byte) == wire::CMD_DRIVE_WRITE_START {
+        nack[2] = drive_code;
+        nack[3] = drive_mode.unwrap_or(0);
+        4
+    } else if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START {
+        nack[2] = od_proto::direct::PartialNack::Stream.to_wire();
+        3
+    } else {
+        2
+    };
+    DeviceReply::from_slice(&nack[..len], false, false, None)
+}
+
 pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
     owner: Option<u32>,
@@ -1743,6 +1770,128 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
     pub fn set_pipe_limits(&mut self, limits: PipeLimits) -> Result<(), DeviceError> {
         self.core.set_pipe_limits(limits)
+    }
+
+    /// Single-source-of-truth dispatcher for `CMD_DIRECT_WRITE_START` (`0x0070`),
+    /// `CMD_PARTIAL_WRITE_START` (`0x0076`), and `CMD_DRIVE_WRITE_START` (`0x0085`).
+    ///
+    /// Returns `Ok(None)` if `request` is not one of those three start opcodes.
+    /// Otherwise validates the header, runs `sink.begin_frame` (or validates + preheats
+    /// when `defer_empty_drive_begin` is `true` for a header-only `DRIVE_WRITE_START`),
+    /// streams any inline initial payload bytes into `sink`, and returns the exact wire
+    /// ACK or NACK reply.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_upload_start_with_sink<S: DisplaySink>(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+        config_blob: &[u8],
+        temp_c: i8,
+        default_display: DisplayConfiguration,
+        defer_empty_drive_begin: bool,
+        sequence_scratch: &mut [u8],
+        chunk_buf: &mut [u8],
+        sink: &mut S,
+    ) -> Result<Option<UploadStartOutcome>, DeviceError> {
+        if request.len() < 2 || request[0] != CURRENT_COMMAND_ENVELOPE_PREFIX {
+            return Ok(None);
+        }
+        let op_byte = request[1];
+        let is_drive = u32::from(op_byte) == wire::CMD_DRIVE_WRITE_START;
+        let is_partial = u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START;
+        let is_direct = u32::from(op_byte) == wire::CMD_DIRECT_WRITE_START;
+        if !is_drive && !is_partial && !is_direct {
+            return Ok(None);
+        }
+
+        self.set_temperature_c(temp_c);
+        sink.set_temperature_c(temp_c);
+
+        let (reply, initial_offset) = if is_drive {
+            self.handle_drive_write_start_with_scratch(
+                generation,
+                request,
+                config_blob,
+                Some(sequence_scratch),
+            )?
+        } else {
+            self.handle_direct_or_partial_start(generation, request)?
+        };
+
+        let mut outcome = UploadStartOutcome {
+            reply,
+            deferred_begin_frame: None,
+            had_inline_data: initial_offset < request.len(),
+        };
+
+        if outcome.reply.abort_pending {
+            sink.abort().await;
+        }
+        if !outcome.reply.begin_frame_pending {
+            return Ok(Some(outcome));
+        }
+
+        let target_display = outcome.reply.active_display.unwrap_or(default_display);
+        sink.select_drive_mode(outcome.reply.drive_mode);
+
+        if is_drive && defer_empty_drive_begin && initial_offset >= request.len() {
+            if sink
+                .validate_begin_frame(target_display, outcome.reply.partial_rect)
+                .is_err()
+            {
+                self.abort_upload(generation);
+                sink.abort().await;
+                let nack = [
+                    wire::RESP_NACK as u8,
+                    op_byte,
+                    wire::OD_ERR_DRIVE_SEQ_UNSUPPORTED as u8,
+                    outcome.reply.drive_mode.unwrap_or(0),
+                ];
+                outcome.reply = DeviceReply::from_slice(&nack, false, false, None)?;
+                return Ok(Some(outcome));
+            }
+            sink.preheat().await;
+            outcome.deferred_begin_frame = Some((target_display, outcome.reply.partial_rect));
+            return Ok(Some(outcome));
+        }
+
+        if sink
+            .begin_frame(target_display, outcome.reply.partial_rect)
+            .await
+            .is_err()
+        {
+            self.abort_upload(generation);
+            sink.abort().await;
+            outcome.reply = encode_upload_start_nack(
+                op_byte,
+                outcome.reply.drive_mode,
+                wire::OD_ERR_DRIVE_PANEL_BUSY as u8,
+            )?;
+            return Ok(Some(outcome));
+        }
+
+        if initial_offset < request.len()
+            && self
+                .feed_initial_drive_data_streaming(
+                    generation,
+                    &request[initial_offset..],
+                    chunk_buf,
+                    async |offset, chunk| sink.write_chunk(offset as usize, chunk).await,
+                )
+                .await
+                .is_err()
+        {
+            self.abort_upload(generation);
+            sink.abort().await;
+            outcome.reply = encode_upload_start_nack(
+                op_byte,
+                outcome.reply.drive_mode,
+                wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+            )?;
+            return Ok(Some(outcome));
+        }
+
+        Ok(Some(outcome))
     }
 
     pub fn handle_drive_write_start(

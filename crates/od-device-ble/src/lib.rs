@@ -2199,252 +2199,54 @@ where
                         }
                     } else if pkt_bytes.len() >= 2
                         && pkt_bytes[0] == 0x00
-                        && (pkt_bytes[1] == wire::CMD_DIRECT_WRITE_START as u8
-                            || pkt_bytes[1] == wire::CMD_PARTIAL_WRITE_START as u8)
-                    {
-                        config_writer.reset();
-                        let op_byte = pkt_bytes[1];
-                        let pkt_len = pkt_bytes.len() as u32;
-                        let pkt_start = Instant::now();
-                        if let Ok((result, initial_offset)) =
-                            client.handle_direct_or_partial_start(pkt_bytes)
-                        {
-                            let reply_bytes = result.response();
-                            response_len = reply_bytes.len();
-                            response[..response_len].copy_from_slice(reply_bytes);
-                            let mut bf_us = 0u64;
-                            let mut pkt_spi_us = 0u64;
-                            if result.begin_frame_pending {
-                                set_transfer_activity(monitor, persistence, true);
-                                timings.reset();
-                                timings.start_conn_interval_us =
-                                    connection.raw().params().conn_interval.as_micros() as u32;
-                                let bf_start = Instant::now();
-                                upload_start = Some(bf_start);
-                                sink.set_temperature_c(live_temp_c(persistence));
-                                let bf_res = sink.begin_frame(display, result.partial_rect).await;
-                                bf_us = bf_start.elapsed().as_micros();
-                                timings.begin_frame_us = bf_us;
-                                if bf_res.is_err() {
-                                    client.abort_upload();
-                                    set_transfer_activity(monitor, persistence, false);
-                                    sink.abort().await;
-                                    response[0] = wire::RESP_NACK as u8;
-                                    response[1] = op_byte;
-                                    if op_byte == wire::CMD_PARTIAL_WRITE_START as u8 {
-                                        response[2] =
-                                            od_proto::direct::PartialNack::Stream.to_wire();
-                                        response_len = 3;
-                                    } else {
-                                        response_len = 2;
-                                    }
-                                    persistence.on_transfer_timings(&timings);
-                                    timings.reset();
-                                    upload_start = None;
-                                } else if initial_offset < pkt_bytes.len() {
-                                    let mut first_spi_chunk = true;
-                                    let feed_res = client
-                                        .feed_initial_drive_data_streaming(
-                                            &pkt_bytes[initial_offset..],
-                                            session_scratch,
-                                            async |offset, packed| {
-                                                if first_spi_chunk {
-                                                    first_spi_chunk = false;
-                                                    timings.record_pkt_to_spi(
-                                                        pkt_start.elapsed().as_micros(),
-                                                    );
-                                                }
-                                                let spi_start = Instant::now();
-                                                let res = sink
-                                                    .write_chunk(offset as usize, packed)
-                                                    .await
-                                                    .map_err(|_| ());
-                                                pkt_spi_us = pkt_spi_us.saturating_add(
-                                                    spi_start.elapsed().as_micros(),
-                                                );
-                                                res
-                                            },
-                                        )
-                                        .await;
-                                    if feed_res.is_err() {
-                                        client.abort_upload();
-                                        set_transfer_activity(monitor, persistence, false);
-                                        sink.abort().await;
-                                        response[0] = wire::RESP_NACK as u8;
-                                        response[1] = op_byte;
-                                        if op_byte == wire::CMD_PARTIAL_WRITE_START as u8 {
-                                            response[2] = wire::OD_ERR_PARTIAL_STREAM as u8;
-                                            response_len = 3;
-                                        } else {
-                                            response_len = 2;
-                                        }
-                                        persistence.on_transfer_timings(&timings);
-                                        timings.reset();
-                                        upload_start = None;
-                                    } else {
-                                        timings.spi_write_us =
-                                            timings.spi_write_us.saturating_add(pkt_spi_us);
-                                    }
-                                }
-                            }
-                            if client.is_upload_active() {
-                                let dispatch_us =
-                                    pkt_start.elapsed().as_micros().saturating_sub(bf_us);
-                                let non_spi_us = dispatch_us.saturating_sub(pkt_spi_us);
-                                timings.frames_rx = timings.frames_rx.saturating_add(1);
-                                timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
-                                timings.ble_dispatch_us =
-                                    timings.ble_dispatch_us.saturating_add(dispatch_us);
-                                if initial_offset < pkt_bytes.len() && client.is_upload_compressed()
-                                {
-                                    timings.inflate_us =
-                                        timings.inflate_us.saturating_add(non_spi_us);
-                                } else {
-                                    timings.proto_us = timings.proto_us.saturating_add(non_spi_us);
-                                }
-                                timings.inflate_and_proto_us =
-                                    timings.inflate_us.saturating_add(timings.proto_us);
-                            }
-                            abort_pending = result.abort_pending;
-                            set_transfer_activity(monitor, persistence, client.is_upload_active());
-                            if result.is_ack() || response_len == 0 {
-                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            }
-                        }
-                    } else if pkt_bytes.len() >= 2
-                        && pkt_bytes[0] == 0x00
-                        && pkt_bytes[1] == wire::CMD_DRIVE_WRITE_START as u8
+                        && matches!(
+                            u32::from(pkt_bytes[1]),
+                            wire::CMD_DIRECT_WRITE_START
+                                | wire::CMD_PARTIAL_WRITE_START
+                                | wire::CMD_DRIVE_WRITE_START
+                        )
                     {
                         config_writer.reset();
                         let pkt_len = pkt_bytes.len() as u32;
                         let pkt_start = Instant::now();
                         let temp_c = live_temp_c(persistence);
-                        client.set_temperature_c(temp_c);
-                        sink.set_temperature_c(temp_c);
-                        if let Ok((result, initial_offset)) = client.handle_drive_write_start(
-                            pkt_bytes,
-                            persistence.current_config(),
-                            Some(session_scratch),
-                        ) {
-                            let reply_bytes = result.response();
+                        let (seq_scratch, chunk_scratch) = session_scratch
+                            .split_at_mut(session_scratch.len().saturating_sub(256).max(1));
+                        if let Ok(Some(outcome)) = client
+                            .dispatch_upload_start_with_sink(
+                                pkt_bytes,
+                                persistence.current_config(),
+                                temp_c,
+                                display,
+                                true,
+                                seq_scratch,
+                                chunk_scratch,
+                                sink,
+                            )
+                            .await
+                        {
+                            let reply_bytes = outcome.reply.response();
                             response_len = reply_bytes.len();
                             response[..response_len].copy_from_slice(reply_bytes);
-                            let mut bf_us = 0u64;
-                            let mut pkt_spi_us = 0u64;
-                            if result.begin_frame_pending {
-                                set_transfer_activity(monitor, persistence, true);
+                            deferred_begin_frame = outcome.deferred_begin_frame;
+                            abort_pending = outcome.reply.abort_pending;
+                            if client.is_upload_active() {
                                 timings.reset();
                                 timings.start_conn_interval_us =
                                     connection.raw().params().conn_interval.as_micros() as u32;
-                                let target_display = result.active_display.unwrap_or(display);
-                                sink.select_drive_mode(result.drive_mode);
-                                if initial_offset >= pkt_bytes.len() {
-                                    // No inline image data: validate mode/sequence synchronously,
-                                    // ACK START immediately, and overlap panel wake with BLE RX.
-                                    if sink
-                                        .validate_begin_frame(target_display, result.partial_rect)
-                                        .is_err()
-                                    {
-                                        client.abort_upload();
-                                        set_transfer_activity(monitor, persistence, false);
-                                        sink.abort().await;
-                                        response[0] = wire::RESP_NACK as u8;
-                                        response[1] = wire::CMD_DRIVE_WRITE_START as u8;
-                                        response[2] = wire::OD_ERR_DRIVE_SEQ_UNSUPPORTED as u8;
-                                        response[3] = result.drive_mode.unwrap_or(0);
-                                        response_len = 4;
-                                        persistence.on_transfer_timings(&timings);
-                                        timings.reset();
-                                        upload_start = None;
-                                    } else {
-                                        sink.preheat().await;
-                                        deferred_begin_frame =
-                                            Some((target_display, result.partial_rect));
-                                    }
-                                } else {
-                                    let bf_start = Instant::now();
-                                    upload_start = Some(bf_start);
-                                    let bf_res =
-                                        sink.begin_frame(target_display, result.partial_rect).await;
-                                    bf_us = bf_start.elapsed().as_micros();
-                                    timings.begin_frame_us = bf_us;
-                                    if bf_res.is_err() {
-                                        client.abort_upload();
-                                        set_transfer_activity(monitor, persistence, false);
-                                        sink.abort().await;
-                                        response[0] = wire::RESP_NACK as u8;
-                                        response[1] = wire::CMD_DRIVE_WRITE_START as u8;
-                                        response[2] = wire::OD_ERR_DRIVE_PANEL_BUSY as u8;
-                                        response[3] = result.drive_mode.unwrap_or(0);
-                                        response_len = 4;
-                                        persistence.on_transfer_timings(&timings);
-                                        timings.reset();
-                                        upload_start = None;
-                                    } else {
-                                        let mut first_spi_chunk = true;
-                                        let feed_res = client
-                                            .feed_initial_drive_data_streaming(
-                                                &pkt_bytes[initial_offset..],
-                                                session_scratch,
-                                                async |offset, packed| {
-                                                    if first_spi_chunk {
-                                                        first_spi_chunk = false;
-                                                        timings.record_pkt_to_spi(
-                                                            pkt_start.elapsed().as_micros(),
-                                                        );
-                                                    }
-                                                    let spi_start = Instant::now();
-                                                    let res = sink
-                                                        .write_chunk(offset as usize, packed)
-                                                        .await
-                                                        .map_err(|_| ());
-                                                    pkt_spi_us = pkt_spi_us.saturating_add(
-                                                        spi_start.elapsed().as_micros(),
-                                                    );
-                                                    res
-                                                },
-                                            )
-                                            .await;
-                                        if feed_res.is_err() {
-                                            client.abort_upload();
-                                            set_transfer_activity(monitor, persistence, false);
-                                            sink.abort().await;
-                                            response[0] = wire::RESP_NACK as u8;
-                                            response[1] = wire::CMD_DRIVE_WRITE_START as u8;
-                                            response[2] = wire::OD_ERR_DRIVE_BAD_SIZE as u8;
-                                            response[3] = result.drive_mode.unwrap_or(0);
-                                            response_len = 4;
-                                            persistence.on_transfer_timings(&timings);
-                                            timings.reset();
-                                            upload_start = None;
-                                        } else {
-                                            timings.spi_write_us =
-                                                timings.spi_write_us.saturating_add(pkt_spi_us);
-                                        }
-                                    }
+                                if deferred_begin_frame.is_none() {
+                                    upload_start = Some(pkt_start);
+                                    timings.begin_frame_us = pkt_start.elapsed().as_micros();
                                 }
-                            }
-                            if client.is_upload_active() {
-                                let dispatch_us =
-                                    pkt_start.elapsed().as_micros().saturating_sub(bf_us);
-                                let non_spi_us = dispatch_us.saturating_sub(pkt_spi_us);
                                 timings.frames_rx = timings.frames_rx.saturating_add(1);
                                 timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
-                                timings.ble_dispatch_us =
-                                    timings.ble_dispatch_us.saturating_add(dispatch_us);
-                                if initial_offset < pkt_bytes.len() && client.is_upload_compressed()
-                                {
-                                    timings.inflate_us =
-                                        timings.inflate_us.saturating_add(non_spi_us);
-                                } else {
-                                    timings.proto_us = timings.proto_us.saturating_add(non_spi_us);
-                                }
-                                timings.inflate_and_proto_us =
-                                    timings.inflate_us.saturating_add(timings.proto_us);
+                            } else if outcome.reply.begin_frame_pending {
+                                persistence.on_transfer_timings(&timings);
+                                timings.reset();
+                                upload_start = None;
                             }
-                            abort_pending = result.abort_pending;
                             set_transfer_activity(monitor, persistence, client.is_upload_active());
-                            if result.is_ack() || response_len == 0 {
+                            if outcome.reply.is_ack() || response_len == 0 {
                                 deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             }
                         }
@@ -2980,8 +2782,32 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         Ok(Self { device, generation })
     }
 
-    fn set_temperature_c(&self, temp_c: i8) {
-        self.device.borrow_mut().set_temperature_c(temp_c);
+    #[allow(clippy::await_holding_refcell_ref, clippy::too_many_arguments)]
+    async fn dispatch_upload_start_with_sink<S: DisplaySink>(
+        &self,
+        request: &[u8],
+        config_blob: &[u8],
+        temp_c: i8,
+        default_display: DisplayConfiguration,
+        defer_empty_drive_begin: bool,
+        sequence_scratch: &mut [u8],
+        chunk_buf: &mut [u8],
+        sink: &mut S,
+    ) -> Result<Option<od_device::UploadStartOutcome>, DeviceError> {
+        self.device
+            .borrow_mut()
+            .dispatch_upload_start_with_sink(
+                self.generation,
+                request,
+                config_blob,
+                temp_c,
+                default_display,
+                defer_empty_drive_begin,
+                sequence_scratch,
+                chunk_buf,
+                sink,
+            )
+            .await
     }
 
     fn has_pending_sack(&self) -> bool {
@@ -3060,22 +2886,7 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         self.device.borrow_mut().abort_upload(self.generation)
     }
 
-    fn handle_drive_write_start(
-        &self,
-        request: &[u8],
-        config_blob: &[u8],
-        sequence_scratch: Option<&mut [u8]>,
-    ) -> Result<(DeviceReply, usize), DeviceError> {
-        self.device
-            .borrow_mut()
-            .handle_drive_write_start_with_scratch(
-                self.generation,
-                request,
-                config_blob,
-                sequence_scratch,
-            )
-    }
-
+    #[cfg(test)]
     fn handle_direct_or_partial_start(
         &self,
         request: &[u8],
@@ -3085,6 +2896,7 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
             .handle_direct_or_partial_start(self.generation, request)
     }
 
+    #[cfg(test)]
     #[allow(clippy::await_holding_refcell_ref)]
     async fn feed_initial_drive_data_streaming(
         &self,
