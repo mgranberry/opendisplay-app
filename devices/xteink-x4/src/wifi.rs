@@ -330,9 +330,10 @@ pub async fn run_wifi_server<
             all_ok
         };
 
+        let mut mdns_dirty = false;
         if mdns_bound {
             if let Some(ip) = last_ip {
-                let _ = send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await;
+                mdns_dirty = !send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await;
             }
         }
 
@@ -344,7 +345,6 @@ pub async fn run_wifi_server<
         let udp_cfg_writer = UDP_CFG_WRITER.init_with(ConfigWriteReassembler::new);
         let mut last_mdns_tx = Instant::now();
         let mut next_mdns_refresh = last_mdns_tx + Duration::from_secs(DISCOVERY_REFRESH_SECS);
-        let mut mdns_dirty = false;
 
         loop {
             if let Some(cfg) = stack.config_v4() {
@@ -353,12 +353,15 @@ pub async fn run_wifi_server<
                     last_ip = Some(ip);
                     esp_println::println!("wifi: ipv4={}", ip);
                     if mdns_bound {
-                        let _ =
-                            send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await;
+                        if send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await {
+                            mdns_dirty = false;
+                        } else {
+                            // Keep pending telemetry/discovery dirty for prompt retry (R8).
+                            mdns_dirty = true;
+                        }
                         last_mdns_tx = Instant::now();
                         next_mdns_refresh =
                             last_mdns_tx + Duration::from_secs(DISCOVERY_REFRESH_SECS);
-                        mdns_dirty = false;
                     }
                 }
             }

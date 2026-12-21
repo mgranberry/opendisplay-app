@@ -206,7 +206,13 @@ class TransportAttempt {
   bool connectionObserved = false;
   bool isConnected = false;
   bool connectTerminal = true;
+  bool connectSucceeded = false;
+  bool closeObserved = false;
   int connectSeq = 0;
+
+  /// True while either an observed connection is still open, or a successful
+  /// `connect()` has not yet been closed by a correlated disconnect event (`B1`).
+  bool get needsClose => isConnected || (connectSucceeded && !closeObserved);
   Future<void>? connectFuture;
   Completer<void>? disconnectConfirmed;
 
@@ -1149,6 +1155,7 @@ class TransportRunner {
       if (connected) {
         attempt.connectionObserved = true;
         attempt.isConnected = true;
+        attempt.closeObserved = false;
         attempt.connectSeq += 1;
         final waiter = attempt.disconnectConfirmed;
         if (waiter == null || waiter.isCompleted) {
@@ -1156,6 +1163,9 @@ class TransportRunner {
         }
       } else {
         attempt.isConnected = false;
+        if (attempt.connectionObserved || attempt.connectSucceeded) {
+          attempt.closeObserved = true;
+        }
         final waiter = attempt.disconnectConfirmed;
         if (waiter != null && !waiter.isCompleted) {
           waiter.complete();
@@ -1183,6 +1193,7 @@ class TransportRunner {
     connectFuture.then(
       (_) {
         attempt.connectTerminal = true;
+        attempt.connectSucceeded = true;
       },
       onError: (_) {
         attempt.connectTerminal = true;
@@ -1472,10 +1483,10 @@ class TransportRunner {
 
       final pendingConnect = attempt.connectFuture;
       final needsDeferred =
-          !attempt.connectTerminal || !disconnectSettled || attempt.isConnected;
+          !attempt.connectTerminal || !disconnectSettled || attempt.needsClose;
       if (needsDeferred) {
         deferredRelease = true;
-        if (disconnectSettled && attempt.isConnected) {
+        if (disconnectSettled && attempt.needsClose) {
           debugPrint(
             'BLE disconnect returned while still connected ($bleAddress, '
             'reason=${attempt.retirementReason}); holding lease until disconnect event',
@@ -1545,8 +1556,8 @@ class TransportRunner {
         }
       } catch (_) {}
     }
-    // Loop until connect is terminal AND no observed connection remains open.
-    while (attempt.isConnected) {
+    // Loop until connect is terminal AND no observed/successful connection lacks closure (`B1`).
+    while (attempt.needsClose) {
       if (attempt.connectSeq > lastDisconnectSeq) {
         lastDisconnectSeq = attempt.connectSeq;
         final retryDisconnect = Future<void>.sync(
@@ -1556,7 +1567,7 @@ class TransportRunner {
           await retryDisconnect.timeout(_gattDisconnectTimeout);
         } catch (_) {}
       }
-      if (!attempt.isConnected) {
+      if (!attempt.needsClose) {
         break;
       }
       final waiter = attempt.disconnectConfirmed ??= Completer<void>();

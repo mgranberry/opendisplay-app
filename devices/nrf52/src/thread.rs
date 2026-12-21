@@ -311,6 +311,10 @@ pub async fn run_thread_server<
     let _ = ot.srp_autostart();
 
     let udp_service_bound = core::sync::atomic::AtomicBool::new(false);
+    let srp_udp_bound_sig: embassy_sync::signal::Signal<
+        embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+        (),
+    > = embassy_sync::signal::Signal::new();
     let register_srp = |refresh: bool| -> bool {
         if refresh {
             let _ = ot.srp_remove_all(true);
@@ -519,7 +523,10 @@ pub async fn run_thread_server<
             match select3(
                 ot.wait_changed(),
                 srp_timer_fut,
-                crate::app::wait_msd_changed(),
+                embassy_futures::select::select(
+                    crate::app::wait_msd_changed(),
+                    srp_udp_bound_sig.wait(),
+                ),
             )
             .await
             {
@@ -540,7 +547,27 @@ pub async fn run_thread_server<
                         }
                     }
                 }
-                Either3::Third(()) => {
+                Either3::Third(embassy_futures::select::Either::Second(())) => {
+                    // UDP socket just became bound: republish SRP immediately so
+                    // `_opendisplay._udp` does not lag until the 240s refresh (R5).
+                    let now = Instant::now();
+                    if last_addr.is_some() {
+                        let ok = register_srp(true);
+                        last_srp_refresh = now;
+                        srp_dirty = !ok;
+                        if ok {
+                            srp_retry_after = None;
+                            next_srp_refresh = now + Duration::from_secs(SRP_REFRESH_SECS);
+                        } else {
+                            let retry_at = now + Duration::from_secs(SRP_RETRY_SECS);
+                            srp_retry_after = Some(retry_at);
+                            next_srp_refresh = retry_at;
+                        }
+                    } else {
+                        srp_dirty = true;
+                    }
+                }
+                Either3::Third(embassy_futures::select::Either::First(())) => {
                     let now = Instant::now();
                     let retry_elapsed = srp_retry_after.is_none_or(|t| now >= t);
                     if last_addr.is_some()
@@ -625,6 +652,7 @@ pub async fn run_thread_server<
                 Ok(()) => {
                     udp_bound = true;
                     udp_service_bound.store(true, core::sync::atomic::Ordering::Release);
+                    srp_udp_bound_sig.signal(());
                 }
                 Err(err) => {
                     udp_service_bound.store(false, core::sync::atomic::Ordering::Release);
