@@ -1553,16 +1553,16 @@ class TransportRunner {
       attempt.connectTerminal = true;
       await Future<void>.delayed(Duration.zero);
     }
-    if (initialDisconnect != null) {
-      // Only wait for the hung initial disconnect if no transition has already
-      // superseded it while the caller was awaiting the disconnect timeout (`B1`).
-      if (attempt.needsClose && attempt.connectSeq <= lastDisconnectSeq) {
-        try {
-          final wake = Completer<void>();
-          attempt.teardownWake = wake;
-          await Future.any<void>([initialDisconnect, wake.future]);
-        } catch (_) {}
-      }
+    // Only wait for a hung initial disconnect if no transition already
+    // superseded it while awaiting the disconnect timeout (`B1`).
+    if (initialDisconnect != null &&
+        attempt.needsClose &&
+        attempt.connectSeq <= lastDisconnectSeq) {
+      try {
+        final wake = Completer<void>();
+        attempt.teardownWake = wake;
+        await Future.any<void>([initialDisconnect, wake.future]);
+      } catch (_) {}
     }
     // Loop until connect is terminal AND no observed/successful connection lacks closure (`B1`).
     while (attempt.needsClose) {
