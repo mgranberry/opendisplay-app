@@ -18,7 +18,6 @@ import android.os.PowerManager
 import io.flutter.FlutterInjector
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
-import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -52,10 +51,6 @@ class MirrorBackgroundService : Service() {
         private const val CHANNEL_ID = "od_bg_mirror"
         private const val NOTIFICATION_ID = 0x4F4410
         private const val BG_CHANNEL = "org.opendisplay.studio/bg_mirror"
-        private const val DEVICE_STORE_CHANNEL = "org.opendisplay.studio/device_store"
-        private const val NOTIFICATION_MIRROR_CHANNEL = "org.opendisplay.studio/notification_mirror"
-        private const val WIDGET_MIRROR_CHANNEL = "org.opendisplay.studio/widget_mirror"
-        private const val DEVICE_STORE_KEY = "state_json"
         private const val SAFETY_TIMEOUT_MS = 85_000L
         private const val WAKELOCK_TIMEOUT_MS = 95_000L
         private const val IMMEDIATE_TRIGGER_DEBOUNCE_MS = 1_500L
@@ -154,9 +149,10 @@ class MirrorBackgroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var flutterEngine: FlutterEngine? = null
+    private var bgChannel: MethodChannel? = null
+    private var channelRegistration: StudioChannelRegistration? = null
     private var widgetMirrorHost: AppWidgetMirrorHost? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private var runActive = false
     private var runGeneration: Long = 0L
     private var pendingRerun = false
@@ -391,119 +387,37 @@ class MirrorBackgroundService : Service() {
         flutterEngine = engine
         val messenger = engine.dartExecutor.binaryMessenger
 
-        MethodChannel(messenger, BG_CHANNEL).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "finishRun" -> {
-                    val status = call.argument<String>("status") ?: "ok"
-                    val summary = call.argument<String>("summary") ?: ""
-                    val nextDelayMs = (call.argument<Number>("nextDelayMs"))?.toLong()
-                    MirrorJobScheduler.recordStatus(applicationContext, status, summary)
-                    result.success(true)
-                    mainHandler.post { finishActiveRun(myGen, status, summary, nextDelayMs) }
-                }
-                else -> result.notImplemented()
-            }
-        }
-
-        MethodChannel(messenger, DEVICE_STORE_CHANNEL).setMethodCallHandler { call, result ->
-            val prefs = getSharedPreferences(MirrorJobScheduler.PREFS_NAME, MODE_PRIVATE)
-            when (call.method) {
-                "load" -> result.success(prefs.getString(DEVICE_STORE_KEY, null))
-                "save" -> {
-                    prefs.edit().putString(DEVICE_STORE_KEY, call.argument<String>("json")).apply()
-                    result.success(true)
-                }
-                "loadMirrorRules" -> result.success(prefs.getString(MirrorJobScheduler.KEY_MIRROR_RULES, null))
-                "saveMirrorRules" -> {
-                    prefs.edit().putString(MirrorJobScheduler.KEY_MIRROR_RULES, call.argument<String>("json")).apply()
-                    result.success(true)
-                }
-                "mutateMirrorRule" -> {
-                    @Suppress("UNCHECKED_CAST")
-                    val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
-                    result.success(
-                        MirrorJobScheduler.applyRuleMutation(applicationContext, args),
-                    )
-                }
-                "loadMirrorPolicy" -> result.success(
-                    prefs.getString(MirrorJobScheduler.KEY_MIRROR_POLICY, null),
-                )
-                "saveMirrorPolicy" -> {
-                    prefs.edit().putString(MirrorJobScheduler.KEY_MIRROR_POLICY, call.argument<String>("json")).apply()
-                    result.success(true)
-                }
-                "loadWidgetLayouts" -> result.success(prefs.getString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, null))
-                "saveWidgetLayouts" -> {
-                    prefs.edit().putString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, call.argument<String>("json")).apply()
-                    result.success(true)
-                }
-                "acquireMulticastLock" -> result.success(acquireMulticastLock())
-                "releaseMulticastLock" -> {
-                    releaseMulticastLock()
-                    result.success(true)
-                }
-                "getBackgroundMirrorStatus" -> result.success(MirrorJobScheduler.getStatus(applicationContext))
-                else -> result.notImplemented()
-            }
-        }
-
-        MethodChannel(messenger, NOTIFICATION_MIRROR_CHANNEL).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "isAccessEnabled" -> result.success(NotificationMirrorService.isAccessEnabled(this))
-                "getCapturedNotifications" -> result.success(NotificationMirrorService.getCaptured())
-                "getNotificationAssets" -> {
-                    val key = call.argument<String>("key")
-                        ?: return@setMethodCallHandler result.error("bad_args", "Missing key", null)
-                    result.success(NotificationMirrorService.getAssets(key))
-                }
-                else -> result.notImplemented()
-            }
-        }
-
-        MethodChannel(messenger, WIDGET_MIRROR_CHANNEL).setMethodCallHandler { call: MethodCall, result ->
-            when (call.method) {
-                "getBoundWidgets" -> result.success(host.getBoundWidgets())
-                "captureWidgetSnapshot" -> {
-                    val appWidgetId = call.argument<Int>("appWidgetId")
-                        ?: return@setMethodCallHandler result.error("bad_args", "Missing appWidgetId", null)
-                    val width = call.argument<Int>("width")
-                        ?: return@setMethodCallHandler result.error("bad_args", "Missing width", null)
-                    val height = call.argument<Int>("height")
-                        ?: return@setMethodCallHandler result.error("bad_args", "Missing height", null)
-                    val scaleFactor = (call.argument<Double>("scaleFactor") ?: 1.0).toFloat()
-                    val targetDensity = (call.argument<Double>("targetDensity") ?: 0.0).toFloat()
-                    mainHandler.post {
-                        val bitmap = try {
-                            host.renderSnapshotBitmap(
-                                appWidgetId,
-                                width,
-                                height,
-                                scaleFactor = scaleFactor,
-                                targetDensityOverride = targetDensity,
-                            )
-                        } catch (err: Exception) {
-                            result.error("snapshot_failed", err.message, null)
-                            return@post
+        bgChannel = MethodChannel(messenger, BG_CHANNEL).also { ch ->
+            ch.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "finishRun" -> {
+                        if (!runActive || runGeneration != myGen) {
+                            result.success(false)
+                            return@setMethodCallHandler
                         }
-                        ioExecutor.execute {
-                            try {
-                                val png = host.encodeAndRecyclePng(bitmap)
-                                mainHandler.post {
-                                    if (runActive && runGeneration == myGen) result.success(png)
-                                }
-                            } catch (err: Exception) {
-                                mainHandler.post {
-                                    if (runActive && runGeneration == myGen) {
-                                        result.error("snapshot_failed", err.message, null)
-                                    }
-                                }
-                            }
-                        }
+                        val status = call.argument<String>("status") ?: "ok"
+                        val summary = call.argument<String>("summary") ?: ""
+                        val nextDelayMs = (call.argument<Number>("nextDelayMs"))?.toLong()
+                        MirrorJobScheduler.recordStatus(applicationContext, status, summary)
+                        result.success(true)
+                        mainHandler.post { finishActiveRun(myGen, status, summary, nextDelayMs) }
                     }
+                    else -> result.notImplemented()
                 }
-                else -> result.notImplemented()
             }
         }
+
+        channelRegistration = StudioPlatformChannels.attach(
+            context = applicationContext,
+            messenger = messenger,
+            capabilities = StudioChannelCapabilities.HEADLESS,
+            widgetMirrorHost = host,
+            mainHandler = mainHandler,
+            ioExecutor = ioExecutor,
+            multicastTag = "od_bg_mdns",
+            ownWidgetHostLifecycle = true,
+            isOwnerAlive = { runActive && runGeneration == myGen },
+        )
 
         val entrypoint = DartExecutor.DartEntrypoint(
             loader.findAppBundlePath(),
@@ -537,33 +451,27 @@ class MirrorBackgroundService : Service() {
         }
     }
 
-    private fun acquireMulticastLock(): Boolean {
-        return try {
-            val wm = applicationContext.getSystemService(WIFI_SERVICE) as? android.net.wifi.WifiManager
-                ?: return false
-            val lock = multicastLock ?: wm.createMulticastLock("od_bg_mdns").also {
-                it.setReferenceCounted(false)
-                multicastLock = it
-            }
-            if (!lock.isHeld) lock.acquire()
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun releaseMulticastLock() {
-        try {
-            multicastLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {
-        }
-    }
-
     private fun teardownActiveEngine() {
         mainHandler.removeCallbacks(timeoutRunnable)
+        runActive = false
+        isRunning = false
         try {
-            widgetMirrorHost?.stopListening()
+            bgChannel?.setMethodCallHandler(null)
         } catch (_: Exception) {
+        }
+        bgChannel = null
+        // Invalidate and close channel registration BEFORE destroying the engine
+        // so late async replies are fenced and multicast + widget listening are
+        // released exactly once.
+        val reg = channelRegistration
+        channelRegistration = null
+        if (reg != null) {
+            reg.close()
+        } else {
+            try {
+                widgetMirrorHost?.stopListening()
+            } catch (_: Exception) {
+            }
         }
         widgetMirrorHost = null
         try {
@@ -571,10 +479,7 @@ class MirrorBackgroundService : Service() {
         } catch (_: Exception) {
         }
         flutterEngine = null
-        releaseMulticastLock()
         releaseWakeLock()
-        runActive = false
-        isRunning = false
     }
 
     private fun finishActiveRun(

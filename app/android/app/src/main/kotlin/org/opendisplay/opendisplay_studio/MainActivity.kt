@@ -30,18 +30,12 @@ class MainActivity : FlutterActivity() {
 
         private const val INTAKE_METHOD_CHANNEL = "org.opendisplay.studio/image_intake"
         private const val INTAKE_EVENT_CHANNEL = "org.opendisplay.studio/image_intake_events"
-        private const val DEVICE_STORE_CHANNEL = "org.opendisplay.studio/device_store"
         private const val DEVICE_STORE_PREFS = "opendisplay_studio_devices"
-        private const val DEVICE_STORE_KEY = "state_json"
-        private const val MIRROR_RULES_KEY = "mirror_rules_json"
         private const val QUICK_SEND_METHOD_CHANNEL = "org.opendisplay.studio/quick_send"
         private const val QUICK_SEND_EVENT_CHANNEL = "org.opendisplay.studio/quick_send_events"
-        private const val NOTIFICATION_MIRROR_METHOD_CHANNEL =
-            "org.opendisplay.studio/notification_mirror"
         private const val NOTIFICATION_MIRROR_EVENT_CHANNEL =
             "org.opendisplay.studio/notification_mirror_events"
-        private const val WIDGET_MIRROR_METHOD_CHANNEL =
-            "org.opendisplay.studio/widget_mirror"
+        private const val STATE_PENDING_WIDGET_ID = "od_pending_widget_id"
         private const val REQ_PICK_SINGLE = 4101
         private const val REQ_PICK_MULTIPLE = 4102
         private const val REQ_PICK_WIDGET = 4201
@@ -52,6 +46,14 @@ class MainActivity : FlutterActivity() {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var channelRegistration: StudioChannelRegistration? = null
+    private var intakeMethodChannel: MethodChannel? = null
+    private var intakeEventChannel: EventChannel? = null
+    private var quickSendMethodChannel: MethodChannel? = null
+    private var quickSendEventChannel: EventChannel? = null
+    private var notificationEventChannel: EventChannel? = null
+    private var widgetListening = false
 
     private var eventSink: EventChannel.EventSink? = null
     private var pendingPickerResult: MethodChannel.Result? = null
@@ -72,13 +74,18 @@ class MainActivity : FlutterActivity() {
         }
     }
     private lateinit var widgetMirrorHost: AppWidgetMirrorHost
-    private var pendingWidgetResult: MethodChannel.Result? = null
+    private var pendingWidgetResult: StudioChannelResult? = null
     private var pendingWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         widgetMirrorHost = AppWidgetMirrorHost(this)
-        if (savedInstanceState == null) {
+        if (savedInstanceState != null) {
+            pendingWidgetId = savedInstanceState.getInt(
+                STATE_PENDING_WIDGET_ID,
+                AppWidgetManager.INVALID_APPWIDGET_ID,
+            )
+        } else {
             if (intent?.action == QuickSendTileService.ACTION_QUICK_SEND) {
                 pendingQuickSend = true
                 intent?.action = Intent.ACTION_MAIN
@@ -119,17 +126,26 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (pendingWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            outState.putInt(STATE_PENDING_WIDGET_ID, pendingWidgetId)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         isInForeground = true
-        if (::widgetMirrorHost.isInitialized) {
+        if (::widgetMirrorHost.isInitialized && !widgetListening) {
+            widgetListening = true
             widgetMirrorHost.startListening()
         }
     }
 
     override fun onStop() {
         isInForeground = false
-        if (::widgetMirrorHost.isInitialized) {
+        if (::widgetMirrorHost.isInitialized && widgetListening) {
+            widgetListening = false
             widgetMirrorHost.stopListening()
         }
         val nextDelay = MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
@@ -139,11 +155,40 @@ class MainActivity : FlutterActivity() {
         super.onStop()
     }
 
+    private fun detachChannels() {
+        channelRegistration?.close()
+        channelRegistration = null
+        intakeMethodChannel?.setMethodCallHandler(null)
+        intakeMethodChannel = null
+        intakeEventChannel?.setStreamHandler(null)
+        intakeEventChannel = null
+        quickSendMethodChannel?.setMethodCallHandler(null)
+        quickSendMethodChannel = null
+        quickSendEventChannel?.setStreamHandler(null)
+        quickSendEventChannel = null
+        notificationEventChannel?.setStreamHandler(null)
+        notificationEventChannel = null
+        NotificationMirrorService.removeListener(notificationListener)
+        notificationEventSink = null
+        eventSink = null
+        quickSendEventSink = null
+        pendingWidgetResult = null
+        pendingPickerResult = null
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        detachChannels()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        detachChannels()
 
-        EventChannel(flutterEngine.dartExecutor.binaryMessenger, INTAKE_EVENT_CHANNEL)
-            .setStreamHandler(object : EventChannel.StreamHandler {
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+
+        intakeEventChannel = EventChannel(messenger, INTAKE_EVENT_CHANNEL).also { ch ->
+            ch.setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     eventSink = events
                     val buffered = pendingEventBatch
@@ -157,9 +202,10 @@ class MainActivity : FlutterActivity() {
                     eventSink = null
                 }
             })
+        }
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, INTAKE_METHOD_CHANNEL)
-            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+        intakeMethodChannel = MethodChannel(messenger, INTAKE_METHOD_CHANNEL).also { ch ->
+            ch.setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
                 when (call.method) {
                     "pickVisualMedia" -> {
                         val allowMultiple = call.argument<Boolean>("allowMultiple") ?: false
@@ -194,78 +240,28 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        }
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_STORE_CHANNEL)
-            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
-                val prefs = getSharedPreferences(DEVICE_STORE_PREFS, MODE_PRIVATE)
-                when (call.method) {
-                    "load" -> result.success(prefs.getString(DEVICE_STORE_KEY, null))
-                    "save" -> {
-                        val json = call.argument<String>("json")
-                        prefs.edit().putString(DEVICE_STORE_KEY, json).apply()
-                        result.success(true)
-                    }
-                    "loadMirrorRules" -> result.success(prefs.getString(MIRROR_RULES_KEY, null))
-                    "saveMirrorRules" -> {
-                        val json = call.argument<String>("json")
-                        prefs.edit().putString(MIRROR_RULES_KEY, json).apply()
-                        MirrorJobScheduler.syncPeriodic(applicationContext)
-                        result.success(true)
-                    }
-                    "mutateMirrorRule" -> {
-                        @Suppress("UNCHECKED_CAST")
-                        val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
-                        result.success(
-                            MirrorJobScheduler.applyRuleMutation(applicationContext, args),
-                        )
-                    }
-                    "loadMirrorPolicy" -> result.success(
-                        prefs.getString(MirrorJobScheduler.KEY_MIRROR_POLICY, null),
-                    )
-                    "saveMirrorPolicy" -> {
-                        val json = call.argument<String>("json")
-                        prefs.edit()
-                            .putString(MirrorJobScheduler.KEY_MIRROR_POLICY, json)
-                            .apply()
-                        result.success(true)
-                    }
-                    "loadWidgetLayouts" -> result.success(
-                        prefs.getString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, null),
-                    )
-                    "saveWidgetLayouts" -> {
-                        val json = call.argument<String>("json")
-                        prefs.edit()
-                            .putString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, json)
-                            .apply()
-                        result.success(true)
-                    }
-                    "syncBackgroundMirror" -> {
-                        val intervalSeconds = call.argument<Int>("intervalSeconds") ?: 900
-                        result.success(
-                            MirrorJobScheduler.syncPeriodic(applicationContext, intervalSeconds),
-                        )
-                    }
-                    "triggerBackgroundMirrorNow" -> {
-                        result.success(
-                            MirrorJobScheduler.scheduleImmediate(applicationContext, force = true),
-                        )
-                    }
-                    "getBackgroundMirrorStatus" -> {
-                        result.success(MirrorJobScheduler.getStatus(applicationContext))
-                    }
-                    "acquireMulticastLock" -> {
-                        result.success(acquireMulticastLock())
-                    }
-                    "releaseMulticastLock" -> {
-                        releaseMulticastLock()
-                        result.success(true)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
+        channelRegistration = StudioPlatformChannels.attach(
+            context = applicationContext,
+            messenger = messenger,
+            capabilities = StudioChannelCapabilities.ACTIVITY,
+            widgetMirrorHost = widgetMirrorHost,
+            mainHandler = mainHandler,
+            ioExecutor = ioExecutor,
+            multicastTag = "od_mdns_discovery",
+            ownWidgetHostLifecycle = false,
+            isOwnerAlive = { !isDestroyed && !isFinishing },
+            openAccessSettings = {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            },
+            launchPickAndBindWidget = { providerStr, result ->
+                launchWidgetPickOrBind(providerStr, result)
+            },
+        )
 
-        EventChannel(flutterEngine.dartExecutor.binaryMessenger, QUICK_SEND_EVENT_CHANNEL)
-            .setStreamHandler(object : EventChannel.StreamHandler {
+        quickSendEventChannel = EventChannel(messenger, QUICK_SEND_EVENT_CHANNEL).also { ch ->
+            ch.setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     quickSendEventSink = events
                     if (pendingQuickSend && events != null) {
@@ -278,9 +274,10 @@ class MainActivity : FlutterActivity() {
                     quickSendEventSink = null
                 }
             })
+        }
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, QUICK_SEND_METHOD_CHANNEL)
-            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+        quickSendMethodChannel = MethodChannel(messenger, QUICK_SEND_METHOD_CHANNEL).also { ch ->
+            ch.setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
                 when (call.method) {
                     "consumePendingQuickSend" -> {
                         val pending = pendingQuickSend
@@ -307,9 +304,10 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        }
 
-        EventChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIFICATION_MIRROR_EVENT_CHANNEL)
-            .setStreamHandler(object : EventChannel.StreamHandler {
+        notificationEventChannel = EventChannel(messenger, NOTIFICATION_MIRROR_EVENT_CHANNEL).also { ch ->
+            ch.setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     NotificationMirrorService.removeListener(notificationListener)
                     notificationEventSink = events
@@ -322,117 +320,10 @@ class MainActivity : FlutterActivity() {
                     notificationEventSink = null
                 }
             })
-
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIFICATION_MIRROR_METHOD_CHANNEL)
-            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
-                when (call.method) {
-                    "isAccessEnabled" -> {
-                        result.success(NotificationMirrorService.isAccessEnabled(this))
-                    }
-                    "openAccessSettings" -> {
-                        try {
-                            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                            result.success(true)
-                        } catch (err: Exception) {
-                            result.error("settings_failed", err.message, null)
-                        }
-                    }
-                    "getCapturedNotifications" -> {
-                        result.success(NotificationMirrorService.getCaptured())
-                    }
-                    "getNotificationAssets" -> {
-                        val key = call.argument<String>("key")
-                            ?: return@setMethodCallHandler result.error("bad_args", "Missing notification key", null)
-                        result.success(NotificationMirrorService.getAssets(key))
-                    }
-                    "clearNotifications" -> {
-                        NotificationMirrorService.clearCaptured()
-                        result.success(true)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
-
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WIDGET_MIRROR_METHOD_CHANNEL)
-            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
-                when (call.method) {
-                    "listInstalledWidgets" -> {
-                        ioExecutor.execute {
-                            try {
-                                val list = widgetMirrorHost.listInstalledWidgets()
-                                mainHandler.post {
-                                    if (!isDestroyed && !isFinishing) {
-                                        result.success(list)
-                                    }
-                                }
-                            } catch (err: Exception) {
-                                mainHandler.post {
-                                    if (!isDestroyed && !isFinishing) {
-                                        result.error("list_failed", err.message ?: "Unable to list widgets", null)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "getBoundWidgets" -> {
-                        result.success(widgetMirrorHost.getBoundWidgets())
-                    }
-                    "pickAndBindWidget" -> {
-                        val providerStr = call.argument<String>("provider")
-                        launchWidgetPickOrBind(providerStr, result)
-                    }
-                    "captureWidgetSnapshot" -> {
-                        val appWidgetId = call.argument<Int>("appWidgetId")
-                            ?: return@setMethodCallHandler result.error("bad_args", "Missing appWidgetId", null)
-                        val width = call.argument<Int>("width")
-                            ?: return@setMethodCallHandler result.error("bad_args", "Missing width", null)
-                        val height = call.argument<Int>("height")
-                            ?: return@setMethodCallHandler result.error("bad_args", "Missing height", null)
-                        val scaleFactor = (call.argument<Double>("scaleFactor") ?: 1.0).toFloat()
-                        val targetDensity = (call.argument<Double>("targetDensity") ?: 0.0).toFloat()
-                        mainHandler.post {
-                            val bitmap = try {
-                                widgetMirrorHost.renderSnapshotBitmap(
-                                    appWidgetId,
-                                    width,
-                                    height,
-                                    scaleFactor = scaleFactor,
-                                    targetDensityOverride = targetDensity,
-                                )
-                            } catch (err: Exception) {
-                                result.error("snapshot_failed", err.message, null)
-                                return@post
-                            }
-                            ioExecutor.execute {
-                                try {
-                                    val png = widgetMirrorHost.encodeAndRecyclePng(bitmap)
-                                    mainHandler.post {
-                                        if (!isDestroyed && !isFinishing) {
-                                            result.success(png)
-                                        }
-                                    }
-                                } catch (err: Exception) {
-                                    mainHandler.post {
-                                        if (!isDestroyed && !isFinishing) {
-                                            result.error("snapshot_failed", err.message, null)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "removeWidget" -> {
-                        val appWidgetId = call.argument<Int>("appWidgetId")
-                            ?: return@setMethodCallHandler result.error("bad_args", "Missing appWidgetId", null)
-                        widgetMirrorHost.deleteWidgetId(appWidgetId)
-                        result.success(true)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
+        }
     }
 
-    private fun launchWidgetPickOrBind(providerStr: String?, result: MethodChannel.Result) {
+    private fun launchWidgetPickOrBind(providerStr: String?, result: StudioChannelResult) {
         if (pendingWidgetResult != null) {
             result.error("widget_picker_busy", "Another widget picker request is active", null)
             return
@@ -599,7 +490,7 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_PICK_WIDGET || requestCode == REQ_BIND_WIDGET) {
             val activeId = pendingWidgetId
-            if (pendingWidgetResult == null || activeId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+            if (activeId == AppWidgetManager.INVALID_APPWIDGET_ID) {
                 return
             }
             val returnedId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, activeId) ?: activeId
@@ -612,7 +503,7 @@ class MainActivity : FlutterActivity() {
         }
         if (requestCode == REQ_CONFIGURE_WIDGET) {
             val activeId = pendingWidgetId
-            if (pendingWidgetResult == null || activeId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+            if (activeId == AppWidgetManager.INVALID_APPWIDGET_ID) {
                 return
             }
             val returnedId = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, activeId) ?: activeId
@@ -851,46 +742,16 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
-
-    private fun acquireMulticastLock(): Boolean {
-        return try {
-            val wm = applicationContext.getSystemService(WIFI_SERVICE) as? android.net.wifi.WifiManager
-                ?: return false
-            val lock = multicastLock ?: wm.createMulticastLock("od_mdns_discovery").also {
-                it.setReferenceCounted(false)
-                multicastLock = it
-            }
-            if (!lock.isHeld) {
-                lock.acquire()
-            }
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun releaseMulticastLock() {
-        try {
-            multicastLock?.let { lock ->
-                if (lock.isHeld) {
-                    lock.release()
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
-
     override fun onDestroy() {
-        NotificationMirrorService.removeListener(notificationListener)
-        notificationEventSink = null
-        if (pendingWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+        detachChannels()
+        if (::widgetMirrorHost.isInitialized && widgetListening) {
+            widgetListening = false
+            widgetMirrorHost.stopListening()
+        }
+        if (!isChangingConfigurations && pendingWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
             widgetMirrorHost.deleteWidgetId(pendingWidgetId)
             pendingWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID
         }
-        pendingWidgetResult?.success(null)
-        pendingWidgetResult = null
-        releaseMulticastLock()
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
