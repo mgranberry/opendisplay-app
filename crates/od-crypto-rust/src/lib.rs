@@ -11,11 +11,16 @@ pub mod v1;
 
 use core::fmt;
 
+use aes::cipher::consts::{U1, U16};
+use aes::cipher::{
+    BlockBackend, BlockCipher, BlockClosure, BlockEncrypt, BlockSizeUser, ParBlocksSizeUser,
+};
 use aes::Aes128;
 use ccm::aead::{AeadInPlace, KeyInit};
 use ccm::consts::{U12, U13};
 use ccm::Ccm;
-use cmac::Mac;
+use cmac::digest::InnerInit;
+use cmac::{Cmac, CmacCore, Mac};
 use od_proto::crypto::{
     CryptoBackend, CryptoOpenError, KeySlot, CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN,
     TRANSCRIPT_MAC_LEN,
@@ -24,8 +29,75 @@ use rand_core::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-/// AES-128-CCM with 12-byte tag (`M = 12`) and 13-byte nonce (`N = 13`, `L = 2`).
-type Aes128Ccm12 = Ccm<Aes128, U12, U13>;
+/// Pluggable AES-128 single-block encryptor (software default or hardware peripheral adapter).
+pub trait BlockCipher128 {
+    /// Encrypts a single 16-byte block in place under `key`.
+    fn encrypt_block(&self, key: &[u8; CRYPTO_KEY_LEN], block: &mut [u8; 16]);
+}
+
+/// Default pure-Rust constant-time AES-128 block encryptor (`aes::Aes128`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SoftwareAes128;
+
+impl BlockCipher128 for SoftwareAes128 {
+    fn encrypt_block(&self, key: &[u8; CRYPTO_KEY_LEN], block: &mut [u8; 16]) {
+        let cipher = Aes128::new(key.into());
+        cipher.encrypt_block(block.into());
+    }
+}
+
+/// Adapter exposing any [`BlockCipher128`] + key as a RustCrypto `BlockEncrypt` for `ccm`/`cmac`.
+struct KeyedBlockCipher<'a, A: BlockCipher128> {
+    engine: &'a A,
+    key: [u8; CRYPTO_KEY_LEN],
+}
+
+impl<A: BlockCipher128> Clone for KeyedBlockCipher<'_, A> {
+    fn clone(&self) -> Self {
+        Self {
+            engine: self.engine,
+            key: self.key,
+        }
+    }
+}
+
+impl<A: BlockCipher128> Drop for KeyedBlockCipher<'_, A> {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl<A: BlockCipher128> BlockSizeUser for KeyedBlockCipher<'_, A> {
+    type BlockSize = U16;
+}
+
+impl<A: BlockCipher128> BlockCipher for KeyedBlockCipher<'_, A> {}
+
+impl<A: BlockCipher128> ParBlocksSizeUser for KeyedBlockCipher<'_, A> {
+    type ParBlocksSize = U1;
+}
+
+impl<A: BlockCipher128> BlockBackend for KeyedBlockCipher<'_, A> {
+    fn proc_block(
+        &mut self,
+        mut block: aes::cipher::inout::InOut<'_, '_, aes::cipher::Block<Self>>,
+    ) {
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(block.get_in());
+        self.engine.encrypt_block(&self.key, &mut raw);
+        block.get_out().copy_from_slice(&raw);
+    }
+}
+
+impl<A: BlockCipher128> BlockEncrypt for KeyedBlockCipher<'_, A> {
+    fn encrypt_with_backend(&self, f: impl BlockClosure<BlockSize = Self::BlockSize>) {
+        let mut backend = Self {
+            engine: self.engine,
+            key: self.key,
+        };
+        f.call(&mut backend);
+    }
+}
 
 /// Maximum plaintext length permitted by AES-CCM with `L = 2` (RFC 3610).
 pub const CCM_MAX_PLAINTEXT_LEN: usize = u16::MAX as usize;
@@ -74,14 +146,17 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Pure-Rust `no_std` [`CryptoBackend`] backed by RustCrypto AES-128-CCM-12 and AES-128-CMAC.
 ///
+/// Defaults to [`SoftwareAes128`], and accepts any hardware [`BlockCipher128`] accelerator
+/// (e.g. ESP32-C3 `esp_hal::aes::Aes`) via [`with_aes_engine`](Self::with_aes_engine).
 /// Key material is stored exclusively inside `slots`, redacted in `Debug`, and zeroized on
 /// clear or drop.
-pub struct RustCryptoBackend<R, const SLOTS: usize = 4> {
+pub struct RustCryptoBackend<R, const SLOTS: usize = 4, A = SoftwareAes128> {
     rng: R,
+    aes: A,
     slots: [Option<[u8; CRYPTO_KEY_LEN]>; SLOTS],
 }
 
-impl<R, const SLOTS: usize> fmt::Debug for RustCryptoBackend<R, SLOTS> {
+impl<R, const SLOTS: usize, A> fmt::Debug for RustCryptoBackend<R, SLOTS, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let populated = self.slots.iter().filter(|s| s.is_some()).count();
         f.debug_struct("RustCryptoBackend")
@@ -91,17 +166,25 @@ impl<R, const SLOTS: usize> fmt::Debug for RustCryptoBackend<R, SLOTS> {
     }
 }
 
-impl<R, const SLOTS: usize> Drop for RustCryptoBackend<R, SLOTS> {
+impl<R, const SLOTS: usize, A> Drop for RustCryptoBackend<R, SLOTS, A> {
     fn drop(&mut self) {
         self.clear_all_keys();
     }
 }
 
-impl<R, const SLOTS: usize> RustCryptoBackend<R, SLOTS> {
-    /// Creates a new backend with all key slots empty.
+impl<R, const SLOTS: usize> RustCryptoBackend<R, SLOTS, SoftwareAes128> {
+    /// Creates a new backend with all key slots empty using software AES-128.
     pub const fn new(rng: R) -> Self {
+        Self::with_aes_engine(rng, SoftwareAes128)
+    }
+}
+
+impl<R, const SLOTS: usize, A> RustCryptoBackend<R, SLOTS, A> {
+    /// Creates a new backend with a caller-supplied AES-128 block engine (e.g. hardware AES).
+    pub const fn with_aes_engine(rng: R, aes: A) -> Self {
         Self {
             rng,
+            aes,
             slots: [None; SLOTS],
         }
     }
@@ -164,7 +247,9 @@ impl<R, const SLOTS: usize> RustCryptoBackend<R, SLOTS> {
     }
 }
 
-impl<R: RandomSource, const SLOTS: usize> CryptoBackend for RustCryptoBackend<R, SLOTS> {
+impl<R: RandomSource, const SLOTS: usize, A: BlockCipher128> CryptoBackend
+    for RustCryptoBackend<R, SLOTS, A>
+{
     type Error = RustCryptoError<R::Error>;
 
     fn fill_random(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
@@ -177,9 +262,12 @@ impl<R: RandomSource, const SLOTS: usize> CryptoBackend for RustCryptoBackend<R,
         transcript: &[u8],
         out_tag: &mut [u8; TRANSCRIPT_MAC_LEN],
     ) -> Result<(), Self::Error> {
-        let key = self.key_for(slot)?;
-        let mut mac =
-            <cmac::Cmac<Aes128> as Mac>::new_from_slice(key).map_err(|_| RustCryptoError::Aead)?;
+        let key = *self.key_for(slot)?;
+        let keyed = KeyedBlockCipher {
+            engine: &self.aes,
+            key,
+        };
+        let mut mac = Cmac::from_core(CmacCore::inner_init(keyed));
         mac.update(transcript);
         let bytes = mac.finalize().into_bytes();
         out_tag.copy_from_slice(&bytes);
@@ -197,8 +285,11 @@ impl<R: RandomSource, const SLOTS: usize> CryptoBackend for RustCryptoBackend<R,
         if buf.len() > CCM_MAX_PLAINTEXT_LEN || aad.len() > CCM_MAX_AAD_LEN {
             return Err(RustCryptoError::InvalidInputLength);
         }
-        let key = self.key_for(slot)?;
-        let cipher = Aes128Ccm12::new(key.into());
+        let key = *self.key_for(slot)?;
+        let cipher = Ccm::<KeyedBlockCipher<'_, A>, U12, U13>::from(KeyedBlockCipher {
+            engine: &self.aes,
+            key,
+        });
         let tag = cipher
             .encrypt_in_place_detached(nonce.into(), aad, buf)
             .map_err(|_| RustCryptoError::Aead)?;
@@ -219,8 +310,11 @@ impl<R: RandomSource, const SLOTS: usize> CryptoBackend for RustCryptoBackend<R,
                 RustCryptoError::InvalidInputLength,
             ));
         }
-        let key = self.key_for(slot).map_err(CryptoOpenError::Backend)?;
-        let cipher = Aes128Ccm12::new(key.into());
+        let key = *self.key_for(slot).map_err(CryptoOpenError::Backend)?;
+        let cipher = Ccm::<KeyedBlockCipher<'_, A>, U12, U13>::from(KeyedBlockCipher {
+            engine: &self.aes,
+            key,
+        });
         match cipher.decrypt_in_place_detached(nonce.into(), aad, buf, tag.into()) {
             Ok(()) => Ok(()),
             Err(_) => {

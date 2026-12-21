@@ -3,6 +3,7 @@
 
 #![no_std]
 
+pub mod crypto;
 pub mod hfclk;
 pub mod timeslot_flash;
 

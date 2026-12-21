@@ -6,8 +6,10 @@ publish = false
 
 [features]
 esp32c3 = ["esp-hal/esp32c3", "esp-rtos/esp32c3", "esp-radio/esp32c3", "esp-rom-sys/esp32c3"]
+crypto-ecdh = ["od-crypto-rust/ecdh"]
 
 [dependencies]
+od-crypto-rust = { path = "../../crates/od-crypto-rust" }
 od-device = { path = "../../crates/od-device", features = ["epd"] }
 od-device-ble = { path = "../../crates/od-device-ble" }
 od-proto = { path = "../../crates/od-proto" }

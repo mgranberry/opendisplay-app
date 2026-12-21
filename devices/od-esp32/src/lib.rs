@@ -2,6 +2,8 @@
 
 //! Shared ESP32 platform layer for OpenDisplay devices (`od-esp32`).
 
+pub mod crypto;
+
 pub mod power {
     use embassy_time::Timer as EmbassyTimer;
     use esp_hal::clock::{ll::BleLpClkConfig, ClockConfig, CpuClock};
