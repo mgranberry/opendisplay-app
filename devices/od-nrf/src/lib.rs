@@ -34,7 +34,7 @@ pub mod power {
 
     /// Build a low-power `embassy_nrf::Config` with `DCDCEN` (`reg1`) enabled,
     /// caller-selected `DCDCEN0` (`reg0`), and interrupt priorities placed below
-    /// `nrf-mpsl` high-priority radio IRQs.
+    /// `nrf-mpsl` / `nrf-802154` low-priority IRQs (`Priority::P4`).
     pub fn init_low_power_config_with_reg0(enable_reg0: bool) -> Config {
         let mut cfg = Config::default();
         cfg.dcdc = DcdcConfig {
@@ -42,8 +42,8 @@ pub mod power {
             reg0_voltage: None,
             reg1: true,
         };
-        cfg.time_interrupt_priority = Priority::P3;
-        cfg.gpiote_interrupt_priority = Priority::P3;
+        cfg.time_interrupt_priority = Priority::P5;
+        cfg.gpiote_interrupt_priority = Priority::P5;
         cfg
     }
 

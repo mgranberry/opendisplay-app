@@ -405,6 +405,8 @@ async fn main(spawner: Spawner) {
     // Arm now, but start feeding only after both MPSL and SDC have initialized.
     // The watchdog remains armed if startup or the diagnostic console stalls.
     let watchdog = Watchdog::try_new(p.WDT, wdt_cfg);
+    // Keep all application/peripheral IRQs strictly below MPSL & nrf-802154
+    // low-priority IRQs (`EGU0_SWI0`, `CLOCK_POWER`, `NRF_802154_SWI_PRIORITY` = P4).
     for irq in [
         #[cfg(od_board_qspi_dfu)]
         interrupt::QSPI,
@@ -413,8 +415,13 @@ async fn main(spawner: Spawner) {
         interrupt::SPI2,
         interrupt::USBD,
     ] {
-        irq.set_priority(Priority::P3);
+        irq.set_priority(Priority::P5);
     }
+    // `nrf-802154` unmasks `RTC2` without setting its NVIC priority, which would
+    // leave it at reset-default P0 (same as MPSL RADIO/TIMER0/RTC0). Place it
+    // at P4 alongside `EGU0_SWI0` (below MPSL P0, above P5 app peripherals).
+    #[cfg(feature = "thread")]
+    interrupt::RTC2.set_priority(Priority::P4);
 
     #[cfg(not(od_board_qspi_dfu))]
     // Put the XIAO nRF52840 Plus onboard QSPI NOR flash (P25Q16H: SCK=P0.21, CSN=P0.25,

@@ -135,6 +135,9 @@ pub async fn run_usb_serial(
                 if buf[..n].windows(5).any(|w| w == b"RESET") {
                     od_nrf::power::reboot();
                 }
+                if buf[..n].windows(4).any(|w| w == b"DIAG") {
+                    dump_diag();
+                }
                 #[cfg(feature = "thread")]
                 if buf[..n].windows(5).any(|w| w == b"STATS") {
                     let st = nrf_802154::rx_stats();
@@ -156,4 +159,92 @@ pub async fn run_usb_serial(
     select(detached, join3(usb_fut, tx_fut, rx_fut)).await;
     // Embassy requires disable after cancellation of run(), including mid-setup.
     usb.disable().await;
+}
+
+/// Dump read-only NVIC, RADIO, EGU0, and (when Thread is enabled) RTC2 + 802154
+/// state to the USB console for post-mortem diagnosis without SWD.
+fn dump_diag() {
+    use cortex_m::peripheral::NVIC;
+    use embassy_nrf::interrupt::InterruptExt;
+    use embassy_nrf::{interrupt, pac};
+
+    let nvic = unsafe { &*cortex_m::peripheral::NVIC::PTR };
+    let iser0 = nvic.iser[0].read();
+    let iser1 = nvic.iser[1].read();
+    let ispr0 = nvic.ispr[0].read();
+    let ispr1 = nvic.ispr[1].read();
+    let primask = cortex_m::register::primask::read().is_active() as u8;
+    let basepri = cortex_m::register::basepri::read();
+    crate::usb_println!(
+        "diag: nvic iser={:#010x}/{:#010x} ispr={:#010x}/{:#010x} primask={} basepri={:#x}",
+        iser0,
+        iser1,
+        ispr0,
+        ispr1,
+        primask,
+        basepri,
+    );
+
+    let prio = |irq: embassy_nrf::interrupt::Interrupt| -> u8 { irq.get_priority() as u8 };
+    crate::usb_println!(
+        "diag: prio radio={} swi0={} clk={} qspi={} rtc1={} rtc2={}",
+        prio(interrupt::RADIO),
+        prio(interrupt::EGU0_SWI0),
+        prio(interrupt::CLOCK_POWER),
+        prio(interrupt::QSPI),
+        prio(interrupt::RTC1),
+        prio(interrupt::RTC2),
+    );
+
+    let radio_state = pac::RADIO.state().read().state().to_bits();
+    let radio_inten = pac::RADIO.intenset().read().0;
+    let egu0 = pac::EGU0;
+    let egu_inten = egu0.intenset().read().0;
+    let egu_ev0 = egu0.events_triggered(0).read();
+    let egu_ev1 = egu0.events_triggered(1).read();
+    let egu_ev2 = egu0.events_triggered(2).read();
+    let egu_ev3 = egu0.events_triggered(3).read();
+    crate::usb_println!(
+        "diag: radio state={} inten={:#x} egu0 inten={:#x} ev={},{},{},{}",
+        radio_state,
+        radio_inten,
+        egu_inten,
+        egu_ev0,
+        egu_ev1,
+        egu_ev2,
+        egu_ev3,
+    );
+
+    #[cfg(feature = "thread")]
+    {
+        let rtc2 = pac::RTC2;
+        let cnt = rtc2.counter().read().counter();
+        let inten = rtc2.intenset().read().0;
+        let cc0 = rtc2.cc(0).read().compare();
+        let cc1 = rtc2.cc(1).read().compare();
+        let ev0 = rtc2.events_compare(0).read();
+        let ev1 = rtc2.events_compare(1).read();
+        crate::usb_println!(
+            "diag: rtc2 cnt={} inten={:#x} cc0={} cc1={} ev={},{}",
+            cnt,
+            inten,
+            cc0,
+            cc1,
+            ev0,
+            ev1,
+        );
+        let st = nrf_802154::rx_stats();
+        crate::usb_println!(
+            "diag: 802154 rx={} drop={} q={} busy={} rx_e={} tx_e={} tx_s={} tx_d={}",
+            st.received,
+            st.dropped,
+            st.queue_len,
+            st.status,
+            st.rx_enter,
+            st.tx_enter,
+            st.tx_sched,
+            st.tx_done,
+        );
+    }
+    let _ = NVIC::is_enabled(interrupt::EGU0_SWI0);
 }
