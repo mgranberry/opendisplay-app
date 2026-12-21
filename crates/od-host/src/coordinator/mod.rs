@@ -59,9 +59,9 @@ use state::{
 use types::{
     AccessError, AuthRequestId, CallerId, CallerPermissions, CancelError, CompoundStep,
     ConnectionGeneration, ConnectionHandle, CoordinatorConfig, CoordinatorSnapshot, DeviceId,
-    DrainToken, FailureReason, JobId, JobProgress, JobResult, JobSpec, ProgressUnits, RejectReason,
-    ResultLookup, ResumeStepError, RouteId, RouteKind, RouteSelection, RouteSnapshot,
-    SnapshotRevision, StepResult, SubscribeError, SubscriptionId, TerminalOutcome,
+    DeviceSnapshot, DrainToken, FailureReason, JobId, JobProgress, JobResult, JobSpec,
+    ProgressUnits, RejectReason, ResultLookup, ResumeStepError, RouteId, RouteKind, RouteSelection,
+    RouteSnapshot, SnapshotRevision, StepResult, SubscribeError, SubscriptionId, TerminalOutcome,
     UploadRefreshMode, WriteId, DEFAULT_ROUTE_MAX_PAYLOAD,
 };
 pub use types::{CoordinatorEffect, CoordinatorEvent};
@@ -297,6 +297,31 @@ impl<S: Storage> Coordinator<S> {
     pub fn seed_verified_etag(&mut self, device_id: DeviceId, etag: u32) {
         if let Some(dev) = self.devices.get_mut(&device_id) {
             dev.partial_state.record_full_refresh(Some(etag));
+            self.bump_revision();
+        }
+        self.check_invariants_if_debug();
+    }
+
+    /// Seeds previously probed device metadata and capabilities from a cached
+    /// [`DeviceSnapshot`] so a fresh session can upload directly without
+    /// repeating `ReadIdent` or `ReadConfig` over BLE (`OD-154`).
+    pub fn seed_cached_snapshot(&mut self, device_id: DeviceId, snap: &DeviceSnapshot) {
+        if let Some(dev) = self.devices.get_mut(&device_id) {
+            if dev.display_name.is_none() {
+                dev.display_name = snap.display_name.clone();
+            }
+            if snap.target.is_some() {
+                dev.target = snap.target;
+            }
+            if snap.panel.is_some() {
+                dev.panel = snap.panel;
+            }
+            dev.transfer_caps = snap.transfer_capabilities;
+            dev.drive_caps = snap.drive_capabilities;
+            dev.drive_modes = snap.drive_modes.clone();
+            dev.calibrations = snap.calibrations.clone();
+            dev.gray4_code_map = snap.gray4_code_map;
+            dev.config_metadata = snap.config_metadata.clone();
             self.bump_revision();
         }
         self.check_invariants_if_debug();
@@ -2848,5 +2873,77 @@ mod metadata_tests {
         assert_eq!(meta.active_height_mm, 98);
         assert_eq!(meta.screen_diagonal_tenths_inch, 75);
         assert_eq!(meta.display_count, 2);
+    }
+
+    #[test]
+    fn seed_cached_snapshot_populates_capabilities_without_probe() {
+        use super::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
+        use super::ports::MemoryStorage;
+        use super::types::{
+            ConnectionStateSnapshot, CoordinatorConfig, DeviceSnapshot, RouteCapabilities,
+            RouteKind,
+        };
+        use super::Coordinator;
+        use od_proto::direct::TransferCapabilities;
+        use od_proto::drive_modes::PartialState;
+
+        let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+        let dev = coord
+            .ingest_discovery_at(
+                0,
+                DiscoveryObservation {
+                    route_kind: RouteKind::Ble {
+                        peripheral_id: "AA:BB:CC:DD:EE:01".to_owned(),
+                        address: None,
+                    },
+                    route_caps: RouteCapabilities::default(),
+                    display_name: None,
+                    hardware_key: Some(HardwareKey::Serial("AA:BB:CC:DD:EE:01".to_owned())),
+                    target_hint: None,
+                    panel_hint: None,
+                    payload: DiscoveryPayload::None,
+                },
+            )
+            .expect("discovery");
+
+        let cached = DeviceSnapshot {
+            device_id: dev,
+            display_name: Some("DeskTag".to_owned()),
+            target: None,
+            panel: Some((800, 480)),
+            last_msd: None,
+            connection: ConnectionStateSnapshot::Disconnected,
+            routes: Vec::new(),
+            transfer_capabilities: TransferCapabilities {
+                supports_pipe: true,
+                supports_compression: true,
+                supports_partial: true,
+                is_1bpp: true,
+            },
+            drive_capabilities: None,
+            drive_modes: Vec::new(),
+            calibrations: Vec::new(),
+            gray4_code_map: Some([0, 1, 2, 3]),
+            config_metadata: None,
+            partial_state: PartialState::default(),
+            needs_reconciliation: false,
+            needs_display_baseline: false,
+            provisional_conflicts: Vec::new(),
+            active_job: None,
+            queued_jobs: 0,
+        };
+
+        coord.seed_cached_snapshot(dev, &cached);
+        let snap = coord
+            .snapshot()
+            .devices
+            .into_iter()
+            .find(|d| d.device_id == dev)
+            .expect("device snapshot");
+        assert_eq!(snap.display_name.as_deref(), Some("DeskTag"));
+        assert_eq!(snap.panel, Some((800, 480)));
+        assert!(snap.transfer_capabilities.supports_partial);
+        assert!(snap.transfer_capabilities.is_1bpp);
+        assert_eq!(snap.gray4_code_map, Some([0, 1, 2, 3]));
     }
 }

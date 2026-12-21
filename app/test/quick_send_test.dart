@@ -154,6 +154,12 @@ class _FakeBleDriver implements BlePlatformDriver {
   Future<int?> requestMtu(String deviceKey, int mtu) async => 247;
 
   @override
+  Future<void> requestConnectionPriority(
+    String deviceKey,
+    BleConnectionPriorityHint priority,
+  ) async {}
+
+  @override
   Future<void> subscribeNotifications(
     String deviceKey,
     String serviceUuid,

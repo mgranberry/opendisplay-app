@@ -316,22 +316,35 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
 
     match reg.tracker.ingest(&adv_input) {
         Ok(true) => {
-            let tag = reg
+            let discovered = reg
                 .tracker
                 .devices()
-                .find(|d| d.device_key.0 == input.device_key)
-                .map(|d| BleDiscoveredTag {
-                    device_key: d.device_key.0.clone(),
-                    scan_generation: d.scan_generation.0,
-                    local_name: d.local_name.clone(),
-                    rssi: d.rssi,
-                    has_msd: d.msd.is_some(),
-                    battery_mv: d.msd.map(|m| m.battery_mv),
-                    temperature_c: d
-                        .msd
-                        .map(|m| i8::try_from(m.temperature_half_c / 2).unwrap_or(i8::MAX)),
-                    msd_error: d.msd_error.map(|e| format!("{e:?}")),
-                });
+                .find(|d| d.device_key.0 == input.device_key);
+            if let Some(d) = discovered {
+                if let Some(msd) = d.msd {
+                    if matches!(
+                        msd.format,
+                        od_proto::identity::MsdFormat::V1 { flags, .. } if flags.reboot_flag()
+                    ) {
+                        device_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .invalidate_baseline(&input.device_key);
+                    }
+                }
+            }
+            let tag = discovered.map(|d| BleDiscoveredTag {
+                device_key: d.device_key.0.clone(),
+                scan_generation: d.scan_generation.0,
+                local_name: d.local_name.clone(),
+                rssi: d.rssi,
+                has_msd: d.msd.is_some(),
+                battery_mv: d.msd.map(|m| m.battery_mv),
+                temperature_c: d
+                    .msd
+                    .map(|m| i8::try_from(m.temperature_half_c / 2).unwrap_or(i8::MAX)),
+                msd_error: d.msd_error.map(|e| format!("{e:?}")),
+            });
             BleIngestResult {
                 accepted: true,
                 status: "ok".to_owned(),
@@ -360,6 +373,7 @@ pub(crate) struct DeviceCache {
     pub(crate) known_panels: HashMap<String, (u16, u16, ColorScheme)>,
     pub(crate) known_palettes: HashMap<(String, u8, Option<u8>), DisplayPalette>,
     pub(crate) known_configs: HashMap<String, BleProbedTagConfig>,
+    pub(crate) known_snapshots: HashMap<String, od_host::coordinator::types::DeviceSnapshot>,
     pub(crate) known_baselines: HashMap<String, (u32, IndexedFrame)>,
 }
 
@@ -1085,6 +1099,11 @@ impl BleLinkHandle {
             cache
                 .known_palettes
                 .insert((device_key.clone(), probed_scheme as u8, None), palette);
+            if config_read_ok {
+                cache
+                    .known_snapshots
+                    .insert(device_key.clone(), snap.clone());
+            }
             cache.known_configs.insert(device_key, probed_cfg.clone());
         }
 
@@ -1156,6 +1175,13 @@ impl BleLinkHandle {
 
         let mut transport = BleLinkTransport { link: self.clone() };
         let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
+        let cached_snapshot = device_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known_snapshots
+            .get(&req.device_key)
+            .filter(|s| s.panel.is_some())
+            .cloned();
         let ProbeOutput {
             coord,
             dev,
@@ -1163,11 +1189,15 @@ impl BleLinkHandle {
             clock,
             snap,
             config_read_ok,
-        } = match run_probe_phase(&req.device_key, panel_hint, &mut transport, &cancel_flag).await?
-        {
-            ProbeResult::Completed(out) => *out,
-            ProbeResult::Cancelled => {
-                return Ok(cancelled_ble_report(&req, self, false, 0, 0, 0, 0));
+        } = if let Some(cached) = cached_snapshot {
+            cached_probe_output(&req.device_key, panel_hint, cached)?
+        } else {
+            match run_probe_phase(&req.device_key, panel_hint, &mut transport, &cancel_flag).await?
+            {
+                ProbeResult::Completed(out) => *out,
+                ProbeResult::Cancelled => {
+                    return Ok(cancelled_ble_report(&req, self, false, 0, 0, 0, 0));
+                }
             }
         };
 
@@ -1188,11 +1218,17 @@ impl BleLinkHandle {
                 probed_scheme,
                 &snap,
             );
-            device_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .known_configs
-                .insert(req.device_key.clone(), probed_cfg);
+            {
+                let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .known_configs
+                    .insert(req.device_key.clone(), probed_cfg);
+                if config_read_ok {
+                    cache
+                        .known_snapshots
+                        .insert(req.device_key.clone(), snap.clone());
+                }
+            }
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_panel_width = panel_w;
             inner.active_panel_height = panel_h;
@@ -1988,13 +2024,11 @@ enum ProbeResult {
     Cancelled,
 }
 
-async fn run_probe_phase(
+fn init_ble_coordinator(
     device_key: &str,
     panel_hint: Option<(u16, u16)>,
-    transport: &mut BleLinkTransport,
-    cancel_flag: &AtomicBool,
-) -> Result<ProbeResult, String> {
-    let mut clock = WallAsyncClock::new();
+    clock: &WallAsyncClock,
+) -> Result<(Coordinator<MemoryStorage>, DeviceId, CallerId), String> {
     let cfg = BLE_TIMEOUT_BUDGET.coordinator_config();
     let mut coord = Coordinator::new(cfg, MemoryStorage::default());
     let dev = coord
@@ -2018,9 +2052,39 @@ async fn run_probe_phase(
             },
         )
         .map_err(|e| format!("ble discovery failed: {e:?}"))?;
+    Ok((coord, dev, CallerId::new("od-bridge-ble")))
+}
+
+/// Builds a ready-to-upload [`ProbeOutput`] from a cached [`DeviceSnapshot`],
+/// skipping both `ReadIdent` and `ReadConfig` over BLE (`OD-154`).
+fn cached_probe_output(
+    device_key: &str,
+    panel_hint: Option<(u16, u16)>,
+    cached_snap: od_host::coordinator::types::DeviceSnapshot,
+) -> Result<ProbeOutput, String> {
+    let clock = WallAsyncClock::new();
+    let (mut coord, dev, caller) = init_ble_coordinator(device_key, panel_hint, &clock)?;
+    coord.seed_cached_snapshot(dev, &cached_snap);
+    Ok(ProbeOutput {
+        coord,
+        dev,
+        caller,
+        clock,
+        snap: cached_snap,
+        config_read_ok: true,
+    })
+}
+
+async fn run_probe_phase(
+    device_key: &str,
+    panel_hint: Option<(u16, u16)>,
+    transport: &mut BleLinkTransport,
+    cancel_flag: &AtomicBool,
+) -> Result<ProbeResult, String> {
+    let mut clock = WallAsyncClock::new();
+    let (mut coord, dev, caller) = init_ble_coordinator(device_key, panel_hint, &clock)?;
 
     let mut auth = FakeAuthenticator::always_succeed(None);
-    let caller = CallerId::new("od-bridge-ble");
     let ident_job = coord
         .submit_job(
             clock.now_ms(),
@@ -2537,6 +2601,16 @@ mod tests {
     }
 
     fn attach_sim_device(link: &BleLinkHandle, width: u16, height: u16, color_scheme: u8) {
+        attach_sim_device_recording(link, width, height, color_scheme, None);
+    }
+
+    fn attach_sim_device_recording(
+        link: &BleLinkHandle,
+        width: u16,
+        height: u16,
+        color_scheme: u8,
+        recorded_ops: Option<Arc<Mutex<Vec<u32>>>>,
+    ) {
         let rx = Arc::new(Mutex::new(
             DirectReceiver::new(DirectReceiverConfig {
                 panel_width: width,
@@ -2575,8 +2649,12 @@ mod tests {
             let pipe_rx = Arc::clone(&pipe_rx);
             let reorder_buf = Arc::clone(&pipe_reorder);
             let inflater_ref = Arc::clone(&inflater);
+            let recorded_ops = recorded_ops.clone();
             std::thread::spawn(move || {
                 let op = cmd.data.get(1).copied().map(u32::from).unwrap_or(0);
+                if let Some(ops) = recorded_ops.as_ref() {
+                    ops.lock().unwrap().push(op);
+                }
                 if op == wire::CMD_READ_IDENT {
                     let ident = vec![
                         wire::RESP_ACK as u8,
@@ -3017,5 +3095,103 @@ mod tests {
             grant_alive.connection_generation,
         ));
         crate::api::release_job_id(job_dead);
+    }
+
+    #[test]
+    fn od154_cached_snapshot_skips_read_ident_and_read_config_on_upload() {
+        let key = "od154-cached-skip".to_owned();
+        let probe_link =
+            BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+        attach_sim_device(&probe_link, 9, 3, 0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let probed =
+            futures::executor::block_on(probe_link.probe(401, Arc::clone(&cancel))).unwrap();
+        assert!(probed.config_read_ok);
+
+        // Second link: record every outbound opcode to verify CMD_READ_IDENT
+        // and CMD_CONFIG_READ are NOT sent when the snapshot is cached.
+        let upload_link =
+            BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+        let seen_opcodes = Arc::new(Mutex::new(Vec::<u32>::new()));
+        attach_sim_device_recording(&upload_link, 9, 3, 0, Some(Arc::clone(&seen_opcodes)));
+
+        let report = futures::executor::block_on(upload_link.run_upload(
+            BleUploadSessionRequest {
+                job_id: 402,
+                device_key: key,
+                simulated: true,
+                fixture_name: Some("mono_odd".to_owned()),
+                width: 9,
+                height: 3,
+                color_scheme_wire: 0,
+                drive_mode: None,
+                rgba: Vec::new(),
+                encoded_image: Vec::new(),
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.0,
+                auto_contrast: false,
+                algorithm: "ordered".to_owned(),
+                refresh_mode: "full".to_owned(),
+            },
+            cancel,
+        ))
+        .unwrap();
+        assert_eq!(report.outcome, "completed", "err={:?}", report.error);
+        let ops = seen_opcodes.lock().unwrap();
+        assert!(
+            !ops.contains(&wire::CMD_CONFIG_READ) && !ops.contains(&wire::CMD_READ_IDENT),
+            "cached upload must skip ReadConfig and ReadIdent; saw {ops:#x?}"
+        );
+    }
+
+    #[test]
+    fn od154_reboot_flag_advertisement_invalidates_cached_partial_baseline() {
+        let key = "od154-reboot-adv".to_owned();
+        let frame = IndexedFrame {
+            width: 8,
+            height: 8,
+            scheme: ColorScheme::Mono1Bpp,
+            layout: od_imaging::FrameLayout::default(),
+            pixels: vec![0; 64],
+        };
+        {
+            let mut cache = device_cache().lock().unwrap();
+            cache
+                .known_baselines
+                .insert(key.clone(), (0xDEAD_BEEF, frame.clone()));
+            assert!(cache.lookup_partial_baseline(&key, &frame).is_some());
+        }
+
+        let scan_gen = ble_scan_start();
+        // V1 MSD (14 bytes): 11 bytes dynamic + 1 byte temp + 1 byte battery_low + 1 byte status (bit 1 = reboot_flag).
+        let mut msd_v1_reboot = vec![0u8; 14];
+        msd_v1_reboot[11] = 120; // 20.0 C
+        msd_v1_reboot[12] = 0x3C; // battery_low
+        msd_v1_reboot[13] = 1 << 1; // REBOOT_FLAG
+        let res = ble_ingest_advertisement(BleAdvInput {
+            device_key: key.clone(),
+            scan_generation: scan_gen,
+            local_name: Some("OD-Reboot".to_owned()),
+            service_uuids_16: vec![0x2446],
+            manufacturer_entries: vec![BleMsdEntry {
+                company_id: 0x2446,
+                payload: msd_v1_reboot,
+            }],
+            mac_hint: None,
+            rssi: Some(-58),
+        });
+        assert!(res.accepted, "adv ingest failed: {}", res.status);
+        assert!(
+            res.tag.as_ref().is_some_and(|t| t.has_msd),
+            "expected parsed V1 MSD in adv result"
+        );
+        ble_scan_stop(scan_gen);
+
+        let cache = device_cache().lock().unwrap();
+        assert!(
+            cache.lookup_partial_baseline(&key, &frame).is_none(),
+            "reboot_flag advertisement must invalidate cached partial baseline"
+        );
     }
 }

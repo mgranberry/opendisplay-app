@@ -20,7 +20,7 @@ The multiplexer is split into two layers:
 
 | File | Responsibility |
 | :--- | :--- |
-| `mod.rs` | `Coordinator<S>` entrypoints, queue scheduling, step progression, and `finish_active_job`. |
+| `mod.rs` | `Coordinator<S>` entrypoints (`seed_verified_etag`, `seed_cached_snapshot`), queue scheduling, step progression, and `finish_active_job`. |
 | `types.rs` | Public IDs (`DeviceId`, `RouteId`, `JobId`, `DrainToken`, `CallerId`), `CoordinatorConfig`, `JobSpec`, `CompoundStep`, `CoordinatorEffect`, `CoordinatorEvent`, `TerminalOutcome`. |
 | `ports.rs` | Portable traits & test doubles: `Clock` (`FakeClock`, `SharedFakeClock`, `SystemClock`), `Storage` (`MemoryStorage`, `RecoveryObligation`), and `Authenticator` (`FakeAuthenticator`). |
 | `identity.rs` | `HardwareKey`, `IdentityRegistry` (1:1 hardware key ↔ `DeviceId`, `RouteKind` ↔ `DeviceId`), and MSD/READ_IDENT discovery payload parsing. |

@@ -1150,6 +1150,18 @@ class TransportRunner {
     attempt.subscribed = true;
     checkAliveOrDisconnected();
 
+    // Race-to-sleep (`OD-154`): request high-performance CI for transfer, then
+    // relax to low-power CI as soon as Rust signals `refreshing` (`end_ack`).
+    unawaited(
+      _driver
+          .requestConnectionPriority(
+            bleAddress,
+            BleConnectionPriorityHint.highPerformance,
+          )
+          .catchError((_) {}),
+    );
+    var ciRelaxedForRefresh = false;
+
     attempt.txSub = activeLink.openTxStream().listen((tx) {
       attempt.writeChain = attempt.writeChain.then((_) async {
         if (_closing ||
@@ -1198,6 +1210,17 @@ class TransportRunner {
       }
       _progressByDevice[attempt.requestedKey] = ev;
       _latestProgress = ev;
+      if (ev.stage == 'refreshing' && !ciRelaxedForRefresh) {
+        ciRelaxedForRefresh = true;
+        unawaited(
+          _driver
+              .requestConnectionPriority(
+                bleAddress,
+                BleConnectionPriorityHint.lowPower,
+              )
+              .catchError((_) {}),
+        );
+      }
       final shouldSyncConfig =
           ev.stage != 'uploading' ||
           _cachedConfigFor(attempt.requestedKey) == null;
@@ -1303,22 +1326,10 @@ class TransportRunner {
     } catch (_) {}
 
     final bleAddress = attempt.bleAddress;
-    final charInfo = attempt.charInfo;
-    if (attempt.subscribed && bleAddress != null && charInfo != null) {
-      try {
-        await _driver
-            .unsubscribe(
-              bleAddress,
-              charInfo.serviceUuid,
-              charInfo.characteristicUuid,
-            )
-            .timeout(const Duration(milliseconds: 500));
-      } catch (_) {}
-    }
 
     // 4) Disconnect ONLY if this attempt actually initiated a connection.
-    // Always run disconnect() promptly so displays never stay connected/awake
-    // after probe, upload, cancel, or failure.
+    // Skip redundant GATT CCCD unsubscribe() before disconnect (`OD-154`) so
+    // the tag's radio drops straight to sleep without an extra GATT round-trip.
     var deferredRelease = false;
     if (attempt.connectAttempted && bleAddress != null) {
       final disconnectFuture = _driver.disconnect(bleAddress);

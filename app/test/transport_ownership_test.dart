@@ -38,6 +38,7 @@ class _BarrierBleDriver implements BlePlatformDriver {
   int mtuCount = 0;
   int subscribeCount = 0;
   int unsubscribeCount = 0;
+  final List<BleConnectionPriorityHint> requestedPriorities = [];
   int disconnectCount = 0;
   int writeCount = 0;
 
@@ -148,6 +149,14 @@ class _BarrierBleDriver implements BlePlatformDriver {
       await gate.future;
     }
     return 247;
+  }
+
+  @override
+  Future<void> requestConnectionPriority(
+    String deviceKey,
+    BleConnectionPriorityHint priority,
+  ) async {
+    requestedPriorities.add(priority);
   }
 
   @override
@@ -811,9 +820,14 @@ void main() {
         await cancel1;
         await f1;
 
-        // Unsubscribe threw, yet disconnect STILL ran!
-        expect(driver.unsubscribeCount, 1);
+        // Race-to-sleep (OD-154): teardown skips redundant GATT unsubscribe()
+        // and drops straight to disconnect(), while requesting highPerformance CI.
+        expect(driver.unsubscribeCount, 0);
         expect(driver.disconnectCount, 1);
+        expect(
+          driver.requestedPriorities,
+          contains(BleConnectionPriorityHint.highPerformance),
+        );
 
         // Reuse MUST wait for proof of closure: target is recovering and lease is STILL held!
         expect(controller.isTargetRecovering(key), isTrue);

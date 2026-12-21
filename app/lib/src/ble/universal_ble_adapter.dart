@@ -62,6 +62,9 @@ class BlePlatformAdv {
   final int? rssi;
 }
 
+/// BLE connection interval / priority hint passed to the OS GATT stack (`OD-154`).
+enum BleConnectionPriorityHint { balanced, highPerformance, lowPower }
+
 /// Abstract platform BLE driver so `OD-31` traces can be replayed in tests
 /// without a physical radio while production uses `UniversalBlePlatformDriver`.
 abstract class BlePlatformDriver {
@@ -77,6 +80,10 @@ abstract class BlePlatformDriver {
   Future<void> disconnect(String deviceKey);
   Future<BleDiscoveredCharInfo> discoverOpenDisplayChar(String deviceKey);
   Future<int?> requestMtu(String deviceKey, int mtu);
+  Future<void> requestConnectionPriority(
+    String deviceKey,
+    BleConnectionPriorityHint priority,
+  );
   Future<void> subscribeNotifications(
     String deviceKey,
     String serviceUuid,
@@ -204,6 +211,24 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
       return await uble.UniversalBle.requestMtu(deviceKey, mtu);
     } catch (_) {
       return null;
+    }
+  }
+
+  @override
+  Future<void> requestConnectionPriority(
+    String deviceKey,
+    BleConnectionPriorityHint priority,
+  ) async {
+    final mapped = switch (priority) {
+      BleConnectionPriorityHint.balanced => uble.BleConnectionPriority.balanced,
+      BleConnectionPriorityHint.highPerformance =>
+        uble.BleConnectionPriority.highPerformance,
+      BleConnectionPriorityHint.lowPower => uble.BleConnectionPriority.lowPower,
+    };
+    try {
+      await uble.UniversalBle.requestConnectionPriority(deviceKey, mapped);
+    } catch (_) {
+      // Best-effort: unsupported on desktop/web/iOS or already disconnecting.
     }
   }
 
