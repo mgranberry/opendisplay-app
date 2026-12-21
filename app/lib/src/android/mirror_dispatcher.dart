@@ -352,7 +352,8 @@ class MirrorDispatcher {
               report.deviceKey == targetKey;
           debugPrint(
             '[mirror] rule=${liveRule.id} target=$targetKey mode=$effectiveRefreshMode '
-            'trigger=$trigger outcome=${report?.outcome ?? "null"}',
+            'trigger=$trigger outcome=${report?.outcome ?? "null"}'
+            '${report == null && ble.lastError != null ? " err=${ble.lastError}" : ""}',
           );
           if (ok) {
             sent++;

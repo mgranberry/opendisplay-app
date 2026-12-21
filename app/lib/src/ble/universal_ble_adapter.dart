@@ -1184,6 +1184,11 @@ class BleBridgeController extends ChangeNotifier {
         : _selectedTag;
     if (_disposed || tag == null || _uploading) return null;
     final lanEndpoint = _lanEndpoints[tag.deviceKey];
+    if (lanEndpoint == null && !simulated) {
+      // Reclaim Rust's process-global command/progress sinks in case a
+      // headless background engine replaced them while we were paused.
+      rebindChannels();
+    }
     // Set _uploading synchronously before the first await so double-taps cannot re-enter.
     _uploading = true;
     _activeUploadDeviceKey = tag.deviceKey;
@@ -1316,6 +1321,7 @@ class BleBridgeController extends ChangeNotifier {
       );
       return report;
     } catch (err) {
+      debugPrint('BLE sendTestPattern error (${tag.deviceKey}): $err');
       if (!_disposed) {
         _lastError = err.toString();
       }

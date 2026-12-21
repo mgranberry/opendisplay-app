@@ -349,15 +349,18 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
+  bool _isForeground = true;
+
   /// Single serialized scheduler for foreground mirror work: waits [delay],
-  /// skips if BLE is still scanning/probing/uploading, then runs one device
+  /// skips if paused/backgrounded or BLE is busy, then runs one device
   /// at a time via [MirrorDispatcher].
   void _scheduleMirrorWork(Duration delay) {
     if (widget.bleController != null || widget.bridge != null) return;
+    if (!_isForeground) return;
     _mirrorWorkTimer?.cancel();
     _mirrorWorkTimer = Timer(delay, () {
       _mirrorWorkTimer = null;
-      if (!mounted) return;
+      if (!mounted || !_isForeground) return;
       if (_ble.isScanning || _ble.isProbing || _ble.isUploading) {
         _scheduleMirrorWork(const Duration(seconds: 3));
         return;
@@ -375,14 +378,17 @@ class _StudioShellPageState extends State<StudioShellPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      _isForeground = false;
       _stopForegroundMirrorTimers();
       if (_ble.isScanning) {
         unawaited(_ble.stopScan());
       }
     } else if (state == AppLifecycleState.detached) {
+      _isForeground = false;
       _stopForegroundMirrorTimers();
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
+      _isForeground = true;
       _ble.rebindChannels();
       unawaited(_checkPendingQuickSend());
       unawaited(_mirrorRules.load());
