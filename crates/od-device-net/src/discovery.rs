@@ -5,6 +5,119 @@
 //! both as structured `(&str, &[u8])` pairs (for `openthread::SrpService`) and as RFC 1035
 //! length-prefixed character-string wire bytes (for mDNS responders).
 
+use od_device::DisplayConfiguration;
+
+/// Standard OpenDisplay-over-IP TCP & UDP port (`_opendisplay._tcp` / `_opendisplay._udp`).
+pub const OPENDISPLAY_TCP_PORT: u16 = 2446;
+
+/// Periodic SRP / mDNS TXT refresh cadence (4 min) so Home Assistant's 10-minute
+/// `MDNS_FRESHNESS_WINDOW` stays fresh and receives updated `msd=` telemetry.
+pub const DISCOVERY_REFRESH_SECS: u64 = 240;
+
+/// Minimum interval between event-driven SRP / mDNS `msd=` republishes (2 s).
+pub const DISCOVERY_MIN_REPUBLISH_MS: u64 = 2_000;
+
+/// Pre-formatted canonical network discovery identity derived from the device's
+/// 6-byte advertised BLE MAC (`aa:bb:cc:dd:ee:ff` → host `od-ddeeff`, instance `OD-DDEEFF`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetDeviceIdentity {
+    mac: [u8; 17],
+    host: [u8; 9],
+    instance: [u8; 9],
+}
+
+impl NetDeviceIdentity {
+    /// Builds canonical MAC, hostname, and DNS-SD instance strings from the
+    /// 6-byte advertised MAC in network (big-endian display) order.
+    pub const fn from_mac(mac_be: [u8; 6]) -> Self {
+        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+        const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+        let mac = [
+            HEX_LOWER[(mac_be[0] >> 4) as usize],
+            HEX_LOWER[(mac_be[0] & 0x0f) as usize],
+            b':',
+            HEX_LOWER[(mac_be[1] >> 4) as usize],
+            HEX_LOWER[(mac_be[1] & 0x0f) as usize],
+            b':',
+            HEX_LOWER[(mac_be[2] >> 4) as usize],
+            HEX_LOWER[(mac_be[2] & 0x0f) as usize],
+            b':',
+            HEX_LOWER[(mac_be[3] >> 4) as usize],
+            HEX_LOWER[(mac_be[3] & 0x0f) as usize],
+            b':',
+            HEX_LOWER[(mac_be[4] >> 4) as usize],
+            HEX_LOWER[(mac_be[4] & 0x0f) as usize],
+            b':',
+            HEX_LOWER[(mac_be[5] >> 4) as usize],
+            HEX_LOWER[(mac_be[5] & 0x0f) as usize],
+        ];
+        let host = [
+            b'o',
+            b'd',
+            b'-',
+            HEX_LOWER[(mac_be[3] >> 4) as usize],
+            HEX_LOWER[(mac_be[3] & 0x0f) as usize],
+            HEX_LOWER[(mac_be[4] >> 4) as usize],
+            HEX_LOWER[(mac_be[4] & 0x0f) as usize],
+            HEX_LOWER[(mac_be[5] >> 4) as usize],
+            HEX_LOWER[(mac_be[5] & 0x0f) as usize],
+        ];
+        let instance = [
+            b'O',
+            b'D',
+            b'-',
+            HEX_UPPER[(mac_be[3] >> 4) as usize],
+            HEX_UPPER[(mac_be[3] & 0x0f) as usize],
+            HEX_UPPER[(mac_be[4] >> 4) as usize],
+            HEX_UPPER[(mac_be[4] & 0x0f) as usize],
+            HEX_UPPER[(mac_be[5] >> 4) as usize],
+            HEX_UPPER[(mac_be[5] & 0x0f) as usize],
+        ];
+        Self {
+            mac,
+            host,
+            instance,
+        }
+    }
+
+    pub fn mac(&self) -> &str {
+        core::str::from_utf8(&self.mac).unwrap_or("")
+    }
+
+    pub fn host(&self) -> &str {
+        core::str::from_utf8(&self.host).unwrap_or("")
+    }
+
+    pub fn instance(&self) -> &str {
+        core::str::from_utf8(&self.instance).unwrap_or("")
+    }
+
+    /// Constructs the canonical SECTION 9 [`SrpTxtMetadata`] shared by Thread SRP
+    /// and Wi-Fi mDNS announcements.
+    pub fn txt_metadata<'a>(
+        &'a self,
+        display: DisplayConfiguration,
+        fw: &'a str,
+        msd: Option<[u8; 14]>,
+        battery_mv: Option<u16>,
+    ) -> SrpTxtMetadata<'a> {
+        SrpTxtMetadata {
+            mac: self.mac(),
+            tls: false,
+            fw,
+            id: self.instance(),
+            width: display.width,
+            height: display.height,
+            color_scheme: display.color_scheme,
+            proto_version: 3,
+            supports_pipe: true,
+            msd,
+            battery_mv,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SrpTxtMetadata<'a> {
     /// Advertised BLE MAC in lowercase colon-separated form (`aa:bb:cc:dd:ee:ff`),
@@ -190,4 +303,30 @@ pub fn encode_dns_sd_txt(
         push_txt_kv(out, &mut pos, k.as_bytes(), v)?;
     }
     Ok(pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_device_identity_formats_mac_host_instance_and_txt() {
+        let id = NetDeviceIdentity::from_mac([0x16, 0x63, 0x93, 0xf6, 0x8f, 0xa5]);
+        assert_eq!(id.mac(), "16:63:93:f6:8f:a5");
+        assert_eq!(id.host(), "od-f68fa5");
+        assert_eq!(id.instance(), "OD-F68FA5");
+
+        let disp = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: 0,
+            supports_partial: true,
+        };
+        let meta = id.txt_metadata(disp, "3.0", None, Some(3950));
+        assert_eq!(meta.mac, "16:63:93:f6:8f:a5");
+        assert_eq!(meta.id, "OD-F68FA5");
+        assert_eq!(meta.width, 800);
+        assert_eq!(meta.height, 480);
+        assert_eq!(meta.battery_mv, Some(3950));
+    }
 }

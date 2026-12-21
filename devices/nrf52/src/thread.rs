@@ -1,7 +1,6 @@
 //! nRF52840 OpenThread (`embassy-net` IPv6 TCP + UDPv6 + SRP discovery + SED cadence)
 //! adapter bridging `openthread` + `nrf-802154` into [`od_device_net`].
 
-use core::fmt::Write as _;
 use core::future::poll_fn;
 use core::net::Ipv6Addr;
 
@@ -14,16 +13,18 @@ use embassy_net::{
 };
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Duration, Instant, Timer};
-use od_device::control::{DeviceControl, TransferTransport};
-use od_device::ota::{OtaReceiver, OtaSink};
+use od_device::control::DeviceControl;
+use od_device::ota::OtaSink;
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, PipeLimits, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
-use od_device_net::discovery::{FormattedTxt, SrpTxtMetadata};
+use od_device_net::discovery::{
+    FormattedTxt, NetDeviceIdentity, DISCOVERY_MIN_REPUBLISH_MS, DISCOVERY_REFRESH_SECS,
+    OPENDISPLAY_TCP_PORT,
+};
 use od_device_net::framing::StreamFrameError;
 use od_device_net::session::{
-    dispatch_frame, serve_tcp_connection, FrameOutcome, NetTransferTracker, PeerDecision,
-    PeerOwnership,
+    serve_tcp_connection, UdpSession, UdpStep, DEFAULT_TCP_PIPE_LIMITS, UDP_PEER_TIMEOUT_MS,
 };
 use od_device_net::thread_config::ThreadDatasetTlv;
 use od_proto::config::{decode_config, FlexFraming, TlvView};
@@ -73,9 +74,6 @@ pub unsafe extern "C" fn strstr(mut haystack: *const u8, needle: *const u8) -> *
     core::ptr::null()
 }
 
-/// Standard OpenDisplay-over-IP TCP & UDP port (`_opendisplay._tcp` / `_opendisplay._udp`).
-pub const OPENDISPLAY_TCP_PORT: u16 = 2446;
-
 const ENET_MTU: usize = 1280;
 const ENET_RX_BUFS: usize = 4;
 const ENET_TX_BUFS: usize = 4;
@@ -86,19 +84,11 @@ const UDP_TX_BUF_LEN: usize = 512;
 const FRAME_RX_BUF_LEN: usize = wire::OD_LAN_MAX_PAYLOAD as usize;
 const CHUNK_BUF_LEN: usize = 256;
 const RAM_SETTINGS_LEN: usize = 512;
-const UDP_PEER_TIMEOUT_MS: u64 = 15_000;
-/// Periodic SRP TXT refresh cadence (4 min) so Home Assistant's 10-minute
-/// `MDNS_FRESHNESS_WINDOW` stays fresh and receives updated `msd=` telemetry.
-const SRP_REFRESH_SECS: u64 = 240;
-/// Minimum interval between event-driven SRP `msd=` republishes (2 s).
-const SRP_MIN_REPUBLISH_MS: u64 = 2_000;
+const SRP_REFRESH_SECS: u64 = DISCOVERY_REFRESH_SECS;
+const SRP_MIN_REPUBLISH_MS: u64 = DISCOVERY_MIN_REPUBLISH_MS;
 
 /// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
-const THREAD_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
-    max_window: 8,
-    max_ack_every: 4,
-    max_frame: wire::PIPE_MAX_FRAME as u16,
-};
+const THREAD_TCP_PIPE_LIMITS: PipeLimits = DEFAULT_TCP_PIPE_LIMITS;
 
 /// Pipe negotiation ceilings tuned for Thread UDPv6 (`ENET_RX_BUFS = 4`, `udp_rx_meta = 8`):
 /// 241 B payload lands cleanly on 3 full 6LoWPAN fragments (~5.3 KiB/s, 0 retx).
@@ -317,24 +307,14 @@ pub async fn run_thread_server<
     // Derive unique per-device host/instance names from the advertised BLE MAC so
     // multiple Thread displays on the same mesh never collide on SRP key leases.
     let ble_addr = od_nrf::ble::ficr_static_random_address();
-    let mut mac_str = heapless::String::<18>::new();
-    let _ = write!(
-        mac_str,
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        ble_addr[5], ble_addr[4], ble_addr[3], ble_addr[2], ble_addr[1], ble_addr[0]
-    );
-    let mut host_str = heapless::String::<24>::new();
-    let _ = write!(
-        host_str,
-        "od-{:02x}{:02x}{:02x}",
-        ble_addr[2], ble_addr[1], ble_addr[0]
-    );
-    let mut inst_str = heapless::String::<24>::new();
-    let _ = write!(
-        inst_str,
-        "OD-{:02X}{:02X}{:02X}",
-        ble_addr[2], ble_addr[1], ble_addr[0]
-    );
+    let identity = NetDeviceIdentity::from_mac([
+        ble_addr[5],
+        ble_addr[4],
+        ble_addr[3],
+        ble_addr[2],
+        ble_addr[1],
+        ble_addr[0],
+    ]);
     let _ = ot.srp_autostart();
 
     let register_srp = |refresh: bool| -> bool {
@@ -345,24 +325,12 @@ pub async fn run_thread_server<
         // `srp.conf_taken = false`, wiping hostname and auto-host-address config;
         // always (re-)apply `SrpConf` before adding services so refreshes publish.
         let mut srp_conf = SrpConf::new();
-        srp_conf.host_name = host_str.as_str();
+        srp_conf.host_name = identity.host();
         if let Err(err) = ot.srp_set_conf(&srp_conf) {
             defmt::warn!("thread: srp_set_conf failed: {:?}", err);
             return false;
         }
-        let meta = SrpTxtMetadata {
-            mac: mac_str.as_str(),
-            tls: false,
-            fw: "3.0",
-            id: inst_str.as_str(),
-            width: cfg.display.width,
-            height: cfg.display.height,
-            color_scheme: cfg.display.color_scheme,
-            proto_version: 3,
-            supports_pipe: true,
-            msd: crate::app::current_msd_bytes(),
-            battery_mv: None,
-        };
+        let meta = identity.txt_metadata(cfg.display, "3.0", crate::app::current_msd_bytes(), None);
         let formatted = FormattedTxt::from_metadata(&meta);
         let mut pairs = [("", &[][..]); 11];
         let count = formatted.entries(&mut pairs);
@@ -375,7 +343,7 @@ pub async fn run_thread_server<
         for &svc_name in services {
             if let Err(err) = ot.srp_add_service(&SrpService {
                 name: svc_name,
-                instance_name: inst_str.as_str(),
+                instance_name: identity.instance(),
                 subtype_labels: core::iter::empty(),
                 txt_entries: pairs[..count].iter().copied(),
                 port: OPENDISPLAY_TCP_PORT,
@@ -416,8 +384,8 @@ pub async fn run_thread_server<
 
     crate::usb_println!(
         "thread: started SED host={} inst={} port={} idle={}ms active={}ms",
-        host_str.as_str(),
-        inst_str.as_str(),
+        identity.host(),
+        identity.instance(),
         OPENDISPLAY_TCP_PORT,
         idle_ms,
         active_ms
@@ -672,13 +640,11 @@ pub async fn run_thread_server<
         }
         let mut ready_published = false;
 
-        let mut udp_owner: PeerOwnership<IpEndpoint> = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
-        let mut udp_gen: Option<u32> = None;
+        let mut udp_session: UdpSession<IpEndpoint> =
+            UdpSession::new(UDP_PEER_TIMEOUT_MS, THREAD_UDP_PIPE_LIMITS);
         let mut udp_deadline: Option<Instant> = None;
         static UDP_CFG_WRITER: StaticCell<ConfigWriteReassembler> = StaticCell::new();
         let udp_cfg_writer = UDP_CFG_WRITER.init_with(ConfigWriteReassembler::new);
-        let mut udp_ota_rx = OtaReceiver::default();
-        let mut udp_tracker = NetTransferTracker::new(TransferTransport::Udp);
 
         loop {
             let mut tcp_sock = TcpSocket::new(stack, &mut bufs.tcp_rx, &mut bufs.tcp_tx);
@@ -737,22 +703,17 @@ pub async fn run_thread_server<
             match event {
                 Either3::First(Ok(())) => {
                     let now = Instant::now().as_millis();
-                    if udp_owner.poll_expire(now) {
-                        udp_ota_rx.abort_if_active(ota_sink).await;
-                        udp_cfg_writer.reset();
-                        if let Some(gen_id) = udp_gen.take() {
-                            if device.disconnect(gen_id) {
-                                sink.abort().await;
-                            }
-                        }
-                        udp_tracker.on_abort(now, control);
+                    if udp_session
+                        .poll_expire(now, device, sink, control, ota_sink, udp_cfg_writer)
+                        .await
+                    {
                         udp_deadline = None;
                         let _ = ot.set_link_mode(false, false, false);
                         let _ = ot.set_poll_period(u32::from(idle_ms));
                     }
                     // Reject competing TCP accepts while a live UDP session owns
                     // the device (`T3`) — never preempt active uploads/OTA/config writes.
-                    if udp_owner.active_peer().is_some() {
+                    if udp_session.is_busy() {
                         crate::usb_println!("thread: tcp accept rejected (udp busy)");
                         tcp_sock.close();
                         continue;
@@ -790,107 +751,46 @@ pub async fn run_thread_server<
                     let now_inst = Instant::now();
                     let now = now_inst.as_millis();
                     let peer = meta.endpoint;
-                    if udp_owner.poll_expire(now) {
-                        udp_ota_rx.abort_if_active(ota_sink).await;
-                        udp_cfg_writer.reset();
-                        if let Some(gen_id) = udp_gen.take() {
-                            if device.disconnect(gen_id) {
-                                sink.abort().await;
-                            }
-                        }
-                        udp_tracker.on_abort(now, control);
-                        udp_deadline = None;
-                        let _ = ot.set_link_mode(false, false, false);
-                        let _ = ot.set_poll_period(u32::from(idle_ms));
-                    }
-                    if udp_owner.admit(peer, now) == PeerDecision::Busy {
-                        let op = bufs.rx_buf.get(1).copied().unwrap_or(0);
-                        let _ = embassy_time::with_timeout(
-                            UDP_SEND_TIMEOUT,
-                            udp_sock.send_to(&[wire::RESP_NACK as u8, op], peer),
-                        )
-                        .await;
-                        continue;
-                    }
-                    let gen_id = match udp_gen {
-                        Some(g) => g,
-                        None => {
-                            let _ = device.set_pipe_limits(THREAD_UDP_PIPE_LIMITS);
-                            match device.connect() {
-                                Ok(g) => {
-                                    udp_gen = Some(g);
-                                    g
-                                }
-                                Err(_) => {
-                                    udp_owner.release(peer);
-                                    continue;
-                                }
-                            }
-                        }
-                    };
                     let _ = ot.set_link_mode(true, false, false);
                     let _ = ot.set_poll_period(u32::from(active_ms));
-                    let step = dispatch_frame(
-                        gen_id,
-                        &bufs.rx_buf[..len],
-                        now,
-                        device,
-                        sink,
-                        control,
-                        ota_sink,
-                        udp_cfg_writer,
-                        &mut udp_ota_rx,
-                        &mut cadence,
-                        &mut udp_tracker,
-                        &mut bufs.chunk_buf,
-                        &mut bufs.config_scratch,
-                        || Instant::now().as_millis(),
-                        async |reply| {
-                            embassy_time::with_timeout(
-                                UDP_SEND_TIMEOUT,
-                                udp_sock.send_to(reply, peer),
-                            )
-                            .await
-                            .map_err(|_| StreamFrameError::Io(()))?
-                            .map_err(|_| StreamFrameError::Io(()))
-                        },
-                    )
-                    .await;
+                    let step = udp_session
+                        .handle_datagram(
+                            peer,
+                            &bufs.rx_buf[..len],
+                            now,
+                            device,
+                            sink,
+                            control,
+                            ota_sink,
+                            udp_cfg_writer,
+                            &mut cadence,
+                            &mut bufs.chunk_buf,
+                            &mut bufs.config_scratch,
+                            || Instant::now().as_millis(),
+                            async |reply| {
+                                embassy_time::with_timeout(
+                                    UDP_SEND_TIMEOUT,
+                                    udp_sock.send_to(reply, peer),
+                                )
+                                .await
+                                .map_err(|_| StreamFrameError::Io(()))?
+                                .map_err(|_| StreamFrameError::Io(()))
+                            },
+                        )
+                        .await;
                     match step {
-                        Ok(FrameOutcome::Continue) => {
-                            let udp_busy = device.is_upload_active()
-                                || udp_ota_rx.is_active()
-                                || udp_cfg_writer.is_active();
-                            if !udp_busy {
-                                udp_cfg_writer.reset();
-                                if let Some(g) = udp_gen.take() {
-                                    let _ = device.disconnect(g);
-                                }
-                                udp_owner.release(peer);
-                                udp_deadline = None;
-                                let _ = ot.set_link_mode(false, false, false);
-                                let _ = ot.set_poll_period(u32::from(idle_ms));
-                            } else {
-                                // Use the same admission timestamp as PeerOwnership (`T1` / `T3`).
-                                udp_deadline =
-                                    Some(now_inst + Duration::from_millis(UDP_PEER_TIMEOUT_MS));
-                            }
+                        UdpStep::Busy => {}
+                        UdpStep::Active => {
+                            // Use the same admission timestamp as PeerOwnership (`T1` / `T3`).
+                            udp_deadline =
+                                Some(now_inst + Duration::from_millis(UDP_PEER_TIMEOUT_MS));
                         }
-                        Ok(FrameOutcome::Close) | Err(_) => {
-                            udp_ota_rx.abort_if_active(ota_sink).await;
-                            udp_cfg_writer.reset();
-                            if let Some(g) = udp_gen.take() {
-                                if device.disconnect(g) {
-                                    sink.abort().await;
-                                }
-                            }
-                            udp_tracker.on_abort(now, control);
-                            udp_owner.release(peer);
+                        UdpStep::Idle => {
                             udp_deadline = None;
                             let _ = ot.set_link_mode(false, false, false);
                             let _ = ot.set_poll_period(u32::from(idle_ms));
                         }
-                        Ok(FrameOutcome::Reboot) => {
+                        UdpStep::Reboot => {
                             Timer::after_millis(150).await;
                             control.reboot();
                         }
@@ -902,15 +802,16 @@ pub async fn run_thread_server<
                 Either3::Third(()) => {
                     // Standalone UDP inactivity timeout (`T1`): abort any stranded
                     // upload, OTA, or partial config write and return to sleepy mode.
-                    udp_ota_rx.abort_if_active(ota_sink).await;
-                    udp_cfg_writer.reset();
-                    if let Some(gen_id) = udp_gen.take() {
-                        if device.disconnect(gen_id) {
-                            sink.abort().await;
-                        }
-                    }
-                    udp_tracker.on_abort(Instant::now().as_millis(), control);
-                    udp_owner = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
+                    udp_session
+                        .expire_now(
+                            Instant::now().as_millis(),
+                            device,
+                            sink,
+                            control,
+                            ota_sink,
+                            udp_cfg_writer,
+                        )
+                        .await;
                     udp_deadline = None;
                     let _ = ot.set_link_mode(false, false, false);
                     let _ = ot.set_poll_period(u32::from(idle_ms));

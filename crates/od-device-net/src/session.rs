@@ -10,8 +10,16 @@ use od_device::control::{
 };
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
 use od_device::storage::ConfigWriteReassembler;
-use od_device::{DeviceError, DisplaySink, SharedDevice};
+use od_device::{DeviceError, DisplaySink, PipeLimits, SharedDevice};
 use od_proto::generated::wire_constants as wire;
+
+/// Default pipe negotiation ceilings for IP TCP sessions (`TCP_RX_BUF_LEN = 4096`),
+/// shared by Thread TCPv6 and Wi-Fi TCPv4/v6 boards.
+pub const DEFAULT_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
+    max_window: 8,
+    max_ack_every: 4,
+    max_frame: wire::PIPE_MAX_FRAME as u16,
+};
 
 use crate::cadence::RadioCadence;
 use crate::framing::{read_frame, write_frame, StreamFrameError};
@@ -469,6 +477,205 @@ where
         control.reboot();
     }
     outcome
+}
+
+/// Default inactivity timeout for connectionless UDP sessions (15 s).
+pub const UDP_PEER_TIMEOUT_MS: u64 = 15_000;
+
+/// Outcome of handling one incoming UDP datagram via [`UdpSession::handle_datagram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpStep {
+    /// Another peer owns the session; a busy NACK was sent to the rejected peer.
+    Busy,
+    /// Session finished cleanly or aborted; device ownership is released and radio can sleep.
+    Idle,
+    /// Multi-frame upload, OTA, or config write is still active; caller should keep active
+    /// radio cadence and arm the inactivity deadline to `now + inactivity_timeout_ms`.
+    Active,
+    /// Config commit or OTA finalize succeeded; caller should wait briefly and reboot.
+    Reboot,
+}
+
+/// Shared connectionless UDP session state machine (`OD-137` / `OD-158`) reused by
+/// both Thread UDPv6 and Wi-Fi UDPv4 boards.
+pub struct UdpSession<P: Copy + Eq> {
+    owner: PeerOwnership<P>,
+    ota_rx: OtaReceiver,
+    gen_id: Option<u32>,
+    tracker: NetTransferTracker,
+    pipe_limits: PipeLimits,
+}
+
+impl<P: Copy + Eq> UdpSession<P> {
+    pub fn new(inactivity_timeout_ms: u64, pipe_limits: PipeLimits) -> Self {
+        Self {
+            owner: PeerOwnership::new(inactivity_timeout_ms),
+            ota_rx: OtaReceiver::default(),
+            gen_id: None,
+            tracker: NetTransferTracker::new(TransferTransport::Udp),
+            pipe_limits,
+        }
+    }
+
+    pub const fn is_busy(&self) -> bool {
+        self.owner.active_peer().is_some()
+    }
+
+    async fn abort_active<const CAPACITY: usize, D: DisplaySink, C: DeviceControl, O: OtaSink>(
+        &mut self,
+        now_ms: u64,
+        device: &mut SharedDevice<CAPACITY>,
+        sink: &mut D,
+        control: &mut C,
+        ota_sink: &mut O,
+        cfg_writer: &mut ConfigWriteReassembler,
+    ) {
+        self.ota_rx.abort_if_active(ota_sink).await;
+        cfg_writer.reset();
+        if let Some(g) = self.gen_id.take() {
+            if device.disconnect(g) {
+                sink.abort().await;
+            }
+        }
+        self.tracker.on_abort(now_ms, control);
+    }
+
+    /// Expires an inactive UDP session if `now_ms` has passed the inactivity timeout.
+    /// Returns `true` when an active session was expired and torn down.
+    pub async fn poll_expire<
+        const CAPACITY: usize,
+        D: DisplaySink,
+        C: DeviceControl,
+        O: OtaSink,
+    >(
+        &mut self,
+        now_ms: u64,
+        device: &mut SharedDevice<CAPACITY>,
+        sink: &mut D,
+        control: &mut C,
+        ota_sink: &mut O,
+        cfg_writer: &mut ConfigWriteReassembler,
+    ) -> bool {
+        if !self.owner.poll_expire(now_ms) {
+            return false;
+        }
+        self.abort_active(now_ms, device, sink, control, ota_sink, cfg_writer)
+            .await;
+        true
+    }
+
+    /// Unconditionally expires the current UDP session (called when the external
+    /// inactivity timer fires).
+    pub async fn expire_now<const CAPACITY: usize, D: DisplaySink, C: DeviceControl, O: OtaSink>(
+        &mut self,
+        now_ms: u64,
+        device: &mut SharedDevice<CAPACITY>,
+        sink: &mut D,
+        control: &mut C,
+        ota_sink: &mut O,
+        cfg_writer: &mut ConfigWriteReassembler,
+    ) {
+        self.abort_active(now_ms, device, sink, control, ota_sink, cfg_writer)
+            .await;
+        if let Some(peer) = self.owner.active_peer() {
+            self.owner.release(peer);
+        }
+    }
+
+    /// Processes a single incoming UDP datagram from `peer` at `now_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_datagram<
+        const CAPACITY: usize,
+        D: DisplaySink,
+        C: DeviceControl,
+        O: OtaSink,
+        IoErr,
+        SendFn,
+    >(
+        &mut self,
+        peer: P,
+        frame: &[u8],
+        t_rx: u64,
+        device: &mut SharedDevice<CAPACITY>,
+        sink: &mut D,
+        control: &mut C,
+        ota_sink: &mut O,
+        cfg_writer: &mut ConfigWriteReassembler,
+        cadence: &mut RadioCadence,
+        chunk_buf: &mut [u8],
+        config_scratch: &mut [u8],
+        now_ms: impl FnMut() -> u64,
+        mut send_reply: SendFn,
+    ) -> UdpStep
+    where
+        SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+    {
+        let _ = self
+            .poll_expire(t_rx, device, sink, control, ota_sink, cfg_writer)
+            .await;
+        if self.owner.admit(peer, t_rx) == PeerDecision::Busy {
+            let op = frame.get(1).copied().unwrap_or(0);
+            let _ = send_reply(&[wire::RESP_NACK as u8, op]).await;
+            return UdpStep::Busy;
+        }
+        let gen_id = match self.gen_id {
+            Some(g) => g,
+            None => {
+                let _ = device.set_pipe_limits(self.pipe_limits);
+                match device.connect() {
+                    Ok(g) => {
+                        self.gen_id = Some(g);
+                        g
+                    }
+                    Err(_) => {
+                        self.owner.release(peer);
+                        return UdpStep::Idle;
+                    }
+                }
+            }
+        };
+        let step = dispatch_frame(
+            gen_id,
+            frame,
+            t_rx,
+            device,
+            sink,
+            control,
+            ota_sink,
+            cfg_writer,
+            &mut self.ota_rx,
+            cadence,
+            &mut self.tracker,
+            chunk_buf,
+            config_scratch,
+            now_ms,
+            send_reply,
+        )
+        .await;
+        match step {
+            Ok(FrameOutcome::Continue) => {
+                let busy =
+                    device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
+                if !busy {
+                    cfg_writer.reset();
+                    if let Some(g) = self.gen_id.take() {
+                        let _ = device.disconnect(g);
+                    }
+                    self.owner.release(peer);
+                    UdpStep::Idle
+                } else {
+                    UdpStep::Active
+                }
+            }
+            Ok(FrameOutcome::Close) | Err(_) => {
+                self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
+                    .await;
+                self.owner.release(peer);
+                UdpStep::Idle
+            }
+            Ok(FrameOutcome::Reboot) => UdpStep::Reboot,
+        }
+    }
 }
 
 #[cfg(kani)]

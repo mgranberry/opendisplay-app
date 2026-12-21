@@ -8,11 +8,21 @@ use esp_bootloader_esp_idf::partitions::{
 };
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
+use od_device::lease::{LocalExclusiveOwner, LocalOwnerLease};
 use od_device::ota::{
     confirm_partitioned_ota_with_retries, OtaConfirmOutcome, OtaPartitionLayout,
     OtaPartitionSummary, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_ota::wire::{OtaErrorCode, OtaTarget};
+
+/// Single-core static wrapper for [`LocalExclusiveOwner`] on ESP32-C3 (`riscv32imc`,
+/// single cooperative Embassy executor).
+struct SingleCoreOwner(LocalExclusiveOwner);
+// SAFETY: `od-device-xteink-x4` runs a single-core cooperative Embassy executor;
+// OTA tasks execute strictly sequentially on that core without ISR access.
+unsafe impl Sync for SingleCoreOwner {}
+
+static OTA_SLOT: SingleCoreOwner = SingleCoreOwner(LocalExclusiveOwner::new());
 
 const SECTOR_SIZE: u32 = 4096;
 /// Write-staging buffer (256 B = 64 words, always 4-byte aligned for ROM flash writes).
@@ -78,6 +88,8 @@ pub fn mark_ota_valid() -> OtaConfirmOutcome {
 /// (mutually exclusive with image inflate and config writes).
 pub struct EspOtaSink {
     slot_size: u32,
+    transport_tag: u8,
+    active_lease: Option<LocalOwnerLease<'static>>,
     next_erase_offset: u32,
     stage_len: usize,
     stage_base: u32,
@@ -86,7 +98,12 @@ pub struct EspOtaSink {
 impl EspOtaSink {
     /// Probe the partition table to discover the inactive OTA slot size.
     /// If no OTA partition table is present, `slot_size` is `0` (`Unsupported`).
+    #[allow(dead_code)]
     pub fn probe() -> Self {
+        Self::probe_for_transport(1)
+    }
+
+    pub fn probe_for_transport(transport_tag: u8) -> Self {
         let mut slot_size = 0u32;
         let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
         if let Ok(mut flash) = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()) {
@@ -98,6 +115,8 @@ impl EspOtaSink {
         }
         Self {
             slot_size,
+            transport_tag,
+            active_lease: None,
             next_erase_offset: 0,
             stage_len: 0,
             stage_base: 0,
@@ -156,6 +175,11 @@ impl OtaSink for EspOtaSink {
         if total_len > self.slot_size {
             return Err(OtaErrorCode::ImageTooLarge);
         }
+        let lease = OTA_SLOT
+            .0
+            .try_acquire(self.transport_tag)
+            .ok_or(OtaErrorCode::Busy)?;
+        self.active_lease = Some(lease);
         self.next_erase_offset = 0;
         self.stage_len = 0;
         self.stage_base = 0;
@@ -202,5 +226,6 @@ impl OtaSink for EspOtaSink {
     async fn abort(&mut self) {
         self.stage_len = 0;
         self.next_erase_offset = 0;
+        self.active_lease = None;
     }
 }

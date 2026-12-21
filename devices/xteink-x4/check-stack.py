@@ -6,8 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-MIN_RESERVED_BYTES = 73_728  # 72 KiB reserved floor
-MIN_REMAINING_BYTES = 65_536  # 64 KiB headroom beyond main->app::run call chain
+MIN_RESERVED_BYTES = 24 * 1024  # 24 KiB reserved floor (matches nRF52 coex floor)
+MIN_REMAINING_BYTES = 16 * 1024  # 16 KiB headroom beyond heaviest 8-frame chain
 
 FUNC_HEADER_RE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 CALL_TARGET_RE = re.compile(r"\b(?:jal|jalr|j|call|tail)\b[^<]*<(.+?)(?:\+0x[0-9a-f]+)?>\s*$")

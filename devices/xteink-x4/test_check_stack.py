@@ -118,9 +118,9 @@ class CheckStackTest(unittest.TestCase):
         self.assertEqual(len(chain), 3)
         self.assertEqual([sz for _, sz in chain], [1840, 3984, 7088])
         self.assertEqual(total, 12912)
-        # With 75,000 B reserved: main+app::run (5824 B) would appear safe (69,176 B left >= 64 KiB),
-        # but including the 7088 B task constructor leaves 62,088 B < 65,536 B (over budget!).
-        reserved = 75_000
+        # main+app::run (5824 B) alone would appear safe (+3 KiB above floor),
+        # but including the 7088 B task constructor pushes remaining below MIN_REMAINING_BYTES.
+        reserved = check_stack.MIN_REMAINING_BYTES + (1840 + 3984) + 3_000
         self.assertGreaterEqual(reserved - (1840 + 3984), check_stack.MIN_REMAINING_BYTES)
         self.assertLess(reserved - total, check_stack.MIN_REMAINING_BYTES)
 

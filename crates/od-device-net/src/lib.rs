@@ -12,5 +12,7 @@
 pub mod cadence;
 pub mod discovery;
 pub mod framing;
+pub mod mdns;
 pub mod session;
 pub mod thread_config;
+pub mod wifi_config;

@@ -11,6 +11,8 @@ mod app;
 mod ota;
 #[cfg(feature = "sleep-diagnostics")]
 mod sleep_diagnostics;
+#[cfg(feature = "wifi")]
+mod wifi;
 use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Output, Pull};
@@ -473,6 +475,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         }
         if od_device::control::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
+            #[cfg(feature = "wifi")]
+            app::notify_msd_changed();
         }
         if opportunistic {
             continue;
@@ -542,8 +546,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
     let mut wdt = timer.wdt;
     wdt.feed();
-    // BoundedZlibInflater is allocation-free (~1.9 KiB); 64 KiB heap covers esp-radio (~35 KiB) with generous stack headroom.
-    // Leave another 8 KiB for the main stack during BLE startup and OTA verification.
+    // BoundedZlibInflater is allocation-free (~1.9 KiB). BLE-only needs ~35 KiB heap;
+    // concurrent BLE + Wi-Fi STA (`coex`) needs ~90–95 KiB heap from `esp-alloc`.
+    #[cfg(feature = "wifi")]
+    esp_alloc::heap_allocator!(size: 104 * 1024);
+    #[cfg(not(feature = "wifi"))]
     esp_alloc::heap_allocator!(size: 56 * 1024);
 
     #[allow(clippy::manual_div_ceil)]
@@ -766,7 +773,16 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 wdt.disable();
             }
             app::run(
-                spawner, controller, epd_spi, epd_dc, epd_rst, epd_busy, epd_stage, boot_cfg,
+                spawner,
+                controller,
+                #[cfg(feature = "wifi")]
+                peripherals.WIFI,
+                epd_spi,
+                epd_dc,
+                epd_rst,
+                epd_busy,
+                epd_stage,
+                boot_cfg,
             )
             .await;
             core::future::pending::<!>().await;

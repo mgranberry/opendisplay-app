@@ -5,7 +5,13 @@ edition = "2021"
 publish = false
 
 [features]
-default = []
+default = ["wifi"]
+wifi = [
+    "dep:od-device-net",
+    "dep:embassy-net",
+    "esp-radio/wifi",
+    "esp-radio/coex",
+]
 gray4 = []
 sleep-diagnostics = ["od-device-ble/sleep-trace"]
 calibrated-guard = ["sleep-diagnostics", "dynamic-cpu-clock"]
@@ -21,12 +27,14 @@ dynamic-cpu-clock = []
 [dependencies]
 od-device = { path = "../../crates/od-device", features = ["bounded-inflate"] }
 od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding"] }
+od-device-net = { path = "../../crates/od-device-net", optional = true }
 od-esp32 = { path = "../od-esp32", features = ["esp32c3"] }
 od-ota = { path = "../../crates/od-ota" }
 od-proto = { path = "../../crates/od-proto" }
 embassy-embedded-hal = "0.6"
 embassy-executor = "0.10"
 embassy-futures = "0.1"
+embassy-net = { version = "0.9", default-features = false, features = ["proto-ipv4", "dhcpv4", "tcp", "udp", "medium-ethernet", "multicast"], optional = true }
 embassy-sync = "0.8"
 embassy-time = "0.5"
 embedded-hal = "1"

@@ -90,6 +90,71 @@ impl Drop for OwnerLease<'_> {
     }
 }
 
+/// Single-core cooperative RAII reservation guard backed by [`core::cell::Cell`].
+///
+/// Works on targets without hardware atomics (such as `riscv32imc` / ESP32-C3)
+/// when all concurrent tasks run on one cooperative executor.
+pub struct LocalExclusiveOwner {
+    owner: core::cell::Cell<u8>,
+}
+
+impl LocalExclusiveOwner {
+    pub const fn new() -> Self {
+        Self {
+            owner: core::cell::Cell::new(0),
+        }
+    }
+
+    pub fn try_acquire(&self, tag: u8) -> Option<LocalOwnerLease<'_>> {
+        if tag == 0 || self.owner.get() != 0 {
+            return None;
+        }
+        self.owner.set(tag);
+        Some(LocalOwnerLease { guard: self, tag })
+    }
+
+    pub fn is_available_for(&self, tag: u8) -> bool {
+        if tag == 0 {
+            return false;
+        }
+        let cur = self.owner.get();
+        cur == 0 || cur == tag
+    }
+
+    pub fn current_owner(&self) -> u8 {
+        self.owner.get()
+    }
+}
+
+impl Default for LocalExclusiveOwner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII proof of exclusive ownership over a [`LocalExclusiveOwner`].
+#[must_use = "dropping a LocalOwnerLease immediately releases exclusive ownership"]
+pub struct LocalOwnerLease<'a> {
+    guard: &'a LocalExclusiveOwner,
+    tag: u8,
+}
+
+impl LocalOwnerLease<'_> {
+    pub const fn tag(&self) -> u8 {
+        self.tag
+    }
+
+    pub fn release(self) {}
+}
+
+impl Drop for LocalOwnerLease<'_> {
+    fn drop(&mut self) {
+        if self.guard.owner.get() == self.tag {
+            self.guard.owner.set(0);
+        }
+    }
+}
+
 #[cfg(all(test, target_has_atomic = "8"))]
 mod tests {
     use super::*;

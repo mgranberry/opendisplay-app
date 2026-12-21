@@ -1,6 +1,8 @@
 use embassy_time::Instant;
 use od_device::config::DevicePowerConfig;
 use od_device::control::MsdTelemetry;
+#[cfg(feature = "wifi")]
+use od_device::control::{build_msd_payload_from, MSD_PAYLOAD_LEN};
 #[cfg(not(feature = "sleep-diagnostics"))]
 use od_device::control::MSD_EXTRA_DYNAMIC_LEN;
 use od_device::flex_epd::FlexDisplaySink;
@@ -75,6 +77,64 @@ const PIN_USB_DETECT: u8 = 20;
 const PIN_EPD_CS: u8 = 21;
 
 pub static TELEMETRY: BoardTelemetry = BoardTelemetry::new();
+
+#[cfg(feature = "wifi")]
+static WIFI_MSD_CHANGED: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
+#[cfg(feature = "wifi")]
+pub fn notify_msd_changed() {
+    WIFI_MSD_CHANGED.signal(());
+}
+
+#[cfg(feature = "wifi")]
+pub async fn wait_msd_changed() {
+    WIFI_MSD_CHANGED.wait().await;
+}
+
+#[cfg(feature = "wifi")]
+pub fn current_msd_bytes() -> Option<[u8; MSD_PAYLOAD_LEN]> {
+    Some(build_msd_payload_from(current_msd_telemetry(false)))
+}
+
+fn log_transfer_timings(t: &TransferTimings) {
+    let rate_bps = if t.transfer_us > 0 {
+        (u64::from(t.bytes_rx).saturating_mul(1_000_000)) / t.transfer_us
+    } else {
+        0
+    };
+    esp_println::println!(
+        "xfer tx={} ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} rate={}B/s sacks={} ooo={} dup={} init={}us dispatch={}us (inflate={}us proto={}us spi={}us) pkt2spi={}/{}/{}us transfer={}us refresh={}us total={}us idle={}us",
+        t.transport.as_str(),
+        t.completed,
+        t.start_conn_interval_us,
+        t.conn_interval_us,
+        t.tx_phy,
+        t.rx_phy,
+        t.rssi_dbm,
+        t.frames_rx,
+        t.bytes_rx,
+        rate_bps,
+        t.sacks_tx,
+        t.ooo_frames,
+        t.dup_frames,
+        t.begin_frame_us,
+        t.ble_dispatch_us,
+        t.inflate_us,
+        t.proto_us,
+        t.spi_write_us,
+        t.pkt_to_spi_min_us,
+        t.avg_pkt_to_spi_us(),
+        t.pkt_to_spi_max_us,
+        t.transfer_us,
+        t.refresh_us,
+        t.total_us,
+        t.idle_wait_us,
+    );
+    crate::notify_wake_opportunity();
+}
 
 pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
     let snap = TELEMETRY.snapshot();
@@ -309,33 +369,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        esp_println::println!(
-            "xfer ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx_bytes={} sacks={} ooo={} dup={} init={}us dispatch={}us (inflate={}us proto={}us spi={}us) pkt2spi={}/{}/{}us transfer={}us refresh={}us total={}us idle={}us",
-            t.completed,
-            t.start_conn_interval_us,
-            t.conn_interval_us,
-            t.tx_phy,
-            t.rx_phy,
-            t.rssi_dbm,
-            t.frames_rx,
-            t.bytes_rx,
-            t.sacks_tx,
-            t.ooo_frames,
-            t.dup_frames,
-            t.begin_frame_us,
-            t.ble_dispatch_us,
-            t.inflate_us,
-            t.proto_us,
-            t.spi_write_us,
-            t.pkt_to_spi_min_us,
-            t.avg_pkt_to_spi_us(),
-            t.pkt_to_spi_max_us,
-            t.transfer_us,
-            t.refresh_us,
-            t.total_us,
-            t.idle_wait_us,
-        );
-        crate::notify_wake_opportunity();
+        log_transfer_timings(t);
     }
 
     fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
@@ -612,11 +646,357 @@ async fn ble_runner_task(stack: &'static od_device_ble::BleStack<'static, X4Cont
     od_esp32::power::reboot();
 }
 
+#[cfg(feature = "wifi")]
+#[inline(never)]
+fn init_wifi_device(
+    display: DisplayConfiguration,
+) -> Option<&'static mut od_device::SharedDevice<FRAME_CAPACITY>> {
+    static WIFI_DEVICE: StaticCell<od_device::SharedDevice<FRAME_CAPACITY>> = StaticCell::new();
+    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
+        Ok(dev) => Some(WIFI_DEVICE.init(dev)),
+        Err(err) => {
+            esp_println::println!("wifi: device init failed: {:?}", err);
+            None
+        }
+    }
+}
+
+#[cfg(feature = "wifi")]
+struct SharedDisplaySink<S: 'static> {
+    inner: &'static embassy_sync::mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        S,
+    >,
+    owner: &'static od_device::lease::LocalExclusiveOwner,
+    tag: u8,
+    lease: Option<od_device::lease::LocalOwnerLease<'static>>,
+}
+
+#[cfg(feature = "wifi")]
+impl<S: 'static> SharedDisplaySink<S> {
+    fn ensure_lease(&mut self) -> bool {
+        if self.lease.is_none() {
+            self.lease = self.owner.try_acquire(self.tag);
+        }
+        self.lease.is_some()
+    }
+}
+
+#[cfg(feature = "wifi")]
+impl<S: DisplaySink + 'static> DisplaySink for SharedDisplaySink<S> {
+    type Error = ();
+
+    fn validate_begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+    ) -> Result<(), ()> {
+        if !self.owner.is_available_for(self.tag) {
+            return Err(());
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return Err(());
+        };
+        g.validate_begin_frame(display, partial_rect)
+            .map_err(|_| ())
+    }
+
+    async fn preheat(&mut self) {
+        if self.ensure_lease() {
+            self.inner.lock().await.preheat().await;
+        }
+    }
+
+    async fn begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+    ) -> Result<(), ()> {
+        if !self.ensure_lease() {
+            return Err(());
+        }
+        let mut inner = self.inner.lock().await;
+        let res = inner
+            .begin_frame(display, partial_rect)
+            .await
+            .map_err(|_| ());
+        if res.is_err() {
+            inner.abort().await;
+            self.lease = None;
+        }
+        res
+    }
+
+    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), ()> {
+        if self.lease.is_none() {
+            return Err(());
+        }
+        self.inner
+            .lock()
+            .await
+            .write_chunk(offset, packed)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), ()> {
+        let _lease = self.lease.take().ok_or(())?;
+        self.inner
+            .lock()
+            .await
+            .refresh(mode)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn abort(&mut self) {
+        if let Some(_lease) = self.lease.take() {
+            self.inner.lock().await.abort().await;
+        }
+    }
+
+    fn select_drive_mode(&mut self, mode: Option<u8>) {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.select_drive_mode(mode);
+        }
+    }
+
+    fn set_keep_awake(&mut self, keep_awake: bool) {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.set_keep_awake(keep_awake);
+        }
+    }
+
+    fn set_temperature_c(&mut self, temp_c: i8) {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.set_temperature_c(temp_c);
+        }
+    }
+
+    fn validate_config_commit(&mut self, blob: &[u8]) -> bool {
+        if self.owner.current_owner() != 0 {
+            return false;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return false;
+        };
+        g.validate_config_commit(blob)
+    }
+}
+
+#[cfg(feature = "wifi")]
+struct SharedBlePersistence {
+    mutex: &'static embassy_sync::mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        &'static mut X4ConfigPersistence<'static>,
+    >,
+    active_blob: &'static [u8],
+    reboot_flag: &'static core::cell::Cell<bool>,
+}
+
+#[cfg(feature = "wifi")]
+impl ConfigPersistence for SharedBlePersistence {
+    fn current_config(&self) -> &[u8] {
+        self.active_blob
+    }
+
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
+        self.mutex.lock().await.commit_config(blob).await
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_esp32::power::reboot();
+    }
+
+    fn power_off(&mut self) -> bool {
+        if TELEMETRY.has_pwr_latch() {
+            TELEMETRY.request_power_off();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(feature = "sleep-diagnostics")]
+    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
+        crate::sleep_diagnostics::page(request, out)
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        TELEMETRY.set_ble_connected(connected);
+        #[cfg(feature = "sleep-diagnostics")]
+        crate::sleep_diagnostics::on_ble_link_change(connected);
+        if !connected {
+            crate::notify_wake_opportunity();
+        }
+    }
+
+    fn on_ble_transfer_active(&mut self, active: bool) {
+        TELEMETRY.set_ble_transfer_active(active);
+    }
+
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        self.reboot_flag.get()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.reboot_flag.set(false);
+    }
+
+    async fn mark_healthy(&mut self) {}
+
+    async fn confirm_advertising_healthy(&mut self) -> bool {
+        self.mutex.lock().await.confirm_advertising_healthy().await
+    }
+
+    async fn on_ble_offline(&mut self) {
+        self.mutex.lock().await.on_ble_offline().await;
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        esp_println::println!("ble: fatal error ({}), rebooting", msg);
+        od_esp32::power::reboot();
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        current_msd_telemetry(self.reboot_flag.get())
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        esp_println::println!("ble: {}", msg);
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        log_transfer_timings(t);
+    }
+
+    fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
+        self.mutex.try_lock().ok()?.load_bond()
+    }
+
+    async fn save_bond(
+        &mut self,
+        bond: &od_device_ble::BondInformation,
+    ) -> Result<(), ConfigCommitError> {
+        self.mutex.lock().await.save_bond(bond).await
+    }
+}
+
+#[cfg(feature = "wifi")]
+struct SharedWifiControl {
+    mutex: &'static embassy_sync::mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        &'static mut X4ConfigPersistence<'static>,
+    >,
+    active_blob: &'static [u8],
+    reboot_flag: &'static core::cell::Cell<bool>,
+    ident: od_device::control::DeviceIdentConfig,
+}
+
+#[cfg(feature = "wifi")]
+impl od_device::control::DeviceControl for SharedWifiControl {
+    fn ident(&self) -> od_device::control::DeviceIdentConfig {
+        self.ident
+    }
+
+    fn current_config(&self) -> &[u8] {
+        self.active_blob
+    }
+
+    async fn commit_config(
+        &mut self,
+        blob: &[u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
+        self.mutex
+            .lock()
+            .await
+            .commit_config(blob)
+            .await
+            .map_err(|e| match e {
+                ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
+                ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
+            })
+    }
+
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.reboot_flag.set(false);
+    }
+
+    fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
+        Some(build_msd_payload_from(current_msd_telemetry(
+            self.reboot_flag.get(),
+        )))
+    }
+
+    fn temperature_c(&self) -> i8 {
+        od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
+    }
+
+    fn power_off(&mut self) -> bool {
+        if TELEMETRY.has_pwr_latch() {
+            TELEMETRY.request_power_off();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        log_transfer_timings(t);
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_esp32::power::reboot();
+    }
+}
+
+#[cfg(feature = "wifi")]
+struct WifiServerInputs {
+    wifi: esp_hal::peripherals::WIFI<'static>,
+    creds: crate::wifi::WifiCredentials,
+    ble_mac: [u8; 6],
+    display: DisplayConfiguration,
+    device: &'static mut od_device::SharedDevice<FRAME_CAPACITY>,
+    sink: SharedDisplaySink<X4DisplaySink>,
+    control: SharedWifiControl,
+    ota_sink: crate::ota::EspOtaSink,
+}
+
+#[cfg(feature = "wifi")]
+#[embassy_executor::task]
+async fn wifi_server_task(mut inputs: WifiServerInputs) {
+    crate::wifi::run_wifi_server(
+        inputs.wifi,
+        inputs.creds,
+        inputs.ble_mac,
+        inputs.display,
+        inputs.device,
+        &mut inputs.sink,
+        &mut inputs.control,
+        &mut inputs.ota_sink,
+    )
+    .await;
+}
+
 struct BlePeripheralInputs {
     stack: &'static od_device_ble::BleStack<'static, X4Controller>,
     app_cfg: od_device_ble::ApplicationConfiguration<'static>,
     device: &'static core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>,
+    #[cfg(feature = "wifi")]
+    sink: SharedDisplaySink<X4DisplaySink>,
+    #[cfg(not(feature = "wifi"))]
     sink: X4DisplaySink,
+    #[cfg(feature = "wifi")]
+    persistence: &'static mut SharedBlePersistence,
+    #[cfg(not(feature = "wifi"))]
     persistence: &'static mut X4ConfigPersistence<'static>,
     ota_sink: crate::ota::EspOtaSink,
 }
@@ -658,6 +1038,7 @@ fn init_ble_stack_static(
 pub async fn run(
     spawner: embassy_executor::Spawner,
     controller: X4Controller,
+    #[cfg(feature = "wifi")] wifi_periph: esp_hal::peripherals::WIFI<'static>,
     spi: X4SpiDevice,
     dc: esp_hal::gpio::Output<'static>,
     rst: esp_hal::gpio::Output<'static>,
@@ -677,10 +1058,12 @@ pub async fn run(
     };
 
     let snap = TELEMETRY.snapshot();
-    // ESP32-C3 BLE MAC = base efuse MAC with LSB + 2 (matches esp-radio BT public address).
+    // ESP32-C3 advertised BLE MAC from esp-hal (matches esp-radio BT address).
     let mut mac = [0u8; 6];
-    mac.copy_from_slice(esp_hal::efuse::base_mac_address().as_bytes());
-    mac[5] = mac[5].wrapping_add(2);
+    mac.copy_from_slice(
+        esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Bluetooth)
+            .as_bytes(),
+    );
     let boot_info = od_device::boot_screen::BootScreenInfo {
         name: app_cfg.name,
         mac,
@@ -727,13 +1110,96 @@ pub async fn run(
             od_esp32::power::reboot();
         }
     }
+    #[cfg(feature = "wifi")]
+    {
+        static SINK_MUTEX: StaticCell<
+            embassy_sync::mutex::Mutex<
+                embassy_sync::blocking_mutex::raw::NoopRawMutex,
+                X4DisplaySink,
+            >,
+        > = StaticCell::new();
+        let sink_mutex = SINK_MUTEX.init(embassy_sync::mutex::Mutex::new(sink));
+        static SINK_OWNER: StaticCell<od_device::lease::LocalExclusiveOwner> = StaticCell::new();
+        let sink_owner = SINK_OWNER.init(od_device::lease::LocalExclusiveOwner::new());
+        static REBOOT_FLAG: StaticCell<core::cell::Cell<bool>> = StaticCell::new();
+        let reboot_flag = REBOOT_FLAG.init(core::cell::Cell::new(boot.persistence.reboot_flag));
+        static PERSISTENCE_MUTEX: StaticCell<
+            embassy_sync::mutex::Mutex<
+                embassy_sync::blocking_mutex::raw::NoopRawMutex,
+                &'static mut X4ConfigPersistence<'static>,
+            >,
+        > = StaticCell::new();
+        let persistence_mutex =
+            PERSISTENCE_MUTEX.init(embassy_sync::mutex::Mutex::new(&mut boot.persistence));
+
+        let ble_sink = SharedDisplaySink {
+            inner: sink_mutex,
+            owner: sink_owner,
+            tag: 1,
+            lease: None,
+        };
+        static BLE_PERSISTENCE: StaticCell<SharedBlePersistence> = StaticCell::new();
+        let ble_persistence = BLE_PERSISTENCE.init(SharedBlePersistence {
+            mutex: persistence_mutex,
+            active_blob: active_slice,
+            reboot_flag,
+        });
+        if let Some(creds) = crate::wifi::extract_wifi_config(active_slice) {
+            if let Some(wifi_device) = init_wifi_device(app_cfg.display) {
+                let wifi_inputs = WifiServerInputs {
+                    wifi: wifi_periph,
+                    creds,
+                    ble_mac: mac,
+                    display: app_cfg.display,
+                    device: wifi_device,
+                    sink: SharedDisplaySink {
+                        inner: sink_mutex,
+                        owner: sink_owner,
+                        tag: 2,
+                        lease: None,
+                    },
+                    control: SharedWifiControl {
+                        mutex: persistence_mutex,
+                        active_blob: active_slice,
+                        reboot_flag,
+                        ident: od_device::control::DeviceIdentConfig {
+                            display: app_cfg.display,
+                            target: app_cfg.target,
+                            panel_ic_type: app_cfg.panel_ic_type,
+                            board: app_cfg.board,
+                        },
+                    },
+                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(2),
+                };
+                match wifi_server_task(wifi_inputs) {
+                    Ok(token) => spawner.spawn(token),
+                    Err(err) => esp_println::println!("wifi: task spawn failed: {:?}", err),
+                }
+            }
+        }
+        match ble_peripheral_task(BlePeripheralInputs {
+            stack,
+            app_cfg,
+            device,
+            sink: ble_sink,
+            persistence: ble_persistence,
+            ota_sink: crate::ota::EspOtaSink::probe_for_transport(1),
+        }) {
+            Ok(token) => spawner.spawn(token),
+            Err(err) => {
+                esp_println::println!("ble: peripheral task spawn failed: {:?}, rebooting", err);
+                od_esp32::power::reboot();
+            }
+        }
+    }
+    #[cfg(not(feature = "wifi"))]
     match ble_peripheral_task(BlePeripheralInputs {
         stack,
         app_cfg,
         device,
         sink,
         persistence: &mut boot.persistence,
-        ota_sink: crate::ota::EspOtaSink::probe(),
+        ota_sink: crate::ota::EspOtaSink::probe_for_transport(1),
     }) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {
