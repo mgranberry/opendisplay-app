@@ -681,19 +681,13 @@ impl MirrorState {
         }
     }
 
-    /// Repairs upgraded/migrated invariants before issuing claims or recording
-    /// new events:
-    /// - Advances `next_event_seq` above every stored `package_sequences` entry
-    ///   and retained `active_claims` `source_seq` (explicitly rejecting `u64::MAX`
-    ///   exhaustion).
-    /// - Removes orphan `board_notification_packages` entries whose board no
-    ///   longer exists and clears stale pending/retry state on dependent layout
-    ///   rules so missing boards never advertise unreachable wake deadlines.
+    /// Repairs `next_event_seq` so it strictly exceeds every stored
+    /// `package_sequences` entry and retained `active_claims` `source_seq`
+    /// (explicitly rejecting `u64::MAX` exhaustion).
     ///
-    /// Returns `Ok(true)` if any field was repaired and `state_generation` bumped.
-    pub fn repair_invariants(&mut self) -> Result<bool, MirrorError> {
-        let mut repaired = false;
-
+    /// Safe to run unconditionally on document load, BEFORE legacy board
+    /// migration (`OD-145` #3/#8).
+    pub fn repair_event_sequence(&mut self) -> Result<bool, MirrorError> {
         let max_pkg_seq = self.package_sequences.values().copied().max().unwrap_or(0);
         let max_claim_seq = self
             .active_claims
@@ -707,10 +701,24 @@ impl MirrorState {
         })?;
         if self.next_event_seq < required_next {
             self.next_event_seq = required_next;
-            repaired = true;
+            self.bump_state_generation();
+            return Ok(true);
         }
+        Ok(false)
+    }
 
-        // Remove orphan package subscriptions for deleted/missing boards.
+    /// Reconciles orphan `board_notification_packages` entries and clears stale
+    /// pending/retry state on layout rules whose board is genuinely missing.
+    ///
+    /// MUST ONLY be called once `self.layouts_migrated` is `true` so pre-board
+    /// upgrade paths never discard pending work before legacy boards are
+    /// imported (`OD-145` #8).
+    pub fn reconcile_orphan_boards(&mut self) -> bool {
+        if !self.layouts_migrated {
+            return false;
+        }
+        let mut repaired = false;
+
         let orphan_boards: Vec<String> = self
             .board_notification_packages
             .keys()
@@ -722,7 +730,6 @@ impl MirrorState {
             repaired = true;
         }
 
-        // Clear stale pending/retry state on layout rules whose board is missing.
         for rule in self.rules.values_mut() {
             if rule.kind == MirrorRuleKind::Layout
                 && !self.boards.contains_key(&rule.source_id)
@@ -737,11 +744,12 @@ impl MirrorState {
         if repaired {
             self.bump_state_generation();
         }
-        Ok(repaired)
+        repaired
     }
 
-    /// Parses and validates a committed on-disk document, repairing upgraded
-    /// invariants (`next_event_seq`, orphan board subscriptions) on load.
+    /// Parses and validates a committed on-disk document, repairing
+    /// `next_event_seq` unconditionally and reconciling orphan boards ONLY when
+    /// `layouts_migrated` is already `true`.
     pub fn from_committed_json(raw: &str) -> Result<CommittedMirrorDocument, MirrorError> {
         let v: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| MirrorError::CorruptDocument(e.to_string()))?;
@@ -760,7 +768,13 @@ impl MirrorState {
                 "invalid nextConfigGeneration 0".to_owned(),
             ));
         }
-        if doc.state.repair_invariants()? {
+        let seq_repaired = doc.state.repair_event_sequence()?;
+        let orphans_repaired = if doc.state.layouts_migrated {
+            doc.state.reconcile_orphan_boards()
+        } else {
+            false
+        };
+        if seq_repaired || orphans_repaired {
             doc.state_generation = doc.state.state_generation;
             doc.wake_plan = doc.state.project_wake_plan(0);
         }
@@ -866,44 +880,56 @@ impl MirrorState {
     }
 
     /// One-shot upgrade path for already-migrated v1 stores that predate
-    /// embedded `boards`: imports legacy `widget_layouts_json` once without
-    /// overwriting any board already committed in Rust.
+    /// embedded `boards`: imports legacy `widget_layouts_json` FIRST (preserving
+    /// pending targets and retry floors), and only reconciles orphan boards
+    /// once legacy layouts have been validly imported (distinguishing malformed
+    /// layout input from confirmed deletion).
     pub fn import_legacy_layouts_once(&mut self, legacy_layouts_json: Option<&str>) -> bool {
         if self.layouts_migrated {
             return false;
         }
         if let Some(raw_layouts) = legacy_layouts_json.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(boards) = parse_legacy_boards(raw_layouts) {
-                for (board_id, board_json) in boards {
-                    if self.boards.contains_key(&board_id) {
-                        continue;
+            match parse_legacy_boards(raw_layouts) {
+                Ok(boards) => {
+                    for (board_id, board_json) in boards {
+                        if self.boards.contains_key(&board_id) {
+                            continue;
+                        }
+                        let pkgs = extract_board_notification_packages(&board_json);
+                        let gen = self
+                            .board_generations
+                            .get(&board_id)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        self.board_generations.insert(board_id.clone(), gen);
+                        if pkgs.is_empty() {
+                            self.board_notification_packages.remove(&board_id);
+                        } else {
+                            self.board_notification_packages
+                                .insert(board_id.clone(), pkgs.clone());
+                        }
+                        self.boards.insert(
+                            board_id,
+                            MirrorBoardRecord {
+                                generation: gen,
+                                board_json,
+                                notification_packages: pkgs,
+                            },
+                        );
                     }
-                    let pkgs = extract_board_notification_packages(&board_json);
-                    let gen = self
-                        .board_generations
-                        .get(&board_id)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    self.board_generations.insert(board_id.clone(), gen);
-                    if pkgs.is_empty() {
-                        self.board_notification_packages.remove(&board_id);
-                    } else {
-                        self.board_notification_packages
-                            .insert(board_id.clone(), pkgs.clone());
-                    }
-                    self.boards.insert(
-                        board_id,
-                        MirrorBoardRecord {
-                            generation: gen,
-                            board_json,
-                            notification_packages: pkgs,
-                        },
-                    );
+                }
+                Err(reason) => {
+                    // Malformed legacy layouts JSON: record repair status without
+                    // classifying unimported boards as deleted!
+                    self.repair_status = Some(format!("layouts_corrupt: {reason}"));
+                    self.bump_state_generation();
+                    return true;
                 }
             }
         }
         self.layouts_migrated = true;
+        self.reconcile_orphan_boards();
         self.bump_state_generation();
         true
     }
@@ -2565,5 +2591,56 @@ mod tests {
             MirrorState::from_committed_json(&raw_max),
             Err(MirrorError::CorruptDocument(_))
         ));
+    }
+
+    #[test]
+    fn re_review_finding8_upgrade_preserves_pending_and_retry_until_board_imported() {
+        // Exact reproduction of Astra's upgrade_pending probe (docs/OD-145-probes-79cc373.md):
+        let mut s = MirrorState::default();
+        let mut r = sample_rule("r", "board", &["t"], 60);
+        r.kind = MirrorRuleKind::Layout;
+        s.upsert_rule(r).unwrap();
+        s.board_notification_packages
+            .insert("board".into(), vec!["a".into()]);
+        let rule = s.rules.get_mut("r").unwrap();
+        rule.pending_targets.insert("t".into());
+        rule.retry_after_by_target_ms.insert("t".into(), 5001);
+        let mut doc = serde_json::to_value(s.to_committed_document(0)).unwrap();
+        for key in ["boards", "nextEventSeq", "layoutsMigrated"] {
+            doc["state"].as_object_mut().unwrap().remove(key);
+        }
+
+        // Loading the pre-board document MUST NOT discard pending/retry before import!
+        let mut loaded = MirrorState::from_committed_json(&doc.to_string())
+            .unwrap()
+            .state;
+        assert!(loaded.rules["r"].pending_targets.contains("t"));
+        assert_eq!(
+            loaded.rules["r"].retry_after_by_target_ms.get("t"),
+            Some(&5001)
+        );
+
+        // Malformed legacy layouts JSON must NOT classify unimported board as deleted!
+        let mut malformed = loaded.clone();
+        malformed.import_legacy_layouts_once(Some("{not valid"));
+        assert!(!malformed.layouts_migrated);
+        assert!(malformed.repair_status.is_some());
+        assert!(malformed.rules["r"].pending_targets.contains("t"));
+
+        // Valid legacy board import preserves pending target, retry deadline, and wake plan!
+        loaded.import_legacy_layouts_once(Some(
+            &serde_json::json!([sample_board_json("board", &["a"])]).to_string(),
+        ));
+        assert!(loaded.layouts_migrated);
+        assert!(loaded.boards.contains_key("board"));
+        assert!(loaded.rules["r"].pending_targets.contains("t"));
+        assert_eq!(
+            loaded.rules["r"].retry_after_by_target_ms.get("t"),
+            Some(&5001)
+        );
+        assert_eq!(
+            loaded.project_wake_plan(1).next_global_wake_at_ms,
+            Some(5001)
+        );
     }
 }

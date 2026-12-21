@@ -544,6 +544,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   MirrorPolicy? _lastSavedPolicy;
+  MirrorPolicy? _pendingPolicySave;
+  int _editorPolicyGeneration = 0;
   bool _policyHydrated = false;
 
   Future<void> _loadPersistedMirrorPolicy() async {
@@ -558,6 +560,10 @@ class _StudioShellPageState extends State<StudioShellPage>
       notify: false,
     );
     _lastSavedPolicy = policy;
+    _pendingPolicySave = null;
+    _editorPolicyGeneration = policy.generation > 0
+        ? policy.generation
+        : _mirrorRules.policyGeneration;
     _policyHydrated = true;
     setState(() {});
   }
@@ -574,9 +580,12 @@ class _StudioShellPageState extends State<StudioShellPage>
         notificationsEnabled: _mocks.mirrorNotificationsEnabled,
         widgetsEnabled: _mocks.widgetMirrorEnabled,
         privacyFilter: _mocks.privacyFilter,
+        generation: _editorPolicyGeneration,
       );
-      if (policy != _lastSavedPolicy) {
-        final expectedGen = _mirrorRules.policyGeneration;
+      final targetBaseline = _pendingPolicySave ?? _lastSavedPolicy;
+      if (policy != targetBaseline) {
+        _pendingPolicySave = policy;
+        final expectedGen = _editorPolicyGeneration;
         unawaited(
           _mirrorRules
               .savePolicy(
@@ -584,7 +593,14 @@ class _StudioShellPageState extends State<StudioShellPage>
                 expectedPolicyGeneration: expectedGen > 0 ? expectedGen : null,
               )
               .then((_) {
-                if (mounted) _lastSavedPolicy = policy;
+                if (!mounted) return;
+                _editorPolicyGeneration = _mirrorRules.policyGeneration;
+                _lastSavedPolicy = policy.copyWith(
+                  generation: _editorPolicyGeneration,
+                );
+                if (_pendingPolicySave == policy) {
+                  _pendingPolicySave = null;
+                }
               })
               .catchError((_) async {
                 // Conflict with another editor/engine -> reload committed policy.
@@ -1307,6 +1323,24 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   void _onMirrorChanged() {
     if (!mounted) return;
+    // If another engine updated policy (e.g. on resume refresh) and this editor
+    // is clean, adopt the committed policy atomically so stale UI state never
+    // pairs with a newer store generation (`OD-145` #1a).
+    if (_policyHydrated &&
+        _pendingPolicySave == null &&
+        _mirrorRules.usesRustEngine &&
+        _mirrorRules.policyGeneration > 0 &&
+        _mirrorRules.policyGeneration != _editorPolicyGeneration) {
+      final committed = _mirrorRules.currentPolicy;
+      _mocks.hydrateMirrorPolicy(
+        notificationsEnabled: committed.notificationsEnabled,
+        widgetsEnabled: committed.widgetsEnabled,
+        privacyFilter: committed.privacyFilter,
+        notify: false,
+      );
+      _lastSavedPolicy = committed;
+      _editorPolicyGeneration = _mirrorRules.policyGeneration;
+    }
     setState(() {
       if (!_notificationMirror.accessEnabled) {
         _clearMirrorPreview(onlyNotification: true);
@@ -1820,16 +1854,17 @@ class _StudioShellPageState extends State<StudioShellPage>
     unawaited(_refreshLayoutPreviews());
   }
 
-  Future<void> _saveLayoutBoard(WidgetLayoutBoard board) async {
+  Future<WidgetLayoutBoard?> _saveLayoutBoard(WidgetLayoutBoard board) async {
     // When backed by Rust (`OD-145`), saveBoard commits board geometry, item
     // privacy filters, notification dependencies, and board_generation in ONE
     // atomic write inside mirror_state_v1.json with optimistic concurrency.
     try {
-      await _widgetLayouts.saveBoard(board);
+      return await _widgetLayouts.saveBoard(board);
     } catch (_) {
       if (mounted) {
         await _widgetLayouts.load();
       }
+      return null;
     }
   }
 
@@ -1949,9 +1984,8 @@ class _StudioShellPageState extends State<StudioShellPage>
         metrics: metrics,
         itemPreviews: _layoutItemPreviews,
         isRefreshing: _layoutRefreshing,
-        onBoardChanged: (next) {
-          unawaited(_saveLayoutBoard(next));
-        },
+        onBoardChanged: (next) => unawaited(_saveLayoutBoard(next)),
+        onCommitBoard: _saveLayoutBoard,
         onItemResized: (item) => unawaited(_refreshSingleLayoutItem(item)),
         onAddWidget: () => unawaited(_addWidgetToLayout()),
         onAddNotification: () => unawaited(_addNotificationToLayout()),

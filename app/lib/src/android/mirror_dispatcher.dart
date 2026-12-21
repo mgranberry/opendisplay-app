@@ -98,7 +98,21 @@ class MirrorDispatcher {
 
   Future<MirrorPolicy> _loadLivePolicy() async {
     if (getLivePolicy != null) {
-      return getLivePolicy!();
+      final uiPolicy = getLivePolicy!();
+      if (ruleStore.usesRustEngine || ruleStore.isFailedClosed) {
+        final committed = ruleStore.currentPolicy;
+        return MirrorPolicy(
+          notificationsEnabled:
+              uiPolicy.notificationsEnabled && committed.notificationsEnabled,
+          widgetsEnabled: uiPolicy.widgetsEnabled && committed.widgetsEnabled,
+          privacyFilter: mostRestrictivePrivacy(
+            uiPolicy.privacyFilter,
+            committed.privacyFilter,
+          ),
+          generation: committed.generation,
+        );
+      }
+      return uiPolicy;
     }
     final persisted = await ruleStore.loadPolicy();
     return MirrorPolicy(

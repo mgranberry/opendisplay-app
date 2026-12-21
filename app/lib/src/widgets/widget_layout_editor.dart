@@ -1,4 +1,6 @@
 // ignore_for_file: deprecated_member_use
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -22,6 +24,7 @@ class WidgetLayoutEditorCard extends StatefulWidget {
     required this.onSendLayout,
     required this.autoRuleEnabled,
     required this.onToggleAutoRule,
+    this.onCommitBoard,
     this.metrics,
     this.onItemResized,
     this.isRefreshing = false,
@@ -33,6 +36,8 @@ class WidgetLayoutEditorCard extends StatefulWidget {
   final DisplayMetricsSpec? metrics;
   final Map<String, Uint8List> itemPreviews;
   final ValueChanged<WidgetLayoutBoard> onBoardChanged;
+  final Future<WidgetLayoutBoard?> Function(WidgetLayoutBoard board)?
+  onCommitBoard;
   final ValueChanged<WidgetLayoutItem>? onItemResized;
   final VoidCallback onAddWidget;
   final VoidCallback onAddNotification;
@@ -149,9 +154,8 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
     }
 
     final next = current.copyWith(x: x, y: y, w: w, h: h).normalized();
-    _draftItem = next;
+    setState(() => _draftItem = next);
     _maybeTriggerCellHaptic(next);
-    _updateItem(next);
   }
 
   void _applyPreset(
@@ -333,9 +337,8 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   final dx = details.delta.dx / cw;
                   final dy = details.delta.dy / ch;
                   final next = current.moveBy(dx, dy, snap: false);
-                  _draftItem = next;
+                  setState(() => _draftItem = next);
                   _maybeTriggerCellHaptic(next);
-                  _updateItem(next);
                 },
                 onPanEnd: (_) {
                   final current = _itemById(item.id) ?? item;
@@ -891,6 +894,55 @@ class _FullScreenLayoutStage extends StatefulWidget {
 
 class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
   late WidgetLayoutBoard _board = widget.parentWidget.board;
+  Future<void> _commitChain = Future<void>.value();
+  int _committedGen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _committedGen = _board.generation;
+  }
+
+  Future<WidgetLayoutBoard?> _commitDraft(WidgetLayoutBoard draft) {
+    setState(() => _board = draft);
+    final prev = _commitChain;
+    final completer = Completer<WidgetLayoutBoard?>();
+    _commitChain = completer.future.then((_) {}, onError: (_) {});
+
+    prev.then((_) async {
+      try {
+        // Carry forward the latest generation acknowledged by this editor's own
+        // prior successful commit (never blindly adopting an external conflict!).
+        final toSave = draft.copyWith(generation: _committedGen);
+        final commitFn = widget.parentWidget.onCommitBoard;
+        if (commitFn != null) {
+          final res = await commitFn(toSave);
+          if (res != null) {
+            _committedGen = res.generation;
+            if (mounted) {
+              setState(() {
+                _board = _board.copyWith(generation: res.generation);
+              });
+            }
+          }
+          if (!completer.isCompleted) completer.complete(res);
+        } else {
+          widget.parentWidget.onBoardChanged(toSave);
+          if (!completer.isCompleted) completer.complete(toSave);
+        }
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Layout changed elsewhere — reloaded latest version'),
+            ),
+          );
+        }
+        if (!completer.isCompleted) completer.complete(null);
+      }
+    });
+    return completer.future;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -908,9 +960,11 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
           TextButton.icon(
             onPressed: _board.items.isEmpty
                 ? null
-                : () {
+                : () async {
+                    final nav = Navigator.of(context);
+                    await _commitChain;
                     p.onSendLayout();
-                    Navigator.of(context).pop();
+                    if (mounted) nav.pop();
                   },
             icon: const Icon(Icons.send_outlined, size: 18),
             label: const Text('Send'),
@@ -927,10 +981,7 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
             metrics: p.metrics,
             itemPreviews: p.itemPreviews,
             isRefreshing: p.isRefreshing,
-            onBoardChanged: (next) {
-              setState(() => _board = next);
-              p.onBoardChanged(next);
-            },
+            onBoardChanged: _commitDraft,
             onItemResized: p.onItemResized,
             onAddWidget: p.onAddWidget,
             onAddNotification: p.onAddNotification,

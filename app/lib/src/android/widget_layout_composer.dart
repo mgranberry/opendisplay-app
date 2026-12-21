@@ -455,6 +455,9 @@ class WidgetLayoutStore extends ChangeNotifier {
         id: WidgetLayoutBoard.defaultId,
         name: 'Dashboard Layout',
         items: const [],
+        generation:
+            _mirrorRuleStore?.boardGenerationFor(WidgetLayoutBoard.defaultId) ??
+            0,
       );
 
   WidgetLayoutBoard? boardForId(String id) => _boards[id];
@@ -526,7 +529,7 @@ class WidgetLayoutStore extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<void> saveBoard(
+  Future<WidgetLayoutBoard> saveBoard(
     WidgetLayoutBoard board, {
     int? expectedBoardGeneration,
   }) => _serializeOp(() async {
@@ -542,13 +545,14 @@ class WidgetLayoutStore extends ChangeNotifier {
           board.toJson(),
           expectedBoardGeneration: expGen,
         );
-        if (_disposed) return;
+        if (_disposed) return board;
         _syncFromMirrorRuleStore();
         _safeNotify();
-        return;
+        return _boards[board.id] ??
+            board.copyWith(generation: store.boardGenerationFor(board.id));
       }
       if (store.isFailedClosed) {
-        return;
+        return board;
       }
     }
     _boards[board.id] = board;
@@ -557,6 +561,7 @@ class WidgetLayoutStore extends ChangeNotifier {
       _boards.values.map((b) => b.toJson()).toList(growable: false),
     );
     await _persistence.saveJson(encoded);
+    return board;
   });
 
   Future<void> removeBoard(

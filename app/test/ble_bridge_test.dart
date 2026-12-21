@@ -1007,6 +1007,39 @@ void main() {
         expect(x.defaultBoard.name, 'new');
         expect(a.currentPolicy.privacyFilter, MirrorPrivacyFilter.icon);
 
+        // Finding #1a (exact Astra probe): refreshing b via b.load() MUST NOT
+        // let b save its stale retained oldPolicy (Full, gen 1) over Icon (gen 2)!
+        await b.load();
+        expect(b.currentPolicy.privacyFilter, MirrorPrivacyFilter.icon);
+        await expectLater(b.savePolicy(oldPolicy), throwsA(anything));
+        expect(b.currentPolicy.privacyFilter, MirrorPrivacyFilter.icon);
+
+        // Finding #1b (exact Astra probe): sequential saves adopting the
+        // acknowledged board generation succeed, while a stale draft still
+        // conflicts; and recreating defaultBoard after removeBoard succeeds!
+        final draft = x.defaultBoard;
+        final committed1 = await x.saveBoard(draft.copyWith(name: 'one'));
+        expect(committed1.generation, greaterThan(draft.generation));
+        // Stale draft from before first save still conflicts:
+        await expectLater(x.saveBoard(draft.copyWith(name: 'stale')), throwsA(anything));
+        // Adopting committed1's generation succeeds:
+        final committed2 = await x.saveBoard(committed1.copyWith(name: 'two'));
+        expect(committed2.name, 'two');
+        expect(committed2.generation, greaterThan(committed1.generation));
+
+        // Delete default -> pre-delete draft conflicts, fresh x.defaultBoard
+        // seeded with deletion generation recreates cleanly!
+        await x.removeBoard('default');
+        await expectLater(
+          x.saveBoard(committed2.copyWith(name: 'pre-delete')),
+          throwsA(anything),
+        );
+        final recreated = await x.saveBoard(
+          x.defaultBoard.copyWith(name: 'recreated'),
+        );
+        expect(recreated.name, 'recreated');
+        expect(recreated.generation, greaterThan(committed2.generation));
+
         // 3) Finding #5 (exact Astra Flutter probe): resolved heartbeat stays
         //    consistent between Rust WakeupPlan, MirrorClaim, and Dart MirrorRule!
         await a.upsert(

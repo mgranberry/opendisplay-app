@@ -19,11 +19,29 @@ class MirrorPolicy {
     this.notificationsEnabled = true,
     this.widgetsEnabled = true,
     this.privacyFilter = MirrorPrivacyFilter.full,
+    this.generation = 0,
   });
 
   final bool notificationsEnabled;
   final bool widgetsEnabled;
   final MirrorPrivacyFilter privacyFilter;
+
+  /// Immutable committed policy generation captured when this snapshot was read
+  /// (`OD-145` #1a). Preserved across refreshes so a stale snapshot cannot
+  /// accidentally borrow a newer store generation when saved.
+  final int generation;
+
+  MirrorPolicy copyWith({
+    bool? notificationsEnabled,
+    bool? widgetsEnabled,
+    MirrorPrivacyFilter? privacyFilter,
+    int? generation,
+  }) => MirrorPolicy(
+    notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
+    widgetsEnabled: widgetsEnabled ?? this.widgetsEnabled,
+    privacyFilter: privacyFilter ?? this.privacyFilter,
+    generation: generation ?? this.generation,
+  );
 
   Map<String, Object?> toJson() => {
     'notificationsEnabled': notificationsEnabled,
@@ -40,6 +58,7 @@ class MirrorPolicy {
         (p) => p.name == privStr,
         orElse: () => MirrorPrivacyFilter.icon,
       ),
+      generation: (json['policyGeneration'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -1467,25 +1486,33 @@ class MirrorRuleStore extends ChangeNotifier {
   Future<void> savePolicy(
     MirrorPolicy policy, {
     int? expectedPolicyGeneration,
-  }) => _withPersistenceLock(() async {
-    if (_rustFailedClosed) return;
-    if (await _ensureRustReady()) {
-      final expGen =
-          expectedPolicyGeneration ??
-          (_policyGeneration > 0 ? _policyGeneration : null);
-      await _runRustOp({
-        'op': 'setPolicy',
-        'notifications_enabled': policy.notificationsEnabled,
-        'widgets_enabled': policy.widgetsEnabled,
-        'privacy_filter': policy.privacyFilter.name,
-        'expected_policy_generation': ?expGen,
-      });
-      return;
-    }
-    if (isFailedClosed || _rustStorePath != null) return;
-    _cachedPolicy = policy;
-    await _persistence.savePolicyJson(jsonEncode(policy.toJson()));
-  });
+  }) {
+    // Capture the expected base generation at call time (BEFORE entering the
+    // persistence queue) and prefer the policy snapshot's own immutable
+    // generation so a subsequent load()/refresh cannot silently authorize a
+    // stale policy object (`OD-145` #1a).
+    final capturedExpGen =
+        expectedPolicyGeneration ??
+        (policy.generation > 0
+            ? policy.generation
+            : (_policyGeneration > 0 ? _policyGeneration : null));
+    return _withPersistenceLock(() async {
+      if (_rustFailedClosed) return;
+      if (await _ensureRustReady()) {
+        await _runRustOp({
+          'op': 'setPolicy',
+          'notifications_enabled': policy.notificationsEnabled,
+          'widgets_enabled': policy.widgetsEnabled,
+          'privacy_filter': policy.privacyFilter.name,
+          'expected_policy_generation': ?capturedExpGen,
+        });
+        return;
+      }
+      if (isFailedClosed || _rustStorePath != null) return;
+      _cachedPolicy = policy;
+      await _persistence.savePolicyJson(jsonEncode(policy.toJson()));
+    });
+  }
 
   Future<void> saveBoard(
     String boardId,
