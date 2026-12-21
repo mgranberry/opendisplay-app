@@ -1676,6 +1676,9 @@ where
         return DisconnectState::Pending;
     };
     let mut config_writer = ConfigWriteReassembler::new();
+    let mut auth = od_device::security::DeviceAuthSession::new(
+        od_device::security::DeviceSecurityConfig::from_blob(persistence.current_config()),
+    );
     let mut timings = TransferTimings::default();
     let mut upload_start: Option<Instant> = None;
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -1833,6 +1836,29 @@ where
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
+                        let mut auth_reply = [0u8; 2];
+                        if let Some(n) = auth.check_frame_plaintext(
+                            bytes,
+                            Instant::now().as_millis(),
+                            &mut auth_reply,
+                        ) {
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                &auth_reply[..n],
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
                         if od_ota::wire::is_ota_command_frame(bytes) {
                             let mut ota_reply = [0u8; 32];
                             // Publish transfer activity before awaiting flash/OTA setup so

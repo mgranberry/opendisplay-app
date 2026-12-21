@@ -266,6 +266,40 @@ impl DeviceAuthSession {
         }
     }
 
+    /// Gates an incoming plaintext command frame (`[cmd_hi, cmd_lo, ...]`).
+    ///
+    /// Returns `None` if the command is allowed to proceed, or `Some(2)` after writing
+    /// `[RESP_AUTH_REQUIRED (0xFE), cmd_lo]` into `reply_out` (decoded by
+    /// `od_proto::response::ResponseDecoder` as `Response::AuthRequired`).
+    pub fn check_frame_plaintext(
+        &mut self,
+        frame: &[u8],
+        now_ms: u64,
+        reply_out: &mut [u8; 2],
+    ) -> Option<usize> {
+        if !self.config.is_locked() || frame.len() < 2 {
+            return None;
+        }
+        let opcode = u16::from_be_bytes([frame[0], frame[1]]);
+        match self.check_plaintext_command(opcode, now_ms) {
+            CommandAuthGate::Allowed => None,
+            CommandAuthGate::AuthRequired => {
+                reply_out[0] = wire::RESP_AUTH_REQUIRED as u8;
+                reply_out[1] = frame[1];
+                Some(2)
+            }
+        }
+    }
+
+    /// Encodes a 3-byte `[RESP_ACK (0x00), cmd_lo, 0xFF]` integrity-failure reply
+    /// (decoded by `od_proto::response::ResponseDecoder` as `Response::IntegrityFailure`).
+    pub const fn encode_integrity_failure(opcode: u16, out: &mut [u8; 3]) -> usize {
+        out[0] = wire::RESP_ACK as u8;
+        out[1] = (opcode & 0xFF) as u8;
+        out[2] = 0xFF;
+        3
+    }
+
     /// Handles a `CMD_AUTHENTICATE` (`0x0050`) payload (everything after the 2-byte opcode).
     ///
     /// - Empty payload (`len == 0`): Step 1 — issues a 16-byte random server nonce + 4-byte device ID.
@@ -678,5 +712,181 @@ mod tests {
         // Disconnect revokes session immediately.
         sess.on_disconnect();
         assert!(!sess.is_authenticated(2_200));
+    }
+
+    #[test]
+    fn quint_authorization_transcript_replay_and_v1_client_roundtrip() {
+        use od_crypto_rust::handshake::{V1AuthClient, V1SessionState};
+        use od_proto::generated::wire_constants::CommandOpcode;
+        use od_proto::response::{Response, ResponseDecoder, SessionPhase};
+
+        let cfg = locked_config(0, 60);
+        let key = cfg.encryption_key;
+        let mut dev_session = DeviceAuthSession::new(cfg);
+        let mut dev_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(0x30));
+        let mut cli_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(0x80));
+
+        // 1. Locked tag rejects unauthenticated pipe start with 0xFE AuthRequired.
+        let pipe_start = [0x00, wire::CMD_PIPE_WRITE_START as u8, 0, 0];
+        let mut gate_reply = [0u8; 2];
+        let n = dev_session
+            .check_frame_plaintext(&pipe_start, 1_000, &mut gate_reply)
+            .expect("locked tag must reject unauthenticated pipe start");
+        assert_eq!(
+            ResponseDecoder::decode(
+                CommandOpcode(wire::CMD_PIPE_WRITE_START as u16),
+                SessionPhase::Reply,
+                &gate_reply[..n],
+            ),
+            Ok(Response::AuthRequired {
+                opcode: CommandOpcode(wire::CMD_PIPE_WRITE_START as u16),
+            })
+        );
+
+        // Distinct from 0xFF IntegrityFailure.
+        let mut integrity_reply = [0u8; 3];
+        let in_len = DeviceAuthSession::encode_integrity_failure(
+            wire::CMD_PIPE_WRITE_START as u16,
+            &mut integrity_reply,
+        );
+        assert_eq!(
+            ResponseDecoder::decode(
+                CommandOpcode(wire::CMD_PIPE_WRITE_START as u16),
+                SessionPhase::Reply,
+                &integrity_reply[..in_len],
+            ),
+            Ok(Response::IntegrityFailure {
+                opcode: CommandOpcode(wire::CMD_PIPE_WRITE_START as u16),
+            })
+        );
+
+        // 2. Quint `challenge` + `finishAuth(wrong)` leaves session unauthenticated.
+        let mut req1 = [0u8; 4];
+        let req1_len = V1AuthClient::encode_challenge_request(&mut req1).unwrap();
+        let mut chal_reply = [0u8; 32];
+        let AuthStepOutcome::ChallengeIssued(chal_len) = dev_session
+            .handle_authenticate(&mut dev_backend, &req1[2..req1_len], 1_000, &mut chal_reply)
+            .unwrap()
+        else {
+            panic!("expected challenge");
+        };
+
+        let mut bad_cli = V1AuthClient::new([0xFFu8; 16]);
+        let mut bad_req2 = [0u8; 40];
+        let bad_req2_len = bad_cli
+            .handle_challenge(&mut cli_backend, &chal_reply[..chal_len], &mut bad_req2)
+            .unwrap();
+        let mut reject_reply = [0u8; 32];
+        let AuthStepOutcome::Rejected(rej_len) = dev_session
+            .handle_authenticate(
+                &mut dev_backend,
+                &bad_req2[2..bad_req2_len],
+                1_100,
+                &mut reject_reply,
+            )
+            .unwrap()
+        else {
+            panic!("wrong key must be rejected");
+        };
+        assert_eq!(
+            ResponseDecoder::decode(
+                CommandOpcode(wire::CMD_AUTHENTICATE as u16),
+                SessionPhase::AuthProof,
+                &reject_reply[..rej_len],
+            ),
+            Ok(Response::AuthStatus(wire::AUTH_STATUS_FAILED as u8))
+        );
+        assert!(dev_session
+            .check_frame_plaintext(&pipe_start, 1_101, &mut gate_reply)
+            .is_some());
+
+        // 3. Quint `challenge` + `finishAuth(right)` authorizes pipe start.
+        let AuthStepOutcome::ChallengeIssued(chal_len) = dev_session
+            .handle_authenticate(&mut dev_backend, &[], 2_000, &mut chal_reply)
+            .unwrap()
+        else {
+            panic!("expected challenge");
+        };
+        let mut cli = V1AuthClient::new(key);
+        let mut req2 = [0u8; 40];
+        let req2_len = cli
+            .handle_challenge(&mut cli_backend, &chal_reply[..chal_len], &mut req2)
+            .unwrap();
+        let mut proof_reply = [0u8; 32];
+        let AuthStepOutcome::Authenticated {
+            reply_len,
+            session_key,
+        } = dev_session
+            .handle_authenticate(
+                &mut dev_backend,
+                &req2[2..req2_len],
+                2_100,
+                &mut proof_reply,
+            )
+            .unwrap()
+        else {
+            panic!("expected mutual auth success");
+        };
+        dev_backend
+            .set_key::<()>(V1_SESSION_KEY_SLOT, session_key)
+            .unwrap();
+        let mut cli_sess: V1SessionState =
+            cli.verify_proof::<()>(&proof_reply[..reply_len]).unwrap();
+        cli_backend
+            .set_key::<()>(V1_SESSION_KEY_SLOT, cli_sess.session_key)
+            .unwrap();
+
+        // Authorized before expiry: pipe start allowed and encrypted command round-trips.
+        assert_eq!(
+            dev_session.check_frame_plaintext(&pipe_start, 2_200, &mut gate_reply),
+            None
+        );
+        let mut sealed_cmd = [0u8; 64];
+        let sealed_len = cli_sess
+            .seal_command(
+                &mut cli_backend,
+                wire::CMD_DIRECT_WRITE_START as u16,
+                &[0x01, 0x02],
+                &mut sealed_cmd,
+            )
+            .unwrap();
+        let mut plain_cmd = [0u8; 64];
+        let (op, plen) = dev_session
+            .open_v1_command(
+                &mut dev_backend,
+                &sealed_cmd[..sealed_len],
+                2_300,
+                &mut plain_cmd,
+            )
+            .unwrap();
+        assert_eq!(op, wire::CMD_DIRECT_WRITE_START as u16);
+        assert_eq!(&plain_cmd[..plen], &[0x01, 0x02]);
+
+        let mut sealed_resp = [0u8; 64];
+        let rlen = dev_session
+            .seal_v1_response(&mut dev_backend, op, &[0xAA], 2_301, &mut sealed_resp)
+            .unwrap();
+        let mut plain_resp = [0u8; 64];
+        let (rop, rplen) = cli_sess
+            .open_response(&mut cli_backend, &sealed_resp[..rlen], &mut plain_resp)
+            .unwrap();
+        assert_eq!(rop, op);
+        assert_eq!(&plain_resp[..rplen], &[0xAA]);
+
+        // 4. Quint `expire` + `deniedEnd`: after 60s timeout, CMD_PIPE_WRITE_END is denied with AuthRequired.
+        let pipe_end = [0x00, wire::CMD_PIPE_WRITE_END as u8];
+        let n_exp = dev_session
+            .check_frame_plaintext(&pipe_end, 2_100 + 60_000, &mut gate_reply)
+            .expect("expired session must deny pipe end");
+        assert_eq!(
+            ResponseDecoder::decode(
+                CommandOpcode(wire::CMD_PIPE_WRITE_END as u16),
+                SessionPhase::PipeEnd,
+                &gate_reply[..n_exp],
+            ),
+            Ok(Response::AuthRequired {
+                opcode: CommandOpcode(wire::CMD_PIPE_WRITE_END as u16),
+            })
+        );
     }
 }

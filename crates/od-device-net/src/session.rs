@@ -9,6 +9,7 @@ use od_device::control::{
     TransferTransport,
 };
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
+use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DeviceError, DisplaySink, PipeLimits, SharedDevice};
 use od_proto::generated::wire_constants as wire;
@@ -210,6 +211,7 @@ pub async fn dispatch_frame<const CAPACITY: usize, D, C, O, IoErr, SendFn>(
     ota_sink: &mut O,
     config_writer: &mut ConfigWriteReassembler,
     ota_rx: &mut OtaReceiver,
+    auth: &mut DeviceAuthSession,
     cadence: &mut RadioCadence,
     tracker: &mut NetTransferTracker,
     chunk_buf: &mut [u8],
@@ -223,6 +225,14 @@ where
     O: OtaSink,
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
 {
+    let mut auth_reply = [0u8; 2];
+    if let Some(n) = auth.check_frame_plaintext(frame, t_rx, &mut auth_reply) {
+        send_reply(&auth_reply[..n])
+            .await
+            .map_err(TcpSessionError::Frame)?;
+        return Ok(FrameOutcome::Continue);
+    }
+
     let mut ota_reply = [0u8; 32];
     if let Some(action) = od_device::ota::dispatch_ota_frame(
         frame,
@@ -423,6 +433,8 @@ where
     let generation = device.connect().map_err(TcpSessionError::Device)?;
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
+    let mut auth =
+        DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()));
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut pending_reboot = false;
 
@@ -446,6 +458,7 @@ where
                 ota_sink,
                 &mut config_writer,
                 &mut ota_rx,
+                &mut auth,
                 cadence,
                 &mut tracker,
                 chunk_buf,
@@ -502,6 +515,7 @@ pub struct UdpSession<P: Copy + Eq> {
     owner: PeerOwnership<P>,
     ota_rx: OtaReceiver,
     gen_id: Option<u32>,
+    auth: Option<DeviceAuthSession>,
     tracker: NetTransferTracker,
     pipe_limits: PipeLimits,
 }
@@ -512,6 +526,7 @@ impl<P: Copy + Eq> UdpSession<P> {
             owner: PeerOwnership::new(inactivity_timeout_ms),
             ota_rx: OtaReceiver::default(),
             gen_id: None,
+            auth: None,
             tracker: NetTransferTracker::new(TransferTransport::Udp),
             pipe_limits,
         }
@@ -532,6 +547,7 @@ impl<P: Copy + Eq> UdpSession<P> {
     ) {
         self.ota_rx.abort_if_active(ota_sink).await;
         cfg_writer.reset();
+        self.auth = None;
         if let Some(g) = self.gen_id.take() {
             if device.disconnect(g) {
                 sink.abort().await;
@@ -650,6 +666,9 @@ impl<P: Copy + Eq> UdpSession<P> {
                 }
             }
         };
+        let auth = self.auth.get_or_insert_with(|| {
+            DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()))
+        });
         let step = dispatch_frame(
             gen_id,
             frame,
@@ -660,6 +679,7 @@ impl<P: Copy + Eq> UdpSession<P> {
             ota_sink,
             cfg_writer,
             &mut self.ota_rx,
+            auth,
             cadence,
             &mut self.tracker,
             chunk_buf,

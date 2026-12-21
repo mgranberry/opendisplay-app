@@ -1,0 +1,922 @@
+//! Allocation-free `no_std` authentication and claiming handshakes (`OD-29`).
+//!
+//! Provides:
+//! - Legacy v1 (`0x0050`) host-side two-step mutual-auth client (`V1AuthClient`)
+//!   compatible with both 19-byte mutual-auth (`Response::AuthProof`) and legacy
+//!   3-byte (`Response::AuthStatus(0)`) replies.
+//! - FW 3.x SEC2 (`SECURITY_V2.md`) fragmentation/reassembly (`encode_sec2_fragments`,
+//!   `Sec2Reassembler`), `0x0055` claiming (`Sec2ClaimClient` / `Sec2ClaimDevice`),
+//!   and `0x0056` session authentication (`Sec2AuthClient` / `Sec2AuthDevice`).
+
+use od_proto::crypto::{
+    CryptoBackend, CryptoOpenError, KeySlot, CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN,
+};
+use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
+use od_proto::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
+
+use crate::sec2::{self, SessionKeys, POINT_LEN, UID_LEN};
+use crate::{ct_eq, v1};
+
+/// Key slot holding the active v1 session key or SEC2 H->D directional key.
+pub const H2D_KEY_SLOT: KeySlot = KeySlot(0);
+/// Key slot holding the active SEC2 D->H directional key.
+pub const D2H_KEY_SLOT: KeySlot = KeySlot(1);
+
+/// Wire header size for SEC2 `0x0055` / `0x0056` fragments: `[0x00, cmd_lo, sub_op, frag_seq]`.
+pub const SEC2_FRAG_HDR_LEN: usize = 4;
+/// Maximum SEC2 handshake body size (HELLO H->D is 82 B; BEGIN/HELLO D->H is 81 B).
+pub const SEC2_MAX_BODY_LEN: usize = 96;
+/// Wrapped master key length in `CLAIM_NONCE` (`K_new[16] || tag[12]`).
+pub const SEC2_WRAPPED_KEY_LEN: usize = CRYPTO_KEY_LEN + CRYPTO_TAG_LEN;
+
+/// Errors returned by v1 and SEC2 handshake drivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeError<E> {
+    InvalidState,
+    BufferTooSmall,
+    MalformedFrame,
+    Decode(DecodeError),
+    Rejected(u8),
+    ProofMismatch,
+    CommitmentMismatch,
+    UnwrapFailed,
+    ReplayCounter,
+    IntegrityFailure,
+    Backend(E),
+}
+
+// =============================================================================
+// Legacy v1 (`0x0050`) host-side client
+// =============================================================================
+
+/// Established v1 session material to install into [`H2D_KEY_SLOT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V1SessionState {
+    pub session_key: [u8; CRYPTO_KEY_LEN],
+    pub session_id: [u8; 8],
+    pub tx_counter: u64,
+    pub last_rx_counter: u64,
+}
+
+impl V1SessionState {
+    /// Seals a v1 encrypted command `[cmd:2][session_id:8][counter:8][ct([len:1][payload])][tag:12]`.
+    pub fn seal_command<B: CryptoBackend>(
+        &mut self,
+        backend: &mut B,
+        opcode: u16,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<B::Error>> {
+        if payload.len() > u8::MAX as usize {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        let total = 2 + 16 + 1 + payload.len() + CRYPTO_TAG_LEN;
+        if out.len() < total {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let next_ctr = self
+            .tx_counter
+            .checked_add(1)
+            .ok_or(HandshakeError::ReplayCounter)?;
+        out[0..2].copy_from_slice(&opcode.to_be_bytes());
+        out[2..10].copy_from_slice(&self.session_id);
+        out[10..18].copy_from_slice(&next_ctr.to_be_bytes());
+        out[18] = payload.len() as u8;
+        out[19..19 + payload.len()].copy_from_slice(payload);
+
+        let nonce: [u8; CRYPTO_NONCE_LEN] = out[5..18].try_into().expect("13-byte nonce");
+        let aad = opcode.to_be_bytes();
+        let pt_end = 19 + payload.len();
+        let mut tag = [0u8; CRYPTO_TAG_LEN];
+        backend
+            .seal_in_place(H2D_KEY_SLOT, &nonce, &aad, &mut out[18..pt_end], &mut tag)
+            .map_err(HandshakeError::Backend)?;
+        out[pt_end..pt_end + CRYPTO_TAG_LEN].copy_from_slice(&tag);
+        self.tx_counter = next_ctr;
+        Ok(total)
+    }
+
+    /// Opens a v1 encrypted response `[cmd:2][session_id:8][counter:8][ct([len:1][payload])][tag:12]`.
+    pub fn open_response<B: CryptoBackend>(
+        &mut self,
+        backend: &mut B,
+        frame: &[u8],
+        out_payload: &mut [u8],
+    ) -> Result<(u16, usize), HandshakeError<B::Error>> {
+        let min_len = 2 + 16 + 1 + CRYPTO_TAG_LEN;
+        if frame.len() < min_len {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        let nonce_full = &frame[2..18];
+        if !ct_eq(&nonce_full[0..8], &self.session_id) {
+            return Err(HandshakeError::IntegrityFailure);
+        }
+        let counter = u64::from_be_bytes(nonce_full[8..16].try_into().expect("8-byte counter"));
+        if counter == 0 || counter <= self.last_rx_counter {
+            return Err(HandshakeError::ReplayCounter);
+        }
+        let ct_len = frame.len() - 18 - CRYPTO_TAG_LEN;
+        if ct_len > out_payload.len() {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let buf = &mut out_payload[..ct_len];
+        buf.copy_from_slice(&frame[18..18 + ct_len]);
+        let nonce: [u8; CRYPTO_NONCE_LEN] = nonce_full[3..16].try_into().expect("13-byte nonce");
+        let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
+            .try_into()
+            .expect("12-byte tag");
+        match backend.open_in_place(H2D_KEY_SLOT, &nonce, &frame[0..2], buf, &tag) {
+            Ok(()) => {}
+            Err(CryptoOpenError::AuthenticationFailed) => {
+                return Err(HandshakeError::IntegrityFailure);
+            }
+            Err(CryptoOpenError::Backend(e)) => return Err(HandshakeError::Backend(e)),
+        }
+        let payload_len = usize::from(buf[0]);
+        if 1 + payload_len > ct_len {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        out_payload.copy_within(1..1 + payload_len, 0);
+        self.last_rx_counter = counter;
+        Ok((u16::from_be_bytes([frame[0], frame[1]]), payload_len))
+    }
+}
+
+/// Host-side v1 (`0x0050`) two-step challenge/response client.
+pub struct V1AuthClient {
+    key: [u8; CRYPTO_KEY_LEN],
+    pending: Option<V1Pending>,
+}
+
+#[derive(Clone, Copy)]
+struct V1Pending {
+    server_nonce: [u8; 16],
+    client_nonce: [u8; 16],
+    device_id: [u8; 4],
+}
+
+impl V1AuthClient {
+    pub const fn new(key: [u8; CRYPTO_KEY_LEN]) -> Self {
+        Self { key, pending: None }
+    }
+
+    /// Step 1: encodes the 2-byte `CMD_AUTHENTICATE` challenge request (`[0x00, 0x50]`).
+    pub fn encode_challenge_request(out: &mut [u8]) -> Result<usize, HandshakeError<()>> {
+        if out.len() < 2 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        out[0] = (wire::CMD_AUTHENTICATE >> 8) as u8;
+        out[1] = (wire::CMD_AUTHENTICATE & 0xFF) as u8;
+        Ok(2)
+    }
+
+    /// Processes the Step 1 challenge reply and encodes the 34-byte Step 2 request.
+    pub fn handle_challenge<B: CryptoBackend>(
+        &mut self,
+        backend: &mut B,
+        reply: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<B::Error>> {
+        let mut client_nonce = [0u8; 16];
+        backend
+            .fill_random(&mut client_nonce)
+            .map_err(HandshakeError::Backend)?;
+        self.handle_challenge_with_nonce(client_nonce, reply, out)
+    }
+
+    /// Deterministic variant of [`Self::handle_challenge`] for vector and replay tests.
+    pub fn handle_challenge_with_nonce<E>(
+        &mut self,
+        client_nonce: [u8; 16],
+        reply: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        if out.len() < 34 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let decoded = ResponseDecoder::decode(
+            CommandOpcode(wire::CMD_AUTHENTICATE as u16),
+            SessionPhase::AuthChallenge,
+            reply,
+        )
+        .map_err(HandshakeError::Decode)?;
+        let (server_nonce, device_id) = match decoded {
+            Response::AuthChallenge { nonce, device_id } => (*nonce, *device_id),
+            Response::AuthStatus(code) => return Err(HandshakeError::Rejected(code)),
+            _ => return Err(HandshakeError::MalformedFrame),
+        };
+        let mac = v1::challenge_response(&self.key, &server_nonce, &client_nonce, &device_id);
+        self.pending = Some(V1Pending {
+            server_nonce,
+            client_nonce,
+            device_id,
+        });
+        out[0] = (wire::CMD_AUTHENTICATE >> 8) as u8;
+        out[1] = (wire::CMD_AUTHENTICATE & 0xFF) as u8;
+        out[2..18].copy_from_slice(&client_nonce);
+        out[18..34].copy_from_slice(&mac);
+        Ok(34)
+    }
+
+    /// Processes the Step 2 reply, verifies mutual-auth proof when present, and returns
+    /// the derived [`V1SessionState`] (caller installs `session_key` into [`H2D_KEY_SLOT`]).
+    pub fn verify_proof<E>(&mut self, reply: &[u8]) -> Result<V1SessionState, HandshakeError<E>> {
+        let pending = self.pending.take().ok_or(HandshakeError::InvalidState)?;
+        let decoded = ResponseDecoder::decode(
+            CommandOpcode(wire::CMD_AUTHENTICATE as u16),
+            SessionPhase::AuthProof,
+            reply,
+        )
+        .map_err(HandshakeError::Decode)?;
+
+        let session_key = v1::derive_session_key(
+            &self.key,
+            &pending.client_nonce,
+            &pending.server_nonce,
+            &pending.device_id,
+        );
+        let session_id =
+            v1::derive_session_id(&session_key, &pending.client_nonce, &pending.server_nonce);
+
+        match decoded {
+            Response::AuthProof { server_proof } => {
+                let expected = v1::server_proof(
+                    &session_key,
+                    &pending.server_nonce,
+                    &pending.client_nonce,
+                    &pending.device_id,
+                );
+                if !ct_eq(server_proof, &expected) {
+                    return Err(HandshakeError::ProofMismatch);
+                }
+            }
+            Response::AuthStatus(code) if u32::from(code) == wire::AUTH_STATUS_SUCCESS => {}
+            Response::AuthStatus(code) => return Err(HandshakeError::Rejected(code)),
+            _ => return Err(HandshakeError::MalformedFrame),
+        }
+
+        Ok(V1SessionState {
+            session_key,
+            session_id,
+            tx_counter: 0,
+            last_rx_counter: 0,
+        })
+    }
+}
+
+// =============================================================================
+// SEC2 (`0x0055` / `0x0056`) fragmentation & reassembly
+// =============================================================================
+
+/// Splits a SEC2 handshake `body` into wire fragments (`<= frag_max` bytes each)
+/// invoking `emit(fragment)` for each fragment in order.
+pub fn encode_sec2_fragments<E>(
+    cmd_lo: u8,
+    sub_op: u8,
+    body: &[u8],
+    frag_max: usize,
+    mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<usize, HandshakeError<E>> {
+    if frag_max <= SEC2_FRAG_HDR_LEN || frag_max > SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN {
+        return Err(HandshakeError::MalformedFrame);
+    }
+    let chunk_cap = frag_max - SEC2_FRAG_HDR_LEN;
+    let mut frame = [0u8; SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN];
+    if body.is_empty() {
+        frame[0] = 0x00;
+        frame[1] = cmd_lo;
+        frame[2] = sub_op;
+        frame[3] = wire::OD_SEC2_FRAG_LAST as u8;
+        emit(&frame[..SEC2_FRAG_HDR_LEN]).map_err(HandshakeError::Backend)?;
+        return Ok(1);
+    }
+    let total_frags = body.len().div_ceil(chunk_cap);
+    if total_frags > 0x7F {
+        return Err(HandshakeError::MalformedFrame);
+    }
+    for (idx, chunk) in body.chunks(chunk_cap).enumerate() {
+        let is_last = idx + 1 == total_frags;
+        frame[0] = 0x00;
+        frame[1] = cmd_lo;
+        frame[2] = sub_op;
+        frame[3] = (idx as u8)
+            | if is_last {
+                wire::OD_SEC2_FRAG_LAST as u8
+            } else {
+                0
+            };
+        frame[SEC2_FRAG_HDR_LEN..SEC2_FRAG_HDR_LEN + chunk.len()].copy_from_slice(chunk);
+        emit(&frame[..SEC2_FRAG_HDR_LEN + chunk.len()]).map_err(HandshakeError::Backend)?;
+    }
+    Ok(total_frags)
+}
+
+/// Reassembled SEC2 handshake message (`cmd_lo`, `sub_op`, and contiguous `body`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sec2Message<'a> {
+    pub cmd_lo: u8,
+    pub sub_op: u8,
+    pub body: &'a [u8],
+}
+
+/// Reassembles incoming SEC2 `0x0055` / `0x0056` fragments into a contiguous body.
+pub struct Sec2Reassembler {
+    cmd_lo: u8,
+    sub_op: u8,
+    next_seq: u8,
+    len: usize,
+    buf: [u8; SEC2_MAX_BODY_LEN],
+}
+
+impl Default for Sec2Reassembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sec2Reassembler {
+    pub const fn new() -> Self {
+        Self {
+            cmd_lo: 0,
+            sub_op: 0,
+            next_seq: 0,
+            len: 0,
+            buf: [0u8; SEC2_MAX_BODY_LEN],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.cmd_lo = 0;
+        self.sub_op = 0;
+        self.next_seq = 0;
+        self.len = 0;
+    }
+
+    /// Feeds one wire fragment. Returns `Ok(Some(Sec2Message))` when the
+    /// `OD_SEC2_FRAG_LAST` fragment completes the message.
+    pub fn push(&mut self, frame: &[u8]) -> Result<Option<Sec2Message<'_>>, HandshakeError<()>> {
+        if frame.len() < SEC2_FRAG_HDR_LEN || frame[0] != 0x00 {
+            self.reset();
+            return Err(HandshakeError::MalformedFrame);
+        }
+        let cmd_lo = frame[1];
+        let sub_op = frame[2];
+        let seq_byte = frame[3];
+        let is_last = (seq_byte & (wire::OD_SEC2_FRAG_LAST as u8)) != 0;
+        let seq = seq_byte & !(wire::OD_SEC2_FRAG_LAST as u8);
+        let chunk = &frame[SEC2_FRAG_HDR_LEN..];
+
+        if seq == 0 {
+            self.cmd_lo = cmd_lo;
+            self.sub_op = sub_op;
+            self.next_seq = 0;
+            self.len = 0;
+        } else if cmd_lo != self.cmd_lo || sub_op != self.sub_op || seq != self.next_seq {
+            self.reset();
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if self.len + chunk.len() > SEC2_MAX_BODY_LEN {
+            self.reset();
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        self.buf[self.len..self.len + chunk.len()].copy_from_slice(chunk);
+        self.len += chunk.len();
+        self.next_seq = self.next_seq.saturating_add(1);
+        if is_last {
+            let body_len = self.len;
+            let c = self.cmd_lo;
+            let s = self.sub_op;
+            self.next_seq = 0;
+            self.len = 0;
+            Ok(Some(Sec2Message {
+                cmd_lo: c,
+                sub_op: s,
+                body: &self.buf[..body_len],
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+// =============================================================================
+// FW 3.x SEC2 `0x0055` Claiming (Client & Device)
+// =============================================================================
+
+/// Result of a completed SEC2 claim (`0x0055`) handshake.
+#[derive(Debug)]
+pub struct Sec2ClaimOutcome {
+    pub k_new: [u8; CRYPTO_KEY_LEN],
+    pub session_keys: SessionKeys,
+    pub verification_code: u32,
+    pub session_timeout_s: u16,
+}
+
+/// Device-side SEC2 `0x0055` (`CMD_SEC_CLAIM`) state machine.
+pub struct Sec2ClaimDevice {
+    uid: [u8; UID_LEN],
+    dflags: u8,
+    session_timeout_s: u16,
+    claim_mode: bool,
+    state: ClaimDevState,
+}
+
+enum ClaimDevState {
+    Idle,
+    AwaitNonce {
+        qc: [u8; POINT_LEN],
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        z: [u8; 32],
+        k_new: [u8; CRYPTO_KEY_LEN],
+    },
+    AwaitConfirm {
+        k_new: [u8; CRYPTO_KEY_LEN],
+        tag_c: [u8; 16],
+        tag_d: [u8; 16],
+        session_keys: SessionKeys,
+        code: u32,
+    },
+}
+
+impl Sec2ClaimDevice {
+    pub const fn new(uid: [u8; UID_LEN], dflags: u8, session_timeout_s: u16) -> Self {
+        Self {
+            uid,
+            dflags,
+            session_timeout_s,
+            claim_mode: false,
+            state: ClaimDevState::Idle,
+        }
+    }
+
+    pub fn set_claim_mode(&mut self, active: bool) {
+        self.claim_mode = active;
+        if !active {
+            self.state = ClaimDevState::Idle;
+        }
+    }
+
+    /// Handles `CLAIM_BEGIN` (`sub_op = 0x01`) body `[version:1][frag_max:1][Qc:64]`.
+    /// Writes 81-byte D->H body `[dflags:1][Qd:64][Cd:16]` into `out`.
+    pub fn handle_begin<E>(
+        &mut self,
+        body: &[u8],
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        k_new: [u8; CRYPTO_KEY_LEN],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        if !self.claim_mode {
+            return Err(HandshakeError::Rejected(
+                wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8,
+            ));
+        }
+        if body.len() != 2 + POINT_LEN || body[0] != sec2::SEC2_VERSION {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out.len() < 1 + POINT_LEN + 16 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let qc: [u8; POINT_LEN] = body[2..2 + POINT_LEN].try_into().expect("64-byte Qc");
+        let z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
+        let cd = sec2::commitment(&nd, &self.uid, &qd, &qc);
+        self.state = ClaimDevState::AwaitNonce {
+            qc,
+            qd,
+            nd,
+            z,
+            k_new,
+        };
+        out[0] = self.dflags;
+        out[1..1 + POINT_LEN].copy_from_slice(&qd);
+        out[1 + POINT_LEN..1 + POINT_LEN + 16].copy_from_slice(&cd);
+        Ok(1 + POINT_LEN + 16)
+    }
+
+    /// Handles `CLAIM_NONCE` (`sub_op = 0x02`) body `[Nc:16]`.
+    /// Writes 44-byte D->H body `[Nd:16][W:28]` into `out` and returns the 6-digit display code.
+    pub fn handle_nonce<E>(
+        &mut self,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, u32), HandshakeError<E>> {
+        if body.len() != 16 {
+            self.state = ClaimDevState::Idle;
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out.len() < 16 + SEC2_WRAPPED_KEY_LEN {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let ClaimDevState::AwaitNonce {
+            qc,
+            qd,
+            nd,
+            z,
+            k_new,
+        } = core::mem::replace(&mut self.state, ClaimDevState::Idle)
+        else {
+            return Err(HandshakeError::InvalidState);
+        };
+        let nc: [u8; 16] = body.try_into().expect("16-byte Nc");
+        let tc = sec2::claim_transcript(self.dflags, &self.uid, &qc, &qd, &nc, &nd);
+        let prk = sec2::extract(None, &z);
+        let k_wrap =
+            sec2::kdf(&prk, "OD2/wrap", &tc).map_err(|_| HandshakeError::MalformedFrame)?;
+        let wrapped = sec2::wrap_claim_key(&k_wrap, &self.uid, &k_new);
+        let code = sec2::code_from_raw(&sec2::code_raw(&nc, &self.uid, &qc, &qd, &nd));
+        let kh = sec2::key_hierarchy(&k_new, &self.uid);
+        let tag_c = sec2::kdf(&kh.k_conf, "OD2/claim-c", &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d = sec2::kdf(&kh.k_conf, "OD2/claim-d", &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys(&prk, &tc).map_err(|_| HandshakeError::MalformedFrame)?;
+
+        out[..16].copy_from_slice(&nd);
+        out[16..16 + SEC2_WRAPPED_KEY_LEN].copy_from_slice(&wrapped);
+        self.state = ClaimDevState::AwaitConfirm {
+            k_new,
+            tag_c,
+            tag_d,
+            session_keys: keys,
+            code,
+        };
+        Ok((16 + SEC2_WRAPPED_KEY_LEN, code))
+    }
+
+    /// Handles `CLAIM_CONFIRM` (`sub_op = 0x03`) body `[tag_c:16]`.
+    /// Writes 18-byte D->H body `[tag_d:16][session_timeout_s:2 LE]` into `out`.
+    pub fn handle_confirm<E>(
+        &mut self,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, Sec2ClaimOutcome), HandshakeError<E>> {
+        if body.len() != 16 {
+            self.state = ClaimDevState::Idle;
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out.len() < 18 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let ClaimDevState::AwaitConfirm {
+            k_new,
+            tag_c,
+            tag_d,
+            session_keys,
+            code,
+        } = core::mem::replace(&mut self.state, ClaimDevState::Idle)
+        else {
+            return Err(HandshakeError::InvalidState);
+        };
+        if !ct_eq(body, &tag_c) {
+            return Err(HandshakeError::ProofMismatch);
+        }
+        self.claim_mode = false;
+        out[..16].copy_from_slice(&tag_d);
+        out[16..18].copy_from_slice(&self.session_timeout_s.to_le_bytes());
+        Ok((
+            18,
+            Sec2ClaimOutcome {
+                k_new,
+                session_keys,
+                verification_code: code,
+                session_timeout_s: self.session_timeout_s,
+            },
+        ))
+    }
+
+    pub fn abort(&mut self) {
+        self.state = ClaimDevState::Idle;
+    }
+}
+
+/// Host-side SEC2 `0x0055` (`CMD_SEC_CLAIM`) client.
+pub struct Sec2ClaimClient {
+    uid: [u8; UID_LEN],
+    qc: [u8; POINT_LEN],
+    nc: [u8; 16],
+    dflags: u8,
+    qd: [u8; POINT_LEN],
+    cd: [u8; 16],
+    z: [u8; 32],
+    k_new: [u8; CRYPTO_KEY_LEN],
+    pending_confirm: Option<(SessionKeys, [u8; 16])>,
+    code: u32,
+}
+
+impl Sec2ClaimClient {
+    pub const fn new(uid: [u8; UID_LEN], qc: [u8; POINT_LEN], nc: [u8; 16]) -> Self {
+        Self {
+            uid,
+            qc,
+            nc,
+            dflags: 0,
+            qd: [0u8; POINT_LEN],
+            cd: [0u8; 16],
+            z: [0u8; 32],
+            k_new: [0u8; CRYPTO_KEY_LEN],
+            pending_confirm: None,
+            code: 0,
+        }
+    }
+
+    /// Encodes `CLAIM_BEGIN` H->D body (66 B): `[version:1][frag_max:1][Qc:64]`.
+    pub fn encode_begin_body(
+        &self,
+        frag_max: u8,
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<()>> {
+        if out.len() < 2 + POINT_LEN {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        out[0] = sec2::SEC2_VERSION;
+        out[1] = frag_max;
+        out[2..2 + POINT_LEN].copy_from_slice(&self.qc);
+        Ok(2 + POINT_LEN)
+    }
+
+    /// Processes `CLAIM_BEGIN` D->H body (81 B) and encodes `CLAIM_NONCE` H->D body (16 B).
+    pub fn handle_begin_reply<E>(
+        &mut self,
+        reply_body: &[u8],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out_nonce_body: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        if reply_body.len() != 1 + POINT_LEN + 16 {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out_nonce_body.len() < 16 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        self.dflags = reply_body[0];
+        self.qd.copy_from_slice(&reply_body[1..1 + POINT_LEN]);
+        self.cd
+            .copy_from_slice(&reply_body[1 + POINT_LEN..1 + POINT_LEN + 16]);
+        self.z = ecdh_z(&self.qd).map_err(HandshakeError::Backend)?;
+        out_nonce_body[..16].copy_from_slice(&self.nc);
+        Ok(16)
+    }
+
+    /// Processes `CLAIM_NONCE` D->H body (44 B), verifies `Cd`, unwraps `K_new`,
+    /// encodes `CLAIM_CONFIRM` H->D body (16 B = `tag_c`), and returns `(len, code)`.
+    pub fn handle_nonce_reply<E>(
+        &mut self,
+        reply_body: &[u8],
+        out_confirm_body: &mut [u8],
+    ) -> Result<(usize, u32), HandshakeError<E>> {
+        if reply_body.len() != 16 + SEC2_WRAPPED_KEY_LEN {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out_confirm_body.len() < 16 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let nd: [u8; 16] = reply_body[..16].try_into().expect("16-byte Nd");
+        let expected_cd = sec2::commitment(&nd, &self.uid, &self.qd, &self.qc);
+        if !ct_eq(&self.cd, &expected_cd) {
+            return Err(HandshakeError::CommitmentMismatch);
+        }
+        let tc = sec2::claim_transcript(self.dflags, &self.uid, &self.qc, &self.qd, &self.nc, &nd);
+        let prk = sec2::extract(None, &self.z);
+        let k_wrap =
+            sec2::kdf(&prk, "OD2/wrap", &tc).map_err(|_| HandshakeError::MalformedFrame)?;
+        let wrapped: [u8; SEC2_WRAPPED_KEY_LEN] = reply_body[16..16 + SEC2_WRAPPED_KEY_LEN]
+            .try_into()
+            .expect("28-byte W");
+        self.k_new = sec2::unwrap_claim_key(&k_wrap, &self.uid, &wrapped)
+            .ok_or(HandshakeError::UnwrapFailed)?;
+        self.code = sec2::code_from_raw(&sec2::code_raw(
+            &self.nc, &self.uid, &self.qc, &self.qd, &nd,
+        ));
+        let kh = sec2::key_hierarchy(&self.k_new, &self.uid);
+        let tag_c = sec2::kdf(&kh.k_conf, "OD2/claim-c", &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d = sec2::kdf(&kh.k_conf, "OD2/claim-d", &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys(&prk, &tc).map_err(|_| HandshakeError::MalformedFrame)?;
+        out_confirm_body[..16].copy_from_slice(&tag_c);
+        self.pending_confirm = Some((keys, tag_d));
+        Ok((16, self.code))
+    }
+
+    /// Processes `CLAIM_CONFIRM` D->H body (18 B) and verifies `tag_d`.
+    pub fn handle_confirm_reply<E>(
+        &mut self,
+        reply_body: &[u8],
+    ) -> Result<Sec2ClaimOutcome, HandshakeError<E>> {
+        if reply_body.len() != 18 {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        let (keys, tag_d) = self
+            .pending_confirm
+            .take()
+            .ok_or(HandshakeError::InvalidState)?;
+        if !ct_eq(&reply_body[..16], &tag_d) {
+            return Err(HandshakeError::ProofMismatch);
+        }
+        let session_timeout_s = u16::from_le_bytes([reply_body[16], reply_body[17]]);
+        Ok(Sec2ClaimOutcome {
+            k_new: self.k_new,
+            session_keys: keys,
+            verification_code: self.code,
+            session_timeout_s,
+        })
+    }
+}
+
+// =============================================================================
+// FW 3.x SEC2 `0x0056` Session Auth (Client & Device)
+// =============================================================================
+
+/// Result of a completed SEC2 auth (`0x0056`) handshake.
+#[derive(Debug)]
+pub struct Sec2AuthOutcome {
+    pub session_keys: SessionKeys,
+    pub session_timeout_s: u16,
+}
+
+/// Device-side SEC2 `0x0056` (`CMD_SEC_AUTH`) state machine.
+pub struct Sec2AuthDevice {
+    uid: [u8; UID_LEN],
+    dflags: u8,
+    k_ext: [u8; CRYPTO_KEY_LEN],
+    session_timeout_s: u16,
+    pending: Option<(SessionKeys, [u8; 16], [u8; 16])>,
+}
+
+impl Sec2AuthDevice {
+    pub fn new(
+        uid: [u8; UID_LEN],
+        dflags: u8,
+        k_dev: &[u8; CRYPTO_KEY_LEN],
+        session_timeout_s: u16,
+    ) -> Self {
+        let kh = sec2::key_hierarchy(k_dev, &uid);
+        Self {
+            uid,
+            dflags,
+            k_ext: kh.k_ext,
+            session_timeout_s,
+            pending: None,
+        }
+    }
+
+    /// Handles `AUTH_HELLO` (`sub_op = 0x01`) body (82 B): `[version:1][frag_max:1][Qc:64][Nc:16]`.
+    /// Writes 81-byte D->H body `[dflags:1][Qd:64][Nd:16]` into `out`.
+    pub fn handle_hello<E>(
+        &mut self,
+        body: &[u8],
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        if body.len() != 2 + POINT_LEN + 16 || body[0] != sec2::SEC2_VERSION {
+            self.pending = None;
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out.len() < 1 + POINT_LEN + 16 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let qc: [u8; POINT_LEN] = body[2..2 + POINT_LEN].try_into().expect("64-byte Qc");
+        let nc: [u8; 16] = body[2 + POINT_LEN..2 + POINT_LEN + 16]
+            .try_into()
+            .expect("16-byte Nc");
+        let z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
+        let ta = sec2::auth_transcript(self.dflags, &self.uid, &qc, &qd, &nc, &nd);
+        let prk = sec2::extract(Some(&self.k_ext), &z);
+        let tag_c =
+            sec2::kdf(&prk, "OD2/auth-c", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d =
+            sec2::kdf(&prk, "OD2/auth-d", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys(&prk, &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        self.pending = Some((keys, tag_c, tag_d));
+
+        out[0] = self.dflags;
+        out[1..1 + POINT_LEN].copy_from_slice(&qd);
+        out[1 + POINT_LEN..1 + POINT_LEN + 16].copy_from_slice(&nd);
+        Ok(1 + POINT_LEN + 16)
+    }
+
+    /// Handles `AUTH_FINISH` (`sub_op = 0x02`) body (16 B = `tag_c`).
+    /// Writes 18-byte D->H body `[tag_d:16][session_timeout_s:2 LE]` into `out`.
+    pub fn handle_finish<E>(
+        &mut self,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, Sec2AuthOutcome), HandshakeError<E>> {
+        if body.len() != 16 {
+            self.pending = None;
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out.len() < 18 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let (keys, tag_c, tag_d) = self.pending.take().ok_or(HandshakeError::InvalidState)?;
+        if !ct_eq(body, &tag_c) {
+            return Err(HandshakeError::ProofMismatch);
+        }
+        out[..16].copy_from_slice(&tag_d);
+        out[16..18].copy_from_slice(&self.session_timeout_s.to_le_bytes());
+        Ok((
+            18,
+            Sec2AuthOutcome {
+                session_keys: keys,
+                session_timeout_s: self.session_timeout_s,
+            },
+        ))
+    }
+}
+
+/// Host-side SEC2 `0x0056` (`CMD_SEC_AUTH`) client.
+pub struct Sec2AuthClient {
+    uid: [u8; UID_LEN],
+    k_ext: [u8; CRYPTO_KEY_LEN],
+    qc: [u8; POINT_LEN],
+    nc: [u8; 16],
+    pending: Option<(SessionKeys, [u8; 16])>,
+}
+
+impl Sec2AuthClient {
+    pub fn new(
+        uid: [u8; UID_LEN],
+        k_dev: &[u8; CRYPTO_KEY_LEN],
+        qc: [u8; POINT_LEN],
+        nc: [u8; 16],
+    ) -> Self {
+        let kh = sec2::key_hierarchy(k_dev, &uid);
+        Self {
+            uid,
+            k_ext: kh.k_ext,
+            qc,
+            nc,
+            pending: None,
+        }
+    }
+
+    /// Encodes `AUTH_HELLO` H->D body (82 B): `[version:1][frag_max:1][Qc:64][Nc:16]`.
+    pub fn encode_hello_body(
+        &self,
+        frag_max: u8,
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<()>> {
+        if out.len() < 2 + POINT_LEN + 16 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        out[0] = sec2::SEC2_VERSION;
+        out[1] = frag_max;
+        out[2..2 + POINT_LEN].copy_from_slice(&self.qc);
+        out[2 + POINT_LEN..2 + POINT_LEN + 16].copy_from_slice(&self.nc);
+        Ok(2 + POINT_LEN + 16)
+    }
+
+    /// Processes `AUTH_HELLO` D->H body (81 B) and encodes `AUTH_FINISH` H->D body (16 B = `tag_c`).
+    pub fn handle_hello_reply<E>(
+        &mut self,
+        reply_body: &[u8],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out_finish_body: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        if reply_body.len() != 1 + POINT_LEN + 16 {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        if out_finish_body.len() < 16 {
+            return Err(HandshakeError::BufferTooSmall);
+        }
+        let dflags = reply_body[0];
+        let qd: [u8; POINT_LEN] = reply_body[1..1 + POINT_LEN].try_into().expect("64-byte Qd");
+        let nd: [u8; 16] = reply_body[1 + POINT_LEN..1 + POINT_LEN + 16]
+            .try_into()
+            .expect("16-byte Nd");
+        let z = ecdh_z(&qd).map_err(HandshakeError::Backend)?;
+        let ta = sec2::auth_transcript(dflags, &self.uid, &self.qc, &qd, &self.nc, &nd);
+        let prk = sec2::extract(Some(&self.k_ext), &z);
+        let tag_c =
+            sec2::kdf(&prk, "OD2/auth-c", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d =
+            sec2::kdf(&prk, "OD2/auth-d", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys(&prk, &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        out_finish_body[..16].copy_from_slice(&tag_c);
+        self.pending = Some((keys, tag_d));
+        Ok(16)
+    }
+
+    /// Processes `AUTH_FINISH` D->H body (18 B) and verifies `tag_d`.
+    pub fn handle_finish_reply<E>(
+        &mut self,
+        reply_body: &[u8],
+    ) -> Result<Sec2AuthOutcome, HandshakeError<E>> {
+        if reply_body.len() != 18 {
+            return Err(HandshakeError::MalformedFrame);
+        }
+        let (keys, tag_d) = self.pending.take().ok_or(HandshakeError::InvalidState)?;
+        if !ct_eq(&reply_body[..16], &tag_d) {
+            return Err(HandshakeError::ProofMismatch);
+        }
+        let session_timeout_s = u16::from_le_bytes([reply_body[16], reply_body[17]]);
+        Ok(Sec2AuthOutcome {
+            session_keys: keys,
+            session_timeout_s,
+        })
+    }
+}

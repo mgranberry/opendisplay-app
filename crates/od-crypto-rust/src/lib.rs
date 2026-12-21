@@ -6,6 +6,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod handshake;
 pub mod sec2;
 pub mod v1;
 

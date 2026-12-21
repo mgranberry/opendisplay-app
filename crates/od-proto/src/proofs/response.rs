@@ -116,15 +116,24 @@ fn proof_auth_response_lengths() {
         _ => assert!(challenge == Err(DecodeError::InvalidFrame)),
     }
     let proof = ResponseDecoder::decode(opcode, AuthProof, &bytes[..len]);
-    if len == 3 {
-        assert!(proof == Ok(Response::AuthStatus(status)));
-        bytes[0] = NACK;
-        assert!(
-            matches!(ResponseDecoder::decode(opcode, AuthProof, &bytes[..3]),
-            Ok(Response::Nack { opcode: actual, data: [code] }) if actual == opcode && *code == status)
-        );
-    } else {
-        assert!(proof == Err(DecodeError::InvalidFrame));
+    match (len, status) {
+        (19, 0) => {
+            let Ok(Response::AuthProof { server_proof }) = proof else {
+                panic!("expected mutual auth proof");
+            };
+            let index = usize::from(kani::any::<u8>());
+            kani::assume(index < 16);
+            assert!(server_proof[index] == bytes[3 + index]);
+        }
+        (3, _) => {
+            assert!(proof == Ok(Response::AuthStatus(status)));
+            bytes[0] = NACK;
+            assert!(
+                matches!(ResponseDecoder::decode(opcode, AuthProof, &bytes[..3]),
+                Ok(Response::Nack { opcode: actual, data: [code] }) if actual == opcode && *code == status)
+            );
+        }
+        _ => assert!(proof == Err(DecodeError::InvalidFrame)),
     }
 }
 

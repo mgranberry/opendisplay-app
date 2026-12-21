@@ -56,6 +56,9 @@ pub enum Response<'a> {
         nonce: &'a [u8; AUTH_NONCE_LEN],
         device_id: &'a [u8; AUTH_DEVICE_ID_LEN],
     },
+    AuthProof {
+        server_proof: &'a [u8; AUTH_NONCE_LEN],
+    },
     AuthStatus(u8),
     RefreshSuccess,
     RefreshTimeout,
@@ -179,6 +182,16 @@ impl ResponseDecoder {
                             if u32::from(*status) != wire::AUTH_STATUS_CHALLENGE =>
                         {
                             Ok(Response::AuthStatus(*status))
+                        }
+                        (SessionPhase::AuthProof, [status, proof @ ..])
+                            if u32::from(*status) == wire::AUTH_STATUS_SUCCESS
+                                && proof.len() == AUTH_NONCE_LEN =>
+                        {
+                            Ok(Response::AuthProof {
+                                server_proof: proof
+                                    .try_into()
+                                    .map_err(|_| DecodeError::InvalidFrame)?,
+                            })
                         }
                         (SessionPhase::AuthProof, [status]) => Ok(Response::AuthStatus(*status)),
                         _ => Err(DecodeError::InvalidFrame),
