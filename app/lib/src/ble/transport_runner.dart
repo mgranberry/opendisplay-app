@@ -9,6 +9,7 @@ import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
 import '../rust/lan.dart' as frb_lan;
+import 'ble_disconnect_recovery.dart';
 import 'universal_ble_adapter.dart';
 
 /// Explicit route preference for probe/upload admission (`OD-149`).
@@ -203,21 +204,18 @@ class TransportAttempt {
   bool hasWritten = false;
   bool connectAttempted = false;
   bool subscribed = false;
-  bool connectionObserved = false;
-  bool isConnected = false;
-  bool connectTerminal = true;
-  bool connectSucceeded = false;
-  bool closeObserved = false;
-  int connectSeq = 0;
-
-  /// True while either an observed connection is still open, or a successful
-  /// `connect()` has not yet been closed by a correlated disconnect event (`B1`).
-  bool get needsClose => isConnected || (connectSucceeded && !closeObserved);
+  final BleCloseTracker closeTracker = BleCloseTracker();
+  bool get connectionObserved => closeTracker.connectionObserved;
+  bool get isConnected => closeTracker.isConnected;
+  bool get connectTerminal => closeTracker.connectTerminal;
+  set connectTerminal(bool v) => closeTracker.connectTerminal = v;
+  bool get connectSucceeded => closeTracker.connectSucceeded;
+  set connectSucceeded(bool v) => closeTracker.connectSucceeded = v;
+  bool get closeObserved => closeTracker.closeObserved;
+  set closeObserved(bool v) => closeTracker.closeObserved = v;
+  int get connectSeq => closeTracker.connectSeq;
+  bool get needsClose => closeTracker.needsClose;
   Future<void>? connectFuture;
-  Completer<void>? disconnectConfirmed;
-  /// Wakes `_completeBleTeardown` on every physical connection state transition
-  /// (`true` or `false`) so a late `true` triggers a corrective disconnect (`B1`).
-  Completer<void>? teardownWake;
 
   BigInt? jobId;
   BigInt connectionGeneration = BigInt.zero;
@@ -1155,29 +1153,7 @@ class TransportRunner {
       if (attempt.connectionGeneration != expectedGen) {
         return;
       }
-      if (connected) {
-        attempt.connectionObserved = true;
-        attempt.isConnected = true;
-        attempt.closeObserved = false;
-        attempt.connectSeq += 1;
-        final waiter = attempt.disconnectConfirmed;
-        if (waiter == null || waiter.isCompleted) {
-          attempt.disconnectConfirmed = Completer<void>();
-        }
-      } else {
-        attempt.isConnected = false;
-        if (attempt.connectionObserved || attempt.connectSucceeded) {
-          attempt.closeObserved = true;
-        }
-        final waiter = attempt.disconnectConfirmed;
-        if (waiter != null && !waiter.isCompleted) {
-          waiter.complete();
-        }
-      }
-      final wake = attempt.teardownWake;
-      if (wake != null && !wake.isCompleted) {
-        wake.complete();
-      }
+      attempt.closeTracker.onConnectionEvent(connected);
       if (_closing || attempt.isRetiringOrRetired) {
         return;
       }
@@ -1544,48 +1520,15 @@ class TransportRunner {
     required Future<void>? pendingConnect,
     required Future<void>? initialDisconnect,
     required int initialDisconnectSeq,
-  }) async {
-    var lastDisconnectSeq = initialDisconnectSeq;
-    if (pendingConnect != null && !attempt.connectTerminal) {
-      try {
-        await pendingConnect;
-      } catch (_) {}
-      attempt.connectTerminal = true;
-      await Future<void>.delayed(Duration.zero);
-    }
-    // Only wait for a hung initial disconnect if no transition already
-    // superseded it while awaiting the disconnect timeout (`B1`).
-    if (initialDisconnect != null &&
-        attempt.needsClose &&
-        attempt.connectSeq <= lastDisconnectSeq) {
-      try {
-        final wake = Completer<void>();
-        attempt.teardownWake = wake;
-        await Future.any<void>([initialDisconnect, wake.future]);
-      } catch (_) {}
-    }
-    // Loop until connect is terminal AND no observed/successful connection lacks closure (`B1`).
-    while (attempt.needsClose) {
-      if (attempt.connectSeq > lastDisconnectSeq) {
-        lastDisconnectSeq = attempt.connectSeq;
-        final wake = Completer<void>();
-        attempt.teardownWake = wake;
-        final retryDisconnect = Future<void>.sync(
-          () => _driver.disconnect(bleAddress),
-        );
-        try {
-          await retryDisconnect.timeout(_gattDisconnectTimeout);
-        } catch (_) {}
-        if (!attempt.needsClose || attempt.connectSeq > lastDisconnectSeq) {
-          continue;
-        }
-        await wake.future;
-        continue;
-      }
-      final wake = Completer<void>();
-      attempt.teardownWake = wake;
-      await wake.future;
-    }
+  }) {
+    return const BleDisconnectRetrier().drainUntilClosed(
+      tracker: attempt.closeTracker,
+      disconnect: () => _driver.disconnect(bleAddress),
+      timeout: _gattDisconnectTimeout,
+      pendingConnect: pendingConnect,
+      initialDisconnect: initialDisconnect,
+      initialDisconnectSeq: initialDisconnectSeq,
+    );
   }
 
   void _finalizeLeaseAndJobRelease(TransportAttempt attempt) {
