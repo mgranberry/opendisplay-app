@@ -8,6 +8,7 @@ publish = false
 default = []
 sleep-trace = ["bonding"]
 bonding = ["trouble-host/security"]
+sec2-ecdh = ["od-device/sec2-ecdh"]
 
 [dependencies]
 bt-hci = "0.10.1"

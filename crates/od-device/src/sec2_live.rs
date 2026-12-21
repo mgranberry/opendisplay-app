@@ -16,6 +16,7 @@ use crate::control::DeviceControl;
 use crate::sec2_dispatch::{
     commit_claimed_security_config, Sec2CommitError, Sec2DispatchOutcome, Sec2SessionDispatcher,
 };
+use crate::security::DeviceSecurityConfig;
 
 /// Returns `true` when `frame` is a SEC2 `0x0055` (`CMD_SEC_CLAIM`) or `0x0056`
 /// (`CMD_SEC_AUTH`) wire fragment.
@@ -107,6 +108,27 @@ impl LiveSec2Session {
             ),
             session_keys: None,
         }
+    }
+
+    /// Creates a new live SEC2 session configured from `control`.
+    pub fn new_from_control<C: DeviceControl>(control: &C, frag_max: usize) -> Self {
+        let sec_cfg = DeviceSecurityConfig::from_blob(control.current_config());
+        let existing_key = sec_cfg.is_locked().then_some(&sec_cfg.encryption_key);
+        let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
+        let mut sess = Self::new(
+            control.sec2_uid(),
+            control.sec2_dflags(),
+            timeout_s,
+            existing_key,
+            frag_max,
+        );
+        sess.set_claim_mode(control.sec2_claim_mode());
+        sess
+    }
+
+    /// Returns `true` when a SEC2 session currently holds active derived keys.
+    pub fn is_active(&self) -> bool {
+        self.session_keys.is_some()
     }
 
     /// Enables or disables physical/gesture claim mode (`0x0055`).

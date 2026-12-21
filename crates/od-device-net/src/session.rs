@@ -661,6 +661,8 @@ where
     let mut ota_rx = OtaReceiver::default();
     let mut auth =
         DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()));
+    #[cfg(feature = "sec2-ecdh")]
+    let mut sec2 = od_device::sec2_live::LiveSec2Session::new_from_control(control, 98);
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut pending_reboot = false;
 
@@ -674,6 +676,50 @@ where
             };
 
             let t_rx = now_ms();
+            #[cfg(feature = "sec2-ecdh")]
+            if od_device::sec2_live::is_sec2_frame(&rx_buf[..len]) {
+                sec2.set_claim_mode(control.sec2_claim_mode());
+                let mut reply_bufs = [[0u8; 102]; 4];
+                let mut reply_lens = [0usize; 4];
+                let mut reply_count = 0usize;
+                let sec2_out = sec2
+                    .handle_fragment(&rx_buf[..len], control, config_scratch, |frag| {
+                        if reply_count >= reply_bufs.len() || frag.len() > reply_bufs[0].len() {
+                            return Err(());
+                        }
+                        reply_bufs[reply_count][..frag.len()].copy_from_slice(frag);
+                        reply_lens[reply_count] = frag.len();
+                        reply_count += 1;
+                        Ok(())
+                    })
+                    .await;
+                for i in 0..reply_count {
+                    write_frame(stream, &reply_bufs[i][..reply_lens[i]])
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                }
+                if let od_device::sec2_live::LiveSec2Outcome::Error(code) = sec2_out {
+                    let err_reply = [wire::RESP_NACK as u8, rx_buf[1], code];
+                    write_frame(stream, &err_reply)
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                } else if matches!(
+                    sec2_out,
+                    od_device::sec2_live::LiveSec2Outcome::CommitFailed(_)
+                        | od_device::sec2_live::LiveSec2Outcome::RngUnavailable
+                ) {
+                    let err_reply = [
+                        wire::RESP_NACK as u8,
+                        rx_buf[1],
+                        wire::OD_SEC_ERR_CRYPTO_ERROR as u8,
+                    ];
+                    write_frame(stream, &err_reply)
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                }
+                cadence.on_activity(t_rx, false);
+                continue;
+            }
             let step = dispatch_frame(
                 generation,
                 &rx_buf[..len],
@@ -707,6 +753,8 @@ where
     .await;
 
     ota_rx.abort_if_active(ota_sink).await;
+    #[cfg(feature = "sec2-ecdh")]
+    sec2.on_disconnect();
     if device.disconnect(generation) {
         sink.abort().await;
     }
@@ -742,6 +790,8 @@ pub struct UdpSession<P: Copy + Eq> {
     ota_rx: OtaReceiver,
     gen_id: Option<u32>,
     auth: Option<DeviceAuthSession>,
+    #[cfg(feature = "sec2-ecdh")]
+    sec2: Option<od_device::sec2_live::LiveSec2Session>,
     tracker: NetTransferTracker,
     pipe_limits: PipeLimits,
 }
@@ -753,6 +803,8 @@ impl<P: Copy + Eq> UdpSession<P> {
             ota_rx: OtaReceiver::default(),
             gen_id: None,
             auth: None,
+            #[cfg(feature = "sec2-ecdh")]
+            sec2: None,
             tracker: NetTransferTracker::new(TransferTransport::Udp),
             pipe_limits,
         }
@@ -774,6 +826,10 @@ impl<P: Copy + Eq> UdpSession<P> {
         self.ota_rx.abort_if_active(ota_sink).await;
         cfg_writer.reset();
         self.auth = None;
+        #[cfg(feature = "sec2-ecdh")]
+        if let Some(mut s) = self.sec2.take() {
+            s.on_disconnect();
+        }
         if let Some(g) = self.gen_id.take() {
             if device.disconnect(g) {
                 sink.abort().await;
@@ -895,6 +951,46 @@ impl<P: Copy + Eq> UdpSession<P> {
         let auth = self.auth.get_or_insert_with(|| {
             DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()))
         });
+        #[cfg(feature = "sec2-ecdh")]
+        if od_device::sec2_live::is_sec2_frame(frame) {
+            let sec2 = self.sec2.get_or_insert_with(|| {
+                od_device::sec2_live::LiveSec2Session::new_from_control(control, 98)
+            });
+            sec2.set_claim_mode(control.sec2_claim_mode());
+            let mut reply_bufs = [[0u8; 102]; 4];
+            let mut reply_lens = [0usize; 4];
+            let mut reply_count = 0usize;
+            let sec2_out = sec2
+                .handle_fragment(frame, control, config_scratch, |frag| {
+                    if reply_count >= reply_bufs.len() || frag.len() > reply_bufs[0].len() {
+                        return Err(());
+                    }
+                    reply_bufs[reply_count][..frag.len()].copy_from_slice(frag);
+                    reply_lens[reply_count] = frag.len();
+                    reply_count += 1;
+                    Ok(())
+                })
+                .await;
+            for i in 0..reply_count {
+                let _ = send_reply(&reply_bufs[i][..reply_lens[i]]).await;
+            }
+            if let od_device::sec2_live::LiveSec2Outcome::Error(code) = sec2_out {
+                let _ = send_reply(&[wire::RESP_NACK as u8, frame[1], code]).await;
+            } else if matches!(
+                sec2_out,
+                od_device::sec2_live::LiveSec2Outcome::CommitFailed(_)
+                    | od_device::sec2_live::LiveSec2Outcome::RngUnavailable
+            ) {
+                let _ = send_reply(&[
+                    wire::RESP_NACK as u8,
+                    frame[1],
+                    wire::OD_SEC_ERR_CRYPTO_ERROR as u8,
+                ])
+                .await;
+            }
+            cadence.on_activity(t_rx, false);
+            return UdpStep::Active;
+        }
         let step = dispatch_frame(
             gen_id,
             frame,
@@ -917,13 +1013,22 @@ impl<P: Copy + Eq> UdpSession<P> {
         match step {
             Ok(FrameOutcome::Continue) => {
                 let auth_active = self.auth.as_mut().is_some_and(|a| a.is_active(t_rx));
+                #[cfg(feature = "sec2-ecdh")]
+                let sec2_active = self.sec2.as_ref().is_some_and(|s| s.is_active());
+                #[cfg(not(feature = "sec2-ecdh"))]
+                let sec2_active = false;
                 let busy = device.is_upload_active()
                     || self.ota_rx.is_active()
                     || cfg_writer.is_active()
-                    || auth_active;
+                    || auth_active
+                    || sec2_active;
                 if !busy {
                     // Retire auth state together with peer ownership so lifetimes stay coupled (A2).
                     self.auth = None;
+                    #[cfg(feature = "sec2-ecdh")]
+                    if let Some(mut s) = self.sec2.take() {
+                        s.on_disconnect();
+                    }
                     cfg_writer.reset();
                     if let Some(g) = self.gen_id.take() {
                         let _ = device.disconnect(g);

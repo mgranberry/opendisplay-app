@@ -320,6 +320,18 @@ pub trait ConfigPersistence {
     fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
         &od_device::control::SoftwareAes128
     }
+    /// 8-byte SEC2 device identifier (`UID`) used for `0x0055` claiming and `0x0056` auth.
+    fn sec2_uid(&self) -> [u8; 8] {
+        [0; 8]
+    }
+    /// SEC2 device flags advertised during `0x0055` / `0x0056` handshakes.
+    fn sec2_dflags(&self) -> u8 {
+        0
+    }
+    /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
+    fn sec2_claim_mode(&self) -> bool {
+        false
+    }
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
         None
@@ -409,6 +421,18 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
 
     fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
         (**self).aes_engine()
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        (**self).sec2_uid()
+    }
+
+    fn sec2_dflags(&self) -> u8 {
+        (**self).sec2_dflags()
+    }
+
+    fn sec2_claim_mode(&self) -> bool {
+        (**self).sec2_claim_mode()
     }
 
     #[cfg(feature = "bonding")]
@@ -1715,6 +1739,22 @@ where
     let mut auth = od_device::security::DeviceAuthSession::new(
         od_device::security::DeviceSecurityConfig::from_blob(persistence.current_config()),
     );
+    #[cfg(feature = "sec2-ecdh")]
+    let mut sec2 = {
+        let sec_cfg =
+            od_device::security::DeviceSecurityConfig::from_blob(persistence.current_config());
+        let existing_key = sec_cfg.is_locked().then_some(&sec_cfg.encryption_key);
+        let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
+        let mut s = od_device::sec2_live::LiveSec2Session::new(
+            persistence.sec2_uid(),
+            persistence.sec2_dflags(),
+            timeout_s,
+            existing_key,
+            usize::from(connection.raw().att_mtu().saturating_sub(3)).min(98),
+        );
+        s.set_claim_mode(persistence.sec2_claim_mode());
+        s
+    };
     let mut timings = TransferTimings::default();
     let mut upload_start: Option<Instant> = None;
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -1875,6 +1915,131 @@ where
                     let bytes = pkt.as_slice();
                     let now_ms = Instant::now().as_millis();
                     if bytes.len() >= 2 && bytes[0] == 0 {
+                        #[cfg(feature = "sec2-ecdh")]
+                        if od_device::sec2_live::is_sec2_frame(bytes) {
+                            struct BleSec2Control<'a, P>(&'a mut P);
+                            impl<P: ConfigPersistence> od_device::control::DeviceControl for BleSec2Control<'_, P> {
+                                fn ident(&self) -> od_device::control::DeviceIdentConfig {
+                                    od_device::control::DeviceIdentConfig {
+                                        display: DisplayConfiguration {
+                                            width: 0,
+                                            height: 0,
+                                            color_scheme: 0,
+                                            supports_partial: false,
+                                        },
+                                        target: od_proto::identity::FirmwareTarget::Nrf52840,
+                                        panel_ic_type: 0,
+                                        board: None,
+                                    }
+                                }
+                                fn current_config(&self) -> &[u8] {
+                                    self.0.current_config()
+                                }
+                                async fn commit_config(
+                                    &mut self,
+                                    blob: &[u8],
+                                ) -> Result<(), od_device::control::ControlCommitError>
+                                {
+                                    self.0.commit_config(blob).await.map_err(|e| match e {
+                                        ConfigCommitError::Busy => {
+                                            od_device::control::ControlCommitError::Busy
+                                        }
+                                        ConfigCommitError::Failed => {
+                                            od_device::control::ControlCommitError::Failed
+                                        }
+                                    })
+                                }
+                                fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+                                    self.0.fill_auth_random(dest)
+                                }
+                                fn sec2_uid(&self) -> [u8; 8] {
+                                    self.0.sec2_uid()
+                                }
+                                fn sec2_dflags(&self) -> u8 {
+                                    self.0.sec2_dflags()
+                                }
+                                fn sec2_claim_mode(&self) -> bool {
+                                    self.0.sec2_claim_mode()
+                                }
+                                fn reboot(&mut self) -> ! {
+                                    self.0.reboot()
+                                }
+                            }
+                            sec2.set_claim_mode(persistence.sec2_claim_mode());
+                            let mut reply_bufs = [[0u8; 102]; 4];
+                            let mut reply_lens = [0usize; 4];
+                            let mut reply_count = 0usize;
+                            let sec2_out = {
+                                let mut sec2_ctrl = BleSec2Control(persistence);
+                                sec2.handle_fragment(
+                                    bytes,
+                                    &mut sec2_ctrl,
+                                    session_scratch,
+                                    |frag| {
+                                        if reply_count >= reply_bufs.len()
+                                            || frag.len() > reply_bufs[0].len()
+                                        {
+                                            return Err(());
+                                        }
+                                        reply_bufs[reply_count][..frag.len()].copy_from_slice(frag);
+                                        reply_lens[reply_count] = frag.len();
+                                        reply_count += 1;
+                                        Ok(())
+                                    },
+                                )
+                                .await
+                            };
+                            let mut sec2_ok = true;
+                            for i in 0..reply_count {
+                                if !notify_or_teardown(
+                                    command,
+                                    connection,
+                                    &reply_bufs[i][..reply_lens[i]],
+                                    deadline,
+                                    &mut client,
+                                    sink,
+                                    persistence,
+                                    &mut timings,
+                                )
+                                .await
+                                {
+                                    sec2_ok = false;
+                                    break;
+                                }
+                            }
+                            if !sec2_ok {
+                                sec2.on_disconnect();
+                                break;
+                            }
+                            let err_code = match sec2_out {
+                                od_device::sec2_live::LiveSec2Outcome::Error(c) => Some(c),
+                                od_device::sec2_live::LiveSec2Outcome::CommitFailed(_)
+                                | od_device::sec2_live::LiveSec2Outcome::RngUnavailable => {
+                                    Some(wire::OD_SEC_ERR_CRYPTO_ERROR as u8)
+                                }
+                                _ => None,
+                            };
+                            if let Some(code) = err_code {
+                                let err_reply = [wire::RESP_NACK as u8, bytes[1], code];
+                                if !notify_or_teardown(
+                                    command,
+                                    connection,
+                                    &err_reply,
+                                    deadline,
+                                    &mut client,
+                                    sink,
+                                    persistence,
+                                    &mut timings,
+                                )
+                                .await
+                                {
+                                    sec2.on_disconnect();
+                                    break;
+                                }
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
                         let mut auth_buf = [0u8; 23];
                         if let Some(n) = auth.dispatch_auth_frame(
                             bytes,

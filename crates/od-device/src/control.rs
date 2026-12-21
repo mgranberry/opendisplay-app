@@ -287,6 +287,18 @@ pub trait DeviceControl {
     fn aes_engine(&self) -> &dyn od_crypto_rust::BlockCipher128 {
         &od_crypto_rust::SoftwareAes128
     }
+    /// 8-byte SEC2 device identifier (`UID`) used for `0x0055` claiming and `0x0056` auth.
+    fn sec2_uid(&self) -> [u8; 8] {
+        [0; 8]
+    }
+    /// SEC2 device flags advertised during `0x0055` / `0x0056` handshakes.
+    fn sec2_dflags(&self) -> u8 {
+        0
+    }
+    /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
+    fn sec2_claim_mode(&self) -> bool {
+        false
+    }
     fn temperature_c(&self) -> i8 {
         0x7f
     }
