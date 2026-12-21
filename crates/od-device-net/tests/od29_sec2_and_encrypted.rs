@@ -495,3 +495,153 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     assert_eq!(&pt[..n], &[0x00, 0x41]);
     assert_eq!(last_ctr, 1);
 }
+
+#[test]
+fn dispatch_frame_transparently_decrypts_v1_command_and_seals_reply() {
+    use od_crypto_rust::handshake::V1AuthClient;
+
+    let key = [0x66u8; 16];
+    let mut sec = SecurityConfig::zeroed();
+    sec.set_encryption_enabled(1);
+    sec.set_encryption_key(&key);
+    sec.set_session_timeout_seconds(60);
+    let mut blob = [0u8; 256];
+    let mut b = FlexBuilder::new(&mut blob).unwrap();
+    b.push(&sec).unwrap();
+    let config = b.finish().unwrap();
+
+    let display = DisplayConfiguration {
+        width: 8,
+        height: 8,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let mut device = SharedDevice::<64>::new(display).unwrap();
+    let gen = device.connect().unwrap();
+    let mut sink = NoopDisplaySink;
+    let mut control = TestLockedControl {
+        display,
+        config,
+        rng_seed: 0x51,
+    };
+    let mut ota_sink = NoopOtaSink;
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = OtaReceiver::default();
+    let mut auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
+    let mut chunk_buf = [0u8; 64];
+    let mut scratch = [0u8; 256];
+    let mut cli_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(0xA0));
+
+    let mut send = |frame: &[u8],
+                    now_ms: u64,
+                    device: &mut SharedDevice<64>,
+                    auth: &mut DeviceAuthSession|
+     -> Vec<u8> {
+        let mut out = Vec::new();
+        futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
+            gen,
+            frame,
+            now_ms,
+            device,
+            &mut sink,
+            &mut control,
+            &mut ota_sink,
+            &mut cfg_writer,
+            &mut ota_rx,
+            auth,
+            &mut cadence,
+            &mut tracker,
+            &mut chunk_buf,
+            &mut scratch,
+            || now_ms,
+            async |r| {
+                out.extend_from_slice(r);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        out
+    };
+
+    // Handshake through dispatch_frame.
+    let chal = send(
+        &[0x00, wire::CMD_AUTHENTICATE as u8],
+        1_000,
+        &mut device,
+        &mut auth,
+    );
+    let mut cli = V1AuthClient::new(key);
+    let mut req2 = [0u8; 40];
+    let req2_len = cli
+        .handle_challenge_with_nonce::<()>([0x77u8; 16], &chal, &mut req2)
+        .unwrap();
+    let proof = send(&req2[..req2_len], 1_100, &mut device, &mut auth);
+    let mut cli_sess = cli.verify_proof::<()>(&proof).unwrap();
+    cli_backend
+        .set_key::<()>(H2D_KEY_SLOT, cli_sess.session_key)
+        .unwrap();
+
+    // Send raw ciphertext DIRECTLY into dispatch_frame (no manual unwrap helper!).
+    let mut sealed_cmd = [0u8; 64];
+    let slen = cli_sess
+        .seal_command(
+            &mut cli_backend,
+            wire::CMD_DIRECT_WRITE_START as u16,
+            &[],
+            &mut sealed_cmd,
+        )
+        .unwrap();
+    let wire_reply = send(&sealed_cmd[..slen], 1_200, &mut device, &mut auth);
+    assert!(device.is_upload_active());
+
+    // Decrypt the raw ciphertext reply returned by dispatch_frame.
+    let mut plain_reply = [0u8; 64];
+    let (rop, rplen) = cli_sess
+        .open_response(&mut cli_backend, &wire_reply, &mut plain_reply)
+        .unwrap();
+    assert_eq!(rop, wire::CMD_DIRECT_WRITE_START as u16);
+    assert_eq!(
+        &plain_reply[..rplen],
+        &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+    );
+
+    // Replaying the already-accepted ciphertext returns distinct OD_SEC_NACK_REPLAY (0xF2).
+    let replay_reply = send(&sealed_cmd[..slen], 1_201, &mut device, &mut auth);
+    assert_eq!(
+        ResponseDecoder::decode(
+            CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16),
+            SessionPhase::Reply,
+            &replay_reply,
+        ),
+        Ok(Response::Nack {
+            opcode: CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16),
+            data: &[wire::OD_SEC_NACK_REPLAY as u8],
+        })
+    );
+
+    // A fresh counter (2) with a tampered tag returns exact 0xFF IntegrityFailure.
+    let mut sealed_cmd2 = [0u8; 64];
+    let slen2 = cli_sess
+        .seal_command(
+            &mut cli_backend,
+            wire::CMD_DIRECT_WRITE_START as u16,
+            &[],
+            &mut sealed_cmd2,
+        )
+        .unwrap();
+    let mut tampered = sealed_cmd2[..slen2].to_vec();
+    *tampered.last_mut().unwrap() ^= 0x01;
+    let err_reply = send(&tampered, 1_202, &mut device, &mut auth);
+    assert_eq!(
+        ResponseDecoder::decode(
+            CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16),
+            SessionPhase::Reply,
+            &err_reply,
+        ),
+        Ok(Response::IntegrityFailure {
+            opcode: CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16),
+        })
+    );
+}

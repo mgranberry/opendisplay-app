@@ -177,6 +177,7 @@ pub struct DeviceAuthSession {
     pending: Option<PendingChallenge>,
     authenticated: bool,
     session_id: [u8; 8],
+    v1_session_key: Option<[u8; CRYPTO_KEY_LEN]>,
     expires_ms: u64,
     last_rx_counter: u64,
     tx_counter: u64,
@@ -193,6 +194,7 @@ impl DeviceAuthSession {
             pending: None,
             authenticated: false,
             session_id: [0u8; 8],
+            v1_session_key: None,
             expires_ms: 0,
             last_rx_counter: 0,
             tx_counter: 0,
@@ -218,6 +220,7 @@ impl DeviceAuthSession {
         self.pending = None;
         self.authenticated = false;
         self.session_id = [0u8; 8];
+        self.v1_session_key = None;
         self.expires_ms = 0;
         self.last_rx_counter = 0;
         self.tx_counter = 0;
@@ -228,10 +231,20 @@ impl DeviceAuthSession {
         if self.authenticated && now_ms >= self.expires_ms {
             self.authenticated = false;
             self.session_id = [0u8; 8];
+            self.v1_session_key = None;
             self.last_rx_counter = 0;
             self.tx_counter = 0;
         }
         self.authenticated
+    }
+
+    /// Returns the active v1 session key when authenticated and not expired.
+    pub fn v1_session_key(&mut self, now_ms: u64) -> Option<[u8; CRYPTO_KEY_LEN]> {
+        if self.is_authenticated(now_ms) {
+            self.v1_session_key
+        } else {
+            None
+        }
     }
 
     /// Returns `true` while either an authenticated session or a non-expired pending
@@ -494,6 +507,7 @@ impl DeviceAuthSession {
         self.failed_attempts = 0;
         self.authenticated = true;
         self.session_id = session_id;
+        self.v1_session_key = Some(session_key);
         self.expires_ms = now_ms.saturating_add(self.config.session_timeout_ms());
         self.last_rx_counter = 0;
         self.tx_counter = 0;

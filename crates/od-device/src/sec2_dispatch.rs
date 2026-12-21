@@ -104,6 +104,61 @@ pub fn seal_v1_reply<R: RandomSource>(
     auth.seal_v1_response(backend, opcode, plain_reply, now_ms, out)
 }
 
+/// Zero-RNG stub used only for CCM open/seal when the session key is already established.
+struct UnusedRng;
+impl RandomSource for UnusedRng {
+    type Error = ();
+    fn fill_random(&mut self, _dest: &mut [u8]) -> Result<(), Self::Error> {
+        Err(())
+    }
+}
+
+/// Unwraps a v1 encrypted frame directly using the session key stored on `auth`
+/// (zero extra backend parameter required by transport dispatchers).
+pub fn try_open_v1_command_session(
+    auth: &mut DeviceAuthSession,
+    frame: &[u8],
+    now_ms: u64,
+    plain_out: &mut [u8],
+    error_reply: &mut [u8; 3],
+) -> V1UnwrapOutcome {
+    let Some(session_key) = auth.v1_session_key(now_ms) else {
+        return V1UnwrapOutcome::Plaintext;
+    };
+    let mut backend = RustCryptoBackend::<UnusedRng, 4>::new(UnusedRng);
+    try_open_v1_command(
+        auth,
+        &mut backend,
+        &session_key,
+        frame,
+        now_ms,
+        plain_out,
+        error_reply,
+    )
+}
+
+/// Seals a v1 response directly using the session key stored on `auth`.
+pub fn seal_v1_reply_session(
+    auth: &mut DeviceAuthSession,
+    opcode: u16,
+    plain_reply: &[u8],
+    now_ms: u64,
+    out: &mut [u8],
+) -> Option<usize> {
+    let session_key = auth.v1_session_key(now_ms)?;
+    let mut backend = RustCryptoBackend::<UnusedRng, 4>::new(UnusedRng);
+    seal_v1_reply(
+        auth,
+        &mut backend,
+        &session_key,
+        opcode,
+        plain_reply,
+        now_ms,
+        out,
+    )
+    .ok()
+}
+
 /// Outcome of handling one incoming SEC2 (`0x0055` / `0x0056`) wire fragment.
 #[derive(Debug)]
 pub enum Sec2DispatchOutcome {

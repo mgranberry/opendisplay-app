@@ -9,6 +9,9 @@ use od_device::control::{
     TransferTransport,
 };
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
+use od_device::sec2_dispatch::{
+    seal_v1_reply_session, try_open_v1_command_session, V1UnwrapOutcome,
+};
 use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DeviceError, DisplaySink, PipeLimits, SharedDevice};
@@ -237,13 +240,43 @@ where
             .map_err(TcpSessionError::Frame)?;
         return Ok(FrameOutcome::Continue);
     }
-    let mut auth_reply = [0u8; 2];
-    if let Some(n) = auth.check_frame_plaintext(frame, t_rx, &mut auth_reply) {
-        send_reply(&auth_reply[..n])
-            .await
-            .map_err(TcpSessionError::Frame)?;
-        return Ok(FrameOutcome::Continue);
+    let mut enc_plain = [0u8; 256];
+    let mut enc_err = [0u8; 3];
+    let mut encrypted_opcode: Option<u16> = None;
+    let frame: &[u8] =
+        match try_open_v1_command_session(auth, frame, t_rx, &mut enc_plain, &mut enc_err) {
+            V1UnwrapOutcome::Plaintext => frame,
+            V1UnwrapOutcome::Decrypted { opcode, plain_len } => {
+                encrypted_opcode = Some(opcode);
+                &enc_plain[..plain_len]
+            }
+            V1UnwrapOutcome::Rejected { reply_len } => {
+                send_reply(&enc_err[..reply_len])
+                    .await
+                    .map_err(TcpSessionError::Frame)?;
+                return Ok(FrameOutcome::Continue);
+            }
+        };
+
+    if encrypted_opcode.is_none() {
+        let mut auth_reply = [0u8; 2];
+        if let Some(n) = auth.check_frame_plaintext(frame, t_rx, &mut auth_reply) {
+            send_reply(&auth_reply[..n])
+                .await
+                .map_err(TcpSessionError::Frame)?;
+            return Ok(FrameOutcome::Continue);
+        }
     }
+
+    let mut sealed_reply = [0u8; 288];
+    let mut send_reply = async |reply: &[u8]| -> Result<(), StreamFrameError<IoErr>> {
+        if let Some(op) = encrypted_opcode {
+            if let Some(n) = seal_v1_reply_session(auth, op, reply, t_rx, &mut sealed_reply) {
+                return send_reply(&sealed_reply[..n]).await;
+            }
+        }
+        send_reply(reply).await
+    };
 
     let mut ota_reply = [0u8; 32];
     if let Some(action) = od_device::ota::dispatch_ota_frame(
