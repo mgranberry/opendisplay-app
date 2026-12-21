@@ -377,6 +377,7 @@ class MirrorDispatcher {
               continue;
             }
             final itemPngs = <String, Uint8List>{};
+            var transientLayoutTileFailure = false;
             for (final item in board.items) {
               final rect = item.pixelRect(width, height);
               if (item.kind == LayoutItemKind.widget) {
@@ -391,6 +392,8 @@ class MirrorDispatcher {
                 );
                 if (snap != null && snap.isNotEmpty) {
                   itemPngs[item.id] = snap;
+                } else {
+                  transientLayoutTileFailure = true;
                 }
               } else if (policyAtStart.notificationsEnabled) {
                 final match = CapturedNotification.selectBestForPackage(
@@ -405,6 +408,7 @@ class MirrorDispatcher {
                 if (itemPrivacy == MirrorPrivacyFilter.full &&
                     match.expectsRemoteView &&
                     !match.hasRemoteView) {
+                  transientLayoutTileFailure = true;
                   continue;
                 }
                 NotificationAssets? assets;
@@ -413,6 +417,7 @@ class MirrorDispatcher {
                   assets = await getNotificationAssets(match.key);
                   if (match.hasRemoteView &&
                       (assets == null || assets.remoteViewPng == null)) {
+                    transientLayoutTileFailure = true;
                     continue;
                   }
                 }
@@ -425,6 +430,21 @@ class MirrorDispatcher {
                 );
                 layoutIncludedNotifications = true;
               }
+            }
+            if (transientLayoutTileFailure) {
+              debugPrint(
+                '[mirror] rule=${liveRule.id} target=$targetKey deferred: layout tile asset unavailable',
+              );
+              if (activeClaim != null) {
+                await ruleStore.completeClaimDeferred(
+                  activeClaim.attemptId,
+                  retryDelayMs: 5000,
+                );
+                activeClaim = null;
+              }
+              invalidFrameDeferred = true;
+              skipped++;
+              continue;
             }
             if (itemPngs.isEmpty) {
               skipped++;
@@ -599,15 +619,23 @@ class MirrorDispatcher {
             '${report?.error != null ? " err=${report!.error}" : ""}',
           );
           if (ok) {
-            sent++;
             if (activeClaim != null) {
-              await ruleStore.completeClaimSent(
+              final persisted = await ruleStore.completeClaimSent(
                 activeClaim.attemptId,
                 contentKey: contentKey,
                 usedFullRefresh: effectiveRefreshMode == 'full',
               );
               activeClaim = null;
+              if (persisted) {
+                sent++;
+              } else {
+                debugPrint(
+                  '[mirror] rule=${freshRule.id} target=$targetKey warning: upload succeeded but completeClaimSent did not persist',
+                );
+                failed++;
+              }
             } else {
+              sent++;
               await ruleStore.recordSent(
                 freshRule.id,
                 targetKey,

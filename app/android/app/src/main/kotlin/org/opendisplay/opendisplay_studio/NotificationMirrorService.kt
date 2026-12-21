@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -60,6 +61,7 @@ class NotificationMirrorService : NotificationListenerService() {
 
         private val lock = Any()
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val inboxExecutor = Executors.newSingleThreadExecutor()
         private val seq = AtomicLong(0L)
         private val captured = ArrayDeque<Map<String, Any?>>()
         private val assetsByKey = ConcurrentHashMap<String, NotificationAssets>()
@@ -169,16 +171,17 @@ class NotificationMirrorService : NotificationListenerService() {
             return changed
         }
 
-        private fun removeByKey(key: String?) {
-            if (key == null) return
+        private fun removeByKey(key: String?): Boolean {
+            if (key == null) return false
             val (version, snapshot) = synchronized(lock) {
                 val removedMeta = captured.removeAll { it["key"] == key }
                 val removedAssets = assetsByKey.remove(key) != null
                 fingerprintByKey.remove(key)
-                if (!removedMeta && !removedAssets) return
+                if (!removedMeta && !removedAssets) return false
                 seq.incrementAndGet() to captured.toList()
             }
             notifyListeners(version, snapshot)
+            return true
         }
 
         private fun notifyListeners(version: Long, snapshot: List<Map<String, Any?>>) {
@@ -201,28 +204,49 @@ class NotificationMirrorService : NotificationListenerService() {
         } catch (_: SecurityException) {
             // Permission revoked concurrently.
         }
-        MirrorBackgroundService.syncPersistent(applicationContext)
+        val appCtx = applicationContext
+        inboxExecutor.execute {
+            MirrorDemandInbox.recordRescan(appCtx)
+            MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
+        }
     }
 
     override fun onListenerDisconnected() {
+        // Treat listener disconnect as unavailable, never as confirmed removal.
         clearCaptured()
         super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
+        val pkg = sbn.packageName ?: return
         val encoded = encodeNotification(sbn)
         if (encoded == null) {
             // Finding #3: if an existing key is replaced by a secret, group-summary,
-            // or ineligible alert, remove the stale prior alert immediately.
-            removeByKey(sbn.key)
+            // or ineligible alert, remove the stale prior alert immediately and
+            // record a durable removal change.
+            if (removeByKey(sbn.key)) {
+                val ver = seq.get()
+                val appCtx = applicationContext
+                inboxExecutor.execute {
+                    MirrorDemandInbox.recordPackageChange(
+                        appCtx,
+                        pkg,
+                        MirrorDemandInbox.CHANGE_REMOVED,
+                        ver,
+                    )
+                    if (!MainActivity.isInForeground) {
+                        MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
+                    }
+                }
+            }
             return
         }
-        val (meta, assets, watchCrc) = encoded
+        val (meta, assets, _) = encoded
         val changed = pushIfChanged(meta, assets)
         if (!changed) {
             // Identical notification content (e.g. keepalive postTime bump):
-            // do not wake Flutter or JobScheduler.
+            // do not persist demand or wake Flutter/JobScheduler.
             return
         }
         // If this notification declares a custom RemoteViews that failed to
@@ -230,35 +254,56 @@ class NotificationMirrorService : NotificationListenerService() {
         if (meta["expectsRemoteView"] == true && meta["hasRemoteView"] != true) {
             return
         }
-        val hasVisual = (meta["hasRemoteView"] == true) ||
-            (meta["hasPicture"] == true)
-        val isKeepalive = sbn.isOngoing && !hasVisual
-        if (!isKeepalive && !MainActivity.isInForeground) {
-            // Finding #4: defer watch-region suppression to MirrorDispatcher's
-            // per-target rendered-frame signature comparison (single coordinate
-            // space, compared against each target's last successfully delivered
-            // frame) rather than cropping the raw source bitmap in Android.
-            val now = System.currentTimeMillis()
-            val settleRem = (connectedAtMs + INITIAL_SETTLE_MS - now).coerceAtLeast(0L)
-            val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
-                applicationContext,
-                sbn.packageName,
-                watchRegionChanged = true,
+        // Persist durable native demand off the main thread BEFORE choosing or
+        // waking an engine — even while MainActivity is visible so hiding/killing
+        // before debounce cannot lose the latest update (`OD-146`).
+        val captureVer = seq.get()
+        val appCtx = applicationContext
+        inboxExecutor.execute {
+            MirrorDemandInbox.recordPackageChange(
+                appCtx,
+                pkg,
+                MirrorDemandInbox.CHANGE_UPDATED,
+                captureVer,
             )
-            if (delayMs != null) {
-                val effectiveDelay = maxOf(delayMs, settleRem)
-                if (effectiveDelay == 0L) {
-                    MirrorBackgroundService.triggerImmediate(applicationContext)
-                } else {
-                    // Coalesce during initial settle window or minimum-refresh cooldown.
-                    MirrorBackgroundService.triggerDelayed(applicationContext, effectiveDelay)
+            if (!MainActivity.isInForeground) {
+                val now = System.currentTimeMillis()
+                val settleRem = (connectedAtMs + INITIAL_SETTLE_MS - now).coerceAtLeast(0L)
+                val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
+                    appCtx,
+                    pkg,
+                    watchRegionChanged = true,
+                )
+                if (delayMs != null) {
+                    val effectiveDelay = maxOf(delayMs, settleRem)
+                    if (effectiveDelay == 0L) {
+                        MirrorBackgroundService.triggerImmediate(appCtx)
+                    } else {
+                        MirrorBackgroundService.triggerDelayed(appCtx, effectiveDelay)
+                    }
                 }
             }
         }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        removeByKey(sbn?.key)
+        if (sbn == null) return
+        val pkg = sbn.packageName ?: return
+        if (removeByKey(sbn.key)) {
+            val captureVer = seq.get()
+            val appCtx = applicationContext
+            inboxExecutor.execute {
+                MirrorDemandInbox.recordPackageChange(
+                    appCtx,
+                    pkg,
+                    MirrorDemandInbox.CHANGE_REMOVED,
+                    captureVer,
+                )
+                if (!MainActivity.isInForeground) {
+                    MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
+                }
+            }
+        }
     }
 
     private fun encodeNotification(

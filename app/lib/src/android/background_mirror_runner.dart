@@ -40,6 +40,7 @@ Future<void> runBackgroundMirror() async {
 
     try {
       await ruleStore.load();
+      await ruleStore.importNativeDemandInbox();
       await Future.wait([
         layoutStore.load(),
         ble.loadRememberedDevices(),

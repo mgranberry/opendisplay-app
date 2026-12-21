@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::mirror_core::{
-    CommittedMirrorDocument, MirrorClaim, MirrorError, MirrorPrivacy, MirrorRuleUpsert,
-    MirrorState, WakeupPlan, DEFAULT_CLAIM_TTL_MS,
+    CommittedMirrorDocument, DemandInboxEntry, MirrorClaim, MirrorError, MirrorPrivacy,
+    MirrorRuleUpsert, MirrorState, WakeupPlan, DEFAULT_CLAIM_TTL_MS,
 };
 
 /// Tagged mutation command executed atomically under the single writer lock.
@@ -66,6 +66,15 @@ pub enum MirrorOp {
     },
     RecordPackageEvent {
         package_name: String,
+    },
+    ImportDemandInbox {
+        epoch: String,
+        #[serde(default)]
+        rescan_required: bool,
+        #[serde(default)]
+        rescan_event_number: u64,
+        #[serde(default)]
+        entries: Vec<DemandInboxEntry>,
     },
     MarkPending {
         id: String,
@@ -381,6 +390,15 @@ pub fn mirror_store_mutate(
             .map(|_| ()),
         MirrorOp::RecordPackageEvent { package_name } => {
             candidate.record_package_event(&package_name);
+            Ok(())
+        }
+        MirrorOp::ImportDemandInbox {
+            epoch,
+            rescan_required,
+            rescan_event_number,
+            entries,
+        } => {
+            candidate.import_demand_inbox(&epoch, rescan_required, rescan_event_number, &entries);
             Ok(())
         }
         MirrorOp::MarkPending { id, target_keys } => {
@@ -836,6 +854,262 @@ mod tests {
         reset_in_memory_slot(&path);
         let after = mirror_store_init(&path, None, None, None, 7_000).unwrap();
         assert_eq!(after.wake_plan.next_global_wake_at_ms, None);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn od146_import_demand_inbox_is_idempotent_across_restart_and_epoch_rotation() {
+        let path = temp_store_path("od146_inbox_import");
+        mirror_store_init(&path, None, None, None, 1_000).unwrap();
+
+        // Create a notification rule with two targets A (60s) and B (60s), plus
+        // a mixed layout board referencing com.dexcom.g7.
+        mirror_store_mutate(
+            &path,
+            MirrorOp::SaveBoard {
+                board_id: "b1".to_owned(),
+                board_json: serde_json::json!({
+                    "id": "b1",
+                    "name": "Mix",
+                    "items": [
+                        {"id": "i1", "kind": "notification", "sourceId": "com.dexcom.g7"}
+                    ]
+                }),
+                expected_board_generation: None,
+            },
+            1_000,
+        )
+        .unwrap();
+
+        mirror_store_mutate(
+            &path,
+            MirrorOp::UpsertRule {
+                rule: MirrorRuleUpsert {
+                    id: "notif:com.dexcom.g7".to_owned(),
+                    kind: MirrorRuleKind::Notification,
+                    source_id: "com.dexcom.g7".to_owned(),
+                    label: "Dex".to_owned(),
+                    target_device_keys: vec!["A".to_owned(), "B".to_owned()],
+                    enabled: true,
+                    min_interval_seconds: 60,
+                    max_interval_seconds: None,
+                    watch_region: None,
+                    privacy_filter: MirrorPrivacy::Full,
+                    auto_contrast: false,
+                    algorithm: "floyd_steinberg".to_owned(),
+                    refresh_mode: "fast".to_owned(),
+                    full_refresh_every: 5,
+                    only_on_update: true,
+                    base_revision: None,
+                },
+            },
+            1_000,
+        )
+        .unwrap();
+
+        // Baseline send on both A and B at t=1_000.
+        for target in ["A", "B"] {
+            let c = mirror_store_mutate(
+                &path,
+                MirrorOp::ClaimAttempt {
+                    rule_id: "notif:com.dexcom.g7".to_owned(),
+                    target_key: target.to_owned(),
+                    claim_ttl_ms: Some(60_000),
+                    force: false,
+                    expected_checkpoint_version: Some(0),
+                },
+                1_000,
+            )
+            .unwrap();
+            mirror_store_mutate(
+                &path,
+                MirrorOp::CompleteClaimSent {
+                    attempt_id: c.claim.unwrap().attempt_id,
+                    content_key: Some("sig-1".to_owned()),
+                    used_full_refresh: true,
+                },
+                1_000,
+            )
+            .unwrap();
+        }
+
+        // First import of native inbox event #1 at t=10_000 marks both A & B pending
+        // and schedules wake at t=61_000.
+        let imp1 = mirror_store_mutate(
+            &path,
+            MirrorOp::ImportDemandInbox {
+                epoch: "epoch-1".to_owned(),
+                rescan_required: false,
+                rescan_event_number: 0,
+                entries: vec![DemandInboxEntry {
+                    package_name: "com.dexcom.g7".to_owned(),
+                    change_kind: "updated".to_owned(),
+                    event_number: 1,
+                }],
+            },
+            10_000,
+        )
+        .unwrap();
+        let seq_after_imp1 = *imp1
+            .document
+            .state
+            .package_sequences
+            .get("com.dexcom.g7")
+            .unwrap();
+        assert_eq!(imp1.document.wake_plan.next_global_wake_at_ms, Some(61_000));
+        let gen_after_imp1 = imp1.document.state_generation;
+
+        // Simulate crash before native inbox ack -> restart and duplicate import of
+        // the exact same (epoch-1, event #1) MUST be a strict no-op!
+        reset_in_memory_slot(&path);
+        mirror_store_init(&path, None, None, None, 11_000).unwrap();
+        let imp_dup = mirror_store_mutate(
+            &path,
+            MirrorOp::ImportDemandInbox {
+                epoch: "epoch-1".to_owned(),
+                rescan_required: false,
+                rescan_event_number: 0,
+                entries: vec![DemandInboxEntry {
+                    package_name: "com.dexcom.g7".to_owned(),
+                    change_kind: "updated".to_owned(),
+                    event_number: 1,
+                }],
+            },
+            11_000,
+        )
+        .unwrap();
+        assert_eq!(
+            imp_dup
+                .document
+                .state
+                .package_sequences
+                .get("com.dexcom.g7"),
+            Some(&seq_after_imp1)
+        );
+        assert_eq!(imp_dup.document.state_generation, gen_after_imp1);
+
+        // Two engines racing to claim target A: first wins, second gets AlreadyClaimed,
+        // while target B can still be claimed concurrently!
+        let claim_a1 = mirror_store_mutate(
+            &path,
+            MirrorOp::ClaimAttempt {
+                rule_id: "notif:com.dexcom.g7".to_owned(),
+                target_key: "A".to_owned(),
+                claim_ttl_ms: Some(60_000),
+                force: false,
+                expected_checkpoint_version: Some(1),
+            },
+            61_000,
+        )
+        .unwrap();
+        assert!(claim_a1.claim.is_some());
+
+        let claim_a2 = mirror_store_mutate(
+            &path,
+            MirrorOp::ClaimAttempt {
+                rule_id: "notif:com.dexcom.g7".to_owned(),
+                target_key: "A".to_owned(),
+                claim_ttl_ms: Some(60_000),
+                force: false,
+                expected_checkpoint_version: Some(1),
+            },
+            61_000,
+        );
+        assert!(claim_a2.is_err());
+
+        let claim_b1 = mirror_store_mutate(
+            &path,
+            MirrorOp::ClaimAttempt {
+                rule_id: "notif:com.dexcom.g7".to_owned(),
+                target_key: "B".to_owned(),
+                claim_ttl_ms: Some(60_000),
+                force: false,
+                expected_checkpoint_version: Some(1),
+            },
+            61_000,
+        )
+        .unwrap();
+        assert!(claim_b1.claim.is_some());
+
+        // New event #2 arrives while A is mid-send -> completing A MUST keep A pending
+        // for the newer event instead of clearing it!
+        mirror_store_mutate(
+            &path,
+            MirrorOp::ImportDemandInbox {
+                epoch: "epoch-1".to_owned(),
+                rescan_required: false,
+                rescan_event_number: 0,
+                entries: vec![DemandInboxEntry {
+                    package_name: "com.dexcom.g7".to_owned(),
+                    change_kind: "updated".to_owned(),
+                    event_number: 2,
+                }],
+            },
+            62_000,
+        )
+        .unwrap();
+
+        let done_a = mirror_store_mutate(
+            &path,
+            MirrorOp::CompleteClaimSent {
+                attempt_id: claim_a1.claim.unwrap().attempt_id,
+                content_key: Some("sig-2".to_owned()),
+                used_full_refresh: false,
+            },
+            63_000,
+        )
+        .unwrap();
+        let rule_after_a = done_a
+            .document
+            .state
+            .rules
+            .get("notif:com.dexcom.g7")
+            .unwrap();
+        assert!(rule_after_a.pending_targets.contains("A"));
+        assert!(rule_after_a.pending_targets.contains("B"));
+
+        let done_b = mirror_store_mutate(
+            &path,
+            MirrorOp::CompleteClaimSent {
+                attempt_id: claim_b1.claim.unwrap().attempt_id,
+                content_key: Some("sig-2".to_owned()),
+                used_full_refresh: false,
+            },
+            63_000,
+        )
+        .unwrap();
+        let rule_after = done_b
+            .document
+            .state
+            .rules
+            .get("notif:com.dexcom.g7")
+            .unwrap();
+        assert!(rule_after.pending_targets.contains("A"));
+        assert!(rule_after.pending_targets.contains("B"));
+        assert_eq!(
+            done_b.document.wake_plan.next_global_wake_at_ms,
+            Some(123_000)
+        );
+
+        // Fresh inbox epoch (e.g. corrupt-file recovery) with rescan_required marks
+        // active rules pending again even with event_number == 1.
+        let rescan = mirror_store_mutate(
+            &path,
+            MirrorOp::ImportDemandInbox {
+                epoch: "epoch-2".to_owned(),
+                rescan_required: true,
+                rescan_event_number: 1,
+                entries: vec![],
+            },
+            130_000,
+        )
+        .unwrap();
+        assert_eq!(
+            rescan.document.state.imported_inbox_epoch.as_deref(),
+            Some("epoch-2")
+        );
+        assert_eq!(rescan.document.state.imported_rescan_event, 1);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

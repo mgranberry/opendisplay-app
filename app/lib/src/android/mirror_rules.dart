@@ -852,6 +852,86 @@ class MirrorBootstrapResult {
   final String? errorMessage;
 }
 
+/// One identifier-only package change entry read from Android's durable
+/// `MirrorDemandInbox` (`OD-146`). Contains zero notification text or images.
+@immutable
+class MirrorDemandInboxEntry {
+  const MirrorDemandInboxEntry({
+    required this.packageName,
+    required this.changeKind,
+    required this.eventNumber,
+    this.captureVersion = 0,
+    this.observedAtMs = 0,
+  });
+
+  final String packageName;
+  final String changeKind;
+  final int eventNumber;
+  final int captureVersion;
+  final int observedAtMs;
+
+  Map<String, Object?> toRustEntryJson() => {
+    'packageName': packageName,
+    'changeKind': changeKind,
+    'eventNumber': eventNumber,
+  };
+
+  static MirrorDemandInboxEntry? fromMap(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final pkg = raw['packageName'];
+    final ev = raw['eventNumber'];
+    if (pkg is! String || pkg.isEmpty || ev is! num) return null;
+    final kind = raw['changeKind'] as String? ?? 'updated';
+    return MirrorDemandInboxEntry(
+      packageName: pkg,
+      changeKind: kind,
+      eventNumber: ev.toInt(),
+      captureVersion: (raw['captureVersion'] as num?)?.toInt() ?? 0,
+      observedAtMs: (raw['observedAtMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// Snapshot of Android's durable native demand inbox (`OD-146`).
+@immutable
+class MirrorDemandInboxSnapshot {
+  const MirrorDemandInboxSnapshot({
+    required this.epoch,
+    this.rescanRequired = false,
+    this.rescanEventNumber = 0,
+    this.entries = const [],
+  });
+
+  final String epoch;
+  final bool rescanRequired;
+  final int rescanEventNumber;
+  final List<MirrorDemandInboxEntry> entries;
+
+  bool get isEmpty => !rescanRequired && entries.isEmpty;
+
+  static MirrorDemandInboxSnapshot? fromMap(Map<Object?, Object?>? raw) {
+    if (raw == null) return null;
+    final epoch = raw['epoch'];
+    if (epoch is! String || epoch.isEmpty) return null;
+    final rescanRequired = (raw['rescanRequired'] as bool?) ?? false;
+    final rescanEventNumber = (raw['rescanEventNumber'] as num?)?.toInt() ?? 0;
+    final rawEntries = raw['entries'];
+    final entries = <MirrorDemandInboxEntry>[];
+    if (rawEntries is List<Object?>) {
+      for (final item in rawEntries) {
+        final parsed = MirrorDemandInboxEntry.fromMap(item);
+        if (parsed != null) entries.add(parsed);
+      }
+    }
+    return MirrorDemandInboxSnapshot(
+      epoch: epoch,
+      rescanRequired: rescanRequired,
+      rescanEventNumber: rescanEventNumber,
+      entries: List.unmodifiable(entries),
+    );
+  }
+}
+
 /// Persistence adapter for [MirrorRuleStore].
 abstract class MirrorRulePersistence {
   Future<String?> loadJson();
@@ -886,6 +966,18 @@ abstract class MirrorRulePersistence {
   /// Notifies the host OS scheduler to reconcile from the latest committed
   /// `mirror_state_v1.json` after a Rust commit succeeds.
   Future<void> reconcileMirrorSchedule(int stateGeneration) async {}
+
+  /// Reads the current durable native demand inbox snapshot (`OD-146`), or
+  /// returns `null` on platforms without a native notification inbox.
+  Future<MirrorDemandInboxSnapshot?> readDemandInbox() async => null;
+
+  /// Conditionally acknowledges imported demand inbox entries ONLY AFTER Rust
+  /// has durably committed them (`OD-146`).
+  Future<void> ackDemandInbox({
+    required String epoch,
+    required Map<String, int> ackedEntries,
+    required int ackedRescanEventNumber,
+  }) async {}
 }
 
 class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
@@ -1030,6 +1122,39 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
       // Non-Android / unit test host.
     } on PlatformException {
       // Best-effort reconciliation.
+    }
+  }
+
+  @override
+  Future<MirrorDemandInboxSnapshot?> readDemandInbox() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'readMirrorDemandInbox',
+      );
+      return MirrorDemandInboxSnapshot.fromMap(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> ackDemandInbox({
+    required String epoch,
+    required Map<String, int> ackedEntries,
+    required int ackedRescanEventNumber,
+  }) async {
+    try {
+      await _channel.invokeMethod<bool>('ackMirrorDemandInbox', {
+        'epoch': epoch,
+        'ackedEntries': ackedEntries,
+        'ackedRescanEventNumber': ackedRescanEventNumber,
+      });
+    } on MissingPluginException {
+      // Non-Android / unit test host.
+    } on PlatformException {
+      // Unacked entries stay durable and will be idempotently re-imported.
     }
   }
 }
@@ -1570,6 +1695,42 @@ class MirrorRuleStore extends ChangeNotifier {
           });
         }
       });
+
+  /// Atomically imports any unacknowledged native demand inbox entries into
+  /// Rust's single-writer store, and ONLY acknowledges the native inbox AFTER
+  /// Rust commits (`OD-146`). Idempotent across duplicate readers or crash
+  /// between Rust commit and native ack.
+  Future<int> importNativeDemandInbox() => _withPersistenceLock(() async {
+    if (_rustFailedClosed) return 0;
+    if (!await _ensureRustReady()) return 0;
+    final inbox = await _persistence.readDemandInbox();
+    if (_disposed || inbox == null || inbox.isEmpty) return 0;
+    final res = await _runRustOp({
+      'op': 'importDemandInbox',
+      'epoch': inbox.epoch,
+      'rescan_required': inbox.rescanRequired,
+      'rescan_event_number': inbox.rescanEventNumber,
+      'entries': [for (final e in inbox.entries) e.toRustEntryJson()],
+    });
+    if (_disposed || res == null) return 0;
+    await _persistence.ackDemandInbox(
+      epoch: inbox.epoch,
+      ackedEntries: {
+        for (final e in inbox.entries) e.packageName: e.eventNumber,
+      },
+      ackedRescanEventNumber: inbox.rescanRequired
+          ? inbox.rescanEventNumber
+          : 0,
+    );
+    return inbox.entries.length + (inbox.rescanRequired ? 1 : 0);
+  });
+
+  /// Requests native OS schedule reconciliation from the latest committed
+  /// `mirror_state_v1.json` and any unimported native demand inbox entries.
+  Future<void> reconcileSchedule() async {
+    if (_disposed || _rustFailedClosed) return;
+    await _persistence.reconcileMirrorSchedule(_stateGeneration);
+  }
 
   Future<MirrorClaimOutcome> claimAttempt(
     String ruleId,

@@ -500,14 +500,11 @@ class MirrorBackgroundService : Service() {
             "Auto-mirror active · Watching for updates ($timeStr)"
         }
 
-        val nativeDelay = MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
-        val durableNextDelay = when {
-            nextDelayMs != null && nextDelayMs > 0L && nativeDelay != null && nativeDelay > 0L ->
-                minOf(nextDelayMs, nativeDelay)
-            nextDelayMs != null && nextDelayMs > 0L -> nextDelayMs
-            nativeDelay != null && nativeDelay > 0L -> nativeDelay
-            else -> null
-        }
+        // Single projection authority (`OD-146`): reconcile strictly from Rust's
+        // committed WakeupPlan + unimported MirrorDemandInbox (no competing
+        // Dart-vs-native delay merge).
+        MirrorWakePlanReader.invalidateCache()
+        val durableNextDelay = MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
         if (shouldRerun && !MainActivity.isInForeground) {
             MirrorJobScheduler.scheduleDelayed(applicationContext, IMMEDIATE_TRIGGER_DEBOUNCE_MS)
         } else if (durableNextDelay != null) {

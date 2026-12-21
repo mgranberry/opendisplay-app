@@ -452,7 +452,28 @@ pub struct MirrorState {
     #[serde(default)]
     pub layouts_migrated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_inbox_epoch: Option<String>,
+    #[serde(default)]
+    pub imported_package_events: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub imported_rescan_event: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_status: Option<String>,
+}
+
+/// One package change entry read from the native Android durable demand inbox
+/// (`OD-146`). Contains only identifiers and monotonic event numbers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DemandInboxEntry {
+    pub package_name: String,
+    #[serde(default = "default_change_kind")]
+    pub change_kind: String,
+    pub event_number: u64,
+}
+
+fn default_change_kind() -> String {
+    "updated".to_owned()
 }
 
 fn default_event_seq() -> u64 {
@@ -475,6 +496,9 @@ impl Default for MirrorState {
             active_claims: BTreeMap::new(),
             legacy_migrated: false,
             layouts_migrated: false,
+            imported_inbox_epoch: None,
+            imported_package_events: BTreeMap::new(),
+            imported_rescan_event: 0,
             repair_status: None,
         }
     }
@@ -1350,6 +1374,81 @@ impl MirrorState {
         }
         self.bump_state_generation();
         next_seq
+    }
+
+    /// Idempotently imports a batch of native demand inbox entries + optional
+    /// rescan marker in ONE atomic transaction (`OD-146`).
+    ///
+    /// - Re-importing the exact same `(epoch, event_number)` from a second
+    ///   engine or after a crash before Kotlin acknowledgement is a harmless
+    ///   no-op.
+    /// - A new `epoch` resets per-package imported watermarks so a recreated
+    ///   native inbox never gets stuck behind stale counters.
+    /// - Returns the number of newly accepted package/rescan events.
+    pub fn import_demand_inbox(
+        &mut self,
+        epoch: &str,
+        rescan_required: bool,
+        rescan_event_number: u64,
+        entries: &[DemandInboxEntry],
+    ) -> u64 {
+        if epoch.is_empty() {
+            return 0;
+        }
+        let mut accepted: u64 = 0;
+        let epoch_changed = self.imported_inbox_epoch.as_deref() != Some(epoch);
+        if epoch_changed {
+            self.imported_inbox_epoch = Some(epoch.to_owned());
+            self.imported_package_events.clear();
+            self.imported_rescan_event = 0;
+        }
+
+        for entry in entries {
+            if entry.package_name.is_empty() || entry.event_number == 0 {
+                continue;
+            }
+            let prev = self
+                .imported_package_events
+                .get(&entry.package_name)
+                .copied()
+                .unwrap_or(0);
+            if prev >= entry.event_number {
+                continue;
+            }
+            self.imported_package_events
+                .insert(entry.package_name.clone(), entry.event_number);
+            self.record_package_event(&entry.package_name);
+            accepted = accepted.saturating_add(1);
+        }
+
+        if rescan_required && rescan_event_number > self.imported_rescan_event {
+            self.imported_rescan_event = rescan_event_number;
+            // Collect all interested packages across enabled rules and bump
+            // demand once for each so in-flight claims cannot swallow the rescan.
+            let mut interested_pkgs: BTreeSet<String> = BTreeSet::new();
+            for rule in self.rules.values() {
+                if !rule.enabled || rule.target_device_keys.is_empty() {
+                    continue;
+                }
+                if !self.rule_allowed_by_policy(rule) {
+                    continue;
+                }
+                for pkg in self.rule_interested_packages(rule) {
+                    interested_pkgs.insert(pkg);
+                }
+            }
+            for pkg in interested_pkgs {
+                self.record_package_event(&pkg);
+            }
+            // Even if no interested packages exist yet, persist the imported
+            // rescan watermark so re-importing is idempotent.
+            self.bump_state_generation();
+            accepted = accepted.saturating_add(1);
+        } else if epoch_changed && accepted == 0 {
+            self.bump_state_generation();
+        }
+
+        accepted
     }
 
     pub fn mark_pending(&mut self, id: &str, targets: &[String]) {

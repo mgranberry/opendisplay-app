@@ -23,12 +23,14 @@ object MirrorJobScheduler {
     const val KEY_LAST_BG_RUN_MS = "last_bg_run_ms"
     const val KEY_LAST_BG_STATUS = "last_bg_status"
     const val KEY_LAST_BG_SUMMARY = "last_bg_summary"
+    const val KEY_SCHEDULED_ONE_SHOT_AT_MS = "scheduled_one_shot_at_ms"
 
     // Android enforces a 15-minute minimum for periodic JobScheduler jobs.
     private const val MIN_PERIODIC_MS = 15L * 60L * 1000L
     private const val IMMEDIATE_COOLDOWN_MS = 15_000L
 
     private val rulesLock = Any()
+    private val scheduleLock = Any()
 
     /**
      * Atomically mutates the persisted mirror rules JSON inside a single
@@ -391,25 +393,33 @@ object MirrorJobScheduler {
      * [delayMs] so updates arriving during cooldown are queued and flushed
      * with the latest data right after the minimum refresh window expires.
      *
-     * Never replaces an already-pending sooner wakeup with a later one.
+     * Persists [KEY_SCHEDULED_ONE_SHOT_AT_MS] so an earlier pending OS job is
+     * preserved even across process restarts (`OD-146`).
      */
-    fun scheduleDelayed(context: Context, delayMs: Long): Boolean {
+    fun scheduleDelayed(context: Context, delayMs: Long): Boolean = synchronized(scheduleLock) {
         val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-            ?: return false
+            ?: return@synchronized false
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val latency = delayMs.coerceAtLeast(1_500L)
         val desiredAt = now + latency
         val hasPending = scheduler.allPendingJobs.any { it.id == JOB_IMMEDIATE_ID }
-        if (hasPending && scheduledOneShotAtMs > now && scheduledOneShotAtMs <= desiredAt) {
-            return true
+        val persistedAt = maxOf(
+            scheduledOneShotAtMs,
+            prefs.getLong(KEY_SCHEDULED_ONE_SHOT_AT_MS, 0L),
+        )
+        if (hasPending && persistedAt > now && persistedAt <= desiredAt) {
+            scheduledOneShotAtMs = persistedAt
+            return@synchronized true
         }
         scheduledOneShotAtMs = desiredAt
+        prefs.edit().putLong(KEY_SCHEDULED_ONE_SHOT_AT_MS, desiredAt).commit()
         val component = ComponentName(context, MirrorJobService::class.java)
         val builder = JobInfo.Builder(JOB_IMMEDIATE_ID, component)
             .setMinimumLatency(latency)
             .setOverrideDeadline(latency + 5_000L)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
-        return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
+        scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
     }
 
     fun hasDueNotificationRuleFor(
@@ -463,18 +473,21 @@ object MirrorJobScheduler {
     }
 
     /**
-     * Syncs the periodic background job with whether any enabled mirror rule
-     * exists in SharedPreferences. Safe to call after every rule save.
+     * Syncs the periodic recovery job with Rust's committed wake plan without
+     * replacing an already-scheduled periodic job on every mutation (`OD-146`).
      */
-    fun syncPeriodic(context: Context, intervalSeconds: Int = 900): Boolean {
+    fun syncPeriodic(context: Context, intervalSeconds: Int = 900): Boolean = synchronized(scheduleLock) {
         val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-            ?: return false
+            ?: return@synchronized false
         if (!hasEnabledRules(context)) {
             scheduler.cancel(JOB_PERIODIC_ID)
             MirrorBackgroundService.syncPersistent(context)
-            return false
+            return@synchronized false
         }
         MirrorBackgroundService.syncPersistent(context)
+        if (scheduler.allPendingJobs.any { it.id == JOB_PERIODIC_ID }) {
+            return@synchronized true
+        }
         val periodMs = (intervalSeconds.toLong() * 1000L).coerceAtLeast(MIN_PERIODIC_MS)
         val component = ComponentName(context, MirrorJobService::class.java)
         val builder = JobInfo.Builder(JOB_PERIODIC_ID, component)
@@ -484,7 +497,7 @@ object MirrorJobScheduler {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             builder.setRequiresBatteryNotLow(false)
         }
-        return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
+        scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
     }
 
     /**
@@ -510,18 +523,27 @@ object MirrorJobScheduler {
     }
 
     /**
-     * Computes the earliest upcoming deadline (ms from now) across all enabled
-     * rules for pending cooldowns, failure backoffs, and heartbeats, so
-     * background scheduling stays durable across skips and foreground handoff.
+     * Computes the earliest upcoming deadline (ms from now) from Rust's latest
+     * committed `WakeupPlan` combined with any unimported native demand in
+     * [MirrorDemandInbox] (`OD-146`).
      */
     fun computeEarliestDeadlineMs(context: Context): Long? {
         when (val read = MirrorWakePlanReader.read(context)) {
             is WakePlanReadResult.Valid -> {
                 val plan = read.plan
                 if (!plan.hasEnabledRules) return null
-                val wakeAt = plan.nextGlobalWakeAtMs ?: return null
                 val nowMs = System.currentTimeMillis()
-                return (wakeAt - nowMs).coerceAtLeast(1_500L)
+                val planDelay = plan.nextGlobalWakeAtMs?.let {
+                    (it - nowMs).coerceAtLeast(1_500L)
+                }
+                val inbox = MirrorDemandInbox.readSnapshot(context)
+                val dirtyDelay = MirrorDemandInbox.earliestDirtyDelayMs(inbox, plan, nowMs)
+                    ?.coerceAtLeast(1_500L)
+                return when {
+                    planDelay != null && dirtyDelay != null -> minOf(planDelay, dirtyDelay)
+                    planDelay != null -> planDelay
+                    else -> dirtyDelay
+                }
             }
             is WakePlanReadResult.FailedClosed -> return null
             is WakePlanReadResult.Missing -> Unit
@@ -612,10 +634,14 @@ object MirrorJobScheduler {
      * Cancels any pending one-shot `JOB_IMMEDIATE_ID` job once
      * [MirrorBackgroundService] has already started executing the run.
      */
-    fun cancelImmediate(context: Context) {
+    fun cancelImmediate(context: Context) = synchronized(scheduleLock) {
         scheduledOneShotAtMs = 0L
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_SCHEDULED_ONE_SHOT_AT_MS)
+            .commit()
         val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-            ?: return
+            ?: return@synchronized
         scheduler.cancel(JOB_IMMEDIATE_ID)
     }
 

@@ -7,6 +7,7 @@ import '../ble/universal_ble_adapter.dart';
 import '../mock/studio_mocks.dart';
 import '../shell/studio_capabilities.dart';
 import '../widgets/mirror_rule_sheet.dart';
+import 'foreground_mirror_scheduler.dart';
 import 'mirror_dispatcher.dart';
 import 'mirror_rules.dart';
 import 'notification_mirror_bridge.dart';
@@ -82,6 +83,16 @@ class AndroidMirrorFeature extends ChangeNotifier {
       widgetLayouts = WidgetLayoutStore(mirrorRuleStore: ruleStore)
         ..addListener(_onMirrorChanged);
     }
+
+    _scheduler = ForegroundMirrorScheduler(
+      onRunRequested: () async {
+        final report = await runDueAutoMirrorRules();
+        return report?.nextPendingDelayMs;
+      },
+      isBusy: () => ble.isScanning || ble.isProbing || ble.isUploading,
+      onHideReconcile: () => unawaited(ruleStore.reconcileSchedule()),
+      clock: _clock,
+    );
   }
 
   final StudioCapabilities capabilities;
@@ -121,8 +132,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
   int _mirrorPreviewGeneration = 0;
 
   Map<String, Object?> _bgMirrorStatus = const {};
-  Timer? _mirrorWorkTimer;
-  DateTime? _mirrorWorkCeiling;
+  late final ForegroundMirrorScheduler _scheduler;
   String _lastNotifSnapshotSig = '';
   Map<String, String> _lastNotifSigByPackage = const {};
   bool _autoMirrorBusy = false;
@@ -137,7 +147,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
 
   // Read-only view accessors for screens and tests.
   bool get isDisposed => _disposed;
-  bool get hasActiveTimer => _mirrorWorkTimer?.isActive ?? false;
+  bool get hasActiveTimer => _scheduler.hasActiveTimer;
   bool get layoutRefreshing => _layoutRefreshing;
   Map<String, Uint8List> get layoutItemPreviews =>
       Map.unmodifiable(_layoutItemPreviews);
@@ -283,12 +293,10 @@ class AndroidMirrorFeature extends ChangeNotifier {
   }) {
     if (_disposed) return;
     if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
       _isForeground = false;
-      stopForegroundMirrorTimers();
-    } else if (state == AppLifecycleState.detached) {
-      _isForeground = false;
-      stopForegroundMirrorTimers();
+      _scheduler.onHidden();
     } else if (state == AppLifecycleState.resumed) {
       _isForeground = true;
       unawaited(ruleStore.load().catchError((Object _) {}));
@@ -305,7 +313,9 @@ class AndroidMirrorFeature extends ChangeNotifier {
               activeDestination == StudioDestination.mirror)) {
         unawaited(refreshLayoutPreviews());
       }
-      scheduleMirrorWork(const Duration(seconds: 2));
+      if (enableForegroundScheduler) {
+        _scheduler.onResumed(settleDelay: const Duration(milliseconds: 500));
+      }
     }
   }
 
@@ -318,39 +328,18 @@ class AndroidMirrorFeature extends ChangeNotifier {
     privacyFilter: mocks.privacyFilter,
   );
 
-  /// Single serialized foreground scheduler hook (`OD-146` seam).
+  /// Single serialized foreground scheduler hook (`OD-146`).
   void scheduleMirrorWork(Duration delay) {
     if (_disposed || !enableForegroundScheduler || !_isForeground) return;
-    final now = _clock();
-    var effectiveDelay = delay;
     if (delay <= const Duration(seconds: 3)) {
-      _mirrorWorkCeiling ??= now.add(const Duration(seconds: 3));
-      final remToCeiling = _mirrorWorkCeiling!.difference(now);
-      if (remToCeiling <= Duration.zero) {
-        effectiveDelay = Duration.zero;
-      } else if (remToCeiling < effectiveDelay) {
-        effectiveDelay = remToCeiling;
-      }
+      _scheduler.requestDebounced(delay: delay);
     } else {
-      _mirrorWorkCeiling = null;
+      _scheduler.scheduleHardDeadline(delay);
     }
-    _mirrorWorkTimer?.cancel();
-    _mirrorWorkTimer = Timer(effectiveDelay, () {
-      _mirrorWorkTimer = null;
-      _mirrorWorkCeiling = null;
-      if (_disposed || !_isForeground) return;
-      if (ble.isScanning || ble.isProbing || ble.isUploading) {
-        scheduleMirrorWork(const Duration(seconds: 3));
-        return;
-      }
-      unawaited(runDueAutoMirrorRules());
-    });
   }
 
   void stopForegroundMirrorTimers() {
-    _mirrorWorkTimer?.cancel();
-    _mirrorWorkTimer = null;
-    _mirrorWorkCeiling = null;
+    _scheduler.onHidden();
   }
 
   Future<void> _loadPersistedMirrorPolicy() async {
@@ -503,28 +492,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     }
     _lastNotifSigByPackage = nextSigByPackage;
 
-    if (ruleStore.usesRustEngine) {
-      for (final pkg in changedPackages) {
-        final hasRule = ruleStore.rules.any(
-          (r) =>
-              r.enabled &&
-              ((r.kind == MirrorRuleKind.notification && r.sourceId == pkg) ||
-                  (r.kind == MirrorRuleKind.layout &&
-                      (layouts
-                              ?.boardForId(r.sourceId)
-                              ?.items
-                              .any(
-                                (it) =>
-                                    it.kind == LayoutItemKind.notification &&
-                                    it.sourceId == pkg,
-                              ) ??
-                          false))),
-        );
-        if (hasRule) {
-          unawaited(ruleStore.recordPackageEvent(pkg));
-        }
-      }
-    } else {
+    if (!ruleStore.usesRustEngine) {
       for (final rule in ruleStore.rules) {
         if (!rule.enabled || rule.kind != MirrorRuleKind.notification) continue;
         if (!changedPackages.contains(rule.sourceId)) continue;
@@ -568,14 +536,22 @@ class AndroidMirrorFeature extends ChangeNotifier {
     await runDueAutoMirrorRules(force: true);
   }
 
-  Future<void> runDueAutoMirrorRules({bool force = false}) async {
-    if (_autoMirrorBusy || _disposed) return;
-    if (!force && (!_policyHydrated || !ruleStore.isLoaded)) return;
+  Future<MirrorDispatchReport?> runDueAutoMirrorRules({
+    bool force = false,
+  }) async {
+    if (_autoMirrorBusy || _disposed) return null;
+    if (!force && (!_policyHydrated || !ruleStore.isLoaded)) return null;
     _autoMirrorBusy = true;
     final tempLayouts = widgetLayouts == null
         ? WidgetLayoutStore(mirrorRuleStore: ruleStore)
         : null;
     try {
+      // Atomically import any durable native notification changes before
+      // evaluating due rules (`OD-146`).
+      if (ruleStore.usesRustEngine) {
+        await ruleStore.importNativeDemandInbox();
+        if (_disposed) return null;
+      }
       final dispatcher = MirrorDispatcher(
         ble: ble,
         ruleStore: ruleStore,
@@ -608,16 +584,19 @@ class AndroidMirrorFeature extends ChangeNotifier {
         shouldContinue: () => !_disposed && _isForeground,
       );
       final nextDelay = report.nextPendingDelayMs;
-      if (nextDelay != null && !_disposed) {
-        scheduleMirrorWork(Duration(milliseconds: nextDelay + 250));
+      if (nextDelay != null && !_disposed && enableForegroundScheduler) {
+        _scheduler.scheduleHardDeadline(
+          Duration(milliseconds: nextDelay + 250),
+        );
       } else if (!_disposed &&
+          enableForegroundScheduler &&
           ruleStore.rules.any(
             (r) =>
                 r.enabled &&
                 (r.kind == MirrorRuleKind.widget ||
                     r.kind == MirrorRuleKind.layout),
           )) {
-        scheduleMirrorWork(const Duration(seconds: 60));
+        _scheduler.scheduleHardDeadline(const Duration(seconds: 60));
       }
       if (force && !_disposed) {
         onShowSnack(
@@ -626,6 +605,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
               : 'No matching content to send',
         );
       }
+      return report;
     } finally {
       tempLayouts?.dispose();
       _autoMirrorBusy = false;
@@ -1211,7 +1191,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    stopForegroundMirrorTimers();
+    _scheduler.dispose();
     _notifPreviewGeneration++;
     _layoutCacheGeneration++;
     _mirrorPreviewGeneration++;

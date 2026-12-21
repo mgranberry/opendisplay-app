@@ -122,6 +122,12 @@ interface StudioDeviceStoreBackend {
         )
     }
     fun reconcileMirrorSchedule(stateGeneration: Long?): Boolean = false
+    fun readMirrorDemandInbox(): Map<String, Any?>? = null
+    fun ackMirrorDemandInbox(
+        epoch: String,
+        ackedEntries: Map<String, Long>,
+        ackedRescanEventNumber: Long?,
+    ): Boolean = false
 }
 
 interface StudioNotificationBackend {
@@ -330,6 +336,43 @@ class StudioChannelRegistration(
             "reconcileMirrorSchedule" -> {
                 val gen = (call.argument<Number>("stateGeneration"))?.toLong()
                 result.success(deviceStore.reconcileMirrorSchedule(gen))
+            }
+            "readMirrorDemandInbox" -> {
+                executor.postIo {
+                    try {
+                        val snap = deviceStore.readMirrorDemandInbox()
+                        executor.postMain {
+                            if (isFencedAlive()) result.success(snap)
+                        }
+                    } catch (err: Exception) {
+                        executor.postMain {
+                            if (isFencedAlive()) result.error("inbox_read_failed", err.message, null)
+                        }
+                    }
+                }
+            }
+            "ackMirrorDemandInbox" -> {
+                val epoch = call.argument<String>("epoch") ?: ""
+                @Suppress("UNCHECKED_CAST")
+                val rawEntries = call.argument<Map<String, Any?>>("ackedEntries") ?: emptyMap()
+                val acked = HashMap<String, Long>()
+                for ((k, v) in rawEntries) {
+                    val n = (v as? Number)?.toLong()
+                    if (k.isNotEmpty() && n != null) acked[k] = n
+                }
+                val rescanNo = (call.argument<Number>("ackedRescanEventNumber"))?.toLong()
+                executor.postIo {
+                    try {
+                        val ok = deviceStore.ackMirrorDemandInbox(epoch, acked, rescanNo)
+                        executor.postMain {
+                            if (isFencedAlive()) result.success(ok)
+                        }
+                    } catch (err: Exception) {
+                        executor.postMain {
+                            if (isFencedAlive()) result.error("inbox_ack_failed", err.message, null)
+                        }
+                    }
+                }
             }
             "acquireMulticastLock" -> {
                 val acquired = multicastLock.acquire()
@@ -644,6 +687,20 @@ object StudioPlatformChannels {
                 MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
                 return true
             }
+
+            override fun readMirrorDemandInbox(): Map<String, Any?> =
+                MirrorDemandInbox.readSnapshot(appCtx).toMap()
+
+            override fun ackMirrorDemandInbox(
+                epoch: String,
+                ackedEntries: Map<String, Long>,
+                ackedRescanEventNumber: Long?,
+            ): Boolean = MirrorDemandInbox.acknowledge(
+                appCtx,
+                epoch,
+                ackedEntries,
+                ackedRescanEventNumber,
+            )
         }
 
         val notifications = object : StudioNotificationBackend {
