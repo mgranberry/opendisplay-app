@@ -334,14 +334,20 @@ pub async fn run_thread_server<
         "OD-{:02X}{:02X}{:02X}",
         ble_addr[2], ble_addr[1], ble_addr[0]
     );
-    let mut srp_conf = SrpConf::new();
-    srp_conf.host_name = host_str.as_str();
-    let _ = ot.srp_set_conf(&srp_conf);
     let _ = ot.srp_autostart();
 
     let register_srp = |refresh: bool| -> bool {
         if refresh {
             let _ = ot.srp_remove_all(true);
+        }
+        // `srp_remove_all(true)` calls `otSrpClientClearHostAndServices` and resets
+        // `srp.conf_taken = false`, wiping hostname and auto-host-address config;
+        // always (re-)apply `SrpConf` before adding services so refreshes publish.
+        let mut srp_conf = SrpConf::new();
+        srp_conf.host_name = host_str.as_str();
+        if let Err(err) = ot.srp_set_conf(&srp_conf) {
+            defmt::warn!("thread: srp_set_conf failed: {:?}", err);
+            return false;
         }
         let meta = SrpTxtMetadata {
             mac: mac_str.as_str(),
