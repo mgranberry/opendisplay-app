@@ -11,6 +11,7 @@
 
 pub mod cadence;
 pub mod discovery;
+pub mod discovery_state;
 pub mod framing;
 pub mod mdns;
 pub mod session;
