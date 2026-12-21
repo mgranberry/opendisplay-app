@@ -224,20 +224,37 @@ pub async fn run_thread_server<
     let eui64 = device_ieee_eui64();
 
     let mut rng = ChaCha12Rng::from_seed(rng_seed);
-    let mut settings_buf = [0u8; RAM_SETTINGS_LEN];
-    let mut ram_settings = RamSettings::new_with_signal_change(&mut settings_buf, |change| {
-        let key = match change {
-            RamSettingsChange::Added { key, .. } | RamSettingsChange::Removed { key, .. } => key,
-            RamSettingsChange::Clear => return true,
-        };
-        should_persist_ot_key(key)
-    });
+    struct ThreadSettingsBuffers {
+        settings_buf: [u8; RAM_SETTINGS_LEN],
+        scratch: [u8; RAM_SETTINGS_LEN],
+        last_saved: [u8; RAM_SETTINGS_LEN],
+    }
+    static SETTINGS_BUFS: StaticCell<ThreadSettingsBuffers> = StaticCell::new();
+    let sbufs = {
+        let slot = SETTINGS_BUFS.uninit();
+        // SAFETY: `ThreadSettingsBuffers` contains only `[u8; N]` arrays,
+        // valid for all-zero bit patterns; zeroing in place keeps 1.5 KiB off
+        // `run_thread_server`'s future and stack frame (`OD-156`).
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
+    let mut ram_settings =
+        RamSettings::new_with_signal_change(&mut sbufs.settings_buf, |change| {
+            let key = match change {
+                RamSettingsChange::Added { key, .. } | RamSettingsChange::Removed { key, .. } => {
+                    key
+                }
+                RamSettingsChange::Clear => return true,
+            };
+            should_persist_ot_key(key)
+        });
 
     // Reload persisted SRP ECDSA key & SLAAC IID secret so IPv6 + SRP survive reboots.
-    let mut persist_buf = [0u8; RAM_SETTINGS_LEN];
-    let loaded_len = crate::ota::load_ot_settings(&mut persist_buf).await;
+    let loaded_len = crate::ota::load_ot_settings(&mut sbufs.scratch).await;
     let loaded_keys = if loaded_len > 0 {
-        load_persisted_entries(&mut ram_settings, &persist_buf[..loaded_len])
+        load_persisted_entries(&mut ram_settings, &sbufs.scratch[..loaded_len])
     } else {
         0
     };
@@ -250,13 +267,14 @@ pub async fn run_thread_server<
     // Snapshot the restored baseline *before* handing mutable settings to
     // OpenThread so any key added or removed before the first persistence poll
     // is never mistaken for already-persisted data (`T9`).
-    let mut initial_saved = [0u8; RAM_SETTINGS_LEN];
-    let initial_saved_len = serialize_persisted_entries(&ram_settings, &mut initial_saved);
+    let initial_saved_len = serialize_persisted_entries(&ram_settings, &mut sbufs.last_saved);
 
     let shared_settings = SharedRamSettings::<NoopRawMutex, _>::new(ram_settings);
     let mut settings_ref = &shared_settings;
-    let mut ot_resources = OtResources::new();
-    let mut srp_resources = OtSrpResources::<2, 640>::new();
+    static OT_RESOURCES: StaticCell<OtResources> = StaticCell::new();
+    let ot_resources = OT_RESOURCES.init_with(OtResources::new);
+    static SRP_RESOURCES: StaticCell<OtSrpResources<2, 640>> = StaticCell::new();
+    let srp_resources = SRP_RESOURCES.init_with(OtSrpResources::<2, 640>::new);
     static ENET_STATE: StaticCell<EnetDriverState<ENET_MTU, ENET_RX_BUFS, ENET_TX_BUFS>> =
         StaticCell::new();
     let enet_state = ENET_STATE.init_with(EnetDriverState::new);
@@ -266,8 +284,8 @@ pub async fn run_thread_server<
         &radio_caps,
         &mut rng,
         &mut settings_ref,
-        &mut ot_resources,
-        &mut srp_resources,
+        ot_resources,
+        srp_resources,
     ) {
         Ok(ot) => ot,
         Err(err) => {
@@ -401,8 +419,8 @@ pub async fn run_thread_server<
     let settings_persist_fut = async {
         use od_device_net::thread_config::OtSettingsSaveResult;
         const SETTINGS_RETRY_SECS: u64 = 5;
-        let mut snap = [0u8; RAM_SETTINGS_LEN];
-        let mut last_saved = initial_saved;
+        let snap = &mut sbufs.scratch;
+        let last_saved = &mut sbufs.last_saved;
         let mut last_saved_len: Option<usize> = Some(initial_saved_len);
         let mut warned_unsupported = false;
         let mut retry_pending = false;
@@ -415,7 +433,7 @@ pub async fn run_thread_server<
             // Always persist (including n == 0) so deleting the final tracked
             // OpenThread key writes an explicit empty record (`T9`), while
             // skipping redundant clean-boot rewrites of identical contents.
-            let n = shared_settings.with(|s| serialize_persisted_entries(s, &mut snap));
+            let n = shared_settings.with(|s| serialize_persisted_entries(s, snap));
             if !retry_pending && last_saved_len == Some(n) && snap[..n] == last_saved[..n] {
                 continue;
             }
@@ -650,7 +668,8 @@ pub async fn run_thread_server<
         let mut udp_owner: PeerOwnership<IpEndpoint> = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
         let mut udp_gen: Option<u32> = None;
         let mut udp_deadline: Option<Instant> = None;
-        let mut udp_cfg_writer = ConfigWriteReassembler::new();
+        static UDP_CFG_WRITER: StaticCell<ConfigWriteReassembler> = StaticCell::new();
+        let udp_cfg_writer = UDP_CFG_WRITER.init_with(ConfigWriteReassembler::new);
         let mut udp_ota_rx = OtaReceiver::default();
 
         loop {
@@ -809,7 +828,7 @@ pub async fn run_thread_server<
                         sink,
                         control,
                         ota_sink,
-                        &mut udp_cfg_writer,
+                        udp_cfg_writer,
                         &mut udp_ota_rx,
                         &mut cadence,
                         &mut bufs.chunk_buf,

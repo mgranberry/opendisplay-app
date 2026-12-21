@@ -72,7 +72,7 @@ struct NrfConfigPersistence<'d> {
     flash: Option<NrfFlashRegion<'d>>,
     ota_flash: Option<&'d SharedFlash>,
     store: PersistentConfigStore,
-    config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
+    config_buf: &'static mut [u8; MAX_PERSISTED_CONFIG_LEN],
     config_len: usize,
     reboot_flag: bool,
     has_wake_source: bool,
@@ -82,12 +82,22 @@ struct NrfConfigPersistence<'d> {
 
 impl<'d> NrfConfigPersistence<'d> {
     async fn boot(mut flash: Option<NrfFlashRegion<'d>>, default_blob: &[u8]) -> Self {
+        static PERSISTENCE_CONFIG_BUF: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> =
+            StaticCell::new();
+        let config_buf = {
+            let slot = PERSISTENCE_CONFIG_BUF.uninit();
+            // SAFETY: `[u8; N]` is valid for all-zero bit patterns; zeroing in place keeps
+            // the 4 KiB config buffer off `embassy_main_task` and `app::run` stacks (`OD-156`).
+            unsafe {
+                slot.as_mut_ptr().write_bytes(0, 1);
+                slot.assume_init_mut()
+            }
+        };
         let mut store = PersistentConfigStore::new();
-        let mut config_buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
         let mut config_loaded = false;
         let config_len = match flash.as_mut() {
             Some(region) => match store
-                .boot_and_load_async(region, default_blob, &mut config_buf)
+                .boot_and_load_async(region, default_blob, config_buf)
                 .await
             {
                 Ok(outcome) => {
@@ -657,9 +667,7 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
 
 pub struct BootConfig<'d> {
     #[cfg(feature = "ble")]
-    default_buf: [u8; 2048],
-    #[cfg(feature = "ble")]
-    default_len: usize,
+    default_blob: &'static [u8],
     persistence: NrfConfigPersistence<'d>,
 }
 
@@ -678,20 +686,28 @@ impl BootConfig<'_> {
 }
 
 pub async fn boot_config_async<'d>(flash: Option<NrfFlashRegion<'d>>) -> BootConfig<'d> {
-    let mut default_buf = [0u8; 2048];
-    let default_len = match build_en04_config(&mut default_buf) {
+    static DEFAULT_CONFIG: StaticCell<[u8; 2048]> = StaticCell::new();
+    let default_storage = {
+        let slot = DEFAULT_CONFIG.uninit();
+        // SAFETY: `[u8; 2048]` is valid for all-zero bit patterns; zeroing in place keeps
+        // the 2 KiB default config buffer off `embassy_main_task` stack (`OD-156`).
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
+    let default_len = match build_en04_config(default_storage) {
         Ok(len) => len,
         Err(_) => {
             defmt::warn!("default EN04 config encode error");
             0
         }
     };
-    let persistence = NrfConfigPersistence::boot(flash, &default_buf[..default_len]).await;
+    let default_blob: &'static [u8] = &default_storage[..default_len];
+    let persistence = NrfConfigPersistence::boot(flash, default_blob).await;
     BootConfig {
         #[cfg(feature = "ble")]
-        default_buf,
-        #[cfg(feature = "ble")]
-        default_len,
+        default_blob,
         persistence,
     }
 }
@@ -883,18 +899,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     BUSY: InputPin<Error = P> + Wait,
     PWR: od_device::flex_epd::PanelPowerGate,
 {
-    static DEFAULT_CONFIG: StaticCell<[u8; 2048]> = StaticCell::new();
-    let default_storage = {
-        let slot = DEFAULT_CONFIG.uninit();
-        // SAFETY: `[u8; 2048]` is valid for all-zero bit patterns; writing in place avoids
-        // a 2 KiB stack temporary inside `app::run::poll`.
-        unsafe {
-            slot.as_mut_ptr().write_bytes(0, 1);
-            slot.assume_init_mut()
-        }
-    };
-    default_storage[..boot.default_len].copy_from_slice(&boot.default_buf[..boot.default_len]);
-    let default_blob = &default_storage[..boot.default_len];
+    let default_blob = boot.default_blob;
 
     let ble_addr = od_nrf::ble::ficr_static_random_address();
     crate::usb_println!(
