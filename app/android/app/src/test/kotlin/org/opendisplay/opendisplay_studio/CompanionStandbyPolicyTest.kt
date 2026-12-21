@@ -1,0 +1,104 @@
+package org.opendisplay.opendisplay_studio
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class CompanionStandbyPolicyTest {
+    @Before
+    fun setUp() {
+        CompanionPresenceTracker.clearForTests()
+    }
+
+    @Test
+    fun normalizeMac_acceptsRawAndBlePrefixed_andRejectsLanOrInvalid() {
+        assertEquals(
+            "AA:BB:CC:DD:EE:01",
+            CompanionStandbyPolicy.normalizeMac("aa:bb:cc:dd:ee:01"),
+        )
+        assertEquals(
+            "AA:BB:CC:DD:EE:02",
+            CompanionStandbyPolicy.normalizeMac("ble:aa:bb:cc:dd:ee:02"),
+        )
+        assertNull(CompanionStandbyPolicy.normalizeMac("lan:192.168.88.10:2446"))
+        assertNull(CompanionStandbyPolicy.normalizeMac("sim:demo"))
+        assertNull(CompanionStandbyPolicy.normalizeMac("not-a-mac"))
+        assertNull(CompanionStandbyPolicy.normalizeMac(null))
+    }
+
+    @Test
+    fun requiresPersistentStandby_dropsNotificationOnlyWhenAllEnabledTargetsAreCdmAssociated() {
+        val assoc = setOf("AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02")
+
+        // No enabled targets -> no standby needed.
+        assertFalse(
+            CompanionStandbyPolicy.requiresPersistentStandbyNotification(emptyList(), assoc),
+        )
+
+        // All enabled targets are CDM-associated BLE tags -> standby notification can drop!
+        assertFalse(
+            CompanionStandbyPolicy.requiresPersistentStandbyNotification(
+                listOf("ble:aa:bb:cc:dd:ee:01", "AA:BB:CC:DD:EE:02"),
+                assoc,
+            ),
+        )
+
+        // One unassociated BLE target -> must keep persistent standby FGS fallback.
+        assertTrue(
+            CompanionStandbyPolicy.requiresPersistentStandbyNotification(
+                listOf("ble:AA:BB:CC:DD:EE:01", "ble:AA:BB:CC:DD:EE:99"),
+                assoc,
+            ),
+        )
+
+        // Any LAN target -> must keep persistent standby FGS fallback.
+        assertTrue(
+            CompanionStandbyPolicy.requiresPersistentStandbyNotification(
+                listOf("ble:AA:BB:CC:DD:EE:01", "lan:192.168.88.50:2446"),
+                assoc,
+            ),
+        )
+    }
+
+    @Test
+    fun presenceTracker_tracksAppearedAndDisappearedNormalizedMacs() {
+        assertEquals("AA:BB:CC:DD:EE:01", CompanionPresenceTracker.onAppeared("aa:bb:cc:dd:ee:01", 1000L))
+        assertTrue(CompanionPresenceTracker.isPresent("ble:AA:BB:CC:DD:EE:01"))
+        assertEquals(listOf("AA:BB:CC:DD:EE:01"), CompanionPresenceTracker.presentAddresses())
+
+        assertEquals("AA:BB:CC:DD:EE:01", CompanionPresenceTracker.onDisappeared("ble:aa:bb:cc:dd:ee:01"))
+        assertFalse(CompanionPresenceTracker.isPresent("AA:BB:CC:DD:EE:01"))
+        assertEquals(emptyList<String>(), CompanionPresenceTracker.presentAddresses())
+    }
+
+    @Test
+    fun wakePlanReader_parsesEnabledTargetKeys() {
+        val json = """
+            {
+              "schemaVersion": 1,
+              "stateGeneration": 7,
+              "wakePlan": {
+                "schemaVersion": 1,
+                "stateGeneration": 7,
+                "hasEnabledRules": true,
+                "notificationsEnabled": true,
+                "widgetsEnabled": false,
+                "nextGlobalWakeAtMs": 5000,
+                "packageEligibilityAtMs": {"com.example.app": 0},
+                "enabledTargetKeys": ["ble:AA:BB:CC:DD:EE:01", "lan:192.168.88.50:2446"]
+              },
+              "state": {}
+            }
+        """.trimIndent()
+        val result = MirrorWakePlanReader.parseHeaderFromString(json)
+        assertTrue(result is WakePlanReadResult.Valid)
+        val plan = (result as WakePlanReadResult.Valid).plan
+        assertEquals(
+            listOf("ble:AA:BB:CC:DD:EE:01", "lan:192.168.88.50:2446"),
+            plan.enabledTargetKeys,
+        )
+    }
+}

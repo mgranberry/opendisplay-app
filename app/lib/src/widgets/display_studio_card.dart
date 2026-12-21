@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import '../android/companion_device_bridge.dart';
 import '../rust/ble.dart' as frb_ble;
 import '../theme/studio_theme.dart';
 import 'physical_epaper_preview.dart';
@@ -106,10 +107,59 @@ class DisplayStudioCard extends StatefulWidget {
 
 class _DisplayStudioCardState extends State<DisplayStudioCard> {
   bool _controlsExpanded = false;
+  bool _cdmSupported = false;
+  bool _cdmAssociated = false;
+  bool _cdmPresent = false;
+  bool _cdmBusy = false;
+
+  String get _normalizedBleMac => widget.tag.deviceKey
+      .replaceFirst(RegExp(r'^ble:', caseSensitive: false), '')
+      .toUpperCase();
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshCompanionState();
+  }
+
+  Future<void> _refreshCompanionState() async {
+    if (widget.isLan) return;
+    final supported = await CompanionDeviceBridge.isSupported();
+    if (!mounted || !supported) return;
+    final assoc = await CompanionDeviceBridge.getAssociations();
+    final present = await CompanionDeviceBridge.getPresentDevices();
+    if (!mounted) return;
+    final mac = _normalizedBleMac;
+    setState(() {
+      _cdmSupported = true;
+      _cdmAssociated = assoc.contains(mac);
+      _cdmPresent = present.contains(mac);
+    });
+  }
+
+  Future<void> _toggleCompanionAssociation() async {
+    if (_cdmBusy || !_cdmSupported || widget.isLan) return;
+    setState(() => _cdmBusy = true);
+    try {
+      final mac = _normalizedBleMac;
+      if (_cdmAssociated) {
+        await CompanionDeviceBridge.disassociate(mac);
+      } else {
+        await CompanionDeviceBridge.associate(address: mac);
+      }
+      await _refreshCompanionState();
+    } finally {
+      if (mounted) setState(() => _cdmBusy = false);
+    }
+  }
 
   @override
   void didUpdateWidget(covariant DisplayStudioCard oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.tag.deviceKey != widget.tag.deviceKey ||
+        oldWidget.isLan != widget.isLan) {
+      _refreshCompanionState();
+    }
     if (widget.isUploadingThis && _controlsExpanded) {
       _controlsExpanded = false;
     }
@@ -454,6 +504,45 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                           fontSize: 10,
                           fontWeight: FontWeight.w700,
                           color: StudioColors.charcoal,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ] else if (_cdmSupported) ...[
+                    InkWell(
+                      onTap: _cdmBusy ? null : _toggleCompanionAssociation,
+                      borderRadius: BorderRadius.circular(StudioRadii.pill),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _cdmAssociated
+                              ? StudioColors.sageSuccess.withValues(alpha: 0.14)
+                              : StudioColors.pillSurface,
+                          borderRadius: BorderRadius.circular(StudioRadii.pill),
+                          border: Border.all(
+                            color: _cdmAssociated
+                                ? StudioColors.sageSuccess.withValues(
+                                    alpha: 0.45,
+                                  )
+                                : StudioColors.hairline,
+                          ),
+                        ),
+                        child: Text(
+                          _cdmBusy
+                              ? '...'
+                              : _cdmAssociated
+                              ? (_cdmPresent ? 'CDM · Ready' : 'CDM Paired')
+                              : 'Pair BG',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: _cdmAssociated
+                                ? StudioColors.sageSuccess
+                                : StudioColors.mutedInk,
+                          ),
                         ),
                       ),
                     ),

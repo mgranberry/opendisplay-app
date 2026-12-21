@@ -53,6 +53,7 @@ class MainActivity : FlutterActivity() {
     private var intakeEventChannel: EventChannel? = null
     private var quickSendMethodChannel: MethodChannel? = null
     private var quickSendEventChannel: EventChannel? = null
+    private var companionMethodChannel: MethodChannel? = null
     private var notificationEventChannel: EventChannel? = null
     private var widgetListening = false
 
@@ -172,6 +173,8 @@ class MainActivity : FlutterActivity() {
         intakeEventChannel = null
         quickSendMethodChannel?.setMethodCallHandler(null)
         quickSendMethodChannel = null
+        companionMethodChannel?.setMethodCallHandler(null)
+        companionMethodChannel = null
         quickSendEventChannel?.setStreamHandler(null)
         quickSendEventChannel = null
         notificationEventChannel?.setStreamHandler(null)
@@ -267,6 +270,41 @@ class MainActivity : FlutterActivity() {
                 launchWidgetPickOrBind(providerStr, result)
             },
         )
+
+        companionMethodChannel = MethodChannel(
+            messenger,
+            "org.opendisplay.studio/companion_device",
+        ).also { ch ->
+            ch.setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    "isSupported" -> result.success(CompanionDeviceBridge.isSupported(applicationContext))
+                    "getAssociations" -> result.success(
+                        CompanionDeviceBridge.getAssociatedAddresses(applicationContext).sorted(),
+                    )
+                    "getPresentDevices" -> result.success(CompanionPresenceTracker.presentAddresses())
+                    "associate" -> {
+                        val address = call.argument<String>("address")
+                        CompanionDeviceBridge.associate(this, address) { payload ->
+                            mainHandler.post {
+                                if (!isDestroyed && !isFinishing) {
+                                    result.success(payload)
+                                }
+                            }
+                        }
+                    }
+                    "disassociate" -> {
+                        val address = call.argument<String>("address")
+                        if (address.isNullOrBlank()) {
+                            result.success(false)
+                        } else {
+                            result.success(CompanionDeviceBridge.disassociate(applicationContext, address))
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        CompanionDeviceBridge.startObservingAllAssociated(applicationContext)
 
         quickSendEventChannel = EventChannel(messenger, QUICK_SEND_EVENT_CHANNEL).also { ch ->
             ch.setStreamHandler(object : EventChannel.StreamHandler {
@@ -480,6 +518,9 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (CompanionDeviceBridge.handleActivityResult(this, requestCode, resultCode, data)) {
+            return
+        }
         if (requestCode == REQ_PICK_WIDGET ||
             requestCode == REQ_BIND_WIDGET ||
             requestCode == REQ_CONFIGURE_WIDGET

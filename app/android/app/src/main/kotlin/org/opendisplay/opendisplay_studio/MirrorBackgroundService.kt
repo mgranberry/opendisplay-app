@@ -86,15 +86,39 @@ class MirrorBackgroundService : Service() {
         }
 
         /**
-         * Ensures the persistent standby foreground service is running iff at
-         * least one auto-mirror rule is enabled (and Bluetooth connect
-         * permission is granted for `connectedDevice` FGS).
+         * Returns `true` when persistent `connectedDevice` FGS standby is
+         * required: at least one rule is enabled, `BLUETOOTH_CONNECT` is
+         * granted, and at least one enabled target is NOT covered by Android's
+         * `CompanionDeviceManager` (`OD-142` — e.g. LAN tags or unassociated
+         * BLE tags).
          */
-        fun syncPersistent(context: Context): Boolean {
+        internal fun needsPersistentStandby(context: Context): Boolean {
             val appCtx = context.applicationContext
             if (!MirrorJobScheduler.hasEnabledRules(appCtx) ||
                 !hasBluetoothConnectPermission(appCtx)
             ) {
+                return false
+            }
+            val wake = MirrorWakePlanReader.read(appCtx)
+            if (wake is WakePlanReadResult.Valid && wake.plan.enabledTargetKeys.isNotEmpty()) {
+                val associated = CompanionDeviceBridge.getAssociatedAddresses(appCtx)
+                return CompanionStandbyPolicy.requiresPersistentStandbyNotification(
+                    wake.plan.enabledTargetKeys,
+                    associated,
+                )
+            }
+            return true
+        }
+
+        /**
+         * Ensures the persistent standby foreground service is running iff
+         * [needsPersistentStandby] is `true`, while ensuring CDM presence
+         * observation stays active for all associated BLE tags (`OD-142`).
+         */
+        fun syncPersistent(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            CompanionDeviceBridge.startObservingAllAssociated(appCtx)
+            if (!needsPersistentStandby(appCtx)) {
                 if (isPersistentAlive) {
                     try {
                         appCtx.stopService(Intent(appCtx, MirrorBackgroundService::class.java))
@@ -511,7 +535,7 @@ class MirrorBackgroundService : Service() {
             MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
         }
 
-        if (!persistentMode || !MirrorJobScheduler.hasEnabledRules(applicationContext)) {
+        if (!persistentMode || !needsPersistentStandby(applicationContext)) {
             stopServiceCompletely()
             return
         }

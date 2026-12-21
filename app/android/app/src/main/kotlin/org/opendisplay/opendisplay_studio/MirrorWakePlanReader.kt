@@ -24,6 +24,7 @@ data class MirrorWakePlan(
     val widgetsEnabled: Boolean,
     val nextGlobalWakeAtMs: Long?,
     val packageEligibilityAtMs: Map<String, Long>,
+    val enabledTargetKeys: List<String> = emptyList(),
 )
 
 sealed class WakePlanReadResult {
@@ -160,6 +161,7 @@ object MirrorWakePlanReader {
         var widgetsEnabled = false
         var nextGlobalWakeAtMs: Long? = null
         val pkgElig = LinkedHashMap<String, Long>()
+        val enabledTargets = ArrayList<String>()
 
         if (!scanner.peekIs('}')) {
             while (true) {
@@ -185,6 +187,17 @@ object MirrorWakePlanReader {
                         }
                         scanner.expectChar('}')
                     }
+                    "enabledTargetKeys" -> {
+                        scanner.expectChar('[')
+                        if (!scanner.peekIs(']')) {
+                            while (true) {
+                                enabledTargets.add(scanner.readString())
+                                if (scanner.tryConsume(',')) continue
+                                break
+                            }
+                        }
+                        scanner.expectChar(']')
+                    }
                     else -> scanner.skipValue()
                 }
                 if (scanner.tryConsume(',')) continue
@@ -200,6 +213,7 @@ object MirrorWakePlanReader {
             widgetsEnabled = widgetsEnabled,
             nextGlobalWakeAtMs = nextGlobalWakeAtMs,
             packageEligibilityAtMs = pkgElig,
+            enabledTargetKeys = enabledTargets,
         )
     }
 

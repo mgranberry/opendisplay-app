@@ -1,0 +1,59 @@
+package org.opendisplay.opendisplay_studio
+
+import android.companion.AssociationInfo
+import android.companion.CompanionDeviceService
+import android.os.Build
+import androidx.annotation.RequiresApi
+
+/**
+ * Android `CompanionDeviceService` (`OD-142`) that receives OS-managed BLE
+ * presence callbacks for CDM-associated OpenDisplay tags without app-side
+ * BLE scanning or a permanent standby notification.
+ *
+ * When a previously out-of-range tag returns to BLE range, records durable
+ * rescan demand (`OD-146`) and triggers an immediate catch-up flush via
+ * [MirrorBackgroundService] (exercising CDM's background-start exemption).
+ */
+@RequiresApi(Build.VERSION_CODES.S)
+class OpenDisplayCompanionService : CompanionDeviceService() {
+
+    override fun onDeviceAppeared(associationInfo: AssociationInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            handleAppeared(associationInfo.deviceMacAddress?.toString())
+        }
+    }
+
+    @Deprecated("Deprecated in Android API 33")
+    override fun onDeviceAppeared(address: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            handleAppeared(address)
+        }
+    }
+
+    override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            CompanionPresenceTracker.onDisappeared(associationInfo.deviceMacAddress?.toString())
+        }
+    }
+
+    @Deprecated("Deprecated in Android API 33")
+    override fun onDeviceDisappeared(address: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            CompanionPresenceTracker.onDisappeared(address)
+        }
+    }
+
+    private fun handleAppeared(rawAddress: String?) {
+        val mac = CompanionPresenceTracker.onAppeared(rawAddress) ?: return
+        val appCtx = applicationContext
+        if (!MirrorJobScheduler.hasEnabledRules(appCtx)) {
+            return
+        }
+        // Record durable rescan demand so queued/stale mirror updates for the
+        // returning tag flush immediately without waiting for periodic backoff.
+        MirrorDemandInbox.recordRescan(appCtx)
+        if (!MirrorBackgroundService.triggerImmediate(appCtx)) {
+            MirrorJobScheduler.scheduleImmediate(appCtx, force = true)
+        }
+    }
+}

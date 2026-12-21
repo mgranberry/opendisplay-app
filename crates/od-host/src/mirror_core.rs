@@ -400,6 +400,10 @@ pub struct WakeupPlan {
     /// eligible for admission (`0` or `<= now_ms` means admit immediately!).
     #[serde(default)]
     pub package_eligibility_at_ms: BTreeMap<String, i64>,
+    /// Deduplicated, sorted target device keys referenced by currently enabled,
+    /// policy-allowed rules (`OD-142` CDM standby-notification evaluation).
+    #[serde(default)]
+    pub enabled_target_keys: Vec<String>,
 }
 
 /// Authoritative mirror state persisted alongside its projected [`WakeupPlan`].
@@ -624,6 +628,7 @@ impl MirrorState {
         let mut has_enabled_rules = false;
         let mut next_global: Option<i64> = None;
         let mut pkg_elig: BTreeMap<String, i64> = BTreeMap::new();
+        let mut enabled_targets: BTreeSet<String> = BTreeSet::new();
 
         for rule in self.rules.values() {
             if !rule.enabled || rule.target_device_keys.is_empty() {
@@ -639,6 +644,7 @@ impl MirrorState {
 
             let pkgs = self.rule_interested_packages(rule);
             for target in &rule.target_device_keys {
+                enabled_targets.insert(target.clone());
                 if !pkgs.is_empty() {
                     let elig = rule.admission_eligible_at_ms(target);
                     for pkg in &pkgs {
@@ -669,6 +675,7 @@ impl MirrorState {
             widgets_enabled: !self.policy.fail_closed && self.policy.widgets_enabled,
             next_global_wake_at_ms: next_global,
             package_eligibility_at_ms: pkg_elig,
+            enabled_target_keys: enabled_targets.into_iter().collect(),
         }
     }
 
