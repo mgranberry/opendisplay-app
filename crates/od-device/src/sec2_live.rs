@@ -127,16 +127,18 @@ impl Sec2LogicalReply {
             let start = idx * chunk_max;
             let end = (start + chunk_max).min(body.len());
             let slice = &body[start..end];
+            let is_last = idx + 1 == total_frags;
             frag_buf[0] = 0x00;
             frag_buf[1] = self.cmd_lo;
             frag_buf[2] = self.sub_op;
-            let mut flags = (idx as u8) & 0x3F;
-            if idx + 1 < total_frags {
-                flags |= 0x80; // MORE
-            }
-            frag_buf[3] = flags;
-            frag_buf[4..4 + slice.len()].copy_from_slice(slice);
-            send(&frag_buf[..4 + slice.len()]).await?;
+            frag_buf[3] = (idx as u8)
+                | if is_last {
+                    wire::OD_SEC2_FRAG_LAST as u8
+                } else {
+                    0
+                };
+            frag_buf[SEC2_FRAG_HDR_LEN..SEC2_FRAG_HDR_LEN + slice.len()].copy_from_slice(slice);
+            send(&frag_buf[..SEC2_FRAG_HDR_LEN + slice.len()]).await?;
         }
         Ok(())
     }

@@ -33,6 +33,7 @@ struct FakePersistentControl {
     stored: Vec<u8>,
     rng: DeterministicRng,
     fail_commit: bool,
+    claim_mode: bool,
 }
 
 impl DeviceControl for FakePersistentControl {
@@ -56,6 +57,9 @@ impl DeviceControl for FakePersistentControl {
     }
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         self.rng.fill_random(dest).is_ok()
+    }
+    fn sec2_claim_mode(&self) -> bool {
+        self.claim_mode
     }
     fn reboot(&mut self) -> ! {
         panic!("unexpected reboot")
@@ -83,17 +87,21 @@ fn send_live(
     let mut reply_body = Vec::new();
     for f in &frags {
         let mut out_frags: Vec<Vec<u8>> = Vec::new();
-        last_outcome = futures::executor::block_on(sess.handle_fragment(
-            f,
-            frag_max,
-            false,
-            control,
-            scratch,
-            |rf| -> Result<(), ()> {
-                out_frags.push(rf.to_vec());
-                Ok(())
-            },
-        ));
+        last_outcome = futures::executor::block_on(
+            od_device::security_transport::dispatch_sec2_transport_frame(
+                sess,
+                f,
+                frag_max,
+                false,
+                control,
+                scratch,
+                async |rf| -> Result<(), ()> {
+                    out_frags.push(rf.to_vec());
+                    Ok(())
+                },
+            ),
+        )
+        .unwrap();
         for rf in &out_frags {
             assert!(
                 rf.len() <= frag_max,
@@ -101,8 +109,11 @@ fn send_live(
                 rf.len(),
                 frag_max
             );
-            if let Ok(Some(msg)) = reply_reasm.push(rf) {
-                reply_body = msg.body.to_vec();
+            // Skip 3-byte NACKs when reassembling SEC2 reply fragments.
+            if rf.first() == Some(&0x00) {
+                if let Ok(Some(msg)) = reply_reasm.push(rf) {
+                    reply_body = msg.body.to_vec();
+                }
             }
         }
     }
@@ -128,6 +139,7 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
         stored: Vec::new(),
         rng: DeterministicRng(0x23),
         fail_commit: true,
+        claim_mode: true,
     };
     let mut scratch = [0xA5u8; 512];
     let mut dev = LiveSec2Session::new(uid, dflags, timeout_s, None, frag_max);
