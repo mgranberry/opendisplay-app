@@ -362,6 +362,13 @@ class MirrorDispatcher {
               contentKey: contentKey,
               usedFullRefresh: effectiveRefreshMode == 'full',
             );
+          } else if (report == null &&
+              (ble.lastError == null ||
+                  ble.lastError!.contains('already in progress'))) {
+            // Another engine (e.g. background mirror) is already uploading to
+            // this tag right now — skip without recording failure backoff.
+            skipped++;
+            break;
           } else {
             failed++;
             await ruleStore.recordFailed(

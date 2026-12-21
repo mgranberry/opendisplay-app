@@ -1331,9 +1331,12 @@ class BleBridgeController extends ChangeNotifier {
       );
       return report;
     } catch (err) {
-      debugPrint('BLE sendTestPattern error (${tag.deviceKey}): $err');
-      if (!_disposed) {
-        _lastError = err.toString();
+      final msg = err.toString();
+      debugPrint('BLE sendTestPattern error (${tag.deviceKey}): $msg');
+      final isBenignContention =
+          trigger != 'foreground' && msg.contains('already in progress');
+      if (!_disposed && !isBenignContention) {
+        _lastError = msg;
       }
       return null;
     } finally {
