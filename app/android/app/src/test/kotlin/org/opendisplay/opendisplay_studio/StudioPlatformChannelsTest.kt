@@ -658,4 +658,77 @@ class StudioPlatformChannelsTest {
 
         reg.close()
     }
+
+    @Test
+    fun od148CommitDevicesSerializesTwoEnginesRejectsStaleRevisionAndBlocksLegacySaveAfterV2() {
+        val sharedStore = FakeDeviceStore().apply {
+            devicesJson = """{"schemaVersion":2,"revision":8,"nextMembershipGeneration":3,"targets":[]}"""
+        }
+        val executor = ManualExecutor()
+        val activityMessenger = FakeMessenger()
+        val headlessMessenger = FakeMessenger()
+
+        val activityReg = StudioChannelRegistration(
+            registrar = activityMessenger,
+            capabilities = StudioChannelCapabilities.ACTIVITY,
+            executor = executor,
+            deviceStore = sharedStore,
+            notifications = FakeNotifications(),
+            widgets = FakeWidgets(),
+            multicastLock = FakeMulticastLock(),
+            ownWidgetHostLifecycle = false,
+        )
+        val headlessReg = StudioChannelRegistration(
+            registrar = headlessMessenger,
+            capabilities = StudioChannelCapabilities.HEADLESS,
+            executor = executor,
+            deviceStore = sharedStore,
+            notifications = FakeNotifications(),
+            widgets = FakeWidgets(),
+            multicastLock = FakeMulticastLock(),
+            ownWidgetHostLifecycle = false,
+        )
+
+        val v9Json = """{"schemaVersion":2,"revision":9,"nextMembershipGeneration":3,"targets":[{"targetId":"A","ignored":true}]}"""
+        val staleHeadlessJson = """{"schemaVersion":2,"revision":9,"nextMembershipGeneration":3,"targets":[{"targetId":"A","ignored":false}]}"""
+
+        val actRes = activityMessenger.invoke(
+            StudioChannelNames.DEVICE_STORE,
+            "commitDevices",
+            mapOf("expectedRevision" to 8, "nextRevision" to 9, "json" to v9Json),
+        )
+        val bgRes = headlessMessenger.invoke(
+            StudioChannelNames.DEVICE_STORE,
+            "commitDevices",
+            mapOf("expectedRevision" to 8, "nextRevision" to 9, "json" to staleHeadlessJson),
+        )
+        executor.drainAll()
+
+        assertEquals(1, actRes.successCount)
+        @Suppress("UNCHECKED_CAST")
+        val actMap = actRes.lastSuccess as Map<String, Any?>
+        assertEquals(true, actMap["committed"])
+        assertEquals(v9Json, sharedStore.devicesJson)
+
+        assertEquals(1, bgRes.successCount)
+        @Suppress("UNCHECKED_CAST")
+        val bgMap = bgRes.lastSuccess as Map<String, Any?>
+        assertEquals(false, bgMap["committed"])
+        assertEquals(true, bgMap["conflict"])
+        assertEquals(v9Json, bgMap["currentJson"])
+
+        // Legacy whole-list v1 save must be rejected once v2 is stored.
+        val legacyRes = headlessMessenger.invoke(
+            StudioChannelNames.DEVICE_STORE,
+            "save",
+            mapOf("json" to """{"claimed":["A"],"ignored":[],"devices":[]}"""),
+        )
+        assertEquals(0, legacyRes.successCount)
+        assertEquals(1, legacyRes.errorCount)
+        assertEquals("stale_schema", legacyRes.lastErrorCode)
+        assertEquals(v9Json, sharedStore.devicesJson)
+
+        activityReg.close()
+        headlessReg.close()
+    }
 }

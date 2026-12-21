@@ -33,7 +33,10 @@ Future<void> runBackgroundMirror() async {
     final layoutStore = WidgetLayoutStore(mirrorRuleStore: ruleStore);
     final notifDriver = MethodChannelNotificationMirrorDriver();
     final widgetDriver = MethodChannelWidgetMirrorDriver();
-    final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
+    final ble = BleBridgeController(
+      driver: UniversalBlePlatformDriver(),
+      readOnlyMembership: true,
+    );
 
     try {
       await ruleStore.load();

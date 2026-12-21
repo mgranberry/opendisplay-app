@@ -528,6 +528,120 @@ void main() {
   );
 
   test(
+    'OD-148 two BleBridgeControllers sharing a restartable store preserve forget/rename/offline selection without reviving stale tags',
+    () async {
+      final sharedStore = MemoryRememberedDeviceStore();
+      final d1 = _FakeBlePlatformDriver();
+      final d2 = _FakeBlePlatformDriver();
+      final studio = BleBridgeController(
+        driver: d1,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath!),
+        store: sharedStore,
+      );
+      final headless = BleBridgeController(
+        driver: d2,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath),
+        store: sharedStore,
+        readOnlyMembership: true,
+      );
+
+      await studio.startScan();
+      d1.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:41',
+          localName: 'Desk-Tag',
+          serviceUuids16: [0x2446],
+          rssi: -50,
+        ),
+      );
+      d1.emitAdv(
+        const BlePlatformAdv(
+          deviceKey: 'AA:BB:CC:DD:EE:42',
+          localName: 'Shelf-Tag',
+          serviceUuids16: [0x2446],
+          rssi: -55,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      await studio.stopScan();
+
+      // Claim both via publish-after-commit async API.
+      expect((await studio.claimTagAsync('AA:BB:CC:DD:EE:41')).committed, isTrue);
+      expect((await studio.claimTagAsync('AA:BB:CC:DD:EE:42')).committed, isTrue);
+      expect(
+        (await studio.renameTag('AA:BB:CC:DD:EE:42', 'Bookshelf')).committed,
+        isTrue,
+      );
+
+      // Headless loads at the same committed revision.
+      await headless.loadRememberedDevices();
+      final gen41 = headless.registry.membershipGenerationFor('AA:BB:CC:DD:EE:41');
+      expect(gen41, greaterThan(0));
+
+      // Studio forgets Tag 41 while headless holds the old generation.
+      expect((await studio.forgetTag('AA:BB:CC:DD:EE:41')).committed, isTrue);
+
+      // Headless cannot revive Tag 41 via stale probe metadata or membership mutation.
+      final staleProbe = await headless.registry.execute(
+        ApplyProbeMetadataCommand(
+          deviceKey: 'AA:BB:CC:DD:EE:41',
+          expectedMembershipGeneration: gen41,
+          config: frb_ble.BleProbedTagConfig(
+            deviceKey: 'AA:BB:CC:DD:EE:41',
+            configReadOk: true,
+            panelWidth: 800,
+            panelHeight: 480,
+            colorSchemeWire: 0,
+            hasCalibration: false,
+            driveModes: const [],
+            activeWidthMm: 0,
+            activeHeightMm: 0,
+            screenDiagonalTenthsInch: 0,
+            displayCount: 0,
+          ),
+        ),
+      );
+      expect(staleProbe.committed, isFalse);
+      expect(staleProbe.rejectedReason, 'not_remembered');
+
+      studio.dispose();
+      headless.dispose();
+      await d1.dispose();
+      await d2.dispose();
+
+      // Restart fresh controller: Tag 41 stays forgotten, Tag 42 keeps rename and is selectable offline.
+      final d3 = _FakeBlePlatformDriver();
+      final restarted = BleBridgeController(
+        driver: d3,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath),
+        store: sharedStore,
+      );
+      await restarted.loadRememberedDevices();
+      expect(restarted.isRemembered('AA:BB:CC:DD:EE:41'), isFalse);
+      expect(
+        restarted.resolveTarget('AA:BB:CC:DD:EE:41').status,
+        TargetResolutionStatus.missing,
+      );
+      expect(restarted.selectTargetById('AA:BB:CC:DD:EE:42', autoProbe: false), isTrue);
+      expect(restarted.selectedTag?.localName, 'Bookshelf');
+      expect(restarted.isHeard('AA:BB:CC:DD:EE:42'), isFalse);
+      expect(
+        restarted.resolveTarget('AA:BB:CC:DD:EE:42').status,
+        TargetResolutionStatus.resolved,
+      );
+
+      restarted.dispose();
+      await d3.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  test(
     'OD-141 shared per-device lease blocks competing controller and early cancel prevents writes',
     () async {
       final sharedDriver = _FakeBlePlatformDriver();

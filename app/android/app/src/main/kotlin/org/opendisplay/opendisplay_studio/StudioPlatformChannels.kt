@@ -90,6 +90,18 @@ interface StudioChannelExecutor {
 interface StudioDeviceStoreBackend {
     fun loadDevices(): String?
     fun saveDevices(json: String?)
+    fun commitDevices(expectedRevision: Long, nextRevision: Long, json: String): Map<String, Any?> {
+        return DeviceStoreRevisionCommitter.commit(
+            expectedRevision = expectedRevision,
+            nextRevision = nextRevision,
+            candidateJson = json,
+            readCurrent = { loadDevices() },
+            writeNew = { next ->
+                saveDevices(next)
+                true
+            },
+        )
+    }
     fun loadMirrorRules(): String?
     fun saveMirrorRules(json: String?, syncPeriodic: Boolean)
     fun mutateMirrorRule(args: Map<String, Any?>): String
@@ -225,8 +237,48 @@ class StudioChannelRegistration(
         when (call.method) {
             "load" -> result.success(deviceStore.loadDevices())
             "save" -> {
-                deviceStore.saveDevices(call.argument<String>("json"))
+                val payload = call.argument<String>("json")
+                val existing = deviceStore.loadDevices()
+                if (DeviceStoreRevisionCommitter.isLegacySaveBlocked(existing, payload)) {
+                    result.error(
+                        "stale_schema",
+                        "Legacy whole-list save rejected after v2 registry cutover",
+                        null,
+                    )
+                    return
+                }
+                deviceStore.saveDevices(payload)
                 result.success(true)
+            }
+            "commitDevices" -> {
+                val expectedRev = (call.argument<Number>("expectedRevision"))?.toLong()
+                val nextRev = (call.argument<Number>("nextRevision"))?.toLong()
+                val payload = call.argument<String>("json")
+                if (expectedRev == null || nextRev == null || payload.isNullOrEmpty()) {
+                    result.error("invalid_args", "commitDevices requires expectedRevision, nextRevision, and json", null)
+                    return
+                }
+                executor.postIo {
+                    val reply = try {
+                        deviceStore.commitDevices(expectedRev, nextRev, payload)
+                    } catch (err: Exception) {
+                        executor.postMain {
+                            result.error("io_error", err.message ?: "commitDevices failed", null)
+                        }
+                        return@postIo
+                    }
+                    executor.postMain {
+                        if (reply["ioError"] == true) {
+                            result.error(
+                                "io_error",
+                                reply["error"] as? String ?: "Device store commit failed",
+                                null,
+                            )
+                        } else {
+                            result.success(reply)
+                        }
+                    }
+                }
             }
             "loadMirrorRules" -> result.success(deviceStore.loadMirrorRules())
             "saveMirrorRules" -> {
@@ -525,12 +577,29 @@ object StudioPlatformChannels {
             private fun prefs() =
                 appCtx.getSharedPreferences(MirrorJobScheduler.PREFS_NAME, Context.MODE_PRIVATE)
 
-            override fun loadDevices(): String? =
+            override fun loadDevices(): String? = synchronized(DeviceStoreRevisionCommitter.PROCESS_LOCK) {
                 prefs().getString(StudioChannelNames.DEVICE_STORE_KEY, null)
+            }
 
             override fun saveDevices(json: String?) {
-                prefs().edit().putString(StudioChannelNames.DEVICE_STORE_KEY, json).apply()
+                synchronized(DeviceStoreRevisionCommitter.PROCESS_LOCK) {
+                    prefs().edit().putString(StudioChannelNames.DEVICE_STORE_KEY, json).commit()
+                }
             }
+
+            override fun commitDevices(
+                expectedRevision: Long,
+                nextRevision: Long,
+                json: String,
+            ): Map<String, Any?> = DeviceStoreRevisionCommitter.commit(
+                expectedRevision = expectedRevision,
+                nextRevision = nextRevision,
+                candidateJson = json,
+                readCurrent = { prefs().getString(StudioChannelNames.DEVICE_STORE_KEY, null) },
+                writeNew = { next ->
+                    prefs().edit().putString(StudioChannelNames.DEVICE_STORE_KEY, next).commit()
+                },
+            )
 
             override fun loadMirrorRules(): String? =
                 prefs().getString(MirrorJobScheduler.KEY_MIRROR_RULES, null)
@@ -836,5 +905,117 @@ class WidgetBindState(
             pendingStep = WidgetBindStep.NONE
             onDeleteId(activeId)
         }
+    }
+}
+
+/**
+ * Process-wide serialized Compare-And-Swap committer for the OD-148 device
+ * registry store shared between Activity and headless Flutter engines.
+ *
+ * Uses pure Kotlin top-level field extraction so it runs identically on Android
+ * and in plain JVM unit tests without `org.json` stubs.
+ */
+object DeviceStoreRevisionCommitter {
+    const val CURRENT_SCHEMA_VERSION = 2
+
+    /** Process-wide serialization lock shared across all Flutter engines. */
+    val PROCESS_LOCK: Any = Any()
+
+    private val schemaRegex = Regex(""""schemaVersion"\s*:\s*(-?\d+)""")
+    private val revisionRegex = Regex(""""revision"\s*:\s*(-?\d+)""")
+
+    private fun extractIntField(json: String?, regex: Regex): Long? {
+        if (json.isNullOrBlank()) return null
+        val trimmed = json.trim()
+        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+        return regex.find(trimmed)?.groupValues?.getOrNull(1)?.toLongOrNull()
+    }
+
+    fun isLegacySaveBlocked(existingJson: String?, candidateJson: String?): Boolean {
+        val existingSchema = extractIntField(existingJson, schemaRegex) ?: 1L
+        if (existingSchema < CURRENT_SCHEMA_VERSION) return false
+        val candidateSchema = extractIntField(candidateJson, schemaRegex) ?: 1L
+        return candidateSchema < CURRENT_SCHEMA_VERSION
+    }
+
+    fun commit(
+        expectedRevision: Long,
+        nextRevision: Long,
+        candidateJson: String,
+        readCurrent: () -> String?,
+        writeNew: (String) -> Boolean,
+    ): Map<String, Any?> = synchronized(PROCESS_LOCK) {
+        val trimmedCandidate = candidateJson.trim()
+        if (!trimmedCandidate.startsWith("{") || !trimmedCandidate.endsWith("}")) {
+            return mapOf(
+                "committed" to false,
+                "conflict" to false,
+                "error" to "Candidate device registry payload is not a JSON object",
+            )
+        }
+
+        val currentJson = readCurrent()
+        val currentSchema = if (currentJson.isNullOrBlank()) {
+            0L
+        } else {
+            extractIntField(currentJson, schemaRegex) ?: 1L
+        }
+        val candidateSchema = extractIntField(trimmedCandidate, schemaRegex) ?: 1L
+
+        if (currentSchema >= CURRENT_SCHEMA_VERSION && candidateSchema < CURRENT_SCHEMA_VERSION) {
+            return mapOf(
+                "committed" to false,
+                "conflict" to true,
+                "currentJson" to currentJson,
+                "error" to "Rejected schema downgrade from v$currentSchema to v$candidateSchema",
+            )
+        }
+        if (currentSchema > CURRENT_SCHEMA_VERSION) {
+            return mapOf(
+                "committed" to false,
+                "conflict" to false,
+                "error" to "Stored schemaVersion $currentSchema is newer than supported $CURRENT_SCHEMA_VERSION",
+            )
+        }
+
+        val currentRev = if (currentJson.isNullOrBlank()) {
+            0L
+        } else {
+            extractIntField(currentJson, revisionRegex) ?: 0L
+        }
+
+        if (expectedRevision != currentRev) {
+            return mapOf(
+                "committed" to false,
+                "conflict" to true,
+                "currentRevision" to currentRev,
+                "currentJson" to currentJson,
+                "error" to "Revision mismatch: expected $expectedRevision, current $currentRev",
+            )
+        }
+
+        if (nextRevision <= currentRev) {
+            return mapOf(
+                "committed" to false,
+                "conflict" to false,
+                "error" to "nextRevision ($nextRevision) must exceed currentRevision ($currentRev)",
+            )
+        }
+
+        val persisted = writeNew(candidateJson)
+        if (!persisted) {
+            return mapOf(
+                "committed" to false,
+                "conflict" to false,
+                "ioError" to true,
+                "error" to "SharedPreferences commit failed",
+            )
+        }
+
+        mapOf(
+            "committed" to true,
+            "conflict" to false,
+            "revision" to nextRevision,
+        )
     }
 }
