@@ -593,7 +593,13 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
 
 #[cfg(all(feature = "thread", not(feature = "ble")))]
 struct NrfThreadControl<'a, 'd> {
-    persistence: &'a mut NrfConfigPersistence<'d>,
+    mutex: &'a embassy_sync::mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        NrfConfigPersistence<'d>,
+    >,
+    active_blob: &'static [u8],
+    reboot_flag: &'a core::sync::atomic::AtomicBool,
+    has_wake_source: bool,
     ident: od_device::control::DeviceIdentConfig,
 }
 
@@ -604,14 +610,16 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     }
 
     fn current_config(&self) -> &[u8] {
-        self.persistence.current_config()
+        self.active_blob
     }
 
     async fn commit_config(
         &mut self,
         blob: &[u8],
     ) -> Result<(), od_device::control::ControlCommitError> {
-        self.persistence
+        self.mutex
+            .lock()
+            .await
             .commit_config(blob)
             .await
             .map_err(|e| match e {
@@ -621,11 +629,12 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     }
 
     fn allow_write(&self) -> bool {
-        self.persistence.allow_write()
+        TELEMETRY.is_safe_for_write()
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.persistence.clear_reboot_flag();
+        self.reboot_flag
+            .store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
     fn temperature_c(&self) -> i8 {
@@ -633,11 +642,16 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     }
 
     fn power_off(&mut self) -> bool {
-        self.persistence.power_off()
+        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
+            return false;
+        }
+        TELEMETRY.request_power_off();
+        crate::POWER_OFF_WAKE.signal(());
+        true
     }
 
     fn reboot(&mut self) -> ! {
-        self.persistence.reboot()
+        od_nrf::power::reboot();
     }
 }
 
@@ -1000,7 +1014,11 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     let mut thread_ota_sink =
                         crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
 
-                    crate::usb_println!("radio: starting concurrent BLE + Thread");
+                    crate::usb_println!(
+                        "radio: starting concurrent BLE + Thread (udp={} ble_advisory={})",
+                        tcfg.flags.udp_telemetry(),
+                        tcfg.flags.ble_while_joined()
+                    );
                     embassy_futures::join::join(
                         od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
                             controller,
@@ -1018,6 +1036,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                                 idle_poll_ms: tcfg.idle_poll_ms,
                                 active_poll_ms: tcfg.active_poll_ms,
                                 display: app_cfg.display,
+                                enable_udp: tcfg.flags.udp_telemetry(),
+                                ready_flag: None,
                             },
                             thread_device,
                             &mut thread_sink,
@@ -1111,17 +1131,31 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         crate::usb_println!("thread: init_shared_device failed, rebooting");
         od_nrf::power::reboot();
     };
-    let _ = persistence.confirm_advertising_healthy().await;
-
     let Some(tcfg) = crate::thread::extract_thread_config(&active_storage[..active_len]) else {
-        crate::usb_println!("thread: no 0xF0 ThreadDatasetTlv in persisted Flex config");
-        loop {
-            embassy_time::Timer::after_secs(10).await;
-        }
+        // Do NOT confirm an unconfigured Thread-only trial (`T7`): reboot so
+        // boot-loop rollback can revert to the previous healthy config/image.
+        crate::usb_println!("thread: missing 0xF0 ThreadDatasetTlv, rebooting");
+        embassy_time::Timer::after_secs(2).await;
+        od_nrf::power::reboot();
     };
+    if !tcfg.flags.thread_enabled() {
+        crate::usb_println!("thread: 0xF0 TLV has ENABLE_THREAD cleared, rebooting");
+        embassy_time::Timer::after_secs(2).await;
+        od_nrf::power::reboot();
+    }
 
+    let has_wake_source = persistence.has_wake_source;
+    let reboot_flag = core::sync::atomic::AtomicBool::new(persistence.reboot_flag);
+    let ready_flag = core::sync::atomic::AtomicBool::new(false);
+    let persistence_mutex =
+        embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
+            persistence,
+        );
     let mut control = NrfThreadControl {
-        persistence: &mut persistence,
+        mutex: &persistence_mutex,
+        active_blob: &active_storage[..active_len],
+        reboot_flag: &reboot_flag,
+        has_wake_source,
         ident: od_device::control::DeviceIdentConfig {
             display,
             target: FirmwareTarget::Nrf52840,
@@ -1130,19 +1164,44 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         },
     };
     let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
-    crate::thread::run_thread_server(
-        thread_radio.0,
-        thread_radio.1,
-        crate::thread::ThreadServerConfig {
-            dataset: tcfg.dataset,
-            idle_poll_ms: tcfg.idle_poll_ms,
-            active_poll_ms: tcfg.active_poll_ms,
-            display,
-        },
-        &mut *device.borrow_mut(),
-        &mut sink,
-        &mut control,
-        &mut ota_sink,
+    let confirm_trial_fut = async {
+        // Wait for local transport readiness (does not require an external
+        // border router), then retry trial confirmation whenever battery/write
+        // power permits (`T7`).
+        while !ready_flag.load(core::sync::atomic::Ordering::Acquire) {
+            embassy_time::Timer::after_millis(200).await;
+        }
+        loop {
+            if persistence_mutex
+                .lock()
+                .await
+                .confirm_advertising_healthy()
+                .await
+            {
+                crate::usb_println!("thread: trial confirmed healthy");
+                break;
+            }
+            embassy_time::Timer::after_secs(10).await;
+        }
+    };
+    let _ = embassy_futures::join::join(
+        crate::thread::run_thread_server(
+            thread_radio.0,
+            thread_radio.1,
+            crate::thread::ThreadServerConfig {
+                dataset: tcfg.dataset,
+                idle_poll_ms: tcfg.idle_poll_ms,
+                active_poll_ms: tcfg.active_poll_ms,
+                display,
+                enable_udp: tcfg.flags.udp_telemetry(),
+                ready_flag: Some(&ready_flag),
+            },
+            &mut *device.borrow_mut(),
+            &mut sink,
+            &mut control,
+            &mut ota_sink,
+        ),
+        confirm_trial_fut,
     )
     .await;
 }

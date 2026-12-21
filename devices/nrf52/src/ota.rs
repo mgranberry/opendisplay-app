@@ -30,7 +30,9 @@ pub async fn load_ot_settings(_out: &mut [u8]) -> usize {
 }
 
 #[cfg(feature = "thread")]
-pub async fn save_ot_settings(_data: &[u8]) {}
+pub async fn save_ot_settings(_data: &[u8]) -> od_device_net::thread_config::OtSettingsSaveResult {
+    od_device_net::thread_config::OtSettingsSaveResult::Unsupported
+}
 
 /// Erase one page while the BLE receiver fills its RAM staging buffer.
 #[embassy_executor::task]

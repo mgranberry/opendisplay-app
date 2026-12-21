@@ -21,7 +21,26 @@ pub const THREAD_DATASET_TLV_ID: u8 = 0xF0;
 pub const MAX_THREAD_DATASET_LEN: usize = 254;
 pub const THREAD_DATASET_HEADER_LEN: usize = 6;
 
+/// Result of persisting OpenThread runtime settings (`SrpEcdsaKey`,
+/// `KeySlaacIidSecretKey`, or an explicit empty state after deletion) (`T9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtSettingsSaveResult {
+    Saved,
+    Unsupported,
+    Failed,
+}
+
 /// Transport enablement & radio mode flags stored in [`ThreadDatasetTlv`].
+///
+/// Enforcement contract (`T8`):
+/// - `ENABLE_THREAD`: required to start the OpenThread stack (both concurrent
+///   and Thread-only modes).
+/// - `ENABLE_UDP_TELEMETRY`: gates binding the UDPv6 socket and registering
+///   `_opendisplay._udp` in SRP.
+/// - `ENABLE_BLE_WHILE_JOINED`: advisory in concurrent firmware builds where
+///   BLE remains enabled for local recovery/OTA safety; Thread-only builds
+///   never run BLE.
+/// - `PREFER_UDP_BULK`: host-side transport preference hint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadTransportFlags(pub u8);
 

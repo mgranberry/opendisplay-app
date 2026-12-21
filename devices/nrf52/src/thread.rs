@@ -132,6 +132,12 @@ pub struct ThreadServerConfig<'a> {
     pub idle_poll_ms: u16,
     pub active_poll_ms: u16,
     pub display: DisplayConfiguration,
+    /// When `false`, skips binding UDPv6 and advertising `_opendisplay._udp` (`T8`).
+    pub enable_udp: bool,
+    /// Optional local transport readiness signal set once radio init, OpenThread
+    /// startup, dataset apply, and socket bind succeed (without requiring an
+    /// external border router) so Thread-only trial confirmation can proceed (`T7`).
+    pub ready_flag: Option<&'a core::sync::atomic::AtomicBool>,
 }
 
 fn should_persist_ot_key(key: u16) -> bool {
@@ -311,8 +317,13 @@ pub async fn run_thread_server<
         let formatted = FormattedTxt::from_metadata(&meta);
         let mut pairs = [("", &[][..]); 11];
         let count = formatted.entries(&mut pairs);
+        let services: &[&str] = if cfg.enable_udp {
+            &["_opendisplay._tcp", "_opendisplay._udp"]
+        } else {
+            &["_opendisplay._tcp"]
+        };
         let mut ok = true;
-        for svc_name in ["_opendisplay._tcp", "_opendisplay._udp"] {
+        for &svc_name in services {
             if let Err(err) = ot.srp_add_service(&SrpService {
                 name: svc_name,
                 instance_name: inst_str.as_str(),
@@ -363,13 +374,36 @@ pub async fn run_thread_server<
     );
 
     let settings_persist_fut = async {
+        use od_device_net::thread_config::OtSettingsSaveResult;
+        const SETTINGS_RETRY_SECS: u64 = 5;
         let mut snap = [0u8; RAM_SETTINGS_LEN];
+        let mut warned_unsupported = false;
+        let mut retry_pending = false;
         loop {
-            poll_fn(|cx| shared_settings.poll_changed(cx)).await;
+            if retry_pending {
+                Timer::after_secs(SETTINGS_RETRY_SECS).await;
+            } else {
+                poll_fn(|cx| shared_settings.poll_changed(cx)).await;
+            }
+            // Always persist (including n == 0) so deleting the final tracked
+            // OpenThread key writes an explicit empty record (`T9`).
             let n = shared_settings.with(|s| serialize_persisted_entries(s, &mut snap));
-            if n > 0 {
-                crate::ota::save_ot_settings(&snap[..n]).await;
-                crate::usb_println!("thread: persisted OT keys ({}B)", n);
+            match crate::ota::save_ot_settings(&snap[..n]).await {
+                OtSettingsSaveResult::Saved => {
+                    retry_pending = false;
+                    crate::usb_println!("thread: persisted OT keys ({}B)", n);
+                }
+                OtSettingsSaveResult::Unsupported => {
+                    retry_pending = false;
+                    if !warned_unsupported {
+                        warned_unsupported = true;
+                        crate::usb_println!("thread: OT settings persistence unsupported");
+                    }
+                }
+                OtSettingsSaveResult::Failed => {
+                    retry_pending = true;
+                    crate::usb_println!("thread: OT settings save failed ({}B), retrying", n);
+                }
             }
         }
     };
@@ -515,7 +549,12 @@ pub async fn run_thread_server<
             &mut udp_tx_meta,
             &mut udp_tx,
         );
-        let _ = udp_sock.bind(OPENDISPLAY_TCP_PORT);
+        if cfg.enable_udp {
+            let _ = udp_sock.bind(OPENDISPLAY_TCP_PORT);
+        }
+        if let Some(flag) = cfg.ready_flag {
+            flag.store(true, core::sync::atomic::Ordering::Release);
+        }
 
         let mut udp_owner: PeerOwnership<IpEndpoint> = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
         let mut udp_gen: Option<u32> = None;
@@ -527,6 +566,13 @@ pub async fn run_thread_server<
             let mut tcp_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
             tcp_sock.set_timeout(Some(Duration::from_secs(30)));
 
+            let udp_recv_fut = async {
+                if cfg.enable_udp {
+                    udp_sock.recv_from(&mut rx_buf).await
+                } else {
+                    core::future::pending().await
+                }
+            };
             let udp_timeout_fut = async {
                 match udp_deadline {
                     Some(deadline) => Timer::at(deadline).await,
@@ -536,7 +582,7 @@ pub async fn run_thread_server<
 
             match select3(
                 tcp_sock.accept(OPENDISPLAY_TCP_PORT),
-                udp_sock.recv_from(&mut rx_buf),
+                udp_recv_fut,
                 udp_timeout_fut,
             )
             .await

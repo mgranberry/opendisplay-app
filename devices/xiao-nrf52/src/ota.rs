@@ -70,7 +70,8 @@ const OT_SETTINGS_MAX_PAYLOAD: usize = 512;
 #[repr(align(4))]
 struct AlignedOtBuf([u8; OT_SETTINGS_HDR_LEN + OT_SETTINGS_MAX_PAYLOAD]);
 
-/// Load persisted OpenThread settings blob from external QSPI NOR. Returns `0` if absent/corrupt.
+/// Load persisted OpenThread settings blob from external QSPI NOR.
+/// Returns `0` if absent, corrupt, or explicitly saved as empty (`T9`).
 #[cfg(feature = "thread")]
 pub async fn load_ot_settings(out: &mut [u8]) -> usize {
     let Some(qspi_mutex) = qspi_dfu() else {
@@ -89,25 +90,30 @@ pub async fn load_ot_settings(out: &mut [u8]) -> usize {
     }
     let len = usize::from(u16::from_le_bytes([raw.0[4], raw.0[5]]));
     let stored_crc = u16::from_le_bytes([raw.0[6], raw.0[7]]);
-    if len == 0 || len > OT_SETTINGS_MAX_PAYLOAD || len > out.len() {
+    if len > OT_SETTINGS_MAX_PAYLOAD || len > out.len() {
         return 0;
     }
     let payload = &raw.0[OT_SETTINGS_HDR_LEN..OT_SETTINGS_HDR_LEN + len];
     if od_proto::config::crc16_ccitt_false(payload) != stored_crc {
         return 0;
     }
-    out[..len].copy_from_slice(payload);
+    if len > 0 {
+        out[..len].copy_from_slice(payload);
+    }
     len
 }
 
-/// Persist OpenThread settings blob into external QSPI NOR (`0x001F_F000`).
+/// Persist OpenThread settings blob (including an explicit empty state when
+/// `data` is empty after deleting the final tracked key) into external QSPI
+/// NOR (`0x001F_F000`) (`T9`).
 #[cfg(feature = "thread")]
-pub async fn save_ot_settings(data: &[u8]) {
-    if data.is_empty() || data.len() > OT_SETTINGS_MAX_PAYLOAD {
-        return;
+pub async fn save_ot_settings(data: &[u8]) -> od_device_net::thread_config::OtSettingsSaveResult {
+    use od_device_net::thread_config::OtSettingsSaveResult;
+    if data.len() > OT_SETTINGS_MAX_PAYLOAD {
+        return OtSettingsSaveResult::Failed;
     }
     let Some(qspi_mutex) = qspi_dfu() else {
-        return;
+        return OtSettingsSaveResult::Failed;
     };
     let aligned_len = (OT_SETTINGS_HDR_LEN + data.len()).next_multiple_of(4);
     let mut raw = AlignedOtBuf([0xFFu8; OT_SETTINGS_HDR_LEN + OT_SETTINGS_MAX_PAYLOAD]);
@@ -115,19 +121,23 @@ pub async fn save_ot_settings(data: &[u8]) {
     raw.0[4..6].copy_from_slice(&(data.len() as u16).to_le_bytes());
     let crc = od_proto::config::crc16_ccitt_false(data);
     raw.0[6..8].copy_from_slice(&crc.to_le_bytes());
-    raw.0[OT_SETTINGS_HDR_LEN..OT_SETTINGS_HDR_LEN + data.len()].copy_from_slice(data);
+    if !data.is_empty() {
+        raw.0[OT_SETTINGS_HDR_LEN..OT_SETTINGS_HDR_LEN + data.len()].copy_from_slice(data);
+    }
 
     let mut qspi = qspi_mutex.lock().await;
     if let Err(err) = qspi.erase(OT_SETTINGS_QSPI_OFFSET).await {
         crate::usb_println!("thread: qspi erase err={:?}", err);
-        return;
+        return OtSettingsSaveResult::Failed;
     }
     if let Err(err) = qspi
         .write(OT_SETTINGS_QSPI_OFFSET, &raw.0[..aligned_len])
         .await
     {
         crate::usb_println!("thread: qspi write err={:?}", err);
+        return OtSettingsSaveResult::Failed;
     }
+    OtSettingsSaveResult::Saved
 }
 
 /// Erase one 4 KiB QSPI sector ahead of incoming OTA writes.
