@@ -20,6 +20,7 @@ pub mod lease;
 pub mod ota;
 pub mod power;
 pub mod rtc_margin;
+pub mod security;
 pub mod storage;
 pub mod wake_hooks;
 

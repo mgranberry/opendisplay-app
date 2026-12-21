@@ -22,8 +22,155 @@ use core::future::{poll_fn, Future};
 use core::pin::pin;
 use core::task::Poll;
 use od_proto::generated::wire_constants as wire;
+use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
 
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
+
+/// Maximum QR version supported on the boot screen (Version 6 = 41×41 modules,
+/// holds up to 106 bytes at ECC M — covers both 58-byte `/l/` and 83-byte `f=1` URLs).
+const MAX_QR_VERSION: Version = Version::new(6);
+const QR_BUF_LEN: usize = MAX_QR_VERSION.buffer_len();
+const QR_MAX_SIZE: usize = 41;
+const QR_PACKED_BYTES: usize = (QR_MAX_SIZE * QR_MAX_SIZE).div_ceil(8);
+
+/// Base64url alphabet (RFC 4648 §5, no padding) for `/l/` boot QR payloads.
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Encodes the 23-byte normal boot QR payload into `https://opendisplay.org/l/?<31-char-b64url>`
+/// (`SECURITY_V2.md` §7.8.1: `tag_type(2 BE) || device_id24(3) || key(16) || manufacturer_id(2 BE)`).
+pub fn format_boot_qr_url(
+    mac: [u8; 6],
+    tag_type: u16,
+    manufacturer_id: u16,
+    boot_key: Option<[u8; 16]>,
+    out: &mut [u8; 96],
+) -> &str {
+    let mut raw = [0u8; 23];
+    raw[0..2].copy_from_slice(&tag_type.to_be_bytes());
+    raw[2..5].copy_from_slice(&mac[3..6]);
+    if let Some(key) = boot_key {
+        raw[5..21].copy_from_slice(&key);
+    }
+    raw[21..23].copy_from_slice(&manufacturer_id.to_be_bytes());
+
+    let prefix = b"https://opendisplay.org/l/?";
+    let mut pos = prefix.len();
+    out[..pos].copy_from_slice(prefix);
+
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b0 = raw[i];
+        let b1 = if i + 1 < raw.len() { raw[i + 1] } else { 0 };
+        let b2 = if i + 2 < raw.len() { raw[i + 2] } else { 0 };
+        out[pos] = B64URL[usize::from(b0 >> 2)];
+        out[pos + 1] = B64URL[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+        pos += 2;
+        if i + 1 < raw.len() {
+            out[pos] = B64URL[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))];
+            pos += 1;
+        }
+        if i + 2 < raw.len() {
+            out[pos] = B64URL[usize::from(b2 & 0x3F)];
+            pos += 1;
+        }
+        i += 3;
+    }
+    core::str::from_utf8(&out[..pos]).unwrap_or("")
+}
+
+/// Formats the normative `SECURITY_V2.md` §7.8.1 format-1 setup/reset URL:
+/// `https://opendisplay.org/l/?f=1&k=<1|2>&i=<6HEX>&t=<target>&v=<fw>[&b=...][&d=...][&p=...]`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_setup_qr_url<'a>(
+    kind: u8,
+    mac: [u8; 6],
+    fw_target: u8,
+    fw_version: &str,
+    board_idx: u16,
+    display_idx: u16,
+    power_idx: u16,
+    out: &'a mut [u8; 96],
+) -> &'a str {
+    let mut lb = LineBuf::<96>::new();
+    let _ = write!(
+        lb,
+        "https://opendisplay.org/l/?f=1&k={}&i={:02X}{:02X}{:02X}",
+        kind, mac[3], mac[4], mac[5]
+    );
+    if (1..=99).contains(&fw_target) {
+        let _ = write!(lb, "&t={fw_target}");
+    }
+    let _ = write!(lb, "&v={fw_version}");
+    if (1..=9999).contains(&board_idx) {
+        let _ = write!(lb, "&b={board_idx}");
+    }
+    if (1..=9999).contains(&display_idx) {
+        let _ = write!(lb, "&d={display_idx}");
+    }
+    if (1..=9999).contains(&power_idx) {
+        let _ = write!(lb, "&p={power_idx}");
+    }
+    let len = lb.len;
+    out[..len].copy_from_slice(&lb.buf[..len]);
+    core::str::from_utf8(&out[..len]).unwrap_or("")
+}
+
+/// Formats a 16-byte device key as 32 uppercase hex characters for serial logging.
+pub fn format_boot_key_hex<'a>(key: &[u8; 16], out: &'a mut [u8; 32]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for (i, &b) in key.iter().enumerate() {
+        out[i * 2] = HEX[usize::from(b >> 4)];
+        out[i * 2 + 1] = HEX[usize::from(b & 0x0F)];
+    }
+    core::str::from_utf8(out).unwrap_or("")
+}
+
+/// Compact packed bit-matrix for a generated QR code (up to Version 6, 41×41 modules).
+struct BootQrMatrix {
+    size: u8,
+    bits: [u8; QR_PACKED_BYTES],
+}
+
+impl BootQrMatrix {
+    fn encode(url: &str) -> Option<Self> {
+        let mut temp = [0u8; QR_BUF_LEN];
+        let mut out = [0u8; QR_BUF_LEN];
+        let qr = QrCode::encode_text(
+            url,
+            &mut temp,
+            &mut out,
+            QrCodeEcc::Medium,
+            Version::MIN,
+            MAX_QR_VERSION,
+            None,
+            true,
+        )
+        .ok()?;
+        let sz = qr.size();
+        if sz <= 0 || (sz as usize) > QR_MAX_SIZE {
+            return None;
+        }
+        let mut bits = [0u8; QR_PACKED_BYTES];
+        for y in 0..sz {
+            for x in 0..sz {
+                if qr.get_module(x, y) {
+                    let idx = (y as usize) * (sz as usize) + (x as usize);
+                    bits[idx >> 3] |= 1u8 << (idx & 7);
+                }
+            }
+        }
+        Some(Self {
+            size: sz as u8,
+            bits,
+        })
+    }
+
+    #[inline]
+    fn is_dark(&self, x: u8, y: u8) -> bool {
+        let idx = usize::from(y) * usize::from(self.size) + usize::from(x);
+        (self.bits[idx >> 3] & (1u8 << (idx & 7))) != 0
+    }
+}
 
 /// Maximum supported panel width in pixels for the scanline renderer.
 const MAX_WIDTH: usize = 1024;
@@ -46,6 +193,13 @@ pub struct BootScreenInfo<'a> {
     /// Number of non-blinking partial animation frames after the initial full frame.
     /// Ignored on panels without `supports_partial` or non-mono color schemes.
     pub animate_frames: u8,
+    /// Optional 16-byte device key to expose on the boot screen and inside the `/l/` QR code
+    /// (populated when `SecurityConfig` `0x27` has `encryption_enabled` and `SHOW_KEY_ON_SCREEN`).
+    pub boot_key: Option<[u8; 16]>,
+    /// Legacy tag type encoded into the 23-byte `/l/` QR payload (0 if unset).
+    pub tag_type: u16,
+    /// Manufacturer ID encoded into the 23-byte `/l/` QR payload (0 if unset).
+    pub manufacturer_id: u16,
 }
 
 /// Semantic pixel color emitted by the scanline renderer before scheme-specific packing.
@@ -243,7 +397,7 @@ fn text_width(text: &str, scale: u16) -> u16 {
     }
 }
 
-/// Pre-formatted lines for the boot screen so formatting happens once per render.
+/// Pre-formatted lines and QR matrix for the boot screen so formatting happens once per render.
 struct FormattedLines {
     header_sub: LineBuf<48>,
     name_line: LineBuf<40>,
@@ -251,6 +405,9 @@ struct FormattedLines {
     board_line: LineBuf<48>,
     power_line: LineBuf<48>,
     pair_line: LineBuf<48>,
+    key_line1: Option<LineBuf<32>>,
+    key_line2: Option<LineBuf<32>>,
+    qr: Option<BootQrMatrix>,
 }
 
 impl FormattedLines {
@@ -299,6 +456,34 @@ impl FormattedLines {
         let mut pair_line = LineBuf::new();
         let _ = write!(pair_line, "UUID 0x2446 // READY TO PAIR");
 
+        let (key_line1, key_line2) = if let Some(k) = info.boot_key {
+            let mut k1 = LineBuf::new();
+            let _ = write!(
+                k1,
+                "KEY: {:02X}{:02X} {:02X}{:02X} {:02X}{:02X} {:02X}{:02X}",
+                k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]
+            );
+            let mut k2 = LineBuf::new();
+            let _ = write!(
+                k2,
+                "     {:02X}{:02X} {:02X}{:02X} {:02X}{:02X} {:02X}{:02X}",
+                k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15]
+            );
+            (Some(k1), Some(k2))
+        } else {
+            (None, None)
+        };
+
+        let mut url_buf = [0u8; 96];
+        let url = format_boot_qr_url(
+            info.mac,
+            info.tag_type,
+            info.manufacturer_id,
+            info.boot_key,
+            &mut url_buf,
+        );
+        let qr = BootQrMatrix::encode(url);
+
         Self {
             header_sub,
             name_line,
@@ -306,6 +491,9 @@ impl FormattedLines {
             board_line,
             power_line,
             pair_line,
+            key_line1,
+            key_line2,
+            qr,
         }
     }
 }
@@ -855,47 +1043,55 @@ fn render_semantic_row(
         }
     }
 
-    // Ouchi static "moves while asleep" optical-illusion medallion in the card's top-right corner.
+    // Scannable OpenDisplay `/l/` QR code in the card's bottom-right / right side
+    // (with crisp white quiet zone) when the card has room.
     let card_w = card_x1.saturating_sub(card_x0);
-    if card_w >= 320 && card_y1.saturating_sub(card_y0) >= 160 {
-        let badge_sz: u16 = 56;
-        let bx0 = card_x1.saturating_sub(badge_sz + 14);
-        let by0 = card_y0 + 14;
-        let bx1 = bx0 + badge_sz;
-        let by1 = by0 + badge_sz;
-        if y >= by0 && y <= by1 {
-            let bcx = i32::from(bx0 + badge_sz / 2);
-            let bcy = i32::from(by0 + badge_sz / 2);
-            let inner_r2: i32 = 17 * 17;
-            let bdy = i32::from(y) - bcy;
-            let bx0_u = usize::from(bx0);
-            let bx1_u = usize::from(bx1).min(cx1);
-            for (off, slot) in row[bx0_u..=bx1_u].iter_mut().enumerate() {
-                let x = bx0_u + off;
-                if y == by0 || y == by1 || x == bx0_u || x == usize::from(bx1) {
-                    *slot = Color::Black;
-                    continue;
+    let card_h = card_y1.saturating_sub(card_y0);
+    let mut qr_left_x = card_x1.saturating_sub(8);
+    if let Some(qr) = lines.qr.as_ref() {
+        let qsize = u16::from(qr.size);
+        let quiet: u16 = 2; // 2-module quiet zone on each side (plus card white padding)
+        let total_mods = qsize + quiet * 2;
+        // Pick largest integer module scale (2..=4 px) that fits inside the card cleanly.
+        let max_qr_px = (card_h.saturating_sub(28)).min(card_w / 3);
+        let scale = (max_qr_px / total_mods).clamp(2, 4);
+        let qr_box = total_mods * scale;
+        if card_w >= qr_box + 140 && card_h >= qr_box + 24 {
+            let qx0 = card_x1.saturating_sub(qr_box + 14);
+            let qy0 = card_y0 + (card_h.saturating_sub(qr_box)) / 2;
+            let qx1 = qx0 + qr_box;
+            let qy1 = qy0 + qr_box;
+            qr_left_x = qx0.saturating_sub(8);
+            if y >= qy0 && y < qy1 {
+                let rel_y = y - qy0;
+                let mod_y = rel_y / scale;
+                let qx0_u = usize::from(qx0);
+                let qx1_u = usize::from(qx1).min(cx1);
+                row[qx0_u..qx1_u].fill(Color::White);
+                if mod_y >= quiet && mod_y < quiet + qsize {
+                    let my = (mod_y - quiet) as u8;
+                    for mx in 0..qr.size {
+                        if qr.is_dark(mx, my) {
+                            let px0 = usize::from(qx0 + (quiet + u16::from(mx)) * scale);
+                            let px1 = (px0 + usize::from(scale)).min(qx1_u);
+                            if px0 < px1 {
+                                row[px0..px1].fill(Color::Black);
+                            }
+                        }
+                    }
                 }
-                let bdx = (x as i32) - bcx;
-                let inside_disk = bdx * bdx + bdy * bdy <= inner_r2;
-                // Ouchi: orthogonal 6×2 brick grids (vertical inside disk, horizontal outside).
-                let dark = if inside_disk {
-                    (((x / 2) ^ (usize::from(y) / 6)) & 1) == 0
-                } else {
-                    (((x / 6) ^ (usize::from(y) / 2)) & 1) == 0
-                };
-                *slot = if dark { Color::Black } else { Color::White };
             }
         }
     }
 
     // Pairing & telemetry text inside the floating card.
     let inner_x = card_x0 + 18;
-    let inner_y = card_y0 + 20;
-    let mac_scale: u16 = if card_w >= 360 { 3 } else { 2 };
-    let body_scale: u16 = if card_w >= 360 { 2 } else { 1 };
-    let step = body_scale * 7 + 16;
-    let text_limit = usize::from(card_x1.saturating_sub(8)).min(w_usize);
+    let inner_y = card_y0 + 18;
+    let has_key = lines.key_line1.is_some();
+    let mac_scale: u16 = if card_w >= 400 && !has_key { 3 } else { 2 };
+    let body_scale: u16 = if card_w >= 400 { 2 } else { 1 };
+    let step = body_scale * 7 + if has_key { 10 } else { 14 };
+    let text_limit = usize::from(qr_left_x).min(w_usize);
 
     draw_text_row(
         &mut row[..text_limit],
@@ -906,13 +1102,13 @@ fn render_semantic_row(
         body_scale,
         Color::Black,
     );
-    let div_y = inner_y + body_scale * 7 + 12;
+    let div_y = inner_y + body_scale * 7 + 10;
     if y == div_y {
         let dx0 = usize::from(inner_x);
-        let dx1 = usize::from(card_x1.saturating_sub(80)).max(dx0).min(cx1);
+        let dx1 = text_limit.saturating_sub(8).max(dx0).min(cx1);
         row[dx0..=dx1].fill(accent);
     }
-    let mac_y = div_y + 16;
+    let mac_y = div_y + 12;
     draw_text_row(
         &mut row[..text_limit],
         lines.mac_line.as_str(),
@@ -926,7 +1122,7 @@ fn render_semantic_row(
             _ => Color::Black,
         },
     );
-    let info_y0 = mac_y + mac_scale * 7 + 20;
+    let info_y0 = mac_y + mac_scale * 7 + 14;
     draw_text_row(
         &mut row[..text_limit],
         lines.board_line.as_str(),
@@ -954,6 +1150,29 @@ fn render_semantic_row(
         body_scale,
         accent,
     );
+    if let (Some(k1), Some(k2)) = (lines.key_line1.as_ref(), lines.key_line2.as_ref()) {
+        let key_scale: u16 = if card_w >= 460 { 2 } else { 1 };
+        let key_step = key_scale * 7 + 6;
+        let key_y0 = info_y0 + step * 3;
+        draw_text_row(
+            &mut row[..text_limit],
+            k1.as_str(),
+            y,
+            inner_x,
+            key_y0,
+            key_scale,
+            Color::Black,
+        );
+        draw_text_row(
+            &mut row[..text_limit],
+            k2.as_str(),
+            y,
+            inner_x,
+            key_y0 + key_step,
+            key_scale,
+            Color::Black,
+        );
+    }
 }
 
 /// Pack a semantic `Color` scanline into wire bytes for `scheme` / `plane`.
@@ -1667,33 +1886,41 @@ fn render_mono_row(
         }
     }
 
-    // Ouchi static floating-disk medallion in the card's top-right corner.
+    // Scannable OpenDisplay `/l/` QR code in the card's right side (matching semantic path).
     let card_w = card_x1.saturating_sub(card_x0);
-    if card_w >= 320 && card_y1.saturating_sub(card_y0) >= 160 {
-        let badge_sz: u16 = 56;
-        let bx0 = card_x1.saturating_sub(badge_sz + 14);
-        let by0 = card_y0 + 14;
-        let bx1 = (bx0 + badge_sz).min(card_x1);
-        let by1 = by0 + badge_sz;
-        if y >= by0 && y <= by1 {
-            let bcx = i32::from(bx0 + badge_sz / 2);
-            let bcy = i32::from(by0 + badge_sz / 2);
-            let inner_r2: i32 = 17 * 17;
-            let bdy = i32::from(y) - bcy;
-            for x in bx0..=bx1 {
-                if y == by0 || y == by1 || x == bx0 || x == bx0 + badge_sz {
-                    set_black_mono(row, x);
-                    continue;
+    let card_h = card_y1.saturating_sub(card_y0);
+    let mut qr_left_x = card_x1.saturating_sub(8);
+    if let Some(qr) = lines.qr.as_ref() {
+        let qsize = u16::from(qr.size);
+        let quiet: u16 = 2;
+        let total_mods = qsize + quiet * 2;
+        let max_qr_px = (card_h.saturating_sub(28)).min(card_w / 3);
+        let scale = (max_qr_px / total_mods).clamp(2, 4);
+        let qr_box = total_mods * scale;
+        if card_w >= qr_box + 140 && card_h >= qr_box + 24 {
+            let qx0 = card_x1.saturating_sub(qr_box + 14);
+            let qy0 = card_y0 + (card_h.saturating_sub(qr_box)) / 2;
+            let qx1 = qx0 + qr_box;
+            let qy1 = qy0 + qr_box;
+            qr_left_x = qx0.saturating_sub(8);
+            if y >= qy0 && y < qy1 {
+                let rel_y = y - qy0;
+                let mod_y = rel_y / scale;
+                let qx1_clamped = qx1.min(card_x1);
+                if qx0 < qx1_clamped {
+                    fill_mono_span(row, qx0, qx1_clamped - 1, false);
                 }
-                let bdx = i32::from(x) - bcx;
-                let inside_disk = bdx * bdx + bdy * bdy <= inner_r2;
-                let dark = if inside_disk {
-                    (((x / 2) ^ (y / 6)) & 1) == 0
-                } else {
-                    (((x / 6) ^ (y / 2)) & 1) == 0
-                };
-                if dark {
-                    set_black_mono(row, x);
+                if mod_y >= quiet && mod_y < quiet + qsize {
+                    let my = (mod_y - quiet) as u8;
+                    for mx in 0..qr.size {
+                        if qr.is_dark(mx, my) {
+                            let px0 = qx0 + (quiet + u16::from(mx)) * scale;
+                            let px1 = (px0 + scale).min(qx1_clamped);
+                            if px0 < px1 {
+                                fill_mono_span(row, px0, px1 - 1, true);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1701,11 +1928,12 @@ fn render_mono_row(
 
     // Pairing & telemetry text inside the floating card.
     let inner_x = card_x0 + 18;
-    let inner_y = card_y0 + 20;
-    let mac_scale: u16 = if card_w >= 360 { 3 } else { 2 };
-    let body_scale: u16 = if card_w >= 360 { 2 } else { 1 };
-    let step = body_scale * 7 + 16;
-    let text_limit = card_x1.saturating_sub(8).min(w);
+    let inner_y = card_y0 + 18;
+    let has_key = lines.key_line1.is_some();
+    let mac_scale: u16 = if card_w >= 400 && !has_key { 3 } else { 2 };
+    let body_scale: u16 = if card_w >= 400 { 2 } else { 1 };
+    let step = body_scale * 7 + if has_key { 10 } else { 14 };
+    let text_limit = qr_left_x.min(w);
 
     draw_text_row_mono(
         row,
@@ -1717,12 +1945,12 @@ fn render_mono_row(
         body_scale,
         true,
     );
-    let div_y = inner_y + body_scale * 7 + 12;
+    let div_y = inner_y + body_scale * 7 + 10;
     if y == div_y {
-        let dx1 = card_x1.saturating_sub(80).max(inner_x).min(card_x1);
+        let dx1 = text_limit.saturating_sub(8).max(inner_x).min(card_x1);
         fill_mono_span(row, inner_x, dx1, true);
     }
-    let mac_y = div_y + 16;
+    let mac_y = div_y + 12;
     draw_text_row_mono(
         row,
         text_limit,
@@ -1733,7 +1961,7 @@ fn render_mono_row(
         mac_scale,
         true,
     );
-    let info_y0 = mac_y + mac_scale * 7 + 20;
+    let info_y0 = mac_y + mac_scale * 7 + 14;
     draw_text_row_mono(
         row,
         text_limit,
@@ -1764,6 +1992,31 @@ fn render_mono_row(
         body_scale,
         true,
     );
+    if let (Some(k1), Some(k2)) = (lines.key_line1.as_ref(), lines.key_line2.as_ref()) {
+        let key_scale: u16 = if card_w >= 460 { 2 } else { 1 };
+        let key_step = key_scale * 7 + 6;
+        let key_y0 = info_y0 + step * 3;
+        draw_text_row_mono(
+            row,
+            text_limit,
+            k1.as_str(),
+            y,
+            inner_x,
+            key_y0,
+            key_scale,
+            true,
+        );
+        draw_text_row_mono(
+            row,
+            text_limit,
+            k2.as_str(),
+            y,
+            inner_x,
+            key_y0 + key_step,
+            key_scale,
+            true,
+        );
+    }
 
     row_bytes
 }
@@ -2456,6 +2709,12 @@ mod tests {
             usb_powered: true,
             charging: false,
             animate_frames: 2,
+            boot_key: Some([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+                0xEE, 0xFF,
+            ]),
+            tag_type: 0,
+            manufacturer_id: 0,
         };
         let mut black_p0 = 0usize;
         let mut diff_p0_p1 = 0usize;
@@ -2515,6 +2774,12 @@ mod tests {
             usb_powered: true,
             charging: false,
             animate_frames: 2,
+            boot_key: Some([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+                0xEE, 0xFF,
+            ]),
+            tag_type: 0,
+            manufacturer_id: 0,
         };
         let display = DisplayConfiguration {
             width: 800,
@@ -2552,6 +2817,12 @@ mod tests {
             usb_powered: true,
             charging: false,
             animate_frames: 2,
+            boot_key: Some([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+                0xEE, 0xFF,
+            ]),
+            tag_type: 0,
+            manufacturer_id: 0,
         };
         let display = DisplayConfiguration {
             width: 800,
@@ -2583,6 +2854,12 @@ mod tests {
             usb_powered: true,
             charging: false,
             animate_frames: 2,
+            boot_key: Some([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+                0xEE, 0xFF,
+            ]),
+            tag_type: 0,
+            manufacturer_id: 0,
         };
         let lines = FormattedLines::from_info(&info, 800, 480);
         let mut fast = [0xFFu8; MAX_ROW_BYTES];
@@ -2640,6 +2917,9 @@ mod tests {
             usb_powered: false,
             charging: false,
             animate_frames: 2,
+            boot_key: None,
+            tag_type: 0,
+            manufacturer_id: 0,
         };
         let display = DisplayConfiguration {
             width: 128,
@@ -2669,6 +2949,9 @@ mod tests {
             usb_powered: false,
             charging: false,
             animate_frames: 2,
+            boot_key: None,
+            tag_type: 0,
+            manufacturer_id: 0,
         };
         let display = DisplayConfiguration {
             width: 800,
@@ -2683,5 +2966,87 @@ mod tests {
         assert_eq!(sink.refreshes, 1);
         assert_eq!(sink.modes[0], Some(RefreshMode::Full));
         assert_eq!(sink.bytes_written, 192_000);
+    }
+
+    #[test]
+    fn boot_qr_url_and_setup_url_match_security_v2_vectors() {
+        let mut buf = [0u8; 96];
+        // SECURITY_V2.md §7.8.1 normative vectors U1–U4.
+        assert_eq!(
+            format_setup_qr_url(
+                1,
+                [0, 0, 0, 0x1A, 0x2B, 0x3C],
+                3,
+                "3.0.0",
+                16,
+                10,
+                2,
+                &mut buf
+            ),
+            "https://opendisplay.org/l/?f=1&k=1&i=1A2B3C&t=3&v=3.0.0&b=16&d=10&p=2"
+        );
+        assert_eq!(
+            format_setup_qr_url(
+                2,
+                [0, 0, 0, 0x00, 0xAB, 0xCD],
+                1,
+                "3.0.0",
+                0,
+                0,
+                0,
+                &mut buf
+            ),
+            "https://opendisplay.org/l/?f=1&k=2&i=00ABCD&t=1&v=3.0.0"
+        );
+        assert_eq!(
+            format_setup_qr_url(
+                2,
+                [0, 0, 0, 0xFF, 0xFF, 0xFF],
+                99,
+                "255.255.255",
+                9999,
+                9999,
+                9999,
+                &mut buf
+            ),
+            "https://opendisplay.org/l/?f=1&k=2&i=FFFFFF&t=99&v=255.255.255&b=9999&d=9999&p=9999"
+        );
+        assert_eq!(
+            format_setup_qr_url(
+                1,
+                [0, 0, 0, 0x00, 0x00, 0x01],
+                5,
+                "3.1.12",
+                10000,
+                0,
+                7,
+                &mut buf
+            ),
+            "https://opendisplay.org/l/?f=1&k=1&i=000001&t=5&v=3.1.12&p=7"
+        );
+
+        // Normal 23-byte `/l/` base64url payload is always 27 + 31 = 58 bytes and encodes into a QR matrix.
+        let key = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA,
+            0xDC, 0xFE,
+        ];
+        let url = format_boot_qr_url(
+            [0x16, 0x63, 0x93, 0xF6, 0x8F, 0xA5],
+            0,
+            0,
+            Some(key),
+            &mut buf,
+        );
+        assert_eq!(url.len(), 27 + 31);
+        assert!(url.starts_with("https://opendisplay.org/l/?"));
+        assert!(!url.contains('='));
+        let qr = BootQrMatrix::encode(url).expect("QR v1..v6 must encode 58-byte /l/ URL");
+        assert!(qr.size >= 29 && qr.size <= 41);
+
+        let mut hex = [0u8; 32];
+        assert_eq!(
+            format_boot_key_hex(&key, &mut hex),
+            "0123456789ABCDEF1032547698BADCFE"
+        );
     }
 }

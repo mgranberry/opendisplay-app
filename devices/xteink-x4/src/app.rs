@@ -962,6 +962,8 @@ pub async fn run(
         esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Bluetooth)
             .as_bytes(),
     );
+    let sec_cfg = od_device::security::DeviceSecurityConfig::from_blob(active_slice);
+    let boot_key = sec_cfg.boot_display_key();
     let boot_info = od_device::boot_screen::BootScreenInfo {
         name: app_cfg.name,
         mac,
@@ -973,7 +975,28 @@ pub async fn run(
         usb_powered: snap.usb_powered,
         charging: snap.charging,
         animate_frames: 2,
+        boot_key,
+        tag_type: 0,
+        manufacturer_id: 0,
     };
+    {
+        let mut qr_buf = [0u8; 96];
+        let qr_url = od_device::boot_screen::format_boot_qr_url(
+            boot_info.mac,
+            boot_info.tag_type,
+            boot_info.manufacturer_id,
+            boot_info.boot_key,
+            &mut qr_buf,
+        );
+        esp_println::println!("boot: qr={}", qr_url);
+        if let Some(ref key) = boot_info.boot_key {
+            let mut key_hex = [0u8; 32];
+            esp_println::println!(
+                "boot: key={}",
+                od_device::boot_screen::format_boot_key_hex(key, &mut key_hex)
+            );
+        }
+    }
 
     let active_len = active_slice.len();
     app_cfg.apply_config(active_slice);
