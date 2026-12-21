@@ -549,3 +549,50 @@ fn v1_client_handles_mutual_auth_legacy_status_and_rejects_bad_proof() {
         Err(HandshakeError::Rejected(wire::AUTH_STATUS_RATE_LIMIT as u8))
     );
 }
+
+#[test]
+fn sec2_fragment_encoder_and_reassembler_agree_on_capacity_limits() {
+    let body_82 = [0x42u8; 82];
+    let body_96 = [0x55u8; od_crypto_rust::handshake::SEC2_MAX_BODY_LEN];
+    let body_97 = [0x77u8; od_crypto_rust::handshake::SEC2_MAX_BODY_LEN + 1];
+
+    // Exact ceiling (20), nominal (100), and high BLE MTU (244) all round-trip cleanly.
+    for (body, frag_max, expected_frags) in [
+        (&body_82[..], 20usize, 6usize),
+        (&body_82[..], 100usize, 1usize),
+        (&body_82[..], 244usize, 1usize),
+        (&body_96[..], 20usize, 6usize),
+    ] {
+        let mut frags = Vec::new();
+        let count = encode_sec2_fragments(
+            wire::CMD_SEC_AUTH as u8,
+            wire::OD_SEC2_AUTH_HELLO as u8,
+            body,
+            frag_max,
+            |f| {
+                frags.push(f.to_vec());
+                Ok::<_, ()>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count, expected_frags);
+        assert_eq!(frags.len(), expected_frags);
+        let (_, _, reassembled) = reassemble_all(&frags);
+        assert_eq!(reassembled, body);
+    }
+
+    // One-byte-over body is rejected before the first callback fires (A3).
+    let mut emitted = 0usize;
+    let err = encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &body_97,
+        20,
+        |_| {
+            emitted += 1;
+            Ok::<_, ()>(())
+        },
+    );
+    assert_eq!(err, Err(HandshakeError::MalformedFrame));
+    assert_eq!(emitted, 0);
+}

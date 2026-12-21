@@ -505,8 +505,6 @@ def analyze_call_chain(
         raise ValueError(f"no call path found from {main_root} to {target}")
 
     for root in poll_roots:
-        if root == main_root:
-            continue
         p, t = heaviest_from(root, None)
         if p is not None and t > best_total:
             best_path, best_total = p, t

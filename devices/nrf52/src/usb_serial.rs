@@ -173,7 +173,8 @@ fn dump_diag() {
     let iser1 = nvic.iser[1].read();
     let ispr0 = nvic.ispr[0].read();
     let ispr1 = nvic.ispr[1].read();
-    let primask = cortex_m::register::primask::read().is_active() as u8;
+    // `primask::read().is_active()` means interrupts are *enabled* (PRIMASK bit 0 == 0).
+    let primask_masked = u8::from(cortex_m::register::primask::read().is_inactive());
     let basepri = cortex_m::register::basepri::read();
     crate::usb_println!(
         "diag: nvic iser={:#010x}/{:#010x} ispr={:#010x}/{:#010x} primask={} basepri={:#x}",
@@ -181,7 +182,7 @@ fn dump_diag() {
         iser1,
         ispr0,
         ispr1,
-        primask,
+        primask_masked,
         basepri,
     );
 

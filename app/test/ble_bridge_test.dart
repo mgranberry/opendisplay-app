@@ -709,17 +709,23 @@ void main() {
       // Early cancellation must prevent any GATT writes after connect releases.
       expect(sharedDriver.writeCount, 0);
 
-      // Lease must be cleanly released so a subsequent attempt can proceed.
+      // Lease may still be in brief deferred recovery right after early cancel;
+      // wait up to 20ms for native teardown to settle, then verify reacquisition (B4).
       sharedDriver.connectGate = null;
       final testOwner = frb.bleAllocateOwnerId();
-      expect(
-        frb.bleTryAcquireDeviceLease(
+      var reacquired = false;
+      for (var i = 0; i < 20; i++) {
+        if (frb.bleTryAcquireDeviceLease(
           deviceKey: 'AA:BB:CC:DD:EE:99',
           ownerId: testOwner,
           jobId: BigInt.from(99999),
-        ),
-        isTrue,
-      );
+        )) {
+          reacquired = true;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      expect(reacquired, isTrue);
       // Owner-scoped retirement frees stranded leases cleanly.
       expect(frb.bleReleaseOwnerLeases(ownerId: testOwner), 1);
 

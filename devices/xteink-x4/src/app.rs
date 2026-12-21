@@ -986,22 +986,21 @@ pub async fn run(
         manufacturer_id: 0,
     };
     {
+        // Never emit pairing key material in normal boot logs (R2).
+        // The physical boot screen still renders the key/QR when SHOW_KEY_ON_SCREEN is set.
         let mut qr_buf = [0u8; 96];
         let qr_url = od_device::boot_screen::format_boot_qr_url(
             boot_info.mac,
             boot_info.tag_type,
             boot_info.manufacturer_id,
-            boot_info.boot_key,
+            None,
             &mut qr_buf,
         );
-        esp_println::println!("boot: qr={}", qr_url);
-        if let Some(ref key) = boot_info.boot_key {
-            let mut key_hex = [0u8; 32];
-            esp_println::println!(
-                "boot: key={}",
-                od_device::boot_screen::format_boot_key_hex(key, &mut key_hex)
-            );
-        }
+        esp_println::println!(
+            "boot: qr={} key_on_screen={}",
+            qr_url,
+            boot_info.boot_key.is_some()
+        );
     }
 
     let active_len = active_slice.len();

@@ -234,6 +234,17 @@ impl DeviceAuthSession {
         self.authenticated
     }
 
+    /// Returns `true` while either an authenticated session or a non-expired pending
+    /// challenge is active on this connection (`A2`).
+    pub fn is_active(&mut self, now_ms: u64) -> bool {
+        if let Some(pending) = self.pending {
+            if now_ms.saturating_sub(pending.issued_ms) > AUTH_CHALLENGE_TTL_MS {
+                self.pending = None;
+            }
+        }
+        self.is_authenticated(now_ms) || self.pending.is_some()
+    }
+
     /// Checks whether a plaintext command with 16-bit `opcode` is permitted at `now_ms`.
     pub fn check_plaintext_command(&mut self, opcode: u16, now_ms: u64) -> CommandAuthGate {
         if !self.config.is_locked() {

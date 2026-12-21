@@ -310,6 +310,7 @@ pub async fn run_thread_server<
     let identity = NetDeviceIdentity::from_ble_random_address_le(ble_addr);
     let _ = ot.srp_autostart();
 
+    let udp_service_bound = core::sync::atomic::AtomicBool::new(false);
     let register_srp = |refresh: bool| -> bool {
         if refresh {
             let _ = ot.srp_remove_all(true);
@@ -328,7 +329,7 @@ pub async fn run_thread_server<
         let formatted = FormattedTxt::from_metadata(&meta);
         let mut pairs = [("", &[][..]); 11];
         let count = formatted.entries(&mut pairs);
-        let services: &[&str] = if cfg.enable_udp {
+        let services: &[&str] = if udp_service_bound.load(core::sync::atomic::Ordering::Acquire) {
             &["_opendisplay._tcp", "_opendisplay._udp"]
         } else {
             &["_opendisplay._tcp"]
@@ -623,14 +624,18 @@ pub async fn run_thread_server<
             match udp_sock.bind(OPENDISPLAY_TCP_PORT) {
                 Ok(()) => {
                     udp_bound = true;
+                    udp_service_bound.store(true, core::sync::atomic::Ordering::Release);
                 }
                 Err(err) => {
+                    udp_service_bound.store(false, core::sync::atomic::Ordering::Release);
                     crate::usb_println!("thread: udp bind failed: {:?}", err);
                     if cfg.ready_flag.is_some() {
                         od_nrf::power::reboot();
                     }
                 }
             }
+        } else {
+            udp_service_bound.store(false, core::sync::atomic::Ordering::Release);
         }
         let mut ready_published = false;
 

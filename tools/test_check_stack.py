@@ -99,6 +99,54 @@ StackSizes [
             0x20000,
         )
 
+    def test_heavier_sibling_startup_branch_from_main_is_not_excluded(self) -> None:
+        disasm_fwd = """
+00000100 <<embassy_executor::raw::TaskStorage<foo::____embassy_main_task_inner_function>>::poll>:
+ 100: sub sp, #16
+ 104: bl 200 <foo::app::run::{closure#0}>
+ 108: bl 300 <setup>
+
+00000200 <foo::app::run::{closure#0}>:
+ 200: bx lr
+
+00000300 <setup>:
+ 300: bx lr
+"""
+        disasm_rev = """
+00000100 <<embassy_executor::raw::TaskStorage<foo::____embassy_main_task_inner_function>>::poll>:
+ 100: sub sp, #16
+ 104: bl 300 <setup>
+ 108: bl 200 <foo::app::run::{closure#0}>
+
+00000200 <foo::app::run::{closure#0}>:
+ 200: bx lr
+
+00000300 <setup>:
+ 300: bx lr
+"""
+        ss = {
+            "<embassy_executor::raw::TaskStorage<foo::____embassy_main_task_inner_function>>::poll": 128,
+            "foo::app::run::{closure#0}": 64,
+            "setup": 8192,
+        }
+        for disasm in (disasm_fwd, disasm_rev):
+            chain, total = check_stack.analyze_call_chain(disasm, "arm", stack_sizes=ss)
+            self.assertEqual(total, 8320)
+            self.assertEqual(chain[-1][0], "setup")
+
+        disasm_absent = """
+00000100 <<embassy_executor::raw::TaskStorage<foo::____embassy_main_task_inner_function>>::poll>:
+ 100: bl 300 <setup>
+
+00000200 <foo::app::run::{closure#0}>:
+ 200: bx lr
+
+00000300 <setup>:
+ 300: bx lr
+"""
+        with self.assertRaises(ValueError):
+            check_stack.analyze_call_chain(disasm_absent, "arm", stack_sizes=ss)
+
 
 class FallbackPrologueTests(unittest.TestCase):
     def test_arm_fallback_tracks_push_sub_and_rejects_unknown_sp(self) -> None:

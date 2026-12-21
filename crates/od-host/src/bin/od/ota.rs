@@ -1,7 +1,7 @@
 //! `od ota`: Unified Compressed OTA uploader (`0x00A0`–`0x00A3`) over BLE GATT
 //! (`0x2446`) or framed LAN/Thread/Wi-Fi TCP (`u16` LE length-prefixed).
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -145,12 +145,28 @@ fn compress_512b_zlib(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Typed read error so timeout retries never swallow framing/EOF/I/O failures (R3).
+#[derive(Debug)]
+enum OtaReadError {
+    Timeout,
+    Terminal(String),
+}
+
+impl From<OtaReadError> for String {
+    fn from(e: OtaReadError) -> Self {
+        match e {
+            OtaReadError::Timeout => "OTA reply timed out".into(),
+            OtaReadError::Terminal(msg) => msg,
+        }
+    }
+}
+
 /// Transport-neutral frame link for Unified Compressed OTA (`BLE` or `TCP`).
 #[allow(async_fn_in_trait)]
 trait OtaLink {
     fn ack_timeout_ms(&self) -> u64;
     async fn write_frame(&mut self, frame: &[u8], reliable: bool) -> Result<(), String>;
-    async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, String>;
+    async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError>;
     async fn close(&mut self);
 }
 
@@ -252,12 +268,16 @@ async fn run_ota_session<L: OtaLink>(
                 link.close().await;
                 return Err(format!("unexpected OTA_DATA reply: {other:?}"));
             }
-            Err(_) => {
+            Err(OtaReadError::Timeout) => {
                 retries += 1;
                 if retries > OTA_MAX_RETRIES {
                     link.close().await;
                     return Err("OTA_DATA timed out after max retries".into());
                 }
+            }
+            Err(OtaReadError::Terminal(msg)) => {
+                link.close().await;
+                return Err(msg);
             }
         }
     }
@@ -382,6 +402,52 @@ fn parse_ota_tcp_endpoint(spec: &str) -> Result<(String, u16), String> {
 
 struct TcpOtaLink {
     stream: TcpStream,
+    /// Preserved partial LAN header across timeouts so frame alignment is never lost (R3).
+    hdr_buf: [u8; LAN_HEADER_LEN],
+    hdr_pos: usize,
+    body_buf: Vec<u8>,
+    body_len: Option<usize>,
+    body_pos: usize,
+}
+
+impl TcpOtaLink {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            hdr_buf: [0u8; LAN_HEADER_LEN],
+            hdr_pos: 0,
+            body_buf: Vec::new(),
+            body_len: None,
+            body_pos: 0,
+        }
+    }
+
+    fn read_some_until(
+        stream: &mut TcpStream,
+        buf: &mut [u8],
+        deadline: Instant,
+        ctx: &str,
+    ) -> Result<usize, OtaReadError> {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(OtaReadError::Timeout)?;
+        stream
+            .set_read_timeout(Some(rem.max(Duration::from_millis(1))))
+            .map_err(|e| OtaReadError::Terminal(format!("TCP set_read_timeout: {e}")))?;
+        match std::io::Read::read(stream, buf) {
+            Ok(0) => Err(OtaReadError::Terminal(format!(
+                "TCP EOF while reading {ctx}"
+            ))),
+            Ok(n) => Ok(n),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                Err(OtaReadError::Timeout)
+            }
+            Err(e) => Err(OtaReadError::Terminal(format!("TCP read {ctx}: {e}"))),
+        }
+    }
 }
 
 impl OtaLink for TcpOtaLink {
@@ -396,30 +462,50 @@ impl OtaLink for TcpOtaLink {
             .map_err(|e| format!("TCP write: {e}"))
     }
 
-    async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, String> {
+    async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| "OTA reply timed out".to_string())?;
-            self.stream
-                .set_read_timeout(Some(rem.max(Duration::from_millis(1))))
-                .map_err(|e| format!("TCP set_read_timeout: {e}"))?;
-            let mut hdr = [0u8; LAN_HEADER_LEN];
-            self.stream
-                .read_exact(&mut hdr)
-                .map_err(|e| format!("TCP read header: {e}"))?;
-            let len = usize::from(u16::from_le_bytes(hdr));
-            if len == 0 || len > LAN_MAX_PAYLOAD {
-                return Err(format!("invalid LAN reply length {len}"));
+            while self.hdr_pos < LAN_HEADER_LEN {
+                let n = Self::read_some_until(
+                    &mut self.stream,
+                    &mut self.hdr_buf[self.hdr_pos..],
+                    deadline,
+                    "header",
+                )?;
+                self.hdr_pos += n;
             }
-            let mut raw = vec![0u8; len];
-            self.stream
-                .read_exact(&mut raw)
-                .map_err(|e| format!("TCP read payload: {e}"))?;
-            if is_ota_reply_frame(&raw) {
-                return decode_reply(&raw)
-                    .map_err(|e| format!("invalid OTA reply {raw:02x?}: {e:?}"));
+            let expected_len = match self.body_len {
+                Some(len) => len,
+                None => {
+                    let len = usize::from(u16::from_le_bytes(self.hdr_buf));
+                    if len == 0 || len > LAN_MAX_PAYLOAD {
+                        return Err(OtaReadError::Terminal(format!(
+                            "invalid LAN reply length {len}"
+                        )));
+                    }
+                    self.body_buf.resize(len, 0);
+                    self.body_pos = 0;
+                    self.body_len = Some(len);
+                    len
+                }
+            };
+            while self.body_pos < expected_len {
+                let n = Self::read_some_until(
+                    &mut self.stream,
+                    &mut self.body_buf[self.body_pos..expected_len],
+                    deadline,
+                    "payload",
+                )?;
+                self.body_pos += n;
+            }
+            self.hdr_pos = 0;
+            self.body_len = None;
+            self.body_pos = 0;
+            let raw = &self.body_buf[..expected_len];
+            if is_ota_reply_frame(raw) {
+                return decode_reply(raw).map_err(|e| {
+                    OtaReadError::Terminal(format!("invalid OTA reply {raw:02x?}: {e:?}"))
+                });
             }
         }
     }
@@ -461,7 +547,7 @@ fn run_tcp_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
     })?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(args.timeout_ms)));
-    let mut link = TcpOtaLink { stream };
+    let mut link = TcpOtaLink::new(stream);
     super::block_on_single(run_ota_session(&mut link, req, payload))
 }
 
@@ -501,12 +587,13 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
                 .map_err(|e| format!("BLE write: {e}"))
         }
 
-        async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, String> {
+        async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
             let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), self.rx.recv())
                 .await
-                .map_err(|_| "OTA reply timed out".to_string())?
-                .ok_or_else(|| "BLE notification stream closed".to_string())?;
-            decode_reply(&raw).map_err(|e| format!("invalid OTA reply {raw:02x?}: {e:?}"))
+                .map_err(|_| OtaReadError::Timeout)?
+                .ok_or_else(|| OtaReadError::Terminal("BLE notification stream closed".into()))?;
+            decode_reply(&raw)
+                .map_err(|e| OtaReadError::Terminal(format!("invalid OTA reply {raw:02x?}: {e:?}")))
         }
 
         async fn close(&mut self) {
@@ -648,10 +735,10 @@ mod tests {
             Ok(())
         }
 
-        async fn read_reply(&mut self, _timeout_ms: u64) -> Result<OtaReply, String> {
+        async fn read_reply(&mut self, _timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
             self.replies
                 .pop_front()
-                .ok_or_else(|| "scripted replies exhausted".to_string())
+                .ok_or_else(|| OtaReadError::Terminal("scripted replies exhausted".into()))
         }
 
         async fn close(&mut self) {}
@@ -715,5 +802,47 @@ mod tests {
             link.sent_data_seqs,
             vec![0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7]
         );
+    }
+
+    #[test]
+    fn tcp_ota_link_preserves_frame_alignment_across_partial_read_timeouts() {
+        use std::net::TcpListener;
+
+        let mut raw_ack = [0u8; 16];
+        let ack_len = od_ota::wire::encode_data_ack(
+            &OtaDataAck {
+                highest_seq: 42,
+                ack_mask: 0xFFFF,
+            },
+            &mut raw_ack,
+        )
+        .unwrap();
+        let framed = encode_lan_frame(&raw_ack[..ack_len]).unwrap();
+
+        for prefix_len in [0usize, 1, 3] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = TcpStream::connect(addr).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let mut link = TcpOtaLink::new(client);
+
+            if prefix_len > 0 {
+                server.write_all(&framed[..prefix_len]).unwrap();
+                server.flush().unwrap();
+            }
+            let err = super::super::block_on_single(link.read_reply(40)).unwrap_err();
+            assert!(
+                matches!(err, OtaReadError::Timeout),
+                "prefix={prefix_len} expected Timeout, got {err:?}"
+            );
+
+            server.write_all(&framed[prefix_len..]).unwrap();
+            server.flush().unwrap();
+            let reply = super::super::block_on_single(link.read_reply(100)).unwrap();
+            match reply {
+                OtaReply::DataAck(ack) => assert_eq!(ack.highest_seq, 42),
+                other => panic!("prefix={prefix_len} expected DataAck(42), got {other:?}"),
+            }
+        }
     }
 }

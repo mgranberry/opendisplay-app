@@ -1422,7 +1422,11 @@ class TransportRunner {
     var deferredRelease = false;
     if (attempt.connectAttempted && bleAddress != null) {
       var lastDisconnectSeq = attempt.connectSeq;
-      var activeDisconnect = _driver.disconnect(bleAddress);
+      // Use Future.sync so synchronous driver exceptions enter the same recovery
+      // path as async Future errors instead of stranding the native lease (B5).
+      var activeDisconnect = Future<void>.sync(
+        () => _driver.disconnect(bleAddress),
+      );
       var disconnectSettled = false;
       try {
         await activeDisconnect.timeout(_gattDisconnectTimeout);
@@ -1452,7 +1456,9 @@ class TransportRunner {
           attempt.isConnected &&
           attempt.connectSeq > lastDisconnectSeq) {
         lastDisconnectSeq = attempt.connectSeq;
-        activeDisconnect = _driver.disconnect(bleAddress);
+        activeDisconnect = Future<void>.sync(
+          () => _driver.disconnect(bleAddress),
+        );
         try {
           await activeDisconnect.timeout(_gattDisconnectTimeout);
           disconnectSettled = true;
@@ -1543,7 +1549,9 @@ class TransportRunner {
     while (attempt.isConnected) {
       if (attempt.connectSeq > lastDisconnectSeq) {
         lastDisconnectSeq = attempt.connectSeq;
-        final retryDisconnect = _driver.disconnect(bleAddress);
+        final retryDisconnect = Future<void>.sync(
+          () => _driver.disconnect(bleAddress),
+        );
         try {
           await retryDisconnect.timeout(_gattDisconnectTimeout);
         } catch (_) {}

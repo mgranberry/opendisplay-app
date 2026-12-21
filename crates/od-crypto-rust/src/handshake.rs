@@ -277,10 +277,14 @@ pub fn encode_sec2_fragments<E>(
     frag_max: usize,
     mut emit: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<usize, HandshakeError<E>> {
-    if frag_max <= SEC2_FRAG_HDR_LEN || frag_max > SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN {
+    // Reject oversized bodies and too-small ceilings before invoking `emit` (A3).
+    // High transport ceilings (e.g. BLE MTU 244) are clamped locally to what the
+    // paired `Sec2Reassembler` buffer can represent.
+    if body.len() > SEC2_MAX_BODY_LEN || frag_max <= SEC2_FRAG_HDR_LEN {
         return Err(HandshakeError::MalformedFrame);
     }
-    let chunk_cap = frag_max - SEC2_FRAG_HDR_LEN;
+    let effective_max = frag_max.min(SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN);
+    let chunk_cap = effective_max - SEC2_FRAG_HDR_LEN;
     let mut frame = [0u8; SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN];
     if body.is_empty() {
         frame[0] = 0x00;

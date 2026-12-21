@@ -690,9 +690,14 @@ impl<P: Copy + Eq> UdpSession<P> {
         .await;
         match step {
             Ok(FrameOutcome::Continue) => {
-                let busy =
-                    device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
+                let auth_active = self.auth.as_mut().is_some_and(|a| a.is_active(t_rx));
+                let busy = device.is_upload_active()
+                    || self.ota_rx.is_active()
+                    || cfg_writer.is_active()
+                    || auth_active;
                 if !busy {
+                    // Retire auth state together with peer ownership so lifetimes stay coupled (A2).
+                    self.auth = None;
                     cfg_writer.reset();
                     if let Some(g) = self.gen_id.take() {
                         let _ = device.disconnect(g);
