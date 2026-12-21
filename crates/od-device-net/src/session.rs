@@ -4,12 +4,9 @@
 //! [`od_device::SharedDevice`].
 
 use embedded_io_async::{Read, Write};
-use od_device::control::{
-    config_read_chunk_count, encode_config_chunk, encode_fw_version_reply, encode_ident_reply,
-    ControlCommitError, DeviceControl, MAX_CONFIG_CHUNK_FRAME_LEN, MAX_PROBE_REPLY_LEN,
-};
+use od_device::control::{dispatch_control_frame, ControlDispatchOutcome, DeviceControl};
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
-use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
+use od_device::storage::ConfigWriteReassembler;
 use od_device::{DeviceError, DisplaySink, SharedDevice};
 use od_proto::generated::wire_constants as wire;
 
@@ -130,156 +127,142 @@ where
     O: OtaSink,
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
 {
-    if frame.len() >= 2 && frame[0] == 0x00 {
-        let cmd_lo = u32::from(frame[1]);
-        if matches!(
+    if frame.len() >= 2
+        && frame[0] == 0x00
+        && matches!(
             u16::from(frame[1]),
             od_ota::wire::CMD_OTA_START
                 | od_ota::wire::CMD_OTA_DATA
                 | od_ota::wire::CMD_OTA_FINISH
                 | od_ota::wire::CMD_OTA_ABORT
-        ) {
-            let mut ota_reply = [0u8; 16];
-            let action = match device.inflater_mut() {
-                Some(inflater) => {
-                    ota_rx
-                        .handle_frame(
-                            frame,
-                            ota_sink,
-                            inflater,
-                            config_scratch,
-                            control.allow_write(),
-                            &mut ota_reply,
-                        )
-                        .await
-                }
-                None => {
-                    ota_reply[0] = wire::RESP_NACK as u8;
-                    ota_reply[1] = frame[1];
-                    ota_reply[2] = od_ota::wire::OtaErrorCode::BadState as u8;
-                    OtaAction::Reply(3)
-                }
-            };
-            cadence.on_activity(t_rx, ota_rx.is_active());
-            return match action {
-                OtaAction::None => Ok(FrameOutcome::Continue),
-                OtaAction::Reply(n) => {
-                    send_reply(&ota_reply[..n])
-                        .await
-                        .map_err(TcpSessionError::Frame)?;
-                    Ok(FrameOutcome::Continue)
-                }
-                OtaAction::RebootAfterReply(n) => {
-                    send_reply(&ota_reply[..n])
-                        .await
-                        .map_err(TcpSessionError::Frame)?;
-                    Ok(FrameOutcome::Reboot)
-                }
-            };
-        }
-        if frame.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
-            let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
-            let send = match encode_ident_reply(&control.ident(), &mut reply_buf) {
-                Ok(n) => &reply_buf[..n],
-                Err(_) => &[wire::RESP_NACK as u8, frame[1]],
-            };
-            send_reply(send).await.map_err(TcpSessionError::Frame)?;
-            cadence.on_activity(t_rx, false);
-            return Ok(FrameOutcome::Continue);
-        }
-        if frame.len() == 2 && cmd_lo == wire::CMD_FIRMWARE_VERSION {
-            let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
-            let send = match encode_fw_version_reply(&mut reply_buf) {
-                Ok(n) => &reply_buf[..n],
-                Err(_) => &[wire::RESP_NACK as u8, frame[1]],
-            };
-            send_reply(send).await.map_err(TcpSessionError::Frame)?;
-            cadence.on_activity(t_rx, false);
-            return Ok(FrameOutcome::Continue);
-        }
-        if frame.len() == 2 && cmd_lo == wire::CMD_CONFIG_READ {
-            let blob = control.current_config();
-            let chunks = config_read_chunk_count(blob.len());
-            for idx in 0..chunks {
-                let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
-                let send = match encode_config_chunk(blob, idx, &mut cbuf) {
-                    Ok(n) => &cbuf[..n],
-                    Err(_) => &[wire::RESP_NACK as u8, frame[1]],
-                };
-                send_reply(send).await.map_err(TcpSessionError::Frame)?;
+        )
+    {
+        let mut ota_reply = [0u8; 16];
+        let action = match device.inflater_mut() {
+            Some(inflater) => {
+                ota_rx
+                    .handle_frame(
+                        frame,
+                        ota_sink,
+                        inflater,
+                        config_scratch,
+                        control.allow_write(),
+                        &mut ota_reply,
+                    )
+                    .await
             }
-            control.clear_reboot_flag();
+            None => {
+                ota_reply[0] = wire::RESP_NACK as u8;
+                ota_reply[1] = frame[1];
+                ota_reply[2] = od_ota::wire::OtaErrorCode::BadState as u8;
+                OtaAction::Reply(3)
+            }
+        };
+        cadence.on_activity(t_rx, ota_rx.is_active());
+        return match action {
+            OtaAction::None => Ok(FrameOutcome::Continue),
+            OtaAction::Reply(n) => {
+                send_reply(&ota_reply[..n])
+                    .await
+                    .map_err(TcpSessionError::Frame)?;
+                Ok(FrameOutcome::Continue)
+            }
+            OtaAction::RebootAfterReply(n) => {
+                send_reply(&ota_reply[..n])
+                    .await
+                    .map_err(TcpSessionError::Frame)?;
+                Ok(FrameOutcome::Reboot)
+            }
+        };
+    }
+
+    match dispatch_control_frame(
+        frame,
+        device.is_upload_active() || ota_rx.is_active(),
+        control,
+        config_writer,
+        config_scratch,
+        async |reply| send_reply(reply).await.map_err(TcpSessionError::Frame),
+    )
+    .await?
+    {
+        ControlDispatchOutcome::Handled => {
             cadence.on_activity(t_rx, false);
             return Ok(FrameOutcome::Continue);
         }
-        if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
-            let mut nack_buf = [wire::RESP_NACK as u8, frame[1], 0];
-            let mut reboot = false;
-            let send: &[u8] = if device.is_upload_active() || ota_rx.is_active() {
-                nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
-                &nack_buf
-            } else {
-                match config_writer.push(frame, config_scratch) {
-                    ConfigWriteStep::PendingAck => &[wire::RESP_ACK as u8, frame[1]],
-                    ConfigWriteStep::Complete(blob) => {
-                        if !control.allow_write() {
-                            nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
-                            &nack_buf
-                        } else {
-                            match control.commit_config(blob).await {
-                                Ok(()) => {
-                                    reboot = true;
-                                    &[wire::RESP_ACK as u8, frame[1]]
-                                }
-                                Err(ControlCommitError::Busy) => {
-                                    nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
-                                    &nack_buf
-                                }
-                                Err(ControlCommitError::Failed) => {
-                                    nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
-                                    &nack_buf
-                                }
-                            }
-                        }
-                    }
-                    ConfigWriteStep::Nack(code) => {
-                        nack_buf[2] = code;
-                        &nack_buf
-                    }
-                }
-            };
-            send_reply(send).await.map_err(TcpSessionError::Frame)?;
-            cadence.on_activity(t_rx, false);
-            return Ok(if reboot {
-                FrameOutcome::Reboot
-            } else {
-                FrameOutcome::Continue
-            });
-        }
-        if frame.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
-            let accepted = control.power_off();
-            let reply = if accepted {
-                [wire::RESP_ACK as u8, frame[1]]
-            } else {
-                [wire::RESP_NACK as u8, frame[1]]
-            };
-            send_reply(&reply).await.map_err(TcpSessionError::Frame)?;
-            return Ok(if accepted {
-                FrameOutcome::Close
-            } else {
-                FrameOutcome::Continue
-            });
-        }
-        if frame.len() == 2 && cmd_lo == wire::CMD_REBOOT {
-            let ack = [wire::RESP_ACK as u8, frame[1]];
-            send_reply(&ack).await.map_err(TcpSessionError::Frame)?;
-            return Ok(FrameOutcome::Reboot);
-        }
+        ControlDispatchOutcome::Close => return Ok(FrameOutcome::Close),
+        ControlDispatchOutcome::Reboot => return Ok(FrameOutcome::Reboot),
+        ControlDispatchOutcome::Unhandled => {}
     }
 
     if ota_rx.is_active() {
         let nack = [wire::RESP_NACK as u8, frame.get(1).copied().unwrap_or(0)];
         send_reply(&nack).await.map_err(TcpSessionError::Frame)?;
+        return Ok(FrameOutcome::Continue);
+    }
+
+    // Handle Flex `CMD_DRIVE_WRITE_START` (`0x0085`) through the shared `SharedDevice`
+    // state machine (same path as `od-device-ble`).
+    if frame.len() >= 2 && frame[0] == 0x00 && u32::from(frame[1]) == wire::CMD_DRIVE_WRITE_START {
+        config_writer.reset();
+        let temp_c = control.temperature_c();
+        device.set_temperature_c(temp_c);
+        sink.set_temperature_c(temp_c);
+        let (reply, initial_offset) = device
+            .handle_drive_write_start_with_scratch(
+                generation,
+                frame,
+                control.current_config(),
+                Some(config_scratch),
+            )
+            .map_err(TcpSessionError::Device)?;
+        cadence.on_activity(t_rx, device.is_upload_active());
+        if reply.abort_pending {
+            sink.abort().await;
+        }
+        if reply.begin_frame_pending {
+            let display = reply.active_display.unwrap_or(control.ident().display);
+            sink.select_drive_mode(reply.drive_mode);
+            if sink.begin_frame(display, reply.partial_rect).await.is_err() {
+                device.abort_upload(generation);
+                sink.abort().await;
+                let nack = [
+                    wire::RESP_NACK as u8,
+                    wire::CMD_DRIVE_WRITE_START as u8,
+                    wire::OD_ERR_DRIVE_PANEL_BUSY as u8,
+                    reply.drive_mode.unwrap_or(0),
+                ];
+                send_reply(&nack).await.map_err(TcpSessionError::Frame)?;
+                return Ok(FrameOutcome::Continue);
+            }
+            if initial_offset < frame.len()
+                && device
+                    .feed_initial_drive_data_streaming(
+                        generation,
+                        &frame[initial_offset..],
+                        chunk_buf,
+                        async |offset, chunk| sink.write_chunk(offset as usize, chunk).await,
+                    )
+                    .await
+                    .is_err()
+            {
+                device.abort_upload(generation);
+                sink.abort().await;
+                let nack = [
+                    wire::RESP_NACK as u8,
+                    wire::CMD_DRIVE_WRITE_START as u8,
+                    wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+                    reply.drive_mode.unwrap_or(0),
+                ];
+                send_reply(&nack).await.map_err(TcpSessionError::Frame)?;
+                return Ok(FrameOutcome::Continue);
+            }
+        }
+        if !reply.response().is_empty() {
+            send_reply(reply.response())
+                .await
+                .map_err(TcpSessionError::Frame)?;
+        }
         return Ok(FrameOutcome::Continue);
     }
 

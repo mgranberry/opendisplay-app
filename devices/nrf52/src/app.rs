@@ -507,6 +507,16 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
             .store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
+    fn msd_payload(&self) -> Option<[u8; 14]> {
+        Some(od_device_ble::build_msd_payload_from(current_msd_telemetry(
+            self.reboot_flag.load(core::sync::atomic::Ordering::Relaxed),
+        )))
+    }
+
+    fn temperature_c(&self) -> i8 {
+        od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
+    }
+
     fn power_off(&mut self) -> bool {
         if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
             return false;
@@ -556,6 +566,10 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
 
     fn clear_reboot_flag(&mut self) {
         self.persistence.clear_reboot_flag();
+    }
+
+    fn temperature_c(&self) -> i8 {
+        od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
     }
 
     fn power_off(&mut self) -> bool {

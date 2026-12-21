@@ -459,6 +459,7 @@ pub async fn run_thread_server<
             .await
             {
                 Either::First(Ok(())) => {
+                    crate::usb_println!("thread: tcp accept");
                     // Clean up any stale UDP session before starting TCP.
                     if let Some(gen_id) = udp_gen.take() {
                         udp_ota_rx.abort_if_active(ota_sink).await;

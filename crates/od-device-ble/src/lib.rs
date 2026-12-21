@@ -16,11 +16,12 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use od_device::ota::{NoopOtaSink, OtaAction, OtaReceiver, OtaSink};
-use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
+use od_device::storage::ConfigWriteReassembler;
 use od_device::{
     DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink,
     LoggingSink, PartialRect, RefreshMode, SharedDevice, MAX_DEVICE_REPLY_LEN,
 };
+#[cfg(test)]
 use od_proto::config_read::NEXT_DATA_LEN;
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::FirmwareTarget;
@@ -44,7 +45,9 @@ const CHARACTERISTIC_CAPACITY: usize = 244;
 #[cfg(feature = "sleep-trace")]
 pub const CMD_SLEEP_TRACE: u8 = 0xA4;
 const OPENDISPLAY_BLE_SERVICE_UUID_16: u16 = 0x2446;
+#[cfg(test)]
 const MAX_PROBE_REPLY_LEN: usize = 128;
+#[cfg(test)]
 const MAX_CONFIG_CHUNK_FRAME_LEN: usize = 6 + NEXT_DATA_LEN;
 /// Shared per-session 4 KiB scratch buffer reused across mutually exclusive
 /// protocol phases: display image inflate, `CMD_CONFIG_WRITE` reassembly
@@ -1992,169 +1995,6 @@ where
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
                         }
-                        let cmd_lo = u32::from(bytes[1]);
-                        if bytes.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
-                            let mut probe_buf = [0u8; MAX_PROBE_REPLY_LEN];
-                            let send_slice = match encode_ident_reply(&config, &mut probe_buf) {
-                                Ok(len) => &probe_buf[..len],
-                                Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
-                            };
-                            if !notify_or_teardown(
-                                command,
-                                connection,
-                                send_slice,
-                                deadline,
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
-                        if bytes.len() == 2 && cmd_lo == wire::CMD_FIRMWARE_VERSION {
-                            let mut probe_buf = [0u8; MAX_PROBE_REPLY_LEN];
-                            let send_slice = match encode_fw_version_reply(&mut probe_buf) {
-                                Ok(len) => &probe_buf[..len],
-                                Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
-                            };
-                            if !notify_or_teardown(
-                                command,
-                                connection,
-                                send_slice,
-                                deadline,
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
-                        if bytes.len() == 2 && cmd_lo == wire::CMD_CONFIG_READ {
-                            let blob = persistence.current_config();
-                            let chunks = config_read_chunk_count(blob.len());
-                            let mut failed = false;
-                            for chunk_index in 0..chunks {
-                                let mut chunk_buf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
-                                let send_slice =
-                                    match encode_config_chunk(blob, chunk_index, &mut chunk_buf) {
-                                        Ok(len) => &chunk_buf[..len],
-                                        Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
-                                    };
-                                if !matches!(
-                                    select(
-                                        command.notify_raw(connection, send_slice, false),
-                                        Timer::at(deadline)
-                                    )
-                                    .await,
-                                    Either::First(Ok(()))
-                                ) {
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                            if failed {
-                                ota_rx.abort_if_active(ota_sink).await;
-                                teardown_session(
-                                    &mut client,
-                                    sink,
-                                    persistence,
-                                    &mut timings,
-                                    connection,
-                                    true,
-                                )
-                                .await;
-                                break;
-                            }
-                            persistence.clear_reboot_flag();
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
-                        if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
-                            let mut should_reboot = false;
-                            let send_slice: &[u8] =
-                                if client.is_upload_active() || ota_rx.is_active() {
-                                    &[
-                                        wire::RESP_NACK as u8,
-                                        bytes[1],
-                                        wire::OD_ERR_CONFIG_WRITE_BUSY as u8,
-                                    ]
-                                } else {
-                                    match config_writer.push(bytes, session_scratch) {
-                                        ConfigWriteStep::PendingAck => {
-                                            &[wire::RESP_ACK as u8, bytes[1]]
-                                        }
-                                        ConfigWriteStep::Complete(blob) => {
-                                            if !persistence.allow_write()
-                                                || !sink.validate_config_commit(blob)
-                                            {
-                                                &[
-                                                    wire::RESP_NACK as u8,
-                                                    bytes[1],
-                                                    wire::OD_ERR_CONFIG_WRITE_FAILED as u8,
-                                                ]
-                                            } else {
-                                                match persistence.commit_config(blob).await {
-                                                    Ok(()) => {
-                                                        should_reboot = true;
-                                                        &[wire::RESP_ACK as u8, bytes[1]]
-                                                    }
-                                                    Err(ConfigCommitError::Busy) => &[
-                                                        wire::RESP_NACK as u8,
-                                                        bytes[1],
-                                                        wire::OD_ERR_CONFIG_WRITE_BUSY as u8,
-                                                    ],
-                                                    Err(ConfigCommitError::Failed) => &[
-                                                        wire::RESP_NACK as u8,
-                                                        bytes[1],
-                                                        wire::OD_ERR_CONFIG_WRITE_FAILED as u8,
-                                                    ],
-                                                }
-                                            }
-                                        }
-                                        ConfigWriteStep::Nack(code) => {
-                                            &[wire::RESP_NACK as u8, bytes[1], code]
-                                        }
-                                    }
-                                };
-                            let notified = notify_or_teardown(
-                                command,
-                                connection,
-                                send_slice,
-                                deadline,
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                            )
-                            .await;
-                            if should_reboot {
-                                if notified {
-                                    Timer::after(REBOOT_FLUSH_DELAY).await;
-                                }
-                                disconnect_and_confirm_before_reboot(
-                                    connection,
-                                    startup,
-                                    persistence,
-                                )
-                                .await;
-                                persistence.reboot();
-                            }
-                            if !notified {
-                                break;
-                            }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
                         #[cfg(feature = "sleep-trace")]
                         if bytes[1] == CMD_SLEEP_TRACE {
                             let mut reply = [0; CHARACTERISTIC_CAPACITY];
@@ -2201,38 +2041,94 @@ where
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
                         }
-                        if bytes.len() == 2 && cmd_lo == wire::CMD_READ_MSD {
-                            let reply = build_read_msd_reply(persistence.msd_telemetry());
-                            if !notify_or_teardown(
-                                command,
-                                connection,
-                                &reply,
-                                deadline,
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
+                        struct BleControlAdapter<'a, S, P> {
+                            config: &'a ApplicationConfiguration<'a>,
+                            sink: &'a mut S,
+                            persistence: &'a mut P,
                         }
-                        if bytes.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
-                            let accepted = persistence.power_off();
-                            let reply = if accepted {
-                                [wire::RESP_ACK as u8, bytes[1]]
-                            } else {
-                                [wire::RESP_NACK as u8, bytes[1]]
-                            };
-                            let _ = select(
-                                command.notify_raw(connection, &reply, false),
-                                Timer::at(deadline),
-                            )
-                            .await;
-                            if accepted {
+                        impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
+                            for BleControlAdapter<'_, S, P>
+                        {
+                            fn ident(&self) -> od_device::control::DeviceIdentConfig {
+                                od_device::control::DeviceIdentConfig {
+                                    display: self.config.display,
+                                    target: self.config.target,
+                                    panel_ic_type: self.config.panel_ic_type,
+                                    board: self.config.board,
+                                }
+                            }
+                            fn current_config(&self) -> &[u8] {
+                                self.persistence.current_config()
+                            }
+                            async fn commit_config(
+                                &mut self,
+                                blob: &[u8],
+                            ) -> Result<(), od_device::control::ControlCommitError>
+                            {
+                                if !self.sink.validate_config_commit(blob) {
+                                    return Err(od_device::control::ControlCommitError::Failed);
+                                }
+                                self.persistence
+                                    .commit_config(blob)
+                                    .await
+                                    .map_err(|e| match e {
+                                        ConfigCommitError::Busy => {
+                                            od_device::control::ControlCommitError::Busy
+                                        }
+                                        ConfigCommitError::Failed => {
+                                            od_device::control::ControlCommitError::Failed
+                                        }
+                                    })
+                            }
+                            fn allow_write(&self) -> bool {
+                                self.persistence.allow_write()
+                            }
+                            fn clear_reboot_flag(&mut self) {
+                                self.persistence.clear_reboot_flag();
+                            }
+                            fn msd_payload(&self) -> Option<[u8; 14]> {
+                                Some(build_msd_payload_from(self.persistence.msd_telemetry()))
+                            }
+                            fn power_off(&mut self) -> bool {
+                                self.persistence.power_off()
+                            }
+                            fn reboot(&mut self) -> ! {
+                                self.persistence.reboot()
+                            }
+                        }
+                        let mut adapter = BleControlAdapter {
+                            config: &config,
+                            sink,
+                            persistence,
+                        };
+                        let outcome = od_device::control::dispatch_control_frame(
+                            bytes,
+                            client.is_upload_active() || ota_rx.is_active(),
+                            &mut adapter,
+                            &mut config_writer,
+                            session_scratch,
+                            async |reply| {
+                                if matches!(
+                                    select(
+                                        command.notify_raw(connection, reply, false),
+                                        Timer::at(deadline)
+                                    )
+                                    .await,
+                                    Either::First(Ok(()))
+                                ) {
+                                    Ok(())
+                                } else {
+                                    Err(())
+                                }
+                            },
+                        )
+                        .await;
+                        match outcome {
+                            Ok(od_device::control::ControlDispatchOutcome::Handled) => {
+                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                continue;
+                            }
+                            Ok(od_device::control::ControlDispatchOutcome::Close) => {
                                 Timer::after(REBOOT_FLUSH_DELAY).await;
                                 ota_rx.abort_if_active(ota_sink).await;
                                 teardown_session(
@@ -2246,20 +2142,30 @@ where
                                 .await;
                                 break;
                             }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
-                        if bytes.len() == 2 && cmd_lo == wire::CMD_REBOOT {
-                            let ack = [wire::RESP_ACK as u8, bytes[1]];
-                            let _ = select(
-                                command.notify_raw(connection, &ack, false),
-                                Timer::at(deadline),
-                            )
-                            .await;
-                            Timer::after(REBOOT_FLUSH_DELAY).await;
-                            disconnect_and_confirm_before_reboot(connection, startup, persistence)
+                            Ok(od_device::control::ControlDispatchOutcome::Reboot) => {
+                                Timer::after(REBOOT_FLUSH_DELAY).await;
+                                disconnect_and_confirm_before_reboot(
+                                    connection,
+                                    startup,
+                                    persistence,
+                                )
                                 .await;
-                            persistence.reboot();
+                                persistence.reboot();
+                            }
+                            Err(()) => {
+                                ota_rx.abort_if_active(ota_sink).await;
+                                teardown_session(
+                                    &mut client,
+                                    sink,
+                                    persistence,
+                                    &mut timings,
+                                    connection,
+                                    true,
+                                )
+                                .await;
+                                break;
+                            }
+                            Ok(od_device::control::ControlDispatchOutcome::Unhandled) => {}
                         }
                     }
                 }

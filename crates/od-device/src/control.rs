@@ -3,13 +3,15 @@
 //!
 //! Covers `CMD_READ_IDENT` (`0x0046`), `CMD_FIRMWARE_VERSION` (`0x0043`),
 //! `CMD_CONFIG_READ` (`0x0040`), `CMD_CONFIG_WRITE`/`CMD_CONFIG_CHUNK`
-//! (`0x0041`/`0x0042`), `CMD_POWER_OFF` (`0x000E`), and `CMD_REBOOT` (`0x000F`).
+//! (`0x0041`/`0x0042`), `CMD_READ_MSD` (`0x0045`), `CMD_POWER_OFF` (`0x000E`),
+//! and `CMD_REBOOT` (`0x000F`).
 
 use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, IdentityTail};
 use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
 
+use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use crate::DisplayConfiguration;
 
 pub const FW_VERSION_MAJOR: u8 = 3;
@@ -54,6 +56,15 @@ pub fn encode_ident_reply(
     )
     .map_err(|_| EncodeError::InvalidParameter)?;
     ResponseEncoder::encode_read_ident(&ident, out)
+}
+
+/// Encode `CMD_READ_MSD` (`0x0045`) reply (`[0x00, 0x45, msd[14]]`).
+pub fn encode_msd_reply(msd: &[u8; 14], out: &mut [u8]) -> Result<usize, EncodeError> {
+    let slot = out.get_mut(..16).ok_or(EncodeError::BufferTooShort)?;
+    slot[0] = wire::RESP_ACK as u8;
+    slot[1] = wire::CMD_READ_MSD as u8;
+    slot[2..16].copy_from_slice(msd);
+    Ok(16)
 }
 
 /// Encode `CMD_FIRMWARE_VERSION` (`0x0043`) reply.
@@ -127,8 +138,157 @@ pub trait DeviceControl {
         true
     }
     fn clear_reboot_flag(&mut self) {}
+    fn msd_payload(&self) -> Option<[u8; 14]> {
+        None
+    }
+    fn temperature_c(&self) -> i8 {
+        0x7f
+    }
     fn power_off(&mut self) -> bool {
         false
     }
     fn reboot(&mut self) -> !;
+}
+
+/// Outcome of dispatching one control command frame via [`dispatch_control_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlDispatchOutcome {
+    /// Not a control opcode; caller should dispatch to OTA/display handlers.
+    Unhandled,
+    /// Control command handled; keep the session open.
+    Handled,
+    /// Control command accepted `CMD_POWER_OFF`; caller should close the session.
+    Close,
+    /// Control command accepted `CMD_REBOOT` or committed config; caller should reboot.
+    Reboot,
+}
+
+/// Single-source-of-truth dispatcher for transport-neutral control opcodes:
+/// `CMD_READ_IDENT`, `CMD_FIRMWARE_VERSION`, `CMD_CONFIG_READ`, `CMD_CONFIG_WRITE`,
+/// `CMD_CONFIG_CHUNK`, `CMD_READ_MSD`, `CMD_POWER_OFF`, and `CMD_REBOOT`.
+pub async fn dispatch_control_frame<C, E, SendFn>(
+    frame: &[u8],
+    busy_for_config_write: bool,
+    control: &mut C,
+    config_writer: &mut ConfigWriteReassembler,
+    config_scratch: &mut [u8],
+    mut send_reply: SendFn,
+) -> Result<ControlDispatchOutcome, E>
+where
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+{
+    if frame.len() < 2 || frame[0] != 0x00 {
+        return Ok(ControlDispatchOutcome::Unhandled);
+    }
+    let cmd_lo = u32::from(frame[1]);
+
+    if frame.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
+        let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
+        let send = match encode_ident_reply(&control.ident(), &mut reply_buf) {
+            Ok(n) => &reply_buf[..n],
+            Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+        };
+        send_reply(send).await?;
+        return Ok(ControlDispatchOutcome::Handled);
+    }
+    if frame.len() == 2 && cmd_lo == wire::CMD_FIRMWARE_VERSION {
+        let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
+        let send = match encode_fw_version_reply(&mut reply_buf) {
+            Ok(n) => &reply_buf[..n],
+            Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+        };
+        send_reply(send).await?;
+        return Ok(ControlDispatchOutcome::Handled);
+    }
+    if frame.len() == 2 && cmd_lo == wire::CMD_READ_MSD {
+        let mut reply_buf = [0u8; 16];
+        let send = match control.msd_payload() {
+            Some(msd) => match encode_msd_reply(&msd, &mut reply_buf) {
+                Ok(n) => &reply_buf[..n],
+                Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+            },
+            None => &[wire::RESP_NACK as u8, frame[1]],
+        };
+        send_reply(send).await?;
+        return Ok(ControlDispatchOutcome::Handled);
+    }
+    if frame.len() == 2 && cmd_lo == wire::CMD_CONFIG_READ {
+        let blob = control.current_config();
+        let chunks = config_read_chunk_count(blob.len());
+        for idx in 0..chunks {
+            let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
+            let send = match encode_config_chunk(blob, idx, &mut cbuf) {
+                Ok(n) => &cbuf[..n],
+                Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+            };
+            send_reply(send).await?;
+        }
+        control.clear_reboot_flag();
+        return Ok(ControlDispatchOutcome::Handled);
+    }
+    if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
+        let mut nack_buf = [wire::RESP_NACK as u8, frame[1], 0];
+        let mut reboot = false;
+        let send: &[u8] = if busy_for_config_write {
+            nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
+            &nack_buf
+        } else {
+            match config_writer.push(frame, config_scratch) {
+                ConfigWriteStep::PendingAck => &[wire::RESP_ACK as u8, frame[1]],
+                ConfigWriteStep::Complete(blob) => {
+                    if !control.allow_write() {
+                        nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
+                        &nack_buf
+                    } else {
+                        match control.commit_config(blob).await {
+                            Ok(()) => {
+                                reboot = true;
+                                &[wire::RESP_ACK as u8, frame[1]]
+                            }
+                            Err(ControlCommitError::Busy) => {
+                                nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
+                                &nack_buf
+                            }
+                            Err(ControlCommitError::Failed) => {
+                                nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
+                                &nack_buf
+                            }
+                        }
+                    }
+                }
+                ConfigWriteStep::Nack(code) => {
+                    nack_buf[2] = code;
+                    &nack_buf
+                }
+            }
+        };
+        send_reply(send).await?;
+        return Ok(if reboot {
+            ControlDispatchOutcome::Reboot
+        } else {
+            ControlDispatchOutcome::Handled
+        });
+    }
+    if frame.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
+        let accepted = control.power_off();
+        let reply = if accepted {
+            [wire::RESP_ACK as u8, frame[1]]
+        } else {
+            [wire::RESP_NACK as u8, frame[1]]
+        };
+        send_reply(&reply).await?;
+        return Ok(if accepted {
+            ControlDispatchOutcome::Close
+        } else {
+            ControlDispatchOutcome::Handled
+        });
+    }
+    if frame.len() == 2 && cmd_lo == wire::CMD_REBOOT {
+        let ack = [wire::RESP_ACK as u8, frame[1]];
+        send_reply(&ack).await?;
+        return Ok(ControlDispatchOutcome::Reboot);
+    }
+
+    Ok(ControlDispatchOutcome::Unhandled)
 }

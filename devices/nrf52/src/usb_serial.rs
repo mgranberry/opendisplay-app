@@ -135,6 +135,21 @@ pub async fn run_usb_serial(
                 if buf[..n].windows(5).any(|w| w == b"RESET") {
                     od_nrf::power::reboot();
                 }
+                #[cfg(feature = "thread")]
+                if buf[..n].windows(5).any(|w| w == b"STATS") {
+                    let st = nrf_802154::rx_stats();
+                    crate::usb_println!(
+                        "802154: rx={} drop={} q={} busy={} rx_e={} tx_e={} tx_s={} tx_d={}",
+                        st.received,
+                        st.dropped,
+                        st.queue_len,
+                        st.status,
+                        st.rx_enter,
+                        st.tx_enter,
+                        st.tx_sched,
+                        st.tx_done,
+                    );
+                }
             }
         }
     };
