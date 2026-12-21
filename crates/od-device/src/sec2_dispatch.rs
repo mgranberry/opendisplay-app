@@ -28,6 +28,21 @@ use crate::security::{DeviceAuthSession, EncryptedFrameError, V1_SESSION_KEY_SLO
 /// Minimum length of a v1 encrypted frame: `[cmd:2][nonce_full:16][len:1][tag:12]`.
 pub const V1_MIN_ENCRYPTED_FRAME_LEN: usize = 2 + 16 + 1 + 12;
 
+/// Maximum plaintext payload length that fits inside `wire_cap` bytes after adding
+/// the v1 encrypted envelope overhead (`A10`).
+pub const fn v1_plaintext_budget(wire_cap: usize) -> usize {
+    wire_cap.saturating_sub(V1_MIN_ENCRYPTED_FRAME_LEN)
+}
+
+/// Returns `true` when `plain_len` fits inside `wire_cap` bytes after adding the
+/// v1 encrypted envelope overhead (`A10`).
+pub const fn v1_sealed_fits(plain_len: usize, wire_cap: usize) -> bool {
+    match plain_len.checked_add(V1_MIN_ENCRYPTED_FRAME_LEN) {
+        Some(total) => total <= wire_cap,
+        None => false,
+    }
+}
+
 /// Result of attempting to unwrap an incoming v1 encrypted frame before dispatch.
 pub enum V1UnwrapOutcome {
     /// Frame should be dispatched normally as plaintext.
@@ -604,4 +619,24 @@ pub fn build_claimed_security_config<'a>(
         b.push(&sec)?;
     }
     b.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a10_v1_payload_budget_and_mtu_boundaries() {
+        // Full config chunk is 100 plain bytes -> 131 sealed bytes.
+        // MTU 133 => 130 ATT value bytes (1 short). MTU 134 => 131 ATT value bytes (exact).
+        assert!(!v1_sealed_fits(100, 133 - 3));
+        assert!(v1_sealed_fits(100, 134 - 3));
+
+        // X4 sleep-trace: 23 header bytes + 68 per row. At MTU 247 (244 ATT value bytes):
+        // 3 rows = 227 plain bytes (258 sealed, overflows by 14); 2 rows = 159 plain bytes (fits).
+        let att_cap_247 = 247 - 3;
+        assert_eq!(v1_plaintext_budget(att_cap_247), 213);
+        assert!(!v1_sealed_fits(23 + 3 * 68, att_cap_247));
+        assert!(v1_sealed_fits(23 + 2 * 68, att_cap_247));
+    }
 }

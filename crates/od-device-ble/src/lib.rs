@@ -1596,6 +1596,13 @@ async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: ConfigPersist
     persistence: &mut P,
     timings: &mut TransferTimings,
 ) -> bool {
+    let att_payload_cap =
+        usize::from(connection.raw().att_mtu().saturating_sub(3)).min(CHARACTERISTIC_CAPACITY);
+    // Reject oversized notifications before trouble-host can silently truncate them to ATT MTU (A10).
+    if payload.len() > att_payload_cap {
+        teardown_session(client, sink, persistence, timings, connection, true).await;
+        return false;
+    }
     if matches!(
         select(
             command.notify_raw(connection, payload, false),
@@ -1949,11 +1956,47 @@ where
                         // before clearing the reboot flag (A9).
                         if let Some(op) = encrypted_opcode {
                             if bytes.len() == 2 && u32::from(bytes[1]) == wire::CMD_CONFIG_READ {
+                                let att_payload_cap =
+                                    usize::from(connection.raw().att_mtu().saturating_sub(3))
+                                        .min(CHARACTERISTIC_CAPACITY);
                                 let chunks = od_device::control::config_read_chunk_count(
                                     persistence.current_config().len(),
                                 );
-                                let mut all_sent = true;
+                                // Preflight every chunk's sealed size before emitting any byte (A10).
+                                let mut all_fit = true;
+                                {
+                                    let blob = persistence.current_config();
+                                    let mut cbuf =
+                                        [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
+                                    for idx in 0..chunks {
+                                        let plain_len = od_device::control::encode_config_chunk(
+                                            blob, idx, &mut cbuf,
+                                        )
+                                        .unwrap_or(2);
+                                        if !od_device::sec2_dispatch::v1_sealed_fits(
+                                            plain_len,
+                                            att_payload_cap,
+                                        ) {
+                                            all_fit = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !all_fit {
+                                    ota_rx.abort_if_active(ota_sink).await;
+                                    teardown_session(
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                        connection,
+                                        true,
+                                    )
+                                    .await;
+                                    break;
+                                }
                                 let mut sealed_buf = [0u8; 288];
+                                let mut stream_ok = true;
                                 for idx in 0..chunks {
                                     let sealed_len = {
                                         let blob = persistence.current_config();
@@ -1975,7 +2018,17 @@ where
                                         )
                                     };
                                     let Some(n) = sealed_len else {
-                                        all_sent = false;
+                                        ota_rx.abort_if_active(ota_sink).await;
+                                        teardown_session(
+                                            &mut client,
+                                            sink,
+                                            persistence,
+                                            &mut timings,
+                                            connection,
+                                            true,
+                                        )
+                                        .await;
+                                        stream_ok = false;
                                         break;
                                     };
                                     if !notify_or_teardown(
@@ -1990,21 +2043,13 @@ where
                                     )
                                     .await
                                     {
-                                        all_sent = false;
+                                        // `notify_or_teardown` already tore down the session.
+                                        ota_rx.abort_if_active(ota_sink).await;
+                                        stream_ok = false;
                                         break;
                                     }
                                 }
-                                if !all_sent {
-                                    ota_rx.abort_if_active(ota_sink).await;
-                                    teardown_session(
-                                        &mut client,
-                                        sink,
-                                        persistence,
-                                        &mut timings,
-                                        connection,
-                                        true,
-                                    )
-                                    .await;
+                                if !stream_ok {
                                     break;
                                 }
                                 persistence.clear_reboot_flag();
@@ -2114,8 +2159,13 @@ where
                         if bytes[1] == CMD_SLEEP_TRACE {
                             let mut reply = [0; CHARACTERISTIC_CAPACITY];
                             let raw = connection.raw();
-                            let limit =
-                                usize::from(raw.att_mtu().saturating_sub(3)).min(reply.len());
+                            let att_cap = usize::from(raw.att_mtu().saturating_sub(3));
+                            let budget = if encrypted_opcode.is_some() {
+                                od_device::sec2_dispatch::v1_plaintext_budget(att_cap)
+                            } else {
+                                att_cap
+                            };
+                            let limit = budget.min(reply.len());
                             let encrypted = raw.security_level().is_ok_and(|s| s.encrypted());
                             let busy = client.is_upload_active() || ota_rx.is_active();
                             if !encrypted && raw.is_bonded_peer() && !busy {
