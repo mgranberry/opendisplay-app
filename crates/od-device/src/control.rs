@@ -13,6 +13,32 @@ use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
 
 pub use od_crypto_rust::{BlockCipher128, SoftwareAes128};
 
+/// Narrow board-level cryptography and identity capability trait shared across
+/// BLE (`ConfigPersistence`) and IP (`DeviceControl`) adapters so each board
+/// wires its hardware TRNG, AES accelerator, and SEC2 identity in one place.
+pub trait BoardCrypto {
+    /// Fill `dest` with cryptographically strong random bytes (`A1`).
+    fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
+        false
+    }
+    /// Returns the board's AES-128 block cipher engine (hardware or software).
+    fn aes_engine(&self) -> &dyn BlockCipher128 {
+        &SoftwareAes128
+    }
+    /// 8-byte SEC2 device identifier (`UID`).
+    fn sec2_uid(&self) -> [u8; 8] {
+        [0; 8]
+    }
+    /// SEC2 device flags advertised during handshakes.
+    fn sec2_dflags(&self) -> u8 {
+        0
+    }
+    /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
+    fn sec2_claim_mode(&self) -> bool {
+        false
+    }
+}
+
 use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use crate::DisplayConfiguration;
 
