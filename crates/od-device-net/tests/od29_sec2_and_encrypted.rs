@@ -410,7 +410,7 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     base_b.push(&existing_sec).unwrap();
     let base_blob = base_b.finish().unwrap();
 
-    // A7: malformed non-empty base config (flipped CRC byte) must be rejected.
+    // A7: malformed non-empty base config (flipped CRC byte and truncated TLV) must be rejected.
     let mut bad_crc = base_blob.to_vec();
     *bad_crc.last_mut().unwrap() ^= 0xFF;
     let mut rejected_buf = [0u8; 256];
@@ -423,6 +423,17 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
         )
         .is_err(),
         "corrupt base config must not silently become a security-only replacement (A7)"
+    );
+    let truncated = &base_blob[..base_blob.len() - 5];
+    assert!(
+        build_claimed_security_config(
+            &claim_outcome.k_new,
+            claim_outcome.session_timeout_s,
+            truncated,
+            &mut rejected_buf,
+        )
+        .is_err(),
+        "truncated base config must not silently become a security-only replacement (A7)"
     );
 
     let mut committed_buf = [0u8; 256];

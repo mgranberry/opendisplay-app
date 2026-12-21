@@ -1554,28 +1554,33 @@ class TransportRunner {
       await Future<void>.delayed(Duration.zero);
     }
     if (initialDisconnect != null) {
-      try {
-        // Arm `teardownWake` before awaiting a potentially hung initial disconnect
-        // so either a late `true` or an explicit `false` immediately wakes recovery
-        // and re-evaluates `needsClose` / `connectSeq` (`B1`).
-        final wake = Completer<void>();
-        attempt.teardownWake = wake;
-        await Future.any<void>([initialDisconnect, wake.future]);
-      } catch (_) {}
+      // Only wait for the hung initial disconnect if no transition has already
+      // superseded it while the caller was awaiting the disconnect timeout (`B1`).
+      if (attempt.needsClose && attempt.connectSeq <= lastDisconnectSeq) {
+        try {
+          final wake = Completer<void>();
+          attempt.teardownWake = wake;
+          await Future.any<void>([initialDisconnect, wake.future]);
+        } catch (_) {}
+      }
     }
     // Loop until connect is terminal AND no observed/successful connection lacks closure (`B1`).
     while (attempt.needsClose) {
       if (attempt.connectSeq > lastDisconnectSeq) {
         lastDisconnectSeq = attempt.connectSeq;
+        final wake = Completer<void>();
+        attempt.teardownWake = wake;
         final retryDisconnect = Future<void>.sync(
           () => _driver.disconnect(bleAddress),
         );
         try {
           await retryDisconnect.timeout(_gattDisconnectTimeout);
         } catch (_) {}
-      }
-      if (!attempt.needsClose) {
-        break;
+        if (!attempt.needsClose || attempt.connectSeq > lastDisconnectSeq) {
+          continue;
+        }
+        await wake.future;
+        continue;
       }
       final wake = Completer<void>();
       attempt.teardownWake = wake;

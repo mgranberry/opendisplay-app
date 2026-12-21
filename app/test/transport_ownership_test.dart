@@ -1465,6 +1465,65 @@ void main() {
         c1.dispose();
         await driver1.dispose();
 
+        // Part 1b (B1d): Early `true` arriving BEFORE the initial disconnect timeout
+        // expires on a never-completing first disconnect must still trigger the
+        // corrective second disconnect and release the lease exactly once on `false`.
+        final driverEarly = _BarrierBleDriver();
+        var disconnectCallsEarly = 0;
+        final hungFirstDriver = _GatedSilentDisconnectBleDriver(
+          delegate: driverEarly,
+          onDisconnect: (key) async {
+            disconnectCallsEarly += 1;
+            if (disconnectCallsEarly == 1) {
+              await Completer<void>().future; // never completes
+            }
+          },
+        );
+        final cEarly = BleBridgeController(
+          driver: hungFirstDriver,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: _SimulatedAndroidOwnerFencing().channelForEngine(
+            106,
+          ),
+          disconnectTimeoutOverride: const Duration(milliseconds: 10),
+        );
+        await cEarly.bind();
+        const keyEarly = 'AA:BB:CC:DD:11:08';
+        await cEarly.registry.execute(
+          const ClaimTargetCommand(deviceKey: keyEarly),
+        );
+        final connectEnteredEarly = Completer<void>();
+        final connectGateEarly = Completer<void>();
+        driverEarly.connectEntered[keyEarly] = connectEnteredEarly;
+        driverEarly.connectGate[keyEarly] = connectGateEarly;
+
+        final upEarly = cEarly.sendTestPattern(deviceKeyOverride: keyEarly);
+        await connectEnteredEarly.future;
+        final cancelEarly = cEarly.cancelUpload(deviceKey: keyEarly);
+        // Emit `true` at ~1 ms, before the 10 ms initial disconnect timeout.
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+        connectGateEarly.complete();
+        await cancelEarly;
+        await upEarly;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        expect(disconnectCallsEarly, 2);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyEarly), isTrue);
+        expect(cEarly.transportRunner.debugLeaseReleaseCalls, 0);
+
+        driverEarly.emitConnection(keyEarly, false);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          frb.transportIsTargetLeased(canonicalTargetId: keyEarly),
+          isFalse,
+        );
+        expect(cEarly.transportRunner.debugLeaseReleaseCalls, 1);
+        await cEarly.close();
+        cEarly.dispose();
+        await driverEarly.dispose();
+
         // Part 2: Hung plugin disconnect() future unblocks as soon as OS delivers false,
         // AND close() while still recovering keeps ownerId registered so destroyEngine()
         // sweeps the Rust lease instead of orphaning it.

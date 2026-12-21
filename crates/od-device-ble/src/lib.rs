@@ -1852,13 +1852,16 @@ where
                     persistence,
                     client.is_upload_active() || ota_rx.is_active(),
                 );
+                let mut encrypted_opcode: Option<u16> = None;
+                let mut enc_plain = [0u8; 256];
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
+                    let now_ms = Instant::now().as_millis();
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         let mut auth_buf = [0u8; 23];
                         if let Some(n) = auth.dispatch_auth_frame(
                             bytes,
-                            Instant::now().as_millis(),
+                            now_ms,
                             |dest| persistence.fill_auth_random(dest),
                             &mut auth_buf,
                         ) {
@@ -1879,29 +1882,69 @@ where
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
                         }
-                        let mut auth_reply = [0u8; 2];
-                        if let Some(n) = auth.check_frame_plaintext(
+                        let mut enc_err = [0u8; 3];
+                        match od_device::sec2_dispatch::try_open_v1_command_session(
+                            &mut auth,
+                            persistence.aes_engine(),
                             bytes,
-                            Instant::now().as_millis(),
-                            &mut auth_reply,
+                            now_ms,
+                            &mut enc_plain,
+                            &mut enc_err,
                         ) {
-                            if !notify_or_teardown(
-                                command,
-                                connection,
-                                &auth_reply[..n],
-                                deadline,
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                            )
-                            .await
-                            {
-                                break;
+                            od_device::sec2_dispatch::V1UnwrapOutcome::Plaintext => {
+                                let mut auth_reply = [0u8; 2];
+                                if let Some(n) =
+                                    auth.check_frame_plaintext(bytes, now_ms, &mut auth_reply)
+                                {
+                                    if !notify_or_teardown(
+                                        command,
+                                        connection,
+                                        &auth_reply[..n],
+                                        deadline,
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                    continue;
+                                }
                             }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
+                            od_device::sec2_dispatch::V1UnwrapOutcome::Decrypted {
+                                opcode,
+                                plain_len,
+                            } => {
+                                encrypted_opcode = Some(opcode);
+                                packet = DevicePacket::copy_from(&enc_plain[..plain_len]).ok();
+                            }
+                            od_device::sec2_dispatch::V1UnwrapOutcome::Rejected { reply_len } => {
+                                if !notify_or_teardown(
+                                    command,
+                                    connection,
+                                    &enc_err[..reply_len],
+                                    deadline,
+                                    &mut client,
+                                    sink,
+                                    persistence,
+                                    &mut timings,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                continue;
+                            }
                         }
+                    }
+                }
+                if let Some(pkt) = &packet {
+                    let bytes = pkt.as_slice();
+                    if bytes.len() >= 2 && bytes[0] == 0 {
                         if od_ota::wire::is_ota_command_frame(bytes) {
                             let mut ota_reply = [0u8; 32];
                             // Publish transfer activity before awaiting flash/OTA setup so
@@ -2067,6 +2110,8 @@ where
                             sink,
                             persistence,
                         };
+                        let mut ctrl_plain = [0u8; 256];
+                        let mut ctrl_plain_len: Option<usize> = None;
                         let outcome = od_device::control::dispatch_control_frame(
                             bytes,
                             client.is_upload_active() || ota_rx.is_active(),
@@ -2074,6 +2119,11 @@ where
                             &mut config_writer,
                             session_scratch,
                             async |reply| {
+                                if encrypted_opcode.is_some() && reply.len() <= ctrl_plain.len() {
+                                    ctrl_plain[..reply.len()].copy_from_slice(reply);
+                                    ctrl_plain_len = Some(reply.len());
+                                    return Ok(());
+                                }
                                 if matches!(
                                     select(
                                         command.notify_raw(connection, reply, false),
@@ -2089,6 +2139,44 @@ where
                             },
                         )
                         .await;
+                        if let (Some(op), Some(len)) = (encrypted_opcode, ctrl_plain_len.take()) {
+                            let mut sealed_ctrl = [0u8; 288];
+                            let Some(n) = od_device::sec2_dispatch::seal_v1_reply_session(
+                                &mut auth,
+                                persistence.aes_engine(),
+                                op,
+                                &ctrl_plain[..len],
+                                Instant::now().as_millis(),
+                                &mut sealed_ctrl,
+                            ) else {
+                                // Never fall back to unprotected plaintext for a protected request (A8).
+                                ota_rx.abort_if_active(ota_sink).await;
+                                teardown_session(
+                                    &mut client,
+                                    sink,
+                                    persistence,
+                                    &mut timings,
+                                    connection,
+                                    true,
+                                )
+                                .await;
+                                break;
+                            };
+                            if !notify_or_teardown(
+                                command,
+                                connection,
+                                &sealed_ctrl[..n],
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
                         match outcome {
                             Ok(od_device::control::ControlDispatchOutcome::Handled) => {
                                 deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -2324,12 +2412,38 @@ where
                         upload_start = None;
                     }
                 }
-                if has_command
-                    && response_len > 0
-                    && !notify_or_teardown(
+                if has_command && response_len > 0 {
+                    let mut sealed_buf = [0u8; 288];
+                    let tx_slice: &[u8] = if let Some(op) = encrypted_opcode {
+                        let Some(n) = od_device::sec2_dispatch::seal_v1_reply_session(
+                            &mut auth,
+                            persistence.aes_engine(),
+                            op,
+                            &response[..response_len],
+                            Instant::now().as_millis(),
+                            &mut sealed_buf,
+                        ) else {
+                            // Never fall back to unprotected plaintext for a protected request (A8).
+                            ota_rx.abort_if_active(ota_sink).await;
+                            teardown_session(
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                                connection,
+                                true,
+                            )
+                            .await;
+                            break;
+                        };
+                        &sealed_buf[..n]
+                    } else {
+                        &response[..response_len]
+                    };
+                    if !notify_or_teardown(
                         command,
                         connection,
-                        &response[..response_len],
+                        tx_slice,
                         deadline,
                         &mut client,
                         sink,
@@ -2337,8 +2451,9 @@ where
                         &mut timings,
                     )
                     .await
-                {
-                    break;
+                    {
+                        break;
+                    }
                 }
                 if let Some((bf_display, bf_rect)) = deferred_begin_frame {
                     let bf_start = Instant::now();
