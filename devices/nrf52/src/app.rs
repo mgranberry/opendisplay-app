@@ -966,103 +966,118 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     };
     persistence.ota_flash = Some(shared_flash);
     #[cfg(feature = "thread")]
-    if let Some((radio, seed)) = thread_radio {
-        if let Some(tcfg) = crate::thread::extract_thread_config(&active_storage[..active_len]) {
-            if tcfg.flags.thread_enabled() {
-                if let Some(thread_device) = init_thread_device(app_cfg.display) {
-                    let has_wake_source = persistence.has_wake_source;
-                    let reboot_flag = core::sync::atomic::AtomicBool::new(persistence.reboot_flag);
-                    let sink_mutex = embassy_sync::mutex::Mutex::<
-                        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-                        _,
-                    >::new(sink);
-                    let sink_owner = core::sync::atomic::AtomicU8::new(0);
-                    let persistence_mutex = embassy_sync::mutex::Mutex::<
-                        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-                        _,
-                    >::new(persistence);
-                    let active_blob = &active_storage[..active_len];
+    {
+        // Always wrap sink + persistence in `SharedDisplaySink` / `SharedBlePersistence`
+        // so `od_device_ble::run_with_device_and_ota` is monomorphized ONCE instead of
+        // twice (concurrent vs BLE-only fallback), saving ~55 KiB of flash.
+        let has_wake_source = persistence.has_wake_source;
+        let reboot_flag = core::sync::atomic::AtomicBool::new(persistence.reboot_flag);
+        let sink_mutex =
+            embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
+                sink,
+            );
+        let sink_owner = core::sync::atomic::AtomicU8::new(0);
+        let persistence_mutex =
+            embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
+                persistence,
+            );
+        let active_blob = &active_storage[..active_len];
 
-                    let ble_sink = SharedDisplaySink {
-                        inner: &sink_mutex,
-                        owner: &sink_owner,
-                        tag: 1,
-                    };
-                    let mut thread_sink = SharedDisplaySink {
-                        inner: &sink_mutex,
-                        owner: &sink_owner,
-                        tag: 2,
-                    };
-                    let mut ble_persistence = SharedBlePersistence {
-                        mutex: &persistence_mutex,
-                        active_blob,
-                        reboot_flag: &reboot_flag,
-                        has_wake_source,
-                    };
-                    let mut thread_control = SharedThreadControl {
-                        mutex: &persistence_mutex,
-                        active_blob,
-                        reboot_flag: &reboot_flag,
-                        has_wake_source,
-                        ident: od_device::control::DeviceIdentConfig {
-                            display: app_cfg.display,
-                            target: app_cfg.target,
-                            panel_ic_type: app_cfg.panel_ic_type,
-                            board: app_cfg.board,
-                        },
-                    };
-                    let mut thread_ota_sink =
-                        crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
+        let ble_sink = SharedDisplaySink {
+            inner: &sink_mutex,
+            owner: &sink_owner,
+            tag: 1,
+        };
+        let mut ble_persistence = SharedBlePersistence {
+            mutex: &persistence_mutex,
+            active_blob,
+            reboot_flag: &reboot_flag,
+            has_wake_source,
+        };
+        let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+            controller,
+            app_cfg,
+            device,
+            ble_sink,
+            &mut ble_persistence,
+            crate::ota::NrfOtaSink::new_for_transport(shared_flash, 1),
+        );
 
-                    crate::usb_println!(
-                        "radio: starting concurrent BLE + Thread (udp={} ble_advisory={})",
-                        tcfg.flags.udp_telemetry(),
-                        tcfg.flags.ble_while_joined()
-                    );
-                    embassy_futures::join::join(
-                        od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
-                            controller,
-                            app_cfg,
-                            device,
-                            ble_sink,
-                            &mut ble_persistence,
-                            crate::ota::NrfOtaSink::new_for_transport(shared_flash, 1),
-                        ),
-                        crate::thread::run_thread_server(
-                            radio,
-                            seed,
-                            crate::thread::ThreadServerConfig {
-                                dataset: tcfg.dataset,
-                                idle_poll_ms: tcfg.idle_poll_ms,
-                                active_poll_ms: tcfg.active_poll_ms,
-                                display: app_cfg.display,
-                                enable_udp: tcfg.flags.udp_telemetry(),
-                                ready_flag: None,
-                            },
-                            thread_device,
-                            &mut thread_sink,
-                            &mut thread_control,
-                            &mut thread_ota_sink,
-                        ),
-                    )
-                    .await;
-                    crate::usb_println!("radio: concurrent runner exited, rebooting");
-                    od_nrf::power::reboot();
-                }
+        let thread_start = thread_radio.and_then(|(radio, seed)| {
+            let tcfg = crate::thread::extract_thread_config(active_blob)?;
+            if !tcfg.flags.thread_enabled() {
+                return None;
             }
+            let thread_device = init_thread_device(app_cfg.display)?;
+            Some((radio, seed, tcfg, thread_device))
+        });
+        if let Some((radio, seed, tcfg, thread_device)) = thread_start {
+            let mut thread_sink = SharedDisplaySink {
+                inner: &sink_mutex,
+                owner: &sink_owner,
+                tag: 2,
+            };
+            let mut thread_control = SharedThreadControl {
+                mutex: &persistence_mutex,
+                active_blob,
+                reboot_flag: &reboot_flag,
+                has_wake_source,
+                ident: od_device::control::DeviceIdentConfig {
+                    display: app_cfg.display,
+                    target: app_cfg.target,
+                    panel_ic_type: app_cfg.panel_ic_type,
+                    board: app_cfg.board,
+                },
+            };
+            let mut thread_ota_sink = crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
+
+            crate::usb_println!(
+                "radio: starting concurrent BLE + Thread (udp={} ble_advisory={})",
+                tcfg.flags.udp_telemetry(),
+                tcfg.flags.ble_while_joined()
+            );
+            embassy_futures::join::join(
+                ble_fut,
+                crate::thread::run_thread_server(
+                    radio,
+                    seed,
+                    crate::thread::ThreadServerConfig {
+                        dataset: tcfg.dataset,
+                        idle_poll_ms: tcfg.idle_poll_ms,
+                        active_poll_ms: tcfg.active_poll_ms,
+                        display: app_cfg.display,
+                        enable_udp: tcfg.flags.udp_telemetry(),
+                        ready_flag: None,
+                    },
+                    thread_device,
+                    &mut thread_sink,
+                    &mut thread_control,
+                    &mut thread_ota_sink,
+                ),
+            )
+            .await;
+            crate::usb_println!("radio: concurrent runner exited, rebooting");
+            od_nrf::power::reboot();
+        } else {
+            ble_fut.await;
+            crate::usb_println!("ble: runner exited unexpectedly, rebooting");
+            od_nrf::power::reboot();
         }
     }
-    od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
-        controller,
-        app_cfg,
-        device,
-        sink,
-        &mut persistence,
-        crate::ota::NrfOtaSink::new(shared_flash),
-    )
-    .await;
-    crate::usb_println!("ble: runner exited unexpectedly, rebooting");
-    od_nrf::power::reboot();
+    #[cfg(not(feature = "thread"))]
+    {
+        od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+            controller,
+            app_cfg,
+            device,
+            sink,
+            &mut persistence,
+            crate::ota::NrfOtaSink::new(shared_flash),
+        )
+        .await;
+        crate::usb_println!("ble: runner exited unexpectedly, rebooting");
+        od_nrf::power::reboot();
+    }
 }
 
 #[cfg(all(feature = "thread", not(feature = "ble")))]

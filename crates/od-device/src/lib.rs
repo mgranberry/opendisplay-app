@@ -1820,6 +1820,22 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         Ok(result)
     }
 
+    /// Single-monomorphization helper over `S: DisplaySink` so callers with
+    /// distinct outer generic parameters (e.g., TCP vs UDP reply closures) share
+    /// one `on_request_with_async_sink` instantiation.
+    pub async fn on_request_with_display_sink<S: DisplaySink>(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+        chunk_buf: &mut [u8],
+        sink: &mut S,
+    ) -> Result<DeviceReply, DeviceError> {
+        self.on_request_with_async_sink(generation, request, chunk_buf, async |offset, chunk| {
+            sink.write_chunk(offset as usize, chunk).await
+        })
+        .await
+    }
+
     pub async fn on_request_with_async_sink<E, F>(
         &mut self,
         generation: u32,

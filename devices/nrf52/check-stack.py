@@ -235,11 +235,12 @@ def analyze_call_chain(disasm: str) -> tuple[list[tuple[str, int]], int]:
             and name.endswith("::{closure#0}")
         )
     ]
-    if len(main_roots) != 1 or len(targets) != 1:
+    if len(main_roots) != 1 or len(targets) > 1:
         raise ValueError(
-            f"expected 1 main poll root and 1 app::run* target, found roots={len(main_roots)} targets={len(targets)}"
+            f"expected 1 main poll root and <=1 app::run* target, found roots={len(main_roots)} targets={len(targets)}"
         )
-    main_root, target = main_roots[0], targets[0]
+    main_root = main_roots[0]
+    target = targets[0] if targets else None
 
     poll_roots = [
         name

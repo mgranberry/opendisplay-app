@@ -250,9 +250,7 @@ where
     }
 
     let reply = device
-        .on_request_with_async_sink(generation, frame, chunk_buf, async |offset, chunk| {
-            sink.write_chunk(offset as usize, chunk).await
-        })
+        .on_request_with_display_sink(generation, frame, chunk_buf, sink)
         .await
         .map_err(TcpSessionError::Device)?;
 

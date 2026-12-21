@@ -195,6 +195,7 @@ pub struct NrfOtaSink<'a> {
 }
 
 impl<'a> NrfOtaSink<'a> {
+    #[allow(dead_code)]
     pub fn new(state_flash: &'a SharedFlash) -> Self {
         Self::new_for_transport(state_flash, 1)
     }

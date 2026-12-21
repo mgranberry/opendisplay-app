@@ -46,6 +46,8 @@
 - When modifying feature-gated code or shared APIs used by board crates, build all Cargo feature combinations (`--no-default-features`, default, and optional diagnostic features like `--features sleep-trial`) before finishing.
 - **Shared stateful scratch/decoder ownership**: Any command handler that can return an early NACK must check whether shared stateful resources (e.g., `DeviceCore::inflater`, `session_scratch`) are currently owned by an active transfer before mutating or resetting them.
 - **Rollback-preserving pre-reboot hooks**: Offline flash maintenance invoked after committing a new untrusted config or OTA slot must never reclaim `inactive_sector()` before the new image/config has booted and survived its healthy window, and must await explicit `GattConnectionEvent::Disconnected` rather than a fixed delay before running blocking flash operations.
+- **Avoid duplicate monomorphizations across board/transport paths**: never instantiate large generic async servers (`run_with_device_and_ota`, `serve_client`, `on_request_with_async_sink`) with multiple concrete sink/persistence types or distinct inline closures per call site; unify behind one wrapper type or a single helper over `S: DisplaySink` so BLE, Thread TCP, and Thread UDP share one codegen copy.
+- **Keep large buffers off async futures and call-site stacks**: place singleton embedded buffers (socket, frame, enet, scratch) in `StaticCell` initialized in place and pass `&mut` borrows into async tasks rather than moving large owned structs/arrays into `join(...)` futures; verify headroom with `cargo xtask check-stacks` before flashing.
 
 # Security
 - We don't write our own crypto.  Use off-the-shelf options available to us.

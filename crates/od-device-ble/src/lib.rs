@@ -2211,29 +2211,16 @@ where
                         );
                         let was_compressed = client.is_upload_compressed();
                         let pkt_start = Instant::now();
-                        let mut first_spi_chunk = true;
-                        let mut pkt_spi_us = 0u64;
-                        if let Ok(result) = client
-                            .process_packet_with_async_sink(
+                        let (pkt_res, pkt_spi_us) = client
+                            .process_packet_with_timed_sink(
                                 &packet,
                                 session_scratch,
-                                async |offset, packed| {
-                                    if first_spi_chunk {
-                                        first_spi_chunk = false;
-                                        timings.record_pkt_to_spi(pkt_start.elapsed().as_micros());
-                                    }
-                                    let spi_start = Instant::now();
-                                    let res = sink
-                                        .write_chunk(offset as usize, packed)
-                                        .await
-                                        .map_err(|_| ());
-                                    pkt_spi_us =
-                                        pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
-                                    res
-                                },
+                                sink,
+                                Some(&mut timings),
+                                pkt_start,
                             )
-                            .await
-                        {
+                            .await;
+                        if let Ok(result) = pkt_res {
                             let dispatch_us = pkt_start.elapsed().as_micros();
                             let reply_bytes = result.response();
                             response_len = reply_bytes.len();
@@ -2545,24 +2532,16 @@ where
                             );
                             let was_compressed = client.is_upload_compressed();
                             let pkt_start = Instant::now();
-                            let mut pkt_spi_us = 0u64;
-                            if let Ok(result) = client
-                                .process_packet_with_async_sink(
+                            let (pkt_res, pkt_spi_us) = client
+                                .process_packet_with_timed_sink(
                                     &pkt,
                                     session_scratch,
-                                    async |offset, packed| {
-                                        let spi_start = Instant::now();
-                                        let res = sink
-                                            .write_chunk(offset as usize, packed)
-                                            .await
-                                            .map_err(|_| ());
-                                        pkt_spi_us = pkt_spi_us
-                                            .saturating_add(spi_start.elapsed().as_micros());
-                                        res
-                                    },
+                                    sink,
+                                    None,
+                                    pkt_start,
                                 )
-                                .await
-                            {
+                                .await;
+                            if let Ok(result) = pkt_res {
                                 let dispatch_us = pkt_start.elapsed().as_micros();
                                 let non_spi_us = dispatch_us.saturating_sub(pkt_spi_us);
                                 timings.frames_rx = timings.frames_rx.saturating_add(1);
@@ -2791,18 +2770,45 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
     }
 
     // `serve_client` is the sole borrower during `MAX_CONNECTIONS == 1`, and the
-    // async `sink` closure only drives `DisplaySink::write_chunk`.
+    // async `sink` closure only drives `DisplaySink::write_chunk`. Keeping one
+    // helper avoids duplicating `DeviceCore::on_request_with_async_sink` across
+    // call sites in `serve_client`.
     #[allow(clippy::await_holding_refcell_ref)]
-    async fn process_packet_with_async_sink(
+    async fn process_packet_with_timed_sink<S: DisplaySink>(
         &self,
         packet: &DevicePacket,
         chunk_buf: &mut [u8],
-        sink: impl core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), ()>,
-    ) -> Result<DeviceReply, DeviceError> {
-        self.device
+        sink: &mut S,
+        mut timings: Option<&mut TransferTimings>,
+        pkt_start: Instant,
+    ) -> (Result<DeviceReply, DeviceError>, u64) {
+        let mut first_spi_chunk = true;
+        let mut pkt_spi_us = 0u64;
+        let res = self
+            .device
             .borrow_mut()
-            .on_request_with_async_sink(self.generation, packet.as_slice(), chunk_buf, sink)
-            .await
+            .on_request_with_async_sink(
+                self.generation,
+                packet.as_slice(),
+                chunk_buf,
+                async |offset, packed| {
+                    if first_spi_chunk {
+                        first_spi_chunk = false;
+                        if let Some(t) = timings.as_deref_mut() {
+                            t.record_pkt_to_spi(pkt_start.elapsed().as_micros());
+                        }
+                    }
+                    let spi_start = Instant::now();
+                    let write_res = sink
+                        .write_chunk(offset as usize, packed)
+                        .await
+                        .map_err(|_| ());
+                    pkt_spi_us = pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
+                    write_res
+                },
+            )
+            .await;
+        (res, pkt_spi_us)
     }
 
     #[allow(clippy::await_holding_refcell_ref, clippy::too_many_arguments)]
