@@ -11,6 +11,7 @@ class CompanionStandbyPolicyTest {
     @Before
     fun setUp() {
         CompanionPresenceTracker.clearForTests()
+        CompanionObservationTracker.clearForTests()
     }
 
     @Test
@@ -150,5 +151,131 @@ class CompanionStandbyPolicyTest {
 
         val shiftedCrop = WatchRegionHasher.hashArgbRegion(11, 20, 2, 2, base)
         assertTrue(d1 != shiftedCrop)
+    }
+
+    @Test
+    fun standbyCoordinator_keepsStandbyWhenObserverRegistrationThrowsOnSoleAssociatedMac() {
+        val mac = "AA:BB:CC:DD:EE:01"
+        val needsStandby = CompanionStandbyCoordinator.evaluateStandby(
+            hasEnabledRules = true,
+            hasBluetoothConnectPermission = true,
+            enabledTargetKeys = listOf("ble:$mac"),
+            associatedMacs = setOf(mac),
+            registerObserver = { throw SecurityException("CDM observer registration failed") },
+        )
+        assertTrue("failed registration must keep persistent standby", needsStandby)
+    }
+
+    @Test
+    fun standbyCoordinator_distinguishesIndependentConfirmationFromUnknownFailureAndResetsOnRestart() {
+        val mac = "AA:BB:CC:DD:EE:01"
+
+        // Unknown registration failure -> keep standby.
+        assertTrue(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = { false },
+            ),
+        )
+
+        // Independent live presence callback from OpenDisplayCompanionService confirms
+        // the OS observer is actually active -> standby can drop even if re-registration throws.
+        CompanionObservationTracker.markIndependentlyConfirmed(mac)
+        assertFalse(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = { throw IllegalStateException("already observing") },
+            ),
+        )
+
+        // Association removal / disassociation revokes coverage -> standby restored.
+        CompanionObservationTracker.onStoppedOrDisassociated(mac)
+        assertTrue(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = { false },
+            ),
+        )
+
+        // Successful registration drops standby; simulated service/process restart clears
+        // in-memory confirmation and requires fresh confirmation.
+        assertFalse(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = { true },
+            ),
+        )
+        CompanionObservationTracker.clearForTests()
+        assertTrue(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = { false },
+            ),
+        )
+    }
+
+    @Test
+    fun standbyCoordinator_handlesMixedLanUnpairedAndSuccessfulBleTargets() {
+        val ble1 = "AA:BB:CC:DD:EE:01"
+        val ble2 = "AA:BB:CC:DD:EE:02"
+
+        // Mixed LAN + confirmed BLE -> must keep standby.
+        assertTrue(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$ble1", "lan:192.168.88.50:2446"),
+                associatedMacs = setOf(ble1),
+                registerObserver = { true },
+            ),
+        )
+
+        // Unpaired BLE + confirmed BLE -> must keep standby.
+        assertTrue(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$ble1", "ble:$ble2"),
+                associatedMacs = setOf(ble1),
+                registerObserver = { true },
+            ),
+        )
+
+        // Both BLE targets associated, but one registration fails -> must keep standby.
+        assertTrue(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$ble1", "ble:$ble2"),
+                associatedMacs = setOf(ble1, ble2),
+                registerObserver = { it == ble1 },
+            ),
+        )
+
+        // Both BLE targets associated and confirmed -> standby can drop.
+        assertFalse(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$ble1", "ble:$ble2"),
+                associatedMacs = setOf(ble1, ble2),
+                registerObserver = { true },
+            ),
+        )
     }
 }

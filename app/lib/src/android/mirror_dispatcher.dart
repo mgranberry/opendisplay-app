@@ -305,17 +305,26 @@ class MirrorDispatcher {
             if (effectivePrivacy == MirrorPrivacyFilter.full &&
                 match.expectsRemoteView &&
                 !match.hasRemoteView) {
-              debugPrint(
-                '[mirror] rule=${liveRule.id} target=$targetKey deferred: waiting for RemoteViews',
-              );
-              if (activeClaim != null) {
-                await ruleStore.completeClaimDeferred(
-                  activeClaim.attemptId,
-                  retryDelayMs: 5000,
+              if (match.remoteViewRecaptureExhausted) {
+                debugPrint(
+                  '[mirror] rule=${liveRule.id} target=$targetKey skipped: RemoteViews recapture exhausted',
                 );
+                final c = activeClaim;
                 activeClaim = null;
+                await resolveNoSend(liveRule.id, c);
+              } else {
+                debugPrint(
+                  '[mirror] rule=${liveRule.id} target=$targetKey deferred: waiting for RemoteViews',
+                );
+                if (activeClaim != null) {
+                  await ruleStore.completeClaimDeferred(
+                    activeClaim.attemptId,
+                    retryDelayMs: 5000,
+                  );
+                  activeClaim = null;
+                }
+                invalidFrameDeferred = true;
               }
-              invalidFrameDeferred = true;
               skipped++;
               continue;
             }

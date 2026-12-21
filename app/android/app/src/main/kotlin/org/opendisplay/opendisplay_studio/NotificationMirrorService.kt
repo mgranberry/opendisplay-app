@@ -55,18 +55,22 @@ class NotificationMirrorService : NotificationListenerService() {
         private const val MAX_PICTURE_HEIGHT = 600
         private const val MAX_ICON_SIZE = 96
         private const val INITIAL_SETTLE_MS = 2_500L
+        internal const val MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS = 3
 
         @Volatile
         private var connectedAtMs: Long = 0L
 
+        @Volatile
+        private var activeInstance: NotificationMirrorService? = null
+
         private val lock = Any()
-        private val mainHandler = Handler(Looper.getMainLooper())
+        private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
         private val inboxExecutor = Executors.newSingleThreadExecutor()
         private val seq = AtomicLong(0L)
         private val captured = ArrayDeque<Map<String, Any?>>()
         private val assetsByKey = ConcurrentHashMap<String, NotificationAssets>()
         private val fingerprintByKey = ConcurrentHashMap<String, String>()
-        private val watchCrcByPackage = ConcurrentHashMap<String, Long>()
+        private val recaptureAttemptsByKey = ConcurrentHashMap<String, Int>()
         private val listeners = CopyOnWriteArraySet<(Long, List<Map<String, Any?>>) -> Unit>()
 
         fun isAccessEnabled(context: Context): Boolean {
@@ -81,8 +85,11 @@ class NotificationMirrorService : NotificationListenerService() {
             }
         }
 
-        fun getCaptured(): List<Map<String, Any?>> = synchronized(lock) {
-            captured.toList()
+        fun getCaptured(): List<Map<String, Any?>> {
+            activeInstance?.recaptureMissingRemoteViewsFromActive()
+            return synchronized(lock) {
+                captured.toList()
+            }
         }
 
         fun getAssets(key: String): Map<String, ByteArray?>? {
@@ -99,7 +106,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 captured.clear()
                 assetsByKey.clear()
                 fingerprintByKey.clear()
-                watchCrcByPackage.clear()
+                recaptureAttemptsByKey.clear()
                 seq.incrementAndGet() to emptyList<Map<String, Any?>>()
             }
             notifyListeners(version, snapshot)
@@ -118,6 +125,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 captured.clear()
                 assetsByKey.clear()
                 fingerprintByKey.clear()
+                recaptureAttemptsByKey.clear()
                 for ((meta, assets) in items.take(MAX_CAPTURED)) {
                     captured.addLast(meta)
                     val key = meta["key"] as? String
@@ -149,6 +157,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 if (key != null) {
                     captured.removeAll { it["key"] == key }
                     assetsByKey.remove(key)
+                    recaptureAttemptsByKey.remove(key)
                     if (fp != null) fingerprintByKey[key] = fp
                 }
                 captured.addFirst(item)
@@ -161,6 +170,7 @@ class NotificationMirrorService : NotificationListenerService() {
                     if (evictedKey != null) {
                         assetsByKey.remove(evictedKey)
                         fingerprintByKey.remove(evictedKey)
+                        recaptureAttemptsByKey.remove(evictedKey)
                     }
                 }
                 Triple(true, seq.incrementAndGet(), captured.toList())
@@ -177,10 +187,104 @@ class NotificationMirrorService : NotificationListenerService() {
                 val removedMeta = captured.removeAll { it["key"] == key }
                 val removedAssets = assetsByKey.remove(key) != null
                 fingerprintByKey.remove(key)
+                recaptureAttemptsByKey.remove(key)
                 if (!removedMeta && !removedAssets) return false
                 seq.incrementAndGet() to captured.toList()
             }
             notifyListeners(version, snapshot)
+            return true
+        }
+
+        /**
+         * Bounded recapture helper (`M3`): for any captured notification with
+         * `expectsRemoteView == true && hasRemoteView != true` and fewer than
+         * [MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS] attempts, invokes [recapture]
+         * on the live notification key. Updates the snapshot in place if
+         * inflation succeeds, or marks `remoteViewRecaptureExhausted = true`
+         * once the retry bound is reached so the dispatcher stops spinning.
+         */
+        internal fun recaptureMissingRemoteViews(
+            recapture: (String) -> Pair<Map<String, Any?>, NotificationAssets?>?,
+        ): Boolean {
+            val missingKeys = synchronized(lock) {
+                captured.mapNotNull { item ->
+                    val key = item["key"] as? String ?: return@mapNotNull null
+                    val expects = item["expectsRemoteView"] == true
+                    val has = item["hasRemoteView"] == true
+                    val attempts = recaptureAttemptsByKey[key] ?: 0
+                    if (expects && !has && attempts < MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS) {
+                        key
+                    } else {
+                        null
+                    }
+                }
+            }
+            if (missingKeys.isEmpty()) return false
+            var anyUpdated = false
+            for (key in missingKeys) {
+                val fresh = recapture(key)
+                val freshMeta = fresh?.first
+                val freshAssets = fresh?.second
+                val (updated, version, snapshot) = synchronized(lock) {
+                    val idx = captured.indexOfFirst { it["key"] == key }
+                    if (idx < 0) {
+                        Triple(false, 0L, emptyList<Map<String, Any?>>())
+                    } else if (freshMeta != null && freshMeta["hasRemoteView"] == true) {
+                        captured.removeAt(idx)
+                        captured.add(idx, freshMeta)
+                        if (freshAssets != null) {
+                            assetsByKey[key] = freshAssets
+                        }
+                        val fp = freshMeta["contentFingerprint"] as? String
+                        if (fp != null) {
+                            fingerprintByKey[key] = fp
+                        }
+                        recaptureAttemptsByKey.remove(key)
+                        Triple(true, seq.incrementAndGet(), captured.toList())
+                    } else {
+                        val nextAttempts = (recaptureAttemptsByKey[key] ?: 0) + 1
+                        recaptureAttemptsByKey[key] = nextAttempts
+                        val existing = captured.removeAt(idx).toMutableMap()
+                        existing["remoteViewRecaptureAttempts"] = nextAttempts
+                        existing["remoteViewRecaptureExhausted"] =
+                            nextAttempts >= MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS
+                        captured.add(idx, existing)
+                        Triple(true, seq.incrementAndGet(), captured.toList())
+                    }
+                }
+                if (updated) {
+                    anyUpdated = true
+                    notifyListeners(version, snapshot)
+                }
+            }
+            return anyUpdated
+        }
+
+        /**
+         * Pure, JVM-testable admission path for [onNotificationPosted] (`M1` + `M3`).
+         *
+         * - Suppresses identical reposts (keepalive `postTime` bumps) via exact
+         *   full-frame [pushIfChanged] fingerprint equality.
+         * - Never suppresses changed notifications using source-bitmap watch
+         *   crops (`M1`): target-space scaling, margins, centering, and privacy
+         *   rendering are authoritative in Dart.
+         * - Never drops an `expectsRemoteView && !hasRemoteView` notification
+         *   before durable inbox recording (`M3`), so the dispatcher admits the
+         *   attempt, preserves the mismatched-fallback guard (zero uploads),
+         *   and runs bounded recapture on retry.
+         */
+        internal fun ingestPosted(
+            meta: Map<String, Any?>,
+            assets: NotificationAssets?,
+            recordDemand: (packageName: String, captureVersion: Long) -> Unit,
+        ): Boolean {
+            val pkg = meta["packageName"] as? String ?: return false
+            val changed = pushIfChanged(meta, assets)
+            if (!changed) {
+                return false
+            }
+            val captureVer = seq.get()
+            recordDemand(pkg, captureVer)
             return true
         }
 
@@ -193,11 +297,12 @@ class NotificationMirrorService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        activeInstance = this
         connectedAtMs = System.currentTimeMillis()
         try {
             val active = activeNotifications ?: return
             val encoded = active
-                .mapNotNull { sbn -> encodeNotification(sbn)?.let { it.first to it.second } }
+                .mapNotNull { sbn -> encodeNotification(sbn) }
                 .sortedByDescending { (it.first["postTimeMs"] as? Long) ?: 0L }
                 .take(MAX_CAPTURED)
             replaceAll(encoded)
@@ -212,9 +317,32 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         // Treat listener disconnect as unavailable, never as confirmed removal.
         clearCaptured()
         super.onListenerDisconnected()
+    }
+
+    override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        super.onDestroy()
+    }
+
+    private fun recaptureMissingRemoteViewsFromActive() {
+        val activeByKey = try {
+            activeNotifications?.associateBy { it.key }.orEmpty()
+        } catch (_: SecurityException) {
+            emptyMap()
+        }
+        if (activeByKey.isEmpty()) return
+        recaptureMissingRemoteViews { key ->
+            val sbn = activeByKey[key] ?: return@recaptureMissingRemoteViews null
+            encodeNotification(sbn)
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -242,58 +370,34 @@ class NotificationMirrorService : NotificationListenerService() {
             }
             return
         }
-        val (meta, assets, watchCrc) = encoded
-        val changed = pushIfChanged(meta, assets)
-        if (!changed) {
-            // Identical notification content (e.g. keepalive postTime bump):
-            // do not persist demand or wake Flutter/JobScheduler.
-            return
-        }
-        // If this notification declares a custom RemoteViews that failed to
-        // inflate, do not wake background sync to send a mismatched fallback.
-        if (meta["expectsRemoteView"] == true && meta["hasRemoteView"] != true) {
-            return
-        }
-        // Native watch-region pre-filter: when every enabled rule for `pkg`
-        // declares a watch region (projected into `WakeupPlan.packageWatchRegions`)
-        // and the exact full-resolution crop CRC32 is unchanged since the last
-        // observed frame for the same region, skip waking the headless Flutter
-        // engine (saving ~90% of background phone wakes on 30 s countdowns like
-        // Dexcom G7; heartbeats still fire independently via `nextGlobalWakeAtMs`).
-        if (watchCrc != null) {
-            val prevCrc = watchCrcByPackage.put(pkg, watchCrc)
-            if (prevCrc != null && prevCrc == watchCrc) {
-                return
-            }
-        } else {
-            watchCrcByPackage.remove(pkg)
-        }
-        // Persist durable native demand off the main thread BEFORE choosing or
-        // waking an engine — even while MainActivity is visible so hiding/killing
-        // before debounce cannot lose the latest update (`OD-146`).
-        val captureVer = seq.get()
+        val (meta, assets) = encoded
         val appCtx = applicationContext
-        inboxExecutor.execute {
-            MirrorDemandInbox.recordPackageChange(
-                appCtx,
-                pkg,
-                MirrorDemandInbox.CHANGE_UPDATED,
-                captureVer,
-            )
-            if (!MainActivity.isInForeground) {
-                val now = System.currentTimeMillis()
-                val settleRem = (connectedAtMs + INITIAL_SETTLE_MS - now).coerceAtLeast(0L)
-                val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
+        ingestPosted(meta, assets) { postedPkg, captureVer ->
+            // Persist durable native demand off the main thread BEFORE choosing or
+            // waking an engine — even while MainActivity is visible so hiding/killing
+            // before debounce cannot lose the latest update (`OD-146`).
+            inboxExecutor.execute {
+                MirrorDemandInbox.recordPackageChange(
                     appCtx,
-                    pkg,
-                    watchRegionChanged = true,
+                    postedPkg,
+                    MirrorDemandInbox.CHANGE_UPDATED,
+                    captureVer,
                 )
-                if (delayMs != null) {
-                    val effectiveDelay = maxOf(delayMs, settleRem)
-                    if (effectiveDelay == 0L) {
-                        MirrorBackgroundService.triggerImmediate(appCtx)
-                    } else {
-                        MirrorBackgroundService.triggerDelayed(appCtx, effectiveDelay)
+                if (!MainActivity.isInForeground) {
+                    val now = System.currentTimeMillis()
+                    val settleRem = (connectedAtMs + INITIAL_SETTLE_MS - now).coerceAtLeast(0L)
+                    val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
+                        appCtx,
+                        postedPkg,
+                        watchRegionChanged = true,
+                    )
+                    if (delayMs != null) {
+                        val effectiveDelay = maxOf(delayMs, settleRem)
+                        if (effectiveDelay == 0L) {
+                            MirrorBackgroundService.triggerImmediate(appCtx)
+                        } else {
+                            MirrorBackgroundService.triggerDelayed(appCtx, effectiveDelay)
+                        }
                     }
                 }
             }
@@ -322,7 +426,7 @@ class NotificationMirrorService : NotificationListenerService() {
 
     private fun encodeNotification(
         sbn: StatusBarNotification,
-    ): Triple<Map<String, Any?>, NotificationAssets?, Long?>? {
+    ): Pair<Map<String, Any?>, NotificationAssets?>? {
         if (sbn.packageName == applicationContext.packageName) {
             return null
         }
@@ -351,15 +455,11 @@ class NotificationMirrorService : NotificationListenerService() {
         @Suppress("DEPRECATION")
         val expectsRemoteView =
             notification.bigContentView != null || notification.contentView != null
-        val watchRegion = MirrorJobScheduler.watchRegionForPackage(
-            applicationContext,
-            sbn.packageName,
-        )
-        val (remoteViewPng, watchCrc) = extractRemoteViewPngOnMain(notification, watchRegion)
+        val remoteViewPng = extractRemoteViewPngOnMain(notification)
         val picturePng = extractPicturePng(notification)
         val largeIconPng = extractLargeIconPng(notification)
 
-        if (title.isEmpty() && body.isEmpty() && remoteViewPng == null && picturePng == null) {
+        if (title.isEmpty() && body.isEmpty() && remoteViewPng == null && picturePng == null && !expectsRemoteView) {
             return null
         }
 
@@ -406,8 +506,10 @@ class NotificationMirrorService : NotificationListenerService() {
             "expectsRemoteView" to expectsRemoteView,
             "hasLargeIcon" to (largeIconPng != null),
             "contentFingerprint" to fingerprint,
+            "remoteViewRecaptureAttempts" to 0,
+            "remoteViewRecaptureExhausted" to false,
         )
-        return Triple(meta, assets, watchCrc)
+        return meta to assets
     }
 
     private fun computeContentFingerprint(
@@ -489,18 +591,15 @@ class NotificationMirrorService : NotificationListenerService() {
         return legacy?.let { encodeScaledPng(it, MAX_ICON_SIZE, MAX_ICON_SIZE) }
     }
 
-    private fun extractRemoteViewPngOnMain(
-        notification: Notification,
-        watchRegion: FloatArray?,
-    ): Pair<ByteArray?, Long?> {
+    private fun extractRemoteViewPngOnMain(notification: Notification): ByteArray? {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            return extractRemoteViewPng(notification, watchRegion)
+            return extractRemoteViewPng(notification)
         }
-        val result = AtomicReference<Pair<ByteArray?, Long?>>(null to null)
+        val result = AtomicReference<ByteArray?>(null)
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
-                result.set(extractRemoteViewPng(notification, watchRegion))
+                result.set(extractRemoteViewPng(notification))
             } finally {
                 latch.countDown()
             }
@@ -518,11 +617,8 @@ class NotificationMirrorService : NotificationListenerService() {
      * on binder threads during `onListenerConnected()`.
      */
     @Suppress("DEPRECATION")
-    private fun extractRemoteViewPng(
-        notification: Notification,
-        watchRegion: FloatArray?,
-    ): Pair<ByteArray?, Long?> {
-        val rv: RemoteViews = notification.bigContentView ?: notification.contentView ?: return (null to null)
+    private fun extractRemoteViewPng(notification: Notification): ByteArray? {
+        val rv: RemoteViews = notification.bigContentView ?: notification.contentView ?: return null
         return try {
             val lightConfig = Configuration(applicationContext.resources.configuration).apply {
                 uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
@@ -545,34 +641,14 @@ class NotificationMirrorService : NotificationListenerService() {
                 canvas.drawColor(Color.WHITE)
                 view.draw(canvas)
                 normalizeForEpaper(bitmap)
-                val watchCrc = if (watchRegion != null && watchRegion.size == 4) {
-                    computeBitmapRegionCrc(bitmap, watchRegion)
-                } else {
-                    null
-                }
                 val out = ByteArrayOutputStream()
-                val png = if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
-                png to watchCrc
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
             } finally {
                 bitmap.recycle()
             }
         } catch (_: Exception) {
-            null to null
+            null
         }
-    }
-
-    private fun computeBitmapRegionCrc(bitmap: Bitmap, region: FloatArray): Long {
-        val w = bitmap.width
-        val h = bitmap.height
-        val x0 = (region[0] * w).roundToInt().coerceIn(0, w - 1)
-        val y0 = (region[1] * h).roundToInt().coerceIn(0, h - 1)
-        val x1 = (region[2] * w).roundToInt().coerceIn(x0 + 1, w)
-        val y1 = (region[3] * h).roundToInt().coerceIn(y0 + 1, h)
-        val rw = x1 - x0
-        val rh = y1 - y0
-        val pixels = IntArray(rw * rh)
-        bitmap.getPixels(pixels, 0, rw, x0, y0, rw, rh)
-        return WatchRegionHasher.hashArgbRegion(x0, y0, rw, rh, pixels)
     }
 
     /**

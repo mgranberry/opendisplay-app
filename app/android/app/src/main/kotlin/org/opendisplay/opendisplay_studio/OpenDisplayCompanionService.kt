@@ -32,20 +32,28 @@ class OpenDisplayCompanionService : CompanionDeviceService() {
 
     override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            CompanionPresenceTracker.onDisappeared(associationInfo.deviceMacAddress?.toString())
+            handleDisappeared(associationInfo.deviceMacAddress?.toString())
         }
     }
 
     @Deprecated("Deprecated in Android API 33")
     override fun onDeviceDisappeared(address: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            CompanionPresenceTracker.onDisappeared(address)
+            handleDisappeared(address)
         }
+    }
+
+    private fun handleDisappeared(rawAddress: String?) {
+        val mac = CompanionPresenceTracker.onDisappeared(rawAddress) ?: return
+        CompanionObservationTracker.markIndependentlyConfirmed(mac)
+        MirrorBackgroundService.syncPersistent(applicationContext)
     }
 
     private fun handleAppeared(rawAddress: String?) {
         val mac = CompanionPresenceTracker.onAppeared(rawAddress) ?: return
+        CompanionObservationTracker.markIndependentlyConfirmed(mac)
         val appCtx = applicationContext
+        MirrorBackgroundService.syncPersistent(appCtx)
         if (!MirrorJobScheduler.hasEnabledRules(appCtx)) {
             return
         }

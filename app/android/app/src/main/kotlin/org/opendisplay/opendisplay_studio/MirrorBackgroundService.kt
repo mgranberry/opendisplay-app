@@ -88,26 +88,26 @@ class MirrorBackgroundService : Service() {
         /**
          * Returns `true` when persistent `connectedDevice` FGS standby is
          * required: at least one rule is enabled, `BLUETOOTH_CONNECT` is
-         * granted, and at least one enabled target is NOT covered by Android's
-         * `CompanionDeviceManager` (`OD-142` — e.g. LAN tags or unassociated
-         * BLE tags).
+         * granted, and at least one enabled target does NOT have confirmed
+         * `CompanionDeviceManager` presence observation (`OD-142` / `M2` —
+         * e.g. LAN tags, unassociated BLE tags, or associated BLE tags whose
+         * presence observer registration failed).
          */
         internal fun needsPersistentStandby(context: Context): Boolean {
             val appCtx = context.applicationContext
-            if (!MirrorJobScheduler.hasEnabledRules(appCtx) ||
-                !hasBluetoothConnectPermission(appCtx)
-            ) {
-                return false
-            }
             val wake = MirrorWakePlanReader.read(appCtx)
-            if (wake is WakePlanReadResult.Valid && wake.plan.enabledTargetKeys.isNotEmpty()) {
-                val associated = CompanionDeviceBridge.getAssociatedAddresses(appCtx)
-                return CompanionStandbyPolicy.requiresPersistentStandbyNotification(
-                    wake.plan.enabledTargetKeys,
-                    associated,
-                )
+            val enabledTargetKeys = if (wake is WakePlanReadResult.Valid) {
+                wake.plan.enabledTargetKeys
+            } else {
+                null
             }
-            return true
+            return CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = MirrorJobScheduler.hasEnabledRules(appCtx),
+                hasBluetoothConnectPermission = hasBluetoothConnectPermission(appCtx),
+                enabledTargetKeys = enabledTargetKeys,
+                associatedMacs = CompanionDeviceBridge.getAssociatedAddresses(appCtx),
+                registerObserver = { mac -> CompanionDeviceBridge.startObservingPresence(appCtx, mac) },
+            )
         }
 
         /**
@@ -117,7 +117,6 @@ class MirrorBackgroundService : Service() {
          */
         fun syncPersistent(context: Context): Boolean {
             val appCtx = context.applicationContext
-            CompanionDeviceBridge.startObservingAllAssociated(appCtx)
             if (!needsPersistentStandby(appCtx)) {
                 // Never kill an actively running short-lived headless transfer (`OD-142`):
                 // `finishActiveRun` will stop the service cleanly once the run completes.

@@ -108,6 +108,106 @@ object CompanionPresenceTracker {
 }
 
 /**
+ * Process-wide tracker of CDM-associated BLE MACs whose presence observation
+ * is actually confirmed active (`M2` / `OD-142`), either because
+ * `startObservingDevicePresence(mac)` succeeded without throwing or because
+ * [OpenDisplayCompanionService] delivered a live presence callback for that
+ * currently-associated MAC.
+ *
+ * Association alone is never sufficient to drop persistent standby: if
+ * `startObservingDevicePresence` throws an unknown exception, the MAC is not
+ * counted as covered until registration succeeds or presence is independently
+ * confirmed.
+ */
+object CompanionObservationTracker {
+    private val confirmedRegisteredMacs =
+        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val independentlyConfirmedMacs =
+        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+
+    fun recordRegistrationResult(rawAddress: String?, succeeded: Boolean) {
+        val mac = CompanionStandbyPolicy.normalizeMac(rawAddress) ?: return
+        if (succeeded) {
+            confirmedRegisteredMacs.add(mac)
+        } else {
+            confirmedRegisteredMacs.remove(mac)
+        }
+    }
+
+    fun markIndependentlyConfirmed(rawAddress: String?) {
+        val mac = CompanionStandbyPolicy.normalizeMac(rawAddress) ?: return
+        independentlyConfirmedMacs.add(mac)
+    }
+
+    fun onStoppedOrDisassociated(rawAddress: String?) {
+        val mac = CompanionStandbyPolicy.normalizeMac(rawAddress) ?: return
+        confirmedRegisteredMacs.remove(mac)
+        independentlyConfirmedMacs.remove(mac)
+    }
+
+    fun pruneToAssociated(associatedMacs: Set<String>) {
+        val normalized = associatedMacs.mapNotNull { CompanionStandbyPolicy.normalizeMac(it) }.toSet()
+        confirmedRegisteredMacs.retainAll(normalized)
+        independentlyConfirmedMacs.retainAll(normalized)
+    }
+
+    fun confirmedObservedMacs(associatedMacs: Set<String>): Set<String> {
+        val normalized = associatedMacs.mapNotNull { CompanionStandbyPolicy.normalizeMac(it) }.toSet()
+        val covered = HashSet<String>()
+        for (mac in normalized) {
+            if (confirmedRegisteredMacs.contains(mac) || independentlyConfirmedMacs.contains(mac)) {
+                covered.add(mac)
+            }
+        }
+        return covered
+    }
+
+    fun clearForTests() {
+        confirmedRegisteredMacs.clear()
+        independentlyConfirmedMacs.clear()
+    }
+}
+
+/**
+ * Pure, JVM-testable standby coordinator (`M2` / `OD-142`) that binds
+ * observation registration outcomes directly to the persistent-standby
+ * decision.
+ */
+object CompanionStandbyCoordinator {
+    fun evaluateStandby(
+        hasEnabledRules: Boolean,
+        hasBluetoothConnectPermission: Boolean,
+        enabledTargetKeys: Collection<String>?,
+        associatedMacs: Set<String>,
+        registerObserver: (String) -> Boolean,
+        tracker: CompanionObservationTracker = CompanionObservationTracker,
+    ): Boolean {
+        val normalizedAssociated =
+            associatedMacs.mapNotNull { CompanionStandbyPolicy.normalizeMac(it) }.toSet()
+        tracker.pruneToAssociated(normalizedAssociated)
+        for (mac in normalizedAssociated) {
+            val ok = try {
+                registerObserver(mac)
+            } catch (_: Exception) {
+                false
+            }
+            tracker.recordRegistrationResult(mac, ok)
+        }
+        if (!hasEnabledRules || !hasBluetoothConnectPermission) {
+            return false
+        }
+        if (enabledTargetKeys.isNullOrEmpty()) {
+            return true
+        }
+        val confirmedObserved = tracker.confirmedObservedMacs(normalizedAssociated)
+        return CompanionStandbyPolicy.requiresPersistentStandbyNotification(
+            enabledTargetKeys,
+            confirmedObserved,
+        )
+    }
+}
+
+/**
  * Android API 31+ / 33+ wrapper around [CompanionDeviceManager] (`OD-142`).
  */
 object CompanionDeviceBridge {
@@ -149,18 +249,24 @@ object CompanionDeviceBridge {
     fun startObservingPresence(context: Context, rawAddress: String): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         val mac = CompanionStandbyPolicy.normalizeMac(rawAddress) ?: return false
-        val cdm = manager(context) ?: return false
-        return try {
+        val cdm = manager(context) ?: run {
+            CompanionObservationTracker.recordRegistrationResult(mac, false)
+            return false
+        }
+        val ok = try {
             cdm.startObservingDevicePresence(mac)
             true
         } catch (_: Exception) {
             false
         }
+        CompanionObservationTracker.recordRegistrationResult(mac, ok)
+        return ok
     }
 
     fun stopObservingPresence(context: Context, rawAddress: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val mac = CompanionStandbyPolicy.normalizeMac(rawAddress) ?: return
+        CompanionObservationTracker.onStoppedOrDisassociated(mac)
         val cdm = manager(context) ?: return
         try {
             cdm.stopObservingDevicePresence(mac)
@@ -168,11 +274,27 @@ object CompanionDeviceBridge {
         }
     }
 
-    fun startObservingAllAssociated(context: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        for (mac in getAssociatedAddresses(context)) {
+    /**
+     * Attempts to register OS presence observation for every currently
+     * associated BLE MAC and returns the subset whose observation is confirmed
+     * active (either by a successful registration call or by an independent
+     * [OpenDisplayCompanionService] presence callback).
+     */
+    fun startObservingAllAssociated(context: Context): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptySet()
+        val associated = getAssociatedAddresses(context)
+        CompanionObservationTracker.pruneToAssociated(associated)
+        for (mac in associated) {
             startObservingPresence(context, mac)
         }
+        return CompanionObservationTracker.confirmedObservedMacs(associated)
+    }
+
+    fun getConfirmedObservedAddresses(context: Context): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptySet()
+        val associated = getAssociatedAddresses(context)
+        CompanionObservationTracker.pruneToAssociated(associated)
+        return CompanionObservationTracker.confirmedObservedMacs(associated)
     }
 
     @Suppress("DEPRECATION")

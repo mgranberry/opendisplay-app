@@ -56,6 +56,7 @@ class CapturedNotification {
     this.hasPicture = false,
     this.hasRemoteView = false,
     this.expectsRemoteView = false,
+    this.remoteViewRecaptureExhausted = false,
     this.hasLargeIcon = false,
     this.contentFingerprint = '',
   });
@@ -80,6 +81,9 @@ class CapturedNotification {
   /// transient early connect) and callers should skip instead of falling back
   /// to a mismatched `picturePng`-only frame.
   final bool expectsRemoteView;
+  /// True once bounded native recapture attempts for a missing custom
+  /// RemoteViews have been exhausted without a healthy repost (`M3`).
+  final bool remoteViewRecaptureExhausted;
   final bool hasLargeIcon;
   final String contentFingerprint;
 
@@ -131,6 +135,8 @@ class CapturedNotification {
       hasPicture: (map['hasPicture'] as bool?) ?? false,
       hasRemoteView: (map['hasRemoteView'] as bool?) ?? false,
       expectsRemoteView: (map['expectsRemoteView'] as bool?) ?? false,
+      remoteViewRecaptureExhausted:
+          (map['remoteViewRecaptureExhausted'] as bool?) ?? false,
       hasLargeIcon: (map['hasLargeIcon'] as bool?) ?? false,
       contentFingerprint: (map['contentFingerprint'] as String?) ?? '',
     );
