@@ -306,8 +306,16 @@ class MirrorDispatcher {
                 match.expectsRemoteView &&
                 !match.hasRemoteView) {
               debugPrint(
-                '[mirror] rule=${liveRule.id} target=$targetKey skipped: waiting for RemoteViews',
+                '[mirror] rule=${liveRule.id} target=$targetKey deferred: waiting for RemoteViews',
               );
+              if (activeClaim != null) {
+                await ruleStore.completeClaimDeferred(
+                  activeClaim.attemptId,
+                  retryDelayMs: 5000,
+                );
+                activeClaim = null;
+              }
+              invalidFrameDeferred = true;
               skipped++;
               continue;
             }
