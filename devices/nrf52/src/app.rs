@@ -31,6 +31,26 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
     }
 }
 
+#[cfg(feature = "thread")]
+static THREAD_MSD_CHANGED: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
+/// Notify all active discovery transports (BLE advertising + Thread SRP TXT)
+/// that MSD telemetry (battery, temperature, button state) changed.
+pub fn notify_msd_changed() {
+    #[cfg(feature = "ble")]
+    od_device_ble::notify_msd_telemetry_changed();
+    #[cfg(feature = "thread")]
+    THREAD_MSD_CHANGED.signal(());
+}
+
+#[cfg(feature = "thread")]
+pub async fn wait_msd_changed() {
+    THREAD_MSD_CHANGED.wait().await;
+}
+
 /// Returns the 14-byte Manufacturer Specific Data (MSD) telemetry payload for
 /// SECTION 9 `msd=` DNS-SD/SRP TXT records (28 lowercase hex digits).
 #[cfg(all(feature = "ble", feature = "thread"))]

@@ -264,8 +264,7 @@ async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
                 count = count.wrapping_add(1u8) & MSD_BUTTON_PRESS_COUNT_MASK;
             }
             app::TELEMETRY.update_buttons(encode_msd_button_byte(id, count, pressed), pressed);
-            #[cfg(feature = "ble")]
-            od_device_ble::notify_msd_telemetry_changed();
+            app::notify_msd_changed();
         }
     }
 }
@@ -315,7 +314,7 @@ async fn board_monitor_task(
         }
         #[cfg(feature = "ble")]
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
-            od_device_ble::notify_msd_telemetry_changed();
+            app::notify_msd_changed();
         }
 
         // Idle System OFF is disabled (no RTC timer wake on nRF52840), but explicit

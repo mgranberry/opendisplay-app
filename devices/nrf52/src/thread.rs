@@ -6,7 +6,7 @@ use core::future::poll_fn;
 use core::net::Ipv6Addr;
 
 use embassy_futures::join::join4;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{
@@ -87,6 +87,8 @@ const UDP_PEER_TIMEOUT_MS: u64 = 15_000;
 /// Periodic SRP TXT refresh cadence (4 min) so Home Assistant's 10-minute
 /// `MDNS_FRESHNESS_WINDOW` stays fresh and receives updated `msd=` telemetry.
 const SRP_REFRESH_SECS: u64 = 240;
+/// Minimum interval between event-driven SRP `msd=` republishes (2 s).
+const SRP_MIN_REPUBLISH_MS: u64 = 2_000;
 
 /// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
 const THREAD_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
@@ -406,6 +408,7 @@ pub async fn run_thread_server<
     let ot_addr_fut = async {
         let mut last_addr: Option<Ipv6Addr> = None;
         let mut last_role = None;
+        let mut last_srp_refresh = Instant::now();
         loop {
             let role = ot.device_role();
             let ml_prefix = ot.mesh_local_prefix();
@@ -453,12 +456,28 @@ pub async fn run_thread_server<
                 last_role = Some(role);
                 crate::usb_println!("thread: role={:?}", role);
             }
-            if matches!(
-                select(ot.wait_changed(), Timer::after_secs(SRP_REFRESH_SECS)).await,
-                Either::Second(())
-            ) && last_addr.is_some()
+            match select3(
+                ot.wait_changed(),
+                Timer::after_secs(SRP_REFRESH_SECS),
+                crate::app::wait_msd_changed(),
+            )
+            .await
             {
-                register_srp(true);
+                Either3::First(()) => {}
+                Either3::Second(()) => {
+                    if last_addr.is_some() {
+                        register_srp(true);
+                        last_srp_refresh = Instant::now();
+                    }
+                }
+                Either3::Third(()) => {
+                    if last_addr.is_some()
+                        && last_srp_refresh.elapsed().as_millis() >= SRP_MIN_REPUBLISH_MS
+                    {
+                        register_srp(true);
+                        last_srp_refresh = Instant::now();
+                    }
+                }
             }
         }
     };
