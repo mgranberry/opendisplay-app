@@ -157,8 +157,7 @@ fn load_persisted_entries<T: FnMut(RamSettingsChange) -> bool>(
         if pos + vlen > blob.len() {
             break;
         }
-        if should_persist_ot_key(key) {
-            let _ = settings.add(key, &blob[pos..pos + vlen]);
+        if should_persist_ot_key(key) && settings.add(key, &blob[pos..pos + vlen]).is_ok() {
             count += 1;
         }
         pos += vlen;
@@ -267,8 +266,14 @@ pub async fn run_thread_server<
     let active_ms = cfg.active_poll_ms.clamp(10, idle_ms);
     let _ = ot.set_link_mode(false, false, false);
     let _ = ot.set_poll_period(u32::from(idle_ms));
-    let _ = ot.enable_ipv6(true);
-    let _ = ot.enable_thread(true);
+    if let Err(err) = ot.enable_ipv6(true) {
+        crate::usb_println!("thread: enable_ipv6 failed: {:?}", err);
+        od_nrf::power::reboot();
+    }
+    if let Err(err) = ot.enable_thread(true) {
+        crate::usb_println!("thread: enable_thread failed: {:?}", err);
+        od_nrf::power::reboot();
+    }
 
     // Configure SRP client so border routers advertise both TCP and UDP over mDNS.
     // Derive unique per-device host/instance names from the advertised BLE MAC so
@@ -377,6 +382,9 @@ pub async fn run_thread_server<
         use od_device_net::thread_config::OtSettingsSaveResult;
         const SETTINGS_RETRY_SECS: u64 = 5;
         let mut snap = [0u8; RAM_SETTINGS_LEN];
+        let mut last_saved = [0u8; RAM_SETTINGS_LEN];
+        let mut last_saved_len: Option<usize> =
+            Some(shared_settings.with(|s| serialize_persisted_entries(s, &mut last_saved)));
         let mut warned_unsupported = false;
         let mut retry_pending = false;
         loop {
@@ -386,11 +394,17 @@ pub async fn run_thread_server<
                 poll_fn(|cx| shared_settings.poll_changed(cx)).await;
             }
             // Always persist (including n == 0) so deleting the final tracked
-            // OpenThread key writes an explicit empty record (`T9`).
+            // OpenThread key writes an explicit empty record (`T9`), while
+            // skipping redundant clean-boot rewrites of identical contents.
             let n = shared_settings.with(|s| serialize_persisted_entries(s, &mut snap));
+            if !retry_pending && last_saved_len == Some(n) && snap[..n] == last_saved[..n] {
+                continue;
+            }
             match crate::ota::save_ot_settings(&snap[..n]).await {
                 OtSettingsSaveResult::Saved => {
                     retry_pending = false;
+                    last_saved[..n].copy_from_slice(&snap[..n]);
+                    last_saved_len = Some(n);
                     crate::usb_println!("thread: persisted OT keys ({}B)", n);
                 }
                 OtSettingsSaveResult::Unsupported => {
@@ -413,6 +427,11 @@ pub async fn run_thread_server<
         let mut last_addr: Option<Ipv6Addr> = None;
         let mut last_role = None;
         let mut last_srp_refresh = Instant::now();
+        let mut srp_retry_after: Option<Instant> = if initial_srp_ok {
+            None
+        } else {
+            Some(last_srp_refresh + Duration::from_secs(SRP_RETRY_SECS))
+        };
         let mut next_srp_refresh = last_srp_refresh
             + if initial_srp_ok {
                 Duration::from_secs(SRP_REFRESH_SECS)
@@ -463,21 +482,36 @@ pub async fn run_thread_server<
                     last_role = Some(role);
                     crate::usb_println!("thread: role={:?}", role);
                 }
-            } else if last_role != Some(role) {
-                last_role = Some(role);
-                crate::usb_println!("thread: role={:?}", role);
-            }
-            // Absolute deadline prevents unrelated `ot.wait_changed()` wakeups
-            // from starving periodic SRP refreshes past HA's freshness window (`T4`).
-            let next_deadline = if srp_dirty {
-                let earliest_msd = last_srp_refresh + Duration::from_millis(SRP_MIN_REPUBLISH_MS);
-                earliest_msd.min(next_srp_refresh)
             } else {
-                next_srp_refresh
+                if last_addr.take().is_some() {
+                    state_runner.set_link_state(EnetLinkState::Down);
+                    crate::usb_println!("thread: ipv6 lost role={:?}", role);
+                }
+                if last_role != Some(role) {
+                    last_role = Some(role);
+                    crate::usb_println!("thread: role={:?}", role);
+                }
+            }
+            // Separate unsent telemetry (`srp_dirty`) from registration failure
+            // backoff (`srp_retry_after`) and avoid waking on a timer when no
+            // usable address exists (`T4`).
+            let next_deadline = compute_srp_deadline(
+                last_addr.is_some(),
+                last_srp_refresh,
+                next_srp_refresh,
+                srp_dirty,
+                srp_retry_after,
+                SRP_MIN_REPUBLISH_MS,
+            );
+            let srp_timer_fut = async {
+                match next_deadline {
+                    Some(deadline) => Timer::at(deadline).await,
+                    None => core::future::pending().await,
+                }
             };
             match select3(
                 ot.wait_changed(),
-                Timer::at(next_deadline),
+                srp_timer_fut,
                 crate::app::wait_msd_changed(),
             )
             .await
@@ -489,33 +523,37 @@ pub async fn run_thread_server<
                         let ok = register_srp(true);
                         last_srp_refresh = now;
                         srp_dirty = !ok;
-                        next_srp_refresh = now
-                            + if ok {
-                                Duration::from_secs(SRP_REFRESH_SECS)
-                            } else {
-                                Duration::from_secs(SRP_RETRY_SECS)
-                            };
-                    } else {
-                        next_srp_refresh = now + Duration::from_secs(SRP_RETRY_SECS);
+                        if ok {
+                            srp_retry_after = None;
+                            next_srp_refresh = now + Duration::from_secs(SRP_REFRESH_SECS);
+                        } else {
+                            let retry_at = now + Duration::from_secs(SRP_RETRY_SECS);
+                            srp_retry_after = Some(retry_at);
+                            next_srp_refresh = retry_at;
+                        }
                     }
                 }
                 Either3::Third(()) => {
                     let now = Instant::now();
+                    let retry_elapsed = srp_retry_after.is_none_or(|t| now >= t);
                     if last_addr.is_some()
+                        && retry_elapsed
                         && now.saturating_duration_since(last_srp_refresh).as_millis()
                             >= SRP_MIN_REPUBLISH_MS
                     {
                         let ok = register_srp(true);
                         last_srp_refresh = now;
                         srp_dirty = !ok;
-                        next_srp_refresh = now
-                            + if ok {
-                                Duration::from_secs(SRP_REFRESH_SECS)
-                            } else {
-                                Duration::from_secs(SRP_RETRY_SECS)
-                            };
+                        if ok {
+                            srp_retry_after = None;
+                            next_srp_refresh = now + Duration::from_secs(SRP_REFRESH_SECS);
+                        } else {
+                            let retry_at = now + Duration::from_secs(SRP_RETRY_SECS);
+                            srp_retry_after = Some(retry_at);
+                            next_srp_refresh = retry_at;
+                        }
                     } else {
-                        // Preserve pending MSD update to publish once throttle elapses (`T4`).
+                        // Preserve pending MSD update to publish once throttle/backoff elapses (`T4`).
                         srp_dirty = true;
                     }
                 }
@@ -541,6 +579,7 @@ pub async fn run_thread_server<
             grace_ms: 2_000,
         });
 
+        const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(2);
         stack.wait_config_up().await;
         let mut udp_sock = UdpSocket::new(
             stack,
@@ -549,11 +588,23 @@ pub async fn run_thread_server<
             &mut udp_tx_meta,
             &mut udp_tx,
         );
-        if cfg.enable_udp {
-            let _ = udp_sock.bind(OPENDISPLAY_TCP_PORT);
-        }
-        if let Some(flag) = cfg.ready_flag {
-            flag.store(true, core::sync::atomic::Ordering::Release);
+        let udp_bind_ok = if cfg.enable_udp {
+            match udp_sock.bind(OPENDISPLAY_TCP_PORT) {
+                Ok(()) => true,
+                Err(err) => {
+                    crate::usb_println!("thread: udp bind failed: {:?}", err);
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if udp_bind_ok && stack.config_v6().is_some() {
+            if let Some(flag) = cfg.ready_flag {
+                flag.store(true, core::sync::atomic::Ordering::Release);
+            }
+        } else if !udp_bind_ok {
+            crate::usb_println!("thread: local service setup failed; withholding trial confirmation");
         }
 
         let mut udp_owner: PeerOwnership<IpEndpoint> = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
@@ -655,7 +706,11 @@ pub async fn run_thread_server<
                     }
                     if udp_owner.admit(peer, now) == PeerDecision::Busy {
                         let op = rx_buf.get(1).copied().unwrap_or(0);
-                        let _ = udp_sock.send_to(&[wire::RESP_NACK as u8, op], peer).await;
+                        let _ = embassy_time::with_timeout(
+                            UDP_SEND_TIMEOUT,
+                            udp_sock.send_to(&[wire::RESP_NACK as u8, op], peer),
+                        )
+                        .await;
                         continue;
                     }
                     let gen_id = match udp_gen {
@@ -691,10 +746,13 @@ pub async fn run_thread_server<
                         &mut config_scratch.0,
                         || Instant::now().as_millis(),
                         async |reply| {
-                            udp_sock
-                                .send_to(reply, peer)
-                                .await
-                                .map_err(|_| StreamFrameError::Io(()))
+                            embassy_time::with_timeout(
+                                UDP_SEND_TIMEOUT,
+                                udp_sock.send_to(reply, peer),
+                            )
+                            .await
+                            .map_err(|_| StreamFrameError::Io(()))?
+                            .map_err(|_| StreamFrameError::Io(()))
                         },
                     )
                     .await;
@@ -713,10 +771,9 @@ pub async fn run_thread_server<
                                 let _ = ot.set_link_mode(false, false, false);
                                 let _ = ot.set_poll_period(u32::from(idle_ms));
                             } else {
-                                // Refresh standalone inactivity deadline (`T1`) so a
-                                // silent peer always aborts and restores SED sleep.
+                                // Use the same admission timestamp as PeerOwnership (`T1` / `T3`).
                                 udp_deadline =
-                                    Some(Instant::now() + Duration::from_millis(UDP_PEER_TIMEOUT_MS));
+                                    Some(now_inst + Duration::from_millis(UDP_PEER_TIMEOUT_MS));
                             }
                         }
                         Ok(FrameOutcome::Close) | Err(_) => {
@@ -769,4 +826,25 @@ pub async fn run_thread_server<
     )
     .await;
     unreachable!()
+}
+
+fn compute_srp_deadline(
+    has_addr: bool,
+    last_srp_refresh: Instant,
+    next_srp_refresh: Instant,
+    srp_dirty: bool,
+    srp_retry_after: Option<Instant>,
+    min_republish_ms: u64,
+) -> Option<Instant> {
+    if !has_addr {
+        return None;
+    }
+    if let Some(retry_at) = srp_retry_after {
+        return Some(retry_at);
+    }
+    if srp_dirty {
+        let earliest_msd = last_srp_refresh + Duration::from_millis(min_republish_ms);
+        return Some(earliest_msd.min(next_srp_refresh));
+    }
+    Some(next_srp_refresh)
 }

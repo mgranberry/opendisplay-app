@@ -267,6 +267,14 @@ impl<S: SpiDevice> SecondarySpi<S::Error> for SecondSpi<S> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PanelPowerState {
+    #[default]
+    Off,
+    On,
+    ShuttingDown,
+}
+
 /// Hardware-agnostic Flex-sequence display sink over `embedded-hal-async`.
 ///
 /// Reads `DisplayPanel` (`0xB1`), `DisplayMode` (`0xAE`), and `DisplayLut` (`0xAF`)
@@ -305,7 +313,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     scratch: [u8; DRIVE_SEQ_SCRATCH_LEN],
     temperature_c: i8,
     keep_awake: bool,
-    powered_on: bool,
+    power_state: PanelPowerState,
 }
 
 impl<'a, SPI, DC, RST, BUSY, P>
@@ -391,7 +399,7 @@ where
             scratch: [0u8; DRIVE_SEQ_SCRATCH_LEN],
             temperature_c: DEFAULT_SUBST_TEMP_C,
             keep_awake: false,
-            powered_on: false,
+            power_state: PanelPowerState::Off,
         }
     }
 
@@ -435,7 +443,7 @@ where
             scratch: self.scratch,
             temperature_c: self.temperature_c,
             keep_awake: self.keep_awake,
-            powered_on: self.powered_on,
+            power_state: self.power_state,
         }
     }
 }
@@ -462,15 +470,23 @@ where
     }
 
     /// Park the control pins and turn off the panel rail when it is switched.
+    ///
+    /// Cancellation-safe (`T13`): transitions to `ShuttingDown` after parking
+    /// pins and only marks `Off` once `power_gate.power_off()` completes, so a
+    /// subsequent `abort()` finishes gate shutdown without replaying sleep SPI
+    /// on already-parked pins.
     pub async fn power_off_idle(&mut self) {
-        self.powered_on = false;
-        let _ = self.dc.set_low();
-        if self.power_gate.switches_power_rail() {
-            let _ = self.rst.set_low();
-        } else {
-            let _ = self.rst.set_high();
+        if self.power_state != PanelPowerState::ShuttingDown {
+            let _ = self.dc.set_low();
+            if self.power_gate.switches_power_rail() {
+                let _ = self.rst.set_low();
+            } else {
+                let _ = self.rst.set_high();
+            }
+            self.power_state = PanelPowerState::ShuttingDown;
         }
         self.power_gate.power_off().await;
+        self.power_state = PanelPowerState::Off;
     }
 
     /// Update the active Flex config slice (e.g. after a runtime config commit).
@@ -1807,8 +1823,10 @@ where
             .ok_or(FlexEpdError::InvalidSequence)?;
         self.plane_remaining = self.plane_bytes;
 
+        // Mark On before awaiting power_on() so cancellation during activation
+        // is still cleaned up by abort() (`T13`).
+        self.power_state = PanelPowerState::On;
         self.power_gate.power_on().await;
-        self.powered_on = true;
         let setup_res = async {
             self.dc.set_low().map_err(EpdError::Pin)?;
             self.rst.set_low().map_err(EpdError::Pin)?;
@@ -1885,9 +1903,15 @@ where
         self.reset_active_frame_state();
         if res.is_err() {
             self.keep_awake = false;
-            if self.powered_on {
-                self.run_sleep_sequence().await;
-                self.power_off_idle().await;
+            match self.power_state {
+                PanelPowerState::Off => {}
+                PanelPowerState::On => {
+                    self.run_sleep_sequence().await;
+                    self.power_off_idle().await;
+                }
+                PanelPowerState::ShuttingDown => {
+                    self.power_off_idle().await;
+                }
             }
         }
         res
@@ -1896,11 +1920,17 @@ where
     async fn abort(&mut self) {
         self.reset_active_frame_state();
         self.keep_awake = false;
-        // Idempotent cleanup (`T13`): never issue sleep SPI or reset toggles
-        // after power_off_idle() has already cut the rail and released HFCLK.
-        if self.powered_on {
-            self.run_sleep_sequence().await;
-            self.power_off_idle().await;
+        // Cancellation-safe idempotent cleanup (`T13`): never issue sleep SPI
+        // or reset toggles after pins are parked or power_off_idle() finished.
+        match self.power_state {
+            PanelPowerState::Off => {}
+            PanelPowerState::On => {
+                self.run_sleep_sequence().await;
+                self.power_off_idle().await;
+            }
+            PanelPowerState::ShuttingDown => {
+                self.power_off_idle().await;
+            }
         }
     }
 
@@ -1909,8 +1939,8 @@ where
     }
 
     async fn preheat(&mut self) {
+        self.power_state = PanelPowerState::On;
         self.power_gate.power_on().await;
-        self.powered_on = true;
     }
 
     fn set_keep_awake(&mut self, keep_awake: bool) {
@@ -2114,6 +2144,105 @@ mod tests {
         let mut out = [0u8; 1024];
         let len = encode_config(&pkts, &mut out).unwrap();
         out[..len].to_vec()
+    }
+
+    #[test]
+    fn t13_power_shutdown_and_preheat_cancellation_safe() {
+        struct Gate {
+            on: bool,
+            pause_on: bool,
+            pause_off: bool,
+            off_calls: usize,
+        }
+        impl PanelPowerGate for Gate {
+            fn switches_power_rail(&self) -> bool {
+                true
+            }
+            async fn power_on(&mut self) {
+                self.on = true;
+                if self.pause_on {
+                    self.pause_on = false;
+                    core::future::pending::<()>().await;
+                }
+            }
+            async fn power_off(&mut self) {
+                self.off_calls += 1;
+                if self.pause_off {
+                    self.pause_off = false;
+                    core::future::pending::<()>().await;
+                }
+                self.on = false;
+            }
+        }
+
+        for pause_off in [false, true] {
+            let mut stage = [0u8; 64];
+            let mut sink = FlexDisplaySink::with_power_gate(
+                MockSpi::default(),
+                MockPin,
+                MockPin,
+                MockPin,
+                Gate {
+                    on: false,
+                    pause_on: false,
+                    pause_off,
+                    off_calls: 0,
+                },
+                &mut stage,
+                &[],
+            );
+            block_on_ready(sink.preheat());
+            assert!(sink.power_gate.on);
+            {
+                let mut shutdown = core::pin::pin!(sink.power_off_idle());
+                let w = noop_waker();
+                assert_eq!(
+                    shutdown
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&w))
+                        .is_pending(),
+                    pause_off
+                );
+            }
+            block_on_ready(sink.abort());
+            assert!(
+                !sink.power_gate.on,
+                "rail still on after abort, pause_off={pause_off}"
+            );
+            assert!(sink.spi.writes.is_empty());
+            if !pause_off {
+                assert_eq!(sink.power_gate.off_calls, 1);
+            }
+        }
+
+        // Cancellation during gate activation must still allow abort() to cut power.
+        let mut stage = [0u8; 64];
+        let mut sink = FlexDisplaySink::with_power_gate(
+            MockSpi::default(),
+            MockPin,
+            MockPin,
+            MockPin,
+            Gate {
+                on: false,
+                pause_on: true,
+                pause_off: false,
+                off_calls: 0,
+            },
+            &mut stage,
+            &[],
+        );
+        {
+            let mut preheat = core::pin::pin!(sink.preheat());
+            let w = noop_waker();
+            assert!(preheat
+                .as_mut()
+                .poll(&mut Context::from_waker(&w))
+                .is_pending());
+        }
+        assert!(sink.power_gate.on);
+        block_on_ready(sink.abort());
+        assert!(!sink.power_gate.on, "rail still on after cancelled preheat");
+        assert_eq!(sink.power_gate.off_calls, 1);
     }
 
     #[test]
