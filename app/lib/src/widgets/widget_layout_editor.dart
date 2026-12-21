@@ -255,7 +255,11 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                           ),
                         ),
                       for (final item in widget.board.items)
-                        _buildInteractiveItem(item, cw, ch),
+                        _buildInteractiveItem(
+                          activeItem?.id == item.id ? activeItem! : item,
+                          cw,
+                          ch,
+                        ),
                     ],
                   ),
                 ),
@@ -959,6 +963,34 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
     return completer.future;
   }
 
+  bool _sending = false;
+
+  Future<void> _send() async {
+    if (_sending) return;
+    _sending = true;
+    try {
+      // An edit can join the queue while the previous commit is in flight.
+      while (mounted) {
+        final pending = _commitChain;
+        await pending;
+        if (!mounted) return;
+        if (pending != _commitChain) continue;
+        if (_lastCommitFailed) {
+          _showConflictBanner();
+          return;
+        }
+        if (_board.items.isEmpty || ModalRoute.of(context)?.isCurrent != true) return;
+        widget.parentWidget.onSendLayout();
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop();
+        }
+        return;
+      }
+    } finally {
+      _sending = false;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = widget.parentWidget;
@@ -973,18 +1005,7 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
             onPressed: p.onRefreshPreviews,
           ),
           TextButton.icon(
-            onPressed: _board.items.isEmpty
-                ? null
-                : () async {
-                    final nav = Navigator.of(context);
-                    await _commitChain;
-                    if (_lastCommitFailed || !mounted) {
-                      _showConflictBanner();
-                      return;
-                    }
-                    p.onSendLayout();
-                    if (mounted) nav.pop();
-                  },
+            onPressed: _board.items.isEmpty ? null : _send,
             icon: const Icon(Icons.send_outlined, size: 18),
             label: const Text('Send'),
           ),
@@ -1005,7 +1026,7 @@ class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
             onAddWidget: p.onAddWidget,
             onAddNotification: p.onAddNotification,
             onRefreshPreviews: p.onRefreshPreviews,
-            onSendLayout: p.onSendLayout,
+            onSendLayout: _send,
             autoRuleEnabled: p.autoRuleEnabled,
             onToggleAutoRule: p.onToggleAutoRule,
           ),

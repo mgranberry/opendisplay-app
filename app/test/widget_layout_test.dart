@@ -1,4 +1,5 @@
 // ignore_for_file: deprecated_member_use
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -234,11 +235,18 @@ void main() {
     final handleCenter = tester.getCenter(
       find.byKey(const ValueKey('resize-w1')),
     );
+    final tile = find.byKey(const ValueKey('layout-item-w1'));
+    final initialWidth = tester.widget<AnimatedPositioned>(tile).width!;
     final gesture = await tester.startGesture(handleCenter);
     for (int i = 0; i < 10; i++) {
       await gesture.moveBy(const Offset(24, 18));
       await tester.pump(const Duration(milliseconds: 16));
     }
+    final liveTile = tester.widget<AnimatedPositioned>(
+      find.byKey(const ValueKey('layout-item-w1')),
+    );
+    expect(liveTile.width!, greaterThan(initialWidth));
+    expect(currentBoard.items.single.w, 0.4);
     await gesture.up();
     await tester.pumpAndSettle();
     expect(currentBoard.items.first.w, greaterThan(0.45));
@@ -305,6 +313,7 @@ void main() {
       );
 
       var failNextCommit = true;
+      final delayed = Completer<void>();
       var sendCalls = 0;
       final seenGenerations = <int>[];
       var serverGen = 2;
@@ -322,6 +331,7 @@ void main() {
                 onCommitBoard: (draft) async {
                   seenGenerations.add(draft.generation);
                   if (failNextCommit) return null; // conflict/failure!
+                  if (seenGenerations.length == 3) await delayed.future;
                   serverGen++;
                   return draft.copyWith(generation: serverGen);
                 },
@@ -356,6 +366,16 @@ void main() {
       expect(sendCalls, 0);
       expect(find.text('Layout Stage'), findsOneWidget);
 
+      final preview = find.text('Preview & Send');
+      await tester.ensureVisible(preview);
+      await tester.pumpAndSettle();
+      await tester.tap(preview);
+      await tester.pumpAndSettle();
+      expect(sendCalls, 0);
+      expect(find.text('Layout Stage'), findsOneWidget);
+      await tester.ensureVisible(find.text('Left ½'));
+      await tester.pumpAndSettle();
+
       // Subsequent successful commits advance generation cleanly and re-enable Send.
       failNextCommit = false;
       await tester.tap(find.text('Left ½'));
@@ -364,7 +384,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(seenGenerations, [2, 2, 3]);
 
+      await tester.ensureVisible(preview);
+      await tester.pumpAndSettle();
+      await tester.tap(preview);
+      await tester.pump();
+      expect(sendCalls, 0);
       await tester.tap(find.text('Send'));
+      delayed.complete();
       await tester.pumpAndSettle();
       expect(sendCalls, 1);
     },

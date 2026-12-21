@@ -877,50 +877,16 @@ impl MirrorState {
             }
         }
 
-        // Parse legacy layout boards so migrated layout rules immediately have
-        // committed board definitions and notification package dependencies.
-        if let Some(raw_layouts) = legacy_layouts_json.map(str::trim).filter(|s| !s.is_empty()) {
-            match parse_legacy_boards(raw_layouts) {
-                Ok(boards) => {
-                    for (board_id, board_json) in boards {
-                        let pkgs = extract_board_notification_packages(&board_json);
-                        let gen = self
-                            .board_generations
-                            .get(&board_id)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(1);
-                        self.board_generations.insert(board_id.clone(), gen);
-                        if pkgs.is_empty() {
-                            self.board_notification_packages.remove(&board_id);
-                        } else {
-                            self.board_notification_packages
-                                .insert(board_id.clone(), pkgs.clone());
-                        }
-                        self.boards.insert(
-                            board_id,
-                            MirrorBoardRecord {
-                                generation: gen,
-                                board_json,
-                                notification_packages: pkgs,
-                            },
-                        );
-                    }
-                }
-                Err(reason) => {
-                    repair_notes.push(format!("layouts_corrupt: {reason}"));
-                }
-            }
-        }
-
         self.legacy_migrated = true;
-        self.layouts_migrated = true;
         self.repair_status = if repair_notes.is_empty() {
             None
         } else {
             Some(repair_notes.join("; "))
         };
-        self.bump_state_generation();
+        // First install and schema upgrades must agree about incomplete imports.
+        if !self.import_legacy_layouts_once(legacy_layouts_json) {
+            self.bump_state_generation();
+        }
     }
 
     /// One-shot upgrade path for already-migrated v1 stores that predate
@@ -932,6 +898,16 @@ impl MirrorState {
         if self.layouts_migrated {
             return false;
         }
+        // Keep unrelated repair diagnostics across failed retries and recovery.
+        let other_notes = self
+            .repair_status
+            .as_deref()
+            .unwrap_or_default()
+            .split("; ")
+            .filter(|note| !note.is_empty() && !note.starts_with("layouts_corrupt:"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        self.repair_status = (!other_notes.is_empty()).then_some(other_notes);
         if let Some(raw_layouts) = legacy_layouts_json.map(str::trim).filter(|s| !s.is_empty()) {
             match parse_legacy_boards(raw_layouts) {
                 Ok(boards) => {
@@ -966,7 +942,11 @@ impl MirrorState {
                 Err(reason) => {
                     // Malformed legacy layouts JSON: record repair status without
                     // classifying unimported boards as deleted!
-                    self.repair_status = Some(format!("layouts_corrupt: {reason}"));
+                    let note = format!("layouts_corrupt: {reason}");
+                    self.repair_status = Some(match self.repair_status.take() {
+                        Some(prev) => format!("{prev}; {note}"),
+                        None => note,
+                    });
                     self.bump_state_generation();
                     return true;
                 }
@@ -2252,17 +2232,15 @@ fn parse_legacy_boards(raw: &str) -> Result<Vec<(String, serde_json::Value)>, St
         .ok_or_else(|| "legacy layouts JSON is not an array".to_owned())?;
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        let id = obj
+        let id = entry
             .get("id")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-        if !id.is_empty() {
-            out.push((id, entry.clone()));
+            .filter(|id| !id.is_empty())
+            .ok_or("missing layout board id")?;
+        if !entry.get("items").is_some_and(serde_json::Value::is_array) {
+            return Err("missing or malformed layout items".into());
         }
+        out.push((id.to_owned(), entry.clone()));
     }
     Ok(out)
 }
@@ -2952,5 +2930,43 @@ mod tests {
         st.upsert_rule(r3).unwrap();
         let plan2 = st.project_wake_plan(1000);
         assert!(!plan2.package_watch_regions.contains_key("com.dexcom.g7"));
+    }
+
+    #[test]
+    fn first_import_retries_invalid_layouts_without_losing_demand() {
+        for malformed in [
+            "{bad",
+            "[null]",
+            "[{}]",
+            r#"[{"id":"board","items":false}]"#,
+        ] {
+            let mut state = MirrorState::default();
+            let mut r = sample_rule("r", "board", &["t"], 60);
+            r.kind = MirrorRuleKind::Layout;
+            state.upsert_rule(r).unwrap();
+            state.mark_pending("r", &["t".to_owned()]);
+            state.import_legacy_once(None, Some("{}"), Some(malformed));
+            assert!(!state.layouts_migrated);
+            assert!(state.legacy_migrated);
+            let raw = serde_json::to_string(&state.to_committed_document(0)).unwrap();
+            let mut loaded = MirrorState::from_committed_json(&raw).unwrap().state;
+            assert!(loaded.rules["r"].pending_targets.contains("t"));
+            let valid = serde_json::json!([sample_board_json("board", &["a"])]).to_string();
+            assert!(loaded.import_legacy_layouts_once(Some(&valid)));
+            assert!(loaded.layouts_migrated);
+            assert!(loaded.boards.contains_key("board"));
+            assert!(loaded.rules["r"].pending_targets.contains("t"));
+            assert!(loaded.policy.fail_closed);
+            assert!(loaded
+                .repair_status
+                .as_ref()
+                .unwrap()
+                .contains("policy_fail_closed"));
+            assert!(!loaded
+                .repair_status
+                .as_ref()
+                .unwrap()
+                .contains("layouts_corrupt"));
+        }
     }
 }
