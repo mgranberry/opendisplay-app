@@ -255,8 +255,10 @@ object MirrorJobScheduler {
             ?: return false
         if (!hasEnabledRules(context)) {
             scheduler.cancel(JOB_PERIODIC_ID)
+            MirrorBackgroundService.syncPersistent(context)
             return false
         }
+        MirrorBackgroundService.syncPersistent(context)
         val periodMs = (intervalSeconds.toLong() * 1000L).coerceAtLeast(MIN_PERIODIC_MS)
         val component = ComponentName(context, MirrorJobService::class.java)
         val builder = JobInfo.Builder(JOB_PERIODIC_ID, component)

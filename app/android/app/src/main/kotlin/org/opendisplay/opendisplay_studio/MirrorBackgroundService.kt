@@ -1,11 +1,14 @@
 package org.opendisplay.opendisplay_studio
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
@@ -17,25 +20,35 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * Short-lived foreground service that hosts a headless [FlutterEngine] running
- * `backgroundMirrorEntrypoint()` so due notification, widget, and layout rules
- * invoke `libod_bridge.so` (BLE + LAN) even when the UI is closed and the
- * screen is off.
+ * Persistent `connectedDevice` foreground service (when auto-mirror rules are
+ * enabled) that hosts a short-lived headless [FlutterEngine] on demand to run
+ * `backgroundMirrorEntrypoint()` via `libod_bridge.so` (BLE + LAN).
  *
- * Lifecycle:
- * - Acquires a bounded [PowerManager.WakeLock] (max 90 seconds).
- * - Exposes `device_store`, `notification_mirror`, and `widget_mirror` channels
- *   plus a `bg_mirror` completion channel (`finishRun`).
- * - Destroys the headless engine, releases the wake lock, and stops itself as
- *   soon as Dart reports completion or the safety timeout fires.
+ * Resource & Android 15/16 lifecycle design:
+ * - Uses ONLY `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE` in persistent standby
+ *   mode (when `BLUETOOTH_CONNECT` is granted) so Android 15+'s 6-hour
+ *   `dataSync` FGS cap does not apply.
+ * - While idle between updates, holds NO [PowerManager.WakeLock], NO
+ *   [android.net.wifi.WifiManager.MulticastLock], and NO [FlutterEngine],
+ *   keeping idle RAM and battery impact minimal.
+ * - Spawns the headless [FlutterEngine] + bounded 95 s wake lock only during
+ *   active mirror runs, then destroys the engine and returns to quiet standby
+ *   (or stops itself if all mirror rules are disabled).
  */
 class MirrorBackgroundService : Service() {
     companion object {
+        const val ACTION_ENSURE_PERSISTENT = "org.opendisplay.studio.ACTION_BG_MIRROR_PERSISTENT"
         const val ACTION_RUN_PERIODIC = "org.opendisplay.studio.ACTION_BG_MIRROR_PERIODIC"
         const val ACTION_RUN_IMMEDIATE = "org.opendisplay.studio.ACTION_BG_MIRROR_IMMEDIATE"
+        const val ACTION_RUN_DELAYED = "org.opendisplay.studio.ACTION_BG_MIRROR_DELAYED"
+        const val EXTRA_DELAY_MS = "delay_ms"
+
         private const val CHANNEL_ID = "od_bg_mirror"
         private const val NOTIFICATION_ID = 0x4F4410
         private const val BG_CHANNEL = "org.opendisplay.studio/bg_mirror"
@@ -45,10 +58,97 @@ class MirrorBackgroundService : Service() {
         private const val DEVICE_STORE_KEY = "state_json"
         private const val SAFETY_TIMEOUT_MS = 85_000L
         private const val WAKELOCK_TIMEOUT_MS = 95_000L
+        private const val IMMEDIATE_TRIGGER_DEBOUNCE_MS = 1_500L
 
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var isPersistentAlive: Boolean = false
+            private set
+
+        private fun hasBluetoothConnectPermission(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+                    PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        }
+
+        private fun startServiceCompat(context: Context, intent: Intent): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /**
+         * Ensures the persistent standby foreground service is running iff at
+         * least one auto-mirror rule is enabled (and Bluetooth connect
+         * permission is granted for `connectedDevice` FGS).
+         */
+        fun syncPersistent(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            if (!MirrorJobScheduler.hasEnabledRules(appCtx) ||
+                !hasBluetoothConnectPermission(appCtx)
+            ) {
+                if (isPersistentAlive) {
+                    try {
+                        appCtx.stopService(Intent(appCtx, MirrorBackgroundService::class.java))
+                    } catch (_: Exception) {
+                    }
+                }
+                return false
+            }
+            if (isPersistentAlive) return true
+            val intent = Intent(appCtx, MirrorBackgroundService::class.java).apply {
+                action = ACTION_ENSURE_PERSISTENT
+            }
+            return startServiceCompat(appCtx, intent)
+        }
+
+        /**
+         * Triggers an immediate mirror run directly in [MirrorBackgroundService],
+         * bypassing `JobScheduler` batching. Falls back to [MirrorJobScheduler]
+         * if Android denies background FGS start.
+         */
+        fun triggerImmediate(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, MirrorBackgroundService::class.java).apply {
+                action = ACTION_RUN_IMMEDIATE
+            }
+            if (startServiceCompat(appCtx, intent)) {
+                return true
+            }
+            return MirrorJobScheduler.scheduleImmediate(appCtx)
+        }
+
+        /**
+         * Schedules a coalesced delayed mirror run in [MirrorBackgroundService]
+         * and backs it with [MirrorJobScheduler.scheduleDelayed] in case Deep
+         * Doze or process reclamation delays the in-process timer.
+         */
+        fun triggerDelayed(context: Context, delayMs: Long): Boolean {
+            val appCtx = context.applicationContext
+            val clampedDelay = delayMs.coerceAtLeast(IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+            val scheduledJob = MirrorJobScheduler.scheduleDelayed(appCtx, clampedDelay)
+            if (!isPersistentAlive && !hasBluetoothConnectPermission(appCtx)) {
+                return scheduledJob
+            }
+            val intent = Intent(appCtx, MirrorBackgroundService::class.java).apply {
+                action = ACTION_RUN_DELAYED
+                putExtra(EXTRA_DELAY_MS, clampedDelay)
+            }
+            return startServiceCompat(appCtx, intent) || scheduledJob
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -57,59 +157,129 @@ class MirrorBackgroundService : Service() {
     private var widgetMirrorHost: AppWidgetMirrorHost? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
-    private var finished = false
+    private var runActive = false
+    private var pendingRerun = false
+    private var persistentMode = false
+    private var scheduledDelayedAtMs = 0L
+    private var lastIdleStatusText = "Auto-mirror active · Watching for updates"
+
+    private val delayedRunRunnable = Runnable {
+        scheduledDelayedAtMs = 0L
+        beginRunIfAllowed(ACTION_RUN_IMMEDIATE)
+    }
 
     private val timeoutRunnable = Runnable {
-        MirrorJobScheduler.recordStatus(
-            applicationContext,
-            "timeout",
-            "Headless mirror run timed out after ${SAFETY_TIMEOUT_MS / 1000}s",
-        )
-        shutdownAndStop()
+        val msg = "Headless mirror run timed out after ${SAFETY_TIMEOUT_MS / 1000}s"
+        MirrorJobScheduler.recordStatus(applicationContext, "timeout", msg)
+        finishActiveRun("timeout", msg)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat()
-        if (isRunning) {
+        val rulesEnabled = MirrorJobScheduler.hasEnabledRules(applicationContext)
+        val canPersist = rulesEnabled && hasBluetoothConnectPermission(applicationContext)
+        persistentMode = canPersist
+
+        val action = intent?.action ?: ACTION_ENSURE_PERSISTENT
+        val initialText = if (runActive) {
+            "Syncing auto-mirror rules to e-paper tags…"
+        } else {
+            lastIdleStatusText
+        }
+        startForegroundCompat(initialText, useConnectedDeviceOnly = canPersist)
+        isPersistentAlive = persistentMode
+
+        if (!rulesEnabled) {
+            stopServiceCompletely()
             return START_NOT_STICKY
         }
+
+        when (action) {
+            ACTION_ENSURE_PERSISTENT -> {
+                // Stay quietly in standby until a notification or periodic job fires.
+            }
+            ACTION_RUN_DELAYED -> {
+                val delayMs = intent?.getLongExtra(EXTRA_DELAY_MS, IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+                    ?.coerceAtLeast(IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+                    ?: IMMEDIATE_TRIGGER_DEBOUNCE_MS
+                scheduleInServiceDelay(delayMs)
+            }
+            ACTION_RUN_IMMEDIATE, ACTION_RUN_PERIODIC -> {
+                beginRunIfAllowed(action)
+            }
+        }
+
+        return if (persistentMode) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        MirrorJobScheduler.recordStatus(
+            applicationContext,
+            "timeout",
+            "Foreground service reached OS time limit",
+        )
+        stopServiceCompletely()
+    }
+
+    private fun scheduleInServiceDelay(delayMs: Long) {
+        val now = System.currentTimeMillis()
+        val desiredAt = now + delayMs
+        if (scheduledDelayedAtMs > now && scheduledDelayedAtMs <= desiredAt) {
+            return
+        }
+        mainHandler.removeCallbacks(delayedRunRunnable)
+        scheduledDelayedAtMs = desiredAt
+        mainHandler.postDelayed(delayedRunRunnable, delayMs)
+    }
+
+    private fun beginRunIfAllowed(action: String) {
+        if (!MirrorJobScheduler.hasEnabledRules(applicationContext)) {
+            stopServiceCompletely()
+            return
+        }
         if (MainActivity.isInForeground) {
-            // Avoid spawning a second FlutterEngine that would overwrite
-            // od-bridge's process-global command/progress sinks while the UI is active.
+            // Foreground UI's MirrorDispatcher already handles updates while open.
             MirrorJobScheduler.recordStatus(
                 applicationContext,
                 "deferred",
                 "Skipped headless run while app is in foreground",
             )
-            shutdownAndStop()
-            return START_NOT_STICKY
+            if (!persistentMode) {
+                stopServiceCompletely()
+            }
+            return
         }
+        if (runActive) {
+            pendingRerun = true
+            return
+        }
+
+        mainHandler.removeCallbacks(delayedRunRunnable)
+        scheduledDelayedAtMs = 0L
+        runActive = true
         isRunning = true
-        finished = false
+        pendingRerun = false
+
+        updateNotification("Syncing auto-mirror rules to e-paper tags…")
         acquireWakeLock()
         MirrorJobScheduler.recordStatus(
             applicationContext,
             "running",
-            if (intent?.action == ACTION_RUN_IMMEDIATE) "Running notification trigger" else "Running scheduled mirror",
+            if (action == ACTION_RUN_IMMEDIATE) "Running notification trigger" else "Running scheduled mirror",
         )
         mainHandler.postDelayed(timeoutRunnable, SAFETY_TIMEOUT_MS)
 
         try {
             launchHeadlessEngine()
         } catch (err: Exception) {
-            MirrorJobScheduler.recordStatus(
-                applicationContext,
-                "error",
-                err.message ?: "Failed to start headless Flutter engine",
-            )
-            shutdownAndStop()
+            val msg = err.message ?: "Failed to start headless Flutter engine"
+            MirrorJobScheduler.recordStatus(applicationContext, "error", msg)
+            finishActiveRun("error", msg)
         }
-        return START_NOT_STICKY
     }
 
-    private fun startForegroundCompat() {
+    private fun buildNotification(text: String): Notification {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
             val existing = nm.getNotificationChannel(CHANNEL_ID)
@@ -119,40 +289,64 @@ class MirrorBackgroundService : Service() {
                     "Background Mirror Updates",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Quiet indicator while pushing auto-mirror updates to e-paper tags."
+                    description = "Quiet indicator while auto-mirror is active for e-paper tags."
                     setShowBadge(false)
                 }
                 nm.createNotificationChannel(channel)
             }
         }
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        val contentIntent = PendingIntent.getActivity(this, 0x4F4411, launchIntent, pendingFlags)
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        val notification = builder
+        return builder
             .setContentTitle("OpenDisplay Studio")
-            .setContentText("Syncing auto-mirror rules to e-paper tags…")
+            .setContentText(text)
             .setSmallIcon(R.drawable.ic_quick_send)
+            .setContentIntent(contentIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .build()
+    }
 
+    private fun updateNotification(text: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.notify(NOTIFICATION_ID, buildNotification(text))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startForegroundCompat(text: String, useConnectedDeviceOnly: Boolean) {
+        val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            try {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
-            } catch (_: Exception) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
+            if (useConnectedDeviceOnly) {
+                try {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                    )
+                    return
+                } catch (_: Exception) {
+                    // Fall back to short-lived dataSync if connectedDevice is rejected.
+                    persistentMode = false
+                }
             }
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -181,7 +375,7 @@ class MirrorBackgroundService : Service() {
                     val summary = call.argument<String>("summary") ?: ""
                     MirrorJobScheduler.recordStatus(applicationContext, status, summary)
                     result.success(true)
-                    mainHandler.post { shutdownAndStop() }
+                    mainHandler.post { finishActiveRun(status, summary) }
                 }
                 else -> result.notImplemented()
             }
@@ -257,11 +451,11 @@ class MirrorBackgroundService : Service() {
                             try {
                                 val png = host.encodeAndRecyclePng(bitmap)
                                 mainHandler.post {
-                                    if (!finished) result.success(png)
+                                    if (runActive) result.success(png)
                                 }
                             } catch (err: Exception) {
                                 mainHandler.post {
-                                    if (!finished) result.error("snapshot_failed", err.message, null)
+                                    if (runActive) result.error("snapshot_failed", err.message, null)
                                 }
                             }
                         }
@@ -325,9 +519,7 @@ class MirrorBackgroundService : Service() {
         }
     }
 
-    private fun shutdownAndStop() {
-        if (finished) return
-        finished = true
+    private fun teardownActiveEngine() {
         mainHandler.removeCallbacks(timeoutRunnable)
         try {
             widgetMirrorHost?.stopListening()
@@ -341,7 +533,40 @@ class MirrorBackgroundService : Service() {
         flutterEngine = null
         releaseMulticastLock()
         releaseWakeLock()
+        runActive = false
         isRunning = false
+    }
+
+    private fun finishActiveRun(status: String, summary: String) {
+        if (!runActive) return
+        val shouldRerun = pendingRerun
+        pendingRerun = false
+        teardownActiveEngine()
+
+        val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        lastIdleStatusText = if (status == "ok" && summary.isNotBlank()) {
+            "Auto-mirror active · $summary ($timeStr)"
+        } else {
+            "Auto-mirror active · Watching for updates ($timeStr)"
+        }
+
+        if (!persistentMode || !MirrorJobScheduler.hasEnabledRules(applicationContext)) {
+            stopServiceCompletely()
+            return
+        }
+
+        updateNotification(lastIdleStatusText)
+        if (shouldRerun && !MainActivity.isInForeground) {
+            scheduleInServiceDelay(IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+        }
+    }
+
+    private fun stopServiceCompletely() {
+        mainHandler.removeCallbacks(delayedRunRunnable)
+        scheduledDelayedAtMs = 0L
+        pendingRerun = false
+        teardownActiveEngine()
+        isPersistentAlive = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -352,7 +577,9 @@ class MirrorBackgroundService : Service() {
     }
 
     override fun onDestroy() {
-        shutdownAndStop()
+        mainHandler.removeCallbacks(delayedRunRunnable)
+        teardownActiveEngine()
+        isPersistentAlive = false
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

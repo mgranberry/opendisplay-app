@@ -201,6 +201,7 @@ class NotificationMirrorService : NotificationListenerService() {
         } catch (_: SecurityException) {
             // Permission revoked concurrently.
         }
+        MirrorBackgroundService.syncPersistent(applicationContext)
     }
 
     override fun onListenerDisconnected() {
@@ -249,10 +250,10 @@ class NotificationMirrorService : NotificationListenerService() {
             if (delayMs != null) {
                 val effectiveDelay = maxOf(delayMs, settleRem)
                 if (effectiveDelay == 0L) {
-                    MirrorJobScheduler.scheduleImmediate(applicationContext)
+                    MirrorBackgroundService.triggerImmediate(applicationContext)
                 } else {
                     // Coalesce during initial settle window or minimum-refresh cooldown.
-                    MirrorJobScheduler.scheduleDelayed(applicationContext, effectiveDelay)
+                    MirrorBackgroundService.triggerDelayed(applicationContext, effectiveDelay)
                 }
             }
         }
