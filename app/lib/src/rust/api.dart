@@ -61,126 +61,15 @@ BleIngestResult bleIngestAdvertisement({required BleAdvInput input}) =>
 List<BleDiscoveredTag> bleListDiscoveredTags() =>
     RustLib.instance.api.crateApiBleListDiscoveredTags();
 
-/// Allocate a unique per-controller BLE channel ID so foreground and
-/// headless background Flutter engines never overwrite each other's sinks.
-BigInt bleAllocateChannelId() =>
-    RustLib.instance.api.crateApiBleAllocateChannelId();
-
-/// Open the Rust -> Flutter BLE GATT command stream for `channel_id`.
-Stream<BleBridgeCommand> bleOpenCommandChannel({required BigInt channelId}) =>
-    RustLib.instance.api.crateApiBleOpenCommandChannel(channelId: channelId);
-
-/// Open the Rust -> Flutter live BLE upload progress stream for `channel_id`.
-Stream<BleProgressEvent> bleOpenProgressChannel({required BigInt channelId}) =>
-    RustLib.instance.api.crateApiBleOpenProgressChannel(channelId: channelId);
-
-/// Close and unregister a controller's command/progress sinks and retire any
-/// active BLE connections belonging to `channel_id`.
-void bleCloseChannel({required BigInt channelId}) =>
-    RustLib.instance.api.crateApiBleCloseChannel(channelId: channelId);
-
-/// Notify Rust that the platform BLE link connected for `connection_id`.
-bool bleOnConnected({required BigInt connectionId}) =>
-    RustLib.instance.api.crateApiBleOnConnected(connectionId: connectionId);
-
-/// Notify Rust that GATT service/characteristic discovery and notification
-/// subscription succeeded (listener must already be registered).
-BleEffectiveLimits bleOnGattReady({
-  required BigInt connectionId,
-  required BigInt subscriptionId,
-  required bool write,
-  required bool writeWithoutResponse,
-  required bool notify,
-  int? attMtu,
-  int? maxWriteOverride,
-  int? maxWriteNrOverride,
-}) => RustLib.instance.api.crateApiBleOnGattReady(
-  connectionId: connectionId,
-  subscriptionId: subscriptionId,
-  write: write,
-  writeWithoutResponse: writeWithoutResponse,
-  notify: notify,
-  attMtu: attMtu,
-  maxWriteOverride: maxWriteOverride,
-  maxWriteNrOverride: maxWriteNrOverride,
-);
-
 /// Returns the single-source-of-truth timeout budget shared between Rust's
 /// coordinator and Flutter's GATT driver.
 BleTimeoutBudget bleTimeoutBudget() =>
     RustLib.instance.api.crateApiBleTimeoutBudget();
 
-/// Notify Rust of a GATT connect/discovery/subscribe failure.
-bool bleOnGattError({required BigInt connectionId, required String reason}) =>
-    RustLib.instance.api.crateApiBleOnGattError(
-      connectionId: connectionId,
-      reason: reason,
-    );
-
-/// Notify Rust that a GATT write completed or failed locally.
-bool bleOnWriteComplete({
-  required BigInt connectionId,
-  required BigInt writeToken,
-  String? error,
-}) => RustLib.instance.api.crateApiBleOnWriteComplete(
-  connectionId: connectionId,
-  writeToken: writeToken,
-  error: error,
-);
-
-/// Forward an incoming GATT notification to Rust (`OD-104` FIFO ordering).
-bool bleOnNotification({
-  required BigInt connectionId,
-  required BigInt subscriptionId,
-  required List<int> data,
-}) => RustLib.instance.api.crateApiBleOnNotification(
-  connectionId: connectionId,
-  subscriptionId: subscriptionId,
-  data: data,
-);
-
-/// Notify Rust that a BLE connection dropped.
-bool bleOnDisconnected({
-  required BigInt connectionId,
-  required String reason,
-}) => RustLib.instance.api.crateApiBleOnDisconnected(
-  connectionId: connectionId,
-  reason: reason,
-);
-
-/// Stop scanning and retire all active BLE connections/subscriptions.
-int bleRetireAll({required String reason}) =>
-    RustLib.instance.api.crateApiBleRetireAll(reason: reason);
-
-/// Retire active BLE connections belonging to `channel_id` only.
-int bleRetireChannel({required BigInt channelId, required String reason}) =>
-    RustLib.instance.api.crateApiBleRetireChannel(
-      channelId: channelId,
-      reason: reason,
-    );
-
 /// Return the cached probed configuration (including advertised drive modes)
 /// for a BLE device key if already probed or uploaded in this session.
 BleProbedTagConfig? bleGetCachedTagConfig({required String deviceKey}) =>
     RustLib.instance.api.crateApiBleGetCachedTagConfig(deviceKey: deviceKey);
-
-/// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration
-/// metadata in `od-bridge`, and cleanly disconnect without uploading an image.
-Future<BleProbedTagConfig> bleProbeTag({
-  required BigInt channelId,
-  required BigInt jobId,
-  required String deviceKey,
-}) => RustLib.instance.api.crateApiBleProbeTag(
-  channelId: channelId,
-  jobId: jobId,
-  deviceKey: deviceKey,
-);
-
-/// Run a full `OD-31` + `OD-104` BLE session (`ReadIdent`, `ReadConfig`,
-/// dither/encode, upload, refresh confirmation) over the bridged GATT channel.
-Future<BleSessionReport> bleRunUploadSession({
-  required BleUploadSessionRequest req,
-}) => RustLib.instance.api.crateApiBleRunUploadSession(req: req);
 
 /// Discover OpenDisplay LAN endpoints via mDNS (`_opendisplay._tcp.local.`).
 Future<List<LanDiscoveredTag>> lanDiscoverTags({required BigInt timeoutMs}) =>
@@ -203,6 +92,51 @@ Future<BleProbedTagConfig> lanProbeTag({
 /// Run a full LAN upload session (`ReadIdent`, `ReadConfig`, dither, framed TCP upload).
 Future<BleSessionReport> lanRunUploadSession({required LanUploadRequest req}) =>
     RustLib.instance.api.crateApiLanRunUploadSession(req: req);
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>>
+abstract class BleLink implements RustOpaqueInterface {
+  /// Creates a new per-connection BLE link after GATT discovery & notification
+  /// subscription succeed on the platform driver.
+  static BleLink create({
+    required String deviceKey,
+    required bool write,
+    required bool writeWithoutResponse,
+    required bool notify,
+    int? attMtu,
+    int? maxWriteOverride,
+    int? maxWriteNrOverride,
+  }) => RustLib.instance.api.crateApiBleLinkCreate(
+    deviceKey: deviceKey,
+    write: write,
+    writeWithoutResponse: writeWithoutResponse,
+    notify: notify,
+    attMtu: attMtu,
+    maxWriteOverride: maxWriteOverride,
+    maxWriteNrOverride: maxWriteNrOverride,
+  );
+
+  /// Notify this link that the platform BLE connection dropped.
+  bool onDisconnected({required String reason});
+
+  /// Forward an incoming GATT notification to this link.
+  bool onNotification({required List<int> data});
+
+  /// Notify this link that a GATT write completed or failed locally.
+  bool onWriteComplete({required BigInt writeToken, String? error});
+
+  /// Open this link's live upload progress stream.
+  Stream<BleProgressEvent> openProgressStream();
+
+  /// Open this link's outbound GATT write command stream.
+  Stream<BleTxCommand> openTxStream();
+
+  /// Run `ReadIdent` + `ReadConfig` over this link and cache tag metadata.
+  Future<BleProbedTagConfig> probe({required BigInt jobId});
+
+  /// Run a full `OD-31` upload (`ReadIdent`, `ReadConfig`, dither/encode,
+  /// upload, refresh confirmation) over this link.
+  Future<BleSessionReport> runUpload({required BleUploadSessionRequest req});
+}
 
 /// Device summary returned by Rust discovery (`OD-42`).
 class BridgeDeviceInfo {

@@ -25,16 +25,38 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     required super.portManager,
   });
 
+  CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_BleLinkPtr => wire
+      .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink;
+
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw);
 
   @protected
-  RustStreamSink<BleBridgeCommand> dco_decode_StreamSink_ble_bridge_command_Sse(
+  BleLink
+  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    dynamic raw,
+  );
+
+  @protected
+  BleLink
+  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    dynamic raw,
+  );
+
+  @protected
+  BleLink
+  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
     dynamic raw,
   );
 
   @protected
   RustStreamSink<BleProgressEvent> dco_decode_StreamSink_ble_progress_event_Sse(
+    dynamic raw,
+  );
+
+  @protected
+  RustStreamSink<BleTxCommand> dco_decode_StreamSink_ble_tx_command_Sse(
     dynamic raw,
   );
 
@@ -49,16 +71,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BleAdvInput dco_decode_ble_adv_input(dynamic raw);
 
   @protected
-  BleBridgeCommand dco_decode_ble_bridge_command(dynamic raw);
-
-  @protected
   BleDiscoveredTag dco_decode_ble_discovered_tag(dynamic raw);
 
   @protected
   BleDriveMode dco_decode_ble_drive_mode(dynamic raw);
-
-  @protected
-  BleEffectiveLimits dco_decode_ble_effective_limits(dynamic raw);
 
   @protected
   BleIngestResult dco_decode_ble_ingest_result(dynamic raw);
@@ -77,6 +93,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BleTimeoutBudget dco_decode_ble_timeout_budget(dynamic raw);
+
+  @protected
+  BleTxCommand dco_decode_ble_tx_command(dynamic raw);
 
   @protected
   BleUploadSessionRequest dco_decode_ble_upload_session_request(dynamic raw);
@@ -234,15 +253,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UploadSummary dco_decode_upload_summary(dynamic raw);
 
   @protected
+  BigInt dco_decode_usize(dynamic raw);
+
+  @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
 
   @protected
-  RustStreamSink<BleBridgeCommand> sse_decode_StreamSink_ble_bridge_command_Sse(
+  BleLink
+  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BleLink
+  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BleLink
+  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
     SseDeserializer deserializer,
   );
 
   @protected
   RustStreamSink<BleProgressEvent> sse_decode_StreamSink_ble_progress_event_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<BleTxCommand> sse_decode_StreamSink_ble_tx_command_Sse(
     SseDeserializer deserializer,
   );
 
@@ -257,18 +297,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BleAdvInput sse_decode_ble_adv_input(SseDeserializer deserializer);
 
   @protected
-  BleBridgeCommand sse_decode_ble_bridge_command(SseDeserializer deserializer);
-
-  @protected
   BleDiscoveredTag sse_decode_ble_discovered_tag(SseDeserializer deserializer);
 
   @protected
   BleDriveMode sse_decode_ble_drive_mode(SseDeserializer deserializer);
-
-  @protected
-  BleEffectiveLimits sse_decode_ble_effective_limits(
-    SseDeserializer deserializer,
-  );
 
   @protected
   BleIngestResult sse_decode_ble_ingest_result(SseDeserializer deserializer);
@@ -289,6 +321,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BleTimeoutBudget sse_decode_ble_timeout_budget(SseDeserializer deserializer);
+
+  @protected
+  BleTxCommand sse_decode_ble_tx_command(SseDeserializer deserializer);
 
   @protected
   BleUploadSessionRequest sse_decode_ble_upload_session_request(
@@ -474,6 +509,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UploadSummary sse_decode_upload_summary(SseDeserializer deserializer);
 
   @protected
+  BigInt sse_decode_usize(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
@@ -483,14 +521,35 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_StreamSink_ble_bridge_command_Sse(
-    RustStreamSink<BleBridgeCommand> self,
+  void
+  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    BleLink self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    BleLink self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
+  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    BleLink self,
     SseSerializer serializer,
   );
 
   @protected
   void sse_encode_StreamSink_ble_progress_event_Sse(
     RustStreamSink<BleProgressEvent> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_ble_tx_command_Sse(
+    RustStreamSink<BleTxCommand> self,
     SseSerializer serializer,
   );
 
@@ -507,12 +566,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_ble_adv_input(BleAdvInput self, SseSerializer serializer);
 
   @protected
-  void sse_encode_ble_bridge_command(
-    BleBridgeCommand self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_ble_discovered_tag(
     BleDiscoveredTag self,
     SseSerializer serializer,
@@ -520,12 +573,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ble_drive_mode(BleDriveMode self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_ble_effective_limits(
-    BleEffectiveLimits self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_ble_ingest_result(
@@ -559,6 +606,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     BleTimeoutBudget self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_ble_tx_command(BleTxCommand self, SseSerializer serializer);
 
   @protected
   void sse_encode_ble_upload_session_request(
@@ -789,6 +839,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_upload_summary(UploadSummary self, SseSerializer serializer);
 
   @protected
+  void sse_encode_usize(BigInt self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 }
 
@@ -796,6 +849,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
 class RustLibWire implements BaseWire {
   RustLibWire.fromExternalLibrary(ExternalLibrary lib);
+
+  void
+  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    int ptr,
+  ) => wasmModule
+      .rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+        ptr,
+      );
+
+  void
+  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    int ptr,
+  ) => wasmModule
+      .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+        ptr,
+      );
 }
 
 @JS('wasm_bindgen')
@@ -803,4 +872,14 @@ external RustLibWasmModule get wasmModule;
 
 @JS()
 @anonymous
-extension type RustLibWasmModule._(JSObject _) implements JSObject {}
+extension type RustLibWasmModule._(JSObject _) implements JSObject {
+  external void
+  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    int ptr,
+  );
+
+  external void
+  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    int ptr,
+  );
+}

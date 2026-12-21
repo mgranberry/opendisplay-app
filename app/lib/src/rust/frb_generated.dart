@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1108445545;
+  int get rustContentHash => -61935364;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -81,35 +81,8 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
 }
 
 abstract class RustLibApi extends BaseApi {
-  BigInt crateApiAllocateJobId();
-
-  BigInt crateApiBleAllocateChannelId();
-
-  void crateApiBleCloseChannel({required BigInt channelId});
-
-  BleProbedTagConfig? crateApiBleGetCachedTagConfig({
+  BleLink crateApiBleLinkCreate({
     required String deviceKey,
-  });
-
-  BleIngestResult crateApiBleIngestAdvertisement({required BleAdvInput input});
-
-  List<BleDiscoveredTag> crateApiBleListDiscoveredTags();
-
-  bool crateApiBleOnConnected({required BigInt connectionId});
-
-  bool crateApiBleOnDisconnected({
-    required BigInt connectionId,
-    required String reason,
-  });
-
-  bool crateApiBleOnGattError({
-    required BigInt connectionId,
-    required String reason,
-  });
-
-  BleEffectiveLimits crateApiBleOnGattReady({
-    required BigInt connectionId,
-    required BigInt subscriptionId,
     required bool write,
     required bool writeWithoutResponse,
     required bool notify,
@@ -118,42 +91,47 @@ abstract class RustLibApi extends BaseApi {
     int? maxWriteNrOverride,
   });
 
-  bool crateApiBleOnNotification({
-    required BigInt connectionId,
-    required BigInt subscriptionId,
+  bool crateApiBleLinkOnDisconnected({
+    required BleLink that,
+    required String reason,
+  });
+
+  bool crateApiBleLinkOnNotification({
+    required BleLink that,
     required List<int> data,
   });
 
-  bool crateApiBleOnWriteComplete({
-    required BigInt connectionId,
+  bool crateApiBleLinkOnWriteComplete({
+    required BleLink that,
     required BigInt writeToken,
     String? error,
   });
 
-  Stream<BleBridgeCommand> crateApiBleOpenCommandChannel({
-    required BigInt channelId,
+  Stream<BleProgressEvent> crateApiBleLinkOpenProgressStream({
+    required BleLink that,
   });
 
-  Stream<BleProgressEvent> crateApiBleOpenProgressChannel({
-    required BigInt channelId,
-  });
+  Stream<BleTxCommand> crateApiBleLinkOpenTxStream({required BleLink that});
 
-  Future<BleProbedTagConfig> crateApiBleProbeTag({
-    required BigInt channelId,
+  Future<BleProbedTagConfig> crateApiBleLinkProbe({
+    required BleLink that,
     required BigInt jobId,
+  });
+
+  Future<BleSessionReport> crateApiBleLinkRunUpload({
+    required BleLink that,
+    required BleUploadSessionRequest req,
+  });
+
+  BigInt crateApiAllocateJobId();
+
+  BleProbedTagConfig? crateApiBleGetCachedTagConfig({
     required String deviceKey,
   });
 
-  int crateApiBleRetireAll({required String reason});
+  BleIngestResult crateApiBleIngestAdvertisement({required BleAdvInput input});
 
-  int crateApiBleRetireChannel({
-    required BigInt channelId,
-    required String reason,
-  });
-
-  Future<BleSessionReport> crateApiBleRunUploadSession({
-    required BleUploadSessionRequest req,
-  });
+  List<BleDiscoveredTag> crateApiBleListDiscoveredTags();
 
   BigInt crateApiBleScanStart();
 
@@ -195,6 +173,12 @@ abstract class RustLibApi extends BaseApi {
   Future<UploadSummary> crateApiRunScriptedUploadOnce({
     required ScriptedUploadRequest req,
   });
+
+  RustArcIncrementStrongCountFnType get rust_arc_increment_strong_count_BleLink;
+
+  RustArcDecrementStrongCountFnType get rust_arc_decrement_strong_count_BleLink;
+
+  CrossPlatformFinalizerArg get rust_arc_decrement_strong_count_BleLinkPtr;
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -206,12 +190,323 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   });
 
   @override
+  BleLink crateApiBleLinkCreate({
+    required String deviceKey,
+    required bool write,
+    required bool writeWithoutResponse,
+    required bool notify,
+    int? attMtu,
+    int? maxWriteOverride,
+    int? maxWriteNrOverride,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_bool(write, serializer);
+          sse_encode_bool(writeWithoutResponse, serializer);
+          sse_encode_bool(notify, serializer);
+          sse_encode_opt_box_autoadd_u_32(attMtu, serializer);
+          sse_encode_opt_box_autoadd_u_32(maxWriteOverride, serializer);
+          sse_encode_opt_box_autoadd_u_32(maxWriteNrOverride, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 1)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBleLinkCreateConstMeta,
+        argValues: [
+          deviceKey,
+          write,
+          writeWithoutResponse,
+          notify,
+          attMtu,
+          maxWriteOverride,
+          maxWriteNrOverride,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleLinkCreateConstMeta => const TaskConstMeta(
+    debugName: "BleLink_create",
+    argNames: [
+      "deviceKey",
+      "write",
+      "writeWithoutResponse",
+      "notify",
+      "attMtu",
+      "maxWriteOverride",
+      "maxWriteNrOverride",
+    ],
+  );
+
+  @override
+  bool crateApiBleLinkOnDisconnected({
+    required BleLink that,
+    required String reason,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+            that,
+            serializer,
+          );
+          sse_encode_String(reason, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleLinkOnDisconnectedConstMeta,
+        argValues: [that, reason],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleLinkOnDisconnectedConstMeta =>
+      const TaskConstMeta(
+        debugName: "BleLink_on_disconnected",
+        argNames: ["that", "reason"],
+      );
+
+  @override
+  bool crateApiBleLinkOnNotification({
+    required BleLink that,
+    required List<int> data,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+            that,
+            serializer,
+          );
+          sse_encode_list_prim_u_8_loose(data, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleLinkOnNotificationConstMeta,
+        argValues: [that, data],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleLinkOnNotificationConstMeta =>
+      const TaskConstMeta(
+        debugName: "BleLink_on_notification",
+        argNames: ["that", "data"],
+      );
+
+  @override
+  bool crateApiBleLinkOnWriteComplete({
+    required BleLink that,
+    required BigInt writeToken,
+    String? error,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+            that,
+            serializer,
+          );
+          sse_encode_u_64(writeToken, serializer);
+          sse_encode_opt_String(error, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiBleLinkOnWriteCompleteConstMeta,
+        argValues: [that, writeToken, error],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleLinkOnWriteCompleteConstMeta =>
+      const TaskConstMeta(
+        debugName: "BleLink_on_write_complete",
+        argNames: ["that", "writeToken", "error"],
+      );
+
+  @override
+  Stream<BleProgressEvent> crateApiBleLinkOpenProgressStream({
+    required BleLink that,
+  }) {
+    final sink = RustStreamSink<BleProgressEvent>();
+    unawaited(
+      handler.executeNormal(
+        NormalTask(
+          callFfi: (port_) {
+            final serializer = SseSerializer(generalizedFrbRustBinding);
+            sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+              that,
+              serializer,
+            );
+            sse_encode_StreamSink_ble_progress_event_Sse(sink, serializer);
+            pdeCallFfi(
+              generalizedFrbRustBinding,
+              serializer,
+              funcId: 5,
+              port: port_,
+            );
+          },
+          codec: SseCodec(
+            decodeSuccessData: sse_decode_unit,
+            decodeErrorData: null,
+          ),
+          constMeta: kCrateApiBleLinkOpenProgressStreamConstMeta,
+          argValues: [that, sink],
+          apiImpl: this,
+        ),
+      ),
+    );
+    return sink.stream;
+  }
+
+  TaskConstMeta get kCrateApiBleLinkOpenProgressStreamConstMeta =>
+      const TaskConstMeta(
+        debugName: "BleLink_open_progress_stream",
+        argNames: ["that", "sink"],
+      );
+
+  @override
+  Stream<BleTxCommand> crateApiBleLinkOpenTxStream({required BleLink that}) {
+    final sink = RustStreamSink<BleTxCommand>();
+    unawaited(
+      handler.executeNormal(
+        NormalTask(
+          callFfi: (port_) {
+            final serializer = SseSerializer(generalizedFrbRustBinding);
+            sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+              that,
+              serializer,
+            );
+            sse_encode_StreamSink_ble_tx_command_Sse(sink, serializer);
+            pdeCallFfi(
+              generalizedFrbRustBinding,
+              serializer,
+              funcId: 6,
+              port: port_,
+            );
+          },
+          codec: SseCodec(
+            decodeSuccessData: sse_decode_unit,
+            decodeErrorData: null,
+          ),
+          constMeta: kCrateApiBleLinkOpenTxStreamConstMeta,
+          argValues: [that, sink],
+          apiImpl: this,
+        ),
+      ),
+    );
+    return sink.stream;
+  }
+
+  TaskConstMeta get kCrateApiBleLinkOpenTxStreamConstMeta =>
+      const TaskConstMeta(
+        debugName: "BleLink_open_tx_stream",
+        argNames: ["that", "sink"],
+      );
+
+  @override
+  Future<BleProbedTagConfig> crateApiBleLinkProbe({
+    required BleLink that,
+    required BigInt jobId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+            that,
+            serializer,
+          );
+          sse_encode_u_64(jobId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 7,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_probed_tag_config,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBleLinkProbeConstMeta,
+        argValues: [that, jobId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleLinkProbeConstMeta => const TaskConstMeta(
+    debugName: "BleLink_probe",
+    argNames: ["that", "jobId"],
+  );
+
+  @override
+  Future<BleSessionReport> crateApiBleLinkRunUpload({
+    required BleLink that,
+    required BleUploadSessionRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+            that,
+            serializer,
+          );
+          sse_encode_box_autoadd_ble_upload_session_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 8,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_session_report,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBleLinkRunUploadConstMeta,
+        argValues: [that, req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBleLinkRunUploadConstMeta => const TaskConstMeta(
+    debugName: "BleLink_run_upload",
+    argNames: ["that", "req"],
+  );
+
+  @override
   BigInt crateApiAllocateJobId() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 1)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_64,
@@ -228,53 +523,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "allocate_job_id", argNames: []);
 
   @override
-  BigInt crateApiBleAllocateChannelId() {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_u_64,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleAllocateChannelIdConstMeta,
-        argValues: [],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleAllocateChannelIdConstMeta =>
-      const TaskConstMeta(debugName: "ble_allocate_channel_id", argNames: []);
-
-  @override
-  void crateApiBleCloseChannel({required BigInt channelId}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(channelId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleCloseChannelConstMeta,
-        argValues: [channelId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleCloseChannelConstMeta => const TaskConstMeta(
-    debugName: "ble_close_channel",
-    argNames: ["channelId"],
-  );
-
-  @override
   BleProbedTagConfig? crateApiBleGetCachedTagConfig({
     required String deviceKey,
   }) {
@@ -283,7 +531,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(deviceKey, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_box_autoadd_ble_probed_tag_config,
@@ -309,7 +557,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_box_autoadd_ble_adv_input(input, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 5)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_ble_ingest_result,
@@ -334,7 +582,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_ble_discovered_tag,
@@ -351,413 +599,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "ble_list_discovered_tags", argNames: []);
 
   @override
-  bool crateApiBleOnConnected({required BigInt connectionId}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(connectionId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleOnConnectedConstMeta,
-        argValues: [connectionId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleOnConnectedConstMeta => const TaskConstMeta(
-    debugName: "ble_on_connected",
-    argNames: ["connectionId"],
-  );
-
-  @override
-  bool crateApiBleOnDisconnected({
-    required BigInt connectionId,
-    required String reason,
-  }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(connectionId, serializer);
-          sse_encode_String(reason, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 8)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleOnDisconnectedConstMeta,
-        argValues: [connectionId, reason],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleOnDisconnectedConstMeta => const TaskConstMeta(
-    debugName: "ble_on_disconnected",
-    argNames: ["connectionId", "reason"],
-  );
-
-  @override
-  bool crateApiBleOnGattError({
-    required BigInt connectionId,
-    required String reason,
-  }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(connectionId, serializer);
-          sse_encode_String(reason, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleOnGattErrorConstMeta,
-        argValues: [connectionId, reason],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleOnGattErrorConstMeta => const TaskConstMeta(
-    debugName: "ble_on_gatt_error",
-    argNames: ["connectionId", "reason"],
-  );
-
-  @override
-  BleEffectiveLimits crateApiBleOnGattReady({
-    required BigInt connectionId,
-    required BigInt subscriptionId,
-    required bool write,
-    required bool writeWithoutResponse,
-    required bool notify,
-    int? attMtu,
-    int? maxWriteOverride,
-    int? maxWriteNrOverride,
-  }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(connectionId, serializer);
-          sse_encode_u_64(subscriptionId, serializer);
-          sse_encode_bool(write, serializer);
-          sse_encode_bool(writeWithoutResponse, serializer);
-          sse_encode_bool(notify, serializer);
-          sse_encode_opt_box_autoadd_u_32(attMtu, serializer);
-          sse_encode_opt_box_autoadd_u_32(maxWriteOverride, serializer);
-          sse_encode_opt_box_autoadd_u_32(maxWriteNrOverride, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_ble_effective_limits,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiBleOnGattReadyConstMeta,
-        argValues: [
-          connectionId,
-          subscriptionId,
-          write,
-          writeWithoutResponse,
-          notify,
-          attMtu,
-          maxWriteOverride,
-          maxWriteNrOverride,
-        ],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleOnGattReadyConstMeta => const TaskConstMeta(
-    debugName: "ble_on_gatt_ready",
-    argNames: [
-      "connectionId",
-      "subscriptionId",
-      "write",
-      "writeWithoutResponse",
-      "notify",
-      "attMtu",
-      "maxWriteOverride",
-      "maxWriteNrOverride",
-    ],
-  );
-
-  @override
-  bool crateApiBleOnNotification({
-    required BigInt connectionId,
-    required BigInt subscriptionId,
-    required List<int> data,
-  }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(connectionId, serializer);
-          sse_encode_u_64(subscriptionId, serializer);
-          sse_encode_list_prim_u_8_loose(data, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleOnNotificationConstMeta,
-        argValues: [connectionId, subscriptionId, data],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleOnNotificationConstMeta => const TaskConstMeta(
-    debugName: "ble_on_notification",
-    argNames: ["connectionId", "subscriptionId", "data"],
-  );
-
-  @override
-  bool crateApiBleOnWriteComplete({
-    required BigInt connectionId,
-    required BigInt writeToken,
-    String? error,
-  }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(connectionId, serializer);
-          sse_encode_u_64(writeToken, serializer);
-          sse_encode_opt_String(error, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleOnWriteCompleteConstMeta,
-        argValues: [connectionId, writeToken, error],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleOnWriteCompleteConstMeta => const TaskConstMeta(
-    debugName: "ble_on_write_complete",
-    argNames: ["connectionId", "writeToken", "error"],
-  );
-
-  @override
-  Stream<BleBridgeCommand> crateApiBleOpenCommandChannel({
-    required BigInt channelId,
-  }) {
-    final sink = RustStreamSink<BleBridgeCommand>();
-    unawaited(
-      handler.executeNormal(
-        NormalTask(
-          callFfi: (port_) {
-            final serializer = SseSerializer(generalizedFrbRustBinding);
-            sse_encode_u_64(channelId, serializer);
-            sse_encode_StreamSink_ble_bridge_command_Sse(sink, serializer);
-            pdeCallFfi(
-              generalizedFrbRustBinding,
-              serializer,
-              funcId: 13,
-              port: port_,
-            );
-          },
-          codec: SseCodec(
-            decodeSuccessData: sse_decode_unit,
-            decodeErrorData: null,
-          ),
-          constMeta: kCrateApiBleOpenCommandChannelConstMeta,
-          argValues: [channelId, sink],
-          apiImpl: this,
-        ),
-      ),
-    );
-    return sink.stream;
-  }
-
-  TaskConstMeta get kCrateApiBleOpenCommandChannelConstMeta =>
-      const TaskConstMeta(
-        debugName: "ble_open_command_channel",
-        argNames: ["channelId", "sink"],
-      );
-
-  @override
-  Stream<BleProgressEvent> crateApiBleOpenProgressChannel({
-    required BigInt channelId,
-  }) {
-    final sink = RustStreamSink<BleProgressEvent>();
-    unawaited(
-      handler.executeNormal(
-        NormalTask(
-          callFfi: (port_) {
-            final serializer = SseSerializer(generalizedFrbRustBinding);
-            sse_encode_u_64(channelId, serializer);
-            sse_encode_StreamSink_ble_progress_event_Sse(sink, serializer);
-            pdeCallFfi(
-              generalizedFrbRustBinding,
-              serializer,
-              funcId: 14,
-              port: port_,
-            );
-          },
-          codec: SseCodec(
-            decodeSuccessData: sse_decode_unit,
-            decodeErrorData: null,
-          ),
-          constMeta: kCrateApiBleOpenProgressChannelConstMeta,
-          argValues: [channelId, sink],
-          apiImpl: this,
-        ),
-      ),
-    );
-    return sink.stream;
-  }
-
-  TaskConstMeta get kCrateApiBleOpenProgressChannelConstMeta =>
-      const TaskConstMeta(
-        debugName: "ble_open_progress_channel",
-        argNames: ["channelId", "sink"],
-      );
-
-  @override
-  Future<BleProbedTagConfig> crateApiBleProbeTag({
-    required BigInt channelId,
-    required BigInt jobId,
-    required String deviceKey,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(channelId, serializer);
-          sse_encode_u_64(jobId, serializer);
-          sse_encode_String(deviceKey, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 15,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_ble_probed_tag_config,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiBleProbeTagConstMeta,
-        argValues: [channelId, jobId, deviceKey],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleProbeTagConstMeta => const TaskConstMeta(
-    debugName: "ble_probe_tag",
-    argNames: ["channelId", "jobId", "deviceKey"],
-  );
-
-  @override
-  int crateApiBleRetireAll({required String reason}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(reason, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_u_32,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleRetireAllConstMeta,
-        argValues: [reason],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleRetireAllConstMeta =>
-      const TaskConstMeta(debugName: "ble_retire_all", argNames: ["reason"]);
-
-  @override
-  int crateApiBleRetireChannel({
-    required BigInt channelId,
-    required String reason,
-  }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(channelId, serializer);
-          sse_encode_String(reason, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_u_32,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiBleRetireChannelConstMeta,
-        argValues: [channelId, reason],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleRetireChannelConstMeta => const TaskConstMeta(
-    debugName: "ble_retire_channel",
-    argNames: ["channelId", "reason"],
-  );
-
-  @override
-  Future<BleSessionReport> crateApiBleRunUploadSession({
-    required BleUploadSessionRequest req,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_box_autoadd_ble_upload_session_request(req, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 18,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_ble_session_report,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiBleRunUploadSessionConstMeta,
-        argValues: [req],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiBleRunUploadSessionConstMeta =>
-      const TaskConstMeta(
-        debugName: "ble_run_upload_session",
-        argNames: ["req"],
-      );
-
-  @override
   BigInt crateApiBleScanStart() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_64,
@@ -780,7 +627,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(scanGen, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -802,7 +649,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_ble_timeout_budget,
@@ -825,7 +672,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -853,7 +700,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 17,
             port: port_,
           );
         },
@@ -891,7 +738,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 18,
             port: port_,
           );
         },
@@ -923,7 +770,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 19,
             port: port_,
           );
         },
@@ -950,7 +797,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 26)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_bridge_device_info,
@@ -978,7 +825,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 21,
             port: port_,
           );
         },
@@ -1011,7 +858,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 22,
             port: port_,
           );
         },
@@ -1044,7 +891,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 29,
+              funcId: 23,
               port: port_,
             );
           },
@@ -1078,7 +925,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 24,
             port: port_,
           );
         },
@@ -1099,6 +946,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         argNames: ["req"],
       );
 
+  RustArcIncrementStrongCountFnType
+  get rust_arc_increment_strong_count_BleLink => wire
+      .rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink;
+
+  RustArcDecrementStrongCountFnType
+  get rust_arc_decrement_strong_count_BleLink => wire
+      .rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink;
+
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
@@ -1106,7 +961,34 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  RustStreamSink<BleBridgeCommand> dco_decode_StreamSink_ble_bridge_command_Sse(
+  BleLink
+  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return BleLinkImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
+  BleLink
+  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return BleLinkImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
+  BleLink
+  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return BleLinkImpl.frbInternalDcoDecode(raw as List<dynamic>);
+  }
+
+  @protected
+  RustStreamSink<BleProgressEvent> dco_decode_StreamSink_ble_progress_event_Sse(
     dynamic raw,
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
@@ -1114,7 +996,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  RustStreamSink<BleProgressEvent> dco_decode_StreamSink_ble_progress_event_Sse(
+  RustStreamSink<BleTxCommand> dco_decode_StreamSink_ble_tx_command_Sse(
     dynamic raw,
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
@@ -1152,25 +1034,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  BleBridgeCommand dco_decode_ble_bridge_command(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 9)
-      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
-    return BleBridgeCommand(
-      kind: dco_decode_String(arr[0]),
-      connectionId: dco_decode_u_64(arr[1]),
-      deviceKey: dco_decode_String(arr[2]),
-      subscriptionId: dco_decode_u_64(arr[3]),
-      writeToken: dco_decode_u_64(arr[4]),
-      withResponse: dco_decode_bool(arr[5]),
-      requestedMtu: dco_decode_u_32(arr[6]),
-      data: dco_decode_list_prim_u_8_strict(arr[7]),
-      reason: dco_decode_opt_String(arr[8]),
-    );
-  }
-
-  @protected
   BleDiscoveredTag dco_decode_ble_discovered_tag(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -1200,20 +1063,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       colorSchemeWire: dco_decode_u_8(arr[2]),
       passes: dco_decode_u_8(arr[3]),
       supported: dco_decode_bool(arr[4]),
-    );
-  }
-
-  @protected
-  BleEffectiveLimits dco_decode_ble_effective_limits(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
-    return BleEffectiveLimits(
-      connectionId: dco_decode_u_64(arr[0]),
-      attMtu: dco_decode_opt_box_autoadd_u_32(arr[1]),
-      maxWriteValue: dco_decode_u_32(arr[2]),
-      maxWriteNrValue: dco_decode_u_32(arr[3]),
     );
   }
 
@@ -1340,29 +1189,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BleTxCommand dco_decode_ble_tx_command(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return BleTxCommand(
+      writeToken: dco_decode_u_64(arr[0]),
+      withResponse: dco_decode_bool(arr[1]),
+      data: dco_decode_list_prim_u_8_strict(arr[2]),
+    );
+  }
+
+  @protected
   BleUploadSessionRequest dco_decode_ble_upload_session_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 17)
-      throw Exception('unexpected arr length: expect 17 but see ${arr.length}');
+    if (arr.length != 16)
+      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
     return BleUploadSessionRequest(
-      channelId: dco_decode_u_64(arr[0]),
-      jobId: dco_decode_u_64(arr[1]),
-      deviceKey: dco_decode_String(arr[2]),
-      simulated: dco_decode_bool(arr[3]),
-      fixtureName: dco_decode_opt_String(arr[4]),
-      width: dco_decode_u_16(arr[5]),
-      height: dco_decode_u_16(arr[6]),
-      colorSchemeWire: dco_decode_u_8(arr[7]),
-      driveMode: dco_decode_opt_box_autoadd_u_8(arr[8]),
-      rgba: dco_decode_list_prim_u_8_strict(arr[9]),
-      encodedImage: dco_decode_list_prim_u_8_strict(arr[10]),
-      rotationDeg: dco_decode_u_16(arr[11]),
-      fitMode: dco_decode_String(arr[12]),
-      contrast: dco_decode_f_64(arr[13]),
-      autoContrast: dco_decode_bool(arr[14]),
-      algorithm: dco_decode_String(arr[15]),
-      refreshMode: dco_decode_String(arr[16]),
+      jobId: dco_decode_u_64(arr[0]),
+      deviceKey: dco_decode_String(arr[1]),
+      simulated: dco_decode_bool(arr[2]),
+      fixtureName: dco_decode_opt_String(arr[3]),
+      width: dco_decode_u_16(arr[4]),
+      height: dco_decode_u_16(arr[5]),
+      colorSchemeWire: dco_decode_u_8(arr[6]),
+      driveMode: dco_decode_opt_box_autoadd_u_8(arr[7]),
+      rgba: dco_decode_list_prim_u_8_strict(arr[8]),
+      encodedImage: dco_decode_list_prim_u_8_strict(arr[9]),
+      rotationDeg: dco_decode_u_16(arr[10]),
+      fitMode: dco_decode_String(arr[11]),
+      contrast: dco_decode_f_64(arr[12]),
+      autoContrast: dco_decode_bool(arr[13]),
+      algorithm: dco_decode_String(arr[14]),
+      refreshMode: dco_decode_String(arr[15]),
     );
   }
 
@@ -1787,6 +1648,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BigInt dco_decode_usize(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dcoDecodeU64(raw);
+  }
+
+  @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_String(deserializer);
@@ -1794,7 +1661,43 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  RustStreamSink<BleBridgeCommand> sse_decode_StreamSink_ble_bridge_command_Sse(
+  BleLink
+  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return BleLinkImpl.frbInternalSseDecode(
+      sse_decode_usize(deserializer),
+      sse_decode_i_32(deserializer),
+    );
+  }
+
+  @protected
+  BleLink
+  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return BleLinkImpl.frbInternalSseDecode(
+      sse_decode_usize(deserializer),
+      sse_decode_i_32(deserializer),
+    );
+  }
+
+  @protected
+  BleLink
+  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return BleLinkImpl.frbInternalSseDecode(
+      sse_decode_usize(deserializer),
+      sse_decode_i_32(deserializer),
+    );
+  }
+
+  @protected
+  RustStreamSink<BleProgressEvent> sse_decode_StreamSink_ble_progress_event_Sse(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -1802,7 +1705,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  RustStreamSink<BleProgressEvent> sse_decode_StreamSink_ble_progress_event_Sse(
+  RustStreamSink<BleTxCommand> sse_decode_StreamSink_ble_tx_command_Sse(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -1847,31 +1750,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  BleBridgeCommand sse_decode_ble_bridge_command(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_kind = sse_decode_String(deserializer);
-    var var_connectionId = sse_decode_u_64(deserializer);
-    var var_deviceKey = sse_decode_String(deserializer);
-    var var_subscriptionId = sse_decode_u_64(deserializer);
-    var var_writeToken = sse_decode_u_64(deserializer);
-    var var_withResponse = sse_decode_bool(deserializer);
-    var var_requestedMtu = sse_decode_u_32(deserializer);
-    var var_data = sse_decode_list_prim_u_8_strict(deserializer);
-    var var_reason = sse_decode_opt_String(deserializer);
-    return BleBridgeCommand(
-      kind: var_kind,
-      connectionId: var_connectionId,
-      deviceKey: var_deviceKey,
-      subscriptionId: var_subscriptionId,
-      writeToken: var_writeToken,
-      withResponse: var_withResponse,
-      requestedMtu: var_requestedMtu,
-      data: var_data,
-      reason: var_reason,
-    );
-  }
-
-  @protected
   BleDiscoveredTag sse_decode_ble_discovered_tag(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_deviceKey = sse_decode_String(deserializer);
@@ -1908,23 +1786,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       colorSchemeWire: var_colorSchemeWire,
       passes: var_passes,
       supported: var_supported,
-    );
-  }
-
-  @protected
-  BleEffectiveLimits sse_decode_ble_effective_limits(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_connectionId = sse_decode_u_64(deserializer);
-    var var_attMtu = sse_decode_opt_box_autoadd_u_32(deserializer);
-    var var_maxWriteValue = sse_decode_u_32(deserializer);
-    var var_maxWriteNrValue = sse_decode_u_32(deserializer);
-    return BleEffectiveLimits(
-      connectionId: var_connectionId,
-      attMtu: var_attMtu,
-      maxWriteValue: var_maxWriteValue,
-      maxWriteNrValue: var_maxWriteNrValue,
     );
   }
 
@@ -2094,11 +1955,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BleTxCommand sse_decode_ble_tx_command(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_writeToken = sse_decode_u_64(deserializer);
+    var var_withResponse = sse_decode_bool(deserializer);
+    var var_data = sse_decode_list_prim_u_8_strict(deserializer);
+    return BleTxCommand(
+      writeToken: var_writeToken,
+      withResponse: var_withResponse,
+      data: var_data,
+    );
+  }
+
+  @protected
   BleUploadSessionRequest sse_decode_ble_upload_session_request(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_channelId = sse_decode_u_64(deserializer);
     var var_jobId = sse_decode_u_64(deserializer);
     var var_deviceKey = sse_decode_String(deserializer);
     var var_simulated = sse_decode_bool(deserializer);
@@ -2116,7 +1989,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_algorithm = sse_decode_String(deserializer);
     var var_refreshMode = sse_decode_String(deserializer);
     return BleUploadSessionRequest(
-      channelId: var_channelId,
       jobId: var_jobId,
       deviceKey: var_deviceKey,
       simulated: var_simulated,
@@ -2719,6 +2591,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BigInt sse_decode_usize(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getBigUint64();
+  }
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getInt32();
@@ -2734,18 +2612,40 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_StreamSink_ble_bridge_command_Sse(
-    RustStreamSink<BleBridgeCommand> self,
+  void
+  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    BleLink self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(
-      self.setupAndSerialize(
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_ble_bridge_command,
-          decodeErrorData: sse_decode_AnyhowException,
-        ),
-      ),
+    sse_encode_usize(
+      (self as BleLinkImpl).frbInternalSseEncode(move: true),
+      serializer,
+    );
+  }
+
+  @protected
+  void
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    BleLink self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_usize(
+      (self as BleLinkImpl).frbInternalSseEncode(move: false),
+      serializer,
+    );
+  }
+
+  @protected
+  void
+  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBleLink(
+    BleLink self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_usize(
+      (self as BleLinkImpl).frbInternalSseEncode(move: null),
       serializer,
     );
   }
@@ -2760,6 +2660,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.setupAndSerialize(
         codec: SseCodec(
           decodeSuccessData: sse_decode_ble_progress_event,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+      ),
+      serializer,
+    );
+  }
+
+  @protected
+  void sse_encode_StreamSink_ble_tx_command_Sse(
+    RustStreamSink<BleTxCommand> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(
+      self.setupAndSerialize(
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ble_tx_command,
           decodeErrorData: sse_decode_AnyhowException,
         ),
       ),
@@ -2803,23 +2720,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_ble_bridge_command(
-    BleBridgeCommand self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.kind, serializer);
-    sse_encode_u_64(self.connectionId, serializer);
-    sse_encode_String(self.deviceKey, serializer);
-    sse_encode_u_64(self.subscriptionId, serializer);
-    sse_encode_u_64(self.writeToken, serializer);
-    sse_encode_bool(self.withResponse, serializer);
-    sse_encode_u_32(self.requestedMtu, serializer);
-    sse_encode_list_prim_u_8_strict(self.data, serializer);
-    sse_encode_opt_String(self.reason, serializer);
-  }
-
-  @protected
   void sse_encode_ble_discovered_tag(
     BleDiscoveredTag self,
     SseSerializer serializer,
@@ -2843,18 +2743,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_8(self.colorSchemeWire, serializer);
     sse_encode_u_8(self.passes, serializer);
     sse_encode_bool(self.supported, serializer);
-  }
-
-  @protected
-  void sse_encode_ble_effective_limits(
-    BleEffectiveLimits self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_u_64(self.connectionId, serializer);
-    sse_encode_opt_box_autoadd_u_32(self.attMtu, serializer);
-    sse_encode_u_32(self.maxWriteValue, serializer);
-    sse_encode_u_32(self.maxWriteNrValue, serializer);
   }
 
   @protected
@@ -2965,12 +2853,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_ble_tx_command(BleTxCommand self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.writeToken, serializer);
+    sse_encode_bool(self.withResponse, serializer);
+    sse_encode_list_prim_u_8_strict(self.data, serializer);
+  }
+
+  @protected
   void sse_encode_ble_upload_session_request(
     BleUploadSessionRequest self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_u_64(self.channelId, serializer);
     sse_encode_u_64(self.jobId, serializer);
     sse_encode_String(self.deviceKey, serializer);
     sse_encode_bool(self.simulated, serializer);
@@ -3491,8 +3386,67 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_usize(BigInt self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putBigUint64(self);
+  }
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putInt32(self);
   }
+}
+
+@sealed
+class BleLinkImpl extends RustOpaque implements BleLink {
+  // Not to be used by end users
+  BleLinkImpl.frbInternalDcoDecode(List<dynamic> wire)
+    : super.frbInternalDcoDecode(wire, _kStaticData);
+
+  // Not to be used by end users
+  BleLinkImpl.frbInternalSseDecode(BigInt ptr, int externalSizeOnNative)
+    : super.frbInternalSseDecode(ptr, externalSizeOnNative, _kStaticData);
+
+  static final _kStaticData = RustArcStaticData(
+    rustArcIncrementStrongCount:
+        RustLib.instance.api.rust_arc_increment_strong_count_BleLink,
+    rustArcDecrementStrongCount:
+        RustLib.instance.api.rust_arc_decrement_strong_count_BleLink,
+    rustArcDecrementStrongCountPtr:
+        RustLib.instance.api.rust_arc_decrement_strong_count_BleLinkPtr,
+  );
+
+  /// Notify this link that the platform BLE connection dropped.
+  bool onDisconnected({required String reason}) => RustLib.instance.api
+      .crateApiBleLinkOnDisconnected(that: this, reason: reason);
+
+  /// Forward an incoming GATT notification to this link.
+  bool onNotification({required List<int> data}) => RustLib.instance.api
+      .crateApiBleLinkOnNotification(that: this, data: data);
+
+  /// Notify this link that a GATT write completed or failed locally.
+  bool onWriteComplete({required BigInt writeToken, String? error}) =>
+      RustLib.instance.api.crateApiBleLinkOnWriteComplete(
+        that: this,
+        writeToken: writeToken,
+        error: error,
+      );
+
+  /// Open this link's live upload progress stream.
+  Stream<BleProgressEvent> openProgressStream() =>
+      RustLib.instance.api.crateApiBleLinkOpenProgressStream(that: this);
+
+  /// Open this link's outbound GATT write command stream.
+  Stream<BleTxCommand> openTxStream() =>
+      RustLib.instance.api.crateApiBleLinkOpenTxStream(that: this);
+
+  /// Run `ReadIdent` + `ReadConfig` over this link and cache tag metadata.
+  Future<BleProbedTagConfig> probe({required BigInt jobId}) =>
+      RustLib.instance.api.crateApiBleLinkProbe(that: this, jobId: jobId);
+
+  /// Run a full `OD-31` upload (`ReadIdent`, `ReadConfig`, dither/encode,
+  /// upload, refresh confirmation) over this link.
+  Future<BleSessionReport> runUpload({required BleUploadSessionRequest req}) =>
+      RustLib.instance.api.crateApiBleLinkRunUpload(that: this, req: req);
 }

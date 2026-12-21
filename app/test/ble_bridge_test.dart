@@ -215,12 +215,20 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(controller.status, BleAdapterStatus.poweredOff);
 
-      // 6) Listener-before-subscribe + stale callback rejection via live Rust FFI.
-      expect(frb.bleOnNotification(
-        connectionId: BigInt.from(9999),
-        subscriptionId: BigInt.from(1),
-        data: Uint8List.fromList([0x00, 0x46]),
-      ), isFalse);
+      // 6) Disconnected BleLink rejects stale notifications via live Rust FFI.
+      final link = frb.BleLink.create(
+        deviceKey: 'AA:BB:CC:DD:EE:01',
+        write: true,
+        writeWithoutResponse: true,
+        notify: true,
+        attMtu: 247,
+      );
+      expect(link.onDisconnected(reason: 'test_closed'), isTrue);
+      expect(
+        link.onNotification(data: Uint8List.fromList([0x00, 0x46])),
+        isFalse,
+      );
+      link.dispose();
 
       controller.dispose();
       await driver.dispose();

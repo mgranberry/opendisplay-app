@@ -50,57 +50,6 @@ class BleAdvInput {
           rssi == other.rssi;
 }
 
-class BleBridgeCommand {
-  final String kind;
-  final BigInt connectionId;
-  final String deviceKey;
-  final BigInt subscriptionId;
-  final BigInt writeToken;
-  final bool withResponse;
-  final int requestedMtu;
-  final Uint8List data;
-  final String? reason;
-
-  const BleBridgeCommand({
-    required this.kind,
-    required this.connectionId,
-    required this.deviceKey,
-    required this.subscriptionId,
-    required this.writeToken,
-    required this.withResponse,
-    required this.requestedMtu,
-    required this.data,
-    this.reason,
-  });
-
-  @override
-  int get hashCode =>
-      kind.hashCode ^
-      connectionId.hashCode ^
-      deviceKey.hashCode ^
-      subscriptionId.hashCode ^
-      writeToken.hashCode ^
-      withResponse.hashCode ^
-      requestedMtu.hashCode ^
-      data.hashCode ^
-      reason.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleBridgeCommand &&
-          runtimeType == other.runtimeType &&
-          kind == other.kind &&
-          connectionId == other.connectionId &&
-          deviceKey == other.deviceKey &&
-          subscriptionId == other.subscriptionId &&
-          writeToken == other.writeToken &&
-          withResponse == other.withResponse &&
-          requestedMtu == other.requestedMtu &&
-          data == other.data &&
-          reason == other.reason;
-}
-
 class BleDiscoveredTag {
   final String deviceKey;
   final BigInt scanGeneration;
@@ -181,37 +130,6 @@ class BleDriveMode {
           colorSchemeWire == other.colorSchemeWire &&
           passes == other.passes &&
           supported == other.supported;
-}
-
-class BleEffectiveLimits {
-  final BigInt connectionId;
-  final int? attMtu;
-  final int maxWriteValue;
-  final int maxWriteNrValue;
-
-  const BleEffectiveLimits({
-    required this.connectionId,
-    this.attMtu,
-    required this.maxWriteValue,
-    required this.maxWriteNrValue,
-  });
-
-  @override
-  int get hashCode =>
-      connectionId.hashCode ^
-      attMtu.hashCode ^
-      maxWriteValue.hashCode ^
-      maxWriteNrValue.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleEffectiveLimits &&
-          runtimeType == other.runtimeType &&
-          connectionId == other.connectionId &&
-          attMtu == other.attMtu &&
-          maxWriteValue == other.maxWriteValue &&
-          maxWriteNrValue == other.maxWriteNrValue;
 }
 
 class BleIngestResult {
@@ -549,8 +467,33 @@ class BleTimeoutBudget {
           cmdQueueDrainMs == other.cmdQueueDrainMs;
 }
 
+/// Outbound GATT write command emitted by a single [`BleLinkHandle`].
+class BleTxCommand {
+  final BigInt writeToken;
+  final bool withResponse;
+  final Uint8List data;
+
+  const BleTxCommand({
+    required this.writeToken,
+    required this.withResponse,
+    required this.data,
+  });
+
+  @override
+  int get hashCode =>
+      writeToken.hashCode ^ withResponse.hashCode ^ data.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BleTxCommand &&
+          runtimeType == other.runtimeType &&
+          writeToken == other.writeToken &&
+          withResponse == other.withResponse &&
+          data == other.data;
+}
+
 class BleUploadSessionRequest {
-  final BigInt channelId;
   final BigInt jobId;
   final String deviceKey;
   final bool simulated;
@@ -569,7 +512,6 @@ class BleUploadSessionRequest {
   final String refreshMode;
 
   const BleUploadSessionRequest({
-    required this.channelId,
     required this.jobId,
     required this.deviceKey,
     required this.simulated,
@@ -590,7 +532,6 @@ class BleUploadSessionRequest {
 
   @override
   int get hashCode =>
-      channelId.hashCode ^
       jobId.hashCode ^
       deviceKey.hashCode ^
       simulated.hashCode ^
@@ -613,7 +554,6 @@ class BleUploadSessionRequest {
       identical(this, other) ||
       other is BleUploadSessionRequest &&
           runtimeType == other.runtimeType &&
-          channelId == other.channelId &&
           jobId == other.jobId &&
           deviceKey == other.deviceKey &&
           simulated == other.simulated &&

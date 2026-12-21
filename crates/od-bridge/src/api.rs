@@ -18,9 +18,9 @@ use od_photo::{
 use crate::frb_generated::StreamSink;
 
 pub use crate::ble::{
-    BleAdvInput, BleBridgeCommand, BleDiscoveredTag, BleDriveMode, BleEffectiveLimits,
-    BleIngestResult, BleMsdEntry, BleProbedTagConfig, BleProgressEvent, BleSessionReport,
-    BleTimeoutBudget, BleUploadSessionRequest,
+    BleAdvInput, BleDiscoveredTag, BleDriveMode, BleIngestResult, BleLinkHandle, BleMsdEntry,
+    BleProbedTagConfig, BleProgressEvent, BleSessionReport, BleTimeoutBudget, BleTxCommand,
+    BleUploadSessionRequest,
 };
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 
@@ -521,103 +521,11 @@ pub fn ble_list_discovered_tags() -> Vec<BleDiscoveredTag> {
     crate::ble::ble_list_discovered_tags()
 }
 
-/// Allocate a unique per-controller BLE channel ID so foreground and
-/// headless background Flutter engines never overwrite each other's sinks.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_allocate_channel_id() -> u64 {
-    crate::ble::ble_allocate_channel_id()
-}
-
-/// Open the Rust -> Flutter BLE GATT command stream for `channel_id`.
-pub fn ble_open_command_channel(channel_id: u64, sink: StreamSink<BleBridgeCommand>) {
-    crate::ble::ble_open_command_channel(channel_id, sink);
-}
-
-/// Open the Rust -> Flutter live BLE upload progress stream for `channel_id`.
-pub fn ble_open_progress_channel(channel_id: u64, sink: StreamSink<BleProgressEvent>) {
-    crate::ble::ble_open_progress_channel(channel_id, sink);
-}
-
-/// Close and unregister a controller's command/progress sinks and retire any
-/// active BLE connections belonging to `channel_id`.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_close_channel(channel_id: u64) {
-    crate::ble::ble_close_channel(channel_id);
-}
-
-/// Notify Rust that the platform BLE link connected for `connection_id`.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_on_connected(connection_id: u64) -> bool {
-    crate::ble::ble_on_connected(connection_id)
-}
-
-/// Notify Rust that GATT service/characteristic discovery and notification
-/// subscription succeeded (listener must already be registered).
-#[flutter_rust_bridge::frb(sync)]
-#[allow(clippy::too_many_arguments)]
-pub fn ble_on_gatt_ready(
-    connection_id: u64,
-    subscription_id: u64,
-    write: bool,
-    write_without_response: bool,
-    notify: bool,
-    att_mtu: Option<u32>,
-    max_write_override: Option<u32>,
-    max_write_nr_override: Option<u32>,
-) -> Result<BleEffectiveLimits, String> {
-    crate::ble::ble_on_gatt_ready(
-        connection_id,
-        subscription_id,
-        write,
-        write_without_response,
-        notify,
-        att_mtu,
-        max_write_override,
-        max_write_nr_override,
-    )
-}
-
 /// Returns the single-source-of-truth timeout budget shared between Rust's
 /// coordinator and Flutter's GATT driver.
 #[flutter_rust_bridge::frb(sync)]
 pub fn ble_timeout_budget() -> BleTimeoutBudget {
     crate::ble::ble_timeout_budget()
-}
-
-/// Notify Rust of a GATT connect/discovery/subscribe failure.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_on_gatt_error(connection_id: u64, reason: String) -> bool {
-    crate::ble::ble_on_gatt_error(connection_id, reason)
-}
-
-/// Notify Rust that a GATT write completed or failed locally.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_on_write_complete(connection_id: u64, write_token: u64, error: Option<String>) -> bool {
-    crate::ble::ble_on_write_complete(connection_id, write_token, error)
-}
-
-/// Forward an incoming GATT notification to Rust (`OD-104` FIFO ordering).
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_on_notification(connection_id: u64, subscription_id: u64, data: Vec<u8>) -> bool {
-    crate::ble::ble_on_notification(connection_id, subscription_id, data)
-}
-
-/// Notify Rust that a BLE connection dropped.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_on_disconnected(connection_id: u64, reason: String) -> bool {
-    crate::ble::ble_on_disconnected(connection_id, reason)
-}
-
-/// Stop scanning and retire all active BLE connections/subscriptions.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_retire_all(reason: String) -> u32 {
-    crate::ble::ble_retire_all(reason)
-}
-
-/// Retire active BLE connections belonging to `channel_id` only.
-#[flutter_rust_bridge::frb(sync)]
-pub fn ble_retire_channel(channel_id: u64, reason: String) -> u32 {
-    crate::ble::ble_retire_channel(channel_id, reason)
 }
 
 /// Return the cached probed configuration (including advertised drive modes)
@@ -627,24 +535,86 @@ pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfi
     crate::ble::ble_get_cached_tag_config(device_key)
 }
 
-/// Connect to a BLE tag, run `ReadIdent` + `ReadConfig`, cache panel & calibration
-/// metadata in `od-bridge`, and cleanly disconnect without uploading an image.
-pub async fn ble_probe_tag(
-    channel_id: u64,
-    job_id: u64,
-    device_key: String,
-) -> Result<BleProbedTagConfig, String> {
-    let guard = JobGuard::register(job_id);
-    crate::ble::ble_probe_tag(channel_id, job_id, device_key, Arc::clone(&guard.cancelled)).await
+/// Self-contained per-connection BLE session handle owned directly by Dart.
+///
+/// Each connected BLE tag creates its own `BleLink` with isolated TX/progress
+/// streams and protocol state — no process-global session lock or shared sinks.
+#[flutter_rust_bridge::frb(opaque)]
+pub struct BleLink {
+    inner: BleLinkHandle,
 }
 
-/// Run a full `OD-31` + `OD-104` BLE session (`ReadIdent`, `ReadConfig`,
-/// dither/encode, upload, refresh confirmation) over the bridged GATT channel.
-pub async fn ble_run_upload_session(
-    req: BleUploadSessionRequest,
-) -> Result<BleSessionReport, String> {
-    let guard = JobGuard::register(req.job_id);
-    crate::ble::ble_run_upload_session(req, Arc::clone(&guard.cancelled)).await
+impl BleLink {
+    /// Creates a new per-connection BLE link after GATT discovery & notification
+    /// subscription succeed on the platform driver.
+    #[flutter_rust_bridge::frb(sync)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        device_key: String,
+        write: bool,
+        write_without_response: bool,
+        notify: bool,
+        att_mtu: Option<u32>,
+        max_write_override: Option<u32>,
+        max_write_nr_override: Option<u32>,
+    ) -> Result<BleLink, String> {
+        let inner = BleLinkHandle::create(
+            device_key,
+            write,
+            write_without_response,
+            notify,
+            att_mtu,
+            max_write_override,
+            max_write_nr_override,
+        )?;
+        Ok(BleLink { inner })
+    }
+
+    /// Open this link's outbound GATT write command stream.
+    pub fn open_tx_stream(&self, sink: StreamSink<BleTxCommand>) {
+        self.inner.open_tx_stream(sink);
+    }
+
+    /// Open this link's live upload progress stream.
+    pub fn open_progress_stream(&self, sink: StreamSink<BleProgressEvent>) {
+        self.inner.open_progress_stream(sink);
+    }
+
+    /// Notify this link that a GATT write completed or failed locally.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn on_write_complete(&self, write_token: u64, error: Option<String>) -> bool {
+        self.inner.on_write_complete(write_token, error)
+    }
+
+    /// Forward an incoming GATT notification to this link.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn on_notification(&self, data: Vec<u8>) -> bool {
+        self.inner.on_notification(data)
+    }
+
+    /// Notify this link that the platform BLE connection dropped.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn on_disconnected(&self, reason: String) -> bool {
+        self.inner.on_disconnected(reason)
+    }
+
+    /// Run `ReadIdent` + `ReadConfig` over this link and cache tag metadata.
+    pub async fn probe(&self, job_id: u64) -> Result<BleProbedTagConfig, String> {
+        let guard = JobGuard::register(job_id);
+        self.inner.probe(job_id, Arc::clone(&guard.cancelled)).await
+    }
+
+    /// Run a full `OD-31` upload (`ReadIdent`, `ReadConfig`, dither/encode,
+    /// upload, refresh confirmation) over this link.
+    pub async fn run_upload(
+        &self,
+        req: BleUploadSessionRequest,
+    ) -> Result<BleSessionReport, String> {
+        let guard = JobGuard::register(req.job_id);
+        self.inner
+            .run_upload(req, Arc::clone(&guard.cancelled))
+            .await
+    }
 }
 
 /// Discover OpenDisplay LAN endpoints via mDNS (`_opendisplay._tcp.local.`).
