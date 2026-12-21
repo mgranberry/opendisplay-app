@@ -1270,11 +1270,82 @@ class _StudioShellPageState extends State<StudioShellPage>
       rule: rule,
       targets: targets,
       previewPng: effectivePreview,
+      loadPreview: effectivePreview != null
+          ? null
+          : () => _renderRulePreviewOnDemand(rule),
       previewAspectRatio: aspect,
     );
     if (updated == null || !mounted) return;
     await _mirrorRules.upsert(updated);
     _scheduleMirrorWork(const Duration(milliseconds: 500));
+  }
+
+  Future<Uint8List?> _renderRulePreviewOnDemand(MirrorRule rule) async {
+    final dims = _activeMirrorDimensions();
+    if (rule.kind == MirrorRuleKind.notification) {
+      var match = CapturedNotification.selectBestForPackage(
+        _notificationMirror.notifications,
+        rule.sourceId,
+      );
+      if (match == null && _notificationMirror.accessEnabled) {
+        await _notificationMirror.refresh();
+        if (!mounted) return null;
+        match = CapturedNotification.selectBestForPackage(
+          _notificationMirror.notifications,
+          rule.sourceId,
+        );
+      }
+      if (match == null) return null;
+      final filter = mostRestrictivePrivacy(
+        _mocks.privacyFilter,
+        rule.privacyFilter,
+      );
+      NotificationAssets? assets;
+      if (filter == MirrorPrivacyFilter.full &&
+          (match.hasVisuals || match.hasLargeIcon)) {
+        assets = await _notificationMirror.getAssets(match.key);
+      }
+      final png = await renderNotificationCardPng(
+        match,
+        width: dims.width,
+        height: dims.height,
+        privacyFilter: filter,
+        assets: assets,
+      );
+      if (mounted) {
+        final cacheKey = _notifPreviewCacheKey(match);
+        setState(() {
+          _notifCardPreviews[cacheKey] = png;
+        });
+      }
+      return png;
+    }
+    if (rule.kind == MirrorRuleKind.widget) {
+      final wid = int.tryParse(rule.sourceId);
+      if (wid == null) return null;
+      final metrics = _activeDisplayMetrics();
+      return _widgetMirror.captureSnapshot(
+        appWidgetId: wid,
+        width: dims.width,
+        height: dims.height,
+        targetDensity: metrics.effectiveDensity,
+      );
+    }
+    if (rule.kind == MirrorRuleKind.layout) {
+      final board = _widgetLayouts.boardForId(rule.sourceId);
+      if (board == null || board.items.isEmpty) return null;
+      if (_layoutItemPreviews.isEmpty) {
+        await _refreshLayoutPreviews();
+      }
+      if (_layoutItemPreviews.isEmpty) return null;
+      return composeLayoutPng(
+        board,
+        width: dims.width,
+        height: dims.height,
+        itemPngs: _layoutItemPreviews,
+      );
+    }
+    return null;
   }
 
   Future<void> _toggleNotificationAutoRule(

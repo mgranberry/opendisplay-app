@@ -58,6 +58,7 @@ Future<MirrorRule?> showMirrorRuleConfigSheet({
   required MirrorRule rule,
   required List<MirrorRuleTargetOption> targets,
   Uint8List? previewPng,
+  Future<Uint8List?> Function()? loadPreview,
   double previewAspectRatio = 800 / 480,
 }) {
   return showModalBottomSheet<MirrorRule>(
@@ -72,6 +73,7 @@ Future<MirrorRule?> showMirrorRuleConfigSheet({
       rule: rule,
       targets: targets,
       previewPng: previewPng,
+      loadPreview: loadPreview,
       previewAspectRatio: previewAspectRatio,
     ),
   );
@@ -83,12 +85,14 @@ class MirrorRuleConfigSheet extends StatefulWidget {
     required this.rule,
     required this.targets,
     this.previewPng,
+    this.loadPreview,
     this.previewAspectRatio = 800 / 480,
   });
 
   final MirrorRule rule;
   final List<MirrorRuleTargetOption> targets;
   final Uint8List? previewPng;
+  final Future<Uint8List?> Function()? loadPreview;
   final double previewAspectRatio;
 
   @override
@@ -102,6 +106,8 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
   late WatchRegion? _watchRegion;
   late String _refreshMode;
   late int _fullRefreshEvery;
+  Uint8List? _previewPng;
+  bool _loadingPreview = false;
 
   static const _minOptions = [30, 60, 120, 300, 900, 1800];
   static const _heartbeatOptions = <int?>[null, 300, 900, 1800, 3600];
@@ -117,6 +123,27 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
     _watchRegion = widget.rule.watchRegion;
     _refreshMode = widget.rule.refreshMode;
     _fullRefreshEvery = widget.rule.fullRefreshEvery;
+    _previewPng = widget.previewPng;
+    if (_previewPng == null && widget.loadPreview != null) {
+      _fetchPreview();
+    }
+  }
+
+  Future<void> _fetchPreview() async {
+    final loader = widget.loadPreview;
+    if (loader == null || _loadingPreview) return;
+    setState(() => _loadingPreview = true);
+    try {
+      final png = await loader();
+      if (!mounted) return;
+      setState(() {
+        _previewPng = png;
+        _loadingPreview = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingPreview = false);
+    }
   }
 
   void _save() {
@@ -318,7 +345,8 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
                     const SizedBox(height: 8),
                     _WatchRegionPicker(
                       region: _watchRegion!,
-                      previewPng: widget.previewPng,
+                      previewPng: _previewPng,
+                      isLoading: _loadingPreview,
                       aspectRatio: widget.previewAspectRatio,
                       onChanged: (next) => setState(() => _watchRegion = next),
                     ),
@@ -481,10 +509,12 @@ class _WatchRegionPicker extends StatefulWidget {
     required this.previewPng,
     required this.aspectRatio,
     required this.onChanged,
+    this.isLoading = false,
   });
 
   final WatchRegion region;
   final Uint8List? previewPng;
+  final bool isLoading;
   final double aspectRatio;
   final ValueChanged<WatchRegion> onChanged;
 
@@ -592,13 +622,22 @@ class _WatchRegionPickerState extends State<_WatchRegionPicker> {
                                   fit: BoxFit.contain,
                                   gaplessPlayback: true,
                                 )
-                              : const Center(
-                                  child: Text(
-                                    'Preview',
-                                    style: TextStyle(
-                                      color: StudioColors.mutedInk,
-                                    ),
-                                  ),
+                              : Center(
+                                  child: widget.isLoading
+                                      ? const SizedBox(
+                                          width: 22,
+                                          height: 22,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : const Text(
+                                          'No live preview available',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: StudioColors.mutedInk,
+                                          ),
+                                        ),
                                 ),
                         ),
                         CustomPaint(
