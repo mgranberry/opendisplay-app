@@ -670,10 +670,20 @@ object StudioPlatformChannels {
  * - Each allocated widget ID is deleted at most once on cancellation, error, or
  *   final Activity destruction.
  */
+enum class WidgetBindStep {
+    NONE,
+    PICK,
+    BIND,
+    CONFIGURE,
+}
+
 class WidgetBindState(
     private val invalidId: Int = 0,
 ) {
     var pendingWidgetId: Int = invalidId
+        private set
+
+    var pendingStep: WidgetBindStep = WidgetBindStep.NONE
         private set
 
     private var pendingResult: StudioChannelResult? = null
@@ -681,8 +691,14 @@ class WidgetBindState(
     val isBusy: Boolean
         get() = pendingWidgetId != invalidId || pendingResult != null
 
-    fun restorePendingId(restoredId: Int) {
-        pendingWidgetId = if (restoredId != invalidId) restoredId else invalidId
+    fun restorePending(restoredId: Int, restoredStep: WidgetBindStep) {
+        if (restoredId != invalidId) {
+            pendingWidgetId = restoredId
+            pendingStep = if (restoredStep != WidgetBindStep.NONE) restoredStep else WidgetBindStep.PICK
+        } else {
+            pendingWidgetId = invalidId
+            pendingStep = WidgetBindStep.NONE
+        }
         pendingResult = null
     }
 
@@ -693,8 +709,15 @@ class WidgetBindState(
         }
         val allocated = allocateId()
         pendingWidgetId = allocated
+        pendingStep = WidgetBindStep.NONE
         pendingResult = result
         return allocated
+    }
+
+    fun expectStep(step: WidgetBindStep) {
+        if (pendingWidgetId != invalidId) {
+            pendingStep = step
+        }
     }
 
     fun onEngineDetached() {
@@ -709,6 +732,7 @@ class WidgetBindState(
         val activeId = pendingWidgetId
         if (activeId == invalidId || activeId != appWidgetId) return
         pendingWidgetId = invalidId
+        pendingStep = WidgetBindStep.NONE
         val callback = pendingResult
         pendingResult = null
         val payload = onRecordSuccess(activeId)
@@ -723,6 +747,7 @@ class WidgetBindState(
     fun failPending(code: String, message: String, onDeleteId: (Int) -> Unit) {
         val activeId = pendingWidgetId
         pendingWidgetId = invalidId
+        pendingStep = WidgetBindStep.NONE
         val callback = pendingResult
         pendingResult = null
         if (activeId != invalidId) {
@@ -734,6 +759,7 @@ class WidgetBindState(
     fun cancelPending(onDeleteId: (Int) -> Unit) {
         val activeId = pendingWidgetId
         pendingWidgetId = invalidId
+        pendingStep = WidgetBindStep.NONE
         val callback = pendingResult
         pendingResult = null
         if (activeId != invalidId) {
@@ -743,7 +769,7 @@ class WidgetBindState(
     }
 
     fun onActivityResult(
-        isConfigureStep: Boolean,
+        step: WidgetBindStep,
         isOk: Boolean,
         returnedId: Int?,
         onNeedsConfigure: (Int) -> Unit,
@@ -752,14 +778,19 @@ class WidgetBindState(
     ) {
         val activeId = pendingWidgetId
         if (activeId == invalidId) return
+        if (pendingStep == WidgetBindStep.NONE || step != pendingStep) {
+            // Wrong-step stray callback (e.g., late CONFIGURE result while in PICK/BIND): ignore.
+            return
+        }
         if (returnedId != null && returnedId != invalidId && returnedId != activeId) {
             // Stale result belonging to a different widget allocation: ignore.
             return
         }
         if (isOk && (returnedId == null || returnedId == activeId)) {
-            if (isConfigureStep) {
+            if (step == WidgetBindStep.CONFIGURE) {
                 completeSuccess(activeId, onRecordSuccess, onDeleteId)
             } else {
+                pendingStep = WidgetBindStep.NONE
                 onNeedsConfigure(activeId)
             }
         } else {
@@ -772,6 +803,7 @@ class WidgetBindState(
         if (!isChangingConfigurations && pendingWidgetId != invalidId) {
             val activeId = pendingWidgetId
             pendingWidgetId = invalidId
+            pendingStep = WidgetBindStep.NONE
             onDeleteId(activeId)
         }
     }

@@ -506,10 +506,10 @@ class StudioPlatformChannelsTest {
 
     @Test
     fun restoredWidgetBindRemainsBusyAndCorrelatesSuccessCancelAndMissingId() {
-        // Case 1: Restore ID A (101) without a callback -> overlapping B is rejected ->
+        // Case 1: Restore ID A (101) in PICK step without a callback -> overlapping B is rejected ->
         // mismatched ID is ignored -> A succeeds cleanly and surfaces bound state -> B admitted.
         val state1 = WidgetBindState(invalidId = 0)
-        state1.restorePendingId(101)
+        state1.restorePending(101, WidgetBindStep.PICK)
         assertTrue(state1.isBusy)
 
         var nextAlloc = 200
@@ -524,7 +524,7 @@ class StudioPlatformChannelsTest {
 
         // Mismatched stale cancel for ID 999 must NOT delete or clear A (101).
         state1.onActivityResult(
-            isConfigureStep = false,
+            step = WidgetBindStep.PICK,
             isOk = false,
             returnedId = 999,
             onNeedsConfigure = { state1.completeSuccess(it, { id -> recorded.add(id); mapOf("id" to id) }, deleted::add) },
@@ -536,7 +536,7 @@ class StudioPlatformChannelsTest {
 
         // A (101) succeeds after recreation (no callback crossed engines, bound widget persisted).
         state1.onActivityResult(
-            isConfigureStep = false,
+            step = WidgetBindStep.PICK,
             isOk = true,
             returnedId = 101,
             onNeedsConfigure = { state1.completeSuccess(it, { id -> recorded.add(id); mapOf("id" to id) }, deleted::add) },
@@ -547,28 +547,46 @@ class StudioPlatformChannelsTest {
         assertEquals(listOf(101), recorded)
         assertTrue(deleted.isEmpty())
 
-        // Now B can be admitted cleanly and A cannot delete it.
+        // Now B (201) begins in PICK step: stray CONFIGURE cancellations with 101, null, or 0
+        // MUST all be ignored without deleting B (Astra review Finding #3).
         val resB = RecordingResult()
         val idB = state1.beginRequest(allocateId = { ++nextAlloc }, result = resB)
         assertEquals(201, idB)
+        state1.expectStep(WidgetBindStep.PICK)
+        for (strayId in listOf<Int?>(101, null, 0)) {
+            state1.onActivityResult(
+                step = WidgetBindStep.CONFIGURE,
+                isOk = false,
+                returnedId = strayId,
+                onNeedsConfigure = {},
+                onRecordSuccess = { null },
+                onDeleteId = deleted::add,
+            )
+            assertEquals(201, state1.pendingWidgetId)
+            assertTrue(deleted.isEmpty())
+            assertEquals(0, resB.totalReplies)
+        }
+
+        // Positive control: legitimate missing-ID cancellation in the active PICK step cancels B once.
         state1.onActivityResult(
-            isConfigureStep = false,
+            step = WidgetBindStep.PICK,
             isOk = false,
-            returnedId = 101, // late stale cancel from A!
+            returnedId = null,
             onNeedsConfigure = {},
             onRecordSuccess = { null },
             onDeleteId = deleted::add,
         )
-        assertEquals(201, state1.pendingWidgetId)
-        assertTrue(deleted.isEmpty())
-        assertEquals(0, resB.totalReplies)
+        assertFalse(state1.isBusy)
+        assertEquals(listOf(201), deleted)
+        assertEquals(1, resB.successCount)
+        assertNull(resB.lastSuccess)
 
-        // Case 2: Restored ID A (102) receives explicit cancel -> deleted exactly once.
+        // Case 2: Restored ID A (102) receives explicit cancel in matching BIND step -> deleted once.
         val state2 = WidgetBindState(invalidId = 0)
         val deleted2 = mutableListOf<Int>()
-        state2.restorePendingId(102)
+        state2.restorePending(102, WidgetBindStep.BIND)
         state2.onActivityResult(
-            isConfigureStep = false,
+            step = WidgetBindStep.BIND,
             isOk = false,
             returnedId = 102,
             onNeedsConfigure = {},
@@ -580,12 +598,12 @@ class StudioPlatformChannelsTest {
         state2.onDestroy(isChangingConfigurations = false, onDeleteId = deleted2::add)
         assertEquals(listOf(102), deleted2) // Still exactly once!
 
-        // Case 3: Restored ID A (103) receives cancel with missing ID (null) -> deleted once.
+        // Case 3: Restored ID A (103) receives cancel with missing ID (null) in matching CONFIGURE step -> deleted once.
         val state3 = WidgetBindState(invalidId = 0)
         val deleted3 = mutableListOf<Int>()
-        state3.restorePendingId(103)
+        state3.restorePending(103, WidgetBindStep.CONFIGURE)
         state3.onActivityResult(
-            isConfigureStep = false,
+            step = WidgetBindStep.CONFIGURE,
             isOk = false,
             returnedId = null,
             onNeedsConfigure = {},

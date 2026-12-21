@@ -36,6 +36,7 @@ class MainActivity : FlutterActivity() {
         private const val NOTIFICATION_MIRROR_EVENT_CHANNEL =
             "org.opendisplay.studio/notification_mirror_events"
         private const val STATE_PENDING_WIDGET_ID = "od_pending_widget_id"
+        private const val STATE_PENDING_WIDGET_STEP = "od_pending_widget_step"
         private const val REQ_PICK_SINGLE = 4101
         private const val REQ_PICK_MULTIPLE = 4102
         private const val REQ_PICK_WIDGET = 4201
@@ -80,12 +81,14 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (savedInstanceState != null) {
-            widgetBindState.restorePendingId(
-                savedInstanceState.getInt(
-                    STATE_PENDING_WIDGET_ID,
-                    AppWidgetManager.INVALID_APPWIDGET_ID,
-                ),
+            val restoredId = savedInstanceState.getInt(
+                STATE_PENDING_WIDGET_ID,
+                AppWidgetManager.INVALID_APPWIDGET_ID,
             )
+            val restoredStepName = savedInstanceState.getString(STATE_PENDING_WIDGET_STEP)
+            val restoredStep = WidgetBindStep.entries.firstOrNull { it.name == restoredStepName }
+                ?: WidgetBindStep.PICK
+            widgetBindState.restorePending(restoredId, restoredStep)
         }
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
@@ -134,6 +137,7 @@ class MainActivity : FlutterActivity() {
         val pendingId = widgetBindState.pendingWidgetId
         if (pendingId != AppWidgetManager.INVALID_APPWIDGET_ID) {
             outState.putInt(STATE_PENDING_WIDGET_ID, pendingId)
+            outState.putString(STATE_PENDING_WIDGET_STEP, widgetBindState.pendingStep.name)
         }
     }
 
@@ -351,6 +355,7 @@ class MainActivity : FlutterActivity() {
                     putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, cn)
                 }
                 try {
+                    widgetBindState.expectStep(WidgetBindStep.BIND)
                     startActivityForResult(bindIntent, REQ_BIND_WIDGET)
                 } catch (err: Exception) {
                     widgetBindState.failPending(
@@ -367,6 +372,7 @@ class MainActivity : FlutterActivity() {
             putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
         }
         try {
+            widgetBindState.expectStep(WidgetBindStep.PICK)
             startActivityForResult(pickIntent, REQ_PICK_WIDGET)
         } catch (err: Exception) {
             widgetBindState.failPending(
@@ -381,6 +387,7 @@ class MainActivity : FlutterActivity() {
         val info = widgetMirrorHost.getProviderInfo(appWidgetId)
         if (info?.configure != null) {
             try {
+                widgetBindState.expectStep(WidgetBindStep.CONFIGURE)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     widgetMirrorHost.widgetHost.startAppWidgetConfigureActivityForResult(
                         this,
@@ -477,6 +484,11 @@ class MainActivity : FlutterActivity() {
             requestCode == REQ_BIND_WIDGET ||
             requestCode == REQ_CONFIGURE_WIDGET
         ) {
+            val step = when (requestCode) {
+                REQ_PICK_WIDGET -> WidgetBindStep.PICK
+                REQ_BIND_WIDGET -> WidgetBindStep.BIND
+                else -> WidgetBindStep.CONFIGURE
+            }
             val returnedId = if (data != null && data.hasExtra(AppWidgetManager.EXTRA_APPWIDGET_ID)) {
                 data.getIntExtra(
                     AppWidgetManager.EXTRA_APPWIDGET_ID,
@@ -486,7 +498,7 @@ class MainActivity : FlutterActivity() {
                 null
             }
             widgetBindState.onActivityResult(
-                isConfigureStep = requestCode == REQ_CONFIGURE_WIDGET,
+                step = step,
                 isOk = resultCode == Activity.RESULT_OK,
                 returnedId = returnedId,
                 onNeedsConfigure = { maybeConfigureWidget(it) },
