@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../ble/universal_ble_adapter.dart';
-import '../rust/frb_generated.dart';
+import '../bridge/studio_bridge.dart';
 import 'mirror_dispatcher.dart';
 import 'mirror_rules.dart';
 import 'notification_mirror_bridge.dart';
@@ -27,7 +27,7 @@ Future<void> runBackgroundMirror() async {
   int? nextDelayMs;
 
   try {
-    await RustLib.init();
+    await ensureRustLibInitialized();
 
     final ruleStore = MirrorRuleStore();
     final layoutStore = WidgetLayoutStore();

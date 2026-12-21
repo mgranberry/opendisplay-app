@@ -134,6 +134,43 @@ Future<BleProbedTagConfig> lanProbeTag({
 Future<BleSessionReport> lanRunUploadSession({required LanUploadRequest req}) =>
     RustLib.instance.api.crateApiLanRunUploadSession(req: req);
 
+/// Lazily initializes the single-writer mirror state store at `store_path` off
+/// the Flutter UI thread (`OD-145`). Safe under simultaneous startup.
+Future<String> mirrorStoreInit({
+  required String storePath,
+  String? legacyRulesJson,
+  String? legacyPolicyJson,
+  required PlatformInt64 nowMs,
+}) => RustLib.instance.api.crateApiMirrorStoreInit(
+  storePath: storePath,
+  legacyRulesJson: legacyRulesJson,
+  legacyPolicyJson: legacyPolicyJson,
+  nowMs: nowMs,
+);
+
+/// Returns the latest committed mirror state document and fresh wake plan at
+/// `now_ms`, executed off the Flutter UI thread (`OD-145`).
+Future<String> mirrorStoreSnapshot({
+  required String storePath,
+  required PlatformInt64 nowMs,
+}) => RustLib.instance.api.crateApiMirrorStoreSnapshot(
+  storePath: storePath,
+  nowMs: nowMs,
+);
+
+/// Applies one tagged [`crate::mirror_store::MirrorOp`] atomically under the
+/// single-writer lock, commits the versioned state + wake-plan document to disk,
+/// and returns the serialized [`crate::mirror_store::MirrorStoreResult`] (`OD-145`).
+Future<String> mirrorStoreMutate({
+  required String storePath,
+  required String opJson,
+  required PlatformInt64 nowMs,
+}) => RustLib.instance.api.crateApiMirrorStoreMutate(
+  storePath: storePath,
+  opJson: opJson,
+  nowMs: nowMs,
+);
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>>
 abstract class BleLink implements RustOpaqueInterface {
   /// Creates a new per-connection BLE link after GATT discovery & notification

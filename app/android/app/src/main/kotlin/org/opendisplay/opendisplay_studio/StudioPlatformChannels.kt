@@ -100,6 +100,8 @@ interface StudioDeviceStoreBackend {
     fun syncBackgroundMirror(intervalSeconds: Int): Boolean
     fun triggerBackgroundMirrorNow(): Boolean
     fun getBackgroundMirrorStatus(): Map<String, Any?>
+    fun getMirrorStatePath(): String? = null
+    fun reconcileMirrorSchedule(stateGeneration: Long?): Boolean = false
 }
 
 interface StudioNotificationBackend {
@@ -257,6 +259,11 @@ class StudioChannelRegistration(
                 result.success(deviceStore.triggerBackgroundMirrorNow())
             }
             "getBackgroundMirrorStatus" -> result.success(deviceStore.getBackgroundMirrorStatus())
+            "getMirrorStatePath" -> result.success(deviceStore.getMirrorStatePath())
+            "reconcileMirrorSchedule" -> {
+                val gen = (call.argument<Number>("stateGeneration"))?.toLong()
+                result.success(deviceStore.reconcileMirrorSchedule(gen))
+            }
             "acquireMulticastLock" -> {
                 val acquired = multicastLock.acquire()
                 if (acquired) {
@@ -545,6 +552,14 @@ object StudioPlatformChannels {
 
             override fun getBackgroundMirrorStatus(): Map<String, Any?> =
                 MirrorJobScheduler.getStatus(appCtx)
+
+            override fun getMirrorStatePath(): String =
+                MirrorWakePlanReader.stateFile(appCtx).absolutePath
+
+            override fun reconcileMirrorSchedule(stateGeneration: Long?): Boolean {
+                MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
+                return true
+            }
         }
 
         val notifications = object : StudioNotificationBackend {

@@ -5,8 +5,11 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
+import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
+import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
 import 'package:opendisplay_studio/src/widgets/transfer_progress_card.dart';
@@ -638,6 +641,112 @@ void main() {
       c1.dispose();
       c2.dispose();
       await d.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  test(
+    'OD-145 Rust-backed MirrorRuleStore commits policy, rules, claims, and wake plan atomically across two stores',
+    () async {
+      await ensureRustLibInitialized(
+        externalLibrary: ExternalLibrary.open(libPath!),
+      );
+      final tmpDir = await Directory.systemTemp.createTemp('od145_dart_');
+      final storePath = '${tmpDir.path}/mirror_state_v1.json';
+      var nowMs = 1000;
+      try {
+        final s1 = MirrorRuleStore(
+          rustStorePath: storePath,
+          clockMs: () => nowMs,
+        );
+        final s2 = MirrorRuleStore(
+          rustStorePath: storePath,
+          clockMs: () => nowMs,
+        );
+        await Future.wait([s1.load(), s2.load()]);
+        expect(s1.usesRustEngine, isTrue);
+        expect(s2.usesRustEngine, isTrue);
+
+        // Upsert rule via s1, then claim via s2; policy change on s1 invalidates s2's claim!
+        await s1.upsert(
+          MirrorRule(
+            id: MirrorRule.notificationId('com.dexcom.g7'),
+            kind: MirrorRuleKind.notification,
+            sourceId: 'com.dexcom.g7',
+            label: 'Dexcom G7',
+            targetDeviceKeys: const ['A', 'B'],
+            minIntervalSeconds: 60,
+            refreshMode: 'fast',
+          ),
+        );
+        await s2.load();
+        final claim = await s2.claimAttempt(
+          MirrorRule.notificationId('com.dexcom.g7'),
+          'A',
+        );
+        expect(claim, isNotNull);
+        expect(await s2.validateClaim(claim!.attemptId), isTrue);
+
+        // Tighten policy on s1 -> s2's claim becomes stale immediately!
+        await s1.savePolicy(
+          const MirrorPolicy(
+            notificationsEnabled: true,
+            widgetsEnabled: true,
+            privacyFilter: MirrorPrivacyFilter.icon,
+          ),
+        );
+        expect(await s2.validateClaim(claim.attemptId), isFalse);
+        expect(
+          await s2.completeClaimSent(claim.attemptId, contentKey: 'stale'),
+          isFalse,
+        );
+        await s2.releaseClaim(claim.attemptId);
+
+        // Fresh claim succeeds, advances checkpoint, and persists single versioned document.
+        nowMs = 2000;
+        final c2 = await s2.claimAttempt(
+          MirrorRule.notificationId('com.dexcom.g7'),
+          'A',
+        );
+        expect(c2, isNotNull);
+        expect(
+          await s2.completeClaimSent(
+            c2!.attemptId,
+            contentKey: 'sig-ok',
+            usedFullRefresh: true,
+          ),
+          isTrue,
+        );
+        final diskFile = File(storePath);
+        expect(await diskFile.exists(), isTrue);
+        final diskText = await diskFile.readAsString();
+        expect(diskText.indexOf('"wakePlan"'), lessThan(diskText.indexOf('"state"')));
+
+        // Reversed/stale publication cannot resurrect older policy!
+        final olderGen = s1.stateGeneration - 1;
+        s1.applyCommittedDocumentForTesting({
+          'schemaVersion': 1,
+          'stateGeneration': olderGen,
+          'wakePlan': {'nextGlobalWakeAtMs': null},
+          'state': {
+            'policy': {
+              'notificationsEnabled': true,
+              'widgetsEnabled': true,
+              'privacyFilter': 'full',
+              'failClosed': false,
+            },
+            'rules': <String, Object?>{},
+          },
+        });
+        expect(s1.currentPolicy.privacyFilter, MirrorPrivacyFilter.icon);
+
+        s1.dispose();
+        s2.dispose();
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
     },
     skip: libPath == null
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'

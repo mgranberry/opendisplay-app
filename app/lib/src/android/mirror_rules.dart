@@ -4,8 +4,12 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+import '../bridge/studio_bridge.dart';
 import '../mock/studio_mocks.dart';
+import '../rust/api.dart' as frb;
+import '../rust/frb_generated.dart';
 
 /// Persisted global mirroring policy shared between foreground UI and headless
 /// background runs (`OD-131` / `OD-132`).
@@ -738,6 +742,15 @@ abstract class MirrorRulePersistence {
   /// full rules JSON if handled natively, or `null` to fall back to the
   /// in-process serialized load-modify-save path.
   Future<String?> mutateNative(Map<String, Object?> op) async => null;
+
+  /// Optional path to the single versioned Rust `mirror_state_v1.json` file
+  /// (`OD-145`). When non-null, [MirrorRuleStore] delegates all transitions,
+  /// claims, and wake-plan projection to Rust's single-writer store.
+  Future<String?> getMirrorStatePath() async => null;
+
+  /// Notifies the host OS scheduler to reconcile from the latest committed
+  /// `mirror_state_v1.json` after a Rust commit succeeds.
+  Future<void> reconcileMirrorSchedule(int stateGeneration) async {}
 }
 
 class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
@@ -801,20 +814,100 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
       return null;
     }
   }
+
+  @override
+  Future<String?> getMirrorStatePath() async {
+    try {
+      return await _channel.invokeMethod<String>('getMirrorStatePath');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> reconcileMirrorSchedule(int stateGeneration) async {
+    try {
+      await _channel.invokeMethod<bool>('reconcileMirrorSchedule', {
+        'stateGeneration': stateGeneration,
+      });
+    } on MissingPluginException {
+      // Non-Android / unit test host.
+    } on PlatformException {
+      // Best-effort reconciliation.
+    }
+  }
+}
+
+/// Active Rust-authorized delivery claim returned by `OD-145` `claimAttempt`.
+@immutable
+class MirrorAttemptClaim {
+  const MirrorAttemptClaim({
+    required this.attemptId,
+    required this.ruleId,
+    required this.targetKey,
+    required this.ruleRevision,
+    required this.policyGeneration,
+    required this.boardGeneration,
+    required this.sourceSeq,
+    required this.checkpointVersion,
+  });
+
+  final int attemptId;
+  final String ruleId;
+  final String targetKey;
+  final int ruleRevision;
+  final int policyGeneration;
+  final int boardGeneration;
+  final int sourceSeq;
+  final int checkpointVersion;
+
+  factory MirrorAttemptClaim.fromJson(Map<String, Object?> json) =>
+      MirrorAttemptClaim(
+        attemptId: (json['attemptId'] as num).toInt(),
+        ruleId: json['ruleId'] as String,
+        targetKey: json['targetKey'] as String,
+        ruleRevision: (json['ruleRevision'] as num).toInt(),
+        policyGeneration: (json['policyGeneration'] as num).toInt(),
+        boardGeneration: (json['boardGeneration'] as num).toInt(),
+        sourceSeq: (json['sourceSeq'] as num).toInt(),
+        checkpointVersion: (json['checkpointVersion'] as num).toInt(),
+      );
 }
 
 /// Stores and debounces persistent multi-target notification and AppWidget
-/// auto-mirror rules.
+/// auto-mirror rules. When backed by a Rust `mirror_state_v1.json` store path
+/// (`OD-145`), delegates all state transitions, claims, and wake-plan
+/// projection to Rust's single-writer engine off the UI thread.
 class MirrorRuleStore extends ChangeNotifier {
-  MirrorRuleStore({MirrorRulePersistence? persistence})
-    : _persistence = persistence ?? MethodChannelMirrorRulePersistence();
+  MirrorRuleStore({
+    MirrorRulePersistence? persistence,
+    String? rustStorePath,
+    int Function()? clockMs,
+  }) : _persistence = persistence ?? MethodChannelMirrorRulePersistence(),
+       // ignore: prefer_initializing_formals
+       _rustStorePath = rustStorePath,
+       _clockMs = clockMs ?? (() => DateTime.now().millisecondsSinceEpoch);
 
   final MirrorRulePersistence _persistence;
+  final int Function() _clockMs;
+  String? _rustStorePath;
+  bool _rustResolved = false;
+  bool _rustInitialized = false;
+  bool _rustFailedClosed = false;
+  int _stateGeneration = -1;
+  MirrorPolicy _cachedPolicy = const MirrorPolicy();
+  int? _nextGlobalWakeAtMs;
   final Map<String, MirrorRule> _rules = {};
   bool _loaded = false;
   bool _disposed = false;
 
   bool get isLoaded => _loaded;
+  bool get usesRustEngine => _rustStorePath != null && !_rustFailedClosed;
+  int get stateGeneration => _stateGeneration;
+  MirrorPolicy get currentPolicy => _cachedPolicy;
+  int? get nextGlobalWakeAtMs => _nextGlobalWakeAtMs;
   List<MirrorRule> get rules => _rules.values.toList(growable: false);
 
   MirrorRule? ruleForId(String id) => _rules[id];
@@ -881,7 +974,161 @@ class MirrorRuleStore extends ChangeNotifier {
         });
   }
 
+  @visibleForTesting
+  void applyCommittedDocumentForTesting(Map<String, Object?> doc) =>
+      _applyCommittedRustDocument(doc);
+
+  void _applyCommittedRustDocument(Map<String, Object?> doc) {
+    final docGen = (doc['stateGeneration'] as num?)?.toInt() ?? 0;
+    // Monotonic generation guard: reversed/stale publication cannot resurrect old state.
+    if (docGen < _stateGeneration) return;
+    _stateGeneration = docGen;
+
+    final wakePlan = doc['wakePlan'];
+    if (wakePlan is Map<String, Object?>) {
+      _nextGlobalWakeAtMs = (wakePlan['nextGlobalWakeAtMs'] as num?)?.toInt();
+    }
+
+    final state = doc['state'];
+    if (state is! Map<String, Object?>) return;
+
+    final policyMap = state['policy'];
+    if (policyMap is Map<String, Object?>) {
+      final failClosed = (policyMap['failClosed'] as bool?) ?? false;
+      if (failClosed) {
+        _cachedPolicy = const MirrorPolicy(
+          notificationsEnabled: false,
+          widgetsEnabled: false,
+          privacyFilter: MirrorPrivacyFilter.icon,
+        );
+      } else {
+        _cachedPolicy = MirrorPolicy.fromJson(policyMap);
+      }
+    }
+
+    _rules.clear();
+    final rawRules = state['rules'];
+    if (rawRules is Map<String, Object?>) {
+      for (final entry in rawRules.values) {
+        if (entry is Map<String, Object?>) {
+          final rule = MirrorRule.fromJson(entry);
+          if (rule.id.isNotEmpty && rule.sourceId.isNotEmpty) {
+            _rules[rule.id] = rule;
+          }
+        }
+      }
+    }
+  }
+
+  Future<bool> _ensureRustReady() async {
+    if (_rustFailedClosed) return false;
+    if (_rustInitialized) return true;
+    if (!_rustResolved) {
+      _rustResolved = true;
+      _rustStorePath ??= await _persistence.getMirrorStatePath();
+    }
+    final path = _rustStorePath;
+    if (path == null || path.isEmpty) {
+      return false;
+    }
+    try {
+      if (!RustLib.instance.initialized) {
+        await ensureRustLibInitialized();
+      }
+      final legacyRules = await _persistence.loadJson();
+      final legacyPolicy = await _persistence.loadPolicyJson();
+      final rawDoc = await frb.mirrorStoreInit(
+        storePath: path,
+        legacyRulesJson: legacyRules,
+        legacyPolicyJson: legacyPolicy,
+        nowMs: PlatformInt64Util.from(_clockMs()),
+      );
+      _rustInitialized = true;
+      if (_disposed) return true;
+      final decoded = jsonDecode(rawDoc);
+      if (decoded is Map<String, Object?>) {
+        _applyCommittedRustDocument(decoded);
+        unawaited(_persistence.reconcileMirrorSchedule(_stateGeneration));
+      }
+      return true;
+    } catch (_) {
+      // Fail closed on corrupt on-disk state, unsupported future schema, or
+      // native library load failure when a durable Rust store path is active.
+      _rustFailedClosed = true;
+      _cachedPolicy = const MirrorPolicy(
+        notificationsEnabled: false,
+        widgetsEnabled: false,
+        privacyFilter: MirrorPrivacyFilter.icon,
+      );
+      _rules.clear();
+      return false;
+    }
+  }
+
+  Future<bool> _refreshRustSnapshot() async {
+    final path = _rustStorePath;
+    if (path == null || path.isEmpty || !RustLib.instance.initialized) {
+      return false;
+    }
+    final rawDoc = await frb.mirrorStoreSnapshot(
+      storePath: path,
+      nowMs: PlatformInt64Util.from(_clockMs()),
+    );
+    if (_disposed) return true;
+    final decoded = jsonDecode(rawDoc);
+    if (decoded is Map<String, Object?>) {
+      _applyCommittedRustDocument(decoded);
+    }
+    return true;
+  }
+
+  Future<Map<String, Object?>?> _runRustOp(Map<String, Object?> op) async {
+    if (_rustFailedClosed) {
+      throw StateError('Mirror store is failed-closed');
+    }
+    final path = _rustStorePath;
+    if (path == null || path.isEmpty || !RustLib.instance.initialized) {
+      return null;
+    }
+    final rawRes = await frb.mirrorStoreMutate(
+      storePath: path,
+      opJson: jsonEncode(op),
+      nowMs: PlatformInt64Util.from(_clockMs()),
+    );
+    if (_disposed) return null;
+    final decoded = jsonDecode(rawRes);
+    if (decoded is! Map<String, Object?>) return null;
+    final doc = decoded['document'];
+    if (doc is Map<String, Object?>) {
+      _applyCommittedRustDocument(doc);
+      _loaded = true;
+      _safeNotify();
+      unawaited(_persistence.reconcileMirrorSchedule(_stateGeneration));
+    }
+    return decoded;
+  }
+
   Future<void> load() => _withPersistenceLock(() async {
+    final wasInitialized = _rustInitialized;
+    if (await _ensureRustReady()) {
+      if (wasInitialized) {
+        try {
+          await _refreshRustSnapshot();
+        } catch (_) {
+          // Keep last valid snapshot if transient read fails.
+        }
+      }
+      if (_disposed) return;
+      _loaded = true;
+      _safeNotify();
+      return;
+    }
+    if (_rustFailedClosed) {
+      if (_disposed) return;
+      _loaded = true;
+      _safeNotify();
+      return;
+    }
     await _reloadIntoMap();
     if (_disposed) return;
     _loaded = true;
@@ -891,7 +1138,36 @@ class MirrorRuleStore extends ChangeNotifier {
   /// Loads the persisted [MirrorPolicy]. First-use (`null`/empty) returns the
   /// default policy; corrupt JSON or read exceptions fail closed (disabled +
   /// icon-only) so background delivery cannot bypass privacy settings.
-  Future<MirrorPolicy> loadPolicy() async {
+  Future<MirrorPolicy> loadPolicy() => _withPersistenceLock(() async {
+    if (_rustFailedClosed) {
+      return const MirrorPolicy(
+        notificationsEnabled: false,
+        widgetsEnabled: false,
+        privacyFilter: MirrorPrivacyFilter.icon,
+      );
+    }
+    final wasInitialized = _rustInitialized;
+    if (await _ensureRustReady()) {
+      if (wasInitialized) {
+        try {
+          await _refreshRustSnapshot();
+        } catch (_) {
+          return const MirrorPolicy(
+            notificationsEnabled: false,
+            widgetsEnabled: false,
+            privacyFilter: MirrorPrivacyFilter.icon,
+          );
+        }
+      }
+      return _cachedPolicy;
+    }
+    if (_rustFailedClosed) {
+      return const MirrorPolicy(
+        notificationsEnabled: false,
+        widgetsEnabled: false,
+        privacyFilter: MirrorPrivacyFilter.icon,
+      );
+    }
     try {
       final raw = await _persistence.loadPolicyJson();
       if (raw == null || raw.isEmpty) return const MirrorPolicy();
@@ -911,10 +1187,127 @@ class MirrorRuleStore extends ChangeNotifier {
         privacyFilter: MirrorPrivacyFilter.icon,
       );
     }
+  });
+
+  Future<void> savePolicy(MirrorPolicy policy) => _withPersistenceLock(() async {
+    if (_rustFailedClosed) return;
+    if (await _ensureRustReady()) {
+      await _runRustOp({
+        'op': 'setPolicy',
+        'notifications_enabled': policy.notificationsEnabled,
+        'widgets_enabled': policy.widgetsEnabled,
+        'privacy_filter': policy.privacyFilter.name,
+      });
+      return;
+    }
+    if (_rustFailedClosed) return;
+    _cachedPolicy = policy;
+    await _persistence.savePolicyJson(jsonEncode(policy.toJson()));
+  });
+
+  Future<void> updateBoardMetadata(
+    String boardId,
+    List<String> notificationPackages,
+  ) => _withPersistenceLock(() async {
+    if (_rustFailedClosed) return;
+    if (await _ensureRustReady()) {
+      await _runRustOp({
+        'op': 'updateBoardMetadata',
+        'board_id': boardId,
+        'notification_packages': notificationPackages,
+      });
+    }
+  });
+
+  Future<void> recordPackageEvent(String packageName) =>
+      _withPersistenceLock(() async {
+        if (_rustFailedClosed) return;
+        if (await _ensureRustReady()) {
+          await _runRustOp({
+            'op': 'recordPackageEvent',
+            'package_name': packageName,
+          });
+        }
+      });
+
+  Future<MirrorAttemptClaim?> claimAttempt(
+    String ruleId,
+    String targetKey, {
+    int? claimTtlMs,
+  }) async {
+    if (!usesRustEngine || !RustLib.instance.initialized) return null;
+    try {
+      final res = await _runRustOp({
+        'op': 'claimAttempt',
+        'rule_id': ruleId,
+        'target_key': targetKey,
+        'claim_ttl_ms': ?claimTtlMs,
+      });
+      final claimJson = res?['claim'];
+      if (claimJson is Map<String, Object?>) {
+        return MirrorAttemptClaim.fromJson(claimJson);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
-  Future<void> savePolicy(MirrorPolicy policy) async {
-    await _persistence.savePolicyJson(jsonEncode(policy.toJson()));
+  Future<bool> validateClaim(int attemptId) async {
+    if (!usesRustEngine || !RustLib.instance.initialized) return true;
+    try {
+      await _runRustOp({'op': 'validateClaim', 'attempt_id': attemptId});
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> completeClaimSent(
+    int attemptId, {
+    String? contentKey,
+    bool usedFullRefresh = true,
+  }) async {
+    if (!usesRustEngine || !RustLib.instance.initialized) return false;
+    try {
+      await _runRustOp({
+        'op': 'completeClaimSent',
+        'attempt_id': attemptId,
+        'content_key': ?contentKey,
+        'used_full_refresh': usedFullRefresh,
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> completeClaimFailed(int attemptId) async {
+    if (!usesRustEngine || !RustLib.instance.initialized) return;
+    try {
+      await _runRustOp({'op': 'completeClaimFailed', 'attempt_id': attemptId});
+    } catch (_) {}
+  }
+
+  Future<void> completeClaimDeferred(
+    int attemptId, {
+    int retryDelayMs = 5000,
+  }) async {
+    if (!usesRustEngine || !RustLib.instance.initialized) return;
+    try {
+      await _runRustOp({
+        'op': 'completeClaimDeferred',
+        'attempt_id': attemptId,
+        'retry_delay_ms': retryDelayMs,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> releaseClaim(int attemptId) async {
+    if (!usesRustEngine || !RustLib.instance.initialized) return;
+    try {
+      await _runRustOp({'op': 'releaseClaim', 'attempt_id': attemptId});
+    } catch (_) {}
   }
 
   Future<void> _persist() async {
@@ -927,7 +1320,14 @@ class MirrorRuleStore extends ChangeNotifier {
   Future<void> _mutate(
     void Function() fn, {
     Map<String, Object?>? nativeOp,
+    Map<String, Object?>? rustOp,
   }) => _withPersistenceLock(() async {
+    if (_rustFailedClosed) return;
+    if (rustOp != null && await _ensureRustReady()) {
+      await _runRustOp(rustOp);
+      return;
+    }
+    if (_rustFailedClosed) return;
     if (nativeOp != null) {
       final nativeResult = await _persistence.mutateNative(nativeOp);
       if (nativeResult != null) {
@@ -1002,6 +1402,27 @@ class MirrorRuleStore extends ChangeNotifier {
       'id': rule.id,
       'ruleJson': jsonEncode(rule.toJson()),
     },
+    rustOp: {
+      'op': 'upsertRule',
+      'rule': {
+        'id': rule.id,
+        'kind': rule.kind.name,
+        'sourceId': rule.sourceId,
+        'label': rule.label,
+        'targetDeviceKeys': rule.targetDeviceKeys,
+        'enabled': rule.enabled,
+        'minIntervalSeconds': rule.minIntervalSeconds,
+        'maxIntervalSeconds': rule.maxIntervalSeconds,
+        'watchRegion': rule.watchRegion?.toJson(),
+        'privacyFilter': rule.privacyFilter.name,
+        'autoContrast': rule.autoContrast,
+        'algorithm': rule.algorithm,
+        'refreshMode': rule.refreshMode,
+        'fullRefreshEvery': rule.fullRefreshEvery,
+        'onlyOnUpdate': rule.onlyOnUpdate,
+        'baseRevision': rule.revision > 0 ? rule.revision : null,
+      },
+    },
   );
 
   Future<void> remove(String id) => _mutate(
@@ -1009,6 +1430,7 @@ class MirrorRuleStore extends ChangeNotifier {
       _rules.remove(id);
     },
     nativeOp: {'op': 'remove', 'id': id},
+    rustOp: {'op': 'removeRule', 'id': id},
   );
 
   Future<void> setEnabled(String id, bool enabled) => _mutate(
@@ -1021,6 +1443,7 @@ class MirrorRuleStore extends ChangeNotifier {
       );
     },
     nativeOp: {'op': 'setEnabled', 'id': id, 'enabled': enabled},
+    rustOp: {'op': 'setRuleEnabled', 'id': id, 'enabled': enabled},
   );
 
   /// Records a completed send against the latest persisted state without
@@ -1082,6 +1505,14 @@ class MirrorRuleStore extends ChangeNotifier {
       'usedFullRefresh': usedFullRefresh,
       'expectedRevision': ?expectedRevision,
     },
+    rustOp: {
+      'op': 'recordSentDirect',
+      'id': id,
+      'target_key': targetKey,
+      'content_key': ?contentKey,
+      'used_full_refresh': usedFullRefresh,
+      'expected_revision': ?expectedRevision,
+    },
   );
 
   /// Records a failed upload for [targetKey] so out-of-range devices back off
@@ -1117,6 +1548,12 @@ class MirrorRuleStore extends ChangeNotifier {
       'nowMs': nowMs,
       'expectedRevision': ?expectedRevision,
     },
+    rustOp: {
+      'op': 'recordFailedDirect',
+      'id': id,
+      'target_key': targetKey,
+      'expected_revision': ?expectedRevision,
+    },
   );
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
@@ -1134,6 +1571,11 @@ class MirrorRuleStore extends ChangeNotifier {
       'id': id,
       'targetKeys': targetKeys.toList(growable: false),
     },
+    rustOp: {
+      'op': 'markPending',
+      'id': id,
+      'target_keys': targetKeys.toList(growable: false),
+    },
   );
 
   /// Removes [targetKey] from pendingTargets (e.g., when skipped as unchanged).
@@ -1141,6 +1583,7 @@ class MirrorRuleStore extends ChangeNotifier {
     String id,
     String targetKey, {
     int? expectedRevision,
+    int? expectedSourceSeq,
   }) => _mutate(
     () {
       final existing = _rules[id];
@@ -1159,6 +1602,13 @@ class MirrorRuleStore extends ChangeNotifier {
       'id': id,
       'targetKey': targetKey,
       'expectedRevision': ?expectedRevision,
+    },
+    rustOp: {
+      'op': 'clearPending',
+      'id': id,
+      'target_key': targetKey,
+      'expected_revision': ?expectedRevision,
+      'expected_source_seq': ?expectedSourceSeq,
     },
   );
 

@@ -233,6 +233,11 @@ object MirrorJobScheduler {
     private var scheduledOneShotAtMs: Long = 0L
 
     fun hasEnabledRules(context: Context): Boolean {
+        when (val read = MirrorWakePlanReader.read(context)) {
+            is WakePlanReadResult.Valid -> return read.plan.hasEnabledRules
+            is WakePlanReadResult.FailedClosed -> return false
+            is WakePlanReadResult.Missing -> Unit
+        }
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MIRROR_RULES, null) ?: return false
         return try {
@@ -299,6 +304,17 @@ object MirrorJobScheduler {
         watchRegionChanged: Boolean = true,
     ): Long? {
         if (packageName.isEmpty()) return null
+        when (val read = MirrorWakePlanReader.read(context)) {
+            is WakePlanReadResult.Valid -> {
+                val plan = read.plan
+                if (!plan.notificationsEnabled || !plan.hasEnabledRules) return null
+                val eligAt = plan.packageEligibilityAtMs[packageName] ?: return null
+                val nowMs = System.currentTimeMillis()
+                return (eligAt - nowMs).coerceAtLeast(0L)
+            }
+            is WakePlanReadResult.FailedClosed -> return null
+            is WakePlanReadResult.Missing -> Unit
+        }
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MIRROR_RULES, null) ?: return null
         val nowMs = System.currentTimeMillis()
@@ -499,6 +515,17 @@ object MirrorJobScheduler {
      * background scheduling stays durable across skips and foreground handoff.
      */
     fun computeEarliestDeadlineMs(context: Context): Long? {
+        when (val read = MirrorWakePlanReader.read(context)) {
+            is WakePlanReadResult.Valid -> {
+                val plan = read.plan
+                if (!plan.hasEnabledRules) return null
+                val wakeAt = plan.nextGlobalWakeAtMs ?: return null
+                val nowMs = System.currentTimeMillis()
+                return (wakeAt - nowMs).coerceAtLeast(1_500L)
+            }
+            is WakePlanReadResult.FailedClosed -> return null
+            is WakePlanReadResult.Missing -> Unit
+        }
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MIRROR_RULES, null) ?: return null
         val nowMs = System.currentTimeMillis()
@@ -565,6 +592,19 @@ object MirrorJobScheduler {
             soonest
         } catch (_: Exception) {
             null
+        }
+    }
+
+    /**
+     * Reconciles Android periodic/one-shot jobs and persistent FGS standby
+     * directly from Rust's latest committed `mirror_state_v1.json` wake plan.
+     */
+    fun reconcileFromCommittedPlan(context: Context) {
+        MirrorWakePlanReader.invalidateCache()
+        syncPeriodic(context)
+        val nextDelay = computeEarliestDeadlineMs(context)
+        if (nextDelay != null && !MainActivity.isInForeground) {
+            MirrorBackgroundService.triggerDelayed(context, nextDelay)
         }
     }
 

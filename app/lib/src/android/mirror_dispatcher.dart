@@ -179,6 +179,7 @@ class MirrorDispatcher {
         if (shouldContinue != null && !shouldContinue()) break;
         if (ble.isUploadingDevice(targetKey)) break;
         int? capturedRevision;
+        MirrorAttemptClaim? activeClaim;
         try {
           // Check latest persisted rule state right before rendering/sending.
           final liveRule = ruleStore.ruleForId(rule.id);
@@ -200,6 +201,13 @@ class MirrorDispatcher {
               !policyAtStart.widgetsEnabled) {
             skipped++;
             continue;
+          }
+          if (ruleStore.usesRustEngine) {
+            activeClaim = await ruleStore.claimAttempt(liveRule.id, targetKey);
+            if (activeClaim == null) {
+              skipped++;
+              continue;
+            }
           }
 
           final cfg = ble.cachedConfigFor(targetKey);
@@ -263,6 +271,13 @@ class MirrorDispatcher {
                 debugPrint(
                   '[mirror] rule=${liveRule.id} target=$targetKey deferred: remoteView asset missing on lookup',
                 );
+                if (activeClaim != null) {
+                  await ruleStore.completeClaimDeferred(
+                    activeClaim.attemptId,
+                    retryDelayMs: 5000,
+                  );
+                  activeClaim = null;
+                }
                 invalidFrameDeferred = true;
                 skipped++;
                 continue;
@@ -400,13 +415,20 @@ class MirrorDispatcher {
           if (!inspection.isValid) {
             // Immediate containment for blank/transparent raster readback failures:
             // reject before signature comparison, heartbeat, or upload, preserve
-            // last good checkpoint, and request a short bounded retry.
+            // last good checkpoint, and persist a bounded 5 s retry floor.
             debugPrint(
               '[mirror] rule=${liveRule.id} target=$targetKey rejected invalid frame: '
               'reason=${inspection.invalidReason} dims=${inspection.width}x${inspection.height} '
               'alphaZero=${inspection.alphaZeroCount} nonWhite=${inspection.nonWhiteCount} '
               'sig=${inspection.signature}',
             );
+            if (activeClaim != null) {
+              await ruleStore.completeClaimDeferred(
+                activeClaim.attemptId,
+                retryDelayMs: 5000,
+              );
+              activeClaim = null;
+            }
             invalidFrameDeferred = true;
             skipped++;
             continue;
@@ -423,15 +445,28 @@ class MirrorDispatcher {
               liveRule.id,
               targetKey,
               expectedRevision: capturedRevision,
+              expectedSourceSeq: activeClaim?.sourceSeq,
             );
+            if (activeClaim != null) {
+              await ruleStore.releaseClaim(activeClaim.attemptId);
+              activeClaim = null;
+            }
             skipped++;
             continue;
           }
 
           // Re-verify live persisted policy, layout notification permissions,
-          // rule revision, and cancellation immediately before transmission.
+          // atomic Rust claim (rule + board + policy + checkpoint generations),
+          // and cancellation immediately before transmission.
           if (shouldContinue != null && !shouldContinue()) break;
           if (ble.isUploadingDevice(targetKey)) break;
+          if (activeClaim != null &&
+              !await ruleStore.validateClaim(activeClaim.attemptId)) {
+            await ruleStore.releaseClaim(activeClaim.attemptId);
+            activeClaim = null;
+            skipped++;
+            continue;
+          }
           final policyBeforeSend = await _loadLivePolicy();
           if (getLivePolicy == null) {
             await ruleStore.load();
@@ -441,17 +476,29 @@ class MirrorDispatcher {
               !freshRule.enabled ||
               freshRule.revision != capturedRevision ||
               !freshRule.targetDeviceKeys.contains(targetKey)) {
+            if (activeClaim != null) {
+              await ruleStore.releaseClaim(activeClaim.attemptId);
+              activeClaim = null;
+            }
             skipped++;
             continue;
           }
           if (freshRule.kind == MirrorRuleKind.notification &&
               !policyBeforeSend.notificationsEnabled) {
+            if (activeClaim != null) {
+              await ruleStore.releaseClaim(activeClaim.attemptId);
+              activeClaim = null;
+            }
             skipped++;
             continue;
           }
           if ((freshRule.kind == MirrorRuleKind.widget ||
                   freshRule.kind == MirrorRuleKind.layout) &&
               !policyBeforeSend.widgetsEnabled) {
+            if (activeClaim != null) {
+              await ruleStore.releaseClaim(activeClaim.attemptId);
+              activeClaim = null;
+            }
             skipped++;
             continue;
           }
@@ -459,6 +506,10 @@ class MirrorDispatcher {
               (!policyBeforeSend.notificationsEnabled ||
                   policyBeforeSend.privacyFilter !=
                       policyAtStart.privacyFilter)) {
+            if (activeClaim != null) {
+              await ruleStore.releaseClaim(activeClaim.attemptId);
+              activeClaim = null;
+            }
             skipped++;
             continue;
           }
@@ -467,6 +518,10 @@ class MirrorDispatcher {
                 freshRule.privacyFilter,
               ) !=
               effectivePrivacy) {
+            if (activeClaim != null) {
+              await ruleStore.releaseClaim(activeClaim.attemptId);
+              activeClaim = null;
+            }
             skipped++;
             continue;
           }
@@ -500,42 +555,69 @@ class MirrorDispatcher {
           );
           if (ok) {
             sent++;
-            await ruleStore.recordSent(
-              freshRule.id,
-              targetKey,
-              DateTime.now().millisecondsSinceEpoch,
-              contentKey: contentKey,
-              usedFullRefresh: effectiveRefreshMode == 'full',
-              expectedRevision: capturedRevision,
-            );
+            if (activeClaim != null) {
+              await ruleStore.completeClaimSent(
+                activeClaim.attemptId,
+                contentKey: contentKey,
+                usedFullRefresh: effectiveRefreshMode == 'full',
+              );
+              activeClaim = null;
+            } else {
+              await ruleStore.recordSent(
+                freshRule.id,
+                targetKey,
+                DateTime.now().millisecondsSinceEpoch,
+                contentKey: contentKey,
+                usedFullRefresh: effectiveRefreshMode == 'full',
+                expectedRevision: capturedRevision,
+              );
+            }
           } else if (outcome == 'busy' || outcome == 'cancelled') {
             // Contention or explicit cancellation — never record failure backoff.
+            if (activeClaim != null) {
+              await ruleStore.releaseClaim(activeClaim.attemptId);
+              activeClaim = null;
+            }
             skipped++;
             break;
           } else {
             failed++;
-            await ruleStore.recordFailed(
-              freshRule.id,
-              targetKey,
-              DateTime.now().millisecondsSinceEpoch,
-              expectedRevision: capturedRevision,
-            );
+            if (activeClaim != null) {
+              await ruleStore.completeClaimFailed(activeClaim.attemptId);
+              activeClaim = null;
+            } else {
+              await ruleStore.recordFailed(
+                freshRule.id,
+                targetKey,
+                DateTime.now().millisecondsSinceEpoch,
+                expectedRevision: capturedRevision,
+              );
+            }
             // Device is likely out of range or unreachable; skip remaining
             // rules for this target in the current pass and move to next tag.
             break;
           }
         } catch (err) {
           failed++;
-          await ruleStore.recordFailed(
-            rule.id,
-            targetKey,
-            DateTime.now().millisecondsSinceEpoch,
-            expectedRevision: capturedRevision,
-          );
+          if (activeClaim != null) {
+            await ruleStore.completeClaimFailed(activeClaim.attemptId);
+            activeClaim = null;
+          } else {
+            await ruleStore.recordFailed(
+              rule.id,
+              targetKey,
+              DateTime.now().millisecondsSinceEpoch,
+              expectedRevision: capturedRevision,
+            );
+          }
           debugPrint(
             '[mirror] rule=${rule.id} target=$targetKey error=$err',
           );
           break;
+        } finally {
+          if (activeClaim != null) {
+            await ruleStore.releaseClaim(activeClaim.attemptId);
+          }
         }
       }
     }
@@ -567,6 +649,12 @@ class MirrorDispatcher {
   }
 
   int? _computeSoonestCooldownDelay(int nowMs) {
+    if (ruleStore.usesRustEngine) {
+      final wakeAt = ruleStore.nextGlobalWakeAtMs;
+      if (wakeAt == null) return null;
+      final rem = wakeAt - nowMs;
+      return rem > 0 ? rem : 1000;
+    }
     int? soonest;
     void consider(int ms) {
       if (ms <= 0) return;

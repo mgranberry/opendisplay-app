@@ -692,6 +692,46 @@ pub fn lan_run_upload_session(req: LanUploadRequest) -> Result<BleSessionReport,
     crate::lan::lan_run_upload_session(req, Arc::clone(&guard.cancelled))
 }
 
+/// Lazily initializes the single-writer mirror state store at `store_path` off
+/// the Flutter UI thread (`OD-145`). Safe under simultaneous startup.
+pub fn mirror_store_init(
+    store_path: String,
+    legacy_rules_json: Option<String>,
+    legacy_policy_json: Option<String>,
+    now_ms: i64,
+) -> Result<String, String> {
+    let doc = crate::mirror_store::mirror_store_init(
+        std::path::Path::new(&store_path),
+        legacy_rules_json.as_deref(),
+        legacy_policy_json.as_deref(),
+        now_ms,
+    )?;
+    serde_json::to_string(&doc).map_err(|e| e.to_string())
+}
+
+/// Returns the latest committed mirror state document and fresh wake plan at
+/// `now_ms`, executed off the Flutter UI thread (`OD-145`).
+pub fn mirror_store_snapshot(store_path: String, now_ms: i64) -> Result<String, String> {
+    let doc =
+        crate::mirror_store::mirror_store_snapshot(std::path::Path::new(&store_path), now_ms)?;
+    serde_json::to_string(&doc).map_err(|e| e.to_string())
+}
+
+/// Applies one tagged [`crate::mirror_store::MirrorOp`] atomically under the
+/// single-writer lock, commits the versioned state + wake-plan document to disk,
+/// and returns the serialized [`crate::mirror_store::MirrorStoreResult`] (`OD-145`).
+pub fn mirror_store_mutate(
+    store_path: String,
+    op_json: String,
+    now_ms: i64,
+) -> Result<String, String> {
+    let op: crate::mirror_store::MirrorOp =
+        serde_json::from_str(&op_json).map_err(|e| format!("invalid MirrorOp JSON: {e}"))?;
+    let res =
+        crate::mirror_store::mirror_store_mutate(std::path::Path::new(&store_path), op, now_ms)?;
+    serde_json::to_string(&res).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

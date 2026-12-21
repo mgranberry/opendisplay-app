@@ -1330,6 +1330,8 @@ dependencies = [
  "od-imaging",
  "od-photo",
  "od-proto",
+ "serde",
+ "serde_json",
  "tokio",
  "zlib-rs",
 ]
