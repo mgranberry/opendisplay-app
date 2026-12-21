@@ -309,6 +309,12 @@ pub trait ConfigPersistence {
     /// Called on BLE lifecycle / error diagnostics (advertising start/failure, init errors)
     /// so platform crates never silently swallow BLE host/controller errors.
     fn on_ble_status(&mut self, _msg: core::fmt::Arguments<'_>) {}
+    /// Fill `dest` with cryptographically strong random bytes for BLE authentication
+    /// challenges (`CMD_AUTHENTICATE` / `0x0050`). Returns `false` when unavailable
+    /// so authentication fails closed (`A1`).
+    fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
+        false
+    }
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
         None
@@ -390,6 +396,10 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
 
     fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
         (**self).on_ble_status(msg)
+    }
+
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        (**self).fill_auth_random(dest)
     }
 
     #[cfg(feature = "bonding")]
@@ -1840,12 +1850,7 @@ where
                         if let Some(n) = auth.dispatch_auth_frame(
                             bytes,
                             Instant::now().as_millis(),
-                            |dest| {
-                                // BLE ConfigPersistence does not yet expose a CSPRNG;
-                                // fail closed until board adapters wire TRNG into BLE.
-                                let _ = dest;
-                                false
-                            },
+                            |dest| persistence.fill_auth_random(dest),
                             &mut auth_buf,
                         ) {
                             if !notify_or_teardown(
@@ -2034,6 +2039,9 @@ where
                             }
                             fn msd_payload(&self) -> Option<[u8; 14]> {
                                 Some(build_msd_payload_from(self.persistence.msd_telemetry()))
+                            }
+                            fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+                                self.persistence.fill_auth_random(dest)
                             }
                             fn power_off(&mut self) -> bool {
                                 self.persistence.power_off()

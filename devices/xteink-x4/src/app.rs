@@ -241,6 +241,11 @@ impl<'d> X4ConfigPersistence<'d> {
 }
 
 impl ConfigPersistence for X4ConfigPersistence<'_> {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        od_esp32::crypto::EspRngSource::new().fill_bytes(dest);
+        true
+    }
+
     fn current_config(&self) -> &[u8] {
         self.active_config
     }
@@ -694,6 +699,11 @@ struct SharedBlePersistence {
 
 #[cfg(feature = "wifi")]
 impl ConfigPersistence for SharedBlePersistence {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        od_esp32::crypto::EspRngSource::new().fill_bytes(dest);
+        true
+    }
+
     fn current_config(&self) -> &[u8] {
         self.active_blob
     }

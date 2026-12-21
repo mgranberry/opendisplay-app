@@ -329,10 +329,19 @@ struct SharedBlePersistence<'a, 'd> {
     >,
     active_blob: &'static [u8],
     has_wake_source: bool,
+    auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
 }
 
 #[cfg(all(feature = "ble", feature = "thread"))]
 impl ConfigPersistence for SharedBlePersistence<'_, '_> {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        let Some(rng) = self.auth_rng.as_mut() else {
+            return false;
+        };
+        rng.fill_bytes(dest);
+        true
+    }
+
     fn current_config(&self) -> &[u8] {
         self.active_blob
     }
@@ -872,10 +881,16 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 persistence,
             );
 
+        let ble_auth_rng = thread_radio.as_ref().map(|(_, seed)| {
+            let mut ble_seed = *seed;
+            ble_seed[0] ^= 0xA5;
+            od_nrf::crypto::NrfSeededRng::from_seed(ble_seed)
+        });
         let mut ble_persistence = SharedBlePersistence {
             mutex: &persistence_mutex,
             active_blob,
             has_wake_source,
+            auth_rng: ble_auth_rng,
         };
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
             controller,
