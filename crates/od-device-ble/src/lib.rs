@@ -66,8 +66,8 @@ const PIPE_IDLE_SACK_DELAY: Duration = Duration::from_millis(75);
 /// Delay before resetting after `CMD_CONFIG_WRITE` or `CMD_REBOOT` so BLE ACK flushes.
 const REBOOT_FLUSH_DELAY: Duration = Duration::from_millis(150);
 pub use od_device::control::{
-    build_msd_payload, build_msd_payload_from, MsdTelemetry, MSD_CHIP_TEMPERATURE_INDEX,
-    MSD_EXTRA_DYNAMIC_LEN, MSD_PAYLOAD_LEN, MSD_STATUS_BYTE_INDEX,
+    build_msd_payload, build_msd_payload_from, MsdTelemetry, TransferTimings, TransferTransport,
+    MSD_CHIP_TEMPERATURE_INDEX, MSD_EXTRA_DYNAMIC_LEN, MSD_PAYLOAD_LEN, MSD_STATUS_BYTE_INDEX,
 };
 /// Minimum RSSI (dBm) required before requesting 2M PHY so marginal proxy links stay on 1M.
 const PHY_2M_MIN_RSSI_DBM: i8 = -75;
@@ -140,36 +140,6 @@ fn idle_conn_params() -> RequestedConnParams {
         max_event_length: Duration::from_millis(0),
         supervision_timeout: Duration::from_secs(5),
     }
-}
-
-/// Zero-allocation, RAM-only per-upload timing accumulators reported only after idle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TransferTimings {
-    pub frames_rx: u32,
-    pub bytes_rx: u32,
-    pub sacks_tx: u32,
-    pub ooo_frames: u32,
-    pub dup_frames: u32,
-    pub begin_frame_us: u64,
-    pub ble_dispatch_us: u64,
-    pub spi_write_us: u64,
-    pub inflate_us: u64,
-    pub proto_us: u64,
-    pub inflate_and_proto_us: u64,
-    pub pkt_to_spi_min_us: u32,
-    pub pkt_to_spi_max_us: u32,
-    pub pkt_to_spi_sum_us: u64,
-    pub pkt_to_spi_count: u32,
-    pub refresh_us: u64,
-    pub transfer_us: u64,
-    pub total_us: u64,
-    pub idle_wait_us: u64,
-    pub start_conn_interval_us: u32,
-    pub conn_interval_us: u32,
-    pub rssi_dbm: i8,
-    pub tx_phy: u8,
-    pub rx_phy: u8,
-    pub completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,36 +234,6 @@ fn phy_to_mbps(phy: PhyKind) -> u8 {
     match phy {
         PhyKind::Le2M => 2,
         PhyKind::Le1M | PhyKind::LeCoded | PhyKind::LeCodedS2 => 1,
-    }
-}
-
-impl TransferTimings {
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn avg_pkt_to_spi_us(&self) -> u32 {
-        if self.pkt_to_spi_count == 0 {
-            0
-        } else {
-            (self.pkt_to_spi_sum_us / u64::from(self.pkt_to_spi_count)) as u32
-        }
-    }
-
-    fn record_pkt_to_spi(&mut self, us: u64) {
-        let us32 = us.min(u64::from(u32::MAX)) as u32;
-        if self.pkt_to_spi_count == 0 || us32 < self.pkt_to_spi_min_us {
-            self.pkt_to_spi_min_us = us32;
-        }
-        if us32 > self.pkt_to_spi_max_us {
-            self.pkt_to_spi_max_us = us32;
-        }
-        self.pkt_to_spi_sum_us = self.pkt_to_spi_sum_us.saturating_add(u64::from(us32));
-        self.pkt_to_spi_count = self.pkt_to_spi_count.saturating_add(1);
-    }
-
-    fn has_activity(&self) -> bool {
-        self.frames_rx > 0 || self.begin_frame_us > 0
     }
 }
 

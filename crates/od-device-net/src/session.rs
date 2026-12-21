@@ -4,7 +4,10 @@
 //! [`od_device::SharedDevice`].
 
 use embedded_io_async::{Read, Write};
-use od_device::control::{dispatch_control_frame, ControlDispatchOutcome, DeviceControl};
+use od_device::control::{
+    dispatch_control_frame, ControlDispatchOutcome, DeviceControl, TransferTimings,
+    TransferTransport,
+};
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DeviceError, DisplaySink, SharedDevice};
@@ -102,6 +105,90 @@ pub enum FrameOutcome {
     Reboot,
 }
 
+/// Per-upload timing accumulator for IP (Thread/Wi-Fi TCP & UDP) sessions,
+/// reporting through the same [`TransferTimings`] / [`DeviceControl::on_transfer_timings`]
+/// path as BLE.
+#[derive(Clone, Copy, Debug)]
+pub struct NetTransferTracker {
+    transport: TransferTransport,
+    active: bool,
+    start_ms: u64,
+    timings: TransferTimings,
+}
+
+impl NetTransferTracker {
+    pub fn new(transport: TransferTransport) -> Self {
+        Self {
+            transport,
+            active: false,
+            start_ms: 0,
+            timings: TransferTimings {
+                transport,
+                ..TransferTimings::default()
+            },
+        }
+    }
+
+    fn on_start(&mut self, start_ms: u64, init_ms: u64, frame_len: usize) {
+        self.timings.reset();
+        self.timings.transport = self.transport;
+        self.timings.frames_rx = 1;
+        self.timings.bytes_rx = frame_len.min(u32::MAX as usize) as u32;
+        self.timings.begin_frame_us = init_ms.saturating_mul(1000);
+        self.start_ms = start_ms;
+        self.active = true;
+    }
+
+    fn on_frame(&mut self, frame_len: usize, reply: &[u8]) {
+        if !self.active {
+            return;
+        }
+        self.timings.frames_rx = self.timings.frames_rx.saturating_add(1);
+        self.timings.bytes_rx = self
+            .timings
+            .bytes_rx
+            .saturating_add(frame_len.min(u32::MAX as usize) as u32);
+        if reply.len() >= 2 && reply[1] == wire::CMD_PIPE_WRITE_DATA as u8 {
+            self.timings.sacks_tx = self.timings.sacks_tx.saturating_add(1);
+        }
+    }
+
+    fn on_refresh<C: DeviceControl>(
+        &mut self,
+        before_refresh_ms: u64,
+        after_refresh_ms: u64,
+        ok: bool,
+        control: &mut C,
+    ) {
+        if !self.active {
+            return;
+        }
+        self.timings.transfer_us = before_refresh_ms
+            .saturating_sub(self.start_ms)
+            .saturating_mul(1000);
+        self.timings.refresh_us = after_refresh_ms
+            .saturating_sub(before_refresh_ms)
+            .saturating_mul(1000);
+        self.timings.total_us = after_refresh_ms
+            .saturating_sub(self.start_ms)
+            .saturating_mul(1000);
+        self.timings.completed = ok;
+        self.active = false;
+        control.on_transfer_timings(&self.timings);
+    }
+
+    pub fn on_abort<C: DeviceControl>(&mut self, now_ms: u64, control: &mut C) {
+        if !self.active {
+            return;
+        }
+        self.timings.transfer_us = now_ms.saturating_sub(self.start_ms).saturating_mul(1000);
+        self.timings.total_us = self.timings.transfer_us;
+        self.timings.completed = false;
+        self.active = false;
+        control.on_transfer_timings(&self.timings);
+    }
+}
+
 /// Shared transport-neutral frame dispatcher for both framed TCP streams and
 /// connectionless UDPv6 datagrams.
 #[allow(clippy::too_many_arguments)]
@@ -116,6 +203,7 @@ pub async fn dispatch_frame<const CAPACITY: usize, D, C, O, IoErr, SendFn>(
     config_writer: &mut ConfigWriteReassembler,
     ota_rx: &mut OtaReceiver,
     cadence: &mut RadioCadence,
+    tracker: &mut NetTransferTracker,
     chunk_buf: &mut [u8],
     config_scratch: &mut [u8],
     mut now_ms: impl FnMut() -> u64,
@@ -240,7 +328,12 @@ where
         .map_err(TcpSessionError::Device)?
     {
         config_writer.reset();
-        cadence.on_activity(t_rx, device.is_upload_active());
+        let active = device.is_upload_active();
+        cadence.on_activity(t_rx, active);
+        if active {
+            let init_ms = now_ms().saturating_sub(t_rx);
+            tracker.on_start(t_rx, init_ms, frame.len());
+        }
         if !outcome.reply.response().is_empty() {
             send_reply(outcome.reply.response())
                 .await
@@ -258,13 +351,18 @@ where
 
     if reply.abort_pending {
         sink.abort().await;
+        tracker.on_abort(now_ms(), control);
     }
     if reply.begin_frame_pending {
         let display = reply.active_display.unwrap_or(control.ident().display);
+        let t_init0 = now_ms();
         sink.select_drive_mode(reply.drive_mode);
         sink.begin_frame(display, reply.partial_rect)
             .await
             .map_err(TcpSessionError::Sink)?;
+        tracker.on_start(t_rx, now_ms().saturating_sub(t_init0), frame.len());
+    } else if !reply.abort_pending {
+        tracker.on_frame(frame.len(), reply.response());
     }
 
     if !reply.response().is_empty() {
@@ -274,7 +372,9 @@ where
     }
 
     if reply.refresh_pending {
+        let t_before_refresh = now_ms();
         let ok = sink.refresh(reply.refresh_mode).await.is_ok();
+        let t_after_refresh = now_ms();
         let done_reply = device
             .complete_refresh(generation, ok)
             .map_err(TcpSessionError::Device)?;
@@ -283,7 +383,8 @@ where
                 .await
                 .map_err(TcpSessionError::Frame)?;
         }
-        cadence.on_transfer_done(now_ms());
+        tracker.on_refresh(t_before_refresh, t_after_refresh, ok, control);
+        cadence.on_transfer_done(t_after_refresh);
     }
 
     Ok(FrameOutcome::Continue)
@@ -314,6 +415,7 @@ where
     let generation = device.connect().map_err(TcpSessionError::Device)?;
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
+    let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut pending_reboot = false;
 
     let outcome: Result<(), TcpSessionError<S::Error, D::Error>> = async {
@@ -337,6 +439,7 @@ where
                 &mut config_writer,
                 &mut ota_rx,
                 cadence,
+                &mut tracker,
                 chunk_buf,
                 config_scratch,
                 &mut now_ms,
@@ -360,6 +463,7 @@ where
     if device.disconnect(generation) {
         sink.abort().await;
     }
+    tracker.on_abort(now_ms(), control);
     cadence.on_disconnect();
     if pending_reboot {
         control.reboot();

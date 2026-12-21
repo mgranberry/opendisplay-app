@@ -306,9 +306,10 @@ fn t11_cross_route_etag_sync_rejects_stale_partial_and_preserves_on_failed_refre
 
 #[test]
 fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_reads() {
+    use od_device::control::TransferTransport;
     use od_device::ota::OtaReceiver;
     use od_device::storage::ConfigWriteReassembler;
-    use od_device_net::session::dispatch_frame;
+    use od_device_net::session::{dispatch_frame, NetTransferTracker};
     use od_proto::direct::DirectTransfer;
 
     struct LowBatteryControl {
@@ -443,6 +444,7 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
 
     for frame in start_frames {
         let mut reply = Vec::new();
@@ -457,6 +459,7 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
             &mut config_writer,
             &mut ota_rx,
             &mut cadence,
+            &mut tracker,
             &mut [0u8; 64],
             &mut [0u8; 256],
             || 1_000,
@@ -483,6 +486,7 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
         &mut config_writer,
         &mut ota_rx,
         &mut cadence,
+        &mut tracker,
         &mut [0u8; 64],
         &mut [0u8; 256],
         || 1_000,
@@ -498,9 +502,10 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
 
 #[test]
 fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
+    use od_device::control::TransferTransport;
     use od_device::ota::OtaReceiver;
     use od_device::storage::ConfigWriteReassembler;
-    use od_device_net::session::{dispatch_frame, FrameOutcome};
+    use od_device_net::session::{dispatch_frame, FrameOutcome, NetTransferTracker};
 
     struct RejectingSink {
         allow: bool,
@@ -590,6 +595,7 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
 
     let mut reply = Vec::new();
     let outcome = futures::executor::block_on(dispatch_frame::<64, _, _, _, Infallible, _>(
@@ -603,6 +609,7 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
         &mut config_writer,
         &mut ota_rx,
         &mut cadence,
+        &mut tracker,
         &mut [0u8; 64],
         &mut [0u8; 256],
         || 1_000,
@@ -631,6 +638,7 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
         &mut config_writer,
         &mut ota_rx,
         &mut cadence,
+        &mut tracker,
         &mut [0u8; 64],
         &mut [0u8; 256],
         || 1_000,
@@ -647,9 +655,10 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
 
 #[test]
 fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
+    use od_device::control::TransferTransport;
     use od_device::ota::{OtaReceiver, OtaSink};
     use od_device::storage::ConfigWriteReassembler;
-    use od_device_net::session::{dispatch_frame, FrameOutcome};
+    use od_device_net::session::{dispatch_frame, FrameOutcome, NetTransferTracker};
     use od_ota::sha256::Sha256;
     use od_ota::wire::{OtaErrorCode, OtaTarget, CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START};
 
@@ -743,6 +752,7 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
     let mut chunk_buf = [0u8; 64];
     let mut scratch = [0u8; 256];
 
@@ -758,6 +768,7 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
         &mut config_writer,
         &mut ota_rx,
         &mut cadence,
+        &mut tracker,
         &mut chunk_buf,
         &mut scratch,
         || 1_000,
@@ -778,6 +789,7 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
         &mut config_writer,
         &mut ota_rx,
         &mut cadence,
+        &mut tracker,
         &mut chunk_buf,
         &mut scratch,
         || 1_010,
@@ -798,6 +810,7 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
         &mut config_writer,
         &mut ota_rx,
         &mut cadence,
+        &mut tracker,
         &mut chunk_buf,
         &mut scratch,
         || 1_020,

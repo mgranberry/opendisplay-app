@@ -172,6 +172,87 @@ pub fn encode_config_chunk(
     )
 }
 
+/// Transport over which a display image transfer arrived.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransferTransport {
+    #[default]
+    Ble,
+    Tcp,
+    Udp,
+}
+
+impl TransferTransport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ble => "ble",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+/// Zero-allocation, RAM-only per-upload timing accumulators shared across BLE,
+/// Thread/Wi-Fi TCP, and UDP transports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferTimings {
+    pub transport: TransferTransport,
+    pub frames_rx: u32,
+    pub bytes_rx: u32,
+    pub sacks_tx: u32,
+    pub ooo_frames: u32,
+    pub dup_frames: u32,
+    pub begin_frame_us: u64,
+    pub ble_dispatch_us: u64,
+    pub spi_write_us: u64,
+    pub inflate_us: u64,
+    pub proto_us: u64,
+    pub inflate_and_proto_us: u64,
+    pub pkt_to_spi_min_us: u32,
+    pub pkt_to_spi_max_us: u32,
+    pub pkt_to_spi_sum_us: u64,
+    pub pkt_to_spi_count: u32,
+    pub refresh_us: u64,
+    pub transfer_us: u64,
+    pub total_us: u64,
+    pub idle_wait_us: u64,
+    pub start_conn_interval_us: u32,
+    pub conn_interval_us: u32,
+    pub rssi_dbm: i8,
+    pub tx_phy: u8,
+    pub rx_phy: u8,
+    pub completed: bool,
+}
+
+impl TransferTimings {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn avg_pkt_to_spi_us(&self) -> u32 {
+        if self.pkt_to_spi_count == 0 {
+            0
+        } else {
+            (self.pkt_to_spi_sum_us / u64::from(self.pkt_to_spi_count)) as u32
+        }
+    }
+
+    pub fn record_pkt_to_spi(&mut self, us: u64) {
+        let us32 = us.min(u64::from(u32::MAX)) as u32;
+        if self.pkt_to_spi_count == 0 || us32 < self.pkt_to_spi_min_us {
+            self.pkt_to_spi_min_us = us32;
+        }
+        if us32 > self.pkt_to_spi_max_us {
+            self.pkt_to_spi_max_us = us32;
+        }
+        self.pkt_to_spi_sum_us = self.pkt_to_spi_sum_us.saturating_add(u64::from(us32));
+        self.pkt_to_spi_count = self.pkt_to_spi_count.saturating_add(1);
+    }
+
+    pub const fn has_activity(&self) -> bool {
+        self.frames_rx > 0 || self.begin_frame_us > 0
+    }
+}
+
 /// Result of committing a new Flex configuration blob to persistent storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlCommitError {
@@ -198,6 +279,7 @@ pub trait DeviceControl {
     fn power_off(&mut self) -> bool {
         false
     }
+    fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
     fn reboot(&mut self) -> !;
 }
 

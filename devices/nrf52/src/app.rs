@@ -143,6 +143,59 @@ impl<'d> NrfConfigPersistence<'d> {
     }
 }
 
+fn log_transfer_timings(t: &TransferTimings) {
+    let tx = t.transport.as_str();
+    let rate_bps = if t.transfer_us > 0 {
+        (u64::from(t.bytes_rx).saturating_mul(1_000_000)) / t.transfer_us
+    } else {
+        0
+    };
+    defmt::info!(
+        "xfer tx={} ok={} ci={}->{}us phy={}M/{}M frames={} rx={} rate={}B/s sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
+        tx,
+        t.completed,
+        t.start_conn_interval_us,
+        t.conn_interval_us,
+        t.tx_phy,
+        t.rx_phy,
+        t.frames_rx,
+        t.bytes_rx,
+        rate_bps,
+        t.sacks_tx,
+        t.ooo_frames,
+        t.dup_frames,
+        t.begin_frame_us,
+        t.inflate_us,
+        t.proto_us,
+        t.spi_write_us,
+        t.transfer_us,
+        t.refresh_us,
+        t.total_us,
+    );
+    crate::usb_println!(
+        "xfer tx={} ok={} ci={}->{}us phy={}M/{}M frames={} rx={} rate={}B/s sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
+        tx,
+        t.completed,
+        t.start_conn_interval_us,
+        t.conn_interval_us,
+        t.tx_phy,
+        t.rx_phy,
+        t.frames_rx,
+        t.bytes_rx,
+        rate_bps,
+        t.sacks_tx,
+        t.ooo_frames,
+        t.dup_frames,
+        t.begin_frame_us,
+        t.inflate_us,
+        t.proto_us,
+        t.spi_write_us,
+        t.transfer_us,
+        t.refresh_us,
+        t.total_us,
+    );
+}
+
 impl ConfigPersistence for NrfConfigPersistence<'_> {
     fn current_config(&self) -> &[u8] {
         self.active_config
@@ -246,46 +299,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        defmt::info!(
-            "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
-            t.completed,
-            t.start_conn_interval_us,
-            t.conn_interval_us,
-            t.tx_phy,
-            t.rx_phy,
-            t.frames_rx,
-            t.bytes_rx,
-            t.sacks_tx,
-            t.ooo_frames,
-            t.dup_frames,
-            t.begin_frame_us,
-            t.inflate_us,
-            t.proto_us,
-            t.spi_write_us,
-            t.transfer_us,
-            t.refresh_us,
-            t.total_us,
-        );
-        crate::usb_println!(
-            "xfer ok={} ci={}->{}us phy={}M/{}M frames={} rx={} sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
-            t.completed,
-            t.start_conn_interval_us,
-            t.conn_interval_us,
-            t.tx_phy,
-            t.rx_phy,
-            t.frames_rx,
-            t.bytes_rx,
-            t.sacks_tx,
-            t.ooo_frames,
-            t.dup_frames,
-            t.begin_frame_us,
-            t.inflate_us,
-            t.proto_us,
-            t.spi_write_us,
-            t.transfer_us,
-            t.refresh_us,
-            t.total_us,
-        );
+        log_transfer_timings(t);
     }
 
     fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
@@ -507,9 +521,7 @@ impl ConfigPersistence for SharedBlePersistence<'_, '_> {
     }
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        if let Ok(mut g) = self.mutex.try_lock() {
-            g.on_transfer_timings(t);
-        }
+        log_transfer_timings(t);
     }
 }
 
@@ -578,6 +590,10 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
         true
     }
 
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        log_transfer_timings(t);
+    }
+
     fn reboot(&mut self) -> ! {
         od_nrf::power::reboot();
     }
@@ -640,6 +656,10 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
         TELEMETRY.request_power_off();
         crate::POWER_OFF_WAKE.signal(());
         true
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        log_transfer_timings(t);
     }
 
     fn reboot(&mut self) -> ! {

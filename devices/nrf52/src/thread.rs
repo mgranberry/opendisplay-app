@@ -14,7 +14,7 @@ use embassy_net::{
 };
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Duration, Instant, Timer};
-use od_device::control::DeviceControl;
+use od_device::control::{DeviceControl, TransferTransport};
 use od_device::ota::{OtaReceiver, OtaSink};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, PipeLimits, SharedDevice};
@@ -22,7 +22,8 @@ use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
 use od_device_net::discovery::{FormattedTxt, SrpTxtMetadata};
 use od_device_net::framing::StreamFrameError;
 use od_device_net::session::{
-    dispatch_frame, serve_tcp_connection, FrameOutcome, PeerDecision, PeerOwnership,
+    dispatch_frame, serve_tcp_connection, FrameOutcome, NetTransferTracker, PeerDecision,
+    PeerOwnership,
 };
 use od_device_net::thread_config::ThreadDatasetTlv;
 use od_proto::config::{decode_config, FlexFraming, TlvView};
@@ -677,6 +678,7 @@ pub async fn run_thread_server<
         static UDP_CFG_WRITER: StaticCell<ConfigWriteReassembler> = StaticCell::new();
         let udp_cfg_writer = UDP_CFG_WRITER.init_with(ConfigWriteReassembler::new);
         let mut udp_ota_rx = OtaReceiver::default();
+        let mut udp_tracker = NetTransferTracker::new(TransferTransport::Udp);
 
         loop {
             let mut tcp_sock = TcpSocket::new(stack, &mut bufs.tcp_rx, &mut bufs.tcp_tx);
@@ -743,6 +745,7 @@ pub async fn run_thread_server<
                                 sink.abort().await;
                             }
                         }
+                        udp_tracker.on_abort(now, control);
                         udp_deadline = None;
                         let _ = ot.set_link_mode(false, false, false);
                         let _ = ot.set_poll_period(u32::from(idle_ms));
@@ -795,6 +798,7 @@ pub async fn run_thread_server<
                                 sink.abort().await;
                             }
                         }
+                        udp_tracker.on_abort(now, control);
                         udp_deadline = None;
                         let _ = ot.set_link_mode(false, false, false);
                         let _ = ot.set_poll_period(u32::from(idle_ms));
@@ -837,6 +841,7 @@ pub async fn run_thread_server<
                         udp_cfg_writer,
                         &mut udp_ota_rx,
                         &mut cadence,
+                        &mut udp_tracker,
                         &mut bufs.chunk_buf,
                         &mut bufs.config_scratch,
                         || Instant::now().as_millis(),
@@ -879,6 +884,7 @@ pub async fn run_thread_server<
                                     sink.abort().await;
                                 }
                             }
+                            udp_tracker.on_abort(now, control);
                             udp_owner.release(peer);
                             udp_deadline = None;
                             let _ = ot.set_link_mode(false, false, false);
@@ -903,6 +909,7 @@ pub async fn run_thread_server<
                             sink.abort().await;
                         }
                     }
+                    udp_tracker.on_abort(Instant::now().as_millis(), control);
                     udp_owner = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
                     udp_deadline = None;
                     let _ = ot.set_link_mode(false, false, false);
