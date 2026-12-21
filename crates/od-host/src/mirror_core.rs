@@ -1403,7 +1403,13 @@ impl MirrorState {
             }
             self.imported_package_events
                 .insert(entry.package_name.clone(), entry.event_number);
-            self.record_package_event(&entry.package_name);
+            if entry.change_kind == "appeared" {
+                if let Some(target_mac) = entry.package_name.strip_prefix("target:") {
+                    self.record_target_appeared(target_mac);
+                }
+            } else {
+                self.record_package_event(&entry.package_name);
+            }
             accepted = accepted.saturating_add(1);
         }
 
@@ -1439,6 +1445,63 @@ impl MirrorState {
         }
 
         accepted
+    }
+
+    /// Clears failure backoff and retry floor for any enabled, policy-allowed
+    /// rule targeting `target_mac` (matching raw MAC or `ble:<MAC>`, case-insensitive)
+    /// and marks the target pending for an immediate catch-up flush (`OD-142`).
+    pub fn record_target_appeared(&mut self, target_mac: &str) -> bool {
+        let needle = target_mac
+            .trim()
+            .strip_prefix("ble:")
+            .or_else(|| target_mac.trim().strip_prefix("BLE:"))
+            .unwrap_or(target_mac.trim())
+            .to_ascii_uppercase();
+        if needle.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let allowed_rule_ids: Vec<String> = self
+            .rules
+            .iter()
+            .filter(|(_, rule)| {
+                rule.enabled
+                    && !rule.target_device_keys.is_empty()
+                    && self.rule_allowed_by_policy(rule)
+                    && (rule.kind != MirrorRuleKind::Layout
+                        || self.boards.contains_key(&rule.source_id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in allowed_rule_ids {
+            if let Some(rule) = self.rules.get_mut(&id) {
+                let matching: Vec<String> = rule
+                    .target_device_keys
+                    .iter()
+                    .filter(|k| {
+                        let norm = k
+                            .trim()
+                            .strip_prefix("ble:")
+                            .or_else(|| k.trim().strip_prefix("BLE:"))
+                            .unwrap_or(k.trim())
+                            .to_ascii_uppercase();
+                        norm == needle
+                    })
+                    .cloned()
+                    .collect();
+                for target in matching {
+                    rule.failure_count_by_target.remove(&target);
+                    rule.last_failed_by_target_ms.remove(&target);
+                    rule.retry_after_by_target_ms.remove(&target);
+                    rule.pending_targets.insert(target);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.bump_state_generation();
+        }
+        changed
     }
 
     pub fn mark_pending(&mut self, id: &str, targets: &[String]) {
@@ -2751,5 +2814,70 @@ mod tests {
             loaded.project_wake_plan(1).next_global_wake_at_ms,
             Some(5001)
         );
+    }
+
+    #[test]
+    fn od142_target_appeared_in_demand_inbox_clears_backoff_and_admits_immediately() {
+        let mut st = MirrorState::default();
+        st.upsert_rule(sample_rule(
+            "notif:dexcom",
+            "com.dexcom.g7",
+            &["ble:AA:BB:CC:DD:EE:01"],
+            60,
+        ))
+        .unwrap();
+        st.record_package_event("com.dexcom.g7");
+
+        // Initial attempt at t=10_000 fails (tag out of range -> 2-minute backoff until t=130_000).
+        let claim1 = st
+            .claim_attempt(
+                "notif:dexcom",
+                "ble:AA:BB:CC:DD:EE:01",
+                10_000,
+                DEFAULT_CLAIM_TTL_MS,
+                false,
+                None,
+            )
+            .expect("initial claim");
+        st.complete_claim_failed(claim1.attempt_id, 10_000).unwrap();
+
+        // At t=30_000, still in backoff -> claim_attempt must defer.
+        assert!(matches!(
+            st.claim_attempt(
+                "notif:dexcom",
+                "ble:AA:BB:CC:DD:EE:01",
+                30_000,
+                DEFAULT_CLAIM_TTL_MS,
+                false,
+                None,
+            ),
+            Err(MirrorError::Deferred { .. })
+        ));
+
+        // Tag walks back into range at t=30_000 -> CDM onDeviceAppeared imports target:MAC.
+        let accepted = st.import_demand_inbox(
+            "epoch-cdm",
+            false,
+            0,
+            &[DemandInboxEntry {
+                package_name: "target:aa:bb:cc:dd:ee:01".to_owned(),
+                change_kind: "appeared".to_owned(),
+                event_number: 1,
+            }],
+        );
+        assert_eq!(accepted, 1);
+
+        // Backoff is cleared -> claim_attempt succeeds immediately at t=30_000!
+        let claim2 = st
+            .claim_attempt(
+                "notif:dexcom",
+                "ble:AA:BB:CC:DD:EE:01",
+                30_000,
+                DEFAULT_CLAIM_TTL_MS,
+                false,
+                None,
+            )
+            .expect("immediate catch-up claim after onDeviceAppeared");
+        assert_eq!(claim2.target_key, "ble:AA:BB:CC:DD:EE:01");
     }
 }

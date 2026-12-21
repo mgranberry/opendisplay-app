@@ -101,4 +101,30 @@ class CompanionStandbyPolicyTest {
             plan.enabledTargetKeys,
         )
     }
+
+    @Test
+    fun demandInbox_targetAppeared_schedulesImmediateCatchUpEvenWithoutNotifications() {
+        val tmp = java.io.File.createTempFile("od142_inbox_", ".json")
+        tmp.delete()
+        try {
+            val snap = MirrorDemandInbox.recordTargetAppearedToFile(
+                tmp,
+                "aa:bb:cc:dd:ee:01",
+                nowMs = 5_000L,
+            )
+            val plan = MirrorWakePlan(
+                schemaVersion = 1,
+                stateGeneration = 1,
+                hasEnabledRules = true,
+                notificationsEnabled = false,
+                widgetsEnabled = true,
+                nextGlobalWakeAtMs = null,
+                packageEligibilityAtMs = emptyMap(),
+                enabledTargetKeys = listOf("ble:AA:BB:CC:DD:EE:01"),
+            )
+            assertEquals(0L, MirrorDemandInbox.earliestDirtyDelayMs(snap, plan, 5_000L))
+        } finally {
+            tmp.delete()
+        }
+    }
 }

@@ -49,9 +49,9 @@ class OpenDisplayCompanionService : CompanionDeviceService() {
         if (!MirrorJobScheduler.hasEnabledRules(appCtx)) {
             return
         }
-        // Record durable rescan demand so queued/stale mirror updates for the
-        // returning tag flush immediately without waiting for periodic backoff.
-        MirrorDemandInbox.recordRescan(appCtx)
+        // Record durable target-appeared demand (`OD-142` + `OD-146`) so Rust
+        // clears any out-of-range failure backoff for this MAC and flushes immediately.
+        MirrorDemandInbox.recordTargetAppeared(appCtx, mac)
         if (!MirrorBackgroundService.triggerImmediate(appCtx)) {
             MirrorJobScheduler.scheduleImmediate(appCtx, force = true)
         }

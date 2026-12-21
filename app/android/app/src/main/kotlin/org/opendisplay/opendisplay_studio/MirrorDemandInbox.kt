@@ -117,7 +117,11 @@ object MirrorDemandInbox {
         } else {
             nextEntries[packageName] = InboxEntry(
                 packageName = packageName,
-                changeKind = if (changeKind == CHANGE_REMOVED) CHANGE_REMOVED else CHANGE_UPDATED,
+                changeKind = when (changeKind) {
+                    CHANGE_REMOVED -> CHANGE_REMOVED
+                    "appeared" -> "appeared"
+                    else -> CHANGE_UPDATED
+                },
                 eventNumber = eventNo,
                 captureVersion = captureVersion,
                 observedAtMs = nowMs,
@@ -143,6 +147,26 @@ object MirrorDemandInbox {
         context: Context,
         nowMs: Long = System.currentTimeMillis(),
     ): InboxSnapshot = recordRescanToFile(inboxFile(context), nowMs)
+
+    /**
+     * Durably records that a CDM-associated BLE tag returned to range (`OD-142`)
+     * so Rust's `ImportDemandInbox` clears failure backoff for that target and
+     * marks it pending for an immediate catch-up flush.
+     */
+    fun recordTargetAppeared(
+        context: Context,
+        macAddress: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): InboxSnapshot = recordTargetAppearedToFile(inboxFile(context), macAddress, nowMs)
+
+    fun recordTargetAppearedToFile(
+        file: File,
+        macAddress: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): InboxSnapshot {
+        val norm = CompanionStandbyPolicy.normalizeMac(macAddress) ?: return readSnapshotFromFile(file)
+        return recordPackageChangeToFile(file, "target:$norm", "appeared", 0L, nowMs)
+    }
 
     fun recordRescanToFile(
         file: File,
@@ -230,7 +254,23 @@ object MirrorDemandInbox {
         plan: MirrorWakePlan,
         nowMs: Long = System.currentTimeMillis(),
     ): Long? {
-        if (!plan.hasEnabledRules || !plan.notificationsEnabled) return null
+        if (!plan.hasEnabledRules) return null
+        // CDM target-appeared events (`OD-142`) are immediately due for any
+        // enabled rule targeting that MAC, even when notifications are disabled.
+        if (plan.enabledTargetKeys.isNotEmpty()) {
+            val enabledMacs = plan.enabledTargetKeys
+                .mapNotNull { CompanionStandbyPolicy.normalizeMac(it) }
+                .toSet()
+            for ((key, entry) in snapshot.entries) {
+                if (entry.changeKind == "appeared" && key.startsWith("target:")) {
+                    val mac = CompanionStandbyPolicy.normalizeMac(key.removePrefix("target:"))
+                    if (mac != null && enabledMacs.contains(mac)) {
+                        return 0L
+                    }
+                }
+            }
+        }
+        if (!plan.notificationsEnabled) return null
         if (snapshot.rescanRequired) {
             var soonest: Long? = null
             for (eligAt in plan.packageEligibilityAtMs.values) {
