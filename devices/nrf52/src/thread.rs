@@ -78,7 +78,7 @@ const ENET_RX_BUFS: usize = 4;
 const ENET_TX_BUFS: usize = 4;
 const TCP_RX_BUF_LEN: usize = 4096;
 const TCP_TX_BUF_LEN: usize = 1024;
-const UDP_RX_BUF_LEN: usize = 512;
+const UDP_RX_BUF_LEN: usize = 2048;
 const UDP_TX_BUF_LEN: usize = 512;
 const FRAME_RX_BUF_LEN: usize = 1024;
 const CHUNK_BUF_LEN: usize = 256;
@@ -371,8 +371,8 @@ pub async fn run_thread_server<
     let server_fut = async {
         let mut tcp_rx = [0u8; TCP_RX_BUF_LEN];
         let mut tcp_tx = [0u8; TCP_TX_BUF_LEN];
-        let mut udp_rx_meta = [PacketMetadata::EMPTY; 2];
-        let mut udp_tx_meta = [PacketMetadata::EMPTY; 2];
+        let mut udp_rx_meta = [PacketMetadata::EMPTY; 8];
+        let mut udp_tx_meta = [PacketMetadata::EMPTY; 4];
         let mut udp_rx = [0u8; UDP_RX_BUF_LEN];
         let mut udp_tx = [0u8; UDP_TX_BUF_LEN];
         let mut rx_buf = [0u8; FRAME_RX_BUF_LEN];
@@ -472,6 +472,7 @@ pub async fn run_thread_server<
                             Err(_) => continue,
                         },
                     };
+                    let _ = ot.set_link_mode(true, false, false);
                     let _ = ot.set_poll_period(u32::from(active_ms));
                     let step = dispatch_frame(
                         gen_id,
@@ -502,6 +503,7 @@ pub async fn run_thread_server<
                                     let _ = device.disconnect(g);
                                 }
                                 udp_owner.release(peer);
+                                let _ = ot.set_link_mode(false, false, false);
                                 let _ = ot.set_poll_period(u32::from(idle_ms));
                             }
                         }
@@ -513,6 +515,7 @@ pub async fn run_thread_server<
                                 }
                             }
                             udp_owner.release(peer);
+                            let _ = ot.set_link_mode(false, false, false);
                             let _ = ot.set_poll_period(u32::from(idle_ms));
                         }
                         Ok(FrameOutcome::Reboot) => {
