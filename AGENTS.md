@@ -41,6 +41,14 @@
 - **Verify Android cold launch and on-device state**: after editing Android startup, channel, or storage code, always verify a real `am force-stop` + `am start -W` cold launch with empty `adb logcat -b crash -d` and confirm on-device state migration/persistence before committing (since JVM tests do not execute `Activity.onCreate()` or FFI init ordering).
 - **Preserve native owner fencing through deferred FFI teardown**: when a Dart/UI controller delegates process-wide FFI lease cleanup to a background/deferred teardown future, keep its native engine-fencing owner registered until the last deferred lease actually releases so forced engine destruction sweeps any still-recovering lease instead of orphaning it.
 
+## Testing best practices
+
+- **Assert the exact positive outcome, not just "not the old error"**: never write `assert_ne!(reply.first(), Some(&RESP_AUTH_REQUIRED))` or `assert!(res.is_ok())` when a `RESP_NACK`, malformed-frame fallback, or truncated input can accidentally pass it. Build a valid request and assert the exact expected reply bytes/variant **and** the resulting state transition (e.g., `device.is_upload_active() == true`).
+- **Exercise the real production entry point**: unit tests on a standalone state machine (`DeviceAuthSession`, `Sec2ClaimDevice`, etc.) do not prove transport wiring. Pair them with at least one integration test through the real dispatcher (`serve_tcp_connection`, `dispatch_frame`, `UdpSession`, `serve_client`) using realistic config blobs and non-default state.
+- **Test negative paths with genuinely invalid inputs and distinct error variants**: verify `AuthRequired (0xFE)`, `IntegrityFailure (0xFF)`, `Nack`, `Timeout`, and terminal I/O/EOF errors are asserted separately so a wrong error code cannot masquerade as success.
+- **Verify state lifetime and boundary values explicitly**: cover exact-limit, one-byte-over, high-MTU/capacity clamping, partial-read timeouts (without losing frame alignment), throttled/failed-send dirty flags, and ownership cleanup across disconnect, expiry, and reconnect.
+- **Keep new test suites modular**: add focused integration test files instead of appending unrelated scenarios to already large test files.
+
 # Embedded devices
 - Aim to put what you can at the od-device layer instead of an arch-specific or board-specific crate.  We want to reuse what we can.
 - When modifying feature-gated code or shared APIs used by board crates, build all Cargo feature combinations (`--no-default-features`, default, and optional diagnostic features like `--features sleep-trial`) before finishing.
