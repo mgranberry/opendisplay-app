@@ -1,11 +1,16 @@
-//! `od ota`: Unified Compressed BLE OTA uploader (`0x00A0`–`0x00A3`) over the
-//! OpenDisplay `0x2446` GATT characteristic.
+//! `od ota`: Unified Compressed OTA uploader (`0x00A0`–`0x00A3`) over BLE GATT
+//! (`0x2446`) or framed LAN/Thread/Wi-Fi TCP (`u16` LE length-prefixed).
 
+use std::io::{Read, Write};
+use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use od_host::lan::{encode_lan_frame, LAN_HEADER_LEN, LAN_MAX_PAYLOAD};
 use od_host::zlib::ZlibRsEncoder;
 use od_ota::sha256::Sha256;
 use od_ota::wire::{
-    encode_abort, encode_data, encode_finish, encode_start, OtaStartRequest, OtaTarget,
-    OTA_FLAG_ZLIB,
+    decode_reply, encode_abort, encode_data, encode_finish, encode_start, is_ota_reply_frame,
+    OtaReply, OtaStartRequest, OtaTarget, OTA_FLAG_ZLIB,
 };
 use od_proto::compress::{EncodeStatus, ZlibEncoder};
 
@@ -14,20 +19,27 @@ use super::{EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
 #[cfg(feature = "ble-btleplug")]
 const DEFAULT_OTA_TIMEOUT_MS: u64 = 60_000;
 #[cfg(feature = "ble-btleplug")]
-const OTA_ACK_TIMEOUT_MS: u64 = 3_000;
-#[cfg(feature = "ble-btleplug")]
+const BLE_ACK_TIMEOUT_MS: u64 = 3_000;
+const TCP_ACK_TIMEOUT_MS: u64 = 10_000;
 const OTA_MAX_RETRIES: u32 = 8;
 
 pub(super) fn usage() -> &'static str {
-    "  od ota --device <MAC> --target nrf52840|esp32c3 <IMAGE.bin> [--no-compress] [--adapter <ID>] [--timeout-ms <N>]"
+    "  od ota --device <MAC|HOST[:PORT]> --target nrf52840|esp32c3 <IMAGE.bin> [--transport ble|tcp] [--no-compress] [--adapter <ID>] [--timeout-ms <N>]"
 }
 
-#[cfg_attr(not(feature = "ble-btleplug"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtaTransportKind {
+    Ble,
+    Tcp,
+}
+
 struct OtaArgs {
     device: String,
+    transport: OtaTransportKind,
     target: OtaTarget,
     image_path: String,
     compress: bool,
+    #[cfg_attr(not(feature = "ble-btleplug"), allow(dead_code))]
     adapter: Option<String>,
     timeout_ms: u64,
 }
@@ -45,8 +57,17 @@ fn parse_target(val: &str) -> Result<OtaTarget, String> {
     }
 }
 
+fn parse_transport(val: &str) -> Result<OtaTransportKind, String> {
+    match val {
+        "ble" => Ok(OtaTransportKind::Ble),
+        "tcp" => Ok(OtaTransportKind::Tcp),
+        other => Err(format!("unknown --transport '{other}' (expected ble, tcp)")),
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
     let mut device = String::new();
+    let mut transport = OtaTransportKind::Ble;
     let mut target: Option<OtaTarget> = None;
     let mut image_path = String::new();
     let mut compress = true;
@@ -63,6 +84,7 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
         };
         match flag {
             "--device" => device = next_val()?,
+            "--transport" => transport = parse_transport(&next_val()?)?,
             "--target" => target = Some(parse_target(&next_val()?)?),
             "--adapter" => adapter = Some(next_val()?),
             "--timeout-ms" => {
@@ -85,7 +107,7 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
         i += 1;
     }
     if device.is_empty() {
-        return Err("--device <MAC> is required".into());
+        return Err("--device <MAC|HOST[:PORT]> is required".into());
     }
     let target = target.ok_or("--target nrf52840|esp32c3 is required")?;
     if image_path.is_empty() {
@@ -93,6 +115,7 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
     }
     Ok(OtaArgs {
         device,
+        transport,
         target,
         image_path,
         compress,
@@ -120,6 +143,145 @@ fn compress_512b_zlib(raw: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Transport-neutral frame link for Unified Compressed OTA (`BLE` or `TCP`).
+#[allow(async_fn_in_trait)]
+trait OtaLink {
+    fn ack_timeout_ms(&self) -> u64;
+    async fn write_frame(&mut self, frame: &[u8], reliable: bool) -> Result<(), String>;
+    async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, String>;
+    async fn close(&mut self);
+}
+
+/// Single-source-of-truth OTA uploader state machine shared across BLE and TCP.
+async fn run_ota_session<L: OtaLink>(
+    link: &mut L,
+    req: &OtaStartRequest,
+    payload: &[u8],
+) -> Result<(), String> {
+    // 1. Send CMD_OTA_START
+    let mut frame = [0u8; 256];
+    let n = encode_start(req, &mut frame).map_err(|e| format!("encode start: {e:?}"))?;
+    link.write_frame(&frame[..n], true).await?;
+
+    let ready = match link.read_reply(10_000).await? {
+        OtaReply::Ready(r) => r,
+        OtaReply::Error { op_lo, code } => {
+            link.close().await;
+            return Err(format!(
+                "device rejected OTA_START (op={op_lo:#04x}): {code:?}"
+            ));
+        }
+        other => {
+            link.close().await;
+            return Err(format!("unexpected OTA_START reply: {other:?}"));
+        }
+    };
+
+    let chunk_len = usize::from(ready.max_frame).clamp(20, 240);
+    let ack_every = usize::from(ready.max_ack_every).max(1);
+    let ack_timeout_ms = link.ack_timeout_ms();
+    let chunks: Vec<&[u8]> = payload.chunks(chunk_len).collect();
+    eprintln!(
+        "OTA ready: slot={} B, window={}, ack_every={}, max_frame={} B ({} frames)",
+        ready.slot_size,
+        ready.max_window,
+        ack_every,
+        chunk_len,
+        chunks.len()
+    );
+
+    // 2. Stream CMD_OTA_DATA with SACK recovery
+    let t0 = Instant::now();
+    let mut base = 0usize;
+    let mut retries = 0u32;
+    while base < chunks.len() {
+        let batch_end = (base + ack_every).min(chunks.len());
+        for (idx, data) in chunks[base..batch_end].iter().enumerate() {
+            let seq = ((base + idx) & 0xFF) as u8;
+            let n =
+                encode_data(seq, data, &mut frame).map_err(|e| format!("encode data: {e:?}"))?;
+            link.write_frame(&frame[..n], false).await?;
+        }
+
+        // On the final partial batch (< ack_every frames), proceed directly to
+        // CMD_OTA_FINISH; otherwise wait for the SACK.
+        if batch_end - base < ack_every && batch_end == chunks.len() {
+            break;
+        }
+
+        match link.read_reply(ack_timeout_ms).await {
+            Ok(OtaReply::DataAck(ack)) => {
+                let expected_last = ((batch_end - 1) & 0xFF) as u8;
+                if ack.highest_seq == expected_last {
+                    base = batch_end;
+                    retries = 0;
+                    let sent_bytes = (base * chunk_len).min(payload.len());
+                    let elapsed = t0.elapsed().as_secs_f64().max(0.001);
+                    eprint!(
+                        "\rOTA {}/{} B ({:.1}%) — {:.1} KB/s   ",
+                        sent_bytes,
+                        payload.len(),
+                        (sent_bytes as f64 * 100.0) / (payload.len() as f64),
+                        (sent_bytes as f64 / 1024.0) / elapsed
+                    );
+                } else {
+                    // Rewind base to highest_seq + 1 within the current window.
+                    let next_seq = ack.highest_seq.wrapping_add(1);
+                    let delta = next_seq.wrapping_sub((base & 0xFF) as u8) as usize;
+                    base = (base + delta).min(batch_end);
+                    retries += 1;
+                }
+            }
+            Ok(OtaReply::Error { op_lo, code }) => {
+                link.close().await;
+                return Err(format!(
+                    "device error during OTA_DATA (op={op_lo:#04x}): {code:?}"
+                ));
+            }
+            Ok(other) => {
+                link.close().await;
+                return Err(format!("unexpected OTA_DATA reply: {other:?}"));
+            }
+            Err(_) => {
+                retries += 1;
+                if retries > OTA_MAX_RETRIES {
+                    link.close().await;
+                    return Err("OTA_DATA timed out after max retries".into());
+                }
+            }
+        }
+    }
+    eprintln!();
+
+    // 3. Send CMD_OTA_FINISH
+    let n = encode_finish(&mut frame).map_err(|e| format!("encode finish: {e:?}"))?;
+    link.write_frame(&frame[..n], true).await?;
+
+    match link.read_reply(15_000).await? {
+        OtaReply::FinishOk => {
+            let elapsed = t0.elapsed().as_secs_f64().max(0.001);
+            eprintln!(
+                "OTA complete in {:.2}s ({:.1} KB/s wire, {:.1} KB/s raw); device rebooting!",
+                elapsed,
+                (payload.len() as f64 / 1024.0) / elapsed,
+                (req.total_len as f64 / 1024.0) / elapsed,
+            );
+            link.close().await;
+            Ok(())
+        }
+        OtaReply::Error { op_lo, code } => {
+            link.close().await;
+            Err(format!(
+                "device rejected OTA_FINISH (op={op_lo:#04x}): {code:?}"
+            ))
+        }
+        other => {
+            link.close().await;
+            Err(format!("unexpected OTA_FINISH reply: {other:?}"))
+        }
+    }
 }
 
 pub(super) fn run(args: &[String]) -> u8 {
@@ -179,14 +341,120 @@ pub(super) fn run(args: &[String]) -> u8 {
         flags,
         target: parsed.target,
     };
-    let _ = (encode_start, encode_data, encode_finish, encode_abort);
-    match run_ble_ota(&parsed, &req, &payload) {
+    let _ = encode_abort;
+    let res = match parsed.transport {
+        OtaTransportKind::Ble => run_ble_ota(&parsed, &req, &payload),
+        OtaTransportKind::Tcp => run_tcp_ota(&parsed, &req, &payload),
+    };
+    match res {
         Ok(()) => EXIT_OK,
         Err(e) => {
             eprintln!("error: {e}");
             EXIT_RUNTIME
         }
     }
+}
+
+fn parse_ota_tcp_endpoint(spec: &str) -> Result<(String, u16), String> {
+    if spec.is_empty() {
+        return Err("empty TCP endpoint".into());
+    }
+    // Bare IPv6 address (e.g. `fd05:e38:...`) -> default port 2446.
+    if spec.parse::<IpAddr>().is_ok() {
+        return Ok((spec.to_string(), 2446));
+    }
+    let (host, port) = super::parse_tcp_endpoint(spec)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host)
+        .to_string();
+    Ok((host, port))
+}
+
+struct TcpOtaLink {
+    stream: TcpStream,
+}
+
+impl OtaLink for TcpOtaLink {
+    fn ack_timeout_ms(&self) -> u64 {
+        TCP_ACK_TIMEOUT_MS
+    }
+
+    async fn write_frame(&mut self, frame: &[u8], _reliable: bool) -> Result<(), String> {
+        let encoded = encode_lan_frame(frame).map_err(|e| format!("LAN frame encode: {e}"))?;
+        self.stream
+            .write_all(&encoded)
+            .map_err(|e| format!("TCP write: {e}"))
+    }
+
+    async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, String> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| "OTA reply timed out".to_string())?;
+            self.stream
+                .set_read_timeout(Some(rem.max(Duration::from_millis(1))))
+                .map_err(|e| format!("TCP set_read_timeout: {e}"))?;
+            let mut hdr = [0u8; LAN_HEADER_LEN];
+            self.stream
+                .read_exact(&mut hdr)
+                .map_err(|e| format!("TCP read header: {e}"))?;
+            let len = usize::from(u16::from_le_bytes(hdr));
+            if len == 0 || len > LAN_MAX_PAYLOAD {
+                return Err(format!("invalid LAN reply length {len}"));
+            }
+            let mut raw = vec![0u8; len];
+            self.stream
+                .read_exact(&mut raw)
+                .map_err(|e| format!("TCP read payload: {e}"))?;
+            if is_ota_reply_frame(&raw) {
+                return decode_reply(&raw)
+                    .map_err(|e| format!("invalid OTA reply {raw:02x?}: {e:?}"));
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+fn run_tcp_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<(), String> {
+    let (host, port) = parse_ota_tcp_endpoint(&args.device)?;
+    let addrs: Vec<_> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for {host}:{port}"));
+    }
+    let connect_timeout = Duration::from_millis(args.timeout_ms.min(15_000));
+    eprintln!("connecting to {host}:{port} over TCP...");
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, connect_timeout) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let stream = connected.ok_or_else(|| {
+        format!(
+            "TCP connect to {host}:{port} failed: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".into())
+        )
+    })?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(args.timeout_ms)));
+    let mut link = TcpOtaLink { stream };
+    super::block_on_single(run_ota_session(&mut link, req, payload))
 }
 
 #[cfg(not(feature = "ble-btleplug"))]
@@ -196,11 +464,47 @@ fn run_ble_ota(_args: &OtaArgs, _req: &OtaStartRequest, _payload: &[u8]) -> Resu
 
 #[cfg(feature = "ble-btleplug")]
 fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<(), String> {
-    use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
-    use btleplug::platform::Manager;
+    use btleplug::api::{
+        Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    };
+    use btleplug::platform::{Manager, Peripheral};
     use od_host::ble::{OPENDISPLAY_CHAR_UUID_16, OPENDISPLAY_SERVICE_UUID_16};
-    use od_ota::wire::{decode_reply, is_ota_reply_frame, OtaReply};
-    use std::time::{Duration, Instant};
+
+    struct BleOtaLink {
+        peripheral: Peripheral,
+        ch: Characteristic,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    impl OtaLink for BleOtaLink {
+        fn ack_timeout_ms(&self) -> u64 {
+            BLE_ACK_TIMEOUT_MS
+        }
+
+        async fn write_frame(&mut self, frame: &[u8], reliable: bool) -> Result<(), String> {
+            let kind = if reliable {
+                WriteType::WithResponse
+            } else {
+                WriteType::WithoutResponse
+            };
+            self.peripheral
+                .write(&self.ch, frame, kind)
+                .await
+                .map_err(|e| format!("BLE write: {e}"))
+        }
+
+        async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, String> {
+            let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), self.rx.recv())
+                .await
+                .map_err(|_| "OTA reply timed out".to_string())?
+                .ok_or_else(|| "BLE notification stream closed".to_string())?;
+            decode_reply(&raw).map_err(|e| format!("invalid OTA reply {raw:02x?}: {e:?}"))
+        }
+
+        async fn close(&mut self) {
+            let _ = self.peripheral.disconnect().await;
+        }
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -299,7 +603,7 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
             .notifications()
             .await
             .map_err(|e| format!("notifications: {e}"))?;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             while let Some(n) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                 if is_ota_reply_frame(&n.value) && tx.send(n.value).is_err() {
@@ -308,146 +612,7 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
             }
         });
 
-        async fn wait_reply(
-            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-            timeout_ms: u64,
-        ) -> Result<OtaReply, String> {
-            let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), rx.recv())
-                .await
-                .map_err(|_| "OTA reply timed out".to_string())?
-                .ok_or_else(|| "BLE notification stream closed".to_string())?;
-            decode_reply(&raw).map_err(|e| format!("invalid OTA reply {raw:02x?}: {e:?}"))
-        }
-
-        // 1. Send CMD_OTA_START
-        let mut frame = [0u8; 256];
-        let n = encode_start(req, &mut frame).map_err(|e| format!("encode start: {e:?}"))?;
-        peripheral
-            .write(&ch, &frame[..n], WriteType::WithResponse)
-            .await
-            .map_err(|e| format!("write OTA_START: {e}"))?;
-
-        let ready = match wait_reply(&mut rx, 10_000).await? {
-            OtaReply::Ready(r) => r,
-            OtaReply::Error { op_lo, code } => {
-                let _ = peripheral.disconnect().await;
-                return Err(format!(
-                    "device rejected OTA_START (op={op_lo:#04x}): {code:?}"
-                ));
-            }
-            other => {
-                let _ = peripheral.disconnect().await;
-                return Err(format!("unexpected OTA_START reply: {other:?}"));
-            }
-        };
-
-        let chunk_len = usize::from(ready.max_frame).clamp(20, 240);
-        let ack_every = usize::from(ready.max_ack_every).max(1);
-        let chunks: Vec<&[u8]> = payload.chunks(chunk_len).collect();
-        eprintln!(
-            "OTA ready: slot={} B, window={}, ack_every={}, max_frame={} B ({} frames)",
-            ready.slot_size,
-            ready.max_window,
-            ack_every,
-            chunk_len,
-            chunks.len()
-        );
-
-        // 2. Stream CMD_OTA_DATA with SACK recovery
-        let t0 = Instant::now();
-        let mut base = 0usize;
-        let mut retries = 0u32;
-        while base < chunks.len() {
-            let batch_end = (base + ack_every).min(chunks.len());
-            for (idx, data) in chunks[base..batch_end].iter().enumerate() {
-                let seq = ((base + idx) & 0xFF) as u8;
-                let n = encode_data(seq, data, &mut frame)
-                    .map_err(|e| format!("encode data: {e:?}"))?;
-                peripheral
-                    .write(&ch, &frame[..n], WriteType::WithoutResponse)
-                    .await
-                    .map_err(|e| format!("write OTA_DATA seq={seq}: {e}"))?;
-            }
-
-            // On the final partial batch (< ack_every frames), we can proceed directly to
-            // CMD_OTA_FINISH; otherwise wait for the SACK.
-            if batch_end - base < ack_every && batch_end == chunks.len() {
-                break;
-            }
-
-            match wait_reply(&mut rx, OTA_ACK_TIMEOUT_MS).await {
-                Ok(OtaReply::DataAck(ack)) => {
-                    let expected_last = ((batch_end - 1) & 0xFF) as u8;
-                    if ack.highest_seq == expected_last {
-                        base = batch_end;
-                        retries = 0;
-                        let sent_bytes = (base * chunk_len).min(payload.len());
-                        let elapsed = t0.elapsed().as_secs_f64().max(0.001);
-                        eprint!(
-                            "\rOTA {}/{} B ({:.1}%) — {:.1} KB/s   ",
-                            sent_bytes,
-                            payload.len(),
-                            (sent_bytes as f64 * 100.0) / (payload.len() as f64),
-                            (sent_bytes as f64 / 1024.0) / elapsed
-                        );
-                    } else {
-                        // Rewind base to highest_seq + 1 within the current window.
-                        let next_seq = ack.highest_seq.wrapping_add(1);
-                        let delta = next_seq.wrapping_sub((base & 0xFF) as u8) as usize;
-                        base = (base + delta).min(batch_end);
-                        retries += 1;
-                    }
-                }
-                Ok(OtaReply::Error { op_lo, code }) => {
-                    let _ = peripheral.disconnect().await;
-                    return Err(format!(
-                        "device error during OTA_DATA (op={op_lo:#04x}): {code:?}"
-                    ));
-                }
-                Ok(other) => {
-                    let _ = peripheral.disconnect().await;
-                    return Err(format!("unexpected OTA_DATA reply: {other:?}"));
-                }
-                Err(_) => {
-                    retries += 1;
-                    if retries > OTA_MAX_RETRIES {
-                        let _ = peripheral.disconnect().await;
-                        return Err("OTA_DATA timed out after max retries".into());
-                    }
-                }
-            }
-        }
-        eprintln!();
-
-        // 3. Send CMD_OTA_FINISH
-        let n = encode_finish(&mut frame).map_err(|e| format!("encode finish: {e:?}"))?;
-        peripheral
-            .write(&ch, &frame[..n], WriteType::WithResponse)
-            .await
-            .map_err(|e| format!("write OTA_FINISH: {e}"))?;
-
-        match wait_reply(&mut rx, 15_000).await? {
-            OtaReply::FinishOk => {
-                let elapsed = t0.elapsed().as_secs_f64().max(0.001);
-                eprintln!(
-                    "OTA complete in {:.2}s ({:.1} KB/s wire, {:.1} KB/s raw); device rebooting!",
-                    elapsed,
-                    (payload.len() as f64 / 1024.0) / elapsed,
-                    (req.total_len as f64 / 1024.0) / elapsed,
-                );
-                let _ = peripheral.disconnect().await;
-                Ok(())
-            }
-            OtaReply::Error { op_lo, code } => {
-                let _ = peripheral.disconnect().await;
-                Err(format!(
-                    "device rejected OTA_FINISH (op={op_lo:#04x}): {code:?}"
-                ))
-            }
-            other => {
-                let _ = peripheral.disconnect().await;
-                Err(format!("unexpected OTA_FINISH reply: {other:?}"))
-            }
-        }
+        let mut link = BleOtaLink { peripheral, ch, rx };
+        run_ota_session(&mut link, req, payload).await
     })
 }

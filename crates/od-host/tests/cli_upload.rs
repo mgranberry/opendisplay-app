@@ -553,3 +553,168 @@ fn cli_tcp_loopback_info_and_pattern_upload_jsonl() {
     assert_eq!(json_val_field(up_trimmed, "raw_bytes"), Some("24"));
     assert_eq!(srv.delivered_bytes().len(), 24);
 }
+
+#[test]
+fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
+    use od_device::ota::{dispatch_ota_frame, OtaAction, OtaReceiver, OtaSink};
+    use od_device::storage::ConfigWriteReassembler;
+    use od_device::{DisplayConfiguration, SharedDevice};
+    use od_host::lan::encode_lan_frame;
+    use od_ota::wire::{OtaErrorCode, OtaTarget};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    struct MemOtaSink {
+        target: OtaTarget,
+        written: Arc<Mutex<Vec<u8>>>,
+        finished: Arc<Mutex<bool>>,
+    }
+
+    impl OtaSink for MemOtaSink {
+        fn target(&self) -> Option<OtaTarget> {
+            Some(self.target)
+        }
+        fn slot_size(&self) -> u32 {
+            64 * 1024
+        }
+        async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
+            self.written.lock().unwrap().clear();
+            Ok(())
+        }
+        async fn write_chunk(
+            &mut self,
+            offset: u32,
+            data: &[u8],
+            _stage: &mut [u8],
+        ) -> Result<(), OtaErrorCode> {
+            let mut buf = self.written.lock().unwrap();
+            assert_eq!(buf.len(), offset as usize);
+            buf.extend_from_slice(data);
+            Ok(())
+        }
+        async fn finish(&mut self, _stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+            *self.finished.lock().unwrap() = true;
+            Ok(())
+        }
+        async fn abort(&mut self) {}
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback OTA listener");
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let finished = Arc::new(Mutex::new(false));
+    let written_srv = Arc::clone(&written);
+    let finished_srv = Arc::clone(&finished);
+
+    let srv_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept OTA client");
+            let mut device = SharedDevice::<64>::new(DisplayConfiguration {
+                width: 8,
+                height: 8,
+                color_scheme: 0,
+                supports_partial: false,
+            })
+            .unwrap();
+            let mut ota_rx = OtaReceiver::default();
+            let mut ota_sink = MemOtaSink {
+                target: OtaTarget::Nrf52840,
+                written: Arc::clone(&written_srv),
+                finished: Arc::clone(&finished_srv),
+            };
+            let mut cfg_writer = ConfigWriteReassembler::new();
+            let mut scratch = [0u8; 4096];
+            let mut reply = [0u8; 32];
+            loop {
+                let mut hdr = [0u8; 2];
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let len = usize::from(u16::from_le_bytes(hdr));
+                let mut frame = vec![0u8; len];
+                if stream.read_exact(&mut frame).is_err() {
+                    break;
+                }
+                let action = futures::executor::block_on(dispatch_ota_frame(
+                    &frame,
+                    &mut device,
+                    &mut ota_rx,
+                    &mut ota_sink,
+                    &mut cfg_writer,
+                    &mut scratch,
+                    true,
+                    &mut reply,
+                ))
+                .expect("valid OTA frame");
+                match action {
+                    OtaAction::None => {}
+                    OtaAction::Reply(n) => {
+                        let enc = encode_lan_frame(&reply[..n]).unwrap();
+                        let _ = stream.write_all(&enc);
+                    }
+                    OtaAction::RebootAfterReply(n) => {
+                        let enc = encode_lan_frame(&reply[..n]).unwrap();
+                        let _ = stream.write_all(&enc);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Deterministic compressible 6 KiB test image (spans multiple SACK batches).
+    let mut image = Vec::with_capacity(6144);
+    for i in 0..6144u32 {
+        image.push(((i / 16) ^ (i & 0x0f)) as u8);
+    }
+    let tmp_path = std::env::temp_dir().join(format!("od-tcp-ota-{}.bin", std::process::id()));
+    std::fs::write(&tmp_path, &image).expect("write temp OTA image");
+    let od = env!("CARGO_BIN_EXE_od");
+
+    // 1. Target mismatch (esp32c3 against nrf52840 sink) fails cleanly.
+    let bad = Command::new(od)
+        .args([
+            "ota",
+            "--transport",
+            "tcp",
+            "--device",
+            &endpoint,
+            "--target",
+            "esp32c3",
+            tmp_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run od tcp ota mismatch");
+    assert_ne!(bad.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("TargetMismatch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // 2. Matching target succeeds with compressed streaming and exact payload verification.
+    let ok = Command::new(od)
+        .args([
+            "ota",
+            "--transport",
+            "tcp",
+            "--device",
+            &endpoint,
+            "--target",
+            "nrf52840",
+            tmp_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run od tcp ota success");
+    let _ = std::fs::remove_file(&tmp_path);
+    srv_thread.join().unwrap();
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(*finished.lock().unwrap());
+    assert_eq!(&*written.lock().unwrap(), &image);
+}
