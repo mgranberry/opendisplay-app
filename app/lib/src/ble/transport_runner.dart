@@ -1555,12 +1555,12 @@ class TransportRunner {
     }
     if (initialDisconnect != null) {
       try {
-        final confirmed = attempt.disconnectConfirmed;
-        if (confirmed != null) {
-          await Future.any<void>([initialDisconnect, confirmed.future]);
-        } else {
-          await initialDisconnect;
-        }
+        // Arm `teardownWake` before awaiting a potentially hung initial disconnect
+        // so either a late `true` or an explicit `false` immediately wakes recovery
+        // and re-evaluates `needsClose` / `connectSeq` (`B1`).
+        final wake = Completer<void>();
+        attempt.teardownWake = wake;
+        await Future.any<void>([initialDisconnect, wake.future]);
       } catch (_) {}
     }
     // Loop until connect is terminal AND no observed/successful connection lacks closure (`B1`).

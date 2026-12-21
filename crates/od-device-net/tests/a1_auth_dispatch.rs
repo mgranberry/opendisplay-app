@@ -438,3 +438,143 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
         ]
     );
 }
+
+#[test]
+fn tcp_two_stream_eof_cleans_up_first_upload_and_rejects_second_stream() {
+    use od_crypto_rust::handshake::V1AuthClient;
+
+    struct CountingAbortSink {
+        aborts: usize,
+    }
+    impl DisplaySink for CountingAbortSink {
+        type Error = Infallible;
+        async fn begin_frame(
+            &mut self,
+            _display: DisplayConfiguration,
+            _partial_rect: Option<od_device::PartialRect>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn write_chunk(&mut self, _offset: usize, _data: &[u8]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn refresh(&mut self, _mode: od_device::RefreshMode) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn abort(&mut self) {
+            self.aborts += 1;
+        }
+    }
+
+    let key = [0x5Cu8; 16];
+    let mut blob = [0u8; 256];
+    let config = locked_config_blob(&key, 60, &mut blob);
+    let display = test_display();
+    let mut device = SharedDevice::<64>::new(display).unwrap();
+    let mut sink = CountingAbortSink { aborts: 0 };
+    let mut control = LockedControl {
+        display,
+        config,
+        rng_seed: 0x20,
+    };
+    let mut ota_sink = NoopOtaSink;
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut rx_buf = [0u8; 256];
+    let mut chunk_buf = [0u8; 64];
+    let mut scratch = [0u8; 256];
+
+    // Precompute the valid Step 2 message for deterministic RNG seed 0x20..0x30.
+    let mut expected_chal = [0u8; 23];
+    expected_chal[0] = wire::RESP_ACK as u8;
+    expected_chal[1] = wire::CMD_AUTHENTICATE as u8;
+    expected_chal[2] = wire::AUTH_STATUS_CHALLENGE as u8;
+    for (i, b) in expected_chal[3..19].iter_mut().enumerate() {
+        *b = 0x20u8.wrapping_add(i as u8);
+    }
+    expected_chal[19..23].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    let mut cli = V1AuthClient::new(key);
+    let mut req2 = [0u8; 40];
+    let req2_len = cli
+        .handle_challenge_with_nonce::<()>([0x88u8; 16], &expected_chal, &mut req2)
+        .unwrap();
+
+    // Stream 1: Step 1 -> Step 2 -> valid Direct Write Start -> EOF.
+    let direct_start = [0x00, wire::CMD_DIRECT_WRITE_START as u8];
+    let mut s1_rx = Vec::new();
+    for msg in [
+        &[0x00, wire::CMD_AUTHENTICATE as u8][..],
+        &req2[..req2_len],
+        &direct_start[..],
+    ] {
+        let mut f = [0u8; 64];
+        let n = encode_framed(msg, &mut f).unwrap();
+        s1_rx.extend_from_slice(&f[..n]);
+    }
+    let mut s1 = ScriptedTcpStream {
+        rx: s1_rx,
+        rx_pos: 0,
+        tx: Vec::new(),
+    };
+    futures::executor::block_on(serve_tcp_connection(
+        &mut s1,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut scratch,
+        || 2_100,
+    ))
+    .unwrap();
+
+    // Verify exact 3 framed replies: 23B challenge, 19B proof, 2B Direct Write Start ACK.
+    let mut pos = 0usize;
+    let mut replies = Vec::new();
+    while pos < s1.tx.len() {
+        let rlen = usize::from(u16::from_le_bytes([s1.tx[pos], s1.tx[pos + 1]]));
+        replies.push(&s1.tx[pos + LAN_HEADER_LEN..pos + LAN_HEADER_LEN + rlen]);
+        pos += LAN_HEADER_LEN + rlen;
+    }
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0], &expected_chal[..]);
+    assert!(cli.verify_proof::<()>(replies[1]).is_ok());
+    assert_eq!(
+        replies[2],
+        &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+    );
+    // EOF cleanup MUST abort the active upload on stream 1.
+    assert!(!device.is_upload_active());
+    assert_eq!(sink.aborts, 1);
+
+    // Stream 2 (before natural 60s expiry): MUST require fresh auth on the same device.
+    let mut f2 = [0u8; 32];
+    let n2 = encode_framed(&direct_start, &mut f2).unwrap();
+    let mut s2 = ScriptedTcpStream {
+        rx: f2[..n2].to_vec(),
+        rx_pos: 0,
+        tx: Vec::new(),
+    };
+    futures::executor::block_on(serve_tcp_connection(
+        &mut s2,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut scratch,
+        || 2_200,
+    ))
+    .unwrap();
+    let r2_len = usize::from(u16::from_le_bytes([s2.tx[0], s2.tx[1]]));
+    assert_eq!(
+        &s2.tx[LAN_HEADER_LEN..LAN_HEADER_LEN + r2_len],
+        &[
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_DIRECT_WRITE_START as u8
+        ]
+    );
+}
