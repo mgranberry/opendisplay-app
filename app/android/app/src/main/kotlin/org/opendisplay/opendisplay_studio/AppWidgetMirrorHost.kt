@@ -272,10 +272,13 @@ class AppWidgetMirrorHost(context: Context) {
      * clocks/overlays) while preventing white-text-on-transparent home-screen
      * widgets from becoming invisible on a white e-paper canvas.
      *
-     * When a widget has a mostly transparent background (`>= 25%` transparent)
-     * and its visible foreground is overwhelmingly near-white (`avgLuma >= 210`,
-     * `< 8%` dark pixels), invert foreground RGB while keeping alpha intact so
-     * white-on-transparent ink renders as crisp dark ink on paper.
+     * Only inverts foreground RGB when:
+     * - The background is genuinely transparent (`>= 25%` transparent pixels),
+     * - The widget is NOT a white rounded-corner card (`opaque near-white <= 40%`
+     *   of the total canvas — white cards with small dark text would otherwise
+     *   invert to solid black!), and
+     * - The visible foreground is overwhelmingly near-white (`avgLuma >= 220`,
+     *   `< 5%` dark pixels).
      */
     internal fun normalizeLightInkOnTransparent(bitmap: Bitmap) {
         val w = bitmap.width
@@ -287,6 +290,7 @@ class AppWidgetMirrorHost(context: Context) {
 
         var transparentCount = 0
         var visibleCount = 0
+        var opaqueNearWhiteCount = 0
         var darkCount = 0
         var lumaSum = 0L
         for (px in pixels) {
@@ -301,12 +305,14 @@ class AppWidgetMirrorHost(context: Context) {
                 lumaSum += luma
                 visibleCount++
                 if (luma < 128) darkCount++
+                if (a >= 220 && luma >= 235) opaqueNearWhiteCount++
             }
         }
         if (visibleCount == 0) return
         if (transparentCount * 4 < total) return // Opaque/card widget: leave untouched.
+        if (opaqueNearWhiteCount * 10 > total * 4) return // White rounded-corner card: do NOT invert!
         val avgLuma = lumaSum / visibleCount
-        if (avgLuma < 210 || darkCount * 100 >= visibleCount * 8) return
+        if (avgLuma < 220 || darkCount * 100 >= visibleCount * 5) return
 
         for (i in pixels.indices) {
             val px = pixels[i]

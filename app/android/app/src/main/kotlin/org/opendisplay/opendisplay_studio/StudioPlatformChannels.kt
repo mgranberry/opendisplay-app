@@ -457,11 +457,13 @@ class StudioChannelRegistration(
                     try {
                         val list = widgets.listInstalledWidgets()
                         executor.postMain {
-                            result.success(list)
+                            if (isFencedAlive()) result.success(list)
                         }
                     } catch (err: Exception) {
                         executor.postMain {
-                            result.error("list_failed", err.message ?: "Unable to list widgets", null)
+                            if (isFencedAlive()) {
+                                result.error("list_failed", err.message ?: "Unable to list widgets", null)
+                            }
                         }
                     }
                 }
@@ -512,11 +514,11 @@ class StudioChannelRegistration(
                         try {
                             val png = widgets.encodeSnapshotOffMain(rendered)
                             executor.postMain {
-                                result.success(png)
+                                if (isFencedAlive()) result.success(png)
                             }
                         } catch (err: Exception) {
                             executor.postMain {
-                                result.error("snapshot_failed", err.message, null)
+                                if (isFencedAlive()) result.error("snapshot_failed", err.message, null)
                             }
                         }
                     }

@@ -504,22 +504,28 @@ object MirrorJobScheduler {
      * Schedules a near-immediate one-shot background mirror run (debounced to
      * avoid waking the headless Flutter engine on rapid notification bursts).
      */
-    fun scheduleImmediate(context: Context, force: Boolean = false): Boolean {
+    fun scheduleImmediate(context: Context, force: Boolean = false): Boolean = synchronized(scheduleLock) {
         val now = System.currentTimeMillis()
         if (!force && now - lastImmediateScheduleMs < IMMEDIATE_COOLDOWN_MS) {
-            return false
+            return@synchronized false
         }
         lastImmediateScheduleMs = now
 
         val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-            ?: return false
+            ?: return@synchronized false
         val component = ComponentName(context, MirrorJobService::class.java)
         val latency = if (force) 0L else 1_500L
+        val desiredAt = now + latency
+        scheduledOneShotAtMs = desiredAt
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_SCHEDULED_ONE_SHOT_AT_MS, desiredAt)
+            .commit()
         val builder = JobInfo.Builder(JOB_IMMEDIATE_ID, component)
             .setMinimumLatency(latency)
             .setOverrideDeadline(latency + 3_000L)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
-        return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
+        scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
     }
 
     /**
