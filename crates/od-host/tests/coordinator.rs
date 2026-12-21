@@ -6712,15 +6712,15 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
     let mut auth = FakeAuthenticator::default();
     let caller = CallerId::new("r2");
 
-    // 1. High-MTU LAN route (max_payload = 4094 > PIPE_MAX_FRAME) clamps client_max_frame to 244
-    //    and succeeds instead of failing with PipeError::InvalidConfig.
+    // 1. Mid-MTU route (PIPE_MAX_FRAME < max_payload < DIRECT_PREFERRED_MIN_PAYLOAD) still selects
+    //    Pipe and clamps client_max_frame to PIPE_MAX_FRAME instead of failing with InvalidConfig.
     {
         let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
         let dev = coord
             .ingest_discovery(DiscoveryObservation {
                 route_kind: lan_route("10.100.0.1"),
                 route_caps: RouteCapabilities {
-                    max_payload: wire::OD_LAN_MAX_PAYLOAD as usize,
+                    max_payload: 512,
                     ..RouteCapabilities::default()
                 },
                 display_name: None,
@@ -6763,9 +6763,65 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 }
                 _ => None,
             })
-            .expect("Pipe START must succeed on high-MTU LAN route");
+            .expect("Pipe START must succeed on mid-MTU route above PIPE_MAX_FRAME");
         let client_max_frame = u16::from_le_bytes([start_frame[6], start_frame[7]]);
         assert_eq!(client_max_frame, wire::PIPE_MAX_FRAME as u16);
+        assert_eq!(coord.lookup_result(1, &caller, job), ResultLookup::Pending);
+    }
+
+    // 1b. High-MTU LAN route (max_payload = OD_LAN_MAX_PAYLOAD >= DIRECT_PREFERRED_MIN_PAYLOAD)
+    //     selects Direct Write for multi-KB chunks instead of 240-byte Pipe frames.
+    {
+        let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+        let dev = coord
+            .ingest_discovery(DiscoveryObservation {
+                route_kind: lan_route("10.100.0.2"),
+                route_caps: RouteCapabilities {
+                    max_payload: wire::OD_LAN_MAX_PAYLOAD as usize,
+                    ..RouteCapabilities::default()
+                },
+                display_name: None,
+                hardware_key: Some(HardwareKey::Serial("LAN-DIRECT".into())),
+                target_hint: None,
+                panel_hint: None,
+                payload: DiscoveryPayload::None,
+            })
+            .unwrap();
+        let job = coord
+            .submit_job(
+                0,
+                caller.clone(),
+                CallerPermissions::default(),
+                dev,
+                RouteSelection::Automatic,
+                JobSpec::UploadImage(upload_spec(vec![0xAB; 64], false)),
+            )
+            .unwrap();
+        let eff = coord.poll(0, &mut auth);
+        let (rid, gen) = find_connect(&eff);
+        let ch = ConnectionHandle(1002);
+        let eff = coord.handle_event(
+            1,
+            CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: ch,
+                generation: gen,
+            },
+            &mut auth,
+        );
+        let has_direct_start = eff.iter().any(|e| {
+            matches!(
+                e,
+                CoordinatorEffect::Transmit { frame, .. }
+                    if frame.get(0..2)
+                        == Some(&(wire::CMD_DIRECT_WRITE_START as u16).to_be_bytes()[..])
+            )
+        });
+        assert!(
+            has_direct_start,
+            "High-MTU LAN route must select Direct Write START instead of 240 B Pipe"
+        );
         assert_eq!(coord.lookup_result(1, &caller, job), ResultLookup::Pending);
     }
 

@@ -16,7 +16,9 @@ const DRIVE_START_COMPRESSED_LEN: usize = size_of::<u32>();
 const MAX_START_ENCRYPTED: usize = 154;
 const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
 // Pinned protocol header CMD_DIRECT_WRITE_DATA payload ceilings.
-const MAX_DIRECT_DATA_UNENCRYPTED: usize = 230;
+// Plaintext direct data fits any framed LAN/TCP payload (`OD_LAN_MAX_PAYLOAD - 2 = 4092`);
+// BLE routes clamp further to their negotiated GATT `max_payload`.
+const MAX_DIRECT_DATA_UNENCRYPTED: usize = (wire::OD_LAN_MAX_PAYLOAD as usize) - OPCODE_LEN;
 const MAX_DIRECT_DATA_ENCRYPTED: usize = 154;
 pub(crate) const PARTIAL_PIXEL_ALIGNMENT: u16 = 8;
 /// `CMD_PARTIAL_WRITE_START` (`0x0076`) flag bit 0: payload stream is zlib-compressed

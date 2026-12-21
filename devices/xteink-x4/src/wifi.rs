@@ -72,7 +72,7 @@ pub async fn run_wifi_server<
     };
     let initial_usb = crate::app::TELEMETRY.snapshot().usb_powered;
     let _ = controller.set_power_saving(if initial_usb {
-        PowerSaveMode::None
+        PowerSaveMode::Minimum
     } else {
         PowerSaveMode::Maximum
     });
@@ -173,14 +173,19 @@ pub async fn run_wifi_server<
                             applied_tx_qdbm = Some(want_tx);
                         }
                         if applied_state != Some(want_state) {
+                            // Under concurrent BLE + Wi-Fi software coexistence,
+                            // ESP-IDF/esp-radio requires at least `Minimum` modem sleep
+                            // so the coex arbiter can time-share the 2.4 GHz radio cleanly.
                             let ps = match want_state {
-                                WifiPowerState::HighPerformance => PowerSaveMode::None,
-                                WifiPowerState::ModemSleepMin => PowerSaveMode::Minimum,
+                                WifiPowerState::HighPerformance
+                                | WifiPowerState::ModemSleepMin => PowerSaveMode::Minimum,
                                 WifiPowerState::ModemSleepMax | WifiPowerState::TwtSleep => {
                                     PowerSaveMode::Maximum
                                 }
                             };
-                            let _ = controller.set_power_saving(ps);
+                            if let Err(err) = controller.set_power_saving(ps) {
+                                esp_println::println!("wifi: set_power_saving({:?}) err={:?}", ps, err);
+                            }
                             let final_state = apply_twt_state(
                                 &controller,
                                 want_state,

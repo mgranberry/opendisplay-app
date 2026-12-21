@@ -167,25 +167,33 @@ fn partial_write_validates_alignment_and_encodes_big_endian() {
 
 #[test]
 fn direct_data_enforces_plaintext_and_encrypted_payload_ceilings() {
+    const MAX_PLAINTEXT_DATA: usize = 4092; // OD_LAN_MAX_PAYLOAD (4094) - 2-byte opcode
     let mut transfer = DirectTransfer::new();
-    let mut out = [0xa5; 232];
+    let mut out = [0xa5; MAX_PLAINTEXT_DATA + 2];
     transfer.start_direct(None, &[], &mut out).unwrap();
     transfer.handle_frame(&[0, 0x70]).unwrap();
 
-    let plaintext = [0x11; 230];
+    let ble_plaintext = [0x11; 230];
     assert_eq!(
         transfer
-            .encode_data_with_security(&plaintext, DirectSecurity::Plaintext, &mut out)
+            .encode_data_with_security(&ble_plaintext, DirectSecurity::Plaintext, &mut out)
             .unwrap(),
         232
     );
-    let too_much_plaintext = [0x22; 231];
+    let lan_plaintext = [0x12; MAX_PLAINTEXT_DATA];
+    assert_eq!(
+        transfer
+            .encode_data_with_security(&lan_plaintext, DirectSecurity::Plaintext, &mut out)
+            .unwrap(),
+        MAX_PLAINTEXT_DATA + 2
+    );
+    let too_much_plaintext = [0x22; MAX_PLAINTEXT_DATA + 1];
     out.fill(0xa5);
     assert_eq!(
         transfer.encode_data(&too_much_plaintext, &mut out),
         Err(DirectError::DataTooLarge)
     );
-    assert_eq!(out, [0xa5; 232]);
+    assert!(out.iter().all(|&b| b == 0xa5));
 
     let encrypted = [0x33; 154];
     assert_eq!(
@@ -204,7 +212,7 @@ fn direct_data_enforces_plaintext_and_encrypted_payload_ceilings() {
         ),
         Err(DirectError::DataTooLarge)
     );
-    assert_eq!(out, [0xa5; 232]);
+    assert!(out.iter().all(|&b| b == 0xa5));
     assert_eq!(
         transfer.encode_data(&[], &mut out),
         Err(DirectError::DataTooLarge)

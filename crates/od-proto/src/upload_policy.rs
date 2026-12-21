@@ -53,6 +53,11 @@ pub enum UploadEncoding {
     Uncompressed,
 }
 
+/// Minimum route `max_payload` at which Direct Write's multi-kilobyte frames
+/// (e.g. 4094 B framed LAN/TCP) outperform 240 B Pipe frames while remaining
+/// 100% wire-compatible with stock OpenDisplay firmware.
+pub const DIRECT_PREFERRED_MIN_PAYLOAD: usize = 1024;
+
 /// Inputs to [`plan_upload`], independent of transport or runtime state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UploadPolicyRequest {
@@ -121,6 +126,7 @@ pub fn plan_upload(
 
     let want_compressed =
         caps.supports_compression && req.compression != CompressionPolicy::ForceUncompressed;
+    let prefer_pipe = caps.supports_pipe && req.max_payload < DIRECT_PREFERRED_MIN_PAYLOAD;
 
     if req.kind == UpdateKind::Partial {
         if !caps.supports_partial || !caps.is_1bpp {
@@ -140,7 +146,7 @@ pub fn plan_upload(
         }
 
         let pipe_partial_start_len = PIPE_START_FRAME_LEN + PIPE_PARTIAL_EXTENSION_LEN;
-        if caps.supports_pipe
+        if prefer_pipe
             && req.security == DirectSecurity::Plaintext
             && req.max_payload >= pipe_partial_start_len
         {
@@ -189,7 +195,7 @@ pub fn plan_upload(
     }
 
     let needs_explicit_end = req.kind == UpdateKind::Fast || req.need_committed_etag;
-    if caps.supports_pipe
+    if prefer_pipe
         && req.security == DirectSecurity::Plaintext
         && req.max_payload >= PIPE_START_FRAME_LEN
         && (!needs_explicit_end || want_compressed)
@@ -289,7 +295,7 @@ mod kani_proofs {
         let need_committed_etag: bool = kani::any();
         let supports_fast_refresh: bool = kani::any();
         let max_payload: usize = kani::any();
-        kani::assume(max_payload <= 512);
+        kani::assume(max_payload <= 4096);
 
         let req = UploadPolicyRequest {
             kind,
@@ -341,6 +347,9 @@ mod kani_proofs {
                 assert!(plan.can_commit_etag);
                 assert!(!plan.uses_automatic_end);
             }
+            if max_payload >= super::DIRECT_PREFERRED_MIN_PAYLOAD {
+                assert_eq!(plan.path, super::UploadPath::Direct);
+            }
         }
         kani::cover!(kind == UpdateKind::Partial && caps.supports_partial && caps.is_1bpp);
         kani::cover!(
@@ -350,6 +359,11 @@ mod kani_proofs {
                 && !caps.supports_compression
         );
         kani::cover!(kind == UpdateKind::Fast && !has_rect && !supports_fast_refresh);
+        kani::cover!(
+            kind == UpdateKind::Full
+                && caps.supports_pipe
+                && max_payload >= super::DIRECT_PREFERRED_MIN_PAYLOAD
+        );
     }
 
     #[kani::proof]
