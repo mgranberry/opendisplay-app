@@ -9,11 +9,17 @@ use od_crypto_rust::handshake::{
     Sec2Message, Sec2Reassembler, D2H_KEY_SLOT, H2D_KEY_SLOT, SEC2_MAX_BODY_LEN,
 };
 use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
-use od_crypto_rust::{RandomSource, RustCryptoBackend};
+use od_crypto_rust::{
+    ccm_open_in_place, ccm_seal_in_place, cmac_transcript, BlockCipher128, RandomSource,
+    RustCryptoBackend,
+};
 use od_proto::config::{
     FlexBuilder, FlexEnvelope, PacketReader, TlvEncode, LENGTH_PREFIXED_PACKET_ID,
 };
-use od_proto::crypto::{CryptoBackend, CRYPTO_KEY_LEN};
+use od_proto::crypto::{
+    CryptoBackend, CryptoOpenError, KeySlot, CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN,
+    TRANSCRIPT_MAC_LEN,
+};
 use od_proto::generated::tlv_schema::SecurityConfig;
 use od_proto::generated::wire_constants as wire;
 
@@ -104,59 +110,139 @@ pub fn seal_v1_reply<R: RandomSource>(
     auth.seal_v1_response(backend, opcode, plain_reply, now_ms, out)
 }
 
-/// Zero-RNG stub used only for CCM open/seal when the session key is already established.
-struct UnusedRng;
-impl RandomSource for UnusedRng {
-    type Error = ();
-    fn fill_random(&mut self, _dest: &mut [u8]) -> Result<(), Self::Error> {
-        Err(())
+/// Lightweight single-key [`CryptoBackend`] delegating directly to the board's
+/// [`BlockCipher128`] (hardware AES peripheral when available, software AES-128 otherwise)
+/// with no RNG stub or key-slot table.
+struct KeyedAesBackend<'a> {
+    engine: &'a dyn BlockCipher128,
+    key: [u8; CRYPTO_KEY_LEN],
+}
+
+impl Drop for KeyedAesBackend<'_> {
+    fn drop(&mut self) {
+        self.key.fill(0);
     }
 }
 
+impl CryptoBackend for KeyedAesBackend<'_> {
+    type Error = od_crypto_rust::CcmError;
+
+    fn fill_random(&mut self, _dest: &mut [u8]) -> Result<(), Self::Error> {
+        Err(od_crypto_rust::CcmError::Aead)
+    }
+
+    fn transcript_mac(
+        &mut self,
+        _slot: KeySlot,
+        transcript: &[u8],
+        out_tag: &mut [u8; TRANSCRIPT_MAC_LEN],
+    ) -> Result<(), Self::Error> {
+        cmac_transcript(&self.engine, &self.key, transcript, out_tag);
+        Ok(())
+    }
+
+    fn seal_in_place(
+        &mut self,
+        _slot: KeySlot,
+        nonce: &[u8; CRYPTO_NONCE_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+        out_tag: &mut [u8; CRYPTO_TAG_LEN],
+    ) -> Result<(), Self::Error> {
+        ccm_seal_in_place(&self.engine, &self.key, nonce, aad, buf, out_tag)
+    }
+
+    fn open_in_place(
+        &mut self,
+        _slot: KeySlot,
+        nonce: &[u8; CRYPTO_NONCE_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; CRYPTO_TAG_LEN],
+    ) -> Result<(), CryptoOpenError<Self::Error>> {
+        ccm_open_in_place(&self.engine, &self.key, nonce, aad, buf, tag)
+    }
+}
+
+fn is_always_plaintext_opcode(opcode: u16) -> bool {
+    matches!(
+        u32::from(opcode),
+        wire::CMD_READ_IDENT
+            | wire::CMD_READ_MSD
+            | wire::CMD_AUTHENTICATE
+            | wire::CMD_SEC_CLAIM
+            | wire::CMD_SEC_AUTH
+    )
+}
+
 /// Unwraps a v1 encrypted frame directly using the session key stored on `auth`
-/// (zero extra backend parameter required by transport dispatchers).
+/// and the board's injected [`BlockCipher128`] engine.
 pub fn try_open_v1_command_session(
     auth: &mut DeviceAuthSession,
+    aes: &dyn BlockCipher128,
     frame: &[u8],
     now_ms: u64,
     plain_out: &mut [u8],
     error_reply: &mut [u8; 3],
 ) -> V1UnwrapOutcome {
+    if !auth.is_authenticated(now_ms) || frame.len() < V1_MIN_ENCRYPTED_FRAME_LEN {
+        return V1UnwrapOutcome::Plaintext;
+    }
+    let opcode = u16::from_be_bytes([frame[0], frame[1]]);
+    if is_always_plaintext_opcode(opcode) {
+        return V1UnwrapOutcome::Plaintext;
+    }
     let Some(session_key) = auth.v1_session_key(now_ms) else {
         return V1UnwrapOutcome::Plaintext;
     };
-    let mut backend = RustCryptoBackend::<UnusedRng, 4>::new(UnusedRng);
-    try_open_v1_command(
-        auth,
-        &mut backend,
-        &session_key,
-        frame,
-        now_ms,
-        plain_out,
-        error_reply,
-    )
+    if plain_out.len() < 2 {
+        return V1UnwrapOutcome::Rejected {
+            reply_len: DeviceAuthSession::encode_integrity_failure(opcode, error_reply),
+        };
+    }
+    let mut backend = KeyedAesBackend {
+        engine: aes,
+        key: session_key,
+    };
+    match auth.open_v1_command(&mut backend, frame, now_ms, &mut plain_out[2..]) {
+        Ok((op, payload_len)) => {
+            let cmd_bytes = op.to_be_bytes();
+            plain_out[0] = cmd_bytes[0];
+            plain_out[1] = cmd_bytes[1];
+            V1UnwrapOutcome::Decrypted {
+                opcode: op,
+                plain_len: 2 + payload_len,
+            }
+        }
+        Err(EncryptedFrameError::ReplayCounter) => {
+            error_reply[0] = wire::RESP_NACK as u8;
+            error_reply[1] = (opcode & 0xFF) as u8;
+            error_reply[2] = wire::OD_SEC_NACK_REPLAY as u8;
+            V1UnwrapOutcome::Rejected { reply_len: 3 }
+        }
+        Err(_) => V1UnwrapOutcome::Rejected {
+            reply_len: DeviceAuthSession::encode_integrity_failure(opcode, error_reply),
+        },
+    }
 }
 
-/// Seals a v1 response directly using the session key stored on `auth`.
+/// Seals a v1 response directly using the session key stored on `auth`
+/// and the board's injected [`BlockCipher128`] engine.
 pub fn seal_v1_reply_session(
     auth: &mut DeviceAuthSession,
+    aes: &dyn BlockCipher128,
     opcode: u16,
     plain_reply: &[u8],
     now_ms: u64,
     out: &mut [u8],
 ) -> Option<usize> {
     let session_key = auth.v1_session_key(now_ms)?;
-    let mut backend = RustCryptoBackend::<UnusedRng, 4>::new(UnusedRng);
-    seal_v1_reply(
-        auth,
-        &mut backend,
-        &session_key,
-        opcode,
-        plain_reply,
-        now_ms,
-        out,
-    )
-    .ok()
+    let mut backend = KeyedAesBackend {
+        engine: aes,
+        key: session_key,
+    };
+    auth.seal_v1_response(&mut backend, opcode, plain_reply, now_ms, out)
+        .ok()
 }
 
 /// Outcome of handling one incoming SEC2 (`0x0055` / `0x0056`) wire fragment.
@@ -426,23 +512,47 @@ fn map_handshake_err<E>(err: HandshakeError<E>) -> u8 {
 }
 
 /// Builds a Flex TLV config blob containing `SecurityConfig` (`0x27`) updated for
-/// a completed SEC2 claim (`k_new`, `encryption_enabled = 1`, `session_timeout_s`),
-/// preserving all other legacy and extended TLVs from `base_blob` in valid order.
+/// a completed SEC2 claim (`k_new`, `encryption_enabled = 1`, `session_timeout_s`,
+/// `reserved[0] = OD_SEC27_AT_REST_SEC2`).
+///
+/// - When `base_blob` is empty, creates a fresh security-only envelope.
+/// - When `base_blob` is non-empty, it must parse cleanly (bad CRC/truncation fails
+///   before writing output, `A7`).
+/// - Preserves all other legacy and extended TLVs in valid order, and preserves any
+///   existing `SecurityConfig` `flags` (never setting `SHOW_KEY_ON_SCREEN`, `A6`),
+///   `reset_pin`, and `reserved[1..]` bytes.
 pub fn build_claimed_security_config<'a>(
     k_new: &[u8; CRYPTO_KEY_LEN],
     session_timeout_s: u16,
     base_blob: &[u8],
     out: &'a mut [u8],
 ) -> Result<&'a [u8], od_proto::config::ConfigError> {
-    let mut sec = SecurityConfig::zeroed();
+    const SEC27_RESERVED0_OFFSET: usize = 21;
+
+    let mut sec_raw = [0u8; <SecurityConfig>::HEAD_LEN];
+    let env = if base_blob.is_empty() {
+        None
+    } else {
+        let parsed = FlexEnvelope::parse(base_blob)?;
+        let mut scan = PacketReader::new(parsed.tlvs().packets());
+        while let Some(pkt) = scan.next_packet()? {
+            if pkt.id == <SecurityConfig as TlvEncode<u8>>::ID {
+                let existing = SecurityConfig::decode(pkt.body)?;
+                sec_raw[..<SecurityConfig>::HEAD_LEN].copy_from_slice(existing.as_bytes());
+            }
+        }
+        Some(parsed)
+    };
+
+    sec_raw[SEC27_RESERVED0_OFFSET] = wire::OD_SEC27_AT_REST_SEC2 as u8;
+    let mut sec = SecurityConfig::decode(&sec_raw)?;
     sec.set_encryption_enabled(1);
     sec.set_encryption_key(k_new);
     sec.set_session_timeout_seconds(session_timeout_s);
-    sec.set_flags(wire::OD_SEC27_AT_REST_SEC2 as u8);
 
     let mut b = FlexBuilder::new(out)?;
     let mut sec_written = false;
-    if let Ok(env) = FlexEnvelope::parse(base_blob) {
+    if let Some(env) = env {
         let mut reader = PacketReader::new(env.tlvs().packets());
         while let Some(pkt) = reader.next_packet()? {
             if pkt.id == <SecurityConfig as TlvEncode<u8>>::ID {

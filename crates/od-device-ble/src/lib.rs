@@ -315,6 +315,11 @@ pub trait ConfigPersistence {
     fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
         false
     }
+    /// Returns the board's AES-128 block cipher engine for encrypted record
+    /// operations (hardware peripheral on ESP32-C3, software AES-128 by default).
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_device::control::SoftwareAes128
+    }
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
         None
@@ -400,6 +405,10 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
 
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         (**self).fill_auth_random(dest)
+    }
+
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        (**self).aes_engine()
     }
 
     #[cfg(feature = "bonding")]
@@ -2042,6 +2051,9 @@ where
                             }
                             fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
                                 self.persistence.fill_auth_random(dest)
+                            }
+                            fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+                                self.persistence.aes_engine()
                             }
                             fn power_off(&mut self) -> bool {
                                 self.persistence.power_off()

@@ -182,6 +182,7 @@ struct X4ConfigPersistence<'d> {
     flash: Option<OfflineEraseFlash<EspFlashRegion<'d>>>,
     store: PersistentConfigStore,
     active_config: &'static [u8],
+    hw_aes: Option<&'static od_esp32::crypto::EspHwAes<'static>>,
     boot_loaded: bool,
     ota_settled: bool,
     committed_new_config: bool,
@@ -244,6 +245,13 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         od_esp32::crypto::EspRngSource::new().fill_bytes(dest);
         true
+    }
+
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        match self.hw_aes {
+            Some(hw) => hw,
+            None => &od_device::control::SoftwareAes128,
+        }
     }
 
     fn current_config(&self) -> &[u8] {
@@ -521,6 +529,7 @@ pub fn boot_config(
             flash: None,
             store: PersistentConfigStore::new(),
             active_config: &[],
+            hw_aes: None,
             boot_loaded: false,
             ota_settled: false,
             committed_new_config: false,
@@ -695,6 +704,7 @@ struct SharedBlePersistence {
         &'static mut X4ConfigPersistence<'static>,
     >,
     active_blob: &'static [u8],
+    hw_aes: &'static od_esp32::crypto::EspHwAes<'static>,
 }
 
 #[cfg(feature = "wifi")]
@@ -702,6 +712,10 @@ impl ConfigPersistence for SharedBlePersistence {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         od_esp32::crypto::EspRngSource::new().fill_bytes(dest);
         true
+    }
+
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        self.hw_aes
     }
 
     fn current_config(&self) -> &[u8] {
@@ -803,6 +817,7 @@ struct SharedWifiControl {
         &'static mut X4ConfigPersistence<'static>,
     >,
     active_blob: &'static [u8],
+    hw_aes: &'static od_esp32::crypto::EspHwAes<'static>,
     ident: od_device::control::DeviceIdentConfig,
 }
 
@@ -852,6 +867,10 @@ impl od_device::control::DeviceControl for SharedWifiControl {
 
     fn temperature_c(&self) -> i8 {
         od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
+    }
+
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        self.hw_aes
     }
 
     fn power_off(&mut self) -> bool {
@@ -953,6 +972,7 @@ pub async fn run(
     spawner: embassy_executor::Spawner,
     controller: X4Controller,
     #[cfg(feature = "wifi")] wifi_periph: esp_hal::peripherals::WIFI<'static>,
+    hw_aes: &'static od_esp32::crypto::EspHwAes<'static>,
     spi: X4SpiDevice,
     dc: esp_hal::gpio::Output<'static>,
     rst: esp_hal::gpio::Output<'static>,
@@ -960,6 +980,7 @@ pub async fn run(
     stage: &'static mut [u8],
     boot: &'static mut BootConfig<'static>,
 ) {
+    boot.persistence.hw_aes = Some(hw_aes);
     let active_slice = boot.current_config();
     // ESP32-C3 advertised BLE MAC from esp-hal (matches esp-radio BT address).
     let mut mac = [0u8; 6];
@@ -1071,6 +1092,7 @@ pub async fn run(
         let ble_persistence = BLE_PERSISTENCE.init(SharedBlePersistence {
             mutex: persistence_mutex,
             active_blob: active_slice,
+            hw_aes,
         });
         if let Some(creds) = crate::wifi::extract_wifi_config(active_slice) {
             if let Some(wifi_device) = init_wifi_device(app_cfg.display) {
@@ -1084,6 +1106,7 @@ pub async fn run(
                     control: SharedWifiControl {
                         mutex: persistence_mutex,
                         active_blob: active_slice,
+                        hw_aes,
                         ident: od_device::control::DeviceIdentConfig {
                             display: app_cfg.display,
                             target: app_cfg.target,

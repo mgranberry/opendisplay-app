@@ -61,10 +61,19 @@ impl DisplaySink for NoopDisplaySink {
     async fn abort(&mut self) {}
 }
 
+struct CountingAes(std::rc::Rc<core::cell::Cell<usize>>);
+impl od_device::control::BlockCipher128 for CountingAes {
+    fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+        self.0.set(self.0.get() + 1);
+        od_device::control::SoftwareAes128.encrypt_block(key, block);
+    }
+}
+
 struct TestLockedControl<'a> {
     display: DisplayConfiguration,
     config: &'a [u8],
     rng_seed: u8,
+    aes: CountingAes,
 }
 impl DeviceControl for TestLockedControl<'_> {
     fn ident(&self) -> DeviceIdentConfig {
@@ -87,6 +96,9 @@ impl DeviceControl for TestLockedControl<'_> {
             self.rng_seed = self.rng_seed.wrapping_add(1);
         }
         true
+    }
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &self.aes
     }
     fn reboot(&mut self) -> ! {
         panic!("unexpected reboot")
@@ -120,6 +132,7 @@ fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and
         display,
         config,
         rng_seed: 0x33,
+        aes: CountingAes(std::rc::Rc::new(core::cell::Cell::new(0))),
     };
     let mut ota_sink = NoopOtaSink;
     let mut cfg_writer = ConfigWriteReassembler::new();
@@ -384,13 +397,34 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     assert_eq!(cli_claim.k_new, k_new);
     assert_eq!(claim_outcome.k_new, k_new);
 
-    // 2. Durably commit SecurityConfig (0x27) while preserving existing TLVs (e.g. SystemConfig).
-    let mut base_buf = [0u8; 128];
+    // 2. Durably commit SecurityConfig (0x27) while preserving existing TLVs (SystemConfig)
+    // and existing SecurityConfig policy fields (flags=0, reset_pin=12).
+    let mut base_buf = [0u8; 256];
     let mut sys = od_proto::generated::tlv_schema::SystemConfig::zeroed();
     sys.set_ic_type(0x1234);
+    let mut existing_sec = SecurityConfig::zeroed();
+    existing_sec.set_flags(0);
+    existing_sec.set_reset_pin(12);
     let mut base_b = FlexBuilder::new(&mut base_buf).unwrap();
     base_b.push(&sys).unwrap();
+    base_b.push(&existing_sec).unwrap();
     let base_blob = base_b.finish().unwrap();
+
+    // A7: malformed non-empty base config (flipped CRC byte) must be rejected.
+    let mut bad_crc = base_blob.to_vec();
+    *bad_crc.last_mut().unwrap() ^= 0xFF;
+    let mut rejected_buf = [0u8; 256];
+    assert!(
+        build_claimed_security_config(
+            &claim_outcome.k_new,
+            claim_outcome.session_timeout_s,
+            &bad_crc,
+            &mut rejected_buf,
+        )
+        .is_err(),
+        "corrupt base config must not silently become a security-only replacement (A7)"
+    );
+
     let mut committed_buf = [0u8; 256];
     let committed = build_claimed_security_config(
         &claim_outcome.k_new,
@@ -400,7 +434,9 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     )
     .unwrap();
 
-    // Parse back after simulated restart and verify BOTH SecurityConfig and SystemConfig survived.
+    // Parse back after simulated restart and verify BOTH SecurityConfig and SystemConfig survived,
+    // and A6: reserved[0] = 2 (OD_SEC27_AT_REST_SEC2), flags stays 0 (no SHOW_KEY_ON_SCREEN),
+    // and reset_pin stays 12.
     let parsed_env = FlexEnvelope::parse(committed).unwrap();
     let parsed_sys = parsed_env
         .tlvs()
@@ -415,6 +451,20 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
         .expect("committed SecurityConfig present");
     assert_eq!(parsed_sec.encryption_enabled(), 1);
     assert_eq!(parsed_sec.encryption_key(), &k_new);
+    assert_eq!(
+        parsed_sec.flags(),
+        0,
+        "claim must never set SHOW_KEY_ON_SCREEN (A6)"
+    );
+    assert_eq!(
+        parsed_sec.reset_pin(),
+        12,
+        "claim must preserve reset_pin (A6)"
+    );
+    assert_eq!(parsed_sec.reserved()[0], wire::OD_SEC27_AT_REST_SEC2 as u8);
+    let parsed_policy = DeviceSecurityConfig::from_blob(committed);
+    assert!(!parsed_policy.show_key_on_screen());
+    assert!(parsed_policy.boot_display_key().is_none());
     assert_eq!(parsed_sec.session_timeout_seconds(), timeout_s);
 
     // 3. Reopen after restart with a fresh Sec2SessionDispatcher and run 0x0056 AUTH.
@@ -519,10 +569,12 @@ fn dispatch_frame_transparently_decrypts_v1_command_and_seals_reply() {
     let mut device = SharedDevice::<64>::new(display).unwrap();
     let gen = device.connect().unwrap();
     let mut sink = NoopDisplaySink;
+    let aes_calls = std::rc::Rc::new(core::cell::Cell::new(0));
     let mut control = TestLockedControl {
         display,
         config,
         rng_seed: 0x51,
+        aes: CountingAes(std::rc::Rc::clone(&aes_calls)),
     };
     let mut ota_sink = NoopOtaSink;
     let mut cfg_writer = ConfigWriteReassembler::new();
@@ -593,8 +645,13 @@ fn dispatch_frame_transparently_decrypts_v1_command_and_seals_reply() {
             &mut sealed_cmd,
         )
         .unwrap();
+    let aes_before = aes_calls.get();
     let wire_reply = send(&sealed_cmd[..slen], 1_200, &mut device, &mut auth);
     assert!(device.is_upload_active());
+    assert!(
+        aes_calls.get() > aes_before,
+        "dispatch_frame must route v1 open/seal through control.aes_engine()"
+    );
 
     // Decrypt the raw ciphertext reply returned by dispatch_frame.
     let mut plain_reply = [0u8; 64];

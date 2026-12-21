@@ -243,20 +243,26 @@ where
     let mut enc_plain = [0u8; 256];
     let mut enc_err = [0u8; 3];
     let mut encrypted_opcode: Option<u16> = None;
-    let frame: &[u8] =
-        match try_open_v1_command_session(auth, frame, t_rx, &mut enc_plain, &mut enc_err) {
-            V1UnwrapOutcome::Plaintext => frame,
-            V1UnwrapOutcome::Decrypted { opcode, plain_len } => {
-                encrypted_opcode = Some(opcode);
-                &enc_plain[..plain_len]
-            }
-            V1UnwrapOutcome::Rejected { reply_len } => {
-                send_reply(&enc_err[..reply_len])
-                    .await
-                    .map_err(TcpSessionError::Frame)?;
-                return Ok(FrameOutcome::Continue);
-            }
-        };
+    let frame: &[u8] = match try_open_v1_command_session(
+        auth,
+        control.aes_engine(),
+        frame,
+        t_rx,
+        &mut enc_plain,
+        &mut enc_err,
+    ) {
+        V1UnwrapOutcome::Plaintext => frame,
+        V1UnwrapOutcome::Decrypted { opcode, plain_len } => {
+            encrypted_opcode = Some(opcode);
+            &enc_plain[..plain_len]
+        }
+        V1UnwrapOutcome::Rejected { reply_len } => {
+            send_reply(&enc_err[..reply_len])
+                .await
+                .map_err(TcpSessionError::Frame)?;
+            return Ok(FrameOutcome::Continue);
+        }
+    };
 
     if encrypted_opcode.is_none() {
         let mut auth_reply = [0u8; 2];
@@ -269,11 +275,42 @@ where
     }
 
     let mut sealed_reply = [0u8; 288];
-    let mut send_reply = async |reply: &[u8]| -> Result<(), StreamFrameError<IoErr>> {
-        if let Some(op) = encrypted_opcode {
-            if let Some(n) = seal_v1_reply_session(auth, op, reply, t_rx, &mut sealed_reply) {
-                return send_reply(&sealed_reply[..n]).await;
-            }
+    let mut deferred_plain = [0u8; 256];
+    let mut deferred_len: Option<usize> = None;
+    let flush_deferred = async |auth: &mut DeviceAuthSession,
+                                control: &C,
+                                deferred_len: &mut Option<usize>,
+                                deferred_plain: &[u8; 256],
+                                sealed_reply: &mut [u8; 288],
+                                send_reply: &mut SendFn|
+           -> Result<(), TcpSessionError<IoErr, D::Error>> {
+        if let (Some(op), Some(len)) = (encrypted_opcode, deferred_len.take()) {
+            let Some(n) = seal_v1_reply_session(
+                auth,
+                control.aes_engine(),
+                op,
+                &deferred_plain[..len],
+                t_rx,
+                sealed_reply,
+            ) else {
+                // Never fall back to unprotected plaintext for a protected request (A8).
+                return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
+            };
+            return send_reply(&sealed_reply[..n])
+                .await
+                .map_err(TcpSessionError::Frame);
+        }
+        Ok(())
+    };
+    let stage_reply = async |reply: &[u8],
+                             deferred_len: &mut Option<usize>,
+                             deferred_plain: &mut [u8; 256],
+                             send_reply: &mut SendFn|
+           -> Result<(), StreamFrameError<IoErr>> {
+        if encrypted_opcode.is_some() && reply.len() <= deferred_plain.len() {
+            deferred_plain[..reply.len()].copy_from_slice(reply);
+            *deferred_len = Some(reply.len());
+            return Ok(());
         }
         send_reply(reply).await
     };
@@ -295,15 +332,44 @@ where
         return match action {
             OtaAction::None => Ok(FrameOutcome::Continue),
             OtaAction::Reply(n) => {
-                send_reply(&ota_reply[..n])
-                    .await
-                    .map_err(TcpSessionError::Frame)?;
+                stage_reply(
+                    &ota_reply[..n],
+                    &mut deferred_len,
+                    &mut deferred_plain,
+                    &mut send_reply,
+                )
+                .await
+                .map_err(TcpSessionError::Frame)?;
+                flush_deferred(
+                    auth,
+                    control,
+                    &mut deferred_len,
+                    &deferred_plain,
+                    &mut sealed_reply,
+                    &mut send_reply,
+                )
+                .await?;
                 Ok(FrameOutcome::Continue)
             }
             OtaAction::RebootAfterReply(n) => {
                 // Once staging succeeds and the DFU slot is marked updated, preserve
                 // the reboot decision even if delivering the final IP reply fails (`T14`).
-                let _ = send_reply(&ota_reply[..n]).await;
+                let _ = stage_reply(
+                    &ota_reply[..n],
+                    &mut deferred_len,
+                    &mut deferred_plain,
+                    &mut send_reply,
+                )
+                .await;
+                let _ = flush_deferred(
+                    auth,
+                    control,
+                    &mut deferred_len,
+                    &deferred_plain,
+                    &mut sealed_reply,
+                    &mut send_reply,
+                )
+                .await;
                 Ok(FrameOutcome::Reboot)
             }
         };
@@ -341,6 +407,12 @@ where
         fn temperature_c(&self) -> i8 {
             self.control.temperature_c()
         }
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            self.control.fill_auth_random(dest)
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            self.control.aes_engine()
+        }
         fn power_off(&mut self) -> bool {
             self.control.power_off()
         }
@@ -348,18 +420,38 @@ where
             self.control.reboot()
         }
     }
-    let mut validated_control = SinkValidatedControl { control, sink };
-
-    match dispatch_control_frame(
-        frame,
-        device.is_upload_active() || ota_rx.is_active(),
-        &mut validated_control,
-        config_writer,
-        config_scratch,
-        async |reply| send_reply(reply).await.map_err(TcpSessionError::Frame),
+    let ctrl_outcome = {
+        let mut validated_control = SinkValidatedControl { control, sink };
+        dispatch_control_frame(
+            frame,
+            device.is_upload_active() || ota_rx.is_active(),
+            &mut validated_control,
+            config_writer,
+            config_scratch,
+            async |reply| {
+                stage_reply(
+                    reply,
+                    &mut deferred_len,
+                    &mut deferred_plain,
+                    &mut send_reply,
+                )
+                .await
+                .map_err(TcpSessionError::Frame)
+            },
+        )
+        .await?
+    };
+    flush_deferred(
+        auth,
+        control,
+        &mut deferred_len,
+        &deferred_plain,
+        &mut sealed_reply,
+        &mut send_reply,
     )
-    .await?
-    {
+    .await?;
+
+    match ctrl_outcome {
         ControlDispatchOutcome::Handled => {
             cadence.on_activity(t_rx, false);
             return Ok(FrameOutcome::Continue);
@@ -371,7 +463,23 @@ where
 
     if ota_rx.is_active() || (od_device::is_upload_start_frame(frame) && !control.allow_write()) {
         let nack = [wire::RESP_NACK as u8, frame.get(1).copied().unwrap_or(0)];
-        send_reply(&nack).await.map_err(TcpSessionError::Frame)?;
+        stage_reply(
+            &nack,
+            &mut deferred_len,
+            &mut deferred_plain,
+            &mut send_reply,
+        )
+        .await
+        .map_err(TcpSessionError::Frame)?;
+        flush_deferred(
+            auth,
+            control,
+            &mut deferred_len,
+            &deferred_plain,
+            &mut sealed_reply,
+            &mut send_reply,
+        )
+        .await?;
         return Ok(FrameOutcome::Continue);
     }
 
@@ -398,9 +506,23 @@ where
             tracker.on_start(t_rx, init_ms, frame.len());
         }
         if !outcome.reply.response().is_empty() {
-            send_reply(outcome.reply.response())
-                .await
-                .map_err(TcpSessionError::Frame)?;
+            stage_reply(
+                outcome.reply.response(),
+                &mut deferred_len,
+                &mut deferred_plain,
+                &mut send_reply,
+            )
+            .await
+            .map_err(TcpSessionError::Frame)?;
+            flush_deferred(
+                auth,
+                control,
+                &mut deferred_len,
+                &deferred_plain,
+                &mut sealed_reply,
+                &mut send_reply,
+            )
+            .await?;
         }
         return Ok(FrameOutcome::Continue);
     }
@@ -429,9 +551,23 @@ where
     }
 
     if !reply.response().is_empty() {
-        send_reply(reply.response())
-            .await
-            .map_err(TcpSessionError::Frame)?;
+        stage_reply(
+            reply.response(),
+            &mut deferred_len,
+            &mut deferred_plain,
+            &mut send_reply,
+        )
+        .await
+        .map_err(TcpSessionError::Frame)?;
+        flush_deferred(
+            auth,
+            control,
+            &mut deferred_len,
+            &deferred_plain,
+            &mut sealed_reply,
+            &mut send_reply,
+        )
+        .await?;
     }
 
     if reply.refresh_pending {
@@ -442,9 +578,23 @@ where
             .complete_refresh(generation, ok)
             .map_err(TcpSessionError::Device)?;
         if !done_reply.response().is_empty() {
-            send_reply(done_reply.response())
-                .await
-                .map_err(TcpSessionError::Frame)?;
+            stage_reply(
+                done_reply.response(),
+                &mut deferred_len,
+                &mut deferred_plain,
+                &mut send_reply,
+            )
+            .await
+            .map_err(TcpSessionError::Frame)?;
+            flush_deferred(
+                auth,
+                control,
+                &mut deferred_len,
+                &deferred_plain,
+                &mut sealed_reply,
+                &mut send_reply,
+            )
+            .await?;
         }
         tracker.on_refresh(t_before_refresh, t_after_refresh, ok, control);
         cadence.on_transfer_done(t_after_refresh);

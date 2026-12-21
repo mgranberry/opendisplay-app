@@ -549,14 +549,16 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         .wdt
         .set_timeout(MwdtStage::Stage0, HalDuration::from_secs(WDT_TIMEOUT_SECS));
     timer.wdt.enable();
-    {
-        let mut hw_crypto = od_esp32::crypto::new_hw_crypto_backend::<2>(peripherals.AES);
-        let ok = od_esp32::crypto::verify_hw_aes_matches_software(&mut hw_crypto);
+    let hw_aes: &'static od_esp32::crypto::EspHwAes<'static> = {
+        static HW_AES: StaticCell<od_esp32::crypto::EspHwAes<'static>> = StaticCell::new();
+        let hw = HW_AES.init(od_esp32::crypto::EspHwAes::new(peripherals.AES));
+        let ok = od_esp32::crypto::verify_hw_aes_engine_matches_software(hw);
         esp_println::println!(
             "crypto: esp32c3 hw-aes vs sw-aes parity {}",
             if ok { "PASS" } else { "FAIL" }
         );
-    }
+        hw
+    };
     let (deep_sleep, cpu_pd) =
         od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
     let mut wdt = timer.wdt;
@@ -792,6 +794,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 controller,
                 #[cfg(feature = "wifi")]
                 peripherals.WIFI,
+                hw_aes,
                 epd_spi,
                 epd_dc,
                 epd_rst,

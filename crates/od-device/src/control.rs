@@ -11,6 +11,8 @@ use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, IdentityTail};
 use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
 
+pub use od_crypto_rust::{BlockCipher128, SoftwareAes128};
+
 use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use crate::DisplayConfiguration;
 
@@ -279,6 +281,11 @@ pub trait DeviceControl {
     /// so authentication fails closed (`A1`).
     fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
         false
+    }
+    /// Returns the board's AES-128 block cipher engine for encrypted record
+    /// operations (hardware peripheral on ESP32-C3, software AES-128 by default).
+    fn aes_engine(&self) -> &dyn od_crypto_rust::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
     }
     fn temperature_c(&self) -> i8 {
         0x7f
