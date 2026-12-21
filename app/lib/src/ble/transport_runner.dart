@@ -77,8 +77,31 @@ class RustLanTransportAdapter implements LanTransportAdapter {
 /// `TransportOwnerFencingRegistry` so destroying a headless Flutter engine
 /// automatically retires its Rust leases even if Dart `dispose()` never runs.
 abstract class TransportOwnerFencingChannel {
-  Future<void> registerOwner(BigInt ownerId);
+  /// Registers `ownerId` with the platform fencing registry and returns `true`
+  /// only when the platform explicitly acknowledges ownership.
+  Future<bool> registerOwner(BigInt ownerId);
   Future<void> unregisterOwner(BigInt ownerId);
+}
+
+/// Explicit no-op adapter for platforms without an engine-independent owner
+/// fencing registry (desktop/web). Android always uses
+/// [MethodChannelTransportOwnerFencing] and requires acknowledgement (`B2`).
+class UnsupportedPlatformTransportOwnerFencing
+    implements TransportOwnerFencingChannel {
+  const UnsupportedPlatformTransportOwnerFencing();
+
+  @override
+  Future<bool> registerOwner(BigInt ownerId) async => true;
+
+  @override
+  Future<void> unregisterOwner(BigInt ownerId) async {}
+}
+
+TransportOwnerFencingChannel defaultTransportOwnerFencingChannel() {
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    return const MethodChannelTransportOwnerFencing();
+  }
+  return const UnsupportedPlatformTransportOwnerFencing();
 }
 
 class MethodChannelTransportOwnerFencing
@@ -90,15 +113,12 @@ class MethodChannelTransportOwnerFencing
   final MethodChannel _channel;
 
   @override
-  Future<void> registerOwner(BigInt ownerId) async {
-    if (ownerId <= BigInt.zero) return;
-    try {
-      await _channel.invokeMethod<bool>('registerTransportOwner', {
-        'ownerId': ownerId.toInt(),
-      });
-    } catch (_) {
-      // Non-Android platforms or test hosts without channel handler.
-    }
+  Future<bool> registerOwner(BigInt ownerId) async {
+    if (ownerId <= BigInt.zero) return false;
+    final ack = await _channel.invokeMethod<bool>('registerTransportOwner', {
+      'ownerId': ownerId.toInt(),
+    });
+    return ack == true;
   }
 
   @override
@@ -183,6 +203,9 @@ class TransportAttempt {
   bool hasWritten = false;
   bool connectAttempted = false;
   bool subscribed = false;
+  bool connectionObserved = false;
+  bool isConnected = false;
+  Completer<void>? disconnectConfirmed;
 
   BigInt? jobId;
   BigInt connectionGeneration = BigInt.zero;
@@ -236,8 +259,7 @@ class TransportRunner {
     required void Function(TransportProbeMetadataDelta delta) onProbeMetadata,
     required VoidCallback onStateChanged,
     LanTransportAdapter lanAdapter = const RustLanTransportAdapter(),
-    TransportOwnerFencingChannel ownerFencingChannel =
-        const MethodChannelTransportOwnerFencing(),
+    TransportOwnerFencingChannel? ownerFencingChannel,
     Duration? disconnectTimeoutOverride,
   }) : _driver = driver,
        _registry = registry,
@@ -249,7 +271,8 @@ class TransportRunner {
        _onProbeMetadata = onProbeMetadata,
        _onStateChanged = onStateChanged,
        _lanAdapter = lanAdapter,
-       _ownerFencingChannel = ownerFencingChannel,
+       _ownerFencingChannel =
+           ownerFencingChannel ?? defaultTransportOwnerFencingChannel(),
        _disconnectTimeoutOverride = disconnectTimeoutOverride;
 
   final BlePlatformDriver _driver;
@@ -267,6 +290,7 @@ class TransportRunner {
 
   bool _bound = false;
   bool _closing = false;
+  Future<void>? _bindFuture;
   Future<void>? _closeFuture;
   BigInt _ownerId = BigInt.zero;
   int _nextAttemptSeq = 1;
@@ -345,15 +369,37 @@ class TransportRunner {
       _budgetDuration(_timeoutBudget?.cmdQueueDrainMs, 4000);
 
   /// Binds Rust bridge state and registers this engine's `ownerId` with the
-  /// engine-independent platform fencing registry.
-  Future<void> bind() async {
-    if (_closing || _bound) return;
+  /// engine-independent platform fencing registry. Concurrent callers share one
+  /// in-flight bind future, and `_bound` is published only after registration
+  /// is explicitly acknowledged (`B2`).
+  Future<void> bind() {
+    if (_closing || _bound) return Future<void>.value();
+    final existing = _bindFuture;
+    if (existing != null) return existing;
+    final future = _executeBind();
+    _bindFuture = future;
+    return future.whenComplete(() {
+      if (!_bound && identical(_bindFuture, future)) {
+        _bindFuture = null;
+      }
+    });
+  }
+
+  Future<void> _executeBind() async {
     await ensureRustLibInitialized(externalLibrary: _externalLibrary);
     if (_closing || _bound) return;
-    _bound = true;
-    _ownerId = frb.bleAllocateOwnerId();
+    final ownerId = _ownerId > BigInt.zero ? _ownerId : frb.bleAllocateOwnerId();
+    _ownerId = ownerId;
+    final registered = await _ownerFencingChannel.registerOwner(ownerId);
+    if (!registered) {
+      throw StateError('transport_owner_registration_rejected');
+    }
+    if (_closing) {
+      await _ownerFencingChannel.unregisterOwner(ownerId);
+      return;
+    }
     _timeoutBudget = frb.bleTimeoutBudget();
-    await _ownerFencingChannel.registerOwner(_ownerId);
+    _bound = true;
   }
 
   /// Resolves [keyOrTargetId] via OD-148 [DeviceRegistry] into a canonical target
@@ -1091,13 +1137,23 @@ class TransportRunner {
 
     attempt.state = TransportAttemptState.connecting;
     attempt.connSub = _driver.connectionStream(bleAddress).listen((connected) {
-      if (_closing ||
-          attempt.isRetiringOrRetired ||
-          attempt.connectionGeneration != expectedGen) {
+      if (attempt.connectionGeneration != expectedGen) {
+        return;
+      }
+      if (!connected) {
+        attempt.isConnected = false;
+        final waiter = attempt.disconnectConfirmed;
+        if (waiter != null && !waiter.isCompleted) {
+          waiter.complete();
+        }
+      }
+      if (_closing || attempt.isRetiringOrRetired) {
         return;
       }
       if (connected) {
         established = true;
+        attempt.connectionObserved = true;
+        attempt.isConnected = true;
       } else if (established) {
         final link = attempt.link;
         if (link != null && !link.isDisposed) {
@@ -1329,60 +1385,99 @@ class TransportRunner {
     attempt.notifySub = null;
 
     try {
-      await attempt.connSub?.cancel();
-    } catch (_) {}
-    attempt.connSub = null;
-
-    try {
       await attempt.writeChain.timeout(_cmdQueueDrainTimeout, onTimeout: () {});
     } catch (_) {}
 
     final bleAddress = attempt.bleAddress;
 
     // 4) Disconnect ONLY if this attempt actually initiated a connection.
+    // Keep connSub alive through disconnect so we can confirm physical teardown
+    // rather than trusting a normally resolving plugin call (`B1`).
     // Skip redundant GATT CCCD unsubscribe() before disconnect (`OD-154`) so
     // the tag's radio drops straight to sleep without an extra GATT round-trip.
     var deferredRelease = false;
     if (attempt.connectAttempted && bleAddress != null) {
+      final wasConnected = attempt.isConnected;
+      final disconnectWaiter = wasConnected
+          ? (attempt.disconnectConfirmed ??= Completer<void>())
+          : null;
       final disconnectFuture = _driver.disconnect(bleAddress);
-      var completed = false;
+      var callSettled = false;
       try {
         await disconnectFuture.timeout(_gattDisconnectTimeout);
-        completed = true;
+        callSettled = true;
       } on TimeoutException {
-        completed = false;
+        callSettled = false;
         debugPrint(
           'BLE disconnect timed out ($bleAddress, reason=${attempt.retirementReason}); '
-          'holding lease until disconnect settles',
+          'holding lease until disconnect is confirmed',
         );
       } catch (_) {
-        // Terminal disconnect error still means the plugin call settled.
-        completed = true;
+        callSettled = true;
       }
 
-      if (!completed) {
-        // Disconnect timed out: do NOT unlock solely on elapsed time!
-        // Keep the Rust lease held and expose target as recovering until the
-        // underlying disconnect future actually settles.
+      if (disconnectWaiter != null && !disconnectWaiter.isCompleted && attempt.isConnected) {
+        // Disconnect call returned (or timed out) while platform still reports
+        // connected (`B1`): hold the Rust lease and keep the target recovering
+        // until an explicit disconnected event confirms teardown.
         deferredRelease = true;
-        final recoveryFuture = disconnectFuture.catchError((_) {}).whenComplete(
-          () {
-            if (identical(
-              _recoveringTargets[attempt.canonicalTargetId],
-              disconnectFuture,
-            )) {
-              _recoveringTargets.remove(attempt.canonicalTargetId);
-            }
-            _finalizeLeaseAndJobRelease(attempt);
-            _onStateChanged();
-          },
-        );
-        _recoveringTargets[attempt.canonicalTargetId] = disconnectFuture;
+        final waitForDisconnect = disconnectWaiter.future;
+        final waitForCall = callSettled
+            ? Future<void>.value()
+            : disconnectFuture.catchError((_) {});
+        final recoveryToken = Future.wait<void>([
+          waitForCall,
+          waitForDisconnect,
+        ]);
+        if (callSettled) {
+          debugPrint(
+            'BLE disconnect returned while still connected ($bleAddress, '
+            'reason=${attempt.retirementReason}); holding lease until disconnect event',
+          );
+        }
+        final recoveryFuture = recoveryToken.whenComplete(() async {
+          try {
+            await attempt.connSub?.cancel();
+          } catch (_) {}
+          attempt.connSub = null;
+          if (identical(
+            _recoveringTargets[attempt.canonicalTargetId],
+            recoveryToken,
+          )) {
+            _recoveringTargets.remove(attempt.canonicalTargetId);
+          }
+          _finalizeLeaseAndJobRelease(attempt);
+          _onStateChanged();
+        });
+        _recoveringTargets[attempt.canonicalTargetId] = recoveryToken;
+        unawaited(recoveryFuture);
+      } else if (!callSettled) {
+        deferredRelease = true;
+        final recoveryToken = disconnectFuture.catchError((_) {});
+        final recoveryFuture = recoveryToken.whenComplete(() async {
+          try {
+            await attempt.connSub?.cancel();
+          } catch (_) {}
+          attempt.connSub = null;
+          if (identical(
+            _recoveringTargets[attempt.canonicalTargetId],
+            recoveryToken,
+          )) {
+            _recoveringTargets.remove(attempt.canonicalTargetId);
+          }
+          _finalizeLeaseAndJobRelease(attempt);
+          _onStateChanged();
+        });
+        _recoveringTargets[attempt.canonicalTargetId] = recoveryToken;
         unawaited(recoveryFuture);
       }
     }
 
     if (!deferredRelease) {
+      try {
+        await attempt.connSub?.cancel();
+      } catch (_) {}
+      attempt.connSub = null;
       _finalizeLeaseAndJobRelease(attempt);
     }
   }

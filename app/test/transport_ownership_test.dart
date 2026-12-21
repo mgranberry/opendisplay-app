@@ -333,13 +333,31 @@ class _EngineFencingChannel implements TransportOwnerFencingChannel {
   final int _engineId;
 
   @override
-  Future<void> registerOwner(BigInt ownerId) async {
+  Future<bool> registerOwner(BigInt ownerId) async {
     _parent._register(_engineId, ownerId);
+    return true;
   }
 
   @override
   Future<void> unregisterOwner(BigInt ownerId) async {
     _parent._unregister(_engineId, ownerId);
+  }
+}
+
+class _ControlledFencingChannel implements TransportOwnerFencingChannel {
+  final Completer<bool> registerGate = Completer<bool>();
+  int registerCalls = 0;
+  int unregisterCalls = 0;
+
+  @override
+  Future<bool> registerOwner(BigInt ownerId) async {
+    registerCalls += 1;
+    return registerGate.future;
+  }
+
+  @override
+  Future<void> unregisterOwner(BigInt ownerId) async {
+    unregisterCalls += 1;
   }
 }
 
@@ -399,6 +417,7 @@ void main() {
           simulated: true,
           externalLibrary: ExternalLibrary.open(libPath!),
           registryStore: store,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         await controller.bind();
         const key = 'AA:BB:CC:DD:01:01';
@@ -507,6 +526,7 @@ void main() {
           externalLibrary: ExternalLibrary.open(libPath!),
           registryStore: sharedStore,
           lanAdapter: lanA,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         final engineB = BleBridgeController(
           driver: driverB,
@@ -514,6 +534,7 @@ void main() {
           externalLibrary: ExternalLibrary.open(libPath),
           registryStore: sharedStore,
           lanAdapter: lanB,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         final engineC = BleBridgeController(
           driver: driverC,
@@ -521,6 +542,7 @@ void main() {
           externalLibrary: ExternalLibrary.open(libPath),
           registryStore: sharedStore,
           lanAdapter: lanC,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
 
         await Future.wait([engineA.bind(), engineB.bind(), engineC.bind()]);
@@ -633,6 +655,7 @@ void main() {
           driver: driver,
           simulated: true,
           externalLibrary: ExternalLibrary.open(libPath!),
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         await controller.bind();
         const key = 'AA:BB:CC:DD:03:01';
@@ -699,12 +722,14 @@ void main() {
           simulated: true,
           externalLibrary: ExternalLibrary.open(libPath!),
           registryStore: sharedStore,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         final engineB = BleBridgeController(
           driver: driverB,
           simulated: true,
           externalLibrary: ExternalLibrary.open(libPath),
           registryStore: sharedStore,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         await Future.wait([engineA.bind(), engineB.bind()]);
 
@@ -785,6 +810,7 @@ void main() {
           simulated: true,
           externalLibrary: ExternalLibrary.open(libPath!),
           disconnectTimeoutOverride: const Duration(milliseconds: 40),
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         await controller.bind();
         const key = 'AA:BB:CC:DD:05:01';
@@ -1034,6 +1060,7 @@ void main() {
           simulated: true,
           externalLibrary: ExternalLibrary.open(libPath!),
           lanAdapter: lanAdapter,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         await controller.bind();
         await controller.registry.execute(
@@ -1074,6 +1101,7 @@ void main() {
           simulated: true,
           externalLibrary: ExternalLibrary.open(libPath!),
           lanAdapter: lanAdapter,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         );
         await controller.bind();
         await controller.registry.execute(
@@ -1206,5 +1234,200 @@ void main() {
         await driver.dispose();
       },
     );
+
+    test(
+      'B1: normally completing disconnect while still connected holds lease until disconnect event',
+      () async {
+        final driver = _BarrierBleDriver();
+        final controller = BleBridgeController(
+          driver: driver,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath!),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: _SimulatedAndroidOwnerFencing().channelForEngine(
+            101,
+          ),
+        );
+        await controller.bind();
+
+        const keyA = 'AA:BB:CC:DD:11:01';
+        const keyB = 'AA:BB:CC:DD:11:02';
+        await controller.registry.execute(
+          const ClaimTargetCommand(deviceKey: keyA),
+        );
+        await controller.registry.execute(
+          const ClaimTargetCommand(deviceKey: keyB),
+        );
+
+        // Make disconnect() resolve normally WITHOUT emitting connectionStream(false).
+        final origDisconnectGate = Completer<void>()..complete();
+        driver.disconnectGate[keyA] = origDisconnectGate;
+        // Override disconnect behavior via a thin wrapper driver below:
+        final staleDriver = _SilentDisconnectBleDriver(
+          delegate: driver,
+          silentDevices: {keyA},
+        );
+        final c2 = BleBridgeController(
+          driver: staleDriver,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: _SimulatedAndroidOwnerFencing().channelForEngine(
+            102,
+          ),
+        );
+        await c2.bind();
+        await c2.registry.execute(const ClaimTargetCommand(deviceKey: keyA));
+        await c2.registry.execute(const ClaimTargetCommand(deviceKey: keyB));
+
+        final writeErr = Completer<void>()
+          ..completeError(StateError('fail_after_connect'));
+        writeErr.future.ignore();
+        driver.writeGate[keyA] = writeErr;
+
+        final repA = await c2.sendTestPattern(deviceKeyOverride: keyA);
+        expect(repA?.outcome, 'error');
+        expect(driver.disconnectsByDevice[keyA], 1);
+        // Lease MUST still be held because connectionStream never emitted false!
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyA), isTrue);
+
+        // Retry on keyA must report busy/target_recovering.
+        final repBusy = await c2.sendTestPattern(deviceKeyOverride: keyA);
+        expect(repBusy?.outcome, 'busy');
+        expect(repBusy?.error, 'target_recovering');
+
+        // Different target keyB still progresses normally!
+        final writeErrB = Completer<void>()
+          ..completeError(StateError('fail_b'));
+        writeErrB.future.ignore();
+        driver.writeGate[keyB] = writeErrB;
+        final repB = await c2.sendTestPattern(deviceKeyOverride: keyB);
+        expect(repB?.outcome, 'error');
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyB), isFalse);
+
+        // Now deliver the explicit disconnected event for keyA -> releases lease once.
+        driver.emitConnection(keyA, false);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyA), isFalse);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        await c2.close();
+        c2.dispose();
+        await controller.close();
+        controller.dispose();
+        await driver.dispose();
+      },
+    );
+
+    test(
+      'B2: delayed owner registration shares one bind future and rejects admission on false',
+      () async {
+        final driver = _BarrierBleDriver();
+        final fencing = _ControlledFencingChannel();
+        final controller = BleBridgeController(
+          driver: driver,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath!),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: fencing,
+        );
+
+        final bind1 = controller.bind();
+        final bind2 = controller.bind();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(fencing.registerCalls, 1);
+        expect(controller.transportRunner.isBound, isFalse);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        fencing.registerGate.complete(false);
+        await expectLater(bind1, throwsStateError);
+        await expectLater(bind2, throwsStateError);
+        expect(controller.transportRunner.isBound, isFalse);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        await controller.close();
+        controller.dispose();
+        await driver.dispose();
+      },
+    );
   });
+}
+
+class _SilentDisconnectBleDriver implements BlePlatformDriver {
+  _SilentDisconnectBleDriver({
+    required this.delegate,
+    required this.silentDevices,
+  });
+
+  final _BarrierBleDriver delegate;
+  final Set<String> silentDevices;
+
+  @override
+  Stream<BleAdapterStatus> get availabilityStream => delegate.availabilityStream;
+  @override
+  Stream<BlePlatformAdv> get scanStream => delegate.scanStream;
+  @override
+  Stream<bool> connectionStream(String deviceKey) =>
+      delegate.connectionStream(deviceKey);
+  @override
+  Stream<Uint8List> notificationStream(String deviceKey, String charUuid) =>
+      delegate.notificationStream(deviceKey, charUuid);
+  @override
+  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) =>
+      delegate.ensureReady(requestPermissions: requestPermissions);
+  @override
+  Future<void> startScan() => delegate.startScan();
+  @override
+  Future<void> stopScan() => delegate.stopScan();
+  @override
+  Future<void> connect(String deviceKey) => delegate.connect(deviceKey);
+  @override
+  Future<void> disconnect(String deviceKey) async {
+    if (silentDevices.contains(deviceKey)) {
+      delegate.disconnectCount += 1;
+      delegate.disconnectsByDevice[deviceKey] =
+          (delegate.disconnectsByDevice[deviceKey] ?? 0) + 1;
+      return;
+    }
+    return delegate.disconnect(deviceKey);
+  }
+  @override
+  Future<BleDiscoveredCharInfo> discoverOpenDisplayChar(String deviceKey) =>
+      delegate.discoverOpenDisplayChar(deviceKey);
+  @override
+  Future<int?> requestMtu(String deviceKey, int mtu) =>
+      delegate.requestMtu(deviceKey, mtu);
+  @override
+  Future<void> requestConnectionPriority(
+    String deviceKey,
+    BleConnectionPriorityHint priority,
+  ) => delegate.requestConnectionPriority(deviceKey, priority);
+  @override
+  Future<void> subscribeNotifications(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+  ) => delegate.subscribeNotifications(deviceKey, serviceUuid, charUuid);
+  @override
+  Future<void> unsubscribe(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+  ) => delegate.unsubscribe(deviceKey, serviceUuid, charUuid);
+  @override
+  Future<void> write(
+    String deviceKey,
+    String serviceUuid,
+    String charUuid,
+    Uint8List data, {
+    required bool withResponse,
+  }) => delegate.write(
+    deviceKey,
+    serviceUuid,
+    charUuid,
+    data,
+    withResponse: withResponse,
+  );
 }

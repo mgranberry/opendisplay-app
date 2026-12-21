@@ -370,7 +370,34 @@ pub(crate) struct PreparedUploadFrame {
     pub(crate) height: u16,
     pub(crate) scheme: ColorScheme,
     pub(crate) drive_mode: Option<u8>,
+    pub(crate) config_generation: u64,
+    pub(crate) palette_sha256: [u8; 32],
+    pub(crate) gray4_code_map: Option<[u8; 4]>,
     pub(crate) frame: IndexedFrame,
+}
+
+impl PreparedUploadFrame {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches(
+        &self,
+        device_key: &str,
+        width: u16,
+        height: u16,
+        scheme: ColorScheme,
+        drive_mode: Option<u8>,
+        config_generation: u64,
+        palette_sha256: [u8; 32],
+        gray4_code_map: Option<[u8; 4]>,
+    ) -> bool {
+        self.device_key == device_key
+            && self.width == width
+            && self.height == height
+            && self.scheme == scheme
+            && self.drive_mode == drive_mode
+            && self.config_generation == config_generation
+            && self.palette_sha256 == palette_sha256
+            && self.gray4_code_map == gray4_code_map
+    }
 }
 
 /// Pure read-mostly cross-session cache of probed tag metadata, palettes,
@@ -386,6 +413,7 @@ pub(crate) struct DeviceCache {
     pub(crate) known_snapshots: HashMap<String, od_host::coordinator::types::DeviceSnapshot>,
     pub(crate) known_baselines: HashMap<String, (u32, IndexedFrame)>,
     pub(crate) prepared_frames: HashMap<u64, PreparedUploadFrame>,
+    pub(crate) device_generations: HashMap<String, u64>,
     pub(crate) cache_file_path: Option<std::path::PathBuf>,
 }
 
@@ -461,14 +489,34 @@ impl DeviceCache {
             .cloned()
     }
 
+    pub(crate) fn config_generation(&self, device_key: &str) -> u64 {
+        self.device_generations
+            .get(device_key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_config_generation(&mut self, device_key: &str) -> u64 {
+        let entry = self
+            .device_generations
+            .entry(device_key.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
     pub(crate) fn invalidate_baseline(&mut self, device_key: &str) {
         self.known_baselines.remove(device_key);
     }
 
-    /// Invalidates both partial baseline and cached display config/snapshot when
-    /// a tag advertises `reboot_flag` (a reboot may reflect changed Flex display
-    /// parameters such as gray4 <-> mono, `OD-154`).
+    /// Invalidates partial baseline, prepared upload frames, and cached display
+    /// config/snapshot when a tag advertises `reboot_flag` (a reboot may reflect
+    /// changed Flex display parameters such as gray4 <-> mono or a new gray4
+    /// code map, `OD-154` / `B3`).
     pub(crate) fn invalidate_for_reboot(&mut self, device_key: &str) {
+        self.bump_config_generation(device_key);
+        self.prepared_frames
+            .retain(|_, p| p.device_key != device_key);
         self.known_baselines.remove(device_key);
         let removed_snap = self.known_snapshots.remove(device_key).is_some();
         self.known_panels.remove(device_key);
@@ -537,13 +585,15 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
     if req.fixture_name.is_some() || (req.rgba.is_empty() && req.encoded_image.is_empty()) {
         return Ok(false);
     }
-    let snap = {
+    let (snap, config_generation) = {
         let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache
+        let snap = cache
             .known_snapshots
             .get(&req.device_key)
             .filter(|s| s.panel.is_some())
-            .cloned()
+            .cloned();
+        let gen = cache.config_generation(&req.device_key);
+        (snap, gen)
     };
     let Some(snap) = snap else {
         return Ok(false);
@@ -565,6 +615,8 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
         resolved_drive_mode,
         &snap.calibrations,
     )?;
+    let palette_sha256 = palette.provenance().sha256;
+    let gray4_code_map = snap.gray4_code_map;
     let mut frame = dither_upload_input(
         panel_w,
         panel_h,
@@ -581,11 +633,14 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
         },
     )?;
     if frame.scheme == ColorScheme::Gray4Bpp2 {
-        if let Some(target_map) = snap.gray4_code_map {
+        if let Some(target_map) = gray4_code_map {
             remap_gray4_pixels(&mut frame.pixels, target_map);
         }
     }
     let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.config_generation(&req.device_key) != config_generation {
+        return Ok(false);
+    }
     cache
         .known_panels
         .insert(req.device_key.clone(), (panel_w, panel_h, probed_scheme));
@@ -606,6 +661,9 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
             height: panel_h,
             scheme,
             drive_mode: resolved_drive_mode,
+            config_generation,
+            palette_sha256,
+            gray4_code_map,
             frame,
         },
     );
@@ -1439,14 +1497,6 @@ impl BleLinkHandle {
 
         let (mut frame, already_remapped) = if let Some(name) = req.fixture_name.as_deref() {
             (load_named_fixture(name)?, false)
-        } else if let Some(prepared) = pre_dithered.filter(|p| {
-            p.device_key == req.device_key
-                && p.width == panel_w
-                && p.height == panel_h
-                && p.scheme == scheme
-                && p.drive_mode == resolved_drive_mode
-        }) {
-            (prepared.frame, true)
         } else {
             if panel_w == 0 || panel_h == 0 {
                 return Err("panel dimensions unknown after ReadConfig".to_owned());
@@ -1458,7 +1508,7 @@ impl BleLinkHandle {
                 &snap.calibrations,
             )?;
             let palette_sha256 = palette.provenance().sha256;
-            {
+            let current_config_gen = {
                 let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
                 cache
                     .known_panels
@@ -1467,40 +1517,56 @@ impl BleLinkHandle {
                     (req.device_key.clone(), scheme as u8, resolved_drive_mode),
                     palette.clone(),
                 );
-            }
-            let f = match speculative_task.take() {
-                Some(task) if task.matches(panel_w, panel_h, scheme, palette_sha256) => {
-                    self.inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .emit_progress("dithering", 0.22, 0, 0, 0);
-                    task.wait().await?
-                }
-                _ => {
-                    self.inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .emit_progress("dithering", 0.22, 0, 0, 0);
-                    spawn_dither_task(
-                        panel_w,
-                        panel_h,
-                        scheme,
-                        palette,
-                        DitherInput {
-                            rgba: req.rgba.clone(),
-                            encoded_image: req.encoded_image.clone(),
-                            rotation_deg: req.rotation_deg,
-                            fit_mode: req.fit_mode.clone(),
-                            contrast: req.contrast,
-                            auto_contrast: req.auto_contrast,
-                            algorithm: req.algorithm.clone(),
-                        },
-                    )
-                    .wait()
-                    .await?
-                }
+                cache.config_generation(&req.device_key)
             };
-            (f, false)
+            if let Some(prepared) = pre_dithered.filter(|p| {
+                p.matches(
+                    &req.device_key,
+                    panel_w,
+                    panel_h,
+                    scheme,
+                    resolved_drive_mode,
+                    current_config_gen,
+                    palette_sha256,
+                    snap.gray4_code_map,
+                )
+            }) {
+                (prepared.frame, true)
+            } else {
+                let f = match speculative_task.take() {
+                    Some(task) if task.matches(panel_w, panel_h, scheme, palette_sha256) => {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .emit_progress("dithering", 0.22, 0, 0, 0);
+                        task.wait().await?
+                    }
+                    _ => {
+                        self.inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .emit_progress("dithering", 0.22, 0, 0, 0);
+                        spawn_dither_task(
+                            panel_w,
+                            panel_h,
+                            scheme,
+                            palette,
+                            DitherInput {
+                                rgba: req.rgba.clone(),
+                                encoded_image: req.encoded_image.clone(),
+                                rotation_deg: req.rotation_deg,
+                                fit_mode: req.fit_mode.clone(),
+                                contrast: req.contrast,
+                                auto_contrast: req.auto_contrast,
+                                algorithm: req.algorithm.clone(),
+                            },
+                        )
+                        .wait()
+                        .await?
+                    }
+                };
+                (f, false)
+            }
         };
         if !already_remapped && frame.scheme == ColorScheme::Gray4Bpp2 {
             if let Some(target_map) = snap.gray4_code_map {
@@ -3515,5 +3581,100 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn b3_prepared_frame_invalidated_on_reboot_and_gray4_map_change() {
+        let key = "b3-gray4-remap-invalidate".to_owned();
+        let map_a = [0u8, 1, 2, 3];
+        let map_b = [3u8, 2, 1, 0];
+        let make_snap = |gray4_code_map| {
+            od_host::coordinator::types::CachedTagSnapshot {
+                display_name: None,
+                panel_width: 4,
+                panel_height: 4,
+                supports_pipe: true,
+                supports_compression: false,
+                supports_partial: false,
+                is_1bpp: false,
+                drive_caps: None,
+                drive_modes: Vec::new(),
+                calibrations: Vec::new(),
+                gray4_code_map: Some(gray4_code_map),
+                config_metadata: None,
+            }
+            .into_device_snapshot(DeviceId(0))
+        };
+
+        let gen_a = {
+            let mut cache = device_cache().lock().unwrap();
+            cache.known_snapshots.insert(key.clone(), make_snap(map_a));
+            cache.config_generation(&key)
+        };
+
+        let req = BleUploadSessionRequest {
+            job_id: 601,
+            device_key: key.clone(),
+            simulated: true,
+            fixture_name: None,
+            width: 4,
+            height: 4,
+            color_scheme_wire: ColorScheme::Gray4Bpp2 as u8,
+            drive_mode: None,
+            rgba: vec![128u8; 4 * 4 * 4],
+            encoded_image: Vec::new(),
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            auto_contrast: false,
+            algorithm: "ordered".to_owned(),
+            refresh_mode: "full".to_owned(),
+        };
+        assert!(ble_prepare_upload_frame(req).unwrap());
+
+        let (prepared_gen, prepared_map, prepared_sha) = {
+            let cache = device_cache().lock().unwrap();
+            let p = cache
+                .prepared_frames
+                .get(&601)
+                .expect("prepared frame must exist before invalidation");
+            (p.config_generation, p.gray4_code_map, p.palette_sha256)
+        };
+        assert_eq!(prepared_gen, gen_a);
+        assert_eq!(prepared_map, Some(map_a));
+
+        // Same geometry + scheme, different gray4_code_map must NOT match.
+        {
+            let cache = device_cache().lock().unwrap();
+            let p = cache.prepared_frames.get(&601).unwrap();
+            assert!(p.matches(
+                &key,
+                4,
+                4,
+                ColorScheme::Gray4Bpp2,
+                None,
+                gen_a,
+                prepared_sha,
+                Some(map_a),
+            ));
+            assert!(!p.matches(
+                &key,
+                4,
+                4,
+                ColorScheme::Gray4Bpp2,
+                None,
+                gen_a,
+                prepared_sha,
+                Some(map_b),
+            ));
+        }
+
+        // Reboot invalidation bumps generation and drops prepared frames for this device.
+        {
+            let mut cache = device_cache().lock().unwrap();
+            cache.invalidate_for_reboot(&key);
+            assert!(cache.config_generation(&key) > gen_a);
+            assert!(!cache.prepared_frames.contains_key(&601));
+        }
     }
 }

@@ -300,8 +300,7 @@ class BleBridgeController extends ChangeNotifier {
     Duration observationTtl = const Duration(minutes: 5),
     int maxTransientObservations = 128,
     LanTransportAdapter lanAdapter = const RustLanTransportAdapter(),
-    TransportOwnerFencingChannel ownerFencingChannel =
-        const MethodChannelTransportOwnerFencing(),
+    TransportOwnerFencingChannel? ownerFencingChannel,
     Duration? disconnectTimeoutOverride,
     // ignore: prefer_initializing_formals
   }) : _driver = driver,

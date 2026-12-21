@@ -173,6 +173,7 @@ void main() {
     () async {
       final driver = _FakeBlePlatformDriver();
       final controller = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: driver,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
@@ -263,6 +264,7 @@ void main() {
     () async {
       final driver = _FakeBlePlatformDriver();
       final controller = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: driver,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
@@ -360,6 +362,7 @@ void main() {
     () async {
       final driver = _FakeBlePlatformDriver();
       final controller = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: driver,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
@@ -412,6 +415,7 @@ void main() {
     () async {
       final driver = _FakeBlePlatformDriver();
       final controller = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: driver,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
@@ -465,6 +469,7 @@ void main() {
       final store = MemoryRememberedDeviceStore();
       final driver1 = _FakeBlePlatformDriver();
       final c1 = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: driver1,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
@@ -516,6 +521,7 @@ void main() {
       // Fresh controller loads remembered, claimed, and ignored devices from store.
       final driver2 = _FakeBlePlatformDriver();
       final c2 = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: driver2,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath),
@@ -542,12 +548,14 @@ void main() {
       final d1 = _FakeBlePlatformDriver();
       final d2 = _FakeBlePlatformDriver();
       final studio = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: d1,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
         store: sharedStore,
       );
       final headless = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: d2,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath),
@@ -622,6 +630,7 @@ void main() {
       // Restart fresh controller: Tag 41 stays forgotten, Tag 42 keeps rename and is selectable offline.
       final d3 = _FakeBlePlatformDriver();
       final restarted = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: d3,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath),
@@ -657,11 +666,13 @@ void main() {
       sharedDriver.connectGate = gate;
 
       final c1 = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: sharedDriver,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
       );
       final c2 = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: sharedDriver,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath),
@@ -729,11 +740,13 @@ void main() {
       d.connectGate = gate;
       const key = 'AA:BB:CC:DD:EE:98';
       final c1 = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: d,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
       );
       final c2 = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         driver: d,
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath),
@@ -1192,6 +1205,7 @@ void main() {
         final path3 = '${tmp.path}/mirror_rapid_policy.json';
         final mocks = StudioMockStore();
         final bleCtrl = BleBridgeController(
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
           driver: _FakeBlePlatformDriver(),
           simulated: true,
         );

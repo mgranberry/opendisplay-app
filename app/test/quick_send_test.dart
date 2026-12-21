@@ -374,6 +374,7 @@ void main() {
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
         store: MemoryRememberedDeviceStore(),
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
         clock: () => now,
       );
 
@@ -426,6 +427,7 @@ void main() {
         simulated: true,
         externalLibrary: ExternalLibrary.open(libPath!),
         store: delayedStore,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
       );
 
       await Future.wait([
