@@ -377,7 +377,7 @@ pub async fn run_thread_server<
         let mut udp_tx = [0u8; UDP_TX_BUF_LEN];
         let mut rx_buf = [0u8; FRAME_RX_BUF_LEN];
         let mut chunk_buf = [0u8; CHUNK_BUF_LEN];
-        let mut config_scratch = [0u8; od_device::storage::MAX_PERSISTED_CONFIG_LEN];
+        let mut config_scratch = [0u8; 4096];
         let mut cadence = RadioCadence::new(RadioCadenceConfig {
             idle_poll_ms: u32::from(idle_ms),
             active_poll_ms: u32::from(active_ms),
