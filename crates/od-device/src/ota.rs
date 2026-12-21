@@ -317,6 +317,7 @@ impl OtaReceiver {
             OtaCommand::Start(req) => {
                 if self.active {
                     self.active = false;
+                    inflater.reset();
                     sink.abort().await;
                 }
                 if !allow_write {
@@ -661,6 +662,22 @@ pub struct OtaEraseResponse {
     pub generation: u32,
     pub offset: u32,
     pub result: Result<(), OtaErrorCode>,
+}
+
+impl OtaEraseResponse {
+    /// Returns `Some(result)` iff `(generation, offset)` matches the active
+    /// erase request owned by the waiting `OtaSink` (`T5`).
+    pub const fn matches(
+        self,
+        expected_generation: u32,
+        expected_offset: u32,
+    ) -> Option<Result<(), OtaErrorCode>> {
+        if self.generation == expected_generation && self.offset == expected_offset {
+            Some(self.result)
+        } else {
+            None
+        }
+    }
 }
 
 /// Single-source-of-truth OTA frame dispatcher shared across BLE (`od-device-ble`)
@@ -1219,22 +1236,70 @@ mod tests {
     #[test]
     fn t5_interleaved_transports_and_abort_draining_with_fake_flash() {
         use core::cell::RefCell;
+        use core::future::Future;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            fn no_op(_: *const ()) {}
+            fn clone(p: *const ()) -> RawWaker {
+                RawWaker::new(p, &VTABLE)
+            }
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
+            unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+        }
 
         struct TrackingFlash {
             buf: [u8; 32],
-            begins: usize,
+            erases: usize,
             writes: usize,
             aborts: usize,
+            marked_updated: bool,
             active_ops: usize,
             max_active_ops: usize,
             last_writer: Option<&'static str>,
+            pending_erase: Option<OtaEraseRequest>,
+            erase_response: Option<OtaEraseResponse>,
         }
         struct GuardedFakeOtaSink<'a> {
             tag: &'static str,
             owner_tag: u8,
             guard: &'a OtaSlotGuard,
             held_gen: Option<u32>,
+            erase_pending: bool,
+            next_erase: u32,
             inner: &'a RefCell<TrackingFlash>,
+        }
+        impl GuardedFakeOtaSink<'_> {
+            async fn wait_for_erase(&mut self) -> Result<(), OtaErrorCode> {
+                if !self.erase_pending {
+                    return Ok(());
+                }
+                let expected_gen = self.held_gen.ok_or(OtaErrorCode::BadState)?;
+                let expected_offset = self.next_erase;
+                let res = core::future::poll_fn(|_| {
+                    let mut st = self.inner.borrow_mut();
+                    let Some(resp) = st.erase_response.take() else {
+                        return Poll::Pending;
+                    };
+                    if let Some(matched) = resp.matches(expected_gen, expected_offset) {
+                        st.active_ops += 1;
+                        st.max_active_ops = st.max_active_ops.max(st.active_ops);
+                        if matched.is_ok() {
+                            st.buf.fill(0xFF);
+                        }
+                        st.active_ops -= 1;
+                        Poll::Ready(matched)
+                    } else {
+                        // Drop stale/mismatched completion and remain pending (`T5`).
+                        Poll::Pending
+                    }
+                })
+                .await;
+                self.erase_pending = false;
+                res?;
+                self.next_erase += 32;
+                Ok(())
+            }
         }
         impl OtaSink for GuardedFakeOtaSink<'_> {
             fn target(&self) -> Option<OtaTarget> {
@@ -1247,14 +1312,20 @@ mod tests {
                 let Some(gen_id) = self.guard.try_acquire(self.owner_tag) else {
                     return Err(OtaErrorCode::Busy);
                 };
+                if self.inner.borrow().marked_updated {
+                    self.guard.release(self.owner_tag, gen_id);
+                    return Err(OtaErrorCode::BadState);
+                }
                 self.held_gen = Some(gen_id);
+                self.next_erase = 0;
+                self.erase_pending = true;
                 let mut st = self.inner.borrow_mut();
-                st.active_ops += 1;
-                st.max_active_ops = st.max_active_ops.max(st.active_ops);
-                st.begins += 1;
+                st.erases += 1;
                 st.last_writer = Some(self.tag);
-                st.buf.fill(0xFF);
-                st.active_ops -= 1;
+                st.pending_erase = Some(OtaEraseRequest {
+                    generation: gen_id,
+                    offset: 0,
+                });
                 Ok(())
             }
             async fn write_chunk(
@@ -1269,6 +1340,7 @@ mod tests {
                 if !self.guard.is_owned_by(self.owner_tag, gen_id) {
                     return Err(OtaErrorCode::Busy);
                 }
+                self.wait_for_erase().await?;
                 let mut st = self.inner.borrow_mut();
                 st.active_ops += 1;
                 st.max_active_ops = st.max_active_ops.max(st.active_ops);
@@ -1280,12 +1352,15 @@ mod tests {
                 Ok(())
             }
             async fn finish(&mut self, _stage: &mut [u8]) -> Result<(), OtaErrorCode> {
-                if let Some(gen_id) = self.held_gen.take() {
-                    assert!(self.guard.release(self.owner_tag, gen_id));
-                }
+                self.wait_for_erase().await?;
+                // Match production `NrfOtaSink::finish`: mark updated and RETAIN
+                // `OtaSlotGuard` ownership until reboot so a rival transport
+                // cannot erase the newly staged image (`T5` + `T14`).
+                self.inner.borrow_mut().marked_updated = true;
                 Ok(())
             }
             async fn abort(&mut self) {
+                let _ = self.wait_for_erase().await;
                 if let Some(gen_id) = self.held_gen.take() {
                     assert!(self.guard.release(self.owner_tag, gen_id));
                     self.inner.borrow_mut().aborts += 1;
@@ -1295,19 +1370,24 @@ mod tests {
 
         let guard = OtaSlotGuard::new();
         let flash = RefCell::new(TrackingFlash {
-            buf: [0xFF; 32],
-            begins: 0,
+            buf: [0x00; 32],
+            erases: 0,
             writes: 0,
             aborts: 0,
+            marked_updated: false,
             active_ops: 0,
             max_active_ops: 0,
             last_writer: None,
+            pending_erase: None,
+            erase_response: None,
         });
         let mut ble_sink = GuardedFakeOtaSink {
             tag: "ble",
             owner_tag: 1,
             guard: &guard,
             held_gen: None,
+            erase_pending: false,
+            next_erase: 0,
             inner: &flash,
         };
         let mut thread_sink = GuardedFakeOtaSink {
@@ -1315,6 +1395,8 @@ mod tests {
             owner_tag: 2,
             guard: &guard,
             held_gen: None,
+            erase_pending: false,
+            next_erase: 0,
             inner: &flash,
         };
         let mut ble_rx = OtaReceiver::default();
@@ -1330,8 +1412,8 @@ mod tests {
         let hash_ble = sha256(&payload_ble);
         let hash_thread = sha256(&payload_thread);
 
-        // 1. BLE starts OTA through real OtaReceiver::handle_frame and writes first 4 bytes.
-        let n = encode_start(
+        // 1. BLE starts OTA: schedules background erase (gen 1, offset 0) which stays paused.
+        let n_start_ble = encode_start(
             &OtaStartRequest {
                 total_len: payload_ble.len() as u32,
                 sha256: hash_ble,
@@ -1342,7 +1424,7 @@ mod tests {
         )
         .unwrap();
         let OtaAction::Reply(rlen) = block_on(ble_rx.handle_frame(
-            &cmd[..n],
+            &cmd[..n_start_ble],
             &mut ble_sink,
             &mut inflater,
             &mut stage_ble,
@@ -1356,19 +1438,17 @@ mod tests {
             OtaReply::Ready(_)
         ));
         assert!(ble_rx.is_active());
+        assert_eq!(flash.borrow().erases, 1);
+        assert_eq!(
+            flash.borrow().pending_erase,
+            Some(OtaEraseRequest {
+                generation: 1,
+                offset: 0,
+            })
+        );
 
-        let n = encode_data(0, &payload_ble[..4], &mut cmd).unwrap();
-        let _ = block_on(ble_rx.handle_frame(
-            &cmd[..n],
-            &mut ble_sink,
-            &mut inflater,
-            &mut stage_ble,
-            true,
-            &mut reply,
-        ));
-
-        // 2. While BLE owns the slot, Thread's OtaReceiver::handle_frame is rejected
-        //    with Busy and Thread's abort_if_active cannot disturb BLE's slot.
+        // 2. While BLE owns the slot with a paused erase, Thread is rejected with Busy (1 erase total).
+        let mut cmd_thread = [0u8; 128];
         let n_start_thread = encode_start(
             &OtaStartRequest {
                 total_len: payload_thread.len() as u32,
@@ -1376,11 +1456,11 @@ mod tests {
                 flags: 0,
                 target: OtaTarget::Nrf52840,
             },
-            &mut cmd,
+            &mut cmd_thread,
         )
         .unwrap();
         let OtaAction::Reply(rlen) = block_on(thread_rx.handle_frame(
-            &cmd[..n_start_thread],
+            &cmd_thread[..n_start_thread],
             &mut thread_sink,
             &mut inflater,
             &mut stage_thread,
@@ -1396,45 +1476,99 @@ mod tests {
                 code: OtaErrorCode::Busy,
             }
         );
-        assert!(!thread_rx.is_active());
+        assert_eq!(flash.borrow().erases, 1);
         block_on(thread_rx.abort_if_active(&mut thread_sink));
         assert_eq!(flash.borrow().aborts, 0);
-        assert_eq!(flash.borrow().last_writer, Some("ble"));
 
-        // 3. BLE disconnects and drains via abort_if_active -> releases guard.
-        block_on(ble_rx.abort_if_active(&mut ble_sink));
+        // 3. BLE aborts while erase is STILL paused in flight: abort must suspend (`Pending`)
+        //    and keep `OtaSlotGuard` locked so Thread is STILL rejected with Busy!
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut abort_fut = core::pin::pin!(ble_rx.abort_if_active(&mut ble_sink));
+            assert!(abort_fut.as_mut().poll(&mut cx).is_pending());
+
+            let OtaAction::Reply(rlen) = block_on(thread_rx.handle_frame(
+                &cmd_thread[..n_start_thread],
+                &mut thread_sink,
+                &mut inflater,
+                &mut stage_thread,
+                true,
+                &mut reply,
+            )) else {
+                panic!("expected Thread busy while BLE abort drains paused erase");
+            };
+            assert_eq!(
+                decode_reply(&reply[..rlen]).unwrap(),
+                OtaReply::Error {
+                    op_lo: CMD_OTA_START as u8,
+                    code: OtaErrorCode::Busy,
+                }
+            );
+            assert_eq!(flash.borrow().erases, 1);
+
+            // Deliver BLE's outstanding erase completion -> abort finishes and releases slot.
+            flash.borrow_mut().erase_response = Some(OtaEraseResponse {
+                generation: 1,
+                offset: 0,
+                result: Ok(()),
+            });
+            assert!(abort_fut.as_mut().poll(&mut cx).is_ready());
+        }
         assert!(!ble_rx.is_active());
         assert_eq!(flash.borrow().aborts, 1);
 
-        // 4. Thread now runs full start -> data -> finish with SHA-256 verification and zero overlap.
+        // 4. Thread now starts (gen 2, paused erase). Inject a stale gen-1 erase error and
+        //    prove Thread ignores it, completes on gen-2 erase, and RETAINS slot on finish!
         let OtaAction::Reply(rlen) = block_on(thread_rx.handle_frame(
-            &cmd[..n_start_thread],
+            &cmd_thread[..n_start_thread],
             &mut thread_sink,
             &mut inflater,
             &mut stage_thread,
             true,
             &mut reply,
         )) else {
-            panic!("expected Thread start reply after BLE abort");
+            panic!("expected Thread start reply after BLE abort drained");
         };
         assert!(matches!(
             decode_reply(&reply[..rlen]).unwrap(),
             OtaReply::Ready(_)
         ));
-        assert!(thread_rx.is_active());
+        assert_eq!(flash.borrow().erases, 2);
 
-        let n = encode_data(0, &payload_thread, &mut cmd).unwrap();
-        let _ = block_on(thread_rx.handle_frame(
-            &cmd[..n],
-            &mut thread_sink,
-            &mut inflater,
-            &mut stage_thread,
-            true,
-            &mut reply,
-        ));
-        let n = encode_finish(&mut cmd).unwrap();
+        let n_data_thread = encode_data(0, &payload_thread, &mut cmd_thread).unwrap();
+        {
+            let mut write_fut = core::pin::pin!(thread_rx.handle_frame(
+                &cmd_thread[..n_data_thread],
+                &mut thread_sink,
+                &mut inflater,
+                &mut stage_thread,
+                true,
+                &mut reply,
+            ));
+            // Stale gen-1 failure arrives late -> ignored, write stays Pending!
+            flash.borrow_mut().erase_response = Some(OtaEraseResponse {
+                generation: 1,
+                offset: 0,
+                result: Err(OtaErrorCode::FlashError),
+            });
+            assert!(write_fut.as_mut().poll(&mut cx).is_pending());
+
+            // Real gen-2 completion arrives -> write succeeds!
+            flash.borrow_mut().erase_response = Some(OtaEraseResponse {
+                generation: 2,
+                offset: 0,
+                result: Ok(()),
+            });
+            assert!(matches!(
+                write_fut.as_mut().poll(&mut cx),
+                Poll::Ready(OtaAction::None)
+            ));
+        }
+
+        let n = encode_finish(&mut cmd_thread).unwrap();
         let OtaAction::RebootAfterReply(rlen) = block_on(thread_rx.handle_frame(
-            &cmd[..n],
+            &cmd_thread[..n],
             &mut thread_sink,
             &mut inflater,
             &mut stage_thread,
@@ -1445,8 +1579,133 @@ mod tests {
         };
         assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::FinishOk);
         assert!(!thread_rx.is_active());
+        assert!(flash.borrow().marked_updated);
         assert_eq!(&flash.borrow().buf[..8], &payload_thread);
         assert_eq!(flash.borrow().max_active_ops, 1);
+
+        // Post-finish invariant: BLE cannot overwrite a marked slot before reboot!
+        let OtaAction::Reply(rlen) = block_on(ble_rx.handle_frame(
+            &cmd[..n_start_ble],
+            &mut ble_sink,
+            &mut inflater,
+            &mut stage_ble,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected BLE busy after Thread finish");
+        };
+        assert_eq!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Error {
+                op_lo: CMD_OTA_START as u8,
+                code: OtaErrorCode::Busy,
+            }
+        );
+        assert_eq!(&flash.borrow().buf[..8], &payload_thread);
+
+        // 5. Reverse transport order on a second independent device: Thread starts while BLE
+        //    is Busy, only 1 erase occurs, and Thread finishes byte-exact.
+        let guard2 = OtaSlotGuard::new();
+        let flash2 = RefCell::new(TrackingFlash {
+            buf: [0x00; 32],
+            erases: 0,
+            writes: 0,
+            aborts: 0,
+            marked_updated: false,
+            active_ops: 0,
+            max_active_ops: 0,
+            last_writer: None,
+            pending_erase: None,
+            erase_response: Some(OtaEraseResponse {
+                generation: 1,
+                offset: 0,
+                result: Ok(()),
+            }),
+        });
+        let mut thread_sink2 = GuardedFakeOtaSink {
+            tag: "thread",
+            owner_tag: 2,
+            guard: &guard2,
+            held_gen: None,
+            erase_pending: false,
+            next_erase: 0,
+            inner: &flash2,
+        };
+        let mut ble_sink2 = GuardedFakeOtaSink {
+            tag: "ble",
+            owner_tag: 1,
+            guard: &guard2,
+            held_gen: None,
+            erase_pending: false,
+            next_erase: 0,
+            inner: &flash2,
+        };
+        let mut thread_rx2 = OtaReceiver::default();
+        let mut ble_rx2 = OtaReceiver::default();
+        let n_start_thread2 = encode_start(
+            &OtaStartRequest {
+                total_len: payload_thread.len() as u32,
+                sha256: hash_thread,
+                flags: 0,
+                target: OtaTarget::Nrf52840,
+            },
+            &mut cmd_thread,
+        )
+        .unwrap();
+        let OtaAction::Reply(rlen) = block_on(thread_rx2.handle_frame(
+            &cmd_thread[..n_start_thread2],
+            &mut thread_sink2,
+            &mut inflater,
+            &mut stage_thread,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected Thread2 start reply");
+        };
+        assert!(matches!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Ready(_)
+        ));
+        let OtaAction::Reply(rlen) = block_on(ble_rx2.handle_frame(
+            &cmd[..n_start_ble],
+            &mut ble_sink2,
+            &mut inflater,
+            &mut stage_ble,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected BLE busy while Thread active");
+        };
+        assert_eq!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Error {
+                op_lo: CMD_OTA_START as u8,
+                code: OtaErrorCode::Busy,
+            }
+        );
+        assert_eq!(flash2.borrow().erases, 1);
+        let n_data_thread2 = encode_data(0, &payload_thread, &mut cmd_thread).unwrap();
+        let _ = block_on(thread_rx2.handle_frame(
+            &cmd_thread[..n_data_thread2],
+            &mut thread_sink2,
+            &mut inflater,
+            &mut stage_thread,
+            true,
+            &mut reply,
+        ));
+        let n_fin = encode_finish(&mut cmd_thread).unwrap();
+        let OtaAction::RebootAfterReply(_) = block_on(thread_rx2.handle_frame(
+            &cmd_thread[..n_fin],
+            &mut thread_sink2,
+            &mut inflater,
+            &mut stage_thread,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected Thread2 RebootAfterReply");
+        };
+        assert_eq!(flash2.borrow().erases, 1);
+        assert_eq!(&flash2.borrow().buf[..8], &payload_thread);
     }
 }
 

@@ -696,12 +696,13 @@ class DeviceRegistry {
     }
 
     for (var attempt = 0; attempt < _maxCasRetries; attempt++) {
-      final applied = _applyCommand(_snapshot, command);
+      final current = _snapshot;
+      final applied = _applyCommand(current, command);
       if (applied.error != null) {
         _lastError = applied.error;
         return RegistryMutationResult(
           committed: false,
-          revision: _snapshot.revision,
+          revision: current.revision,
           targetId: applied.targetId,
           error: applied.error,
         );
@@ -709,7 +710,7 @@ class DeviceRegistry {
       if (applied.rejectedReason != null || applied.next == null) {
         return RegistryMutationResult(
           committed: false,
-          revision: _snapshot.revision,
+          revision: current.revision,
           targetId: applied.targetId,
           membershipGeneration: applied.membershipGeneration,
           profileRevision: applied.profileRevision,
@@ -719,7 +720,7 @@ class DeviceRegistry {
 
       final nextSnapshot = DeviceRegistrySnapshot(
         schemaVersion: DeviceRegistryCodec.currentSchemaVersion,
-        revision: _snapshot.revision + 1,
+        revision: current.revision + 1,
         nextMembershipGeneration: applied.next!.nextMembershipGeneration,
         targets: applied.next!.targets,
         extraRootFields: applied.next!.extraRootFields,
@@ -727,7 +728,7 @@ class DeviceRegistry {
       final encoded = DeviceRegistryCodec.encode(nextSnapshot);
 
       final commitRes = await _store.commit(
-        expectedRevision: _snapshot.revision,
+        expectedRevision: current.revision,
         nextRevision: nextSnapshot.revision,
         json: encoded,
       );
@@ -816,7 +817,7 @@ class DeviceRegistry {
       onChanged?.call();
       return RegistryMutationResult(
         committed: false,
-        revision: _snapshot.revision,
+        revision: current.revision,
         targetId: applied.targetId,
         error: err,
       );

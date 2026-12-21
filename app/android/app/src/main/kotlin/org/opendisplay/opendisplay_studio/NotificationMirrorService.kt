@@ -404,18 +404,24 @@ class NotificationMirrorService : NotificationListenerService() {
         }
     }
 
-    private val enumRetryHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var enumRetryAttempt = 0
     private val enumRetryRunnable = Runnable {
         if (activeInstance !== this || snapshotReady) return@Runnable
         if (tryEnumerateActiveNotifications()) {
-            val appCtx = applicationContext
-            inboxExecutor.execute {
-                MirrorDemandInbox.recordRescan(appCtx)
-                MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
-            }
+            notifyEnumerationReady()
         } else {
             scheduleEnumerationRetry()
+        }
+    }
+
+    private fun notifyEnumerationReady() {
+        val appCtx = applicationContext
+        inboxExecutor.execute {
+            MirrorDemandInbox.recordRescan(appCtx)
+            if (MainActivity.isInForeground) {
+                ForegroundWorkBridge.notifyWorkAvailable()
+            }
+            MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
         }
     }
 
@@ -444,8 +450,8 @@ class NotificationMirrorService : NotificationListenerService() {
     private fun scheduleEnumerationRetry() {
         val backoffMs = enumerationBackoffMs(enumRetryAttempt) ?: return
         enumRetryAttempt += 1
-        enumRetryHandler.removeCallbacks(enumRetryRunnable)
-        enumRetryHandler.postDelayed(enumRetryRunnable, backoffMs)
+        mainHandler.removeCallbacks(enumRetryRunnable)
+        mainHandler.postDelayed(enumRetryRunnable, backoffMs)
     }
 
     override fun onListenerConnected() {
@@ -453,19 +459,16 @@ class NotificationMirrorService : NotificationListenerService() {
         activeInstance = this
         connectedAtMs = System.currentTimeMillis()
         enumRetryAttempt = 0
-        enumRetryHandler.removeCallbacks(enumRetryRunnable)
-        if (!tryEnumerateActiveNotifications()) {
+        mainHandler.removeCallbacks(enumRetryRunnable)
+        if (tryEnumerateActiveNotifications()) {
+            notifyEnumerationReady()
+        } else {
             scheduleEnumerationRetry()
-        }
-        val appCtx = applicationContext
-        inboxExecutor.execute {
-            MirrorDemandInbox.recordRescan(appCtx)
-            MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
         }
     }
 
     override fun onListenerDisconnected() {
-        enumRetryHandler.removeCallbacks(enumRetryRunnable)
+        mainHandler.removeCallbacks(enumRetryRunnable)
         enumRetryAttempt = 0
         snapshotReady = false
         if (activeInstance === this) {
@@ -477,7 +480,7 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
-        enumRetryHandler.removeCallbacks(enumRetryRunnable)
+        mainHandler.removeCallbacks(enumRetryRunnable)
         enumRetryAttempt = 0
         snapshotReady = false
         if (activeInstance === this) {

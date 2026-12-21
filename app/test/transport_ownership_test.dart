@@ -1311,6 +1311,8 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(frb.transportIsTargetLeased(canonicalTargetId: keyA), isFalse);
         expect(frb.transportActiveLeaseCount(), 0);
+        // Native release count: 1 for keyB + 1 for keyA = 2 total.
+        expect(c2.transportRunner.debugLeaseReleaseCalls, 2);
 
         await c2.close();
         c2.dispose();
@@ -1393,10 +1395,134 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(frb.transportIsTargetLeased(canonicalTargetId: keyA), isFalse);
         expect(frb.transportActiveLeaseCount(), 0);
+        // Native release count: 1 for keyB + exactly 1 for keyA despite duplicate false.
+        expect(controller.transportRunner.debugLeaseReleaseCalls, 2);
 
         await controller.close();
         controller.dispose();
         await driver.dispose();
+      },
+    );
+
+    test(
+      'B1c: late true before initial disconnect returns, hung disconnect unblocked by OS false, and close() preserves owner fencing until recovery drains',
+      () async {
+        // Part 1: Late connect completes and emits true WHILE initial silent disconnect
+        // is still in flight (before disconnect returns), triggering follow-up disconnect.
+        final driver1 = _BarrierBleDriver();
+        final disconnectGate1 = Completer<void>();
+        var disconnectCalls1 = 0;
+        final slowSilentDriver = _GatedSilentDisconnectBleDriver(
+          delegate: driver1,
+          onDisconnect: (key) async {
+            disconnectCalls1 += 1;
+            if (disconnectCalls1 == 1) {
+              await disconnectGate1.future;
+            }
+          },
+        );
+        final c1 = BleBridgeController(
+          driver: slowSilentDriver,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath!),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: _SimulatedAndroidOwnerFencing().channelForEngine(
+            104,
+          ),
+          disconnectTimeoutOverride: const Duration(milliseconds: 200),
+        );
+        await c1.bind();
+        const key1 = 'AA:BB:CC:DD:11:05';
+        await c1.registry.execute(const ClaimTargetCommand(deviceKey: key1));
+
+        final connectEntered1 = Completer<void>();
+        final connectGate1 = Completer<void>();
+        driver1.connectEntered[key1] = connectEntered1;
+        driver1.connectGate[key1] = connectGate1;
+
+        final up1 = c1.sendTestPattern(deviceKeyOverride: key1);
+        await connectEntered1.future;
+        final cancel1 = c1.cancelUpload(deviceKey: key1);
+        await Future<void>.delayed(Duration.zero);
+        expect(disconnectCalls1, 1);
+
+        // Connect completes and emits true BEFORE initial disconnect returns!
+        connectGate1.complete();
+        await Future<void>.delayed(Duration.zero);
+        disconnectGate1.complete();
+        await cancel1;
+        await up1;
+        expect(disconnectCalls1, 2);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: key1), isTrue);
+        expect(c1.transportRunner.debugLeaseReleaseCalls, 0);
+
+        driver1.emitConnection(key1, false);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: key1), isFalse);
+        expect(c1.transportRunner.debugLeaseReleaseCalls, 1);
+        await c1.close();
+        c1.dispose();
+        await driver1.dispose();
+
+        // Part 2: Hung plugin disconnect() future unblocks as soon as OS delivers false,
+        // AND close() while still recovering keeps ownerId registered so destroyEngine()
+        // sweeps the Rust lease instead of orphaning it.
+        final fencing = _SimulatedAndroidOwnerFencing();
+        final driver2 = _BarrierBleDriver();
+        final c2 = BleBridgeController(
+          driver: driver2,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: fencing.channelForEngine(105),
+          disconnectTimeoutOverride: const Duration(milliseconds: 25),
+        );
+        await c2.bind();
+        const key2 = 'AA:BB:CC:DD:11:06';
+        const key3 = 'AA:BB:CC:DD:11:07';
+        await c2.registry.execute(const ClaimTargetCommand(deviceKey: key2));
+        await c2.registry.execute(const ClaimTargetCommand(deviceKey: key3));
+
+        // key2: disconnectGate never completes, but OS emits false -> recovers promptly!
+        final writeErr2 = Completer<void>()
+          ..completeError(StateError('fail_2'));
+        writeErr2.future.ignore();
+        driver2.writeGate[key2] = writeErr2;
+        driver2.disconnectGate[key2] = Completer<void>(); // permanently hung
+
+        final rep2 = await c2.sendTestPattern(deviceKeyOverride: key2);
+        expect(rep2?.outcome, 'error');
+        expect(frb.transportIsTargetLeased(canonicalTargetId: key2), isTrue);
+
+        driver2.emitConnection(key2, false);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: key2), isFalse);
+        expect(c2.transportRunner.debugLeaseReleaseCalls, 1);
+
+        // key3: close() runs while key3's disconnect is STILL hung (recovering);
+        // ownerId must stay registered so native destroyEngine(105) sweeps key3!
+        final writeErr3 = Completer<void>()
+          ..completeError(StateError('fail_3'));
+        writeErr3.future.ignore();
+        driver2.writeGate[key3] = writeErr3;
+        driver2.disconnectGate[key3] = Completer<void>(); // permanently hung
+
+        final rep3 = await c2.sendTestPattern(deviceKeyOverride: key3);
+        expect(rep3?.outcome, 'error');
+        expect(frb.transportIsTargetLeased(canonicalTargetId: key3), isTrue);
+
+        await c2.close(reason: 'background_run_finished');
+        expect(frb.transportIsTargetLeased(canonicalTargetId: key3), isTrue);
+
+        final swept = fencing.destroyEngine(105);
+        expect(swept, 1);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: key3), isFalse);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        c2.dispose();
+        await driver2.dispose();
       },
     );
 
@@ -1510,4 +1636,16 @@ class _SilentDisconnectBleDriver implements BlePlatformDriver {
     data,
     withResponse: withResponse,
   );
+}
+
+class _GatedSilentDisconnectBleDriver extends _SilentDisconnectBleDriver {
+  _GatedSilentDisconnectBleDriver({
+    required super.delegate,
+    required this.onDisconnect,
+  }) : super(silentDevices: const {});
+
+  final Future<void> Function(String deviceKey) onDisconnect;
+
+  @override
+  Future<void> disconnect(String deviceKey) => onDisconnect(deviceKey);
 }

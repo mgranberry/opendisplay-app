@@ -364,7 +364,7 @@ class NotificationMirrorController extends ChangeNotifier {
     if (gen == _generation) {
       _notifications = items;
     }
-    return _notifications;
+    return items;
   }
 
   Future<NotificationAssets?> getAssets(String key) async {

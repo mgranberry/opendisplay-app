@@ -909,6 +909,40 @@ void main() {
         ruleStore.dispose();
       },
     );
+
+    test(
+      'M5: fetchLiveNotifications returns vetted snapshot even if clearCaptured emits empty list mid-flight',
+      () async {
+        const alert = CapturedNotification(
+          key: '0|com.dexcom.g7|1|null|10123',
+          packageName: 'com.dexcom.g7',
+          appLabel: 'Dexcom',
+          title: 'High',
+          text: '210 mg/dL',
+          subText: '',
+          postTimeMs: 1000,
+        );
+        final fetchGate = Completer<void>();
+        final driver = _ControllableNotificationDriver(
+          initial: const [alert],
+        );
+        final controller = NotificationMirrorController(driver: driver);
+        await controller.initialize();
+        driver.beforeReturnGate = fetchGate;
+
+        final liveFuture = controller.fetchLiveNotifications();
+        // Simulate listener disconnect calling clearCaptured() -> pushes [] on
+        // EventChannel while getCapturedNotifications() is returning [alert].
+        driver.emitEvent(const []);
+        await Future<void>.delayed(Duration.zero);
+        fetchGate.complete();
+
+        final got = await liveFuture;
+        expect(got, hasLength(1));
+        expect(got.single.key, alert.key);
+        controller.dispose();
+      },
+    );
   });
 }
 
@@ -920,9 +954,14 @@ class _ControllableNotificationDriver implements NotificationMirrorDriver {
 
   List<CapturedNotification> nextSnapshot;
   final Map<String, NotificationAssets> assets;
+  Completer<void>? beforeReturnGate;
   final StreamController<List<CapturedNotification>> _events =
       StreamController<List<CapturedNotification>>.broadcast();
   int fetchCount = 0;
+
+  void emitEvent(List<CapturedNotification> items) {
+    _events.add(items);
+  }
 
   @override
   Future<bool> isAccessEnabled() async => true;
@@ -933,7 +972,11 @@ class _ControllableNotificationDriver implements NotificationMirrorDriver {
   @override
   Future<List<CapturedNotification>> getCapturedNotifications() async {
     fetchCount++;
-    return nextSnapshot;
+    final snap = nextSnapshot;
+    if (beforeReturnGate != null) {
+      await beforeReturnGate!.future;
+    }
+    return snap;
   }
 
   @override

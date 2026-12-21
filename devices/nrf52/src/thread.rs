@@ -202,12 +202,22 @@ pub async fn run_thread_server<
     control: &mut C,
     ota_sink: &mut O,
 ) -> ! {
+    async fn fail_startup(trial_mode: bool) -> ! {
+        if trial_mode {
+            od_nrf::power::reboot();
+        }
+        // Dual-mode BLE+Thread: park Thread rather than boot-looping BLE recovery (`T7`).
+        core::future::pending::<()>().await;
+        unreachable!()
+    }
+    let trial_mode = cfg.ready_flag.is_some();
+
     let mut ot_radio = NrfRadio::new(radio);
     let radio_caps = match ot_radio.init().await {
         Ok(caps) => caps,
         Err(err) => {
             crate::usb_println!("thread: radio init failed: {:?}", err);
-            od_nrf::power::reboot();
+            fail_startup(trial_mode).await;
         }
     };
     let eui64 = device_ieee_eui64();
@@ -259,13 +269,13 @@ pub async fn run_thread_server<
         Ok(ot) => ot,
         Err(err) => {
             crate::usb_println!("thread: OpenThread init failed: {:?}", err);
-            od_nrf::power::reboot();
+            fail_startup(trial_mode).await;
         }
     };
 
     if let Err(err) = ot.set_active_dataset_tlv(cfg.dataset) {
         crate::usb_println!("thread: set_active_dataset_tlv failed: {:?}", err);
-        od_nrf::power::reboot();
+        fail_startup(trial_mode).await;
     }
 
     let idle_ms = cfg.idle_poll_ms.max(100);
@@ -274,11 +284,11 @@ pub async fn run_thread_server<
     let _ = ot.set_poll_period(u32::from(idle_ms));
     if let Err(err) = ot.enable_ipv6(true) {
         crate::usb_println!("thread: enable_ipv6 failed: {:?}", err);
-        od_nrf::power::reboot();
+        fail_startup(trial_mode).await;
     }
     if let Err(err) = ot.enable_thread(true) {
         crate::usb_println!("thread: enable_thread failed: {:?}", err);
-        od_nrf::power::reboot();
+        fail_startup(trial_mode).await;
     }
 
     // Configure SRP client so border routers advertise both TCP and UDP over mDNS.

@@ -125,8 +125,8 @@ impl<'a> NrfOtaSink<'a> {
             let expected_offset = self.next_erase;
             let result = loop {
                 let resp = ERASE_RESULT.wait().await;
-                if resp.generation == expected_gen && resp.offset == expected_offset {
-                    break resp.result;
+                if let Some(matched) = resp.matches(expected_gen, expected_offset) {
+                    break matched;
                 }
             };
             self.erase_pending = false;

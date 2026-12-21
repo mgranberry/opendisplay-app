@@ -206,7 +206,6 @@ class TransportAttempt {
   bool connectionObserved = false;
   bool isConnected = false;
   bool connectTerminal = true;
-  bool connectSucceeded = false;
   int connectSeq = 0;
   Future<void>? connectFuture;
   Completer<void>? disconnectConfirmed;
@@ -294,6 +293,8 @@ class TransportRunner {
 
   bool _bound = false;
   bool _closing = false;
+  bool _ownerUnregistered = false;
+  int _leaseReleaseCalls = 0;
   Future<void>? _bindFuture;
   Future<void>? _closeFuture;
   BigInt _ownerId = BigInt.zero;
@@ -324,6 +325,7 @@ class TransportRunner {
   bool get isBound => _bound;
   bool get isClosing => _closing;
   BigInt get ownerId => _ownerId;
+  int get debugLeaseReleaseCalls => _leaseReleaseCalls;
   bool get isUploading => _uploadingDeviceKeys.isNotEmpty;
   bool isUploadingDevice(String deviceKey) =>
       _uploadingDeviceKeys.contains(deviceKey);
@@ -1176,13 +1178,11 @@ class TransportRunner {
 
     attempt.connectAttempted = true;
     attempt.connectTerminal = false;
-    attempt.connectSucceeded = false;
     final connectFuture = _driver.connect(bleAddress);
     attempt.connectFuture = connectFuture;
     connectFuture.then(
       (_) {
         attempt.connectTerminal = true;
-        attempt.connectSucceeded = true;
       },
       onError: (_) {
         attempt.connectTerminal = true;
@@ -1496,6 +1496,9 @@ class TransportRunner {
               _recoveringTargets.remove(attempt.canonicalTargetId);
             }
             _finalizeLeaseAndJobRelease(attempt);
+            if (_closing && _recoveringTargets.isEmpty) {
+              unawaited(_unregisterOwnerOnce());
+            }
             _onStateChanged();
           }),
         );
@@ -1528,7 +1531,12 @@ class TransportRunner {
     }
     if (initialDisconnect != null) {
       try {
-        await initialDisconnect;
+        final confirmed = attempt.disconnectConfirmed;
+        if (confirmed != null) {
+          await Future.any<void>([initialDisconnect, confirmed.future]);
+        } else {
+          await initialDisconnect;
+        }
       } catch (_) {}
     }
     // Loop until connect is terminal AND no observed connection remains open.
@@ -1537,7 +1545,7 @@ class TransportRunner {
         lastDisconnectSeq = attempt.connectSeq;
         final retryDisconnect = _driver.disconnect(bleAddress);
         try {
-          await retryDisconnect;
+          await retryDisconnect.timeout(_gattDisconnectTimeout);
         } catch (_) {}
       }
       if (!attempt.isConnected) {
@@ -1560,12 +1568,15 @@ class TransportRunner {
     if (attempt.leaseAcquired && !attempt.leaseReleased && _bound) {
       attempt.leaseReleased = true;
       try {
-        frb.transportReleaseTargetLease(
+        final released = frb.transportReleaseTargetLease(
           canonicalTargetId: attempt.canonicalTargetId,
           ownerId: _ownerId,
           attemptId: attempt.attemptId,
           connectionGeneration: attempt.connectionGeneration,
         );
+        if (released) {
+          _leaseReleaseCalls += 1;
+        }
       } catch (_) {}
     }
     if (attempt.jobId != null && !attempt.jobIdReleased && _bound) {
@@ -1635,10 +1646,21 @@ class TransportRunner {
     return future;
   }
 
+  Future<void> _unregisterOwnerOnce() async {
+    if (_ownerUnregistered || !_bound || _ownerId <= BigInt.zero) return;
+    _ownerUnregistered = true;
+    await _ownerFencingChannel.unregisterOwner(_ownerId);
+  }
+
   Future<void> _executeClose(String reason) async {
     await retireAll(reason);
-    if (_bound && _ownerId > BigInt.zero) {
-      await _ownerFencingChannel.unregisterOwner(_ownerId);
+    // Keep `_ownerId` registered with native platform fencing while any
+    // deferred BLE teardown (`_recoveringTargets`) still holds a live Rust
+    // lease (`B1`): if Android destroys the engine before `connectionStream`
+    // emits `false`, `retireRegistration` sweeps `_ownerId` instead of
+    // orphaning the lease.
+    if (_recoveringTargets.isEmpty) {
+      await _unregisterOwnerOnce();
     }
   }
 }
