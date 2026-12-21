@@ -119,7 +119,9 @@ class MirrorBackgroundService : Service() {
             val appCtx = context.applicationContext
             CompanionDeviceBridge.startObservingAllAssociated(appCtx)
             if (!needsPersistentStandby(appCtx)) {
-                if (isPersistentAlive) {
+                // Never kill an actively running short-lived headless transfer (`OD-142`):
+                // `finishActiveRun` will stop the service cleanly once the run completes.
+                if (isPersistentAlive && !isRunning) {
                     try {
                         appCtx.stopService(Intent(appCtx, MirrorBackgroundService::class.java))
                     } catch (_: Exception) {
@@ -200,8 +202,9 @@ class MirrorBackgroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val rulesEnabled = MirrorJobScheduler.hasEnabledRules(applicationContext)
-        val canPersist = rulesEnabled && hasBluetoothConnectPermission(applicationContext)
-        persistentMode = canPersist
+        val canUseConnectedDevice = rulesEnabled && hasBluetoothConnectPermission(applicationContext)
+        val shouldPersist = needsPersistentStandby(applicationContext)
+        persistentMode = shouldPersist
 
         val action = intent?.action ?: ACTION_ENSURE_PERSISTENT
         val initialText = if (runActive) {
@@ -209,7 +212,7 @@ class MirrorBackgroundService : Service() {
         } else {
             lastIdleStatusText
         }
-        if (!startForegroundCompat(initialText, useConnectedDeviceOnly = canPersist)) {
+        if (!startForegroundCompat(initialText, useConnectedDeviceOnly = canUseConnectedDevice)) {
             if (rulesEnabled && action != ACTION_ENSURE_PERSISTENT) {
                 // Retain the trigger when OS FGS promotion fails after start acceptance.
                 MirrorJobScheduler.scheduleDelayed(applicationContext, 15_000L)

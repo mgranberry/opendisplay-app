@@ -75,6 +75,7 @@ Future<void> runBackgroundMirror() async {
   } catch (err) {
     status = 'error';
     summary = err.toString();
+    debugPrint('[bg_mirror] error: $err');
   } finally {
     try {
       await _bgChannel.invokeMethod<bool>('finishRun', {
