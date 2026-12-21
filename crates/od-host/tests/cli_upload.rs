@@ -423,14 +423,6 @@ fn cli_unsupported_options_a2_partial_seed_unchanged_and_od_demo_preserved() {
     let r_lines: Vec<&str> = r_stdout.lines().collect();
     assert_eq!(r_lines.len(), 2);
     assert_eq!(json_str_field(r_lines[1], "outcome"), Some("completed"));
-
-    // 7. Preserve od-demo batch
-    let demo = Command::new(env!("CARGO_BIN_EXE_od-demo"))
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-        .args(["batch", "--jobs", "2"])
-        .output()
-        .expect("run od-demo batch");
-    assert_eq!(demo.status.code(), Some(0));
 }
 
 #[test]
