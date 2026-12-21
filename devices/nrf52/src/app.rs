@@ -10,7 +10,7 @@ use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
 use od_device_ble::{ConfigCommitError, ConfigPersistence, MsdTelemetry, TransferTimings};
 use od_nrf::storage::{NrfFlashRegion, SharedFlash};
-#[cfg(feature = "ble")]
+#[cfg(any(feature = "ble", feature = "thread"))]
 use od_proto::identity::FirmwareTarget;
 use static_cell::StaticCell;
 
@@ -270,6 +270,52 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             return Err(ConfigCommitError::Failed);
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "thread")]
+struct NrfThreadControl<'a, 'd> {
+    persistence: &'a mut NrfConfigPersistence<'d>,
+    ident: od_device::control::DeviceIdentConfig,
+}
+
+#[cfg(feature = "thread")]
+impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
+    fn ident(&self) -> od_device::control::DeviceIdentConfig {
+        self.ident
+    }
+
+    fn current_config(&self) -> &[u8] {
+        self.persistence.current_config()
+    }
+
+    async fn commit_config(
+        &mut self,
+        blob: &[u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
+        self.persistence
+            .commit_config(blob)
+            .await
+            .map_err(|e| match e {
+                ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
+                ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
+            })
+    }
+
+    fn allow_write(&self) -> bool {
+        self.persistence.allow_write()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.persistence.clear_reboot_flag();
+    }
+
+    fn power_off(&mut self) -> bool {
+        self.persistence.power_off()
+    }
+
+    fn reboot(&mut self) -> ! {
+        self.persistence.reboot()
     }
 }
 
@@ -566,6 +612,15 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             if tcfg.flags.thread_enabled() {
                 drop(controller);
                 let _ = persistence.confirm_advertising_healthy().await;
+                let mut control = NrfThreadControl {
+                    persistence: &mut persistence,
+                    ident: od_device::control::DeviceIdentConfig {
+                        display: app_cfg.display,
+                        target: app_cfg.target,
+                        panel_ic_type: app_cfg.panel_ic_type,
+                        board: app_cfg.board,
+                    },
+                };
                 crate::thread::run_thread_server(
                     radio,
                     seed,
@@ -579,6 +634,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     },
                     &mut *device.borrow_mut(),
                     &mut sink,
+                    &mut control,
                 )
                 .await;
             }
@@ -672,6 +728,15 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         }
     };
 
+    let mut control = NrfThreadControl {
+        persistence: &mut persistence,
+        ident: od_device::control::DeviceIdentConfig {
+            display,
+            target: FirmwareTarget::Nrf52840,
+            panel_ic_type: PANEL.panel_ic_type,
+            board: Some("en04"),
+        },
+    };
     crate::thread::run_thread_server(
         thread_radio.0,
         thread_radio.1,
@@ -685,6 +750,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         },
         &mut *device.borrow_mut(),
         &mut sink,
+        &mut control,
     )
     .await;
 }

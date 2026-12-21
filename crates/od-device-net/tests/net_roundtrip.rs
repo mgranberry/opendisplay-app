@@ -1,6 +1,7 @@
 use core::convert::Infallible;
 
 use embedded_io_async::{ErrorType, Read, Write};
+use od_device::control::{ControlCommitError, DeviceControl, DeviceIdentConfig};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig, RadioCadenceState};
 use od_device_net::discovery::{encode_dns_sd_txt, SrpTxtMetadata};
@@ -9,6 +10,34 @@ use od_device_net::session::{serve_tcp_connection, PeerDecision, PeerOwnership};
 use od_device_net::thread_config::{ThreadDatasetTlv, ThreadTransportFlags, THREAD_DATASET_TLV_ID};
 use od_proto::config::{decode_config, FlexBuilder, FlexFraming, TlvView};
 use od_proto::generated::wire_constants as wire;
+use od_proto::identity::FirmwareTarget;
+
+struct TestControl {
+    display: DisplayConfiguration,
+}
+
+impl DeviceControl for TestControl {
+    fn ident(&self) -> DeviceIdentConfig {
+        DeviceIdentConfig {
+            display: self.display,
+            target: FirmwareTarget::Nrf52840,
+            panel_ic_type: 0x0013,
+            board: Some("test"),
+        }
+    }
+
+    fn current_config(&self) -> &[u8] {
+        &[]
+    }
+
+    async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+        Ok(())
+    }
+
+    fn reboot(&mut self) -> ! {
+        unreachable!("reboot not expected in unit test")
+    }
+}
 
 struct NoopDisplaySink;
 
@@ -143,26 +172,30 @@ fn tcp_session_handles_framed_read_ident_and_relaxes_cadence_on_eof() {
         rx_pos: 0,
         tx: Vec::new(),
     };
-    let mut device = SharedDevice::<64>::new(DisplayConfiguration {
+    let display = DisplayConfiguration {
         width: 8,
         height: 8,
         color_scheme: 0,
         supports_partial: false,
-    })
-    .unwrap();
+    };
+    let mut device = SharedDevice::<64>::new(display).unwrap();
     let mut sink = NoopDisplaySink;
+    let mut control = TestControl { display };
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut rx_buf = [0u8; 256];
     let mut chunk_buf = [0u8; 64];
+    let mut config_scratch = [0u8; 256];
     let mut now = 1_000u64;
 
     futures::executor::block_on(serve_tcp_connection(
         &mut stream,
         &mut device,
         &mut sink,
+        &mut control,
         &mut cadence,
         &mut rx_buf,
         &mut chunk_buf,
+        &mut config_scratch,
         || {
             now += 10;
             now
@@ -173,6 +206,8 @@ fn tcp_session_handles_framed_read_ident_and_relaxes_cadence_on_eof() {
     assert!(stream.tx.len() > LAN_HEADER_LEN);
     let reply_len = usize::from(u16::from_le_bytes([stream.tx[0], stream.tx[1]]));
     assert_eq!(stream.tx.len(), LAN_HEADER_LEN + reply_len);
+    assert_eq!(stream.tx[LAN_HEADER_LEN], wire::RESP_ACK as u8);
+    assert_eq!(stream.tx[LAN_HEADER_LEN + 1], wire::CMD_READ_IDENT as u8);
     assert_eq!(cadence.state(), RadioCadenceState::Idle);
 }
 

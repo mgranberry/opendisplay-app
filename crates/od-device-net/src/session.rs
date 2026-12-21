@@ -3,7 +3,13 @@
 //! Wi-Fi `embassy-net` TCP directly into [`od_device::SharedDevice`].
 
 use embedded_io_async::{Read, Write};
+use od_device::control::{
+    config_read_chunk_count, encode_config_chunk, encode_fw_version_reply, encode_ident_reply,
+    ControlCommitError, DeviceControl, MAX_CONFIG_CHUNK_FRAME_LEN, MAX_PROBE_REPLY_LEN,
+};
+use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use od_device::{DeviceError, DisplaySink, SharedDevice};
+use od_proto::generated::wire_constants as wire;
 
 use crate::cadence::RadioCadence;
 use crate::framing::{read_frame, write_frame, StreamFrameError};
@@ -88,26 +94,36 @@ pub enum TcpSessionError<IoErr, SinkErr> {
 /// Runs one OpenDisplay-over-TCP connection (`TCPlp` on Thread or `embassy-net`
 /// on Wi-Fi) to clean EOF or error using caller-supplied fixed scratch buffers.
 ///
+/// Handles transport-neutral control opcodes (`CMD_READ_IDENT`,
+/// `CMD_FIRMWARE_VERSION`, `CMD_CONFIG_READ`, `CMD_CONFIG_WRITE`/`CHUNK`,
+/// `CMD_POWER_OFF`, `CMD_REBOOT`) via `control` and delegates all display upload
+/// frames to `device` + `sink`.
+///
 /// Updates `cadence` on every frame, refresh completion, and disconnect so
 /// Thread SED poll periods stay fast during active transfers and relax cleanly.
 /// Always disconnects `generation` from `device` and aborts `sink` if an active
 /// upload was interrupted.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_tcp_connection<const CAPACITY: usize, S, D, ClockFn>(
+pub async fn serve_tcp_connection<const CAPACITY: usize, S, D, C, ClockFn>(
     stream: &mut S,
     device: &mut SharedDevice<CAPACITY>,
     sink: &mut D,
+    control: &mut C,
     cadence: &mut RadioCadence,
     rx_buf: &mut [u8],
     chunk_buf: &mut [u8],
+    config_scratch: &mut [u8],
     mut now_ms: ClockFn,
 ) -> Result<(), TcpSessionError<S::Error, D::Error>>
 where
     S: Read + Write,
     D: DisplaySink,
+    C: DeviceControl,
     ClockFn: FnMut() -> u64,
 {
     let generation = device.connect().map_err(TcpSessionError::Device)?;
+    let mut config_writer = ConfigWriteReassembler::new();
+    let mut pending_reboot = false;
 
     let outcome: Result<(), TcpSessionError<S::Error, D::Error>> = async {
         loop {
@@ -119,13 +135,125 @@ where
             };
 
             let t_rx = now_ms();
+            let frame = &rx_buf[..len];
+
+            // Handle transport-neutral control opcodes (0x00 prefix) identically to BLE.
+            if frame.len() >= 2 && frame[0] == 0x00 {
+                let cmd_lo = u32::from(frame[1]);
+                if frame.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
+                    let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
+                    let send = match encode_ident_reply(&control.ident(), &mut reply_buf) {
+                        Ok(n) => &reply_buf[..n],
+                        Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+                    };
+                    write_frame(stream, send)
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                    cadence.on_activity(t_rx, false);
+                    continue;
+                }
+                if frame.len() == 2 && cmd_lo == wire::CMD_FIRMWARE_VERSION {
+                    let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
+                    let send = match encode_fw_version_reply(&mut reply_buf) {
+                        Ok(n) => &reply_buf[..n],
+                        Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+                    };
+                    write_frame(stream, send)
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                    cadence.on_activity(t_rx, false);
+                    continue;
+                }
+                if frame.len() == 2 && cmd_lo == wire::CMD_CONFIG_READ {
+                    let blob = control.current_config();
+                    let chunks = config_read_chunk_count(blob.len());
+                    for idx in 0..chunks {
+                        let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
+                        let send = match encode_config_chunk(blob, idx, &mut cbuf) {
+                            Ok(n) => &cbuf[..n],
+                            Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+                        };
+                        write_frame(stream, send)
+                            .await
+                            .map_err(TcpSessionError::Frame)?;
+                    }
+                    control.clear_reboot_flag();
+                    cadence.on_activity(t_rx, false);
+                    continue;
+                }
+                if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
+                    let mut nack_buf = [wire::RESP_NACK as u8, frame[1], 0];
+                    let send: &[u8] = if device.is_upload_active() {
+                        nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
+                        &nack_buf
+                    } else {
+                        match config_writer.push(frame, config_scratch) {
+                            ConfigWriteStep::PendingAck => &[wire::RESP_ACK as u8, frame[1]],
+                            ConfigWriteStep::Complete(blob) => {
+                                if !control.allow_write() {
+                                    nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
+                                    &nack_buf
+                                } else {
+                                    match control.commit_config(blob).await {
+                                        Ok(()) => {
+                                            pending_reboot = true;
+                                            &[wire::RESP_ACK as u8, frame[1]]
+                                        }
+                                        Err(ControlCommitError::Busy) => {
+                                            nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
+                                            &nack_buf
+                                        }
+                                        Err(ControlCommitError::Failed) => {
+                                            nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
+                                            &nack_buf
+                                        }
+                                    }
+                                }
+                            }
+                            ConfigWriteStep::Nack(code) => {
+                                nack_buf[2] = code;
+                                &nack_buf
+                            }
+                        }
+                    };
+                    write_frame(stream, send)
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                    cadence.on_activity(t_rx, false);
+                    if pending_reboot {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if frame.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
+                    let accepted = control.power_off();
+                    let reply = if accepted {
+                        [wire::RESP_ACK as u8, frame[1]]
+                    } else {
+                        [wire::RESP_NACK as u8, frame[1]]
+                    };
+                    write_frame(stream, &reply)
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                    if accepted {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if frame.len() == 2 && cmd_lo == wire::CMD_REBOOT {
+                    let ack = [wire::RESP_ACK as u8, frame[1]];
+                    write_frame(stream, &ack)
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
+                    pending_reboot = true;
+                    return Ok(());
+                }
+            }
+
             let reply = device
-                .on_request_with_async_sink(
-                    generation,
-                    &rx_buf[..len],
-                    chunk_buf,
-                    async |offset, chunk| sink.write_chunk(offset as usize, chunk).await,
-                )
+                .on_request_with_async_sink(generation, frame, chunk_buf, async |offset, chunk| {
+                    sink.write_chunk(offset as usize, chunk).await
+                })
                 .await
                 .map_err(TcpSessionError::Device)?;
 
@@ -169,6 +297,9 @@ where
         sink.abort().await;
     }
     cadence.on_disconnect();
+    if pending_reboot {
+        control.reboot();
+    }
     outcome
 }
 

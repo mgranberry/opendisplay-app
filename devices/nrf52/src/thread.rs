@@ -8,6 +8,7 @@ use embassy_futures::join::join3;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config as NetConfig, ConfigV6, Ipv6Cidr, StackResources, StaticConfigV6};
 use embassy_time::{Duration, Instant, Timer};
+use od_device::control::DeviceControl;
 use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
 use od_device_net::session::serve_tcp_connection;
@@ -101,12 +102,13 @@ pub struct ThreadServerConfig<'a> {
 
 /// Runs OpenThread (SED) + SRP registration (`_opendisplay._tcp`) + `embassy-net`
 /// IPv6 TCP server feeding [`od_device_net::session::serve_tcp_connection`].
-pub async fn run_thread_server<const CAPACITY: usize, D: DisplaySink>(
+pub async fn run_thread_server<const CAPACITY: usize, D: DisplaySink, C: DeviceControl>(
     radio: nrf_802154::Radio<'static>,
     rng_seed: [u8; 32],
     cfg: ThreadServerConfig<'_>,
     device: &mut SharedDevice<CAPACITY>,
     sink: &mut D,
+    control: &mut C,
 ) -> ! {
     let mut ot_radio = NrfRadio::new(radio);
     let radio_caps = match ot_radio.init().await {
@@ -258,6 +260,7 @@ pub async fn run_thread_server<const CAPACITY: usize, D: DisplaySink>(
         let mut tcp_tx = [0u8; TCP_TX_BUF_LEN];
         let mut rx_buf = [0u8; FRAME_RX_BUF_LEN];
         let mut chunk_buf = [0u8; CHUNK_BUF_LEN];
+        let mut config_scratch = [0u8; od_device::storage::MAX_PERSISTED_CONFIG_LEN];
         let mut cadence = RadioCadence::new(RadioCadenceConfig {
             idle_poll_ms: u32::from(idle_ms),
             active_poll_ms: u32::from(active_ms),
@@ -278,9 +281,11 @@ pub async fn run_thread_server<const CAPACITY: usize, D: DisplaySink>(
                 &mut socket,
                 device,
                 sink,
+                control,
                 &mut cadence,
                 &mut rx_buf,
                 &mut chunk_buf,
+                &mut config_scratch,
                 || Instant::now().as_millis(),
             )
             .await;

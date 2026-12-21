@@ -21,10 +21,10 @@ use od_device::{
     DeviceError, DeviceLogger, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink,
     LoggingSink, PartialRect, RefreshMode, SharedDevice, MAX_DEVICE_REPLY_LEN,
 };
-use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
+use od_proto::config_read::NEXT_DATA_LEN;
 use od_proto::generated::wire_constants as wire;
-use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, IdentityTail};
-use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
+use od_proto::identity::FirmwareTarget;
+use od_proto::response::{EncodeError, ResponseEncoder};
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
@@ -56,9 +56,6 @@ const SESSION_SCRATCH_LEN: usize = 4096;
 /// data) regardless of panel resolution or compression ratio while keeping the
 /// steady-state streaming hot path 100% zero-copy.
 const PRE_INIT_WIRE_STAGE_LEN: usize = 12 * 1024;
-const FW_VERSION_MAJOR: u8 = 3;
-const FW_VERSION_MINOR: u8 = 0;
-const FW_VERSION_SHA: &[u8] = b"rodie-0.1.0";
 /// Maximum interval without an accepted upload command or completed image.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Gratuitous Pipe SACK idle delay when `ack_every > 1` leaves unacknowledged frames.
@@ -587,48 +584,25 @@ pub fn encode_ident_reply(
     config: &ApplicationConfiguration<'_>,
     out: &mut [u8],
 ) -> Result<usize, EncodeError> {
-    let displays = [DisplayIdentity {
-        panel_ic_type: config.panel_ic_type,
-        pixel_width: config.display.width,
-        pixel_height: config.display.height,
-        color_scheme: config.display.color_scheme,
-    }];
-    let ident = DeviceIdentity::new(
-        wire::OD_PROTOCOL_VERSION_MINOR as u8,
-        config.target,
-        &displays,
-        Some(IdentityTail {
-            flags: wire::OD_IDENT_FLAG_CONFIG_DRIVEN as u8,
-            max_config: 4096,
-            max_seq_steps: 255,
-            escapes: (wire::OD_IDENT_ESC_WINDOW | wire::OD_IDENT_ESC_FILL) as u8,
+    od_device::control::encode_ident_reply(
+        &od_device::control::DeviceIdentConfig {
+            display: config.display,
+            target: config.target,
+            panel_ic_type: config.panel_ic_type,
             board: config.board,
-            extra: &[],
-        }),
+        },
+        out,
     )
-    .map_err(|_| EncodeError::InvalidParameter)?;
-    ResponseEncoder::encode_read_ident(&ident, out)
 }
 
 /// Encode `CMD_FIRMWARE_VERSION` (`0x0043`) reply.
 pub fn encode_fw_version_reply(out: &mut [u8]) -> Result<usize, EncodeError> {
-    let needed = 5 + FW_VERSION_SHA.len();
-    let slot = out.get_mut(..needed).ok_or(EncodeError::BufferTooShort)?;
-    slot[0] = wire::RESP_ACK as u8;
-    slot[1] = wire::CMD_FIRMWARE_VERSION as u8;
-    slot[2] = FW_VERSION_MAJOR;
-    slot[3] = FW_VERSION_MINOR;
-    slot[4] = FW_VERSION_SHA.len() as u8;
-    slot[5..needed].copy_from_slice(FW_VERSION_SHA);
-    Ok(needed)
+    od_device::control::encode_fw_version_reply(out)
 }
 
 /// Number of `CMD_CONFIG_READ` (`0x0040`) notification chunks required for `blob_len`.
 pub const fn config_read_chunk_count(blob_len: usize) -> u16 {
-    if blob_len <= FIRST_DATA_LEN {
-        return 1;
-    }
-    1 + (blob_len - FIRST_DATA_LEN).div_ceil(NEXT_DATA_LEN) as u16
+    od_device::control::config_read_chunk_count(blob_len)
 }
 
 /// Encode one `CMD_CONFIG_READ` (`0x0040`) notification chunk from `blob`.
@@ -637,31 +611,7 @@ pub fn encode_config_chunk(
     chunk_index: u16,
     out: &mut [u8],
 ) -> Result<usize, EncodeError> {
-    if chunk_index == 0 {
-        let total = u16::try_from(blob.len()).map_err(|_| EncodeError::InvalidParameter)?;
-        let end = blob.len().min(FIRST_DATA_LEN);
-        return ResponseEncoder::encode_config_read_chunk(
-            ConfigReadChunk {
-                chunk_index: 0,
-                total_len: Some(total),
-                data: &blob[..end],
-            },
-            out,
-        );
-    }
-    let start = FIRST_DATA_LEN + usize::from(chunk_index - 1) * NEXT_DATA_LEN;
-    if start >= blob.len() {
-        return Err(EncodeError::InvalidParameter);
-    }
-    let end = (start + NEXT_DATA_LEN).min(blob.len());
-    ResponseEncoder::encode_config_read_chunk(
-        ConfigReadChunk {
-            chunk_index,
-            total_len: None,
-            data: &blob[start..end],
-        },
-        out,
-    )
+    od_device::control::encode_config_chunk(blob, chunk_index, out)
 }
 
 /// Controller capabilities required for link-speed tuning
@@ -3410,7 +3360,7 @@ mod tests {
         };
         let mut buf = [0u8; MAX_PROBE_REPLY_LEN];
         let len = encode_ident_reply(&cfg, &mut buf).unwrap();
-        let decoded = DeviceIdentity::decode(&buf[..len]).unwrap();
+        let decoded = od_proto::identity::DeviceIdentity::decode(&buf[..len]).unwrap();
         assert_eq!(decoded.target, FirmwareTarget::Esp32);
         assert_eq!(decoded.primary_panel(), Some((800, 480)));
         assert_eq!(decoded.displays()[0].panel_ic_type, 0x0027);
@@ -3451,7 +3401,7 @@ mod tests {
         cfg.apply_config(builder.finish().unwrap());
         let mut buf = [0; MAX_PROBE_REPLY_LEN];
         let len = encode_ident_reply(&cfg, &mut buf).unwrap();
-        let decoded = DeviceIdentity::decode(&buf[..len]).unwrap();
+        let decoded = od_proto::identity::DeviceIdentity::decode(&buf[..len]).unwrap();
         assert_eq!(decoded.primary_panel(), Some((400, 300)));
         assert_eq!(decoded.displays()[0].panel_ic_type, 2);
     }
