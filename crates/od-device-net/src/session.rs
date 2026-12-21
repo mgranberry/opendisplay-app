@@ -296,12 +296,11 @@ where
         sink.abort().await;
     }
     if reply.begin_frame_pending {
-        if let Some(display) = reply.active_display {
-            sink.select_drive_mode(reply.drive_mode);
-            sink.begin_frame(display, reply.partial_rect)
-                .await
-                .map_err(TcpSessionError::Sink)?;
-        }
+        let display = reply.active_display.unwrap_or(control.ident().display);
+        sink.select_drive_mode(reply.drive_mode);
+        sink.begin_frame(display, reply.partial_rect)
+            .await
+            .map_err(TcpSessionError::Sink)?;
     }
 
     if !reply.response().is_empty() {
