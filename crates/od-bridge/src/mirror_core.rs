@@ -16,12 +16,13 @@ pub const MIRROR_SCHEMA_VERSION: u32 = 1;
 /// Default lease lifetime for an in-flight delivery claim if an engine crashes.
 pub const DEFAULT_CLAIM_TTL_MS: i64 = 120_000;
 
-/// Minimum allowed rule interval in seconds.
-pub const MIN_INTERVAL_SECONDS_FLOOR: i64 = 10;
-/// Maximum allowed rule interval in seconds (24 hours).
-pub const MAX_INTERVAL_SECONDS_CEIL: i64 = 86_400;
-/// Minimum allowed heartbeat interval in seconds.
-pub const MIN_HEARTBEAT_SECONDS_FLOOR: i64 = 30;
+pub use od_host::mirror_kernel::{
+    admission_eligible_at_ms_for, backoff_duration_ms, backoff_ready_at_ms_for,
+    cooldown_ready_at_ms_for, effective_heartbeat_ms_for, lease_release, lease_retire_owner,
+    lease_try_acquire, next_heartbeat_at_ms_for, normalized_min_ms_for,
+    should_clear_pending_on_complete, ClaimFenceTuple, InboxWatermarkState, TargetLeaseSlot,
+    MAX_INTERVAL_SECONDS_CEIL, MIN_HEARTBEAT_SECONDS_FLOOR, MIN_INTERVAL_SECONDS_FLOOR,
+};
 
 /// Privacy level ordered from least to most restrictive (`full < sender < icon`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -217,31 +218,14 @@ pub struct MirrorRuleUpsert {
     pub base_revision: Option<u64>,
 }
 
-/// Failure backoff duration in milliseconds (`0 -> 0`, `1 -> 2m`, `2 -> 5m`, `3+ -> 15m`).
-pub fn backoff_duration_ms(failure_count: u32) -> i64 {
-    match failure_count {
-        0 => 0,
-        1 => 120_000,
-        2 => 300_000,
-        _ => 900_000,
-    }
-}
-
 impl MirrorRule {
     pub fn normalized_min_ms(&self) -> i64 {
-        self.min_interval_seconds
-            .clamp(MIN_INTERVAL_SECONDS_FLOOR, MAX_INTERVAL_SECONDS_CEIL)
-            * 1_000
+        normalized_min_ms_for(self.min_interval_seconds)
     }
 
     /// Effective heartbeat interval in ms, guaranteed `>= normalized_min_ms()`.
     pub fn effective_heartbeat_ms(&self) -> Option<i64> {
-        let max_sec = self.max_interval_seconds?;
-        if max_sec < MIN_HEARTBEAT_SECONDS_FLOOR {
-            return None;
-        }
-        let max_ms = max_sec.clamp(MIN_HEARTBEAT_SECONDS_FLOOR, MAX_INTERVAL_SECONDS_CEIL) * 1_000;
-        Some(max_ms.max(self.normalized_min_ms()))
+        effective_heartbeat_ms_for(self.min_interval_seconds, self.max_interval_seconds)
     }
 
     /// Timestamp when failure backoff expires for `target_key` (0 if none).
@@ -251,34 +235,36 @@ impl MirrorRule {
             .get(target_key)
             .copied()
             .unwrap_or(0);
-        let Some(last_fail) = self.last_failed_by_target_ms.get(target_key).copied() else {
-            return 0;
-        };
-        if count == 0 || last_fail < 0 {
-            return 0;
-        }
-        last_fail.saturating_add(backoff_duration_ms(count))
+        let last_fail = self.last_failed_by_target_ms.get(target_key).copied();
+        backoff_ready_at_ms_for(count, last_fail)
     }
 
     /// Timestamp when minimum cooldown expires for `target_key` (0 if never sent).
     pub fn cooldown_ready_at_ms(&self, target_key: &str) -> i64 {
-        match self.last_sent_by_target_ms.get(target_key).copied() {
-            Some(last) if last >= 0 => last.saturating_add(self.normalized_min_ms()),
-            _ => 0,
-        }
+        cooldown_ready_at_ms_for(
+            self.min_interval_seconds,
+            self.last_sent_by_target_ms.get(target_key).copied(),
+        )
     }
 
     /// Earliest timestamp when `target_key` is eligible to admit a *new* event:
     /// `max(cooldown_ready_at, backoff_ready_at, retry_after)`.
     pub fn admission_eligible_at_ms(&self, target_key: &str) -> i64 {
-        let cool = self.cooldown_ready_at_ms(target_key);
-        let backoff = self.backoff_ready_at_ms(target_key);
         let retry = self
             .retry_after_by_target_ms
             .get(target_key)
             .copied()
             .unwrap_or(0);
-        cool.max(backoff).max(retry)
+        admission_eligible_at_ms_for(
+            self.min_interval_seconds,
+            self.last_sent_by_target_ms.get(target_key).copied(),
+            self.failure_count_by_target
+                .get(target_key)
+                .copied()
+                .unwrap_or(0),
+            self.last_failed_by_target_ms.get(target_key).copied(),
+            retry,
+        )
     }
 
     /// Effective refresh mode: promotes first send (`last_sent == None`) and
@@ -309,19 +295,14 @@ impl MirrorRule {
     /// `max(last_sent, last_heartbeat_resolved)` once the target has sent at
     /// least once.
     pub fn next_heartbeat_at_ms(&self, target_key: &str) -> Option<i64> {
-        let hb_ms = self.effective_heartbeat_ms()?;
-        let last_sent = self
-            .last_sent_by_target_ms
-            .get(target_key)
-            .copied()
-            .filter(|&t| t >= 0)?;
-        let last_resolved = self
-            .heartbeat_resolved_at_by_target_ms
-            .get(target_key)
-            .copied()
-            .unwrap_or(i64::MIN);
-        let anchor = last_sent.max(last_resolved);
-        Some(anchor.saturating_add(hb_ms))
+        next_heartbeat_at_ms_for(
+            self.min_interval_seconds,
+            self.max_interval_seconds,
+            self.last_sent_by_target_ms.get(target_key).copied(),
+            self.heartbeat_resolved_at_by_target_ms
+                .get(target_key)
+                .copied(),
+        )
     }
 
     pub fn is_heartbeat_due(&self, target_key: &str, now_ms: i64) -> bool {

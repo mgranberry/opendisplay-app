@@ -29,3 +29,6 @@ od-device = { path = "../od-device", features = ["epd", "bounded-inflate"] }
 embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 embedded-hal = "1"
 embedded-hal-async = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
