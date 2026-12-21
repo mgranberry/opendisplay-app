@@ -208,6 +208,7 @@ pub fn is_job_cancelled(job_id: u64) -> bool {
 /// Releases any early-cancellation marker when a job exits before entering Rust.
 #[flutter_rust_bridge::frb(sync)]
 pub fn release_job_id(job_id: u64) {
+    crate::ble::discard_prepared_upload_frame(job_id);
     let mut st = cancel_state().lock().unwrap_or_else(|e| e.into_inner());
     st.1.remove(&job_id);
 }
@@ -660,6 +661,12 @@ pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfi
     crate::ble::ble_get_cached_tag_config(device_key)
 }
 
+/// Pre-dithers an upload frame *before* opening a BLE connection whenever the
+/// tag's config snapshot is already cached (`OD-154`).
+pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, String> {
+    crate::ble::ble_prepare_upload_frame(req)
+}
+
 /// Self-contained per-connection BLE session handle owned directly by Dart.
 ///
 /// Each connected BLE tag creates its own `BleLink` with isolated TX/progress
@@ -781,6 +788,7 @@ pub fn mirror_store_init(
     legacy_layouts_json: Option<String>,
     now_ms: i64,
 ) -> Result<String, String> {
+    crate::ble::init_tag_cache_from_store_path(&store_path);
     let doc = crate::mirror_store::mirror_store_init(
         std::path::Path::new(&store_path),
         legacy_rules_json.as_deref(),

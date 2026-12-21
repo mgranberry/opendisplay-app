@@ -834,52 +834,64 @@ class TransportRunner {
           ? colorSchemeWire
           : knownScheme;
 
-      final report = routeKind == 'lan'
-          ? await _runLanUpload(
-              attempt,
-              frb_lan.LanUploadRequest(
-                jobId: jobId,
-                host: binding.lanEndpoint!.host,
-                port: binding.lanEndpoint!.port,
-                deviceKey: binding.canonicalTargetId,
-                encodedImage: encodedImage ?? Uint8List(0),
-                width: knownWidth,
-                height: knownHeight,
-                colorSchemeWire: effectiveWire,
-                driveMode: driveMode,
-                rotationDeg: rotationDeg,
-                fitMode: fitMode,
-                contrast: contrast,
-                autoContrast: autoContrast,
-                algorithm: algorithm,
-                refreshMode: refreshMode,
-              ),
-            )
-          : await _runWithBleLink(
-              attempt,
-              jobId,
-              binding,
-              (link) => link.runUpload(
-                req: frb_ble.BleUploadSessionRequest(
-                  jobId: jobId,
-                  deviceKey: deviceKey,
-                  simulated: _simulated,
-                  fixtureName: null,
-                  width: knownWidth,
-                  height: knownHeight,
-                  colorSchemeWire: effectiveWire,
-                  driveMode: driveMode,
-                  rgba: Uint8List(0),
-                  encodedImage: encodedImage ?? Uint8List(0),
-                  rotationDeg: rotationDeg,
-                  fitMode: fitMode,
-                  contrast: contrast,
-                  autoContrast: autoContrast,
-                  algorithm: algorithm,
-                  refreshMode: refreshMode,
-                ),
-              ),
-            );
+      final frb_ble.BleSessionReport report;
+      if (routeKind == 'lan') {
+        report = await _runLanUpload(
+          attempt,
+          frb_lan.LanUploadRequest(
+            jobId: jobId,
+            host: binding.lanEndpoint!.host,
+            port: binding.lanEndpoint!.port,
+            deviceKey: binding.canonicalTargetId,
+            encodedImage: encodedImage ?? Uint8List(0),
+            width: knownWidth,
+            height: knownHeight,
+            colorSchemeWire: effectiveWire,
+            driveMode: driveMode,
+            rotationDeg: rotationDeg,
+            fitMode: fitMode,
+            contrast: contrast,
+            autoContrast: autoContrast,
+            algorithm: algorithm,
+            refreshMode: refreshMode,
+          ),
+        );
+      } else {
+        final bleReq = frb_ble.BleUploadSessionRequest(
+          jobId: jobId,
+          deviceKey: deviceKey,
+          simulated: _simulated,
+          fixtureName: null,
+          width: knownWidth,
+          height: knownHeight,
+          colorSchemeWire: effectiveWire,
+          driveMode: driveMode,
+          rgba: Uint8List(0),
+          encodedImage: encodedImage ?? Uint8List(0),
+          rotationDeg: rotationDeg,
+          fitMode: fitMode,
+          contrast: contrast,
+          autoContrast: autoContrast,
+          algorithm: algorithm,
+          refreshMode: refreshMode,
+        );
+        // Race-to-sleep (`OD-154`): dither locally *before* opening BLE
+        // whenever the tag snapshot is already cached.
+        if (!_simulated) {
+          try {
+            await frb.blePrepareUploadFrame(req: bleReq);
+          } catch (_) {
+            // Non-fatal: `runUpload` will dither after probe/connect if needed.
+          }
+          _checkAttemptAlive(attempt);
+        }
+        report = await _runWithBleLink(
+          attempt,
+          jobId,
+          binding,
+          (link) => link.runUpload(req: bleReq),
+        );
+      }
 
       if (_closing) return null;
       _lastReport = report;

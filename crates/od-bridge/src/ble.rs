@@ -364,8 +364,18 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
     }
 }
 
-/// Pure read-mostly cross-session cache of probed tag metadata, palettes, and
-/// verified mono partial baselines shared between BLE and LAN uploads.
+pub(crate) struct PreparedUploadFrame {
+    pub(crate) device_key: String,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) scheme: ColorScheme,
+    pub(crate) drive_mode: Option<u8>,
+    pub(crate) frame: IndexedFrame,
+}
+
+/// Pure read-mostly cross-session cache of probed tag metadata, palettes,
+/// pre-dithered upload frames, and verified mono partial baselines shared
+/// between BLE and LAN uploads.
 ///
 /// Holds NO connections, NO sessions, NO sinks, and NO wakers.
 #[derive(Default)]
@@ -375,9 +385,64 @@ pub(crate) struct DeviceCache {
     pub(crate) known_configs: HashMap<String, BleProbedTagConfig>,
     pub(crate) known_snapshots: HashMap<String, od_host::coordinator::types::DeviceSnapshot>,
     pub(crate) known_baselines: HashMap<String, (u32, IndexedFrame)>,
+    pub(crate) prepared_frames: HashMap<u64, PreparedUploadFrame>,
+    pub(crate) cache_file_path: Option<std::path::PathBuf>,
 }
 
+const MAX_PREPARED_FRAMES: usize = 8;
+
 impl DeviceCache {
+    fn persist_snapshots_best_effort(&self) {
+        let Some(path) = self.cache_file_path.as_ref() else {
+            return;
+        };
+        let mut map = std::collections::BTreeMap::new();
+        for (key, snap) in &self.known_snapshots {
+            if let Some(cached) =
+                od_host::coordinator::types::CachedTagSnapshot::from_device_snapshot(snap)
+            {
+                map.insert(key.clone(), cached);
+            }
+        }
+        let Ok(bytes) = serde_json::to_vec(&map) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn load_snapshots_from_disk(&mut self) {
+        let Some(path) = self.cache_file_path.as_ref() else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(map) = serde_json::from_slice::<
+            std::collections::BTreeMap<String, od_host::coordinator::types::CachedTagSnapshot>,
+        >(&bytes) else {
+            return;
+        };
+        for (key, cached) in map {
+            let snap = cached.into_device_snapshot(DeviceId(0));
+            let Some((panel_w, panel_h)) = snap.panel else {
+                continue;
+            };
+            let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
+            let probed_cfg =
+                build_probed_tag_config(&key, true, panel_w, panel_h, probed_scheme, &snap);
+            self.known_panels
+                .entry(key.clone())
+                .or_insert((panel_w, panel_h, probed_scheme));
+            self.known_configs.entry(key.clone()).or_insert(probed_cfg);
+            self.known_snapshots.entry(key).or_insert(snap);
+        }
+    }
     pub(crate) fn lookup_partial_baseline(
         &self,
         device_key: &str,
@@ -422,6 +487,115 @@ impl DeviceCache {
 pub(crate) fn device_cache() -> &'static Mutex<DeviceCache> {
     static CACHE: OnceLock<Mutex<DeviceCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(DeviceCache::default()))
+}
+
+/// Initializes persistent tag snapshot caching in the same directory as the
+/// mirror state store (shared across foreground Flutter and Android headless
+/// background engines, `OD-154`).
+pub(crate) fn init_tag_cache_from_store_path(store_path: &str) {
+    let p = std::path::Path::new(store_path);
+    let cache_path = p
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("tag_config_cache_v1.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("tag_config_cache_v1.json"));
+    let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.cache_file_path.as_ref() != Some(&cache_path) {
+        cache.cache_file_path = Some(cache_path);
+        cache.load_snapshots_from_disk();
+    }
+}
+
+/// Discards any pre-dithered frame associated with `job_id` when the job is
+/// released or cancelled before `run_upload` consumes it.
+pub(crate) fn discard_prepared_upload_frame(job_id: u64) {
+    device_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .prepared_frames
+        .remove(&job_id);
+}
+
+/// Pre-dithers an upload frame *before* opening a BLE connection whenever the
+/// tag's [`DeviceSnapshot`] is already cached (`OD-154`). Returns `Ok(true)` if
+/// a frame was prepared and cached for `req.job_id`, or `Ok(false)` on cache miss.
+pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, String> {
+    if req.fixture_name.is_some() || (req.rgba.is_empty() && req.encoded_image.is_empty()) {
+        return Ok(false);
+    }
+    let snap = {
+        let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .known_snapshots
+            .get(&req.device_key)
+            .filter(|s| s.panel.is_some())
+            .cloned()
+    };
+    let Some(snap) = snap else {
+        return Ok(false);
+    };
+    let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
+    if panel_w == 0 || panel_h == 0 {
+        return Ok(false);
+    }
+    let probed_scheme = resolve_probed_scheme(&snap, req.color_scheme_wire);
+    let (scheme, resolved_drive_mode) = resolve_upload_scheme_and_mode(
+        Some(&snap),
+        probed_scheme,
+        req.color_scheme_wire,
+        req.drive_mode,
+    )?;
+    let palette = resolve_device_palette(
+        &req.device_key,
+        scheme,
+        resolved_drive_mode,
+        &snap.calibrations,
+    )?;
+    let mut frame = dither_upload_input(
+        panel_w,
+        panel_h,
+        scheme,
+        &palette,
+        &DitherInput {
+            rgba: req.rgba,
+            encoded_image: req.encoded_image,
+            rotation_deg: req.rotation_deg,
+            fit_mode: req.fit_mode,
+            contrast: req.contrast,
+            auto_contrast: req.auto_contrast,
+            algorithm: req.algorithm,
+        },
+    )?;
+    if frame.scheme == ColorScheme::Gray4Bpp2 {
+        if let Some(target_map) = snap.gray4_code_map {
+            remap_gray4_pixels(&mut frame.pixels, target_map);
+        }
+    }
+    let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .known_panels
+        .insert(req.device_key.clone(), (panel_w, panel_h, probed_scheme));
+    cache.known_palettes.insert(
+        (req.device_key.clone(), scheme as u8, resolved_drive_mode),
+        palette,
+    );
+    if cache.prepared_frames.len() >= MAX_PREPARED_FRAMES {
+        if let Some(evict_id) = cache.prepared_frames.keys().next().copied() {
+            cache.prepared_frames.remove(&evict_id);
+        }
+    }
+    cache.prepared_frames.insert(
+        req.job_id,
+        PreparedUploadFrame {
+            device_key: req.device_key,
+            width: panel_w,
+            height: panel_h,
+            scheme,
+            drive_mode: resolved_drive_mode,
+            frame,
+        },
+    );
+    Ok(true)
 }
 
 fn next_owner_counter() -> &'static AtomicU64 {
@@ -1103,6 +1277,7 @@ impl BleLinkHandle {
                 cache
                     .known_snapshots
                     .insert(device_key.clone(), snap.clone());
+                cache.persist_snapshots_best_effort();
             }
             cache.known_configs.insert(device_key, probed_cfg.clone());
         }
@@ -1130,7 +1305,13 @@ impl BleLinkHandle {
             inner.emit_progress("probing", 0.15, 0, 0, 0);
         }
 
-        let spec_dither = if req.fixture_name.is_none() {
+        let pre_dithered = device_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prepared_frames
+            .remove(&req.job_id);
+
+        let spec_dither = if req.fixture_name.is_none() && pre_dithered.is_none() {
             let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
             let dims = if req.width > 0 && req.height > 0 {
                 let cached = cache.known_panels.get(&req.device_key).copied();
@@ -1182,6 +1363,7 @@ impl BleLinkHandle {
             .get(&req.device_key)
             .filter(|s| s.panel.is_some())
             .cloned();
+        let mut was_fresh_probe = false;
         let ProbeOutput {
             coord,
             dev,
@@ -1192,6 +1374,7 @@ impl BleLinkHandle {
         } = if let Some(cached) = cached_snapshot {
             cached_probe_output(&req.device_key, panel_hint, cached)?
         } else {
+            was_fresh_probe = true;
             match run_probe_phase(&req.device_key, panel_hint, &mut transport, &cancel_flag).await?
             {
                 ProbeResult::Completed(out) => *out,
@@ -1227,6 +1410,9 @@ impl BleLinkHandle {
                     cache
                         .known_snapshots
                         .insert(req.device_key.clone(), snap.clone());
+                    if was_fresh_probe {
+                        cache.persist_snapshots_best_effort();
+                    }
                 }
             }
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1237,8 +1423,16 @@ impl BleLinkHandle {
         }
         let (att_mtu, max_write_value, max_write_nr_value) = self.limits_snapshot();
 
-        let mut frame = if let Some(name) = req.fixture_name.as_deref() {
-            load_named_fixture(name)?
+        let (mut frame, already_remapped) = if let Some(name) = req.fixture_name.as_deref() {
+            (load_named_fixture(name)?, false)
+        } else if let Some(prepared) = pre_dithered.filter(|p| {
+            p.device_key == req.device_key
+                && p.width == panel_w
+                && p.height == panel_h
+                && p.scheme == scheme
+                && p.drive_mode == resolved_drive_mode
+        }) {
+            (prepared.frame, true)
         } else {
             if panel_w == 0 || panel_h == 0 {
                 return Err("panel dimensions unknown after ReadConfig".to_owned());
@@ -1260,7 +1454,7 @@ impl BleLinkHandle {
                     palette.clone(),
                 );
             }
-            match speculative_task.take() {
+            let f = match speculative_task.take() {
                 Some(task) if task.matches(panel_w, panel_h, scheme, palette_sha256) => {
                     self.inner
                         .lock()
@@ -1291,9 +1485,10 @@ impl BleLinkHandle {
                     .wait()
                     .await?
                 }
-            }
+            };
+            (f, false)
         };
-        if frame.scheme == ColorScheme::Gray4Bpp2 {
+        if !already_remapped && frame.scheme == ColorScheme::Gray4Bpp2 {
             if let Some(target_map) = snap.gray4_code_map {
                 remap_gray4_pixels(&mut frame.pixels, target_map);
             }
@@ -1918,6 +2113,80 @@ pub(crate) fn resolve_device_palette(
     DisplayPalette::builtin(scheme).map_err(|e| e.to_string())
 }
 
+fn dither_upload_input(
+    panel_w: u16,
+    panel_h: u16,
+    scheme: ColorScheme,
+    palette: &DisplayPalette,
+    input: &DitherInput,
+) -> Result<IndexedFrame, String> {
+    let algorithm = input
+        .algorithm
+        .parse::<DitherAlgorithm>()
+        .unwrap_or(DitherAlgorithm::Burkes);
+    let contrast = if input.contrast.is_finite() && input.contrast >= 0.0 {
+        input.contrast
+    } else {
+        1.0
+    };
+    let settings = crate::api::resolve_render_settings(
+        scheme,
+        algorithm,
+        contrast,
+        1.0,
+        1.0,
+        input.auto_contrast,
+    );
+    let rendered = if !input.encoded_image.is_empty() {
+        let user_rotation = match input.rotation_deg % 360 {
+            90 => Rotation::Deg90,
+            180 => Rotation::Deg180,
+            270 => Rotation::Deg270,
+            _ => Rotation::Deg0,
+        };
+        let fit = input.fit_mode.parse::<FitMode>().unwrap_or(FitMode::Cover);
+        let transform = SourceTransform {
+            device_rotation: Rotation::Deg0,
+            user_rotation,
+            fit,
+            background_rgb: [255, 255, 255],
+        };
+        let (_norm, res) = dither_image_bytes(
+            &input.encoded_image,
+            panel_w,
+            panel_h,
+            transform,
+            DecodeLimits::default(),
+            palette,
+            &settings,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        res
+    } else {
+        let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
+        let synthetic;
+        let rgba: &[u8] = if input.rgba.is_empty() {
+            synthetic = synthetic_panel_rgba(panel_w, panel_h);
+            &synthetic
+        } else if input.rgba.len() == expected_rgba {
+            &input.rgba
+        } else {
+            return Err(format!(
+                "invalid rgba length {}, expected {expected_rgba}",
+                input.rgba.len()
+            ));
+        };
+        dither_rgba(panel_w, panel_h, rgba, palette, &settings).map_err(|e| e.to_string())?
+    };
+    Ok(IndexedFrame {
+        width: rendered.width,
+        height: rendered.height,
+        scheme: rendered.scheme,
+        layout: FrameLayout::default(),
+        pixels: rendered.canonical_pixels,
+    })
+}
+
 fn spawn_dither_task(
     panel_w: u16,
     panel_h: u16,
@@ -1929,72 +2198,7 @@ fn spawn_dither_task(
     let shared: DitherShared = Arc::new(Mutex::new((None, None)));
     let bg = Arc::clone(&shared);
     std::thread::spawn(move || {
-        let res = (|| -> Result<IndexedFrame, String> {
-            let algorithm = input
-                .algorithm
-                .parse::<DitherAlgorithm>()
-                .unwrap_or(DitherAlgorithm::Burkes);
-            let contrast = if input.contrast.is_finite() && input.contrast >= 0.0 {
-                input.contrast
-            } else {
-                1.0
-            };
-            let settings = crate::api::resolve_render_settings(
-                scheme,
-                algorithm,
-                contrast,
-                1.0,
-                1.0,
-                input.auto_contrast,
-            );
-            let rendered = if !input.encoded_image.is_empty() {
-                let user_rotation = match input.rotation_deg % 360 {
-                    90 => Rotation::Deg90,
-                    180 => Rotation::Deg180,
-                    270 => Rotation::Deg270,
-                    _ => Rotation::Deg0,
-                };
-                let fit = input.fit_mode.parse::<FitMode>().unwrap_or(FitMode::Cover);
-                let transform = SourceTransform {
-                    device_rotation: Rotation::Deg0,
-                    user_rotation,
-                    fit,
-                    background_rgb: [255, 255, 255],
-                };
-                let (_norm, res) = dither_image_bytes(
-                    &input.encoded_image,
-                    panel_w,
-                    panel_h,
-                    transform,
-                    DecodeLimits::default(),
-                    &palette,
-                    &settings,
-                )
-                .map_err(|e| format!("{e:?}"))?;
-                res
-            } else {
-                let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
-                let rgba = if input.rgba.is_empty() {
-                    synthetic_panel_rgba(panel_w, panel_h)
-                } else if input.rgba.len() == expected_rgba {
-                    input.rgba
-                } else {
-                    return Err(format!(
-                        "invalid rgba length {}, expected {expected_rgba}",
-                        input.rgba.len()
-                    ));
-                };
-                dither_rgba(panel_w, panel_h, &rgba, &palette, &settings)
-                    .map_err(|e| e.to_string())?
-            };
-            Ok(IndexedFrame {
-                width: rendered.width,
-                height: rendered.height,
-                scheme: rendered.scheme,
-                layout: FrameLayout::default(),
-                pixels: rendered.canonical_pixels,
-            })
-        })();
+        let res = dither_upload_input(panel_w, panel_h, scheme, &palette, &input);
         let mut guard = bg.lock().unwrap_or_else(|e| e.into_inner());
         guard.0 = Some(res);
         if let Some(w) = guard.1.take() {
@@ -3193,5 +3397,79 @@ mod tests {
             cache.lookup_partial_baseline(&key, &frame).is_none(),
             "reboot_flag advertisement must invalidate cached partial baseline"
         );
+    }
+
+    #[test]
+    fn od154_prepare_upload_frame_dithers_before_connect_and_persists_snapshot() {
+        let key = "od154-predither-persist".to_owned();
+        let tmp_dir = std::env::temp_dir().join(format!("od154_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let store_path = tmp_dir.join("mirror_state_v1.json");
+        init_tag_cache_from_store_path(store_path.to_str().unwrap());
+
+        // 1) Probe once -> persists tag_config_cache_v1.json.
+        let probe_link =
+            BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+        attach_sim_device(&probe_link, 9, 3, 0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let probed =
+            futures::executor::block_on(probe_link.probe(501, Arc::clone(&cancel))).unwrap();
+        assert!(probed.config_read_ok);
+
+        // 2) Simulate cold restart: clear in-memory maps and reload from disk.
+        {
+            let mut cache = device_cache().lock().unwrap();
+            cache.known_snapshots.remove(&key);
+            cache.known_configs.remove(&key);
+            cache.known_panels.remove(&key);
+            cache.load_snapshots_from_disk();
+            assert!(cache.known_snapshots.contains_key(&key));
+            assert!(cache.known_configs.contains_key(&key));
+        }
+
+        // 3) Pre-dither BEFORE connect using the reloaded snapshot.
+        let rgba = vec![255u8; 9 * 3 * 4];
+        let req = BleUploadSessionRequest {
+            job_id: 502,
+            device_key: key.clone(),
+            simulated: true,
+            fixture_name: None,
+            width: 9,
+            height: 3,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rgba,
+            encoded_image: Vec::new(),
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            auto_contrast: false,
+            algorithm: "ordered".to_owned(),
+            refresh_mode: "full".to_owned(),
+        };
+        assert!(ble_prepare_upload_frame(req.clone()).unwrap());
+
+        // 4) Upload consumes the pre-dithered frame with zero "dithering" stage while connected
+        // and zero ReadConfig/ReadIdent commands.
+        let upload_link =
+            BleLinkHandle::create(key, true, true, true, Some(247), None, None).unwrap();
+        let seen_opcodes = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen_stages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stages_ref = Arc::clone(&seen_stages);
+        upload_link.set_test_progress_handler(move |ev| {
+            stages_ref.lock().unwrap().push(ev.stage);
+        });
+        attach_sim_device_recording(&upload_link, 9, 3, 0, Some(Arc::clone(&seen_opcodes)));
+        let report = futures::executor::block_on(upload_link.run_upload(req, cancel)).unwrap();
+        assert_eq!(report.outcome, "completed", "err={:?}", report.error);
+        let ops = seen_opcodes.lock().unwrap();
+        assert!(!ops.contains(&wire::CMD_CONFIG_READ) && !ops.contains(&wire::CMD_READ_IDENT));
+        let stages = seen_stages.lock().unwrap();
+        assert!(
+            !stages.iter().any(|s| s == "dithering"),
+            "pre-dithered upload should not re-dither while connected; stages={stages:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

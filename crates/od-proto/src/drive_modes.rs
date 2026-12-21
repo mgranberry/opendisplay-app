@@ -220,6 +220,33 @@ pub enum DriveModeKind {
 }
 
 impl DriveModeCapabilities {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn from_parts(
+        supports_fast_mono: bool,
+        supports_colour16: bool,
+        supports_rectangle: bool,
+        supports_hold_code: bool,
+        supports_partial_update: bool,
+        is_1bpp: bool,
+        color_scheme: u8,
+        width: u16,
+        height: u16,
+        partial_requires_full_frame: bool,
+    ) -> Self {
+        Self {
+            supports_fast_mono,
+            supports_colour16,
+            supports_rectangle,
+            supports_hold_code,
+            supports_partial_update,
+            is_1bpp,
+            color_scheme,
+            width,
+            height,
+            partial_requires_full_frame,
+        }
+    }
+
     pub const fn supports_fast_mono(&self) -> bool {
         self.supports_fast_mono
     }

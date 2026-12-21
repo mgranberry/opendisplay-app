@@ -172,6 +172,11 @@ BleTimeoutBudget bleTimeoutBudget() =>
 BleProbedTagConfig? bleGetCachedTagConfig({required String deviceKey}) =>
     RustLib.instance.api.crateApiBleGetCachedTagConfig(deviceKey: deviceKey);
 
+/// Pre-dithers an upload frame *before* opening a BLE connection whenever the
+/// tag's config snapshot is already cached (`OD-154`).
+Future<bool> blePrepareUploadFrame({required BleUploadSessionRequest req}) =>
+    RustLib.instance.api.crateApiBlePrepareUploadFrame(req: req);
+
 /// Discover OpenDisplay LAN endpoints via mDNS (`_opendisplay._tcp.local.`).
 Future<List<LanDiscoveredTag>> lanDiscoverTags({required BigInt timeoutMs}) =>
     RustLib.instance.api.crateApiLanDiscoverTags(timeoutMs: timeoutMs);

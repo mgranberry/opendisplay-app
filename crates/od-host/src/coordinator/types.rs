@@ -5,6 +5,7 @@ use od_proto::direct::{DirectSecurity, TransferCapabilities, TransferRoute};
 use od_proto::drive_modes::{DriveModeCapabilities, PartialRect, PartialState};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{FirmwareTarget, ManufacturerData};
+use serde::{Deserialize, Serialize};
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -729,7 +730,7 @@ pub struct RouteSnapshot {
     pub verified: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveModeSummary {
     pub mode_index: u8,
     pub name: String,
@@ -738,13 +739,13 @@ pub struct DriveModeSummary {
     pub requires_old_and_new_planes: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationEntrySummary {
     pub code: u16,
     pub lab_x100: [i16; 3],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationSummary {
     pub mode_index: u8,
     pub cal_flags: u8,
@@ -752,7 +753,7 @@ pub struct CalibrationSummary {
     pub entries: Vec<CalibrationEntrySummary>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigDeviceMetadata {
     pub friendly_name: Option<String>,
     pub model_name: Option<String>,
@@ -762,6 +763,119 @@ pub struct ConfigDeviceMetadata {
     pub active_height_mm: u16,
     pub screen_diagonal_tenths_inch: u16,
     pub display_count: u8,
+}
+
+/// Serializable subset of [`DeviceSnapshot`] persisted across process restarts
+/// so subsequent BLE sessions can skip `ReadIdent`/`ReadConfig` and dither
+/// before connecting (`OD-154`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedTagSnapshot {
+    pub display_name: Option<String>,
+    pub panel_width: u16,
+    pub panel_height: u16,
+    pub supports_pipe: bool,
+    pub supports_compression: bool,
+    pub supports_partial: bool,
+    pub is_1bpp: bool,
+    pub drive_caps: Option<CachedDriveCaps>,
+    #[serde(default)]
+    pub drive_modes: Vec<DriveModeSummary>,
+    #[serde(default)]
+    pub calibrations: Vec<CalibrationSummary>,
+    pub gray4_code_map: Option<[u8; 4]>,
+    pub config_metadata: Option<ConfigDeviceMetadata>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedDriveCaps {
+    pub supports_fast_mono: bool,
+    pub supports_colour16: bool,
+    pub supports_rectangle: bool,
+    pub supports_hold_code: bool,
+    pub supports_partial_update: bool,
+    pub is_1bpp: bool,
+    pub color_scheme: u8,
+    pub width: u16,
+    pub height: u16,
+    pub partial_requires_full_frame: bool,
+}
+
+impl CachedTagSnapshot {
+    pub fn from_device_snapshot(snap: &DeviceSnapshot) -> Option<Self> {
+        let (panel_width, panel_height) = snap.panel?;
+        if panel_width == 0 || panel_height == 0 {
+            return None;
+        }
+        Some(Self {
+            display_name: snap.display_name.clone(),
+            panel_width,
+            panel_height,
+            supports_pipe: snap.transfer_capabilities.supports_pipe,
+            supports_compression: snap.transfer_capabilities.supports_compression,
+            supports_partial: snap.transfer_capabilities.supports_partial,
+            is_1bpp: snap.transfer_capabilities.is_1bpp,
+            drive_caps: snap.drive_capabilities.map(|c| CachedDriveCaps {
+                supports_fast_mono: c.supports_fast_mono(),
+                supports_colour16: c.supports_colour16(),
+                supports_rectangle: c.supports_rectangle(),
+                supports_hold_code: c.supports_hold_code(),
+                supports_partial_update: c.supports_partial_update(),
+                is_1bpp: c.is_1bpp(),
+                color_scheme: c.color_scheme(),
+                width: c.width(),
+                height: c.height(),
+                partial_requires_full_frame: c.partial_requires_full_frame(),
+            }),
+            drive_modes: snap.drive_modes.clone(),
+            calibrations: snap.calibrations.clone(),
+            gray4_code_map: snap.gray4_code_map,
+            config_metadata: snap.config_metadata.clone(),
+        })
+    }
+
+    pub fn into_device_snapshot(self, device_id: DeviceId) -> DeviceSnapshot {
+        DeviceSnapshot {
+            device_id,
+            display_name: self.display_name,
+            target: None,
+            panel: Some((self.panel_width, self.panel_height)),
+            last_msd: None,
+            connection: ConnectionStateSnapshot::Disconnected,
+            routes: Vec::new(),
+            transfer_capabilities: TransferCapabilities {
+                supports_pipe: self.supports_pipe,
+                supports_compression: self.supports_compression,
+                supports_partial: self.supports_partial,
+                is_1bpp: self.is_1bpp,
+            },
+            drive_capabilities: self.drive_caps.map(|c| {
+                DriveModeCapabilities::from_parts(
+                    c.supports_fast_mono,
+                    c.supports_colour16,
+                    c.supports_rectangle,
+                    c.supports_hold_code,
+                    c.supports_partial_update,
+                    c.is_1bpp,
+                    c.color_scheme,
+                    c.width,
+                    c.height,
+                    c.partial_requires_full_frame,
+                )
+            }),
+            drive_modes: self.drive_modes,
+            calibrations: self.calibrations,
+            gray4_code_map: self.gray4_code_map,
+            config_metadata: self.config_metadata,
+            partial_state: PartialState::default(),
+            needs_reconciliation: false,
+            needs_display_baseline: false,
+            provisional_conflicts: Vec::new(),
+            active_job: None,
+            queued_jobs: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
