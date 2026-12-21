@@ -549,17 +549,17 @@ class _StudioShellPageState extends State<StudioShellPage>
   Future<void> _loadPersistedMirrorPolicy() async {
     final policy = await _mirrorRules.loadPolicy();
     if (!mounted) return;
-    _policyHydrated = true;
+    // Hydrate all policy fields silently in one step BEFORE arming _policyHydrated
+    // so opening a preconfigured store emits zero policy writes (`OD-145` #1).
+    _mocks.hydrateMirrorPolicy(
+      notificationsEnabled: policy.notificationsEnabled,
+      widgetsEnabled: policy.widgetsEnabled,
+      privacyFilter: policy.privacyFilter,
+      notify: false,
+    );
     _lastSavedPolicy = policy;
-    if (_mocks.mirrorNotificationsEnabled != policy.notificationsEnabled) {
-      _mocks.setMirrorNotificationsEnabled(policy.notificationsEnabled);
-    }
-    if (_mocks.widgetMirrorEnabled != policy.widgetsEnabled) {
-      _mocks.setWidgetMirrorEnabled(policy.widgetsEnabled);
-    }
-    if (_mocks.privacyFilter != policy.privacyFilter) {
-      _mocks.setPrivacyFilter(policy.privacyFilter);
-    }
+    _policyHydrated = true;
+    setState(() {});
   }
 
   void _onMocksChanged() {
@@ -576,8 +576,21 @@ class _StudioShellPageState extends State<StudioShellPage>
         privacyFilter: _mocks.privacyFilter,
       );
       if (policy != _lastSavedPolicy) {
-        _lastSavedPolicy = policy;
-        unawaited(_mirrorRules.savePolicy(policy));
+        final expectedGen = _mirrorRules.policyGeneration;
+        unawaited(
+          _mirrorRules
+              .savePolicy(
+                policy,
+                expectedPolicyGeneration: expectedGen > 0 ? expectedGen : null,
+              )
+              .then((_) {
+                if (mounted) _lastSavedPolicy = policy;
+              })
+              .catchError((_) async {
+                // Conflict with another editor/engine -> reload committed policy.
+                if (mounted) await _loadPersistedMirrorPolicy();
+              }),
+        );
       }
     }
     if (mounted) setState(() {});
@@ -1810,8 +1823,14 @@ class _StudioShellPageState extends State<StudioShellPage>
   Future<void> _saveLayoutBoard(WidgetLayoutBoard board) async {
     // When backed by Rust (`OD-145`), saveBoard commits board geometry, item
     // privacy filters, notification dependencies, and board_generation in ONE
-    // atomic write inside mirror_state_v1.json.
-    await _widgetLayouts.saveBoard(board);
+    // atomic write inside mirror_state_v1.json with optimistic concurrency.
+    try {
+      await _widgetLayouts.saveBoard(board);
+    } catch (_) {
+      if (mounted) {
+        await _widgetLayouts.load();
+      }
+    }
   }
 
   Future<void> _addNotificationToLayout() async {

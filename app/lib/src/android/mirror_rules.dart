@@ -351,6 +351,7 @@ class MirrorRule {
     Map<String, int> failureCountByTarget = const {},
     Set<String> pendingTargets = const {},
     Map<String, int> retryAfterByTargetMs = const {},
+    Map<String, int> heartbeatResolvedAtByTargetMs = const {},
     Map<String, int> checkpointVersionByTarget = const {},
     this.revision = 0,
   }) : targetDeviceKeys = List.unmodifiable(
@@ -363,6 +364,9 @@ class MirrorRule {
        failureCountByTarget = Map.unmodifiable(failureCountByTarget),
        pendingTargets = Set.unmodifiable(pendingTargets),
        retryAfterByTargetMs = Map.unmodifiable(retryAfterByTargetMs),
+       heartbeatResolvedAtByTargetMs = Map.unmodifiable(
+         heartbeatResolvedAtByTargetMs,
+       ),
        checkpointVersionByTarget = Map.unmodifiable(checkpointVersionByTarget);
 
   final String id;
@@ -400,6 +404,7 @@ class MirrorRule {
   /// latest data as soon as [minIntervalSeconds] elapses.
   final Set<String> pendingTargets;
   final Map<String, int> retryAfterByTargetMs;
+  final Map<String, int> heartbeatResolvedAtByTargetMs;
   final Map<String, int> checkpointVersionByTarget;
 
   /// Monotonic configuration revision incremented on user edits/toggles so
@@ -438,6 +443,7 @@ class MirrorRule {
     Map<String, int>? failureCountByTarget,
     Set<String>? pendingTargets,
     Map<String, int>? retryAfterByTargetMs,
+    Map<String, int>? heartbeatResolvedAtByTargetMs,
     Map<String, int>? checkpointVersionByTarget,
     int? revision,
   }) {
@@ -469,6 +475,8 @@ class MirrorRule {
       failureCountByTarget: failureCountByTarget ?? this.failureCountByTarget,
       pendingTargets: pendingTargets ?? this.pendingTargets,
       retryAfterByTargetMs: retryAfterByTargetMs ?? this.retryAfterByTargetMs,
+      heartbeatResolvedAtByTargetMs:
+          heartbeatResolvedAtByTargetMs ?? this.heartbeatResolvedAtByTargetMs,
       checkpointVersionByTarget:
           checkpointVersionByTarget ?? this.checkpointVersionByTarget,
       revision: revision ?? this.revision,
@@ -505,13 +513,16 @@ class MirrorRule {
   }
 
   /// Returns true when [maxIntervalSeconds] is configured and [targetKey] has
-  /// gone at least `max(maxIntervalSeconds, minIntervalSeconds)` since its last send.
+  /// gone at least `max(maxIntervalSeconds, minIntervalSeconds)` since the
+  /// later of its last send and last heartbeat resolution (matching Rust).
   bool isHeartbeatDue(String targetKey, int nowMs) {
     final effMaxMs = _effectiveHeartbeatMs();
     if (effMaxMs == null) return false;
     final last = lastSentByTargetMs[targetKey];
     if (last == null) return false;
-    return nowMs - last >= effMaxMs;
+    final resolved = heartbeatResolvedAtByTargetMs[targetKey];
+    final anchor = (resolved != null && resolved > last) ? resolved : last;
+    return nowMs - anchor >= effMaxMs;
   }
 
   /// Remaining milliseconds until the next heartbeat for [targetKey], or `null`
@@ -521,7 +532,9 @@ class MirrorRule {
     if (effMaxMs == null) return null;
     final last = lastSentByTargetMs[targetKey];
     if (last == null) return null;
-    final rem = effMaxMs - (nowMs - last);
+    final resolved = heartbeatResolvedAtByTargetMs[targetKey];
+    final anchor = (resolved != null && resolved > last) ? resolved : last;
+    final rem = effMaxMs - (nowMs - anchor);
     return rem > 0 ? rem : 0;
   }
 
@@ -720,6 +733,16 @@ class MirrorRule {
       }
     }
 
+    final hbResolvedMap = <String, int>{};
+    final rawHbResolved = json['heartbeatResolvedAtByTargetMs'];
+    if (rawHbResolved is Map<String, Object?>) {
+      for (final entry in rawHbResolved.entries) {
+        if (entry.value is num) {
+          hbResolvedMap[entry.key] = (entry.value as num).toInt();
+        }
+      }
+    }
+
     final cpMap = <String, int>{};
     final rawCp = json['checkpointVersionByTarget'];
     if (rawCp is Map<String, Object?>) {
@@ -767,6 +790,7 @@ class MirrorRule {
       failureCountByTarget: failCountMap,
       pendingTargets: pending,
       retryAfterByTargetMs: retryMap,
+      heartbeatResolvedAtByTargetMs: hbResolvedMap,
       checkpointVersionByTarget: cpMap,
       revision: (json['revision'] as num?)?.toInt() ?? 0,
     );
@@ -846,11 +870,21 @@ abstract class MirrorRulePersistence {
 }
 
 class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
-  MethodChannelMirrorRulePersistence({MethodChannel? channel})
-    : _channel =
-          channel ?? const MethodChannel('org.opendisplay.studio/device_store');
+  MethodChannelMirrorRulePersistence({
+    MethodChannel? channel,
+    bool? requireNativeBootstrap,
+  }) : _channel =
+           channel ?? const MethodChannel('org.opendisplay.studio/device_store'),
+       requireNativeBootstrap =
+           requireNativeBootstrap ??
+           (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
 
   final MethodChannel _channel;
+
+  /// When `true` (Android production), a missing `loadMirrorBootstrap` handler
+  /// fails closed as a retryable error rather than activating legacy fallback
+  /// (`OD-145` #6).
+  final bool requireNativeBootstrap;
 
   @override
   Future<String?> loadJson() async {
@@ -952,6 +986,11 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
         legacyLayoutsJson: legacyLayouts as String?,
       );
     } on MissingPluginException {
+      if (requireNativeBootstrap) {
+        return const MirrorBootstrapResult.error(
+          'Missing Android loadMirrorBootstrap handler',
+        );
+      }
       return const MirrorBootstrapResult.unsupported();
     } on PlatformException catch (err) {
       return MirrorBootstrapResult.error(
@@ -988,6 +1027,8 @@ class MirrorAttemptClaim {
     required this.boardGeneration,
     required this.sourceSeq,
     required this.checkpointVersion,
+    this.heartbeatDue = false,
+    this.nextHeartbeatAtMs,
     this.boardJson,
   });
 
@@ -999,6 +1040,8 @@ class MirrorAttemptClaim {
   final int boardGeneration;
   final int sourceSeq;
   final int checkpointVersion;
+  final bool heartbeatDue;
+  final int? nextHeartbeatAtMs;
   final Map<String, Object?>? boardJson;
 
   factory MirrorAttemptClaim.fromJson(Map<String, Object?> json) {
@@ -1012,6 +1055,8 @@ class MirrorAttemptClaim {
       boardGeneration: (json['boardGeneration'] as num).toInt(),
       sourceSeq: (json['sourceSeq'] as num).toInt(),
       checkpointVersion: (json['checkpointVersion'] as num).toInt(),
+      heartbeatDue: (json['heartbeatDue'] as bool?) ?? false,
+      nextHeartbeatAtMs: (json['nextHeartbeatAtMs'] as num?)?.toInt(),
       boardJson: rawBoard is Map<String, Object?> ? rawBoard : null,
     );
   }
@@ -1425,12 +1470,15 @@ class MirrorRuleStore extends ChangeNotifier {
   }) => _withPersistenceLock(() async {
     if (_rustFailedClosed) return;
     if (await _ensureRustReady()) {
+      final expGen =
+          expectedPolicyGeneration ??
+          (_policyGeneration > 0 ? _policyGeneration : null);
       await _runRustOp({
         'op': 'setPolicy',
         'notifications_enabled': policy.notificationsEnabled,
         'widgets_enabled': policy.widgetsEnabled,
         'privacy_filter': policy.privacyFilter.name,
-        'expected_policy_generation': ?expectedPolicyGeneration,
+        'expected_policy_generation': ?expGen,
       });
       return;
     }
@@ -1717,15 +1765,23 @@ class MirrorRuleStore extends ChangeNotifier {
     },
   );
 
-  Future<void> remove(String id) => _mutate(
+  Future<void> remove(String id, {int? expectedRevision}) => _mutate(
     () {
       _rules.remove(id);
     },
     nativeOp: {'op': 'remove', 'id': id},
-    rustOp: {'op': 'removeRule', 'id': id},
+    rustOp: {
+      'op': 'removeRule',
+      'id': id,
+      'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
+    },
   );
 
-  Future<void> setEnabled(String id, bool enabled) => _mutate(
+  Future<void> setEnabled(
+    String id,
+    bool enabled, {
+    int? expectedRevision,
+  }) => _mutate(
     () {
       final existing = _rules[id];
       if (existing == null) return;
@@ -1735,7 +1791,12 @@ class MirrorRuleStore extends ChangeNotifier {
       );
     },
     nativeOp: {'op': 'setEnabled', 'id': id, 'enabled': enabled},
-    rustOp: {'op': 'setRuleEnabled', 'id': id, 'enabled': enabled},
+    rustOp: {
+      'op': 'setRuleEnabled',
+      'id': id,
+      'enabled': enabled,
+      'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
+    },
   );
 
   /// Records a completed send against the latest persisted state without

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' as ui;
 
@@ -292,6 +293,7 @@ class WidgetLayoutBoard {
     required this.id,
     required this.name,
     required List<WidgetLayoutItem> items,
+    this.generation = 0,
   }) : items = List.unmodifiable(items);
 
   static const String defaultId = 'default';
@@ -299,15 +301,18 @@ class WidgetLayoutBoard {
   final String id;
   final String name;
   final List<WidgetLayoutItem> items;
+  final int generation;
 
   WidgetLayoutBoard copyWith({
     String? name,
     List<WidgetLayoutItem>? items,
+    int? generation,
   }) {
     return WidgetLayoutBoard(
       id: id,
       name: name ?? this.name,
       items: items ?? this.items,
+      generation: generation ?? this.generation,
     );
   }
 
@@ -425,8 +430,21 @@ class WidgetLayoutStore extends ChangeNotifier {
   final WidgetLayoutPersistence _persistence;
   final MirrorRuleStore? _mirrorRuleStore;
   final Map<String, WidgetLayoutBoard> _boards = {};
+  Future<void> _saveQueue = Future<void>.value();
   bool _loaded = false;
   bool _disposed = false;
+
+  Future<T> _serializeOp<T>(Future<T> Function() action) {
+    final prev = _saveQueue;
+    final completer = Completer<void>();
+    _saveQueue = completer.future;
+    return prev
+        .catchError((_) {})
+        .then((_) => action())
+        .whenComplete(() {
+          if (!completer.isCompleted) completer.complete();
+        });
+  }
 
   bool get isLoaded => _loaded;
   List<WidgetLayoutBoard> get boards => _boards.values.toList(growable: false);
@@ -453,7 +471,9 @@ class WidgetLayoutStore extends ChangeNotifier {
     _boards.clear();
     for (final entry in store.committedBoardsJson.entries) {
       try {
-        final board = WidgetLayoutBoard.fromJson(entry.value);
+        final board = WidgetLayoutBoard.fromJson(entry.value).copyWith(
+          generation: store.boardGenerationFor(entry.key),
+        );
         if (board.id.isNotEmpty) {
           _boards[board.id] = board;
         }
@@ -506,14 +526,22 @@ class WidgetLayoutStore extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<void> saveBoard(WidgetLayoutBoard board) async {
+  Future<void> saveBoard(
+    WidgetLayoutBoard board, {
+    int? expectedBoardGeneration,
+  }) => _serializeOp(() async {
     final store = _mirrorRuleStore;
     if (store != null) {
       if (!store.isLoaded) {
         await store.load();
       }
       if (store.usesRustEngine) {
-        await store.saveBoard(board.id, board.toJson());
+        final expGen = expectedBoardGeneration ?? board.generation;
+        await store.saveBoard(
+          board.id,
+          board.toJson(),
+          expectedBoardGeneration: expGen,
+        );
         if (_disposed) return;
         _syncFromMirrorRuleStore();
         _safeNotify();
@@ -529,16 +557,22 @@ class WidgetLayoutStore extends ChangeNotifier {
       _boards.values.map((b) => b.toJson()).toList(growable: false),
     );
     await _persistence.saveJson(encoded);
-  }
+  });
 
-  Future<void> removeBoard(String id) async {
+  Future<void> removeBoard(
+    String id, {
+    int? expectedBoardGeneration,
+  }) => _serializeOp(() async {
     final store = _mirrorRuleStore;
     if (store != null) {
       if (!store.isLoaded) {
         await store.load();
       }
       if (store.usesRustEngine) {
-        await store.removeBoard(id);
+        final expGen =
+            expectedBoardGeneration ??
+            (_boards[id]?.generation ?? store.boardGenerationFor(id));
+        await store.removeBoard(id, expectedBoardGeneration: expGen);
         if (_disposed) return;
         _syncFromMirrorRuleStore();
         _safeNotify();
@@ -554,7 +588,7 @@ class WidgetLayoutStore extends ChangeNotifier {
       _boards.values.map((b) => b.toJson()).toList(growable: false),
     );
     await _persistence.saveJson(encoded);
-  }
+  });
 
   @override
   void dispose() {

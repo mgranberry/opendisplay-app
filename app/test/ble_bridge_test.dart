@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
@@ -798,7 +799,7 @@ void main() {
         );
         // Studio removes sensitive tile BEFORE s2 claims -> s2 claim binds v2 (empty items)!
         await layoutStore1.saveBoard(
-          WidgetLayoutBoard(id: 'default', name: 'Dash', items: const []),
+          layoutStore1.defaultBoard.copyWith(items: const []),
         );
         final layoutClaim = await s2.claimAttempt(
           MirrorRule.layoutId('default'),
@@ -811,7 +812,7 @@ void main() {
         expect(boundBoard.items, isEmpty);
         // If Studio edits again during render, validateClaim rejects!
         await layoutStore1.saveBoard(
-          WidgetLayoutBoard(id: 'default', name: 'Dash Renamed', items: const []),
+          layoutStore1.defaultBoard.copyWith(name: 'Dash Renamed'),
         );
         expect(await s2.validateClaim(layoutClaim.claim!.attemptId), isFalse);
         await s2.releaseClaim(layoutClaim.claim!.attemptId);
@@ -895,6 +896,147 @@ void main() {
         store.dispose();
       } finally {
         await tmpDir.delete(recursive: true);
+      }
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  test(
+    'OD-145 re-review probes: UI-facing board/policy OCC, resolved heartbeat parity, and missing Android bootstrap handler',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await ensureRustLibInitialized(
+        externalLibrary: ExternalLibrary.open(libPath!),
+      );
+      final tmp = await Directory.systemTemp.createTemp('od145_rereview_');
+      final storePath = '${tmp.path}/mirror_state_v1.json';
+      var now = 1;
+      try {
+        // 1) Finding #6: Android mock channel answering legacy calls but returning
+        //    notImplemented (MissingPluginException) for loadMirrorBootstrap MUST
+        //    fail closed with ZERO legacy reads/writes, then recover on retry!
+        const ch = MethodChannel('org.opendisplay.studio/device_store');
+        var legacyCalls = 0;
+        var bootstrapInstalled = false;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(ch, (call) async {
+              if (call.method == 'loadMirrorBootstrap') {
+                if (!bootstrapInstalled) {
+                  throw MissingPluginException('loadMirrorBootstrap not registered');
+                }
+                return <String, Object?>{
+                  'storePath': storePath,
+                  'legacyRulesJson': null,
+                  'legacyPolicyJson':
+                      '{"notificationsEnabled":true,"widgetsEnabled":false,"privacyFilter":"icon"}',
+                  'legacyLayoutsJson': null,
+                };
+              }
+              if (call.method == 'reconcileMirrorSchedule') return true;
+              legacyCalls++;
+              return null;
+            });
+        try {
+          final androidStore = MirrorRuleStore(
+            persistence: MethodChannelMirrorRulePersistence(
+              channel: ch,
+              requireNativeBootstrap: true,
+            ),
+            clockMs: () => now,
+          );
+          await androidStore.load();
+          expect(androidStore.isFailedClosed, isTrue);
+          expect((await androidStore.loadPolicy()).privacyFilter, MirrorPrivacyFilter.icon);
+          expect(legacyCalls, 0);
+
+          // Install bootstrap handler and retry on the SAME store instance -> recovers!
+          bootstrapInstalled = true;
+          await androidStore.load();
+          expect(androidStore.isFailedClosed, isFalse);
+          expect(androidStore.usesRustEngine, isTrue);
+          expect(androidStore.currentPolicy.privacyFilter, MirrorPrivacyFilter.icon);
+          expect(androidStore.currentPolicy.widgetsEnabled, isFalse);
+          expect(legacyCalls, 0);
+          androidStore.dispose();
+
+          // Deliberately unsupported non-Android adapter returns unsupported cleanly.
+          bootstrapInstalled = false;
+          final unsupportedStore = MirrorRuleStore(
+            persistence: MethodChannelMirrorRulePersistence(
+              channel: ch,
+              requireNativeBootstrap: false,
+            ),
+          );
+          await unsupportedStore.load();
+          expect(unsupportedStore.isFailedClosed, isFalse);
+          expect(unsupportedStore.usesRustEngine, isFalse);
+          unsupportedStore.dispose();
+        } finally {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(ch, null);
+        }
+
+        // 2) Finding #1 (exact Astra Flutter probe): ordinary UI saveBoard / savePolicy
+        //    calls enforce captured board & policy generations and reject stale writes!
+        final path2 = '${tmp.path}/mirror_occ.json';
+        MirrorRuleStore mkStore() =>
+            MirrorRuleStore(rustStorePath: path2, clockMs: () => now);
+        final a = mkStore();
+        final b = mkStore();
+        await a.load();
+        await b.load();
+        final x = WidgetLayoutStore(mirrorRuleStore: a);
+        final y = WidgetLayoutStore(mirrorRuleStore: b);
+
+        await x.saveBoard(WidgetLayoutBoard(id: 'default', name: 'old', items: const []));
+        await y.load();
+        final oldBoard = y.defaultBoard;
+        final oldPolicy = b.currentPolicy;
+
+        await x.saveBoard(oldBoard.copyWith(name: 'new'));
+        await a.savePolicy(
+          const MirrorPolicy(privacyFilter: MirrorPrivacyFilter.icon),
+        );
+
+        await expectLater(y.saveBoard(oldBoard), throwsA(anything));
+        await expectLater(b.savePolicy(oldPolicy), throwsA(anything));
+
+        await a.load();
+        expect(x.defaultBoard.name, 'new');
+        expect(a.currentPolicy.privacyFilter, MirrorPrivacyFilter.icon);
+
+        // 3) Finding #5 (exact Astra Flutter probe): resolved heartbeat stays
+        //    consistent between Rust WakeupPlan, MirrorClaim, and Dart MirrorRule!
+        await a.upsert(
+          MirrorRule(
+            id: 'r',
+            kind: MirrorRuleKind.notification,
+            sourceId: 'a',
+            label: 'a',
+            targetDeviceKeys: const ['T'],
+            minIntervalSeconds: 60,
+            maxIntervalSeconds: 120,
+          ),
+        );
+        final c1 = (await a.claimAttempt('r', 'T')).claim!;
+        expect(await a.completeClaimSent(c1.attemptId), isTrue);
+
+        now = 120001;
+        final c2 = (await a.claimAttempt('r', 'T')).claim!;
+        expect(c2.heartbeatDue, isTrue);
+        expect(await a.completeClaimUnchanged(c2.attemptId), isTrue);
+        expect(a.nextGlobalWakeAtMs, 240001);
+        expect(a.ruleForId('r')!.isHeartbeatDue('T', 120002), isFalse);
+        expect(a.ruleForId('r')!.isHeartbeatDue('T', 240001), isTrue);
+
+        x.dispose();
+        y.dispose();
+        a.dispose();
+        b.dispose();
+      } finally {
+        await tmp.delete(recursive: true);
       }
     },
     skip: libPath == null

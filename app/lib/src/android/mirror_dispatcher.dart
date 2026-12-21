@@ -470,7 +470,9 @@ class MirrorDispatcher {
             continue;
           }
           final contentKey = inspection.signature;
-          final heartbeatDue = liveRule.isHeartbeatDue(targetKey, nowMs);
+          final heartbeatDue = activeClaim != null
+              ? activeClaim.heartbeatDue
+              : liveRule.isHeartbeatDue(targetKey, nowMs);
           if (!force &&
               !heartbeatDue &&
               !liveRule.hasNewContentFor(targetKey, contentKey)) {

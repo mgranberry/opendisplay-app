@@ -395,6 +395,10 @@ pub struct MirrorClaim {
     pub checkpoint_version: u64,
     pub claimed_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(default)]
+    pub heartbeat_due: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_heartbeat_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_json: Option<serde_json::Value>,
 }
@@ -561,7 +565,10 @@ impl MirrorState {
                 }
             }
             MirrorRuleKind::Layout => {
-                if self.policy.widgets_enabled && self.policy.notifications_enabled {
+                if self.policy.widgets_enabled
+                    && self.policy.notifications_enabled
+                    && self.boards.contains_key(&rule.source_id)
+                {
                     self.board_notification_packages
                         .get(&rule.source_id)
                         .cloned()
@@ -624,6 +631,9 @@ impl MirrorState {
             if !self.rule_allowed_by_policy(rule) {
                 continue;
             }
+            if rule.kind == MirrorRuleKind::Layout && !self.boards.contains_key(&rule.source_id) {
+                continue;
+            }
             has_enabled_rules = true;
 
             let pkgs = self.rule_interested_packages(rule);
@@ -671,7 +681,67 @@ impl MirrorState {
         }
     }
 
-    /// Parses and validates a committed on-disk document.
+    /// Repairs upgraded/migrated invariants before issuing claims or recording
+    /// new events:
+    /// - Advances `next_event_seq` above every stored `package_sequences` entry
+    ///   and retained `active_claims` `source_seq` (explicitly rejecting `u64::MAX`
+    ///   exhaustion).
+    /// - Removes orphan `board_notification_packages` entries whose board no
+    ///   longer exists and clears stale pending/retry state on dependent layout
+    ///   rules so missing boards never advertise unreachable wake deadlines.
+    ///
+    /// Returns `Ok(true)` if any field was repaired and `state_generation` bumped.
+    pub fn repair_invariants(&mut self) -> Result<bool, MirrorError> {
+        let mut repaired = false;
+
+        let max_pkg_seq = self.package_sequences.values().copied().max().unwrap_or(0);
+        let max_claim_seq = self
+            .active_claims
+            .values()
+            .map(|c| c.source_seq)
+            .max()
+            .unwrap_or(0);
+        let max_seen = max_pkg_seq.max(max_claim_seq);
+        let required_next = max_seen.checked_add(1).ok_or_else(|| {
+            MirrorError::CorruptDocument("event sequence counter exhausted (u64::MAX)".to_owned())
+        })?;
+        if self.next_event_seq < required_next {
+            self.next_event_seq = required_next;
+            repaired = true;
+        }
+
+        // Remove orphan package subscriptions for deleted/missing boards.
+        let orphan_boards: Vec<String> = self
+            .board_notification_packages
+            .keys()
+            .filter(|id| !self.boards.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in orphan_boards {
+            self.board_notification_packages.remove(&id);
+            repaired = true;
+        }
+
+        // Clear stale pending/retry state on layout rules whose board is missing.
+        for rule in self.rules.values_mut() {
+            if rule.kind == MirrorRuleKind::Layout
+                && !self.boards.contains_key(&rule.source_id)
+                && (!rule.pending_targets.is_empty() || !rule.retry_after_by_target_ms.is_empty())
+            {
+                rule.pending_targets.clear();
+                rule.retry_after_by_target_ms.clear();
+                repaired = true;
+            }
+        }
+
+        if repaired {
+            self.bump_state_generation();
+        }
+        Ok(repaired)
+    }
+
+    /// Parses and validates a committed on-disk document, repairing upgraded
+    /// invariants (`next_event_seq`, orphan board subscriptions) on load.
     pub fn from_committed_json(raw: &str) -> Result<CommittedMirrorDocument, MirrorError> {
         let v: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| MirrorError::CorruptDocument(e.to_string()))?;
@@ -683,12 +753,16 @@ impl MirrorState {
         if schema != MIRROR_SCHEMA_VERSION {
             return Err(MirrorError::UnsupportedSchema(schema));
         }
-        let doc: CommittedMirrorDocument =
+        let mut doc: CommittedMirrorDocument =
             serde_json::from_value(v).map_err(|e| MirrorError::CorruptDocument(e.to_string()))?;
         if doc.state.next_config_generation == 0 {
             return Err(MirrorError::CorruptDocument(
                 "invalid nextConfigGeneration 0".to_owned(),
             ));
+        }
+        if doc.state.repair_invariants()? {
+            doc.state_generation = doc.state.state_generation;
+            doc.wake_plan = doc.state.project_wake_plan(0);
         }
         Ok(doc)
     }
@@ -1020,9 +1094,21 @@ impl MirrorState {
         }
     }
 
-    pub fn set_rule_enabled(&mut self, id: &str, enabled: bool) -> Result<(), MirrorError> {
-        if !self.rules.contains_key(id) {
+    pub fn set_rule_enabled(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        expected_revision: Option<u64>,
+    ) -> Result<(), MirrorError> {
+        let Some(prev_rev) = self.rules.get(id).map(|r| r.revision) else {
             return Err(MirrorError::RuleNotFound(id.to_owned()));
+        };
+        if let Some(exp) = expected_revision {
+            if prev_rev != exp {
+                return Err(MirrorError::Conflict(format!(
+                    "stale toggle on rule '{id}': expected revision {exp}, current is {prev_rev}"
+                )));
+            }
         }
         let new_rev = self.alloc_config_generation();
         if let Some(rule) = self.rules.get_mut(id) {
@@ -1033,11 +1119,28 @@ impl MirrorState {
         Ok(())
     }
 
-    pub fn remove_rule(&mut self, id: &str) {
+    pub fn remove_rule(
+        &mut self,
+        id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<(), MirrorError> {
+        if let Some(exp) = expected_revision {
+            let Some(prev_rev) = self.rules.get(id).map(|r| r.revision) else {
+                return Err(MirrorError::Conflict(format!(
+                    "rule '{id}' already removed (expected revision {exp})"
+                )));
+            };
+            if prev_rev != exp {
+                return Err(MirrorError::Conflict(format!(
+                    "stale remove on rule '{id}': expected revision {exp}, current is {prev_rev}"
+                )));
+            }
+        }
         if self.rules.remove(id).is_some() {
             self.active_claims.retain(|_, c| c.rule_id != id);
             self.bump_state_generation();
         }
+        Ok(())
     }
 
     pub fn set_policy(
@@ -1109,8 +1212,9 @@ impl MirrorState {
         Ok(rec)
     }
 
-    /// Atomically removes a layout board and advances its generation so any
-    /// in-flight layout claims immediately become stale.
+    /// Atomically removes a layout board, unconditionally removes its package
+    /// subscriptions, clears stale pending/retry state on dependent layout
+    /// rules, and advances its generation so any in-flight claims become stale.
     pub fn remove_board(
         &mut self,
         board_id: &str,
@@ -1124,9 +1228,30 @@ impl MirrorState {
                 )));
             }
         }
-        if self.boards.remove(board_id).is_some()
-            || self.board_notification_packages.remove(board_id).is_some()
-        {
+        let removed_board = self.boards.remove(board_id).is_some();
+        let removed_pkgs = self.board_notification_packages.remove(board_id).is_some();
+        let mut cleared_rules = false;
+        let dependent_rule_ids: BTreeSet<String> = self
+            .rules
+            .values()
+            .filter(|r| r.kind == MirrorRuleKind::Layout && r.source_id == board_id)
+            .map(|r| r.id.clone())
+            .collect();
+        for rule_id in &dependent_rule_ids {
+            if let Some(rule) = self.rules.get_mut(rule_id) {
+                if !rule.pending_targets.is_empty() || !rule.retry_after_by_target_ms.is_empty() {
+                    rule.pending_targets.clear();
+                    rule.retry_after_by_target_ms.clear();
+                    cleared_rules = true;
+                }
+            }
+        }
+        let before_claims = self.active_claims.len();
+        self.active_claims
+            .retain(|_, c| !dependent_rule_ids.contains(&c.rule_id));
+        let cleared_claims = self.active_claims.len() != before_claims;
+
+        if removed_board || removed_pkgs || cleared_rules || cleared_claims {
             self.board_generations
                 .insert(board_id.to_owned(), cur_gen.saturating_add(1));
             self.bump_state_generation();
@@ -1336,6 +1461,8 @@ impl MirrorState {
             (0, None)
         };
         let source_seq = self.rule_source_seq(rule);
+        let next_heartbeat_at_ms = rule.next_heartbeat_at_ms(target_key);
+        let heartbeat_due = next_heartbeat_at_ms.is_some_and(|hb| now_ms >= hb);
         let attempt_id = self.next_attempt_id.max(1);
         self.next_attempt_id = attempt_id.saturating_add(1);
         let claim = MirrorClaim {
@@ -1349,6 +1476,8 @@ impl MirrorState {
             checkpoint_version: checkpoint_ver,
             claimed_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(claim_ttl_ms.max(1_000)),
+            heartbeat_due,
+            next_heartbeat_at_ms,
             board_json,
         };
         self.active_claims.insert(key, claim.clone());
@@ -2104,7 +2233,7 @@ mod tests {
         let claim3 = st
             .claim_attempt("layout:board-1", "A", 3_000, 60_000, false, None)
             .unwrap();
-        st.remove_rule("layout:board-1");
+        st.remove_rule("layout:board-1", None).unwrap();
         let recreated = st
             .upsert_rule(MirrorRuleUpsert {
                 kind: MirrorRuleKind::Layout,
@@ -2166,7 +2295,7 @@ mod tests {
         assert_eq!(st.rules["r1"].target_device_keys, vec!["A".to_owned()]);
 
         // Delete rule -> stale update MUST conflict and NOT resurrect it!
-        st.remove_rule("r1");
+        st.remove_rule("r1", Some(restricted.revision)).unwrap();
         let mut stale_after_delete = base.clone();
         stale_after_delete.base_revision = Some(restricted.revision);
         assert!(matches!(
@@ -2174,6 +2303,21 @@ mod tests {
             Err(MirrorError::Conflict(_))
         ));
         assert!(!st.rules.contains_key("r1"));
+
+        // Recreate rule -> stale toggle/remove with old revision MUST conflict!
+        let r_recreated = st.create_rule(base.clone()).unwrap();
+        assert!(matches!(
+            st.set_rule_enabled("r1", false, Some(restricted.revision)),
+            Err(MirrorError::Conflict(_))
+        ));
+        assert!(matches!(
+            st.remove_rule("r1", Some(restricted.revision)),
+            Err(MirrorError::Conflict(_))
+        ));
+        // Matching revision succeeds!
+        st.set_rule_enabled("r1", false, Some(r_recreated.revision))
+            .unwrap();
+        assert!(!st.rules["r1"].enabled);
 
         // Policy & board optimistic concurrency conflicts too!
         let p2 = st
@@ -2334,12 +2478,92 @@ mod tests {
         assert!(!st.project_wake_plan(1000).has_enabled_rules);
 
         // Delete rule and call import_legacy_once again -> NEVER resurrects legacy rule!
-        st.remove_rule("n1");
+        st.remove_rule("n1", None).unwrap();
         st.import_legacy_once(
             Some(r#"[{"id":"n1","kind":"notification","sourceId":"com.dexcom.g7","targetDeviceKeys":["A"],"enabled":true}]"#),
             Some(r#"{"notificationsEnabled":true,"widgetsEnabled":true,"privacyFilter":"full"}"#),
             Some(legacy_layouts),
         );
         assert!(!st.rules.contains_key("n1"));
+    }
+
+    #[test]
+    fn re_review_finding3_and_7_upgraded_seq_repair_and_deleted_board_cleanup() {
+        // Exact reproduction of Astra's upgrade_probe (docs/OD-145-probes-abb2fb6.md):
+        // Load a schema-1 doc with packageSequences={"a":10} and missing
+        // nextEventSeq/boards/layoutsMigrated, import board with [a, b],
+        // claim at 1ms, post b, complete at 2ms -> b event MUST exceed 10 and
+        // pending MUST retain t!
+        let mut s = MirrorState::default();
+        let mut r = sample_rule("r", "board", &["t"], 60);
+        r.kind = MirrorRuleKind::Layout;
+        s.upsert_rule(r).unwrap();
+        s.package_sequences.insert("a".into(), 10);
+        let mut doc = serde_json::to_value(s.to_committed_document(0)).unwrap();
+        for key in ["boards", "nextEventSeq", "layoutsMigrated"] {
+            doc["state"].as_object_mut().unwrap().remove(key);
+        }
+        let mut s = MirrorState::from_committed_json(&doc.to_string())
+            .unwrap()
+            .state;
+        assert!(s.next_event_seq > 10);
+        s.import_legacy_layouts_once(Some(
+            &serde_json::json!([sample_board_json("board", &["a", "b"])]).to_string(),
+        ));
+        let c = s
+            .claim_attempt("r", "t", 1, 60_000, false, Some(0))
+            .unwrap();
+        assert_eq!(c.source_seq, 10);
+        let b_seq = s.record_package_event("b");
+        assert!(b_seq > 10);
+        s.complete_claim_sent(c.attempt_id, 2, None, true).unwrap();
+        assert!(s.rules["r"].pending_targets.contains("t"));
+
+        // Unrelated package does not interfere with unchanged resolution:
+        let c_unrel = s
+            .claim_attempt("r", "t", 60_002, 60_000, false, Some(1))
+            .unwrap();
+        s.record_package_event("unrelated.pkg");
+        s.complete_claim_unchanged(c_unrel.attempt_id, 60_002)
+            .unwrap();
+        assert!(!s.rules["r"].pending_targets.contains("t"));
+
+        // Finding #7: Delete board -> BOTH boards AND board_notification_packages
+        // are removed unconditionally, pending cleared, WakeupPlan drops board!
+        s.record_package_event("a");
+        assert!(s.rules["r"].pending_targets.contains("t"));
+        s.remove_board("board", Some(1)).unwrap();
+        assert!(!s.boards.contains_key("board"));
+        assert!(!s.board_notification_packages.contains_key("board"));
+        assert!(s.rules["r"].pending_targets.is_empty());
+
+        s.record_package_event("a");
+        let plan = s.project_wake_plan(120_003);
+        assert!(!plan.has_enabled_rules);
+        assert!(plan.package_eligibility_at_ms.is_empty());
+        assert_eq!(plan.next_global_wake_at_ms, None);
+        assert!(matches!(
+            s.claim_attempt("r", "t", 120_003, 60_000, false, None),
+            Err(MirrorError::StaleClaim(_))
+        ));
+
+        // Deliberate recreation restores board cleanly without resurrecting old pending!
+        let b_recreated = s
+            .save_board("board", sample_board_json("board", &["a", "b"]), Some(2))
+            .unwrap();
+        assert_eq!(b_recreated.generation, 3);
+        assert!(s
+            .project_wake_plan(120_004)
+            .package_eligibility_at_ms
+            .contains_key("a"));
+
+        // Exhaustion check: u64::MAX in package_sequences fails closed on load!
+        let mut s_max = MirrorState::default();
+        s_max.package_sequences.insert("a".into(), u64::MAX);
+        let raw_max = serde_json::to_string(&s_max.to_committed_document(0)).unwrap();
+        assert!(matches!(
+            MirrorState::from_committed_json(&raw_max),
+            Err(MirrorError::CorruptDocument(_))
+        ));
     }
 }

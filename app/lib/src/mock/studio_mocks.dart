@@ -231,6 +231,26 @@ class StudioMockStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Hydrates all three mirror policy fields in one atomic step so startup
+  /// hydration never emits intermediate policy combinations (`OD-145` #1).
+  void hydrateMirrorPolicy({
+    required bool notificationsEnabled,
+    required bool widgetsEnabled,
+    required MirrorPrivacyFilter privacyFilter,
+    bool notify = true,
+  }) {
+    final changed =
+        _mirrorNotificationsEnabled != notificationsEnabled ||
+        _widgetMirrorEnabled != widgetsEnabled ||
+        _privacyFilter != privacyFilter;
+    _mirrorNotificationsEnabled = notificationsEnabled;
+    _widgetMirrorEnabled = widgetsEnabled;
+    _privacyFilter = privacyFilter;
+    if (notify && changed) {
+      notifyListeners();
+    }
+  }
+
   void toggleFixture(String id, bool enabled) {
     if (enabled) {
       _activeFixtureIds.add(id);

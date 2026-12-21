@@ -32,9 +32,13 @@ pub enum MirrorOp {
     SetRuleEnabled {
         id: String,
         enabled: bool,
+        #[serde(default)]
+        expected_revision: Option<u64>,
     },
     RemoveRule {
         id: String,
+        #[serde(default)]
+        expected_revision: Option<u64>,
     },
     SetPolicy {
         notifications_enabled: bool,
@@ -244,14 +248,26 @@ pub fn mirror_store_init(
     match read_existing_file(path)? {
         Some(raw) => match MirrorState::from_committed_json(&raw) {
             Ok(doc) => {
+                // Detect if from_committed_json repaired upgraded invariants
+                // (e.g. next_event_seq or orphan board subscriptions) so we
+                // persist the repair atomically even if layouts_migrated is
+                // already true!
+                let raw_gen = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("stateGeneration").and_then(|g| g.as_u64()))
+                    .unwrap_or(doc.state_generation);
+                let mut needs_commit = doc.state_generation != raw_gen;
                 let mut st = doc.state;
                 if !st.layouts_migrated {
                     let mut candidate = st.clone();
                     if candidate.import_legacy_layouts_once(legacy_layouts_json) {
-                        let upgraded = candidate.to_committed_document(now_ms);
-                        write_document_atomic(path, &upgraded)?;
                         st = candidate;
+                        needs_commit = true;
                     }
+                }
+                if needs_commit {
+                    let upgraded = st.to_committed_document(now_ms);
+                    write_document_atomic(path, &upgraded)?;
                 }
                 let refreshed = st.to_committed_document(now_ms);
                 guard.committed = Some(st);
@@ -323,11 +339,15 @@ pub fn mirror_store_mutate(
 
     let transition_res: Result<(), MirrorError> = match op {
         MirrorOp::UpsertRule { rule } => candidate.upsert_rule(rule).map(|_| ()),
-        MirrorOp::SetRuleEnabled { id, enabled } => candidate.set_rule_enabled(&id, enabled),
-        MirrorOp::RemoveRule { id } => {
-            candidate.remove_rule(&id);
-            Ok(())
-        }
+        MirrorOp::SetRuleEnabled {
+            id,
+            enabled,
+            expected_revision,
+        } => candidate.set_rule_enabled(&id, enabled, expected_revision),
+        MirrorOp::RemoveRule {
+            id,
+            expected_revision,
+        } => candidate.remove_rule(&id, expected_revision),
         MirrorOp::SetPolicy {
             notifications_enabled,
             widgets_enabled,
@@ -527,6 +547,7 @@ mod tests {
             &path,
             MirrorOp::RemoveRule {
                 id: "notif:com.dexcom.g7".to_owned(),
+                expected_revision: None,
             },
             20_000,
         )
@@ -674,6 +695,7 @@ mod tests {
             MirrorOp::SetRuleEnabled {
                 id: "x".to_owned(),
                 enabled: false,
+                expected_revision: Some(rev1),
             },
             4_000,
         )
