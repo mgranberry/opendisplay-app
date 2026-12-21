@@ -127,37 +127,19 @@ where
     O: OtaSink,
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
 {
-    if frame.len() >= 2
-        && frame[0] == 0x00
-        && matches!(
-            u16::from(frame[1]),
-            od_ota::wire::CMD_OTA_START
-                | od_ota::wire::CMD_OTA_DATA
-                | od_ota::wire::CMD_OTA_FINISH
-                | od_ota::wire::CMD_OTA_ABORT
-        )
+    let mut ota_reply = [0u8; 32];
+    if let Some(action) = od_device::ota::dispatch_ota_frame(
+        frame,
+        device,
+        ota_rx,
+        ota_sink,
+        config_writer,
+        config_scratch,
+        control.allow_write(),
+        &mut ota_reply,
+    )
+    .await
     {
-        let mut ota_reply = [0u8; 16];
-        let action = match device.inflater_mut() {
-            Some(inflater) => {
-                ota_rx
-                    .handle_frame(
-                        frame,
-                        ota_sink,
-                        inflater,
-                        config_scratch,
-                        control.allow_write(),
-                        &mut ota_reply,
-                    )
-                    .await
-            }
-            None => {
-                ota_reply[0] = wire::RESP_NACK as u8;
-                ota_reply[1] = frame[1];
-                ota_reply[2] = od_ota::wire::OtaErrorCode::BadState as u8;
-                OtaAction::Reply(3)
-            }
-        };
         cadence.on_activity(t_rx, ota_rx.is_active());
         return match action {
             OtaAction::None => Ok(FrameOutcome::Continue),

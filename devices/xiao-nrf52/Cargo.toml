@@ -4,9 +4,14 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[[bin]]
+name = "od-device-xiao-nrf52"
+path = "../nrf52/src/main.rs"
+
 [features]
-default = ["ble", "thread"]
+default = ["ble", "thread", "qspi-dfu"]
 ble = []
+qspi-dfu = []
 thread = [
     "dep:od-device-net",
     "dep:nrf-802154",

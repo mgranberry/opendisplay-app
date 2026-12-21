@@ -1,13 +1,14 @@
 use embassy_time::Instant;
 use od_device::config::DevicePowerConfig;
+use od_device::control::MsdTelemetry;
+#[cfg(not(feature = "sleep-diagnostics"))]
+use od_device::control::MSD_EXTRA_DYNAMIC_LEN;
 use od_device::flex_epd::FlexDisplaySink;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 use od_device_ble::offline_erase::OfflineEraseFlash;
-use od_device_ble::{
-    ConfigCommitError, ConfigPersistence, MsdTelemetry, TransferTimings,
-};
+use od_device_ble::{ConfigCommitError, ConfigPersistence, TransferTimings};
 use od_esp32::storage::EspFlashRegion;
 use od_proto::config::ConfigError;
 use od_proto::generated::tlv_schema::{
@@ -88,7 +89,7 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
             }
             #[cfg(not(feature = "sleep-diagnostics"))]
             {
-                [0; od_device_ble::MSD_EXTRA_DYNAMIC_LEN]
+                [0; MSD_EXTRA_DYNAMIC_LEN]
             }
         },
         loop_counter: snap.loop_counter,

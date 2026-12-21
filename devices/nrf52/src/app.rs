@@ -3,12 +3,15 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 use od_device::config::DevicePowerConfig;
+use od_device::control::{MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN};
+#[cfg(feature = "thread")]
+use od_device::control::{build_msd_payload_from, MSD_PAYLOAD_LEN};
 use od_device::flex_epd::FlexDisplaySink;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
-use od_device_ble::{ConfigCommitError, ConfigPersistence, MsdTelemetry, TransferTimings};
+use od_device_ble::{ConfigCommitError, ConfigPersistence, TransferTimings};
 use od_nrf::storage::{NrfFlashRegion, SharedFlash};
 #[cfg(any(feature = "ble", feature = "thread"))]
 use od_proto::identity::FirmwareTarget;
@@ -25,7 +28,7 @@ pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
         battery_mv: snap.battery_mv,
         temperature_half_c: snap.temperature_half_c,
         button_data: snap.button_data,
-        extra_dynamic_data: [0; od_device_ble::MSD_EXTRA_DYNAMIC_LEN],
+        extra_dynamic_data: [0; MSD_EXTRA_DYNAMIC_LEN],
         loop_counter: snap.loop_counter,
         reboot_flag,
     }
@@ -53,16 +56,9 @@ pub async fn wait_msd_changed() {
 
 /// Returns the 14-byte Manufacturer Specific Data (MSD) telemetry payload for
 /// SECTION 9 `msd=` DNS-SD/SRP TXT records (28 lowercase hex digits).
-#[cfg(all(feature = "ble", feature = "thread"))]
-pub fn current_msd_bytes() -> Option<[u8; 14]> {
-    Some(od_device_ble::build_msd_payload_from(current_msd_telemetry(
-        false,
-    )))
-}
-
-#[cfg(all(feature = "thread", not(feature = "ble")))]
-pub fn current_msd_bytes() -> Option<[u8; 14]> {
-    None
+#[cfg(feature = "thread")]
+pub fn current_msd_bytes() -> Option<[u8; MSD_PAYLOAD_LEN]> {
+    Some(build_msd_payload_from(current_msd_telemetry(false)))
 }
 
 const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
@@ -541,8 +537,8 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
             .store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
-    fn msd_payload(&self) -> Option<[u8; 14]> {
-        Some(od_device_ble::build_msd_payload_from(current_msd_telemetry(
+    fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
+        Some(build_msd_payload_from(current_msd_telemetry(
             self.reboot_flag.load(core::sync::atomic::Ordering::Relaxed),
         )))
     }

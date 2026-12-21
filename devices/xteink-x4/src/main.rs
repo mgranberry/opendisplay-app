@@ -290,7 +290,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 Either3::Third(())
             )
         };
-        let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
+        let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry(false));
         let now_ms = Instant::now().as_millis() as u32;
         #[cfg(feature = "calibrated-guard")]
         {
@@ -471,7 +471,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             let elapsed_us = u32::try_from(hook_start.elapsed().as_micros()).unwrap_or(u32::MAX);
             hooks.record_completion(hook_id, now_ms, elapsed_us, outcome);
         }
-        if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
+        if od_device::control::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
         }
         if opportunistic {

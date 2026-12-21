@@ -3,7 +3,7 @@
 //!
 //! Covers `CMD_READ_IDENT` (`0x0046`), `CMD_FIRMWARE_VERSION` (`0x0043`),
 //! `CMD_CONFIG_READ` (`0x0040`), `CMD_CONFIG_WRITE`/`CMD_CONFIG_CHUNK`
-//! (`0x0041`/`0x0042`), `CMD_READ_MSD` (`0x0045`), `CMD_POWER_OFF` (`0x000E`),
+//! (`0x0041`/`0x0042`), `CMD_READ_MSD` (`0x0044`), `CMD_POWER_OFF` (`0x000E`),
 //! and `CMD_REBOOT` (`0x000F`).
 
 use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
@@ -20,6 +20,53 @@ pub const FW_VERSION_SHA: &[u8] = b"rodie-0.1.0";
 
 pub const MAX_PROBE_REPLY_LEN: usize = 128;
 pub const MAX_CONFIG_CHUNK_FRAME_LEN: usize = 6 + NEXT_DATA_LEN;
+
+/// OpenDisplay v1 Manufacturer Specific Data (MSD) payload length (excluding 2-byte company ID).
+pub const MSD_PAYLOAD_LEN: usize = 14;
+/// Byte index of the encoded chip temperature within the 14-byte v1 MSD payload.
+pub const MSD_CHIP_TEMPERATURE_INDEX: usize = 11;
+/// Number of dynamic sensor/button bytes between `button_data` (byte 0) and chip temperature.
+pub const MSD_EXTRA_DYNAMIC_LEN: usize = MSD_CHIP_TEMPERATURE_INDEX - 1;
+/// Byte index of the status/reboot/loop-counter byte within the 14-byte v1 MSD payload.
+pub const MSD_STATUS_BYTE_INDEX: usize = 13;
+
+/// Live telemetry encoded into OpenDisplay v1 Manufacturer Specific Data (MSD),
+/// shared across BLE advertising, `CMD_READ_MSD`, and DNS-SD/SRP `msd=` TXT.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MsdTelemetry {
+    pub battery_mv: u16,
+    /// Signed temperature in 0.5 °C units (`0` = 0.0 °C).
+    pub temperature_half_c: i16,
+    pub button_data: u8,
+    pub extra_dynamic_data: [u8; MSD_EXTRA_DYNAMIC_LEN],
+    pub loop_counter: u8,
+    pub reboot_flag: bool,
+}
+
+/// Encode [`MsdTelemetry`] into the 14-byte OpenDisplay v1 MSD payload.
+pub fn build_msd_payload_from(telemetry: MsdTelemetry) -> [u8; MSD_PAYLOAD_LEN] {
+    let mut payload = [0u8; MSD_PAYLOAD_LEN];
+    payload[0] = telemetry.button_data;
+    payload[1..MSD_CHIP_TEMPERATURE_INDEX].copy_from_slice(&telemetry.extra_dynamic_data);
+    payload[MSD_CHIP_TEMPERATURE_INDEX] = (telemetry.temperature_half_c + 80).clamp(0, 255) as u8;
+    let batt_10mv = (telemetry.battery_mv / 10).min(0x1FF);
+    payload[12] = (batt_10mv & 0xFF) as u8;
+    let mut status = ((batt_10mv >> 8) & 1) as u8;
+    if telemetry.reboot_flag {
+        status |= wire::OD_MSD_STATUS_REBOOT_FLAG as u8;
+    }
+    status |= (telemetry.loop_counter & 0x0F) << 4;
+    payload[MSD_STATUS_BYTE_INDEX] = status;
+    payload
+}
+
+/// Encode a default [`MsdTelemetry`] payload with only `reboot_flag` set.
+pub fn build_msd_payload(reboot_flag: bool) -> [u8; MSD_PAYLOAD_LEN] {
+    build_msd_payload_from(MsdTelemetry {
+        reboot_flag,
+        ..Default::default()
+    })
+}
 
 /// Static device identity metadata used to encode `CMD_READ_IDENT` (`0x0046`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,13 +105,17 @@ pub fn encode_ident_reply(
     ResponseEncoder::encode_read_ident(&ident, out)
 }
 
-/// Encode `CMD_READ_MSD` (`0x0045`) reply (`[0x00, 0x45, msd[14]]`).
-pub fn encode_msd_reply(msd: &[u8; 14], out: &mut [u8]) -> Result<usize, EncodeError> {
-    let slot = out.get_mut(..16).ok_or(EncodeError::BufferTooShort)?;
+/// Encode `CMD_READ_MSD` (`0x0044`) reply (`[0x00, 0x44, mfr_le[2], msd[14]]`, 18 bytes).
+pub fn encode_msd_reply(msd: &[u8; MSD_PAYLOAD_LEN], out: &mut [u8]) -> Result<usize, EncodeError> {
+    const REPLY_LEN: usize = 4 + MSD_PAYLOAD_LEN;
+    let slot = out
+        .get_mut(..REPLY_LEN)
+        .ok_or(EncodeError::BufferTooShort)?;
     slot[0] = wire::RESP_ACK as u8;
     slot[1] = wire::CMD_READ_MSD as u8;
-    slot[2..16].copy_from_slice(msd);
-    Ok(16)
+    slot[2..4].copy_from_slice(&od_proto::identity::MANUFACTURER_ID.to_le_bytes());
+    slot[4..REPLY_LEN].copy_from_slice(msd);
+    Ok(REPLY_LEN)
 }
 
 /// Encode `CMD_FIRMWARE_VERSION` (`0x0043`) reply.
@@ -202,7 +253,7 @@ where
         return Ok(ControlDispatchOutcome::Handled);
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_READ_MSD {
-        let mut reply_buf = [0u8; 16];
+        let mut reply_buf = [0u8; 4 + MSD_PAYLOAD_LEN];
         let send = match control.msd_payload() {
             Some(msd) => match encode_msd_reply(&msd, &mut reply_buf) {
                 Ok(n) => &reply_buf[..n],
@@ -291,4 +342,44 @@ where
     }
 
     Ok(ControlDispatchOutcome::Unhandled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use od_proto::identity::{ManufacturerData, MsdFormat};
+
+    #[test]
+    fn encode_msd_reply_round_trips_with_od_proto_decoder() {
+        let telemetry = MsdTelemetry {
+            battery_mv: 3850,
+            temperature_half_c: 47,
+            button_data: 0x05,
+            extra_dynamic_data: [0x11; MSD_EXTRA_DYNAMIC_LEN],
+            loop_counter: 9,
+            reboot_flag: true,
+        };
+        let payload = build_msd_payload_from(telemetry);
+        let mut reply = [0u8; 4 + MSD_PAYLOAD_LEN];
+        let len = encode_msd_reply(&payload, &mut reply).expect("encode_msd_reply");
+        assert_eq!(len, 18);
+        assert_eq!(reply[0], wire::RESP_ACK as u8);
+        assert_eq!(reply[1], wire::CMD_READ_MSD as u8);
+
+        let decoded = ManufacturerData::decode_read_msd(&reply[..len]).expect("decode_read_msd");
+        assert_eq!(decoded.battery_mv, 3850);
+        assert_eq!(decoded.temperature_half_c, 47);
+        assert_eq!(decoded.loop_counter, 9);
+        match decoded.format {
+            MsdFormat::V1 {
+                dynamic_data,
+                flags,
+            } => {
+                assert_eq!(dynamic_data[0], 0x05);
+                assert_eq!(dynamic_data[1..], [0x11; MSD_EXTRA_DYNAMIC_LEN]);
+                assert!(flags.reboot_flag());
+            }
+            other => panic!("unexpected format: {other:?}"),
+        }
+    }
 }

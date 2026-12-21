@@ -65,11 +65,10 @@ const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPE_IDLE_SACK_DELAY: Duration = Duration::from_millis(75);
 /// Delay before resetting after `CMD_CONFIG_WRITE` or `CMD_REBOOT` so BLE ACK flushes.
 const REBOOT_FLUSH_DELAY: Duration = Duration::from_millis(150);
-const MSD_PAYLOAD_LEN: usize = 14;
-const MSD_CHIP_TEMPERATURE_INDEX: usize = 11;
-/// Dynamic return bytes after the button byte in OpenDisplay v1.
-pub const MSD_EXTRA_DYNAMIC_LEN: usize = MSD_CHIP_TEMPERATURE_INDEX - 1;
-const MSD_STATUS_BYTE_INDEX: usize = 13;
+pub use od_device::control::{
+    build_msd_payload, build_msd_payload_from, MsdTelemetry, MSD_CHIP_TEMPERATURE_INDEX,
+    MSD_EXTRA_DYNAMIC_LEN, MSD_PAYLOAD_LEN, MSD_STATUS_BYTE_INDEX,
+};
 /// Minimum RSSI (dBm) required before requesting 2M PHY so marginal proxy links stay on 1M.
 const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 /// Idle time without GATT command writes or an active upload before relaxing connection interval.
@@ -502,47 +501,9 @@ impl ConfigPersistence for NoopConfigPersistence<'_> {
     async fn mark_healthy(&mut self) {}
 }
 
-/// Live telemetry encoded into OpenDisplay v1 Manufacturer Specific Data (MSD).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MsdTelemetry {
-    pub battery_mv: u16,
-    /// Signed temperature in 0.5 °C units (`0` = 0.0 °C).
-    pub temperature_half_c: i16,
-    pub button_data: u8,
-    pub extra_dynamic_data: [u8; MSD_EXTRA_DYNAMIC_LEN],
-    pub loop_counter: u8,
-    pub reboot_flag: bool,
-}
-
-pub fn build_msd_payload_from(telemetry: MsdTelemetry) -> [u8; MSD_PAYLOAD_LEN] {
-    let mut payload = [0u8; MSD_PAYLOAD_LEN];
-    payload[0] = telemetry.button_data;
-    payload[1..MSD_CHIP_TEMPERATURE_INDEX].copy_from_slice(&telemetry.extra_dynamic_data);
-    payload[MSD_CHIP_TEMPERATURE_INDEX] = (telemetry.temperature_half_c + 80).clamp(0, 255) as u8;
-    let batt_10mv = (telemetry.battery_mv / 10).min(0x1FF);
-    payload[12] = (batt_10mv & 0xFF) as u8;
-    let mut status = ((batt_10mv >> 8) & 1) as u8;
-    if telemetry.reboot_flag {
-        status |= wire::OD_MSD_STATUS_REBOOT_FLAG as u8;
-    }
-    status |= (telemetry.loop_counter & 0x0F) << 4;
-    payload[MSD_STATUS_BYTE_INDEX] = status;
-    payload
-}
-
-pub fn build_msd_payload(reboot_flag: bool) -> [u8; MSD_PAYLOAD_LEN] {
-    build_msd_payload_from(MsdTelemetry {
-        reboot_flag,
-        ..Default::default()
-    })
-}
-
 pub fn build_read_msd_reply(telemetry: MsdTelemetry) -> [u8; 4 + MSD_PAYLOAD_LEN] {
     let mut reply = [0u8; 4 + MSD_PAYLOAD_LEN];
-    reply[0] = wire::RESP_ACK as u8;
-    reply[1] = wire::CMD_READ_MSD as u8;
-    reply[2..4].copy_from_slice(&od_proto::identity::MANUFACTURER_ID.to_le_bytes());
-    reply[4..].copy_from_slice(&build_msd_payload_from(telemetry));
+    let _ = od_device::control::encode_msd_reply(&build_msd_payload_from(telemetry), &mut reply);
     reply
 }
 
@@ -1937,10 +1898,10 @@ where
                             // Publish transfer activity before awaiting flash/OTA setup so
                             // background RC calibration and CPU clock policy see it immediately.
                             set_transfer_activity(monitor, persistence, true);
-                            let action = match client
-                                .handle_ota_frame(
-                                    ota_rx,
+                            let action = client
+                                .dispatch_ota_frame(
                                     bytes,
+                                    ota_rx,
                                     ota_sink,
                                     &mut config_writer,
                                     session_scratch,
@@ -1948,17 +1909,7 @@ where
                                     &mut ota_reply,
                                 )
                                 .await
-                            {
-                                Some(action) => action,
-                                None => match od_ota::wire::encode_error_reply(
-                                    bytes[1],
-                                    od_ota::wire::OtaErrorCode::Busy,
-                                    &mut ota_reply,
-                                ) {
-                                    Ok(n) => OtaAction::Reply(n),
-                                    Err(_) => OtaAction::None,
-                                },
-                            };
+                                .unwrap_or(OtaAction::None);
                             set_transfer_activity(
                                 monitor,
                                 persistence,
@@ -2855,10 +2806,10 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
     }
 
     #[allow(clippy::await_holding_refcell_ref, clippy::too_many_arguments)]
-    async fn handle_ota_frame<O: OtaSink>(
+    async fn dispatch_ota_frame<O: OtaSink>(
         &self,
-        ota_rx: &mut OtaReceiver,
         frame: &[u8],
+        ota_rx: &mut OtaReceiver,
         ota_sink: &mut O,
         config_writer: &mut ConfigWriteReassembler,
         session_scratch: &mut [u8],
@@ -2866,20 +2817,17 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         ota_reply: &mut [u8],
     ) -> Option<OtaAction> {
         let mut dev = self.device.borrow_mut();
-        let inflater = dev.inflater_mut()?;
-        config_writer.reset();
-        Some(
-            ota_rx
-                .handle_frame(
-                    frame,
-                    ota_sink,
-                    inflater,
-                    session_scratch,
-                    allow_write,
-                    ota_reply,
-                )
-                .await,
+        od_device::ota::dispatch_ota_frame(
+            frame,
+            &mut dev,
+            ota_rx,
+            ota_sink,
+            config_writer,
+            session_scratch,
+            allow_write,
+            ota_reply,
         )
+        .await
     }
 
     fn abort_upload(&self) -> bool {

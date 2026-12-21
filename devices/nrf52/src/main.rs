@@ -6,7 +6,14 @@ use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{AnyPin, Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
+#[cfg(feature = "qspi-dfu")]
+use embassy_nrf::peripherals::QSPI;
 use embassy_nrf::peripherals::{RNG, SPI2, USBD};
+#[cfg(feature = "qspi-dfu")]
+use embassy_nrf::qspi::{
+    self, AddressMode, Config as QspiConfig, DeepPowerDownConfig, Frequency as QspiFrequency, Qspi,
+    ReadOpcode, SpiMode, WriteOpcode, WritePageSize,
+};
 use embassy_nrf::saadc::{
     AnyInput, ChannelConfig, Config as SaadcConfig, Gain, Input as SaadcInput, Reference,
     Resolution, Saadc, VddInput,
@@ -83,6 +90,11 @@ unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
 
 mod app;
 mod en04;
+#[cfg(not(feature = "qspi-dfu"))]
+#[cfg_attr(not(feature = "ble"), allow(dead_code))]
+mod ota;
+#[cfg(feature = "qspi-dfu")]
+#[path = "../../xiao-nrf52/src/ota.rs"]
 #[cfg_attr(not(feature = "ble"), allow(dead_code))]
 mod ota;
 #[cfg_attr(not(feature = "ble"), allow(dead_code))]
@@ -147,7 +159,7 @@ fn enable_vbus_interrupts() {
     });
 }
 
-#[cfg(not(feature = "thread"))]
+#[cfg(all(not(feature = "thread"), not(feature = "qspi-dfu")))]
 bind_interrupts!(struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
@@ -160,8 +172,37 @@ bind_interrupts!(struct Irqs {
     RTC0 => mpsl::HighPrioInterruptHandler;
 });
 
-#[cfg(feature = "thread")]
+#[cfg(all(not(feature = "thread"), feature = "qspi-dfu"))]
 bind_interrupts!(struct Irqs {
+    QSPI => qspi::InterruptHandler<QSPI>;
+    RNG => rng::InterruptHandler<RNG>;
+    SAADC => saadc::InterruptHandler;
+    SPI2 => spim::InterruptHandler<SPI2>;
+    USBD => usb::InterruptHandler<USBD>;
+    EGU0_SWI0 => mpsl::LowPrioInterruptHandler;
+    CLOCK_POWER => mpsl::ClockInterruptHandler, VbusInterruptHandler;
+    RADIO => mpsl::HighPrioInterruptHandler;
+    TIMER0 => mpsl::HighPrioInterruptHandler;
+    RTC0 => mpsl::HighPrioInterruptHandler;
+});
+
+#[cfg(all(feature = "thread", not(feature = "qspi-dfu")))]
+bind_interrupts!(struct Irqs {
+    RNG => rng::InterruptHandler<RNG>;
+    SAADC => saadc::InterruptHandler;
+    SPI2 => spim::InterruptHandler<SPI2>;
+    USBD => usb::InterruptHandler<USBD>;
+    EGU0_SWI0 => mpsl::LowPrioInterruptHandler, nrf_802154::EguInterruptHandler;
+    CLOCK_POWER => mpsl::ClockInterruptHandler, VbusInterruptHandler;
+    RADIO => mpsl::HighPrioInterruptHandler;
+    TIMER0 => mpsl::HighPrioInterruptHandler;
+    RTC0 => mpsl::HighPrioInterruptHandler;
+    RTC2 => nrf_802154::LpTimerInterruptHandler;
+});
+
+#[cfg(all(feature = "thread", feature = "qspi-dfu"))]
+bind_interrupts!(struct Irqs {
+    QSPI => qspi::InterruptHandler<QSPI>;
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
     SPI2 => spim::InterruptHandler<SPI2>;
@@ -301,8 +342,8 @@ async fn board_monitor_task(
             batt_inverted,
         )
         .await;
-        #[cfg(feature = "ble")]
-        let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
+        let prev_msd =
+            od_device::control::build_msd_payload_from(app::current_msd_telemetry(false));
         if internal_vdd {
             app::TELEMETRY.update_power_direct_mv(measured_mv, usb_vbus);
         } else {
@@ -312,8 +353,8 @@ async fn board_monitor_task(
             app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
             last_temperature = Instant::now();
         }
-        #[cfg(feature = "ble")]
-        if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
+        if od_device::control::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd
+        {
             app::notify_msd_changed();
         }
 
@@ -365,6 +406,8 @@ async fn main(spawner: Spawner) {
     // The watchdog remains armed if startup or the diagnostic console stalls.
     let watchdog = Watchdog::try_new(p.WDT, wdt_cfg);
     for irq in [
+        #[cfg(feature = "qspi-dfu")]
+        interrupt::QSPI,
         interrupt::RNG,
         interrupt::SAADC,
         interrupt::SPI2,
@@ -373,9 +416,37 @@ async fn main(spawner: Spawner) {
         irq.set_priority(Priority::P3);
     }
 
+    #[cfg(not(feature = "qspi-dfu"))]
     // Put the XIAO nRF52840 Plus onboard QSPI NOR flash (P25Q16H: SCK=P0.21, CSN=P0.25,
     // IO0=P0.20, IO1=P0.24, IO2=P0.22, IO3=P0.23) into <1 uA Deep Power-Down at boot.
     od_nrf::power::qspi_flash_deep_power_down(21, 25, 20, 24, 22, 23);
+
+    #[cfg(feature = "qspi-dfu")]
+    let (jedec, qspi_dfu) = {
+        // Initialize XIAO nRF52840 Plus onboard 2 MiB P25Q16H QSPI NOR flash for DFU staging
+        // with hardware Deep Power-Down (<1 uA idle).
+        let mut qspi_cfg = QspiConfig::default();
+        qspi_cfg.read_opcode = ReadOpcode::Fastread;
+        qspi_cfg.write_opcode = WriteOpcode::Pp;
+        qspi_cfg.write_page_size = WritePageSize::_256bytes;
+        qspi_cfg.frequency = QspiFrequency::M16;
+        qspi_cfg.spi_mode = SpiMode::Mode0;
+        qspi_cfg.address_mode = AddressMode::_24bit;
+        qspi_cfg.capacity = 2 * 1024 * 1024;
+        qspi_cfg.deep_power_down = Some(DeepPowerDownConfig {
+            enter_time: 1,
+            exit_time: 2,
+        });
+        let mut ext_qspi = Qspi::new(
+            p.QSPI, Irqs, p.P0_21, p.P0_25, p.P0_20, p.P0_24, p.P0_22, p.P0_23, qspi_cfg,
+        );
+        // Release P25Q16H from Deep Power-Down (0xAB) left by stage-2 bootloader drop.
+        let _ = ext_qspi.blocking_custom_instruction(0xAB, &[], &mut []);
+        cortex_m::asm::delay(3200); // >30 us tRES1 at 64 MHz
+        let mut jedec = [0u8; 3];
+        let _ = ext_qspi.blocking_custom_instruction(0x9F, &[], &mut jedec);
+        (jedec, ota::init_qspi_dfu(ext_qspi))
+    };
 
     // XIAO nRF52840 Plus RGB LEDs (active-low: Red=P0.26, Green=P0.30, Blue=P0.06).
     // Only drive status LEDs while USB-powered so battery current stays minimal.
@@ -451,14 +522,25 @@ async fn main(spawner: Spawner) {
         // Let the host attach for the queued boot log before display startup.
         Timer::after_millis(2500).await;
     }
+    #[cfg(not(feature = "qspi-dfu"))]
     usb_println!("stage 3: flash");
+    #[cfg(feature = "qspi-dfu")]
+    usb_println!(
+        "stage 3: flash (QSPI DFU 896K jedec={:02x}{:02x}{:02x})",
+        jedec[0],
+        jedec[1],
+        jedec[2]
+    );
     Timer::after_millis(20).await;
 
     static SHARED_FLASH: StaticCell<SharedFlash> = StaticCell::new();
     let shared_flash = SHARED_FLASH.init(SharedFlash::new(
         od_nrf::timeslot_flash::TimeslotFlash::take(mpsl, p.NVMC),
     ));
+    #[cfg(not(feature = "qspi-dfu"))]
     spawner.spawn(ota::erase_worker(shared_flash).unwrap());
+    #[cfg(feature = "qspi-dfu")]
+    spawner.spawn(ota::erase_worker(qspi_dfu, shared_flash).unwrap());
     let flash_region = NrfFlashRegion::new(
         shared_flash,
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
@@ -474,10 +556,20 @@ async fn main(spawner: Spawner) {
     // Fixed EN04 EPD/SPI pins and non-GPIO hardware pins (XL1=0, XL2=1, NFC=9/10, nRESET=18)
     // that cannot be reassigned to battery sense, charger, sleep-hold, or user inputs.
     // P1.12 (CS=44), P0.31 (DC), P0.15 (RST), P0.29 (BUSY), P1.13 (SCK=45), P1.15 (MOSI=47).
+    // Under `qspi-dfu`, XIAO QSPI pins (P0.20..P0.25) are also reserved.
+    #[cfg(not(feature = "qspi-dfu"))]
     let mut reserved_pins = [
         0u8, 1, 9, 10, 18, 44, 31, 15, 29, 45, 47, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     ];
+    #[cfg(not(feature = "qspi-dfu"))]
     let mut reserved_len = 11usize;
+    #[cfg(feature = "qspi-dfu")]
+    let mut reserved_pins = [
+        0u8, 1, 9, 10, 18, 20, 21, 22, 23, 24, 25, 44, 31, 15, 29, 45, 47, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF,
+    ];
+    #[cfg(feature = "qspi-dfu")]
+    let mut reserved_len = 17usize;
     let push_reserved = |list: &mut [u8], len: &mut usize, pin: u8| {
         if *len < list.len() && !list[..*len].contains(&pin) {
             list[*len] = pin;
@@ -582,12 +674,15 @@ async fn main(spawner: Spawner) {
     pin_pool[16] = Some(p.P0_16.into());
     pin_pool[17] = Some(p.P0_17.into());
     pin_pool[19] = Some(p.P0_19.into());
-    pin_pool[20] = Some(p.P0_20.into());
-    pin_pool[21] = Some(p.P0_21.into());
-    pin_pool[22] = Some(p.P0_22.into());
-    pin_pool[23] = Some(p.P0_23.into());
-    pin_pool[24] = Some(p.P0_24.into());
-    pin_pool[25] = Some(p.P0_25.into());
+    #[cfg(not(feature = "qspi-dfu"))]
+    {
+        pin_pool[20] = Some(p.P0_20.into());
+        pin_pool[21] = Some(p.P0_21.into());
+        pin_pool[22] = Some(p.P0_22.into());
+        pin_pool[23] = Some(p.P0_23.into());
+        pin_pool[24] = Some(p.P0_24.into());
+        pin_pool[25] = Some(p.P0_25.into());
+    }
     pin_pool[26] = Some(p.P0_26.into());
     pin_pool[27] = Some(p.P0_27.into());
     pin_pool[28] = p0_28.map(Peri::into);

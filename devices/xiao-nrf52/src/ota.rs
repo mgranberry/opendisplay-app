@@ -55,9 +55,13 @@ fn qspi_dfu() -> Option<&'static SharedQspiDfu> {
 
 /// Last 4 KiB sector of the 2 MiB QSPI NOR (`0x001F_F000`, well above the 896 KiB DFU slot)
 /// reserved for persistent OpenThread SRP ECDSA key & SLAAC IID settings.
+#[cfg(feature = "thread")]
 const OT_SETTINGS_QSPI_OFFSET: u32 = 0x001F_F000;
+#[cfg(feature = "thread")]
 const OT_SETTINGS_MAGIC: [u8; 4] = *b"OTST";
+#[cfg(feature = "thread")]
 const OT_SETTINGS_HDR_LEN: usize = 8;
+#[cfg(feature = "thread")]
 const OT_SETTINGS_MAX_PAYLOAD: usize = 512;
 
 #[cfg(feature = "thread")]

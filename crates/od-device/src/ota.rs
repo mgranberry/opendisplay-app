@@ -573,6 +573,49 @@ impl OtaReceiver {
     }
 }
 
+/// Single-source-of-truth OTA frame dispatcher shared across BLE (`od-device-ble`)
+/// and IP/Thread/Wi-Fi (`od-device-net`).
+///
+/// Returns `None` when `frame` is not an OTA opcode (`0x00A0..=0x00A3`).
+/// Otherwise acquires `device.inflater_mut()` (or encodes `OtaErrorCode::Busy`
+/// if an image upload currently owns it), resets `config_writer`, and delegates
+/// to [`OtaReceiver::handle_frame`].
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_ota_frame<const CAPACITY: usize, O: OtaSink>(
+    frame: &[u8],
+    device: &mut crate::SharedDevice<CAPACITY>,
+    ota_rx: &mut OtaReceiver,
+    ota_sink: &mut O,
+    config_writer: &mut crate::storage::ConfigWriteReassembler,
+    session_scratch: &mut [u8],
+    allow_write: bool,
+    ota_reply: &mut [u8],
+) -> Option<OtaAction> {
+    if !od_ota::wire::is_ota_command_frame(frame) {
+        return None;
+    }
+    let Some(inflater) = device.inflater_mut() else {
+        return Some(OtaReceiver::err_reply(
+            frame[1],
+            OtaErrorCode::Busy,
+            ota_reply,
+        ));
+    };
+    config_writer.reset();
+    Some(
+        ota_rx
+            .handle_frame(
+                frame,
+                ota_sink,
+                inflater,
+                session_scratch,
+                allow_write,
+                ota_reply,
+            )
+            .await,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
