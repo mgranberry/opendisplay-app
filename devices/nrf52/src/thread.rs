@@ -74,10 +74,10 @@ pub unsafe extern "C" fn strstr(mut haystack: *const u8, needle: *const u8) -> *
 pub const OPENDISPLAY_TCP_PORT: u16 = 2446;
 
 const ENET_MTU: usize = 1280;
-const ENET_RX_BUFS: usize = 2;
-const ENET_TX_BUFS: usize = 2;
-const TCP_RX_BUF_LEN: usize = 1024;
-const TCP_TX_BUF_LEN: usize = 512;
+const ENET_RX_BUFS: usize = 4;
+const ENET_TX_BUFS: usize = 4;
+const TCP_RX_BUF_LEN: usize = 4096;
+const TCP_TX_BUF_LEN: usize = 1024;
 const UDP_RX_BUF_LEN: usize = 512;
 const UDP_TX_BUF_LEN: usize = 512;
 const FRAME_RX_BUF_LEN: usize = 1024;
@@ -420,6 +420,7 @@ pub async fn run_thread_server<
                         }
                         udp_owner = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
                     }
+                    let _ = ot.set_link_mode(true, false, false);
                     let _ = ot.set_poll_period(u32::from(active_ms));
                     let res = serve_tcp_connection(
                         &mut tcp_sock,
@@ -438,6 +439,7 @@ pub async fn run_thread_server<
                         defmt::warn!("thread: tcp session ended with error");
                     }
                     tcp_sock.close();
+                    let _ = ot.set_link_mode(false, false, false);
                     let _ = ot.set_poll_period(u32::from(idle_ms));
                 }
                 Either::First(Err(err)) => {
