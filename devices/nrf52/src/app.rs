@@ -8,10 +8,9 @@ use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
-use od_device_ble::{
-    ConfigCommitError, ConfigPersistence, MsdTelemetry, NoopConfigPersistence, TransferTimings,
-};
+use od_device_ble::{ConfigCommitError, ConfigPersistence, MsdTelemetry, TransferTimings};
 use od_nrf::storage::{NrfFlashRegion, SharedFlash};
+#[cfg(feature = "ble")]
 use od_proto::identity::FirmwareTarget;
 use static_cell::StaticCell;
 
@@ -40,7 +39,7 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
 };
 
 struct NrfConfigPersistence<'d> {
-    flash: NrfFlashRegion<'d>,
+    flash: Option<NrfFlashRegion<'d>>,
     ota_flash: Option<&'d SharedFlash>,
     store: PersistentConfigStore,
     config_buf: [u8; MAX_PERSISTED_CONFIG_LEN],
@@ -52,34 +51,41 @@ struct NrfConfigPersistence<'d> {
 }
 
 impl<'d> NrfConfigPersistence<'d> {
-    async fn boot(mut flash: NrfFlashRegion<'d>, default_blob: &[u8]) -> Self {
+    async fn boot(mut flash: Option<NrfFlashRegion<'d>>, default_blob: &[u8]) -> Self {
         let mut store = PersistentConfigStore::new();
         let mut config_buf = [0u8; MAX_PERSISTED_CONFIG_LEN];
         let mut config_loaded = false;
-        let config_len = match store
-            .boot_and_load_async(&mut flash, default_blob, &mut config_buf)
-            .await
-        {
-            Ok(outcome) => {
-                if !matches!(outcome.recovery, BootRecovery::None) {
-                    defmt::warn!(
-                        "config boot recovery={:?} gen={} unconfirmed={}",
-                        defmt::Debug2Format(&outcome.recovery),
-                        outcome.generation,
-                        outcome.unconfirmed_boots
-                    );
-                    crate::usb_println!(
-                        "config boot recovery={:?} gen={} unconfirmed={}",
-                        outcome.recovery,
-                        outcome.generation,
-                        outcome.unconfirmed_boots
-                    );
+        let config_len = match flash.as_mut() {
+            Some(region) => match store
+                .boot_and_load_async(region, default_blob, &mut config_buf)
+                .await
+            {
+                Ok(outcome) => {
+                    if !matches!(outcome.recovery, BootRecovery::None) {
+                        defmt::warn!(
+                            "config boot recovery={:?} gen={} unconfirmed={}",
+                            defmt::Debug2Format(&outcome.recovery),
+                            outcome.generation,
+                            outcome.unconfirmed_boots
+                        );
+                        crate::usb_println!(
+                            "config boot recovery={:?} gen={} unconfirmed={}",
+                            outcome.recovery,
+                            outcome.generation,
+                            outcome.unconfirmed_boots
+                        );
+                    }
+                    config_loaded = true;
+                    outcome.len
                 }
-                config_loaded = true;
-                outcome.len
-            }
-            Err(_) => {
-                defmt::warn!("config boot_and_load_async failed; using defaults");
+                Err(_) => {
+                    defmt::warn!("config boot_and_load_async failed; using defaults");
+                    let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
+                    config_buf[..len].copy_from_slice(&default_blob[..len]);
+                    len
+                }
+            },
+            None => {
                 let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
                 config_buf[..len].copy_from_slice(&default_blob[..len]);
                 len
@@ -107,6 +113,9 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
         // A failed slot scan leaves no safe choice of inactive sector; reject unapplicable
         // display configs before erasing the inactive slot.
+        let Some(flash) = self.flash.as_mut() else {
+            return Err(ConfigCommitError::Failed);
+        };
         if !self.config_loaded
             || blob.len() > MAX_PERSISTED_CONFIG_LEN
             || od_device::DisplayProfile::validate_for_commit(blob, FRAME_CAPACITY).is_none()
@@ -114,7 +123,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             return Err(ConfigCommitError::Failed);
         }
         self.store
-            .commit_async(&mut self.flash, blob)
+            .commit_async(flash, blob)
             .await
             .map_err(|err| match err {
                 od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
@@ -165,16 +174,13 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             return false;
         }
         let mut settled = true;
-        if self.config_loaded
-            && !self.store.is_boot_healthy()
-            && self
-                .store
-                .mark_boot_healthy_async(&mut self.flash)
-                .await
-                .is_err()
-        {
-            defmt::warn!("mark_boot_healthy_async failed");
-            settled = false;
+        if self.config_loaded && !self.store.is_boot_healthy() {
+            if let Some(flash) = self.flash.as_mut() {
+                if self.store.mark_boot_healthy_async(flash).await.is_err() {
+                    defmt::warn!("mark_boot_healthy_async failed");
+                    settled = false;
+                }
+            }
         }
         if !self.ota_settled {
             if let Some(ota_flash) = self.ota_flash {
@@ -245,8 +251,9 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
+        let flash = self.flash.as_mut()?;
         let mut buf = [0u8; BOND_RECORD_LEN];
-        self.flash.read_bond(&mut buf).ok()?;
+        flash.read_bond(&mut buf).ok()?;
         decode_bond_record(&buf)
     }
 
@@ -254,8 +261,11 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         &mut self,
         bond: &od_device_ble::BondInformation,
     ) -> Result<(), ConfigCommitError> {
+        let Some(flash) = self.flash.as_mut() else {
+            return Err(ConfigCommitError::Failed);
+        };
         let record = encode_bond_record(bond);
-        if self.flash.write_bond(&record).await.is_err() {
+        if flash.write_bond(&record).await.is_err() {
             defmt::warn!("save_bond failed");
             return Err(ConfigCommitError::Failed);
         }
@@ -263,95 +273,21 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 }
 
-/// Fallback persistence used when persistent config storage is unavailable.
-/// Still defers OTA rollback confirmation until BLE advertising succeeds and
-/// reboots on fatal BLE startup failure so a bad image can roll back.
-struct NrfFallbackPersistence<'d> {
-    inner: NoopConfigPersistence<'d>,
-    ota_flash: &'d SharedFlash,
-}
-
-impl<'d> NrfFallbackPersistence<'d> {
-    const fn new(default_blob: &'d [u8], ota_flash: &'d SharedFlash) -> Self {
-        Self {
-            inner: NoopConfigPersistence::new(default_blob),
-            ota_flash,
-        }
-    }
-}
-
-impl ConfigPersistence for NrfFallbackPersistence<'_> {
-    fn current_config(&self) -> &[u8] {
-        self.inner.current_config()
-    }
-
-    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        self.inner.commit_config(blob).await
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_nrf::power::reboot();
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        TELEMETRY.set_ble_connected(connected);
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        self.inner.reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        self.inner.clear_reboot_flag();
-    }
-
-    async fn mark_healthy(&mut self) {}
-
-    async fn confirm_advertising_healthy(&mut self) -> bool {
-        if !self.allow_write() {
-            return false;
-        }
-        let outcome = crate::ota::mark_ota_booted(self.ota_flash).await;
-        crate::usb_println!("ble: advertising confirmed (fallback), ota={outcome:?}");
-        outcome.is_settled()
-    }
-
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: fatal error ({msg}), rebooting");
-        od_nrf::power::reboot();
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry(self.reboot_flag())
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: {}", msg);
-    }
-}
-
 pub struct BootConfig<'d> {
+    #[cfg(feature = "ble")]
     default_buf: [u8; 2048],
+    #[cfg(feature = "ble")]
     default_len: usize,
-    persistence: Option<NrfConfigPersistence<'d>>,
+    persistence: NrfConfigPersistence<'d>,
 }
 
 impl BootConfig<'_> {
     pub fn current_config(&self) -> &[u8] {
-        match &self.persistence {
-            Some(p) => p.current_config(),
-            None => &self.default_buf[..self.default_len],
-        }
+        self.persistence.current_config()
     }
 
     pub fn set_has_wake_source(&mut self, has_wake_source: bool) {
-        if let Some(p) = &mut self.persistence {
-            p.has_wake_source = has_wake_source;
-        }
+        self.persistence.has_wake_source = has_wake_source;
     }
 
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
@@ -368,12 +304,11 @@ pub async fn boot_config_async<'d>(flash: Option<NrfFlashRegion<'d>>) -> BootCon
             0
         }
     };
-    let persistence = match flash {
-        Some(region) => Some(NrfConfigPersistence::boot(region, &default_buf[..default_len]).await),
-        None => None,
-    };
+    let persistence = NrfConfigPersistence::boot(flash, &default_buf[..default_len]).await;
     BootConfig {
+        #[cfg(feature = "ble")]
         default_buf,
+        #[cfg(feature = "ble")]
         default_len,
         persistence,
     }
@@ -403,10 +338,9 @@ impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
         partial_rect: Option<PartialRect>,
     ) -> Result<(), Self::Error> {
         let t0 = Instant::now();
-        self.inner
-            .set_temperature_c(od_device::temp_c_from_half_c(
-                TELEMETRY.snapshot().temperature_half_c,
-            ));
+        self.inner.set_temperature_c(od_device::temp_c_from_half_c(
+            TELEMETRY.snapshot().temperature_half_c,
+        ));
         let res = self.inner.begin_frame(display, partial_rect).await;
         self.init_us += t0.elapsed().as_micros();
         res
@@ -500,6 +434,7 @@ where
 }
 
 /// Use `DataExtended.friendly_name` from the active config as the BLE and boot-screen name.
+#[cfg(feature = "ble")]
 fn apply_friendly_name(
     app_cfg: &mut od_device_ble::ApplicationConfiguration<'static>,
     boot_info: &mut od_device::boot_screen::BootScreenInfo<'static>,
@@ -528,8 +463,10 @@ fn init_shared_device(
     }
 }
 
+#[cfg(feature = "ble")]
 pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     controller: C,
+    #[cfg(feature = "thread")] thread_radio: Option<(nrf_802154::Radio<'static>, [u8; 32])>,
     panel: PanelIo<'static, SPI, DC, RST, BUSY, PWR>,
     boot: BootConfig<'d>,
     shared_flash: &SharedFlash,
@@ -606,67 +543,148 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         animate_frames: 2,
     };
 
-    match boot.persistence {
-        Some(mut persistence) => {
-            let active_len = persistence.current_config().len();
-            active_storage[..active_len].copy_from_slice(persistence.current_config());
-            let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
-            app_cfg.apply_config(&active_storage[..active_len]);
-            apply_friendly_name(&mut app_cfg, &mut boot_info, &active_storage[..active_len]);
-            let mut sink = panel.into_sink(&active_storage[..active_len]);
-            let boot_display = app_cfg.display.for_boot_screen(sink.has_color_scheme(
-                od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
-            ));
-            run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
-            sink.power_off_idle().await;
-            let Some(device) = init_shared_device(app_cfg.display) else {
-                crate::usb_println!("ble: init_shared_device failed, rebooting");
-                od_nrf::power::reboot();
-            };
-            persistence.ota_flash = Some(shared_flash);
-            od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
-                controller,
-                app_cfg,
-                device,
-                sink,
-                &mut persistence,
-                crate::ota::NrfOtaSink::new(shared_flash),
-            )
-            .await;
-            crate::usb_println!("ble: runner exited unexpectedly, rebooting");
-            od_nrf::power::reboot();
-        }
-        None => {
-            active_storage[..boot.default_len].copy_from_slice(default_blob);
-            let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
-            app_cfg.apply_config(&active_storage[..boot.default_len]);
-            apply_friendly_name(
-                &mut app_cfg,
-                &mut boot_info,
-                &active_storage[..boot.default_len],
-            );
-            let mut sink = panel.into_sink(&active_storage[..boot.default_len]);
-            let boot_display = app_cfg.display.for_boot_screen(sink.has_color_scheme(
-                od_proto::generated::wire_constants::ColorScheme::Gray4 as u8,
-            ));
-            run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
-            sink.power_off_idle().await;
-            let Some(device) = init_shared_device(app_cfg.display) else {
-                crate::usb_println!("ble: init_shared_device failed, rebooting");
-                od_nrf::power::reboot();
-            };
-            let mut persistence = NrfFallbackPersistence::new(default_blob, shared_flash);
-            od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
-                controller,
-                app_cfg,
-                device,
-                sink,
-                &mut persistence,
-                crate::ota::NrfOtaSink::new(shared_flash),
-            )
-            .await;
-            crate::usb_println!("ble: runner exited unexpectedly, rebooting");
-            od_nrf::power::reboot();
+    let mut persistence = boot.persistence;
+    let active_len = persistence.current_config().len();
+    active_storage[..active_len].copy_from_slice(persistence.current_config());
+    let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
+    app_cfg.apply_config(&active_storage[..active_len]);
+    apply_friendly_name(&mut app_cfg, &mut boot_info, &active_storage[..active_len]);
+    let mut sink = panel.into_sink(&active_storage[..active_len]);
+    let boot_display = app_cfg.display.for_boot_screen(
+        sink.has_color_scheme(od_proto::generated::wire_constants::ColorScheme::Gray4 as u8),
+    );
+    run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
+    sink.power_off_idle().await;
+    let Some(device) = init_shared_device(app_cfg.display) else {
+        crate::usb_println!("ble: init_shared_device failed, rebooting");
+        od_nrf::power::reboot();
+    };
+    persistence.ota_flash = Some(shared_flash);
+    #[cfg(feature = "thread")]
+    if let Some((radio, seed)) = thread_radio {
+        if let Some(tcfg) = crate::thread::extract_thread_config(&active_storage[..active_len]) {
+            if tcfg.flags.thread_enabled() {
+                drop(controller);
+                let _ = persistence.confirm_advertising_healthy().await;
+                crate::thread::run_thread_server(
+                    radio,
+                    seed,
+                    crate::thread::ThreadServerConfig {
+                        dataset: tcfg.dataset,
+                        idle_poll_ms: tcfg.idle_poll_ms,
+                        active_poll_ms: tcfg.active_poll_ms,
+                        host_name: "od-nrf52",
+                        instance_name: app_cfg.name,
+                        display: app_cfg.display,
+                    },
+                    &mut *device.borrow_mut(),
+                    &mut sink,
+                )
+                .await;
+            }
         }
     }
+    od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+        controller,
+        app_cfg,
+        device,
+        sink,
+        &mut persistence,
+        crate::ota::NrfOtaSink::new(shared_flash),
+    )
+    .await;
+    crate::usb_println!("ble: runner exited unexpectedly, rebooting");
+    od_nrf::power::reboot();
+}
+
+#[cfg(all(feature = "thread", not(feature = "ble")))]
+pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
+    thread_radio: (nrf_802154::Radio<'static>, [u8; 32]),
+    panel: PanelIo<'static, SPI, DC, RST, BUSY, PWR>,
+    boot: BootConfig<'d>,
+    shared_flash: &SharedFlash,
+) where
+    SPI: SpiDevice,
+    DC: OutputPin<Error = P>,
+    RST: OutputPin<Error = P>,
+    BUSY: InputPin<Error = P> + Wait,
+    PWR: od_device::flex_epd::PanelPowerGate,
+{
+    static ACTIVE_FLEX_CONFIG: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
+    let active_storage = {
+        let slot = ACTIVE_FLEX_CONFIG.uninit();
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
+
+    let mut persistence = boot.persistence;
+    persistence.ota_flash = Some(shared_flash);
+    let active_len = persistence.current_config().len();
+    active_storage[..active_len].copy_from_slice(persistence.current_config());
+    let active_storage: &'static [u8; MAX_PERSISTED_CONFIG_LEN] = active_storage;
+
+    let mut display = DISPLAY_CONFIG;
+    if let Some(profile) = od_device::DisplayProfile::from_blob(&active_storage[..active_len]) {
+        display = profile.display;
+    }
+
+    let ble_addr = od_nrf::ble::ficr_static_random_address();
+    let snap = TELEMETRY.snapshot();
+    let boot_info = od_device::boot_screen::BootScreenInfo {
+        name: "OD-nRF52",
+        mac: [
+            ble_addr[5],
+            ble_addr[4],
+            ble_addr[3],
+            ble_addr[2],
+            ble_addr[1],
+            ble_addr[0],
+        ],
+        board: "en04",
+        target: "nRF52840",
+        fw_version: "3.0-thread",
+        battery_mv: snap.battery_mv,
+        temperature_half_c: snap.temperature_half_c,
+        usb_powered: snap.usb_powered,
+        charging: snap.charging,
+        animate_frames: 2,
+    };
+
+    let mut sink = panel.into_sink(&active_storage[..active_len]);
+    let boot_display = display.for_boot_screen(
+        sink.has_color_scheme(od_proto::generated::wire_constants::ColorScheme::Gray4 as u8),
+    );
+    run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
+    sink.power_off_idle().await;
+
+    let Some(device) = init_shared_device(display) else {
+        crate::usb_println!("thread: init_shared_device failed, rebooting");
+        od_nrf::power::reboot();
+    };
+    let _ = persistence.confirm_advertising_healthy().await;
+
+    let Some(tcfg) = crate::thread::extract_thread_config(&active_storage[..active_len]) else {
+        crate::usb_println!("thread: no 0xF0 ThreadDatasetTlv in persisted Flex config");
+        loop {
+            embassy_time::Timer::after_secs(10).await;
+        }
+    };
+
+    crate::thread::run_thread_server(
+        thread_radio.0,
+        thread_radio.1,
+        crate::thread::ThreadServerConfig {
+            dataset: tcfg.dataset,
+            idle_poll_ms: tcfg.idle_poll_ms,
+            active_poll_ms: tcfg.active_poll_ms,
+            host_name: "od-nrf52",
+            instance_name: "OD-nRF52",
+            display,
+        },
+        &mut *device.borrow_mut(),
+        &mut sink,
+    )
+    .await;
 }

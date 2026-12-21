@@ -4,9 +4,23 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+default = ["ble"]
+ble = []
+thread = [
+    "dep:od-device-net",
+    "dep:nrf-802154",
+    "dep:openthread",
+    "dep:openthread-driver-nrf",
+    "dep:embassy-net",
+    "dep:heapless",
+    "dep:rand_chacha",
+]
+
 [dependencies]
 od-device = { path = "../../crates/od-device", features = ["bounded-inflate", "epd"] }
 od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding"] }
+od-device-net = { path = "../../crates/od-device-net", optional = true }
 od-nrf = { path = "../od-nrf", features = ["nrf52840"] }
 od-ota = { path = "../../crates/od-ota" }
 od-proto = { path = "../../crates/od-proto" }
@@ -19,6 +33,7 @@ embassy-boot = "0.7.0"
 embassy-embedded-hal = "0.6"
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
 embassy-futures = "0.1"
+embassy-net = { version = "0.9", default-features = false, features = ["proto-ipv6", "tcp", "udp", "medium-ip", "defmt"], optional = true }
 embassy-nrf = { version = "0.11", features = ["nrf52840", "time-driver-rtc1", "gpiote"] }
 embassy-sync = "0.8"
 embassy-time = "0.5"
@@ -26,8 +41,13 @@ embassy-usb = "0.6"
 embedded-hal = "1"
 embedded-hal-async = "1"
 embedded-storage-async = "0.4"
+heapless = { version = "0.9", optional = true }
+nrf-802154 = { version = "0.2", features = ["nrf52840", "defmt"], optional = true }
 nrf-mpsl = { version = "=0.4.0", features = ["nrf52840", "critical-section-impl"] }
 nrf-sdc = { version = "=0.4.0", features = ["nrf52840", "peripheral"] }
+openthread = { version = "0.5", default-features = false, features = ["srp-client", "slaac", "udp", "embassy-net-driver-channel", "defmt"], optional = true }
+openthread-driver-nrf = { version = "0.1", features = ["nrf52840", "defmt"], optional = true }
+rand_chacha = { version = "0.10", default-features = false, optional = true }
 static_cell = "2"
 
 [profile.release]

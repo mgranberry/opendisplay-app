@@ -20,12 +20,15 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
 use embassy_time::{Instant, Timer};
-use nrf_sdc::{self as sdc, mpsl};
+#[cfg(feature = "ble")]
+use nrf_sdc as sdc;
+use nrf_sdc::mpsl;
 use od_device::config::{
     BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
 };
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
+#[cfg(feature = "ble")]
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::hfclk::SharedHfclk;
 use od_nrf::power::NRF52840_MAX_PIN;
@@ -80,8 +83,12 @@ unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
 
 mod app;
 mod en04;
+#[cfg_attr(not(feature = "ble"), allow(dead_code))]
 mod ota;
+#[cfg_attr(not(feature = "ble"), allow(dead_code))]
 mod reset_log;
+#[cfg(feature = "thread")]
+mod thread;
 mod usb_serial;
 
 // Linker symbols are addresses, never dereferenced.
@@ -140,6 +147,7 @@ fn enable_vbus_interrupts() {
     });
 }
 
+#[cfg(not(feature = "thread"))]
 bind_interrupts!(struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
@@ -150,6 +158,20 @@ bind_interrupts!(struct Irqs {
     RADIO => mpsl::HighPrioInterruptHandler;
     TIMER0 => mpsl::HighPrioInterruptHandler;
     RTC0 => mpsl::HighPrioInterruptHandler;
+});
+
+#[cfg(feature = "thread")]
+bind_interrupts!(struct Irqs {
+    RNG => rng::InterruptHandler<RNG>;
+    SAADC => saadc::InterruptHandler;
+    SPI2 => spim::InterruptHandler<SPI2>;
+    USBD => usb::InterruptHandler<USBD>;
+    EGU0_SWI0 => mpsl::LowPrioInterruptHandler, nrf_802154::EguInterruptHandler;
+    CLOCK_POWER => mpsl::ClockInterruptHandler, VbusInterruptHandler;
+    RADIO => mpsl::HighPrioInterruptHandler;
+    TIMER0 => mpsl::HighPrioInterruptHandler;
+    RTC0 => mpsl::HighPrioInterruptHandler;
+    RTC2 => nrf_802154::LpTimerInterruptHandler;
 });
 
 /// Hardware WDT timeout (120 s covers long Spectra 6 refreshes and UF2 bootloader handoff).
@@ -242,6 +264,7 @@ async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
                 count = count.wrapping_add(1u8) & MSD_BUTTON_PRESS_COUNT_MASK;
             }
             app::TELEMETRY.update_buttons(encode_msd_button_byte(id, count, pressed), pressed);
+            #[cfg(feature = "ble")]
             od_device_ble::notify_msd_telemetry_changed();
         }
     }
@@ -279,6 +302,7 @@ async fn board_monitor_task(
             batt_inverted,
         )
         .await;
+        #[cfg(feature = "ble")]
         let prev_msd = od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false));
         if internal_vdd {
             app::TELEMETRY.update_power_direct_mv(measured_mv, usb_vbus);
@@ -289,6 +313,7 @@ async fn board_monitor_task(
             app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
             last_temperature = Instant::now();
         }
+        #[cfg(feature = "ble")]
         if od_device_ble::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
             od_device_ble::notify_msd_telemetry_changed();
         }
@@ -669,29 +694,42 @@ async fn main(spawner: Spawner) {
     );
     Timer::after_millis(20).await;
 
-    let sdc_p = sdc::Peripherals::new(
-        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
-        p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
-    );
     static RNG_CELL: StaticCell<rng::Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
     let rng = RNG_CELL.init(rng::Rng::new(p.RNG, Irqs));
-    static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
-    let sdc_mem = SDC_MEM.init(sdc::Mem::<SDC_MEM_SIZE>::new());
-    let controller = match od_nrf::ble::build_peripheral_controller_with_tx_power(
-        sdc_p,
-        rng,
-        mpsl,
-        sdc_mem,
-        power_cfg.tx_power_dbm(),
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            if boot_usb {
-                od_nrf::power::drive_pin_level(6, true);
-                od_nrf::power::drive_pin_level(26, false); // Red on
+
+    #[cfg(feature = "thread")]
+    let thread_radio = {
+        let mut ot_seed = [0u8; 32];
+        rng.blocking_fill_bytes(&mut ot_seed);
+        let radio_p = nrf_802154::RadioPeripherals::new(p.EGU0, p.TIMER2, p.RTC2);
+        let radio = nrf_802154::Radio::new(p.RADIO, radio_p, Irqs, mpsl);
+        (radio, ot_seed)
+    };
+
+    #[cfg(feature = "ble")]
+    let controller = {
+        let sdc_p = sdc::Peripherals::new(
+            p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
+            p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
+        );
+        static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
+        let sdc_mem = SDC_MEM.init(sdc::Mem::<SDC_MEM_SIZE>::new());
+        match od_nrf::ble::build_peripheral_controller_with_tx_power(
+            sdc_p,
+            rng,
+            mpsl,
+            sdc_mem,
+            power_cfg.tx_power_dbm(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                if boot_usb {
+                    od_nrf::power::drive_pin_level(6, true);
+                    od_nrf::power::drive_pin_level(26, false); // Red on
+                }
+                report_startup_failure("SDC build", &err).await;
+                od_nrf::power::reboot();
             }
-            report_startup_failure("SDC build", &err).await;
-            od_nrf::power::reboot();
         }
     };
     if let Ok((_wdt, [wdt_handle])) = watchdog {
@@ -739,5 +777,19 @@ async fn main(spawner: Spawner) {
         power_gate,
         stage: epd_stage,
     };
+    #[cfg(all(feature = "ble", not(feature = "thread")))]
     app::run(controller, panel, boot_cfg, shared_flash).await;
+    #[cfg(all(feature = "ble", feature = "thread"))]
+    app::run(
+        controller,
+        Some(thread_radio),
+        panel,
+        boot_cfg,
+        shared_flash,
+    )
+    .await;
+    #[cfg(all(feature = "thread", not(feature = "ble")))]
+    app::run_thread_only(thread_radio, panel, boot_cfg, shared_flash).await;
+    #[cfg(not(any(feature = "ble", feature = "thread")))]
+    compile_error!("Enable at least one transport feature: `ble` and/or `thread`.");
 }
