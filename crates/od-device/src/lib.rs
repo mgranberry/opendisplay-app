@@ -222,6 +222,10 @@ pub struct DeviceReply {
     pub pipe_dup: bool,
     pub drive_mode: Option<u8>,
     pub active_display: Option<DisplayConfiguration>,
+    /// When `true`, a 1-plane `CMD_DRIVE_WRITE_START` (`0x0085`) was accepted for a
+    /// 2-plane differential partial bytecode (`0x26` OLD + `0x24` NEW); the sink skips
+    /// `0x26` OLD and writes the single incoming plane into `0x24` NEW.
+    pub skip_old_plane: bool,
 }
 
 impl DeviceReply {
@@ -268,6 +272,7 @@ impl DeviceReply {
             pipe_dup: false,
             drive_mode: None,
             active_display: None,
+            skip_old_plane: false,
         })
     }
 
@@ -303,6 +308,8 @@ pub trait DisplaySink {
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error>;
     async fn abort(&mut self);
     fn select_drive_mode(&mut self, _mode: Option<u8>) {}
+    /// Hint that a 1-plane `0x0085` write targets a 2-plane partial bytecode (skip `0x26` OLD).
+    fn set_skip_old_plane(&mut self, _skip: bool) {}
     /// Synchronous pre-flight validation before `begin_frame` so transports can
     /// ACK `START` immediately and overlap hardware panel wake with BLE RX.
     fn validate_begin_frame(
@@ -953,17 +960,34 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             color_scheme: mode_meta.color_scheme(),
             supports_partial: mode_meta.supports_rectangle(),
         };
-        let plane_multiplier = if mode_meta.requires_old_and_new_planes() {
-            2usize
-        } else {
-            1usize
-        };
-        let Some(expected_bytes) = expected_display
+        let Some(base_bytes) = expected_display
             .frame_len()
-            .and_then(|n| n.checked_mul(plane_multiplier))
             .and_then(|n| n.checked_mul(usize::from(mode_meta.passes())))
         else {
             return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request.len());
+        };
+        let (expected_bytes, skip_old_plane) = if mode_meta.requires_old_and_new_planes() {
+            // Stock opendisplay.org web UI sends 1-plane (NEW only) full-frame 0x0085
+            // for mode 1 (`partial`) — both compressed (`uncompressed_size == base_bytes`)
+            // and uncompressed (`uncompressed_size == None && rect == None`) — relying on
+            // controller 0x26 OLD RAM; windowed or 2-plane callers send `2 * base_bytes`
+            // (OLD + NEW). Accept both cleanly.
+            let is_single_plane_full = config.uncompressed_size == u32::try_from(base_bytes).ok()
+                || (config.uncompressed_size.is_none() && config.rect.is_none());
+            if is_single_plane_full {
+                (base_bytes, true)
+            } else {
+                let Some(two_planes) = base_bytes.checked_mul(2) else {
+                    return Self::drive_start_nack(
+                        wire::OD_ERR_DRIVE_BAD_SIZE,
+                        config.mode,
+                        request.len(),
+                    );
+                };
+                (two_planes, false)
+            }
+        } else {
+            (base_bytes, false)
         };
         let Ok(expected_u32) = u32::try_from(expected_bytes) else {
             return Self::drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request.len());
@@ -1024,6 +1048,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             reply.drive_mode = drive_mode;
             reply.active_display = active_display;
             reply.partial_rect = config.rect;
+            reply.skip_old_plane = skip_old_plane;
             return Ok((reply, request.len()));
         }
 
@@ -1075,6 +1100,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         reply.partial_rect = config.rect;
         reply.drive_mode = drive_mode;
         reply.active_display = active_display;
+        reply.skip_old_plane = skip_old_plane;
         Ok((reply, initial_offset))
     }
 
@@ -1946,6 +1972,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
         let target_display = outcome.reply.active_display.unwrap_or(default_display);
         sink.select_drive_mode(outcome.reply.drive_mode);
+        sink.set_skip_old_plane(outcome.reply.skip_old_plane);
 
         if is_drive && defer_empty_drive_begin && initial_offset >= request.len() {
             if sink

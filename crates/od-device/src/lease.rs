@@ -385,6 +385,10 @@ impl<S: crate::DisplaySink> crate::DisplaySink for LeasedDisplaySink<'_, S> {
         let _ = self.with_owned_sync(|s| s.select_drive_mode(mode));
     }
 
+    fn set_skip_old_plane(&mut self, skip: bool) {
+        let _ = self.with_owned_sync(|s| s.set_skip_old_plane(skip));
+    }
+
     fn set_keep_awake(&mut self, keep_awake: bool) {
         let _ = self.with_owned_sync(|s| s.set_keep_awake(keep_awake));
     }

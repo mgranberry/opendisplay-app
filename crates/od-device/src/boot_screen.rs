@@ -115,6 +115,20 @@ pub fn format_setup_qr_url<'a>(
     core::str::from_utf8(&out[..len]).unwrap_or("")
 }
 
+/// Formats the canonical stock OpenDisplay BLE advertised name `OD<6HEX>` from the last
+/// 3 bytes of `mac` (e.g. `"ODF68FA5"`), matching `opendisplay.org/l/` Web Bluetooth
+/// `namePrefix` filters.
+pub fn format_default_ble_name(mac: [u8; 6], out: &mut [u8; 8]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out[0] = b'O';
+    out[1] = b'D';
+    for (i, &b) in mac[3..6].iter().enumerate() {
+        out[2 + i * 2] = HEX[usize::from(b >> 4)];
+        out[3 + i * 2] = HEX[usize::from(b & 0x0F)];
+    }
+    core::str::from_utf8(out).unwrap_or("OD000000")
+}
+
 /// Formats a 16-byte device key as 32 uppercase hex characters for serial logging.
 pub fn format_boot_key_hex<'a>(key: &[u8; 16], out: &'a mut [u8; 32]) -> &'a str {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -454,7 +468,7 @@ impl FormattedLines {
         );
 
         let mut pair_line = LineBuf::new();
-        let _ = write!(pair_line, "UUID 0x2446 // READY TO PAIR");
+        let _ = write!(pair_line, "UUID 0x2446 // READY");
 
         let (key_line1, key_line2) = if let Some(k) = info.boot_key {
             let mut k1 = LineBuf::new();
@@ -495,6 +509,34 @@ impl FormattedLines {
             key_line2,
             qr,
         }
+    }
+
+    /// Computes `(mac_scale, body_scale, key_scale)` so no card text is clipped by `avail_w`.
+    fn card_scales(&self, avail_w: u16) -> (u16, u16, u16) {
+        let has_key = self.key_line1.is_some();
+        let max_mac = if has_key { 2 } else { 3 };
+        let mac_scale = if max_mac >= 3 && text_width(self.mac_line.as_str(), 3) <= avail_w {
+            3
+        } else if text_width(self.mac_line.as_str(), 2) <= avail_w {
+            2
+        } else {
+            1
+        };
+        let body_fits_2 = text_width(self.name_line.as_str(), 2) <= avail_w
+            && text_width(self.board_line.as_str(), 2) <= avail_w
+            && text_width(self.power_line.as_str(), 2) <= avail_w
+            && text_width(self.pair_line.as_str(), 2) <= avail_w;
+        let body_scale = if body_fits_2 { 2 } else { 1 };
+        let key_scale = match (self.key_line1.as_ref(), self.key_line2.as_ref()) {
+            (Some(k1), Some(k2))
+                if text_width(k1.as_str(), 2) <= avail_w
+                    && text_width(k2.as_str(), 2) <= avail_w =>
+            {
+                2
+            }
+            _ => 1,
+        };
+        (mac_scale, body_scale, key_scale)
     }
 }
 
@@ -1088,8 +1130,8 @@ fn render_semantic_row(
     let inner_x = card_x0 + 18;
     let inner_y = card_y0 + 18;
     let has_key = lines.key_line1.is_some();
-    let mac_scale: u16 = if card_w >= 400 && !has_key { 3 } else { 2 };
-    let body_scale: u16 = if card_w >= 400 { 2 } else { 1 };
+    let avail_w = qr_left_x.saturating_sub(inner_x);
+    let (mac_scale, body_scale, key_scale) = lines.card_scales(avail_w);
     let step = body_scale * 7 + if has_key { 10 } else { 14 };
     let text_limit = usize::from(qr_left_x).min(w_usize);
 
@@ -1151,7 +1193,6 @@ fn render_semantic_row(
         accent,
     );
     if let (Some(k1), Some(k2)) = (lines.key_line1.as_ref(), lines.key_line2.as_ref()) {
-        let key_scale: u16 = if card_w >= 460 { 2 } else { 1 };
         let key_step = key_scale * 7 + 6;
         let key_y0 = info_y0 + step * 3;
         draw_text_row(
@@ -1930,8 +1971,8 @@ fn render_mono_row(
     let inner_x = card_x0 + 18;
     let inner_y = card_y0 + 18;
     let has_key = lines.key_line1.is_some();
-    let mac_scale: u16 = if card_w >= 400 && !has_key { 3 } else { 2 };
-    let body_scale: u16 = if card_w >= 400 { 2 } else { 1 };
+    let avail_w = qr_left_x.saturating_sub(inner_x);
+    let (mac_scale, body_scale, key_scale) = lines.card_scales(avail_w);
     let step = body_scale * 7 + if has_key { 10 } else { 14 };
     let text_limit = qr_left_x.min(w);
 
@@ -1993,7 +2034,6 @@ fn render_mono_row(
         true,
     );
     if let (Some(k1), Some(k2)) = (lines.key_line1.as_ref(), lines.key_line2.as_ref()) {
-        let key_scale: u16 = if card_w >= 460 { 2 } else { 1 };
         let key_step = key_scale * 7 + 6;
         let key_y0 = info_y0 + step * 3;
         draw_text_row_mono(

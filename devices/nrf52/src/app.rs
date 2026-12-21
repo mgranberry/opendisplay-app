@@ -771,8 +771,21 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         ble_addr[1],
         ble_addr[0]
     );
+    let ble_mac = [
+        ble_addr[5],
+        ble_addr[4],
+        ble_addr[3],
+        ble_addr[2],
+        ble_addr[1],
+        ble_addr[0],
+    ];
+    static DEFAULT_BLE_NAME: StaticCell<[u8; 8]> = StaticCell::new();
+    let default_name: &'static str = {
+        let buf = DEFAULT_BLE_NAME.init([0u8; 8]);
+        od_device::boot_screen::format_default_ble_name(ble_mac, buf)
+    };
     let mut app_cfg = od_device_ble::ApplicationConfiguration {
-        name: "OD-nRF52",
+        name: default_name,
         display: DISPLAY_CONFIG,
         target: FirmwareTarget::Nrf52840,
         panel_ic_type: PANEL.panel_ic_type,
@@ -786,14 +799,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     let boot_key = sec_cfg.boot_display_key();
     let mut boot_info = od_device::boot_screen::BootScreenInfo {
         name: app_cfg.name,
-        mac: [
-            ble_addr[5],
-            ble_addr[4],
-            ble_addr[3],
-            ble_addr[2],
-            ble_addr[1],
-            ble_addr[0],
-        ],
+        mac: ble_mac,
         board: app_cfg.board.unwrap_or("nrf52"),
         target: "nRF52840",
         fw_version: FW_VERSION_STR,

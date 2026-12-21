@@ -310,6 +310,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     selected_mode: Option<u8>,
     active_explicit_mode: bool,
     active_is_partial: bool,
+    skip_old_plane: bool,
     scratch: [u8; DRIVE_SEQ_SCRATCH_LEN],
     temperature_c: i8,
     keep_awake: bool,
@@ -396,6 +397,7 @@ where
             selected_mode: None,
             active_explicit_mode: false,
             active_is_partial: false,
+            skip_old_plane: false,
             scratch: [0u8; DRIVE_SEQ_SCRATCH_LEN],
             temperature_c: DEFAULT_SUBST_TEMP_C,
             keep_awake: false,
@@ -440,6 +442,7 @@ where
             selected_mode: self.selected_mode,
             active_explicit_mode: self.active_explicit_mode,
             active_is_partial: self.active_is_partial,
+            skip_old_plane: self.skip_old_plane,
             scratch: self.scratch,
             temperature_c: self.temperature_c,
             keep_awake: self.keep_awake,
@@ -1716,6 +1719,7 @@ where
         self.active_mode_in_stage = false;
         self.active_explicit_mode = false;
         self.active_is_partial = false;
+        self.skip_old_plane = false;
         self.selected_mode = None;
         self.plane_remaining = 0;
     }
@@ -1839,6 +1843,12 @@ where
             if !found_image {
                 return Err(FlexEpdError::InvalidSequence);
             }
+            if self.skip_old_plane {
+                let found_new = self.step_until_image_or_end().await?;
+                if !found_new {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
+            }
             Ok(())
         }
         .await;
@@ -1936,6 +1946,10 @@ where
 
     fn select_drive_mode(&mut self, mode: Option<u8>) {
         self.selected_mode = mode;
+    }
+
+    fn set_skip_old_plane(&mut self, skip: bool) {
+        self.skip_old_plane = skip;
     }
 
     async fn preheat(&mut self) {

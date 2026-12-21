@@ -945,8 +945,19 @@ pub async fn run(
     boot: &'static mut BootConfig<'static>,
 ) {
     let active_slice = boot.current_config();
+    // ESP32-C3 advertised BLE MAC from esp-hal (matches esp-radio BT address).
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(
+        esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Bluetooth)
+            .as_bytes(),
+    );
+    static DEFAULT_BLE_NAME: StaticCell<[u8; 8]> = StaticCell::new();
+    let default_name: &'static str = {
+        let buf = DEFAULT_BLE_NAME.init([0u8; 8]);
+        od_device::boot_screen::format_default_ble_name(mac, buf)
+    };
     let mut app_cfg = od_device_ble::ApplicationConfiguration {
-        name: "OD-X4",
+        name: default_name,
         display: DISPLAY_CONFIG,
         target: FirmwareTarget::Esp32,
         panel_ic_type: X4_PANEL_IC_TYPE,
@@ -956,12 +967,6 @@ pub async fn run(
     };
 
     let snap = TELEMETRY.snapshot();
-    // ESP32-C3 advertised BLE MAC from esp-hal (matches esp-radio BT address).
-    let mut mac = [0u8; 6];
-    mac.copy_from_slice(
-        esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Bluetooth)
-            .as_bytes(),
-    );
     let sec_cfg = od_device::security::DeviceSecurityConfig::from_blob(active_slice);
     let boot_key = sec_cfg.boot_display_key();
     let boot_info = od_device::boot_screen::BootScreenInfo {
