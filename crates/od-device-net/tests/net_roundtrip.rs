@@ -821,3 +821,142 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     assert!(!ota_sink.aborted);
     assert_eq!(out, FrameOutcome::Reboot);
 }
+
+#[test]
+fn udp_session_busy_nack_formats_ota_vs_standard_and_ignores_garbage() {
+    use od_device_net::session::{
+        UdpSession, UdpStep, DEFAULT_TCP_PIPE_LIMITS, UDP_PEER_TIMEOUT_MS,
+    };
+    use od_ota::wire::{
+        decode_reply, encode_start, OtaErrorCode, OtaReply, OtaStartRequest, OtaTarget,
+    };
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 8,
+        color_scheme: 0,
+        supports_partial: true,
+    };
+    let mut d = SharedDevice::<64>::new(display).unwrap();
+    let mut sink = NoopDisplaySink;
+    let mut ctl = TestControl { display };
+    let mut ota_sink = od_device::ota::NoopOtaSink;
+    let mut cfg_writer = od_device::storage::ConfigWriteReassembler::new();
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut chunk_buf = [0u8; 64];
+    let mut scratch = [0u8; 256];
+    let mut session: UdpSession<u16> =
+        UdpSession::new(UDP_PEER_TIMEOUT_MS, DEFAULT_TCP_PIPE_LIMITS);
+
+    // Peer 1 starts a Direct upload so Peer 1 holds `UdpSession` ownership (`UdpStep::Active`).
+    let start_frame = [0x00u8, wire::CMD_DIRECT_WRITE_START as u8];
+    let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
+        1,
+        &start_frame,
+        1_000,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_000,
+        async |_| Ok(()),
+    ));
+    assert_eq!(step, UdpStep::Active);
+    assert!(session.is_busy());
+
+    // Competing Peer 2 sending `CMD_OTA_START` gets a well-formed 3-byte `OtaErrorCode::Busy`.
+    let mut ota_start = [0u8; 64];
+    let ota_len = encode_start(
+        &OtaStartRequest {
+            total_len: 16,
+            sha256: [0; 32],
+            target: OtaTarget::Esp32C3,
+            flags: 0,
+        },
+        &mut ota_start,
+    )
+    .unwrap();
+    let mut replies = Vec::new();
+    let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
+        2,
+        &ota_start[..ota_len],
+        1_010,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_010,
+        async |r| {
+            replies.push(r.to_vec());
+            Ok(())
+        },
+    ));
+    assert_eq!(step, UdpStep::Busy);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        decode_reply(&replies[0]).unwrap(),
+        OtaReply::Error {
+            op_lo: 0xA0,
+            code: OtaErrorCode::Busy,
+        }
+    );
+
+    // Competing Peer 2 sending standard `CMD_READ_IDENT` (`0x0046`) gets 2-byte `[0xFF, 0x46]`.
+    replies.clear();
+    let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
+        2,
+        &[0x00, wire::CMD_READ_IDENT as u8],
+        1_020,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_020,
+        async |r| {
+            replies.push(r.to_vec());
+            Ok(())
+        },
+    ));
+    assert_eq!(step, UdpStep::Busy);
+    assert_eq!(
+        replies,
+        vec![vec![wire::RESP_NACK as u8, wire::CMD_READ_IDENT as u8]]
+    );
+
+    // Short (<2B) or non-0x00 garbage datagrams while busy elicit NO amplification reply.
+    replies.clear();
+    for bad in [&[][..], &[0x00][..], &[0xDE, 0xAD][..]] {
+        let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
+            2,
+            bad,
+            1_030,
+            &mut d,
+            &mut sink,
+            &mut ctl,
+            &mut ota_sink,
+            &mut cfg_writer,
+            &mut cadence,
+            &mut chunk_buf,
+            &mut scratch,
+            || 1_030,
+            async |r| {
+                replies.push(r.to_vec());
+                Ok(())
+            },
+        ));
+        assert_eq!(step, UdpStep::Busy);
+    }
+    assert!(replies.is_empty());
+}

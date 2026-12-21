@@ -75,11 +75,25 @@ class CheckStackTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_stack.analyze_call_chain(UNKNOWN_PROLOGUE_DISASM)
 
+    def test_compressed_li_slli_constant_formation_accepted(self):
+        # LLVM emits `c.li a2, 0x17; c.slli a2, 0x8; sub sp, sp, a2` for 256B-aligned frames.
+        self.assertEqual(
+            check_stack.prologue_alloc(
+                ["addi sp, sp, -0x100", "li a2, 0x17", "slli a2, a2, 0x8", "sub sp, sp, a2"],
+                "slli_const_example",
+            ),
+            0x1800,
+        )
+
     def test_unsupported_register_modification_invalidates_tracked_constant(self):
-        # Shift modifying a tracked constant must invalidate a2 and reject sub sp, sp, a2.
+        # Register-variable shift or slli from an untracked source must invalidate a2.
         with self.assertRaises(ValueError):
             check_stack.prologue_alloc(
-                ["li a2, 16", "slli a2, a2, 12", "sub sp, sp, a2"], "shift_example"
+                ["li a2, 16", "sll a2, a2, a0", "sub sp, sp, a2"], "var_shift_example"
+            )
+        with self.assertRaises(ValueError):
+            check_stack.prologue_alloc(
+                ["li a2, 16", "slli a2, s0, 8", "sub sp, sp, a2"], "unknown_src_slli"
             )
         # Load replacing a tracked constant must invalidate a2 and reject sub sp, sp, a2.
         with self.assertRaises(ValueError):

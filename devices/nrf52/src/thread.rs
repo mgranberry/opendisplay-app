@@ -307,14 +307,7 @@ pub async fn run_thread_server<
     // Derive unique per-device host/instance names from the advertised BLE MAC so
     // multiple Thread displays on the same mesh never collide on SRP key leases.
     let ble_addr = od_nrf::ble::ficr_static_random_address();
-    let identity = NetDeviceIdentity::from_mac([
-        ble_addr[5],
-        ble_addr[4],
-        ble_addr[3],
-        ble_addr[2],
-        ble_addr[1],
-        ble_addr[0],
-    ]);
+    let identity = NetDeviceIdentity::from_ble_random_address_le(ble_addr);
     let _ = ot.srp_autostart();
 
     let register_srp = |refresh: bool| -> bool {
@@ -330,7 +323,8 @@ pub async fn run_thread_server<
             defmt::warn!("thread: srp_set_conf failed: {:?}", err);
             return false;
         }
-        let meta = identity.txt_metadata(cfg.display, "3.0", crate::app::current_msd_bytes(), None);
+        let meta =
+            identity.canonical_txt_metadata(cfg.display, crate::app::current_msd_bytes());
         let formatted = FormattedTxt::from_metadata(&meta);
         let mut pairs = [("", &[][..]); 11];
         let count = formatted.entries(&mut pairs);

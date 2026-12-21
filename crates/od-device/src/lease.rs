@@ -155,6 +155,255 @@ impl Drop for LocalOwnerLease<'_> {
     }
 }
 
+/// Target-portable RAII exclusive owner: backed by [`ExclusiveOwner`] (`AtomicU8` CAS)
+/// on targets with 8-bit atomics, and [`LocalExclusiveOwner`] (`Cell<u8>`) on
+/// single-core cooperative targets such as `riscv32imc` (ESP32-C3).
+pub struct PortableExclusiveOwner {
+    #[cfg(target_has_atomic = "8")]
+    inner: ExclusiveOwner,
+    #[cfg(not(target_has_atomic = "8"))]
+    inner: LocalExclusiveOwner,
+}
+
+impl PortableExclusiveOwner {
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(target_has_atomic = "8")]
+            inner: ExclusiveOwner::new(),
+            #[cfg(not(target_has_atomic = "8"))]
+            inner: LocalExclusiveOwner::new(),
+        }
+    }
+
+    pub fn try_acquire(&self, tag: u8) -> Option<PortableOwnerLease<'_>> {
+        self.inner
+            .try_acquire(tag)
+            .map(|lease| PortableOwnerLease { inner: lease })
+    }
+
+    pub fn is_available_for(&self, tag: u8) -> bool {
+        self.inner.is_available_for(tag)
+    }
+
+    pub fn current_owner(&self) -> u8 {
+        self.inner.current_owner()
+    }
+}
+
+impl Default for PortableExclusiveOwner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII proof of exclusive ownership over a [`PortableExclusiveOwner`].
+#[must_use = "dropping a PortableOwnerLease immediately releases exclusive ownership"]
+pub struct PortableOwnerLease<'a> {
+    #[cfg(target_has_atomic = "8")]
+    inner: OwnerLease<'a>,
+    #[cfg(not(target_has_atomic = "8"))]
+    inner: LocalOwnerLease<'a>,
+}
+
+impl PortableOwnerLease<'_> {
+    pub const fn tag(&self) -> u8 {
+        self.inner.tag()
+    }
+
+    pub fn release(self) {}
+}
+
+/// Single-owner shared display sink pool (`OD-137` / `OD-156` / `OD-158`) that
+/// arbitrates one physical [`crate::DisplaySink`] across concurrent cooperative
+/// transports (e.g. BLE + Thread or BLE + Wi-Fi) without duplicating wrapper
+/// boilerplate in board crates.
+///
+/// Intentionally `!Sync` (`UnsafeCell`): designed for concurrent tasks running
+/// on one cooperative Embassy executor.
+pub struct SharedDisplayPool<S> {
+    owner: PortableExclusiveOwner,
+    split_guard: PortableExclusiveOwner,
+    sink: core::cell::UnsafeCell<S>,
+}
+
+impl<S> SharedDisplayPool<S> {
+    pub const fn new(sink: S) -> Self {
+        Self {
+            owner: PortableExclusiveOwner::new(),
+            split_guard: PortableExclusiveOwner::new(),
+            sink: core::cell::UnsafeCell::new(sink),
+        }
+    }
+
+    /// Splits the pool into two distinct transport handles (tags `1` and `2`),
+    /// returning `None` if this pool was already split.
+    pub fn try_split(&self) -> Option<(LeasedDisplaySink<'_, S>, LeasedDisplaySink<'_, S>)> {
+        // Hold `split_guard` permanently (`core::mem::forget`) so `try_split`
+        // can succeed at most once per pool, guaranteeing no two live handles
+        // ever share a `tag`.
+        let guard_lease = self.split_guard.try_acquire(1)?;
+        core::mem::forget(guard_lease);
+        Some((
+            LeasedDisplaySink {
+                pool: self,
+                tag: 1,
+                lease: None,
+            },
+            LeasedDisplaySink {
+                pool: self,
+                tag: 2,
+                lease: None,
+            },
+        ))
+    }
+}
+
+/// Per-transport [`crate::DisplaySink`] handle backed by [`SharedDisplayPool`].
+///
+/// Enforces RAII lease ownership across multi-await frame transfers (`preheat` ->
+/// `begin_frame` -> `write_chunk` -> `refresh` / `abort`) and prevents unowned
+/// transports from mutating active drive mode, temperature, or keep-awake state (`C4`).
+pub struct LeasedDisplaySink<'a, S> {
+    pool: &'a SharedDisplayPool<S>,
+    tag: u8,
+    lease: Option<PortableOwnerLease<'a>>,
+}
+
+impl<'a, S> LeasedDisplaySink<'a, S> {
+    fn ensure_lease(&mut self) -> bool {
+        if self.lease.is_none() {
+            self.lease = self.pool.owner.try_acquire(self.tag);
+        }
+        self.lease.is_some()
+    }
+
+    /// Runs a synchronous closure with `&mut S` only when `self` already holds
+    /// the active lease or can temporarily acquire an uncontested lease (`C4`).
+    fn with_owned_sync<R>(&mut self, f: impl FnOnce(&mut S) -> R) -> Option<R> {
+        if self.lease.is_some() {
+            // SAFETY: `self.lease` proves exclusive ownership in `self.pool.owner`
+            // for `self.tag`; `try_split` guarantees no other handle shares `self.tag`,
+            // and `&mut self` prevents re-entrant borrows on this handle.
+            let sink = unsafe { &mut *self.pool.sink.get() };
+            Some(f(sink))
+        } else {
+            let _temp_lease = self.pool.owner.try_acquire(self.tag)?;
+            // SAFETY: `_temp_lease` holds exclusive ownership in `self.pool.owner`
+            // for the duration of this synchronous call and `&mut S` does not escape.
+            let sink = unsafe { &mut *self.pool.sink.get() };
+            Some(f(sink))
+        }
+    }
+}
+
+impl<S: crate::DisplaySink> crate::DisplaySink for LeasedDisplaySink<'_, S> {
+    type Error = ();
+
+    fn validate_begin_frame(
+        &mut self,
+        display: crate::DisplayConfiguration,
+        partial_rect: Option<crate::PartialRect>,
+    ) -> Result<(), ()> {
+        self.with_owned_sync(|s| {
+            s.validate_begin_frame(display, partial_rect)
+                .map_err(|_| ())
+        })
+        .ok_or(())?
+    }
+
+    async fn preheat(&mut self) {
+        // Reserve ownership BEFORE powering the rail/HFCLK (`T13`) so a failed
+        // start ACK or disconnect before deferred `begin_frame` runs `abort()`.
+        if self.ensure_lease() {
+            // SAFETY: `self.lease` is `Some`, guaranteeing exclusive access to `S`
+            // across this await (no rival handle can acquire `self.pool.owner`).
+            let sink = unsafe { &mut *self.pool.sink.get() };
+            sink.preheat().await;
+        }
+    }
+
+    async fn begin_frame(
+        &mut self,
+        display: crate::DisplayConfiguration,
+        partial_rect: Option<crate::PartialRect>,
+    ) -> Result<(), ()> {
+        if !self.ensure_lease() {
+            return Err(());
+        }
+        // SAFETY: `self.lease` is `Some`, guaranteeing exclusive access to `S`.
+        let sink = unsafe { &mut *self.pool.sink.get() };
+        let res = sink
+            .begin_frame(display, partial_rect)
+            .await
+            .map_err(|_| ());
+        if res.is_err() {
+            // Unwind panel power + HFCLK under ownership before releasing (`T13`).
+            sink.abort().await;
+            self.lease = None;
+        }
+        res
+    }
+
+    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), ()> {
+        if self.lease.is_none() {
+            return Err(());
+        }
+        // SAFETY: `self.lease` is `Some`, guaranteeing exclusive access to `S`.
+        let sink = unsafe { &mut *self.pool.sink.get() };
+        sink.write_chunk(offset, packed).await.map_err(|_| ())
+    }
+
+    async fn refresh(&mut self, mode: crate::RefreshMode) -> Result<(), ()> {
+        if self.lease.is_none() {
+            return Err(());
+        }
+        // Keep `self.lease` in `self` across `.await` so if `refresh` is cancelled
+        // mid-await, ownership remains held until caller teardown invokes `abort()`
+        // to power down the panel rail (`T13`), rather than releasing prematurely.
+        // SAFETY: `self.lease` is `Some`, guaranteeing exclusive access to `S`.
+        let sink = unsafe { &mut *self.pool.sink.get() };
+        let res = sink.refresh(mode).await.map_err(|_| ());
+        if res.is_err() {
+            sink.abort().await;
+        }
+        self.lease = None;
+        res
+    }
+
+    async fn abort(&mut self) {
+        if self.lease.is_some() {
+            // Keep `self.lease` in `self` until `sink.abort().await` finishes so
+            // ownership cannot release before hardware teardown completes.
+            // SAFETY: `self.lease` is `Some`, guaranteeing exclusive access to `S`.
+            let sink = unsafe { &mut *self.pool.sink.get() };
+            sink.abort().await;
+            self.lease = None;
+        }
+    }
+
+    fn select_drive_mode(&mut self, mode: Option<u8>) {
+        let _ = self.with_owned_sync(|s| s.select_drive_mode(mode));
+    }
+
+    fn set_keep_awake(&mut self, keep_awake: bool) {
+        let _ = self.with_owned_sync(|s| s.set_keep_awake(keep_awake));
+    }
+
+    fn set_temperature_c(&mut self, temp_c: i8) {
+        let _ = self.with_owned_sync(|s| s.set_temperature_c(temp_c));
+    }
+
+    fn validate_config_commit(&mut self, blob: &[u8]) -> bool {
+        // Require completely idle panel ownership (`current_owner() == 0`) across
+        // all transports (`T6` / `OD-97`) before validating a config commit.
+        if self.pool.owner.current_owner() != 0 {
+            return false;
+        }
+        self.with_owned_sync(|s| s.validate_config_commit(blob))
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(all(test, target_has_atomic = "8"))]
 mod tests {
     use super::*;
@@ -184,6 +433,127 @@ mod tests {
         assert_eq!(lease2.tag(), 2);
         lease2.release();
         assert_eq!(owner.current_owner(), 0);
+    }
+
+    #[test]
+    fn leased_display_sink_blocks_unowned_setters_and_preserves_lease_across_cancelled_refresh() {
+        use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+
+        struct FakeSink {
+            drive_mode: Option<u8>,
+            temp_c: i8,
+            keep_awake: bool,
+            rail_on: bool,
+            block_refresh_once: bool,
+            aborts: usize,
+        }
+
+        impl DisplaySink for FakeSink {
+            type Error = ();
+            async fn preheat(&mut self) {
+                self.rail_on = true;
+            }
+            async fn begin_frame(
+                &mut self,
+                _display: DisplayConfiguration,
+                _partial_rect: Option<PartialRect>,
+            ) -> Result<(), ()> {
+                self.rail_on = true;
+                Ok(())
+            }
+            async fn write_chunk(&mut self, _offset: usize, _packed: &[u8]) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), ()> {
+                if self.block_refresh_once {
+                    self.block_refresh_once = false;
+                    core::future::pending::<()>().await;
+                }
+                self.rail_on = false;
+                Ok(())
+            }
+            async fn abort(&mut self) {
+                self.rail_on = false;
+                self.aborts += 1;
+            }
+            fn select_drive_mode(&mut self, mode: Option<u8>) {
+                self.drive_mode = mode;
+            }
+            fn set_keep_awake(&mut self, keep_awake: bool) {
+                self.keep_awake = keep_awake;
+            }
+            fn set_temperature_c(&mut self, temp_c: i8) {
+                self.temp_c = temp_c;
+            }
+            fn validate_config_commit(&mut self, _blob: &[u8]) -> bool {
+                true
+            }
+        }
+
+        fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
+            let mut fut = pin!(fut);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => Some(v),
+                Poll::Pending => None,
+            }
+        }
+
+        let disp = DisplayConfiguration {
+            width: 800,
+            height: 480,
+            color_scheme: 0,
+            supports_partial: true,
+        };
+        let pool = SharedDisplayPool::new(FakeSink {
+            drive_mode: None,
+            temp_c: 25,
+            keep_awake: false,
+            rail_on: false,
+            block_refresh_once: true,
+            aborts: 0,
+        });
+        let (mut ble, mut net) = pool.try_split().expect("first split succeeds");
+        assert!(pool.try_split().is_none(), "second split must fail");
+
+        // BLE starts a frame and sets its drive mode + temperature.
+        ble.select_drive_mode(Some(3));
+        ble.set_temperature_c(21);
+        assert_eq!(poll_once(ble.begin_frame(disp, None)), Some(Ok(())));
+
+        // Competing IP transport MUST NOT overwrite BLE's drive mode, temp, or keep_awake (C4),
+        // nor pass validate_begin_frame / validate_config_commit while BLE owns the lease.
+        net.select_drive_mode(Some(0));
+        net.set_temperature_c(-5);
+        net.set_keep_awake(true);
+        assert!(net.validate_begin_frame(disp, None).is_err());
+        assert!(!net.validate_config_commit(&[]));
+        assert_eq!(poll_once(net.begin_frame(disp, None)), Some(Err(())));
+
+        // Verify BLE's settings were untouched.
+        let inner = unsafe { &*pool.sink.get() };
+        assert_eq!(inner.drive_mode, Some(3));
+        assert_eq!(inner.temp_c, 21);
+        assert!(!inner.keep_awake);
+        assert!(inner.rail_on);
+
+        // Simulate cancelled `refresh` (dropped mid-await): lease must remain held by BLE
+        // until BLE runs `abort()` so the rail is guaranteed to power off under ownership.
+        assert_eq!(poll_once(ble.refresh(RefreshMode::Fast)), None);
+        assert!(net.validate_begin_frame(disp, None).is_err());
+        assert_eq!(poll_once(ble.abort()), Some(()));
+
+        let inner = unsafe { &*pool.sink.get() };
+        assert!(!inner.rail_on);
+        assert_eq!(inner.aborts, 1);
+
+        // Now IP transport can acquire cleanly.
+        assert_eq!(poll_once(net.begin_frame(disp, None)), Some(Ok(())));
+        assert_eq!(poll_once(net.refresh(RefreshMode::Full)), Some(Ok(())));
     }
 }
 

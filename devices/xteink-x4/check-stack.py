@@ -66,6 +66,14 @@ def prologue_alloc(lines: list[str], func_name: str) -> int:
         if m:
             regs[m.group(1)] = int(m.group(2), 0)
             continue
+        m = re.search(r"\bslli\s+(\w+),\s*(\w+),\s*(0x[0-9a-f]+|\d+)", line)
+        if m:
+            dst, src, shamt = m.group(1), m.group(2), int(m.group(3), 0)
+            if src in regs and 0 <= shamt < 32:
+                regs[dst] = (regs[src] << shamt) & 0xFFFFFFFF
+            else:
+                regs.pop(dst, None)
+            continue
         m = re.search(r"\bsub\s+sp,\s*sp,\s*(\w+)", line)
         if m:
             reg = m.group(1)

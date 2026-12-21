@@ -227,11 +227,19 @@ async fn run_ota_session<L: OtaLink>(
                         (sent_bytes as f64 / 1024.0) / elapsed
                     );
                 } else {
-                    // Rewind base to highest_seq + 1 within the current window.
+                    // Advance `base` only when `next_seq` lands inside `(base..=batch_end]`
+                    // (`C5`). A delayed/duplicate SACK from an earlier window wraps `u8`
+                    // subtraction near 255 and must NOT jump `base` forward past unacked chunks.
                     let next_seq = ack.highest_seq.wrapping_add(1);
-                    let delta = next_seq.wrapping_sub((base & 0xFF) as u8) as usize;
-                    base = (base + delta).min(batch_end);
+                    let delta = usize::from(next_seq.wrapping_sub((base & 0xFF) as u8));
+                    if delta <= batch_end - base {
+                        base += delta;
+                    }
                     retries += 1;
+                    if retries > OTA_MAX_RETRIES {
+                        link.close().await;
+                        return Err("OTA_DATA exceeded max SACK retransmit retries".into());
+                    }
                 }
             }
             Ok(OtaReply::Error { op_lo, code }) => {
@@ -615,4 +623,97 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
         let mut link = BleOtaLink { peripheral, ch, rx };
         run_ota_session(&mut link, req, payload).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use od_ota::wire::{OtaDataAck, OtaReadyReply};
+    use std::collections::VecDeque;
+
+    struct ScriptedOtaLink {
+        sent_data_seqs: Vec<u8>,
+        replies: VecDeque<OtaReply>,
+    }
+
+    impl OtaLink for ScriptedOtaLink {
+        fn ack_timeout_ms(&self) -> u64 {
+            50
+        }
+
+        async fn write_frame(&mut self, frame: &[u8], _reliable: bool) -> Result<(), String> {
+            if frame.len() >= 3 && frame[0] == 0x00 && frame[1] == 0xA1 {
+                self.sent_data_seqs.push(frame[2]);
+            }
+            Ok(())
+        }
+
+        async fn read_reply(&mut self, _timeout_ms: u64) -> Result<OtaReply, String> {
+            self.replies
+                .pop_front()
+                .ok_or_else(|| "scripted replies exhausted".to_string())
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    #[test]
+    fn stale_duplicate_sack_does_not_skip_unacknowledged_batch() {
+        // 8 frames of 20 B each (`ack_every = 4`):
+        // Batch 1 (`0..4`) ACKs `highest_seq = 3` -> `base = 4`.
+        // Batch 2 (`4..8`) first receives a stale duplicate SACK `highest_seq = 2`
+        // (`next_seq = 3`, `3u8.wrapping_sub(4u8) == 255`), which MUST NOT advance
+        // `base` to `8`; instead frames `4..8` must be retransmitted and ACKed (`7`).
+        let payload = [0x5Au8; 160];
+        let req = OtaStartRequest {
+            total_len: payload.len() as u32,
+            sha256: [0x11; 32],
+            target: OtaTarget::Esp32C3,
+            flags: 0,
+        };
+        let mut link = ScriptedOtaLink {
+            sent_data_seqs: Vec::new(),
+            replies: VecDeque::from([
+                OtaReply::Ready(OtaReadyReply {
+                    version: 1,
+                    flags: 0,
+                    slot_size: 4096,
+                    max_window: 8,
+                    max_ack_every: 4,
+                    max_frame: 20,
+                }),
+                OtaReply::DataAck(OtaDataAck {
+                    highest_seq: 3,
+                    ack_mask: 0x0F,
+                }),
+                // Stale SACK from before `base = 4`:
+                OtaReply::DataAck(OtaDataAck {
+                    highest_seq: 2,
+                    ack_mask: 0x07,
+                }),
+                // Real SACK after retransmit of `4..8`:
+                OtaReply::DataAck(OtaDataAck {
+                    highest_seq: 7,
+                    ack_mask: 0xFF,
+                }),
+                OtaReply::FinishOk,
+            ]),
+        };
+
+        {
+            let mut fut = std::pin::pin!(run_ota_session(&mut link, &req, &payload));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(res) => {
+                    res.expect("session should recover cleanly after stale SACK");
+                }
+                std::task::Poll::Pending => panic!("scripted session unexpectedly suspended"),
+            }
+        }
+        assert_eq!(
+            link.sent_data_seqs,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7]
+        );
+    }
 }

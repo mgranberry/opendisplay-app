@@ -16,6 +16,7 @@ use crate::DisplayConfiguration;
 
 pub const FW_VERSION_MAJOR: u8 = 3;
 pub const FW_VERSION_MINOR: u8 = 0;
+pub const FW_VERSION_STR: &str = "3.0";
 pub const FW_VERSION_SHA: &[u8] = b"rodie-0.1.0";
 
 pub const MAX_PROBE_REPLY_LEN: usize = 128;

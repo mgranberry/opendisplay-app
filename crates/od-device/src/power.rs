@@ -9,6 +9,9 @@ use crate::config::{
     DevicePowerConfig, PowerLatchMode, PowerRailConfig, ResolvedDigitalInput, SleepHoldPin,
     MAX_DIGITAL_INPUTS, MAX_SLEEP_HOLD_PINS,
 };
+use crate::control::{
+    build_msd_payload_from, MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN, MSD_PAYLOAD_LEN,
+};
 
 /// Minimum battery voltage (mV) allowed for risky flash writes or panel refreshes.
 pub const LOW_BATTERY_GUARD_MV: u16 = 3300;
@@ -261,6 +264,8 @@ pub struct BoardTelemetry {
     power_off_requested: AtomicBool,
     ble_connected: AtomicBool,
     ble_transfer_active: AtomicBool,
+    ip_transfer_active: AtomicBool,
+    reboot_flag: AtomicBool,
 }
 
 impl Default for BoardTelemetry {
@@ -287,6 +292,8 @@ impl BoardTelemetry {
             power_off_requested: AtomicBool::new(false),
             ble_connected: AtomicBool::new(false),
             ble_transfer_active: AtomicBool::new(false),
+            ip_transfer_active: AtomicBool::new(false),
+            reboot_flag: AtomicBool::new(true),
         }
     }
 
@@ -344,6 +351,58 @@ impl BoardTelemetry {
 
     pub fn is_ble_transfer_active(&self) -> bool {
         self.ble_transfer_active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ip_transfer_active(&self, active: bool) {
+        self.ip_transfer_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_ip_transfer_active(&self) -> bool {
+        self.ip_transfer_active.load(Ordering::Relaxed)
+    }
+
+    pub fn is_any_transfer_active(&self) -> bool {
+        self.is_ble_transfer_active() || self.is_ip_transfer_active()
+    }
+
+    pub fn reboot_flag(&self) -> bool {
+        self.reboot_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_reboot_flag(&self, val: bool) {
+        self.reboot_flag.store(val, Ordering::Relaxed);
+    }
+
+    /// Clears `reboot_flag`, returning `true` if it transitioned from `true` to `false`.
+    pub fn clear_reboot_flag(&self) -> bool {
+        let was_set = self.reboot_flag.load(Ordering::Relaxed);
+        if was_set {
+            self.reboot_flag.store(false, Ordering::Relaxed);
+        }
+        was_set
+    }
+
+    /// Builds the canonical [`MsdTelemetry`] snapshot shared across BLE advertising,
+    /// `CMD_READ_MSD`, Thread SRP `msd=` TXT, and Wi-Fi mDNS `msd=` TXT.
+    pub fn msd_telemetry(&self, extra_dynamic_data: [u8; MSD_EXTRA_DYNAMIC_LEN]) -> MsdTelemetry {
+        let snap = self.snapshot();
+        MsdTelemetry {
+            battery_mv: snap.battery_mv,
+            temperature_half_c: snap.temperature_half_c,
+            button_data: snap.button_data,
+            extra_dynamic_data,
+            loop_counter: snap.loop_counter,
+            reboot_flag: self.reboot_flag(),
+        }
+    }
+
+    /// Encodes the canonical 14-byte v1 MSD payload directly from live telemetry
+    /// (including `reboot_flag`).
+    pub fn msd_payload(
+        &self,
+        extra_dynamic_data: [u8; MSD_EXTRA_DYNAMIC_LEN],
+    ) -> [u8; MSD_PAYLOAD_LEN] {
+        build_msd_payload_from(self.msd_telemetry(extra_dynamic_data))
     }
 
     pub fn update_power_from_adc_mv(&self, adc_mv: u16, usb_powered: bool) -> u16 {

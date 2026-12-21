@@ -1,11 +1,13 @@
 use embassy_time::Instant;
 use od_device::config::DevicePowerConfig;
-use od_device::control::MsdTelemetry;
+use od_device::control::{FW_VERSION_STR, MsdTelemetry};
 #[cfg(feature = "wifi")]
-use od_device::control::{build_msd_payload_from, MSD_PAYLOAD_LEN};
+use od_device::control::MSD_PAYLOAD_LEN;
 #[cfg(not(feature = "sleep-diagnostics"))]
 use od_device::control::MSD_EXTRA_DYNAMIC_LEN;
 use od_device::flex_epd::FlexDisplaySink;
+#[cfg(feature = "wifi")]
+use od_device::lease::{LeasedDisplaySink, SharedDisplayPool};
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
@@ -85,7 +87,14 @@ static WIFI_MSD_CHANGED: embassy_sync::signal::Signal<
 > = embassy_sync::signal::Signal::new();
 
 #[cfg(feature = "wifi")]
+static WIFI_POWER_CHANGED: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
 pub fn notify_msd_changed() {
+    od_device_ble::notify_msd_telemetry_changed();
+    #[cfg(feature = "wifi")]
     WIFI_MSD_CHANGED.signal(());
 }
 
@@ -95,8 +104,29 @@ pub async fn wait_msd_changed() {
 }
 
 #[cfg(feature = "wifi")]
+pub fn notify_wifi_power_changed() {
+    WIFI_POWER_CHANGED.signal(());
+}
+
+#[cfg(feature = "wifi")]
+pub async fn wait_wifi_power_changed() {
+    WIFI_POWER_CHANGED.wait().await;
+}
+
+fn current_extra_dynamic_data() -> [u8; od_device::control::MSD_EXTRA_DYNAMIC_LEN] {
+    #[cfg(feature = "sleep-diagnostics")]
+    {
+        crate::sleep_diagnostics::payload()
+    }
+    #[cfg(not(feature = "sleep-diagnostics"))]
+    {
+        [0; MSD_EXTRA_DYNAMIC_LEN]
+    }
+}
+
+#[cfg(feature = "wifi")]
 pub fn current_msd_bytes() -> Option<[u8; MSD_PAYLOAD_LEN]> {
-    Some(build_msd_payload_from(current_msd_telemetry(false)))
+    Some(TELEMETRY.msd_payload(current_extra_dynamic_data()))
 }
 
 fn log_transfer_timings(t: &TransferTimings) {
@@ -136,25 +166,8 @@ fn log_transfer_timings(t: &TransferTimings) {
     crate::notify_wake_opportunity();
 }
 
-pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
-    let snap = TELEMETRY.snapshot();
-    MsdTelemetry {
-        battery_mv: snap.battery_mv,
-        temperature_half_c: snap.temperature_half_c,
-        button_data: snap.button_data,
-        extra_dynamic_data: {
-            #[cfg(feature = "sleep-diagnostics")]
-            {
-                crate::sleep_diagnostics::payload()
-            }
-            #[cfg(not(feature = "sleep-diagnostics"))]
-            {
-                [0; MSD_EXTRA_DYNAMIC_LEN]
-            }
-        },
-        loop_counter: snap.loop_counter,
-        reboot_flag,
-    }
+pub fn current_msd_telemetry() -> MsdTelemetry {
+    TELEMETRY.msd_telemetry(current_extra_dynamic_data())
 }
 
 const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
@@ -168,7 +181,6 @@ struct X4ConfigPersistence<'d> {
     flash: Option<OfflineEraseFlash<EspFlashRegion<'d>>>,
     store: PersistentConfigStore,
     active_config: &'static [u8],
-    reboot_flag: bool,
     boot_loaded: bool,
     ota_settled: bool,
     committed_new_config: bool,
@@ -183,7 +195,7 @@ impl<'d> X4ConfigPersistence<'d> {
     ) {
         self.flash = None;
         self.store = PersistentConfigStore::new();
-        self.reboot_flag = true;
+        TELEMETRY.set_reboot_flag(true);
         self.boot_loaded = false;
         self.ota_settled = false;
         self.committed_new_config = false;
@@ -297,11 +309,13 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     fn reboot_flag(&self) -> bool {
-        self.reboot_flag
+        TELEMETRY.reboot_flag()
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.reboot_flag = false;
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
     }
 
     async fn mark_healthy(&mut self) {
@@ -361,7 +375,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
     }
 
     fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry(self.reboot_flag)
+        current_msd_telemetry()
     }
 
     fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
@@ -501,7 +515,6 @@ pub fn boot_config(
             flash: None,
             store: PersistentConfigStore::new(),
             active_config: &[],
-            reboot_flag: true,
             boot_loaded: false,
             ota_settled: false,
             committed_new_config: false,
@@ -608,6 +621,10 @@ async fn run_timed_boot_screen<S: DisplaySink>(
     );
 }
 
+#[cfg(feature = "wifi")]
+static SHARED_COMMITTED_ETAG: od_device::SharedCommittedEtag =
+    od_device::SharedCommittedEtag::new();
+
 #[inline(never)]
 fn init_shared_device(
     display: DisplayConfiguration,
@@ -615,7 +632,11 @@ fn init_shared_device(
     static SHARED_DEVICE: StaticCell<core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> =
         StaticCell::new();
     match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev))),
+        Ok(dev) => {
+            #[cfg(feature = "wifi")]
+            let dev = dev.with_shared_etag(&SHARED_COMMITTED_ETAG);
+            Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev)))
+        }
         Err(err) => {
             esp_println::println!("ble: device init failed: {:?}", err);
             None
@@ -653,134 +674,11 @@ fn init_wifi_device(
 ) -> Option<&'static mut od_device::SharedDevice<FRAME_CAPACITY>> {
     static WIFI_DEVICE: StaticCell<od_device::SharedDevice<FRAME_CAPACITY>> = StaticCell::new();
     match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => Some(WIFI_DEVICE.init(dev)),
+        Ok(dev) => Some(WIFI_DEVICE.init(dev.with_shared_etag(&SHARED_COMMITTED_ETAG))),
         Err(err) => {
             esp_println::println!("wifi: device init failed: {:?}", err);
             None
         }
-    }
-}
-
-#[cfg(feature = "wifi")]
-struct SharedDisplaySink<S: 'static> {
-    inner: &'static embassy_sync::mutex::Mutex<
-        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-        S,
-    >,
-    owner: &'static od_device::lease::LocalExclusiveOwner,
-    tag: u8,
-    lease: Option<od_device::lease::LocalOwnerLease<'static>>,
-}
-
-#[cfg(feature = "wifi")]
-impl<S: 'static> SharedDisplaySink<S> {
-    fn ensure_lease(&mut self) -> bool {
-        if self.lease.is_none() {
-            self.lease = self.owner.try_acquire(self.tag);
-        }
-        self.lease.is_some()
-    }
-}
-
-#[cfg(feature = "wifi")]
-impl<S: DisplaySink + 'static> DisplaySink for SharedDisplaySink<S> {
-    type Error = ();
-
-    fn validate_begin_frame(
-        &mut self,
-        display: DisplayConfiguration,
-        partial_rect: Option<PartialRect>,
-    ) -> Result<(), ()> {
-        if !self.owner.is_available_for(self.tag) {
-            return Err(());
-        }
-        let Ok(mut g) = self.inner.try_lock() else {
-            return Err(());
-        };
-        g.validate_begin_frame(display, partial_rect)
-            .map_err(|_| ())
-    }
-
-    async fn preheat(&mut self) {
-        if self.ensure_lease() {
-            self.inner.lock().await.preheat().await;
-        }
-    }
-
-    async fn begin_frame(
-        &mut self,
-        display: DisplayConfiguration,
-        partial_rect: Option<PartialRect>,
-    ) -> Result<(), ()> {
-        if !self.ensure_lease() {
-            return Err(());
-        }
-        let mut inner = self.inner.lock().await;
-        let res = inner
-            .begin_frame(display, partial_rect)
-            .await
-            .map_err(|_| ());
-        if res.is_err() {
-            inner.abort().await;
-            self.lease = None;
-        }
-        res
-    }
-
-    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), ()> {
-        if self.lease.is_none() {
-            return Err(());
-        }
-        self.inner
-            .lock()
-            .await
-            .write_chunk(offset, packed)
-            .await
-            .map_err(|_| ())
-    }
-
-    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), ()> {
-        let _lease = self.lease.take().ok_or(())?;
-        self.inner
-            .lock()
-            .await
-            .refresh(mode)
-            .await
-            .map_err(|_| ())
-    }
-
-    async fn abort(&mut self) {
-        if let Some(_lease) = self.lease.take() {
-            self.inner.lock().await.abort().await;
-        }
-    }
-
-    fn select_drive_mode(&mut self, mode: Option<u8>) {
-        if let Ok(mut g) = self.inner.try_lock() {
-            g.select_drive_mode(mode);
-        }
-    }
-
-    fn set_keep_awake(&mut self, keep_awake: bool) {
-        if let Ok(mut g) = self.inner.try_lock() {
-            g.set_keep_awake(keep_awake);
-        }
-    }
-
-    fn set_temperature_c(&mut self, temp_c: i8) {
-        if let Ok(mut g) = self.inner.try_lock() {
-            g.set_temperature_c(temp_c);
-        }
-    }
-
-    fn validate_config_commit(&mut self, blob: &[u8]) -> bool {
-        if self.owner.current_owner() != 0 {
-            return false;
-        }
-        let Ok(mut g) = self.inner.try_lock() else {
-            return false;
-        };
-        g.validate_config_commit(blob)
     }
 }
 
@@ -791,7 +689,6 @@ struct SharedBlePersistence {
         &'static mut X4ConfigPersistence<'static>,
     >,
     active_blob: &'static [u8],
-    reboot_flag: &'static core::cell::Cell<bool>,
 }
 
 #[cfg(feature = "wifi")]
@@ -840,11 +737,13 @@ impl ConfigPersistence for SharedBlePersistence {
     }
 
     fn reboot_flag(&self) -> bool {
-        self.reboot_flag.get()
+        TELEMETRY.reboot_flag()
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.reboot_flag.set(false);
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
     }
 
     async fn mark_healthy(&mut self) {}
@@ -863,7 +762,7 @@ impl ConfigPersistence for SharedBlePersistence {
     }
 
     fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry(self.reboot_flag.get())
+        current_msd_telemetry()
     }
 
     fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
@@ -893,7 +792,6 @@ struct SharedWifiControl {
         &'static mut X4ConfigPersistence<'static>,
     >,
     active_blob: &'static [u8],
-    reboot_flag: &'static core::cell::Cell<bool>,
     ident: od_device::control::DeviceIdentConfig,
 }
 
@@ -927,13 +825,13 @@ impl od_device::control::DeviceControl for SharedWifiControl {
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.reboot_flag.set(false);
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
     }
 
     fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
-        Some(build_msd_payload_from(current_msd_telemetry(
-            self.reboot_flag.get(),
-        )))
+        current_msd_bytes()
     }
 
     fn temperature_c(&self) -> i8 {
@@ -965,7 +863,7 @@ struct WifiServerInputs {
     ble_mac: [u8; 6],
     display: DisplayConfiguration,
     device: &'static mut od_device::SharedDevice<FRAME_CAPACITY>,
-    sink: SharedDisplaySink<X4DisplaySink>,
+    sink: LeasedDisplaySink<'static, X4DisplaySink>,
     control: SharedWifiControl,
     ota_sink: crate::ota::EspOtaSink,
 }
@@ -991,7 +889,7 @@ struct BlePeripheralInputs {
     app_cfg: od_device_ble::ApplicationConfiguration<'static>,
     device: &'static core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>,
     #[cfg(feature = "wifi")]
-    sink: SharedDisplaySink<X4DisplaySink>,
+    sink: LeasedDisplaySink<'static, X4DisplaySink>,
     #[cfg(not(feature = "wifi"))]
     sink: X4DisplaySink,
     #[cfg(feature = "wifi")]
@@ -1069,7 +967,7 @@ pub async fn run(
         mac,
         board: app_cfg.board.unwrap_or("x4"),
         target: "ESP32-C3",
-        fw_version: "3.0",
+        fw_version: FW_VERSION_STR,
         battery_mv: snap.battery_mv,
         temperature_half_c: snap.temperature_half_c,
         usb_powered: snap.usb_powered,
@@ -1112,17 +1010,11 @@ pub async fn run(
     }
     #[cfg(feature = "wifi")]
     {
-        static SINK_MUTEX: StaticCell<
-            embassy_sync::mutex::Mutex<
-                embassy_sync::blocking_mutex::raw::NoopRawMutex,
-                X4DisplaySink,
-            >,
-        > = StaticCell::new();
-        let sink_mutex = SINK_MUTEX.init(embassy_sync::mutex::Mutex::new(sink));
-        static SINK_OWNER: StaticCell<od_device::lease::LocalExclusiveOwner> = StaticCell::new();
-        let sink_owner = SINK_OWNER.init(od_device::lease::LocalExclusiveOwner::new());
-        static REBOOT_FLAG: StaticCell<core::cell::Cell<bool>> = StaticCell::new();
-        let reboot_flag = REBOOT_FLAG.init(core::cell::Cell::new(boot.persistence.reboot_flag));
+        static SINK_POOL: StaticCell<SharedDisplayPool<X4DisplaySink>> = StaticCell::new();
+        let sink_pool = SINK_POOL.init(SharedDisplayPool::new(sink));
+        let Some((ble_sink, wifi_sink)) = sink_pool.try_split() else {
+            od_esp32::power::reboot();
+        };
         static PERSISTENCE_MUTEX: StaticCell<
             embassy_sync::mutex::Mutex<
                 embassy_sync::blocking_mutex::raw::NoopRawMutex,
@@ -1132,17 +1024,10 @@ pub async fn run(
         let persistence_mutex =
             PERSISTENCE_MUTEX.init(embassy_sync::mutex::Mutex::new(&mut boot.persistence));
 
-        let ble_sink = SharedDisplaySink {
-            inner: sink_mutex,
-            owner: sink_owner,
-            tag: 1,
-            lease: None,
-        };
         static BLE_PERSISTENCE: StaticCell<SharedBlePersistence> = StaticCell::new();
         let ble_persistence = BLE_PERSISTENCE.init(SharedBlePersistence {
             mutex: persistence_mutex,
             active_blob: active_slice,
-            reboot_flag,
         });
         if let Some(creds) = crate::wifi::extract_wifi_config(active_slice) {
             if let Some(wifi_device) = init_wifi_device(app_cfg.display) {
@@ -1152,16 +1037,10 @@ pub async fn run(
                     ble_mac: mac,
                     display: app_cfg.display,
                     device: wifi_device,
-                    sink: SharedDisplaySink {
-                        inner: sink_mutex,
-                        owner: sink_owner,
-                        tag: 2,
-                        lease: None,
-                    },
+                    sink: wifi_sink,
                     control: SharedWifiControl {
                         mutex: persistence_mutex,
                         active_blob: active_slice,
-                        reboot_flag,
                         ident: od_device::control::DeviceIdentConfig {
                             display: app_cfg.display,
                             target: app_cfg.target,

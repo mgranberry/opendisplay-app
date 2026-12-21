@@ -343,7 +343,7 @@ async fn board_monitor_task(
         )
         .await;
         let prev_msd =
-            od_device::control::build_msd_payload_from(app::current_msd_telemetry(false));
+            od_device::control::build_msd_payload_from(app::current_msd_telemetry());
         if internal_vdd {
             app::TELEMETRY.update_power_direct_mv(measured_mv, usb_vbus);
         } else {
@@ -353,7 +353,7 @@ async fn board_monitor_task(
             app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
             last_temperature = Instant::now();
         }
-        if od_device::control::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd
+        if od_device::control::build_msd_payload_from(app::current_msd_telemetry()) != prev_msd
         {
             app::notify_msd_changed();
         }

@@ -3,10 +3,12 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 use od_device::config::DevicePowerConfig;
-use od_device::control::{MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN};
+use od_device::control::{FW_VERSION_STR, MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN};
 #[cfg(feature = "thread")]
-use od_device::control::{build_msd_payload_from, MSD_PAYLOAD_LEN};
+use od_device::control::MSD_PAYLOAD_LEN;
 use od_device::flex_epd::FlexDisplaySink;
+#[cfg(all(feature = "ble", feature = "thread"))]
+use od_device::lease::SharedDisplayPool;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
@@ -22,16 +24,8 @@ const FRAME_CAPACITY: usize = 96_000;
 
 pub static TELEMETRY: BoardTelemetry = BoardTelemetry::new();
 
-pub fn current_msd_telemetry(reboot_flag: bool) -> MsdTelemetry {
-    let snap = TELEMETRY.snapshot();
-    MsdTelemetry {
-        battery_mv: snap.battery_mv,
-        temperature_half_c: snap.temperature_half_c,
-        button_data: snap.button_data,
-        extra_dynamic_data: [0; MSD_EXTRA_DYNAMIC_LEN],
-        loop_counter: snap.loop_counter,
-        reboot_flag,
-    }
+pub fn current_msd_telemetry() -> MsdTelemetry {
+    TELEMETRY.msd_telemetry([0; MSD_EXTRA_DYNAMIC_LEN])
 }
 
 #[cfg(feature = "thread")]
@@ -58,7 +52,7 @@ pub async fn wait_msd_changed() {
 /// SECTION 9 `msd=` DNS-SD/SRP TXT records (28 lowercase hex digits).
 #[cfg(feature = "thread")]
 pub fn current_msd_bytes() -> Option<[u8; MSD_PAYLOAD_LEN]> {
-    Some(build_msd_payload_from(current_msd_telemetry(false)))
+    Some(TELEMETRY.msd_payload([0; MSD_EXTRA_DYNAMIC_LEN]))
 }
 
 const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
@@ -73,7 +67,6 @@ struct NrfConfigPersistence<'d> {
     ota_flash: Option<&'d SharedFlash>,
     store: PersistentConfigStore,
     active_config: &'static [u8],
-    reboot_flag: bool,
     has_wake_source: bool,
     config_loaded: bool,
     ota_settled: bool,
@@ -130,12 +123,12 @@ impl<'d> NrfConfigPersistence<'d> {
             }
         };
         let active_config: &'static [u8] = &config_buf[..config_len];
+        TELEMETRY.set_reboot_flag(true);
         Self {
             flash,
             ota_flash: None,
             store,
             active_config,
-            reboot_flag: true,
             has_wake_source: false,
             config_loaded,
             ota_settled: false,
@@ -248,11 +241,13 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     fn reboot_flag(&self) -> bool {
-        self.reboot_flag
+        TELEMETRY.reboot_flag()
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.reboot_flag = false;
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
     }
 
     async fn mark_healthy(&mut self) {
@@ -291,7 +286,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry(self.reboot_flag)
+        current_msd_telemetry()
     }
 
     fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
@@ -326,138 +321,12 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
 }
 
 #[cfg(all(feature = "ble", feature = "thread"))]
-struct SharedDisplaySink<'a, S> {
-    inner: &'a embassy_sync::mutex::Mutex<embassy_sync::blocking_mutex::raw::NoopRawMutex, S>,
-    owner: &'a od_device::lease::ExclusiveOwner,
-    tag: u8,
-    lease: Option<od_device::lease::OwnerLease<'a>>,
-}
-
-#[cfg(all(feature = "ble", feature = "thread"))]
-impl<S> SharedDisplaySink<'_, S> {
-    fn ensure_lease(&mut self) -> bool {
-        if self.lease.is_none() {
-            self.lease = self.owner.try_acquire(self.tag);
-        }
-        self.lease.is_some()
-    }
-}
-
-#[cfg(all(feature = "ble", feature = "thread"))]
-impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_, S> {
-    type Error = ();
-
-    fn validate_begin_frame(
-        &mut self,
-        display: DisplayConfiguration,
-        partial_rect: Option<od_device::PartialRect>,
-    ) -> Result<(), ()> {
-        if !self.owner.is_available_for(self.tag) {
-            return Err(());
-        }
-        let Ok(mut g) = self.inner.try_lock() else {
-            return Err(());
-        };
-        g.validate_begin_frame(display, partial_rect)
-            .map_err(|_| ())
-    }
-
-    async fn preheat(&mut self) {
-        // Reserve ownership BEFORE powering the rail/HFCLK (`T13`) so a failed
-        // start ACK or disconnect before deferred `begin_frame` runs `abort()`.
-        if self.ensure_lease() {
-            self.inner.lock().await.preheat().await;
-        }
-    }
-
-    async fn begin_frame(
-        &mut self,
-        display: DisplayConfiguration,
-        partial_rect: Option<od_device::PartialRect>,
-    ) -> Result<(), ()> {
-        if !self.ensure_lease() {
-            return Err(());
-        }
-        let mut inner = self.inner.lock().await;
-        let res = inner
-            .begin_frame(display, partial_rect)
-            .await
-            .map_err(|_| ());
-        if res.is_err() {
-            // Unwind panel power + HFCLK under ownership before releasing (`T13`).
-            inner.abort().await;
-            self.lease = None;
-        }
-        res
-    }
-
-    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), ()> {
-        if self.lease.is_none() {
-            return Err(());
-        }
-        self.inner
-            .lock()
-            .await
-            .write_chunk(offset, packed)
-            .await
-            .map_err(|_| ())
-    }
-
-    async fn refresh(&mut self, mode: od_device::RefreshMode) -> Result<(), ()> {
-        let _lease = self.lease.take().ok_or(())?;
-        self.inner
-            .lock()
-            .await
-            .refresh(mode)
-            .await
-            .map_err(|_| ())
-    }
-
-    async fn abort(&mut self) {
-        if let Some(_lease) = self.lease.take() {
-            self.inner.lock().await.abort().await;
-        }
-    }
-
-    fn select_drive_mode(&mut self, mode: Option<u8>) {
-        if let Ok(mut g) = self.inner.try_lock() {
-            g.select_drive_mode(mode);
-        }
-    }
-
-    fn set_keep_awake(&mut self, keep_awake: bool) {
-        if let Ok(mut g) = self.inner.try_lock() {
-            g.set_keep_awake(keep_awake);
-        }
-    }
-
-    fn set_temperature_c(&mut self, temp_c: i8) {
-        if let Ok(mut g) = self.inner.try_lock() {
-            g.set_temperature_c(temp_c);
-        }
-    }
-
-    fn validate_config_commit(&mut self, blob: &[u8]) -> bool {
-        // Require idle panel ownership across both transports (`T6` / `OD-97`)
-        // before running the real FlexDisplaySink hardware validator.
-        if self.owner.current_owner() != 0 {
-            return false;
-        }
-        let Ok(mut g) = self.inner.try_lock() else {
-            return false;
-        };
-        g.validate_config_commit(blob)
-    }
-}
-
-#[cfg(all(feature = "ble", feature = "thread"))]
 struct SharedBlePersistence<'a, 'd> {
     mutex: &'a embassy_sync::mutex::Mutex<
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
         NrfConfigPersistence<'d>,
     >,
     active_blob: &'static [u8],
-    reboot_flag: &'a core::sync::atomic::AtomicBool,
     has_wake_source: bool,
 }
 
@@ -493,12 +362,13 @@ impl ConfigPersistence for SharedBlePersistence<'_, '_> {
     }
 
     fn reboot_flag(&self) -> bool {
-        self.reboot_flag.load(core::sync::atomic::Ordering::Relaxed)
+        TELEMETRY.reboot_flag()
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.reboot_flag
-            .store(false, core::sync::atomic::Ordering::Relaxed);
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
     }
 
     async fn mark_healthy(&mut self) {}
@@ -513,7 +383,7 @@ impl ConfigPersistence for SharedBlePersistence<'_, '_> {
     }
 
     fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry(self.reboot_flag())
+        current_msd_telemetry()
     }
 
     fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
@@ -532,7 +402,6 @@ struct SharedThreadControl<'a, 'd> {
         NrfConfigPersistence<'d>,
     >,
     active_blob: &'static [u8],
-    reboot_flag: &'a core::sync::atomic::AtomicBool,
     has_wake_source: bool,
     ident: od_device::control::DeviceIdentConfig,
 }
@@ -567,14 +436,13 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.reboot_flag
-            .store(false, core::sync::atomic::Ordering::Relaxed);
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
     }
 
     fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
-        Some(build_msd_payload_from(current_msd_telemetry(
-            self.reboot_flag.load(core::sync::atomic::Ordering::Relaxed),
-        )))
+        current_msd_bytes()
     }
 
     fn temperature_c(&self) -> i8 {
@@ -606,7 +474,6 @@ struct NrfThreadControl<'a, 'd> {
         NrfConfigPersistence<'d>,
     >,
     active_blob: &'static [u8],
-    reboot_flag: &'a core::sync::atomic::AtomicBool,
     has_wake_source: bool,
     ident: od_device::control::DeviceIdentConfig,
 }
@@ -641,8 +508,13 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     }
 
     fn clear_reboot_flag(&mut self) {
-        self.reboot_flag
-            .store(false, core::sync::atomic::Ordering::Relaxed);
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
+    }
+
+    fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
+        current_msd_bytes()
     }
 
     fn temperature_c(&self) -> i8 {
@@ -922,7 +794,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         ],
         board: app_cfg.board.unwrap_or("nrf52"),
         target: "nRF52840",
-        fw_version: "3.0",
+        fw_version: FW_VERSION_STR,
         battery_mv: snap.battery_mv,
         temperature_half_c: snap.temperature_half_c,
         usb_powered: snap.usb_powered,
@@ -946,31 +818,22 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     persistence.ota_flash = Some(shared_flash);
     #[cfg(feature = "thread")]
     {
-        // Always wrap sink + persistence in `SharedDisplaySink` / `SharedBlePersistence`
+        // Always wrap sink + persistence in `SharedDisplayPool` / `SharedBlePersistence`
         // so `od_device_ble::run_with_device_and_ota` is monomorphized ONCE instead of
         // twice (concurrent vs BLE-only fallback), saving ~55 KiB of flash.
         let has_wake_source = persistence.has_wake_source;
-        let reboot_flag = core::sync::atomic::AtomicBool::new(persistence.reboot_flag);
-        let sink_mutex =
-            embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
-                sink,
-            );
-        let sink_owner = od_device::lease::ExclusiveOwner::new();
+        let sink_pool = SharedDisplayPool::new(sink);
+        let Some((ble_sink, mut thread_sink)) = sink_pool.try_split() else {
+            od_nrf::power::reboot();
+        };
         let persistence_mutex =
             embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
                 persistence,
             );
 
-        let ble_sink = SharedDisplaySink {
-            inner: &sink_mutex,
-            owner: &sink_owner,
-            tag: 1,
-            lease: None,
-        };
         let mut ble_persistence = SharedBlePersistence {
             mutex: &persistence_mutex,
             active_blob,
-            reboot_flag: &reboot_flag,
             has_wake_source,
         };
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
@@ -991,16 +854,9 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             Some((radio, seed, tcfg, thread_device))
         });
         if let Some((radio, seed, tcfg, thread_device)) = thread_start {
-            let mut thread_sink = SharedDisplaySink {
-                inner: &sink_mutex,
-                owner: &sink_owner,
-                tag: 2,
-                lease: None,
-            };
             let mut thread_control = SharedThreadControl {
                 mutex: &persistence_mutex,
                 active_blob,
-                reboot_flag: &reboot_flag,
                 has_wake_source,
                 ident: od_device::control::DeviceIdentConfig {
                     display: app_cfg.display,
@@ -1096,7 +952,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         ],
         board: "en04",
         target: "nRF52840",
-        fw_version: "3.0-thread",
+        fw_version: FW_VERSION_STR,
         battery_mv: snap.battery_mv,
         temperature_half_c: snap.temperature_half_c,
         usb_powered: snap.usb_powered,
@@ -1129,7 +985,6 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     }
 
     let has_wake_source = persistence.has_wake_source;
-    let reboot_flag = core::sync::atomic::AtomicBool::new(persistence.reboot_flag);
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
     let persistence_mutex =
         embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
@@ -1138,7 +993,6 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     let mut control = NrfThreadControl {
         mutex: &persistence_mutex,
         active_blob,
-        reboot_flag: &reboot_flag,
         has_wake_source,
         ident: od_device::control::DeviceIdentConfig {
             display,

@@ -614,8 +614,24 @@ impl<P: Copy + Eq> UdpSession<P> {
             .poll_expire(t_rx, device, sink, control, ota_sink, cfg_writer)
             .await;
         if self.owner.admit(peer, t_rx) == PeerDecision::Busy {
-            let op = frame.get(1).copied().unwrap_or(0);
-            let _ = send_reply(&[wire::RESP_NACK as u8, op]).await;
+            // Only send a busy NACK for well-formed 2-byte OpenDisplay command
+            // envelopes (`0x00 <op_lo>`); ignore malformed/short datagrams and
+            // emit a 3-byte OTA busy error reply for OTA opcodes (`0x00A0..0x00A3`).
+            if frame.len() >= 2 && frame[0] == 0x00 {
+                let op = frame[1];
+                if od_ota::wire::is_ota_command_frame(frame) {
+                    let mut nack = [0u8; 3];
+                    if let Ok(n) = od_ota::wire::encode_error_reply(
+                        op,
+                        od_ota::wire::OtaErrorCode::Busy,
+                        &mut nack,
+                    ) {
+                        let _ = send_reply(&nack[..n]).await;
+                    }
+                } else {
+                    let _ = send_reply(&[wire::RESP_NACK as u8, op]).await;
+                }
+            }
             return UdpStep::Busy;
         }
         let gen_id = match self.gen_id {

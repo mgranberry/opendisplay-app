@@ -220,6 +220,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         POWER_SAMPLE_INTERVAL_MS,
     );
     let mut idle_sleep = IdleSleepTracker::new();
+    let mut prev_usb = usb_sense.is_high();
     let mut cadence =
         AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
     #[cfg_attr(not(feature = "sleep-diagnostics"), allow(unused_assignments))]
@@ -292,11 +293,11 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 Either3::Third(())
             )
         };
-        let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry(false));
+        let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
         let now_ms = Instant::now().as_millis() as u32;
         #[cfg(feature = "calibrated-guard")]
         {
-            let cal_busy = usb_sense.is_high() || app::TELEMETRY.is_ble_transfer_active();
+            let cal_busy = usb_sense.is_high() || app::TELEMETRY.is_any_transfer_active();
             if !opportunistic && !cal_busy && sleep_reporter.measurement_due() {
                 let _ = hooks.enqueue(HOOK_RC_CAL);
             } else {
@@ -330,7 +331,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             let probe_start = Instant::now();
             #[cfg(feature = "calibrated-guard")]
             let rc_cal = if plan.overlap.contains(HOOK_RC_CAL)
-                && !(usb_sense.is_high() || app::TELEMETRY.is_ble_transfer_active())
+                && !(usb_sense.is_high() || app::TELEMETRY.is_any_transfer_active())
             {
                 let start = Instant::now();
                 sleep_reporter
@@ -473,22 +474,28 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             let elapsed_us = u32::try_from(hook_start.elapsed().as_micros()).unwrap_or(u32::MAX);
             hooks.record_completion(hook_id, now_ms, elapsed_us, outcome);
         }
-        if od_device::control::build_msd_payload_from(app::current_msd_telemetry(false)) != prev_msd {
-            od_device_ble::notify_msd_telemetry_changed();
+        if usb_high != prev_usb {
+            prev_usb = usb_high;
             #[cfg(feature = "wifi")]
+            app::notify_wifi_power_changed();
+        }
+        if od_device::control::build_msd_payload_from(app::current_msd_telemetry()) != prev_msd {
             app::notify_msd_changed();
         }
         if opportunistic {
             continue;
         }
 
-        // Deep-sleep veto: never enter deep sleep while USB, buttons, or any BLE
-        // connection is active. CPU 160 MHz boost is gated separately on active
-        // transfer/USB/button work so an idle BLE connection drops to 80 MHz and
-        // stays eligible for RC calibration.
-        let stay_awake = usb_high || button_stay_awake || app::TELEMETRY.is_ble_connected();
-        let cpu_boost =
-            usb_high || button_stay_awake || button_pending || app::TELEMETRY.is_ble_transfer_active();
+        // Deep-sleep veto: never enter deep sleep while USB, buttons, BLE link,
+        // or any active BLE/Wi-Fi transfer (upload, OTA, refresh) is running (`C1`).
+        let stay_awake = usb_high
+            || button_stay_awake
+            || app::TELEMETRY.is_ble_connected()
+            || app::TELEMETRY.is_any_transfer_active();
+        let cpu_boost = usb_high
+            || button_stay_awake
+            || button_pending
+            || app::TELEMETRY.is_any_transfer_active();
         #[cfg(feature = "dynamic-cpu-clock")]
         od_esp32::power::set_awake_cpu_speed(cpu_boost);
 
@@ -514,7 +521,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         #[cfg(feature = "calibrated-guard")]
         let delay_ms = sleep_reporter.idle_delay(
             poll_ms,
-            usb_sense.is_high() || app::TELEMETRY.is_ble_transfer_active(),
+            usb_sense.is_high() || app::TELEMETRY.is_any_transfer_active(),
         );
         #[cfg(not(feature = "calibrated-guard"))]
         let delay_ms = poll_ms;

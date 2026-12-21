@@ -105,6 +105,22 @@ class Nrf52CheckStackTest(unittest.TestCase):
             4,
         )
 
+    def test_inlined_app_run_without_separate_symbol(self):
+        inlined_disasm = """\
+00030000 <<embassy_executor::raw::TaskStorage<od_device_nrf52::____embassy_main_task_inner_function::{closure#0}>>::poll>:
+   30000: push {r4, lr}
+   30002: sub sp, #0x18
+   30004: bl 0x31000 <od_device_nrf52::____embassy_main_task_inner_function::{closure#0}>
+
+00031000 <od_device_nrf52::____embassy_main_task_inner_function::{closure#0}>:
+   31000: push.w {r4, r5, r6, r7, lr}
+   31004: sub.w sp, sp, #0x1200
+   31008: bx lr
+"""
+        chain, total = check_stack.analyze_call_chain(inlined_disasm)
+        self.assertEqual(len(chain), 2)
+        self.assertEqual(total, (8 + 0x18) + (20 + 0x1200))
+
 
 if __name__ == "__main__":
     unittest.main()

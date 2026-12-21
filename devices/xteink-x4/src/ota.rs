@@ -172,6 +172,9 @@ impl OtaSink for EspOtaSink {
         if self.slot_size == 0 {
             return Err(OtaErrorCode::Unsupported);
         }
+        if total_len == 0 {
+            return Err(OtaErrorCode::LengthMismatch);
+        }
         if total_len > self.slot_size {
             return Err(OtaErrorCode::ImageTooLarge);
         }
@@ -179,6 +182,20 @@ impl OtaSink for EspOtaSink {
             .0
             .try_acquire(self.transport_tag)
             .ok_or(OtaErrorCode::Busy)?;
+        // Refuse to erase the inactive rollback slot while the currently booted
+        // image is still an unconfirmed trial (`PendingVerify` / `New`). Any
+        // early `?` drops `lease` automatically (`C3`).
+        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+        let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
+            .map_err(|_| OtaErrorCode::FlashError)?;
+        let mut updater =
+            OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
+        match updater.current_ota_state() {
+            Ok(OtaImageState::Valid | OtaImageState::Undefined)
+            | Err(esp_bootloader_esp_idf::partitions::Error::InvalidState) => {}
+            Ok(_) => return Err(OtaErrorCode::Busy),
+            Err(_) => return Err(OtaErrorCode::FlashError),
+        }
         self.active_lease = Some(lease);
         self.next_erase_offset = 0;
         self.stage_len = 0;
@@ -192,7 +209,7 @@ impl OtaSink for EspOtaSink {
         mut data: &[u8],
         stage: &mut [u8],
     ) -> Result<(), OtaErrorCode> {
-        if stage.len() < STAGE_LEN {
+        if self.active_lease.is_none() || stage.len() < STAGE_LEN {
             return Err(OtaErrorCode::BadState);
         }
         if offset != self.stage_base + self.stage_len as u32 {
@@ -211,16 +228,27 @@ impl OtaSink for EspOtaSink {
     }
 
     async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
-        self.flush_stage(stage)?;
-        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-        let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
-            .map_err(|_| OtaErrorCode::FlashError)?;
-        let mut updater =
-            OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
-        updater
-            .activate_next_partition_with_state(OtaImageState::New)
-            .map_err(|_| OtaErrorCode::FlashError)?;
-        Ok(())
+        if self.active_lease.is_none() {
+            return Err(OtaErrorCode::BadState);
+        }
+        let res = (|| -> Result<(), OtaErrorCode> {
+            self.flush_stage(stage)?;
+            let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+            let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
+                .map_err(|_| OtaErrorCode::FlashError)?;
+            let mut updater =
+                OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
+            updater
+                .activate_next_partition_with_state(OtaImageState::New)
+                .map_err(|_| OtaErrorCode::FlashError)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            self.stage_len = 0;
+            self.next_erase_offset = 0;
+            self.active_lease = None;
+        }
+        res
     }
 
     async fn abort(&mut self) {

@@ -134,6 +134,7 @@ pub async fn run_wifi_server<
     let power_notify: Signal<NoopRawMutex, ()> = Signal::new();
     let mark_activity = |active: bool| {
         session_active.set(active);
+        crate::app::TELEMETRY.set_ip_transfer_active(active);
         last_activity_ms.set(Instant::now().as_millis());
         power_notify.signal(());
     };
@@ -198,14 +199,20 @@ pub async fn run_wifi_server<
                             applied_state = Some(final_state);
                         }
 
-                        let poll_wait = match policy.grace_remaining_ms(usb, active, now_ms) {
-                            Some(rem) => Duration::from_millis(rem.max(50)),
-                            None => Duration::from_secs(2),
+                        let grace_fut = async {
+                            match policy.grace_remaining_ms(usb, active, now_ms) {
+                                Some(rem) => Timer::after_millis(rem.max(50)).await,
+                                None => core::future::pending().await,
+                            }
                         };
                         match select3(
                             controller.wait_for_disconnect_async(),
-                            power_notify.wait(),
-                            Timer::after(poll_wait),
+                            select3(
+                                power_notify.wait(),
+                                crate::app::wait_wifi_power_changed(),
+                                grace_fut,
+                            ),
+                            core::future::pending::<()>(),
                         )
                         .await
                         {
@@ -214,7 +221,8 @@ pub async fn run_wifi_server<
                                 esp_println::println!("wifi: disconnected, retrying in 5s");
                                 break;
                             }
-                            Either3::Second(()) | Either3::Third(()) => {}
+                            Either3::Second(_) => {}
+                            Either3::Third(()) => unreachable!(),
                         }
                     }
                 }
@@ -283,7 +291,8 @@ pub async fn run_wifi_server<
         let mdns_dest = IpEndpoint::new(Ipv4Addr::from(MDNS_MULTICAST_V4).into(), MDNS_PORT);
 
         let send_mdns = async |sock: &mut UdpSocket<'_>, pkt: &mut [u8], ip: Ipv4Addr| {
-            let meta = identity.txt_metadata(display, "3.0", crate::app::current_msd_bytes(), None);
+            let meta =
+                identity.canonical_txt_metadata(display, crate::app::current_msd_bytes());
             let protos: &[&str] = if udp_bound {
                 &["_tcp", "_udp"]
             } else {
@@ -420,6 +429,7 @@ pub async fn run_wifi_server<
                     let now_inst = Instant::now();
                     let now = now_inst.as_millis();
                     let peer = meta.endpoint;
+                    mark_activity(true);
                     let step = udp_session
                         .handle_datagram(
                             peer,
@@ -446,7 +456,9 @@ pub async fn run_wifi_server<
                         )
                         .await;
                     match step {
-                        UdpStep::Busy => {}
+                        UdpStep::Busy => {
+                            mark_activity(udp_session.is_busy());
+                        }
                         UdpStep::Active => {
                             mark_activity(true);
                             udp_deadline =

@@ -5,7 +5,9 @@
 //! both as structured `(&str, &[u8])` pairs (for `openthread::SrpService`) and as RFC 1035
 //! length-prefixed character-string wire bytes (for mDNS responders).
 
+use od_device::control::FW_VERSION_STR;
 use od_device::DisplayConfiguration;
+use od_proto::generated::wire_constants as wire;
 
 /// Standard OpenDisplay-over-IP TCP & UDP port (`_opendisplay._tcp` / `_opendisplay._udp`).
 pub const OPENDISPLAY_TCP_PORT: u16 = 2446;
@@ -81,6 +83,14 @@ impl NetDeviceIdentity {
         }
     }
 
+    /// Builds canonical MAC, hostname, and DNS-SD instance strings from a
+    /// 6-byte little-endian BLE static-random address (`[a0..a5]` -> `a5:a4:a3:a2:a1:a0`).
+    pub const fn from_ble_random_address_le(addr_le: [u8; 6]) -> Self {
+        Self::from_mac([
+            addr_le[5], addr_le[4], addr_le[3], addr_le[2], addr_le[1], addr_le[0],
+        ])
+    }
+
     pub fn mac(&self) -> &str {
         core::str::from_utf8(&self.mac).unwrap_or("")
     }
@@ -110,11 +120,21 @@ impl NetDeviceIdentity {
             width: display.width,
             height: display.height,
             color_scheme: display.color_scheme,
-            proto_version: 3,
+            proto_version: wire::OD_PROTOCOL_VERSION_MINOR as u8,
             supports_pipe: true,
             msd,
             battery_mv,
         }
+    }
+
+    /// Constructs [`SrpTxtMetadata`] using [`FW_VERSION_STR`] (`"3.0"`), matching
+    /// `CMD_FIRMWARE_VERSION` and boot-screen metadata across all boards.
+    pub fn canonical_txt_metadata(
+        &self,
+        display: DisplayConfiguration,
+        msd: Option<[u8; 14]>,
+    ) -> SrpTxtMetadata<'_> {
+        self.txt_metadata(display, FW_VERSION_STR, msd, None)
     }
 }
 

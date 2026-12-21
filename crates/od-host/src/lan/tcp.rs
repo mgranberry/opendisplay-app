@@ -34,17 +34,23 @@ pub fn connect_tcp_with_retry(addr: SocketAddr, timeout: Duration) -> std::io::R
     let mut attempt = 0usize;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let step_timeout = remaining.max(Duration::from_millis(50));
-        match TcpStream::connect_timeout(&addr, step_timeout) {
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "TCP connect timed out",
+            ));
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => return Ok(stream),
             Err(err)
                 if err.kind() == std::io::ErrorKind::ConnectionRefused
-                    && attempt < RETRY_DELAYS_MS.len()
-                    && Instant::now() < deadline =>
+                    && attempt < RETRY_DELAYS_MS.len() =>
             {
-                let delay = Duration::from_millis(RETRY_DELAYS_MS[attempt])
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                thread::sleep(delay);
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]).min(rem));
                 attempt += 1;
             }
             Err(err) => return Err(err),
