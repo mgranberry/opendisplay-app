@@ -7,8 +7,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -410,52 +410,321 @@ pub(crate) fn device_cache() -> &'static Mutex<DeviceCache> {
     CACHE.get_or_init(|| Mutex::new(DeviceCache::default()))
 }
 
-fn next_owner_counter() -> &'static std::sync::atomic::AtomicU64 {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn next_owner_counter() -> &'static AtomicU64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
     &COUNTER
+}
+
+fn next_connection_generation() -> u64 {
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    GEN.fetch_add(1, Ordering::Relaxed)
 }
 
 pub fn ble_allocate_owner_id() -> u64 {
     next_owner_counter().fetch_add(1, Ordering::Relaxed)
 }
 
-fn device_leases() -> &'static Mutex<HashMap<String, (u64, u64)>> {
-    static LEASES: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
-    LEASES.get_or_init(|| Mutex::new(HashMap::new()))
+/// Result of attempting to acquire the process-wide exclusive target lease (`OD-149`).
+///
+/// This narrow exclusivity boundary delegates transport execution and protocol state to
+/// `od-host` (`OD-30`) while enforcing ONE active operation per canonical target across
+/// both BLE and LAN coordinators and across competing Flutter engines.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetLeaseGrant {
+    pub acquired: bool,
+    pub canonical_target_id: String,
+    pub owner_id: u64,
+    pub attempt_id: u64,
+    pub connection_generation: u64,
+    pub holder_owner_id: Option<u64>,
+    pub holder_route: Option<String>,
+    pub holder_retiring: bool,
 }
 
-/// Acquires a process-wide per-device exclusive BLE lease for `device_key`
-/// bound to `(owner_id, job_id)`. Distinct devices never block each other;
-/// competing controllers/engines targeting the same `device_key` are
-/// serialized cleanly.
-pub fn ble_try_acquire_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
-    let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
-    match leases.entry(device_key) {
+#[derive(Clone, Debug)]
+struct TargetLeaseEntry {
+    owner_id: u64,
+    attempt_id: u64,
+    job_id: u64,
+    connection_generation: u64,
+    route_kind: String,
+    retiring: bool,
+}
+
+#[derive(Default)]
+struct TargetLeaseRegistry {
+    leases: HashMap<String, TargetLeaseEntry>,
+    active_links: HashMap<(u64, u64), Weak<Mutex<BleLinkInner>>>,
+}
+
+fn target_lease_registry() -> &'static Mutex<TargetLeaseRegistry> {
+    static REGISTRY: OnceLock<Mutex<TargetLeaseRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(TargetLeaseRegistry::default()))
+}
+
+/// Acquires the process-wide exclusive lease for `canonical_target_id` across both
+/// BLE and LAN routes. Distinct canonical targets never block each other.
+pub fn transport_try_acquire_target_lease(
+    canonical_target_id: String,
+    owner_id: u64,
+    attempt_id: u64,
+    job_id: u64,
+    route_kind: String,
+) -> TargetLeaseGrant {
+    let mut reg = target_lease_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match reg.leases.entry(canonical_target_id.clone()) {
         std::collections::hash_map::Entry::Vacant(v) => {
-            v.insert((owner_id, job_id));
-            true
+            let connection_generation = next_connection_generation();
+            v.insert(TargetLeaseEntry {
+                owner_id,
+                attempt_id,
+                job_id,
+                connection_generation,
+                route_kind,
+                retiring: false,
+            });
+            TargetLeaseGrant {
+                acquired: true,
+                canonical_target_id,
+                owner_id,
+                attempt_id,
+                connection_generation,
+                holder_owner_id: Some(owner_id),
+                holder_route: None,
+                holder_retiring: false,
+            }
         }
-        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Occupied(o) => {
+            let existing = o.get();
+            TargetLeaseGrant {
+                acquired: false,
+                canonical_target_id,
+                owner_id,
+                attempt_id,
+                connection_generation: 0,
+                holder_owner_id: Some(existing.owner_id),
+                holder_route: Some(existing.route_kind.clone()),
+                holder_retiring: existing.retiring,
+            }
+        }
     }
 }
 
-/// Releases the per-device BLE lease iff currently held by `(owner_id, job_id)`.
-pub fn ble_release_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
-    let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
-    if leases.get(&device_key).copied() == Some((owner_id, job_id)) {
-        leases.remove(&device_key);
+/// Marks an active lease as retiring while keeping the target reservation HELD
+/// until cleanup/disconnect completes (`OD-149`).
+pub fn transport_mark_lease_retiring(
+    canonical_target_id: String,
+    owner_id: u64,
+    attempt_id: u64,
+    connection_generation: u64,
+) -> bool {
+    let mut reg = target_lease_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.leases.get_mut(&canonical_target_id) {
+        if entry.owner_id == owner_id
+            && entry.attempt_id == attempt_id
+            && entry.connection_generation == connection_generation
+        {
+            entry.retiring = true;
+            return true;
+        }
+    }
+    false
+}
+
+/// Releases the target lease iff `(owner_id, attempt_id, connection_generation)`
+/// all match. Must only be called AFTER disconnect/cleanup completes (`OD-149`).
+pub fn transport_release_target_lease(
+    canonical_target_id: String,
+    owner_id: u64,
+    attempt_id: u64,
+    connection_generation: u64,
+) -> bool {
+    let mut reg = target_lease_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = reg.leases.get(&canonical_target_id).is_some_and(|e| {
+        e.owner_id == owner_id
+            && e.attempt_id == attempt_id
+            && e.connection_generation == connection_generation
+    });
+    if matches {
+        if let Some(removed) = reg.leases.remove(&canonical_target_id) {
+            reg.active_links.remove(&(removed.owner_id, removed.job_id));
+        }
         true
     } else {
         false
     }
 }
 
-/// Releases all per-device BLE leases held by `owner_id`.
+/// Forcibly retires all target leases owned by `owner_id` (used by engine-independent
+/// Android detach hooks when a headless Flutter engine is destroyed before Dart
+/// cleanup can run). Cancels active jobs and disconnects live `BleLink` handles
+/// outside the lease lock before returning the number of retired leases.
+pub fn transport_retire_owner_leases(owner_id: u64) -> u32 {
+    let (retired_jobs, links_to_disconnect) = {
+        let mut reg = target_lease_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut jobs = Vec::new();
+        reg.leases.retain(|_, entry| {
+            if entry.owner_id == owner_id {
+                jobs.push(entry.job_id);
+                false
+            } else {
+                true
+            }
+        });
+        let mut links = Vec::new();
+        reg.active_links.retain(|(link_owner, _), weak| {
+            if *link_owner == owner_id {
+                if let Some(arc) = weak.upgrade() {
+                    links.push(arc);
+                }
+                false
+            } else {
+                weak.strong_count() > 0
+            }
+        });
+        (jobs, links)
+    };
+
+    for job_id in &retired_jobs {
+        if *job_id > 0 {
+            let _ = crate::api::cancel_upload(*job_id);
+        }
+    }
+    for link_arc in links_to_disconnect {
+        let handle = BleLinkHandle { inner: link_arc };
+        let _ = handle.on_disconnected("owner_engine_destroyed".to_owned());
+    }
+    u32::try_from(retired_jobs.len()).unwrap_or(u32::MAX)
+}
+
+/// Returns the number of currently active process-wide target leases.
+pub fn transport_active_lease_count() -> u32 {
+    let reg = target_lease_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    u32::try_from(reg.leases.len()).unwrap_or(u32::MAX)
+}
+
+/// Returns `true` if `canonical_target_id` currently has an active or retiring lease.
+pub fn transport_is_target_leased(canonical_target_id: String) -> bool {
+    let reg = target_lease_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.leases.contains_key(&canonical_target_id)
+}
+
+/// RAII lease guard used by direct Rust LAN entrypoints when no outer caller lease
+/// is already held for `(canonical_target_id, job_id)`.
+pub(crate) struct ScopedTargetLease {
+    canonical_target_id: String,
+    owner_id: u64,
+    attempt_id: u64,
+    connection_generation: u64,
+}
+
+impl Drop for ScopedTargetLease {
+    fn drop(&mut self) {
+        let _ = transport_release_target_lease(
+            self.canonical_target_id.clone(),
+            self.owner_id,
+            self.attempt_id,
+            self.connection_generation,
+        );
+    }
+}
+
+/// Ensures `canonical_target_id` is either already leased by `job_id` (from an outer
+/// `TransportRunner` admission) or acquires a scoped RAII lease for direct Rust callers.
+/// Rejects immediately if another job holds the target.
+pub(crate) fn check_or_acquire_route_lease(
+    canonical_target_id: &str,
+    job_id: u64,
+    route_kind: &str,
+) -> Result<Option<ScopedTargetLease>, String> {
+    let mut reg = target_lease_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = reg.leases.get(canonical_target_id) {
+        if existing.job_id == job_id && job_id != 0 {
+            return Ok(None);
+        }
+        return Err(format!(
+            "device busy: target '{}' is leased by owner {} on route '{}'",
+            canonical_target_id, existing.owner_id, existing.route_kind
+        ));
+    }
+    let connection_generation = next_connection_generation();
+    reg.leases.insert(
+        canonical_target_id.to_owned(),
+        TargetLeaseEntry {
+            owner_id: 0,
+            attempt_id: job_id,
+            job_id,
+            connection_generation,
+            route_kind: route_kind.to_owned(),
+            retiring: false,
+        },
+    );
+    Ok(Some(ScopedTargetLease {
+        canonical_target_id: canonical_target_id.to_owned(),
+        owner_id: 0,
+        attempt_id: job_id,
+        connection_generation,
+    }))
+}
+
+/// Acquires a process-wide per-device exclusive BLE lease for `device_key`
+/// bound to `(owner_id, job_id)`. Delegates to the unified target lease registry.
+pub fn ble_try_acquire_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
+    transport_try_acquire_target_lease(device_key, owner_id, job_id, job_id, "ble".to_owned())
+        .acquired
+}
+
+/// Releases the per-device BLE lease iff currently held by `(owner_id, job_id)`.
+pub fn ble_release_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
+    let mut reg = target_lease_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = reg
+        .leases
+        .get(&device_key)
+        .is_some_and(|e| e.owner_id == owner_id && e.job_id == job_id);
+    if matches {
+        reg.leases.remove(&device_key);
+        reg.active_links.remove(&(owner_id, job_id));
+        true
+    } else {
+        false
+    }
+}
+
+/// Releases all per-device leases held by `owner_id` and cancels their active jobs.
 pub fn ble_release_owner_leases(owner_id: u64) -> u32 {
-    let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
-    let before = leases.len();
-    leases.retain(|_, (owner, _)| *owner != owner_id);
-    u32::try_from(before - leases.len()).unwrap_or(u32::MAX)
+    transport_retire_owner_leases(owner_id)
+}
+
+/// Android JNI entrypoint invoked by `TransportOwnerNativeBridge` when a headless
+/// or Activity Flutter engine is torn down before Dart cleanup can complete (`OD-149`).
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_opendisplay_opendisplay_1studio_TransportOwnerNativeBridge_nativeRetireOwnerLeases(
+    _env: *mut core::ffi::c_void,
+    _class: *mut core::ffi::c_void,
+    owner_id: i64,
+) -> i32 {
+    if owner_id <= 0 {
+        return 0;
+    }
+    let retired = transport_retire_owner_leases(owner_id as u64);
+    i32::try_from(retired).unwrap_or(i32::MAX)
 }
 
 type TxSinkFn = Arc<dyn Fn(BleTxCommand) + Send + Sync>;
@@ -676,6 +945,17 @@ impl BleLinkHandle {
         inner.progress_sink = Some(Arc::new(move |ev| {
             let _ = sink.add(ev);
         }));
+    }
+
+    /// Associates this link with `(owner_id, job_id)` so forced engine retirement
+    /// (`transport_retire_owner_leases`) can disconnect it even if the Dart isolate
+    /// is destroyed before cleanup runs (`OD-149`).
+    pub fn bind_owner_job(&self, owner_id: u64, job_id: u64) {
+        let mut reg = target_lease_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.active_links
+            .insert((owner_id, job_id), Arc::downgrade(&self.inner));
     }
 
     #[cfg(test)]
@@ -2588,5 +2868,204 @@ mod tests {
         assert_eq!(rep_b.outcome, "completed", "err={:?}", rep_b.error);
         assert_eq!(rep_a.device_key, "parallel-a");
         assert_eq!(rep_b.device_key, "parallel-b");
+    }
+
+    #[test]
+    fn od149_cross_route_canonical_target_lease_retire_and_generation_fencing() {
+        let owner_a = ble_allocate_owner_id();
+        let owner_b = ble_allocate_owner_id();
+        let owner_c = ble_allocate_owner_id();
+        let shared_target = "od149:canonical:shared-tag-1".to_owned();
+        let independent_target = "od149:canonical:independent-tag-2".to_owned();
+
+        // 1) Engine A acquires BLE lease on canonical target.
+        let grant_a = transport_try_acquire_target_lease(
+            shared_target.clone(),
+            owner_a,
+            101,
+            1001,
+            "ble".to_owned(),
+        );
+        assert!(grant_a.acquired);
+        assert!(grant_a.connection_generation > 0);
+        assert!(transport_is_target_leased(shared_target.clone()));
+
+        // 2) Engine B attempting LAN on the same canonical target is rejected with typed holder info.
+        let denied_b = transport_try_acquire_target_lease(
+            shared_target.clone(),
+            owner_b,
+            201,
+            2001,
+            "lan".to_owned(),
+        );
+        assert!(!denied_b.acquired);
+        assert_eq!(denied_b.holder_owner_id, Some(owner_a));
+        assert_eq!(denied_b.holder_route.as_deref(), Some("ble"));
+        assert!(!denied_b.holder_retiring);
+
+        // 3) Direct Rust LAN probe on the same canonical target is rejected immediately with busy.
+        let lan_err = crate::lan::lan_probe_tag(
+            2002,
+            "127.0.0.1".to_owned(),
+            1,
+            shared_target.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(
+            lan_err.contains("device busy"),
+            "expected device busy, got: {lan_err}"
+        );
+
+        // 4) Independent target C acquires and releases without waiting on shared_target.
+        let grant_c = transport_try_acquire_target_lease(
+            independent_target.clone(),
+            owner_c,
+            301,
+            3001,
+            "ble".to_owned(),
+        );
+        assert!(grant_c.acquired);
+        assert!(transport_release_target_lease(
+            independent_target.clone(),
+            owner_c,
+            301,
+            grant_c.connection_generation,
+        ));
+        assert!(!transport_is_target_leased(independent_target));
+
+        // 5) Marking A as retiring keeps the reservation HELD until cleanup finishes.
+        assert!(transport_mark_lease_retiring(
+            shared_target.clone(),
+            owner_a,
+            101,
+            grant_a.connection_generation,
+        ));
+        let denied_while_retiring = transport_try_acquire_target_lease(
+            shared_target.clone(),
+            owner_b,
+            202,
+            2002,
+            "lan".to_owned(),
+        );
+        assert!(!denied_while_retiring.acquired);
+        assert!(denied_while_retiring.holder_retiring);
+
+        // 6) Stale/wrong generation or owner release is rejected.
+        assert!(!transport_release_target_lease(
+            shared_target.clone(),
+            owner_a,
+            101,
+            grant_a.connection_generation + 999,
+        ));
+        assert!(!transport_release_target_lease(
+            shared_target.clone(),
+            owner_b,
+            101,
+            grant_a.connection_generation,
+        ));
+        assert!(transport_is_target_leased(shared_target.clone()));
+
+        // 7) Exact (owner, attempt, generation) release succeeds; successor B acquires new generation.
+        assert!(transport_release_target_lease(
+            shared_target.clone(),
+            owner_a,
+            101,
+            grant_a.connection_generation,
+        ));
+        let grant_b = transport_try_acquire_target_lease(
+            shared_target.clone(),
+            owner_b,
+            203,
+            2003,
+            "lan".to_owned(),
+        );
+        assert!(grant_b.acquired);
+        assert!(grant_b.connection_generation > grant_a.connection_generation);
+
+        // 8) Late duplicate release from A cannot touch B's lease.
+        assert!(!transport_release_target_lease(
+            shared_target.clone(),
+            owner_a,
+            101,
+            grant_a.connection_generation,
+        ));
+        assert!(transport_is_target_leased(shared_target.clone()));
+
+        // Cleanup B.
+        assert!(transport_release_target_lease(
+            shared_target,
+            owner_b,
+            203,
+            grant_b.connection_generation,
+        ));
+    }
+
+    #[test]
+    fn od149_retire_owner_leases_cancels_jobs_disconnects_links_and_preserves_other_owners() {
+        let owner_dead = ble_allocate_owner_id();
+        let owner_alive = ble_allocate_owner_id();
+        let target_dead = "od149:engine-loss:dead-tag".to_owned();
+        let target_alive = "od149:engine-loss:alive-tag".to_owned();
+        let job_dead = crate::api::allocate_job_id();
+        let job_alive = crate::api::allocate_job_id();
+
+        let grant_dead = transport_try_acquire_target_lease(
+            target_dead.clone(),
+            owner_dead,
+            1,
+            job_dead,
+            "ble".to_owned(),
+        );
+        assert!(grant_dead.acquired);
+        let grant_alive = transport_try_acquire_target_lease(
+            target_alive.clone(),
+            owner_alive,
+            1,
+            job_alive,
+            "ble".to_owned(),
+        );
+        assert!(grant_alive.acquired);
+
+        let link_dead =
+            BleLinkHandle::create(target_dead.clone(), true, true, true, Some(247), None, None)
+                .unwrap();
+        link_dead.bind_owner_job(owner_dead, job_dead);
+
+        // Simulate forced headless engine teardown via owner retirement.
+        let retired = transport_retire_owner_leases(owner_dead);
+        assert_eq!(retired, 1);
+        assert!(crate::api::is_job_cancelled(job_dead));
+        assert!(!crate::api::is_job_cancelled(job_alive));
+        assert!(!transport_is_target_leased(target_dead.clone()));
+        assert!(transport_is_target_leased(target_alive.clone()));
+        // Link bound to dead owner was disconnected; subsequent notifications are rejected.
+        assert!(!link_dead.on_notification(vec![0x00, 0x46]));
+
+        // Surviving engine can immediately acquire the retired target.
+        let reacquired = transport_try_acquire_target_lease(
+            target_dead.clone(),
+            owner_alive,
+            2,
+            crate::api::allocate_job_id(),
+            "ble".to_owned(),
+        );
+        assert!(reacquired.acquired);
+        assert!(reacquired.connection_generation > grant_dead.connection_generation);
+
+        // Clean up.
+        assert!(transport_release_target_lease(
+            target_dead,
+            owner_alive,
+            2,
+            reacquired.connection_generation,
+        ));
+        assert!(transport_release_target_lease(
+            target_alive,
+            owner_alive,
+            1,
+            grant_alive.connection_generation,
+        ));
+        crate::api::release_job_id(job_dead);
     }
 }

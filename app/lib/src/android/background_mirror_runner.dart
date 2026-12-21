@@ -67,6 +67,7 @@ Future<void> runBackgroundMirror() async {
       nextDelayMs = report.nextPendingDelayMs;
       debugPrint('[bg_mirror] $summary nextDelayMs=$nextDelayMs');
     } finally {
+      await ble.close(reason: 'background_run_finished');
       ble.dispose();
       ruleStore.dispose();
       layoutStore.dispose();

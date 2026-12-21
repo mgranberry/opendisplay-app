@@ -27,9 +27,10 @@ use od_photo::{
 
 use crate::api::resolve_render_settings;
 use crate::ble::{
-    build_probed_tag_config, device_cache, plan_bridge_upload, remap_gray4_pixels,
-    resolve_device_palette, resolve_probed_scheme, resolve_upload_scheme_and_mode,
-    BleProbedTagConfig, BleSessionReport, BridgeUploadPlan, BLE_TIMEOUT_BUDGET,
+    build_probed_tag_config, check_or_acquire_route_lease, device_cache, plan_bridge_upload,
+    remap_gray4_pixels, resolve_device_palette, resolve_probed_scheme,
+    resolve_upload_scheme_and_mode, BleProbedTagConfig, BleSessionReport, BridgeUploadPlan,
+    BLE_TIMEOUT_BUDGET,
 };
 
 enum Select2<A, B> {
@@ -310,12 +311,13 @@ async fn run_lan_probe_phase(
 }
 
 pub fn lan_probe_tag(
-    _job_id: u64,
+    job_id: u64,
     host: String,
     port: u16,
     device_key: String,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<BleProbedTagConfig, String> {
+    let _lease = check_or_acquire_route_lease(&device_key, job_id, "lan")?;
     let session = block_on_cancellable(
         run_lan_probe_phase(&host, port, &device_key, None, &cancel_flag),
         &cancel_flag,
@@ -358,6 +360,7 @@ pub fn lan_run_upload_session(
     req: LanUploadRequest,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<BleSessionReport, String> {
+    let _lease = check_or_acquire_route_lease(&req.device_key, req.job_id, "lan")?;
     let started = Instant::now();
 
     let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));

@@ -61,6 +61,66 @@ bool bleReleaseDeviceLease({
 int bleReleaseOwnerLeases({required BigInt ownerId}) =>
     RustLib.instance.api.crateApiBleReleaseOwnerLeases(ownerId: ownerId);
 
+/// Acquires the process-wide exclusive lease for `canonical_target_id` across
+/// both BLE and LAN routes (`OD-149`). Returns a typed grant with a monotonic
+/// `connection_generation` on success or contention details on failure.
+TargetLeaseGrant transportTryAcquireTargetLease({
+  required String canonicalTargetId,
+  required BigInt ownerId,
+  required BigInt attemptId,
+  required BigInt jobId,
+  required String routeKind,
+}) => RustLib.instance.api.crateApiTransportTryAcquireTargetLease(
+  canonicalTargetId: canonicalTargetId,
+  ownerId: ownerId,
+  attemptId: attemptId,
+  jobId: jobId,
+  routeKind: routeKind,
+);
+
+/// Marks an active target lease as retiring while keeping the reservation held
+/// until disconnect/cleanup completes (`OD-149`).
+bool transportMarkLeaseRetiring({
+  required String canonicalTargetId,
+  required BigInt ownerId,
+  required BigInt attemptId,
+  required BigInt connectionGeneration,
+}) => RustLib.instance.api.crateApiTransportMarkLeaseRetiring(
+  canonicalTargetId: canonicalTargetId,
+  ownerId: ownerId,
+  attemptId: attemptId,
+  connectionGeneration: connectionGeneration,
+);
+
+/// Releases the target lease iff `(owner_id, attempt_id, connection_generation)`
+/// all match. Must only be called after disconnect/cleanup finishes (`OD-149`).
+bool transportReleaseTargetLease({
+  required String canonicalTargetId,
+  required BigInt ownerId,
+  required BigInt attemptId,
+  required BigInt connectionGeneration,
+}) => RustLib.instance.api.crateApiTransportReleaseTargetLease(
+  canonicalTargetId: canonicalTargetId,
+  ownerId: ownerId,
+  attemptId: attemptId,
+  connectionGeneration: connectionGeneration,
+);
+
+/// Forcibly retires all leases held by `owner_id` (cancelling active jobs and
+/// disconnecting live `BleLink` handles) when an engine is destroyed (`OD-149`).
+int transportRetireOwnerLeases({required BigInt ownerId}) =>
+    RustLib.instance.api.crateApiTransportRetireOwnerLeases(ownerId: ownerId);
+
+/// Returns the number of active process-wide transport target leases.
+int transportActiveLeaseCount() =>
+    RustLib.instance.api.crateApiTransportActiveLeaseCount();
+
+/// Returns `true` if `canonical_target_id` is currently leased or retiring.
+bool transportIsTargetLeased({required String canonicalTargetId}) => RustLib
+    .instance
+    .api
+    .crateApiTransportIsTargetLeased(canonicalTargetId: canonicalTargetId);
+
 /// List built-in scripted Rust devices for the `OD-42` A1 Studio shell and tests.
 List<BridgeDeviceInfo> listScriptedDevices() =>
     RustLib.instance.api.crateApiListScriptedDevices();
@@ -175,6 +235,10 @@ Future<String> mirrorStoreMutate({
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>>
 abstract class BleLink implements RustOpaqueInterface {
+  /// Binds this link to `(owner_id, job_id)` so forced owner retirement can
+  /// disconnect it even if the Dart isolate dies before cleanup (`OD-149`).
+  void bindOwnerJob({required BigInt ownerId, required BigInt jobId});
+
   /// Creates a new per-connection BLE link after GATT discovery & notification
   /// subscription succeed on the platform driver.
   static BleLink create({

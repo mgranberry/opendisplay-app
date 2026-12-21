@@ -20,7 +20,7 @@ use crate::frb_generated::StreamSink;
 pub use crate::ble::{
     BleAdvInput, BleDiscoveredTag, BleDriveMode, BleIngestResult, BleLinkHandle, BleMsdEntry,
     BleProbedTagConfig, BleProgressEvent, BleSessionReport, BleTimeoutBudget, BleTxCommand,
-    BleUploadSessionRequest,
+    BleUploadSessionRequest, TargetLeaseGrant,
 };
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 
@@ -236,6 +236,79 @@ pub fn ble_release_device_lease(device_key: String, owner_id: u64, job_id: u64) 
 #[flutter_rust_bridge::frb(sync)]
 pub fn ble_release_owner_leases(owner_id: u64) -> u32 {
     crate::ble::ble_release_owner_leases(owner_id)
+}
+
+/// Acquires the process-wide exclusive lease for `canonical_target_id` across
+/// both BLE and LAN routes (`OD-149`). Returns a typed grant with a monotonic
+/// `connection_generation` on success or contention details on failure.
+#[flutter_rust_bridge::frb(sync)]
+pub fn transport_try_acquire_target_lease(
+    canonical_target_id: String,
+    owner_id: u64,
+    attempt_id: u64,
+    job_id: u64,
+    route_kind: String,
+) -> TargetLeaseGrant {
+    crate::ble::transport_try_acquire_target_lease(
+        canonical_target_id,
+        owner_id,
+        attempt_id,
+        job_id,
+        route_kind,
+    )
+}
+
+/// Marks an active target lease as retiring while keeping the reservation held
+/// until disconnect/cleanup completes (`OD-149`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn transport_mark_lease_retiring(
+    canonical_target_id: String,
+    owner_id: u64,
+    attempt_id: u64,
+    connection_generation: u64,
+) -> bool {
+    crate::ble::transport_mark_lease_retiring(
+        canonical_target_id,
+        owner_id,
+        attempt_id,
+        connection_generation,
+    )
+}
+
+/// Releases the target lease iff `(owner_id, attempt_id, connection_generation)`
+/// all match. Must only be called after disconnect/cleanup finishes (`OD-149`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn transport_release_target_lease(
+    canonical_target_id: String,
+    owner_id: u64,
+    attempt_id: u64,
+    connection_generation: u64,
+) -> bool {
+    crate::ble::transport_release_target_lease(
+        canonical_target_id,
+        owner_id,
+        attempt_id,
+        connection_generation,
+    )
+}
+
+/// Forcibly retires all leases held by `owner_id` (cancelling active jobs and
+/// disconnecting live `BleLink` handles) when an engine is destroyed (`OD-149`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn transport_retire_owner_leases(owner_id: u64) -> u32 {
+    crate::ble::transport_retire_owner_leases(owner_id)
+}
+
+/// Returns the number of active process-wide transport target leases.
+#[flutter_rust_bridge::frb(sync)]
+pub fn transport_active_lease_count() -> u32 {
+    crate::ble::transport_active_lease_count()
+}
+
+/// Returns `true` if `canonical_target_id` is currently leased or retiring.
+#[flutter_rust_bridge::frb(sync)]
+pub fn transport_is_target_leased(canonical_target_id: String) -> bool {
+    crate::ble::transport_is_target_leased(canonical_target_id)
 }
 
 /// List built-in scripted Rust devices for the `OD-42` A1 Studio shell and tests.
@@ -630,6 +703,13 @@ impl BleLink {
     /// Open this link's live upload progress stream.
     pub fn open_progress_stream(&self, sink: StreamSink<BleProgressEvent>) {
         self.inner.open_progress_stream(sink);
+    }
+
+    /// Binds this link to `(owner_id, job_id)` so forced owner retirement can
+    /// disconnect it even if the Dart isolate dies before cleanup (`OD-149`).
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn bind_owner_job(&self, owner_id: u64, job_id: u64) {
+        self.inner.bind_owner_job(owner_id, job_id);
     }
 
     /// Notify this link that a GATT write completed or failed locally.

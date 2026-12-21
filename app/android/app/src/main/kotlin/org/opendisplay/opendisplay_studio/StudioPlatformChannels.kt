@@ -178,6 +178,7 @@ class StudioChannelRegistration(
     private val ownWidgetHostLifecycle: Boolean,
     private val isOwnerAlive: () -> Boolean = { true },
     private val onClosed: (() -> Unit)? = null,
+    private val transportOwnerFencing: TransportOwnerFencingRegistry = ProcessTransportOwnerFencing.registry,
 ) {
     companion object {
         private val nextId = AtomicLong(1L)
@@ -386,6 +387,22 @@ class StudioChannelRegistration(
                 releaseMulticastOnce()
                 result.success(true)
             }
+            "registerTransportOwner" -> {
+                val ownerId = (call.argument<Number>("ownerId"))?.toLong()
+                if (ownerId == null || ownerId <= 0L) {
+                    result.error("invalid_args", "registerTransportOwner requires positive ownerId", null)
+                    return
+                }
+                result.success(transportOwnerFencing.registerOwner(registrationId, ownerId))
+            }
+            "unregisterTransportOwner" -> {
+                val ownerId = (call.argument<Number>("ownerId"))?.toLong()
+                if (ownerId == null || ownerId <= 0L) {
+                    result.error("invalid_args", "unregisterTransportOwner requires positive ownerId", null)
+                    return
+                }
+                result.success(transportOwnerFencing.unregisterOwner(registrationId, ownerId))
+            }
             else -> result.notImplemented()
         }
     }
@@ -555,6 +572,10 @@ class StudioChannelRegistration(
                     widgets.stopListening()
                 } catch (_: Exception) {
                 }
+            }
+            try {
+                transportOwnerFencing.retireRegistration(registrationId)
+            } catch (_: Exception) {
             }
             try {
                 onClosed?.invoke()

@@ -571,3 +571,55 @@ class BleUploadSessionRequest {
           algorithm == other.algorithm &&
           refreshMode == other.refreshMode;
 }
+
+/// Result of attempting to acquire the process-wide exclusive target lease (`OD-149`).
+///
+/// This narrow exclusivity boundary delegates transport execution and protocol state to
+/// `od-host` (`OD-30`) while enforcing ONE active operation per canonical target across
+/// both BLE and LAN coordinators and across competing Flutter engines.
+class TargetLeaseGrant {
+  final bool acquired;
+  final String canonicalTargetId;
+  final BigInt ownerId;
+  final BigInt attemptId;
+  final BigInt connectionGeneration;
+  final BigInt? holderOwnerId;
+  final String? holderRoute;
+  final bool holderRetiring;
+
+  const TargetLeaseGrant({
+    required this.acquired,
+    required this.canonicalTargetId,
+    required this.ownerId,
+    required this.attemptId,
+    required this.connectionGeneration,
+    this.holderOwnerId,
+    this.holderRoute,
+    required this.holderRetiring,
+  });
+
+  @override
+  int get hashCode =>
+      acquired.hashCode ^
+      canonicalTargetId.hashCode ^
+      ownerId.hashCode ^
+      attemptId.hashCode ^
+      connectionGeneration.hashCode ^
+      holderOwnerId.hashCode ^
+      holderRoute.hashCode ^
+      holderRetiring.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TargetLeaseGrant &&
+          runtimeType == other.runtimeType &&
+          acquired == other.acquired &&
+          canonicalTargetId == other.canonicalTargetId &&
+          ownerId == other.ownerId &&
+          attemptId == other.attemptId &&
+          connectionGeneration == other.connectionGeneration &&
+          holderOwnerId == other.holderOwnerId &&
+          holderRoute == other.holderRoute &&
+          holderRetiring == other.holderRetiring;
+}
