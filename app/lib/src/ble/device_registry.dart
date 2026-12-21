@@ -87,9 +87,20 @@ class DeviceRegistry {
     if (_loaded) {
       return _loadFuture ?? Future<void>.value();
     }
-    return _loadFuture ??= _loadImpl(force: false).whenComplete(() {
-      _loadFuture = null;
+    if (_loadFuture != null && _loadFutureEpoch == _localMutationEpoch) {
+      return _loadFuture!;
+    }
+    final epoch = _localMutationEpoch;
+    late final Future<void> future;
+    future = _loadImpl(force: false).whenComplete(() {
+      if (identical(_loadFuture, future)) {
+        _loadFuture = null;
+        _loadFutureEpoch = null;
+      }
     });
+    _loadFuture = future;
+    _loadFutureEpoch = epoch;
+    return future;
   }
 
   /// Reloads the latest durable snapshot from the store (e.g. on resume or
@@ -743,12 +754,14 @@ class DeviceRegistry {
         if (commitRes.currentJson != null && commitRes.currentJson!.isNotEmpty) {
           final decoded = DeviceRegistryCodec.decode(commitRes.currentJson);
           if (decoded.isValid && decoded.snapshot != null) {
+            _localMutationEpoch += 1;
             _snapshot = decoded.snapshot!;
             _status = _store.isSessionOnly
                 ? DeviceStoreStatus.sessionOnly
                 : DeviceStoreStatus.ok;
             continue;
           } else {
+            _localMutationEpoch += 1;
             _status = decoded.status;
             final err = RegistryError(
               code: decoded.status == DeviceStoreStatus.unsupportedSchema
@@ -767,6 +780,7 @@ class DeviceRegistry {
           }
         }
         final reloaded = await _store.load();
+        _localMutationEpoch += 1;
         _applyStoreLoadResult(reloaded);
         if (_status == DeviceStoreStatus.corrupted ||
             _status == DeviceStoreStatus.unsupportedSchema ||

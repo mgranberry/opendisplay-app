@@ -1466,7 +1466,9 @@ void main() {
       if (libPath == null) {
         return;
       }
-      await RustLib.init(externalLibrary: ExternalLibrary.open(libPath));
+      if (!RustLib.instance.initialized) {
+        await RustLib.init(externalLibrary: ExternalLibrary.open(libPath));
+      }
       final ownerId = frb.bleAllocateOwnerId();
       final rendezvous = _FakeRendezvousCoordinator(ownerId: ownerId);
       final bleDriver = _StubBleDriver();

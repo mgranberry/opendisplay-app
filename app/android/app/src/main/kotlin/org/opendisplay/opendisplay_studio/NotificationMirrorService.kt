@@ -147,7 +147,6 @@ class NotificationMirrorService : NotificationListenerService() {
                 val active = readActive()
                 if (active != null) {
                     replaceAll(active.map { it to null })
-                    snapshotReady = true
                     return true to attempts
                 }
                 snapshotReady = false
@@ -215,6 +214,7 @@ class NotificationMirrorService : NotificationListenerService() {
                         )
                     }
                 }
+                snapshotReady = true
                 nextVer to captured.toList()
             }
             notifyListeners(version, snapshot)
@@ -431,7 +431,6 @@ class NotificationMirrorService : NotificationListenerService() {
                 .sortedByDescending { (it.first["postTimeMs"] as? Long) ?: 0L }
                 .take(MAX_CAPTURED)
             replaceAll(encoded)
-            snapshotReady = true
             enumRetryAttempt = 0
             true
         } catch (_: SecurityException) {

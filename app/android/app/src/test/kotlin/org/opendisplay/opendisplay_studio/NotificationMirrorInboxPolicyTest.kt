@@ -401,19 +401,32 @@ class NotificationMirrorInboxPolicyTest {
         NotificationMirrorService.clearCaptured()
 
         var reads = 0
-        val (ready, attempts) = NotificationMirrorService.retryEnumerationUntilReadyForTests(
-            readActive = {
-                reads++
-                if (reads < 3) {
-                    assertEquals(null, NotificationMirrorService.getCapturedOrNull())
-                    null
-                } else {
-                    emptyList()
-                }
-            },
-        )
+        var readyInsideListener: Boolean? = null
+        var snapshotInsideListener: List<Map<String, Any?>>? = null
+        val listener: (Long, List<Map<String, Any?>>) -> Unit = { _, _ ->
+            readyInsideListener = NotificationMirrorService.isSnapshotReady()
+            snapshotInsideListener = NotificationMirrorService.getCapturedOrNull()
+        }
+        NotificationMirrorService.addListener(listener)
+        val (ready, attempts) = try {
+            NotificationMirrorService.retryEnumerationUntilReadyForTests(
+                readActive = {
+                    reads++
+                    if (reads < 3) {
+                        assertEquals(null, NotificationMirrorService.getCapturedOrNull())
+                        null
+                    } else {
+                        emptyList()
+                    }
+                },
+            )
+        } finally {
+            NotificationMirrorService.removeListener(listener)
+        }
         assertTrue(ready)
         assertEquals(3, attempts)
+        assertEquals(true, readyInsideListener)
+        assertEquals(emptyList<Map<String, Any?>>(), snapshotInsideListener)
         assertEquals(emptyList<Map<String, Any?>>(), NotificationMirrorService.getCapturedOrNull())
         NotificationMirrorService.setSnapshotReadyForTests(false)
 

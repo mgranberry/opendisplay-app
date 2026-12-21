@@ -605,11 +605,17 @@ pub async fn run_thread_server<
             &mut udp_tx_meta,
             &mut udp_tx,
         );
+        let mut udp_bound = false;
         if cfg.enable_udp {
-            if let Err(err) = udp_sock.bind(OPENDISPLAY_TCP_PORT) {
-                crate::usb_println!("thread: udp bind failed: {:?}", err);
-                if cfg.ready_flag.is_some() {
-                    od_nrf::power::reboot();
+            match udp_sock.bind(OPENDISPLAY_TCP_PORT) {
+                Ok(()) => {
+                    udp_bound = true;
+                }
+                Err(err) => {
+                    crate::usb_println!("thread: udp bind failed: {:?}", err);
+                    if cfg.ready_flag.is_some() {
+                        od_nrf::power::reboot();
+                    }
                 }
             }
         }
@@ -652,7 +658,7 @@ pub async fn run_thread_server<
                     }
 
                     let udp_recv_fut = async {
-                        if cfg.enable_udp {
+                        if udp_bound {
                             udp_sock.recv_from(&mut rx_buf).await
                         } else {
                             core::future::pending().await

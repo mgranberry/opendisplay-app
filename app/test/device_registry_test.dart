@@ -862,7 +862,67 @@ void main() {
       expect(reg.revision, 0);
       expect(reg.status, DeviceStoreStatus.absent);
     });
+
+    test('S1: load() and reload() share epoch-fenced single-flight tracking and CAS conflict bumps epoch', () async {
+      // 1. Concurrent reload() after load() shares the same in-flight load when
+      //    no mutation occurred; finishing load() clears the slot safely.
+      final sharedStore = _DelayedFirstLoadDeviceStore();
+      final reg1 = DeviceRegistry(store: sharedStore);
+      final initialLoad = reg1.load();
+      final concurrentReload = reg1.reload();
+      expect(sharedStore.loadCalls, 1);
+      sharedStore.firstLoadGate.complete();
+      await Future.wait([initialLoad, concurrentReload]);
+      expect(reg1.isLoaded, isTrue);
+
+      // 2. A stale reload() cannot overwrite a newer snapshot adopted on CAS conflict.
+      final seedStore = _ControllableDeviceStore();
+      final writer = DeviceRegistry(store: seedStore);
+      await writer.load();
+      await writer.execute(const ClaimTargetCommand(deviceKey: 'ble:CONFLICT'));
+      final seed = seedStore.rawJson!;
+      await writer.execute(const ForgetTargetCommand(deviceKey: 'ble:CONFLICT'));
+      final rev2Json = seedStore.rawJson!;
+
+      final conflictStore = _DelayedReloadDeviceStore(initialJson: seed);
+      final reg2 = DeviceRegistry(store: conflictStore);
+      await reg2.load();
+      expect(reg2.revision, 1);
+
+      // Start an in-flight reload that will return the stale rev-1 snapshot.
+      final staleReload = reg2.reload();
+      await conflictStore.secondLoadEntered.future;
+
+      // Another engine commits rev 2 (forgetting t-1) behind our back.
+      conflictStore.setRawForTest(rev2Json);
+
+      // Local mutation hits CAS conflict, adopts rev 2 (forgotten), and is rejected.
+      final res = await reg2.execute(
+        const RenameTargetCommand(deviceKey: 'ble:CONFLICT', label: 'Stale'),
+      );
+      expect(res.committed, isFalse);
+      expect(reg2.revision, 2);
+
+      // Stale rev-1 reload arrives afterwards and must be discarded.
+      conflictStore.secondLoadGate.complete();
+      await staleReload;
+      expect(reg2.revision, 2);
+      expect(reg2.isRemembered('ble:CONFLICT'), isFalse);
+    });
   });
+}
+
+class _DelayedFirstLoadDeviceStore extends _ControllableDeviceStore {
+  final Completer<void> firstLoadGate = Completer<void>();
+
+  @override
+  Future<DeviceStoreLoadResult> load() async {
+    final saved = await super.load();
+    if (loadCalls == 1) {
+      await firstLoadGate.future;
+    }
+    return saved;
+  }
 }
 
 class _DelayedReloadDeviceStore extends _ControllableDeviceStore {
