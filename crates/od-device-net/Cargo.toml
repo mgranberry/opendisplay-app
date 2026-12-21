@@ -13,6 +13,7 @@ od-proto = { path = "../od-proto" }
 
 [dev-dependencies]
 futures = "0.3"
+od-crypto-rust = { path = "../od-crypto-rust" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -1419,6 +1419,7 @@ version = "0.1.0"
 dependencies = [
  "embedded-io-async",
  "futures",
+ "od-crypto-rust",
  "od-device",
  "od-ota",
  "od-proto",

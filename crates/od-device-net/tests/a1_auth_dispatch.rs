@@ -281,3 +281,129 @@ fn tcp_auth_missing_rng_fails_closed_with_error_status() {
         Ok(Response::AuthStatus(wire::AUTH_STATUS_ERROR as u8))
     );
 }
+
+#[test]
+fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
+    use od_crypto_rust::handshake::V1AuthClient;
+    use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
+    use od_device_net::session::dispatch_frame;
+
+    let key = [0x5Cu8; 16];
+    let mut blob = [0u8; 256];
+    let config = locked_config_blob(&key, 60, &mut blob);
+    let display = test_display();
+
+    let mut device = SharedDevice::<64>::new(display).unwrap();
+    let gen = device.connect().unwrap();
+    let mut sink = NoopDisplaySink;
+    let mut control = LockedControl {
+        display,
+        config,
+        rng_seed: 0x20,
+    };
+    let mut ota_sink = NoopOtaSink;
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = od_device::ota::OtaReceiver::default();
+    let mut auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut tracker =
+        od_device_net::session::NetTransferTracker::new(od_device::control::TransferTransport::Tcp);
+    let mut chunk_buf = [0u8; 64];
+    let mut scratch = [0u8; 256];
+
+    let mut send = |frame: &[u8], now_ms: u64| -> Vec<u8> {
+        let mut out = Vec::new();
+        futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
+            gen,
+            frame,
+            now_ms,
+            &mut device,
+            &mut sink,
+            &mut control,
+            &mut ota_sink,
+            &mut cfg_writer,
+            &mut ota_rx,
+            &mut auth,
+            &mut cadence,
+            &mut tracker,
+            &mut chunk_buf,
+            &mut scratch,
+            || now_ms,
+            async |r| {
+                out.extend_from_slice(r);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        out
+    };
+
+    let pipe_start = [0x00, wire::CMD_PIPE_WRITE_START as u8, 0, 0];
+
+    // 1. Before auth: mutation rejected with 0xFE AuthRequired.
+    assert_eq!(
+        send(&pipe_start, 1_000),
+        vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_PIPE_WRITE_START as u8
+        ]
+    );
+
+    // 2. Step 1 challenge + wrong-key Step 2 rejected; mutation still denied.
+    let chal = send(&[0x00, wire::CMD_AUTHENTICATE as u8], 1_100);
+    assert_eq!(chal.len(), 23);
+    let mut bad_cli = V1AuthClient::new([0xFFu8; 16]);
+    let mut bad_req2 = [0u8; 40];
+    let bad_len = bad_cli
+        .handle_challenge_with_nonce::<()>([0x01u8; 16], &chal, &mut bad_req2)
+        .unwrap();
+    let bad_reply = send(&bad_req2[..bad_len], 1_200);
+    assert_eq!(
+        ResponseDecoder::decode(
+            CommandOpcode(wire::CMD_AUTHENTICATE as u16),
+            SessionPhase::AuthProof,
+            &bad_reply,
+        ),
+        Ok(Response::AuthStatus(wire::AUTH_STATUS_FAILED as u8))
+    );
+    assert_eq!(
+        send(&pipe_start, 1_201),
+        vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_PIPE_WRITE_START as u8
+        ]
+    );
+
+    // 3. Valid Step 1 -> Step 2 completes mutual auth (19-byte AuthProof).
+    let chal2 = send(&[0x00, wire::CMD_AUTHENTICATE as u8], 2_000);
+    let mut cli = V1AuthClient::new(key);
+    let mut req2 = [0u8; 40];
+    let req2_len = cli
+        .handle_challenge_with_nonce::<()>([0x88u8; 16], &chal2, &mut req2)
+        .unwrap();
+    let proof_reply = send(&req2[..req2_len], 2_100);
+    assert_eq!(proof_reply.len(), 19);
+    cli.verify_proof::<()>(&proof_reply)
+        .expect("server mutual-auth proof must verify");
+
+    // 4. Post-auth: mutation passes the auth gate (does NOT return 0xFE AuthRequired).
+    let post_auth = send(&pipe_start, 2_200);
+    assert_ne!(post_auth.first(), Some(&(wire::RESP_AUTH_REQUIRED as u8)));
+
+    // 5. After 60s timeout: mutation is denied again with 0xFE AuthRequired.
+    assert_eq!(
+        send(&pipe_start, 2_100 + 60_000),
+        vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_PIPE_WRITE_START as u8
+        ]
+    );
+
+    // 6. Reconnect (fresh session state) starts unauthenticated (OD-102).
+    let mut fresh_auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
+    let mut gate_reply = [0u8; 2];
+    assert!(fresh_auth
+        .check_frame_plaintext(&pipe_start, 2_200, &mut gate_reply)
+        .is_some());
+    assert_eq!(gate_reply[0], wire::RESP_AUTH_REQUIRED as u8);
+}
