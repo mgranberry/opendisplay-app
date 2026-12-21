@@ -257,6 +257,7 @@ class MirrorBackgroundService : Service() {
 
         mainHandler.removeCallbacks(delayedRunRunnable)
         scheduledDelayedAtMs = 0L
+        MirrorJobScheduler.cancelImmediate(applicationContext)
         runActive = true
         isRunning = true
         pendingRerun = false

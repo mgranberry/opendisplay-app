@@ -1191,11 +1191,24 @@ class BleBridgeController extends ChangeNotifier {
     }
   }
 
+  Future<void> _retireDevice(String deviceKey, String reason) async {
+    final link = _activeLinks[deviceKey];
+    if (link != null && !link.isDisposed) {
+      link.onDisconnected(reason: reason);
+    }
+    try {
+      await _driver.disconnect(deviceKey).timeout(_gattDisconnectTimeout);
+    } catch (_) {}
+  }
+
   Future<void> _cancelInFlightProbe() async {
     final jobId = _probingJobId;
+    final probeKey = _probingDeviceKey;
     if (jobId != null && _bound) {
       frb.cancelUpload(jobId: jobId);
-      await retireAll('probe_superseded');
+      if (probeKey != null) {
+        await _retireDevice(probeKey, 'probe_superseded');
+      }
     }
     final pending = _probeFuture;
     if (pending != null) {
@@ -1401,6 +1414,7 @@ class BleBridgeController extends ChangeNotifier {
       if (jobId != null) {
         frb.cancelUpload(jobId: jobId);
       }
+      await _retireDevice(deviceKey, 'user_cancelled');
       return;
     }
     for (final jobId in _activeJobIdByDevice.values.toList(growable: false)) {
@@ -1446,13 +1460,18 @@ class BleBridgeController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    final activeId = _activeJobId;
-    if (activeId != null && _bound) {
-      frb.cancelUpload(jobId: activeId);
-    }
-    final probeId = _probingJobId;
-    if (probeId != null && _bound) {
-      frb.cancelUpload(jobId: probeId);
+    if (_bound) {
+      for (final jobId in _activeJobIdByDevice.values.toList(growable: false)) {
+        frb.cancelUpload(jobId: jobId);
+      }
+      final activeId = _activeJobId;
+      if (activeId != null) {
+        frb.cancelUpload(jobId: activeId);
+      }
+      final probeId = _probingJobId;
+      if (probeId != null) {
+        frb.cancelUpload(jobId: probeId);
+      }
     }
     unawaited(_availSub?.cancel());
     _availSub = null;

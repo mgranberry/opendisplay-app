@@ -293,6 +293,17 @@ object MirrorJobScheduler {
         return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
     }
 
+    /**
+     * Cancels any pending one-shot `JOB_IMMEDIATE_ID` job once
+     * [MirrorBackgroundService] has already started executing the run.
+     */
+    fun cancelImmediate(context: Context) {
+        scheduledOneShotAtMs = 0L
+        val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+            ?: return
+        scheduler.cancel(JOB_IMMEDIATE_ID)
+    }
+
     fun recordStatus(context: Context, status: String, summary: String) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()

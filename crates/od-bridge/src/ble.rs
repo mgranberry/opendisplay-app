@@ -410,8 +410,8 @@ pub(crate) fn device_cache() -> &'static Mutex<DeviceCache> {
     CACHE.get_or_init(|| Mutex::new(DeviceCache::default()))
 }
 
-type TxSinkFn = Box<dyn Fn(BleTxCommand) + Send + Sync>;
-type ProgressSinkFn = Box<dyn Fn(BleProgressEvent) + Send + Sync>;
+type TxSinkFn = Arc<dyn Fn(BleTxCommand) + Send + Sync>;
+type ProgressSinkFn = Arc<dyn Fn(BleProgressEvent) + Send + Sync>;
 
 struct BleLinkInner {
     device_key: String,
@@ -614,14 +614,14 @@ impl BleLinkHandle {
 
     pub fn open_tx_stream(&self, sink: StreamSink<BleTxCommand>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.tx_sink = Some(Box::new(move |cmd| {
+        inner.tx_sink = Some(Arc::new(move |cmd| {
             let _ = sink.add(cmd);
         }));
     }
 
     pub fn open_progress_stream(&self, sink: StreamSink<BleProgressEvent>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.progress_sink = Some(Box::new(move |ev| {
+        inner.progress_sink = Some(Arc::new(move |ev| {
             let _ = sink.add(ev);
         }));
     }
@@ -629,7 +629,7 @@ impl BleLinkHandle {
     #[cfg(test)]
     fn set_test_tx_handler(&self, handler: impl Fn(BleTxCommand) + Send + Sync + 'static) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.tx_sink = Some(Box::new(handler));
+        inner.tx_sink = Some(Arc::new(handler));
     }
 
     #[cfg(test)]
@@ -638,7 +638,7 @@ impl BleLinkHandle {
         handler: impl Fn(BleProgressEvent) + Send + Sync + 'static,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.progress_sink = Some(Box::new(handler));
+        inner.progress_sink = Some(Arc::new(handler));
     }
 
     pub fn on_write_complete(&self, write_token: u64, error: Option<String>) -> bool {
@@ -1359,16 +1359,19 @@ impl AsyncTransport for BleLinkTransport {
                         }
                     };
 
-                    match write_res {
+                    let tx_to_send = match write_res {
                         Ok((tok, mode)) => {
                             inner.pending_writes.insert(tok.0, write_id);
-                            if let Some(sink) = &inner.tx_sink {
-                                sink(BleTxCommand {
-                                    write_token: tok.0,
-                                    with_response: mode == BleWriteMode::WithResponse,
-                                    data: frame,
-                                });
-                            }
+                            inner.tx_sink.as_ref().map(|sink| {
+                                (
+                                    Arc::clone(sink),
+                                    BleTxCommand {
+                                        write_token: tok.0,
+                                        with_response: mode == BleWriteMode::WithResponse,
+                                        data: frame,
+                                    },
+                                )
+                            })
                         }
                         Err(err) => {
                             inner.push_event(CoordinatorEvent::WriteFailed {
@@ -1378,7 +1381,12 @@ impl AsyncTransport for BleLinkTransport {
                                 write_id,
                                 reason: err.to_string(),
                             });
+                            None
                         }
+                    };
+                    drop(inner);
+                    if let Some((sink, cmd)) = tx_to_send {
+                        sink(cmd);
                     }
                 }
                 _ => {}
