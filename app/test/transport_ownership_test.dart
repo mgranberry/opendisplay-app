@@ -1321,6 +1321,86 @@ void main() {
     );
 
     test(
+      'B1b: late connect winning during teardown triggers follow-up disconnect and holds lease until confirmed false',
+      () async {
+        final driver = _BarrierBleDriver();
+        final staleDriver = _SilentDisconnectBleDriver(
+          delegate: driver,
+          silentDevices: const {'AA:BB:CC:DD:11:03'},
+        );
+        final controller = BleBridgeController(
+          driver: staleDriver,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath!),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: _SimulatedAndroidOwnerFencing().channelForEngine(
+            103,
+          ),
+          disconnectTimeoutOverride: const Duration(milliseconds: 30),
+        );
+        await controller.bind();
+
+        const keyA = 'AA:BB:CC:DD:11:03';
+        const keyB = 'AA:BB:CC:DD:11:04';
+        await controller.registry.execute(
+          const ClaimTargetCommand(deviceKey: keyA),
+        );
+        await controller.registry.execute(
+          const ClaimTargetCommand(deviceKey: keyB),
+        );
+
+        // Hold connect open so cancel fires BEFORE connect completes, and emit
+        // a stale false followed by a late true after the first disconnect returns.
+        final connectEntered = Completer<void>();
+        final connectGate = Completer<void>();
+        driver.connectEntered[keyA] = connectEntered;
+        driver.connectGate[keyA] = connectGate;
+
+        final uploadFuture = controller.sendTestPattern(
+          deviceKeyOverride: keyA,
+        );
+        await connectEntered.future;
+        final cancelFuture = controller.cancelUpload(deviceKey: keyA);
+        await Future<void>.delayed(Duration.zero);
+
+        // Stale false arrives while connect is still in flight.
+        driver.emitConnection(keyA, false);
+        await Future<void>.delayed(Duration.zero);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyA), isTrue);
+
+        // Late connect now succeeds and emits true AFTER initial disconnect call!
+        connectGate.complete();
+        await cancelFuture;
+        await uploadFuture;
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyA), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        // Follow-up disconnect must have been issued for the late connection.
+        expect(driver.disconnectsByDevice[keyA], greaterThanOrEqualTo(2));
+
+        // Unrelated target keyB still progresses cleanly.
+        final writeErrB = Completer<void>()
+          ..completeError(StateError('fail_b'));
+        writeErrB.future.ignore();
+        driver.writeGate[keyB] = writeErrB;
+        final repB = await controller.sendTestPattern(deviceKeyOverride: keyB);
+        expect(repB?.outcome, 'error');
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyB), isFalse);
+
+        // Explicit disconnect (twice) releases lease cleanly and idempotently.
+        driver.emitConnection(keyA, false);
+        driver.emitConnection(keyA, false);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(frb.transportIsTargetLeased(canonicalTargetId: keyA), isFalse);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        await controller.close();
+        controller.dispose();
+        await driver.dispose();
+      },
+    );
+
+    test(
       'B2: delayed owner registration shares one bind future and rejects admission on false',
       () async {
         final driver = _BarrierBleDriver();

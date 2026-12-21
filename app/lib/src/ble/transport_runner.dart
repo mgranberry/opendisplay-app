@@ -205,6 +205,10 @@ class TransportAttempt {
   bool subscribed = false;
   bool connectionObserved = false;
   bool isConnected = false;
+  bool connectTerminal = true;
+  bool connectSucceeded = false;
+  int connectSeq = 0;
+  Future<void>? connectFuture;
   Completer<void>? disconnectConfirmed;
 
   BigInt? jobId;
@@ -1140,7 +1144,15 @@ class TransportRunner {
       if (attempt.connectionGeneration != expectedGen) {
         return;
       }
-      if (!connected) {
+      if (connected) {
+        attempt.connectionObserved = true;
+        attempt.isConnected = true;
+        attempt.connectSeq += 1;
+        final waiter = attempt.disconnectConfirmed;
+        if (waiter == null || waiter.isCompleted) {
+          attempt.disconnectConfirmed = Completer<void>();
+        }
+      } else {
         attempt.isConnected = false;
         final waiter = attempt.disconnectConfirmed;
         if (waiter != null && !waiter.isCompleted) {
@@ -1152,8 +1164,6 @@ class TransportRunner {
       }
       if (connected) {
         established = true;
-        attempt.connectionObserved = true;
-        attempt.isConnected = true;
       } else if (established) {
         final link = attempt.link;
         if (link != null && !link.isDisposed) {
@@ -1165,7 +1175,20 @@ class TransportRunner {
     });
 
     attempt.connectAttempted = true;
-    await _driver.connect(bleAddress).timeout(_gattConnectTimeout);
+    attempt.connectTerminal = false;
+    attempt.connectSucceeded = false;
+    final connectFuture = _driver.connect(bleAddress);
+    attempt.connectFuture = connectFuture;
+    connectFuture.then(
+      (_) {
+        attempt.connectTerminal = true;
+        attempt.connectSucceeded = true;
+      },
+      onError: (_) {
+        attempt.connectTerminal = true;
+      },
+    );
+    await connectFuture.timeout(_gattConnectTimeout);
     established = true;
     checkAliveOrDisconnected();
 
@@ -1391,85 +1414,91 @@ class TransportRunner {
     final bleAddress = attempt.bleAddress;
 
     // 4) Disconnect ONLY if this attempt actually initiated a connection.
-    // Keep connSub alive through disconnect so we can confirm physical teardown
-    // rather than trusting a normally resolving plugin call (`B1`).
+    // Keep connSub alive through disconnect and retain the underlying connect
+    // future so a late connect winning during teardown cannot release a live
+    // lease (`B1`).
     // Skip redundant GATT CCCD unsubscribe() before disconnect (`OD-154`) so
     // the tag's radio drops straight to sleep without an extra GATT round-trip.
     var deferredRelease = false;
     if (attempt.connectAttempted && bleAddress != null) {
-      final wasConnected = attempt.isConnected;
-      final disconnectWaiter = wasConnected
-          ? (attempt.disconnectConfirmed ??= Completer<void>())
-          : null;
+      var lastDisconnectSeq = attempt.connectSeq;
       final disconnectFuture = _driver.disconnect(bleAddress);
-      var callSettled = false;
+      var disconnectSettled = false;
       try {
         await disconnectFuture.timeout(_gattDisconnectTimeout);
-        callSettled = true;
+        disconnectSettled = true;
       } on TimeoutException {
-        callSettled = false;
+        disconnectSettled = false;
         debugPrint(
           'BLE disconnect timed out ($bleAddress, reason=${attempt.retirementReason}); '
           'holding lease until disconnect is confirmed',
         );
       } catch (_) {
-        callSettled = true;
+        disconnectSettled = true;
       }
 
-      if (disconnectWaiter != null && !disconnectWaiter.isCompleted && attempt.isConnected) {
-        // Disconnect call returned (or timed out) while platform still reports
-        // connected (`B1`): hold the Rust lease and keep the target recovering
-        // until an explicit disconnected event confirms teardown.
+      // Allow any disconnect event emitted by the just-settled disconnect()
+      // call on an async broadcast stream to be delivered before checking
+      // whether a late connect still requires a follow-up disconnect (`B1`).
+      if (disconnectSettled) {
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      // If a late connect won while the initial disconnect was in flight,
+      // issue one bounded follow-up disconnect inline before deciding whether
+      // deferred recovery is still required (`B1`).
+      if (disconnectSettled &&
+          attempt.connectTerminal &&
+          attempt.isConnected &&
+          attempt.connectSeq > lastDisconnectSeq) {
+        lastDisconnectSeq = attempt.connectSeq;
+        final followUp = _driver.disconnect(bleAddress);
+        try {
+          await followUp.timeout(_gattDisconnectTimeout);
+          disconnectSettled = true;
+          await Future<void>.delayed(Duration.zero);
+        } on TimeoutException {
+          disconnectSettled = false;
+        } catch (_) {
+          disconnectSettled = true;
+        }
+      }
+
+      final pendingConnect = attempt.connectFuture;
+      final needsDeferred =
+          !attempt.connectTerminal || !disconnectSettled || attempt.isConnected;
+      if (needsDeferred) {
         deferredRelease = true;
-        final waitForDisconnect = disconnectWaiter.future;
-        final waitForCall = callSettled
-            ? Future<void>.value()
-            : disconnectFuture.catchError((_) {});
-        final recoveryToken = Future.wait<void>([
-          waitForCall,
-          waitForDisconnect,
-        ]);
-        if (callSettled) {
+        if (disconnectSettled && attempt.isConnected) {
           debugPrint(
             'BLE disconnect returned while still connected ($bleAddress, '
             'reason=${attempt.retirementReason}); holding lease until disconnect event',
           );
         }
-        final recoveryFuture = recoveryToken.whenComplete(() async {
-          try {
-            await attempt.connSub?.cancel();
-          } catch (_) {}
-          attempt.connSub = null;
-          if (identical(
-            _recoveringTargets[attempt.canonicalTargetId],
-            recoveryToken,
-          )) {
-            _recoveringTargets.remove(attempt.canonicalTargetId);
-          }
-          _finalizeLeaseAndJobRelease(attempt);
-          _onStateChanged();
-        });
+        final recoveryToken = _completeBleTeardown(
+          attempt: attempt,
+          bleAddress: bleAddress,
+          pendingConnect: pendingConnect,
+          initialDisconnect: disconnectSettled ? null : disconnectFuture,
+          initialDisconnectSeq: lastDisconnectSeq,
+        );
         _recoveringTargets[attempt.canonicalTargetId] = recoveryToken;
-        unawaited(recoveryFuture);
-      } else if (!callSettled) {
-        deferredRelease = true;
-        final recoveryToken = disconnectFuture.catchError((_) {});
-        final recoveryFuture = recoveryToken.whenComplete(() async {
-          try {
-            await attempt.connSub?.cancel();
-          } catch (_) {}
-          attempt.connSub = null;
-          if (identical(
-            _recoveringTargets[attempt.canonicalTargetId],
-            recoveryToken,
-          )) {
-            _recoveringTargets.remove(attempt.canonicalTargetId);
-          }
-          _finalizeLeaseAndJobRelease(attempt);
-          _onStateChanged();
-        });
-        _recoveringTargets[attempt.canonicalTargetId] = recoveryToken;
-        unawaited(recoveryFuture);
+        unawaited(
+          recoveryToken.whenComplete(() async {
+            try {
+              await attempt.connSub?.cancel();
+            } catch (_) {}
+            attempt.connSub = null;
+            if (identical(
+              _recoveringTargets[attempt.canonicalTargetId],
+              recoveryToken,
+            )) {
+              _recoveringTargets.remove(attempt.canonicalTargetId);
+            }
+            _finalizeLeaseAndJobRelease(attempt);
+            _onStateChanged();
+          }),
+        );
       }
     }
 
@@ -1479,6 +1508,45 @@ class TransportRunner {
       } catch (_) {}
       attempt.connSub = null;
       _finalizeLeaseAndJobRelease(attempt);
+    }
+  }
+
+  Future<void> _completeBleTeardown({
+    required TransportAttempt attempt,
+    required String bleAddress,
+    required Future<void>? pendingConnect,
+    required Future<void>? initialDisconnect,
+    required int initialDisconnectSeq,
+  }) async {
+    var lastDisconnectSeq = initialDisconnectSeq;
+    if (pendingConnect != null && !attempt.connectTerminal) {
+      try {
+        await pendingConnect;
+      } catch (_) {}
+      attempt.connectTerminal = true;
+      await Future<void>.delayed(Duration.zero);
+    }
+    if (initialDisconnect != null) {
+      try {
+        await initialDisconnect;
+      } catch (_) {}
+    }
+    // Loop until connect is terminal AND no observed connection remains open.
+    while (attempt.isConnected) {
+      if (attempt.connectSeq > lastDisconnectSeq) {
+        lastDisconnectSeq = attempt.connectSeq;
+        final retryDisconnect = _driver.disconnect(bleAddress);
+        try {
+          await retryDisconnect;
+        } catch (_) {}
+      }
+      if (!attempt.isConnected) {
+        break;
+      }
+      final waiter = attempt.disconnectConfirmed ??= Completer<void>();
+      if (!waiter.isCompleted) {
+        await waiter.future;
+      }
     }
   }
 

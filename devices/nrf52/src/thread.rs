@@ -236,6 +236,12 @@ pub async fn run_thread_server<
         loaded_len
     );
 
+    // Snapshot the restored baseline *before* handing mutable settings to
+    // OpenThread so any key added or removed before the first persistence poll
+    // is never mistaken for already-persisted data (`T9`).
+    let mut initial_saved = [0u8; RAM_SETTINGS_LEN];
+    let initial_saved_len = serialize_persisted_entries(&ram_settings, &mut initial_saved);
+
     let shared_settings = SharedRamSettings::<NoopRawMutex, _>::new(ram_settings);
     let mut settings_ref = &shared_settings;
     let mut ot_resources = OtResources::new();
@@ -382,9 +388,8 @@ pub async fn run_thread_server<
         use od_device_net::thread_config::OtSettingsSaveResult;
         const SETTINGS_RETRY_SECS: u64 = 5;
         let mut snap = [0u8; RAM_SETTINGS_LEN];
-        let mut last_saved = [0u8; RAM_SETTINGS_LEN];
-        let mut last_saved_len: Option<usize> =
-            Some(shared_settings.with(|s| serialize_persisted_entries(s, &mut last_saved)));
+        let mut last_saved = initial_saved;
+        let mut last_saved_len: Option<usize> = Some(initial_saved_len);
         let mut warned_unsupported = false;
         let mut retry_pending = false;
         loop {
@@ -580,7 +585,14 @@ pub async fn run_thread_server<
         });
 
         const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(2);
-        stack.wait_config_up().await;
+        const THREAD_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+        if embassy_time::with_timeout(THREAD_STARTUP_TIMEOUT, stack.wait_config_up())
+            .await
+            .is_err()
+        {
+            crate::usb_println!("thread: IPv6 startup timed out; rebooting for rollback");
+            od_nrf::power::reboot();
+        }
         let mut udp_sock = UdpSocket::new(
             stack,
             &mut udp_rx_meta,
@@ -588,24 +600,13 @@ pub async fn run_thread_server<
             &mut udp_tx_meta,
             &mut udp_tx,
         );
-        let udp_bind_ok = if cfg.enable_udp {
-            match udp_sock.bind(OPENDISPLAY_TCP_PORT) {
-                Ok(()) => true,
-                Err(err) => {
-                    crate::usb_println!("thread: udp bind failed: {:?}", err);
-                    false
-                }
+        if cfg.enable_udp {
+            if let Err(err) = udp_sock.bind(OPENDISPLAY_TCP_PORT) {
+                crate::usb_println!("thread: udp bind failed: {:?}; rebooting", err);
+                od_nrf::power::reboot();
             }
-        } else {
-            true
-        };
-        if udp_bind_ok && stack.config_v6().is_some() {
-            if let Some(flag) = cfg.ready_flag {
-                flag.store(true, core::sync::atomic::Ordering::Release);
-            }
-        } else if !udp_bind_ok {
-            crate::usb_println!("thread: local service setup failed; withholding trial confirmation");
         }
+        let mut ready_published = false;
 
         let mut udp_owner: PeerOwnership<IpEndpoint> = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
         let mut udp_gen: Option<u32> = None;
@@ -617,27 +618,57 @@ pub async fn run_thread_server<
             let mut tcp_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
             tcp_sock.set_timeout(Some(Duration::from_secs(30)));
 
-            let udp_recv_fut = async {
-                if cfg.enable_udp {
-                    udp_sock.recv_from(&mut rx_buf).await
+            // Poll TCP accept once before publishing trial readiness so immediate
+            // embassy-net listen errors (`InvalidState` / `InvalidPort`) fail closed
+            // instead of confirming a broken TCP-only listener (`T7`).
+            let event = {
+                let mut accept_fut = core::pin::pin!(tcp_sock.accept(OPENDISPLAY_TCP_PORT));
+                let immediate_accept = poll_fn(|cx| {
+                    match core::future::Future::poll(accept_fut.as_mut(), cx) {
+                        core::task::Poll::Ready(res) => core::task::Poll::Ready(Some(res)),
+                        core::task::Poll::Pending => core::task::Poll::Ready(None),
+                    }
+                })
+                .await;
+                if let Some(Err(err)) = immediate_accept {
+                    if !ready_published {
+                        crate::usb_println!("thread: tcp listen failed: {:?}; rebooting", err);
+                        od_nrf::power::reboot();
+                    }
+                    Either3::First(Err(err))
                 } else {
-                    core::future::pending().await
-                }
-            };
-            let udp_timeout_fut = async {
-                match udp_deadline {
-                    Some(deadline) => Timer::at(deadline).await,
-                    None => core::future::pending().await,
+                    if !ready_published && stack.config_v6().is_some() {
+                        ready_published = true;
+                        if let Some(flag) = cfg.ready_flag {
+                            flag.store(true, core::sync::atomic::Ordering::Release);
+                        }
+                    }
+
+                    let udp_recv_fut = async {
+                        if cfg.enable_udp {
+                            udp_sock.recv_from(&mut rx_buf).await
+                        } else {
+                            core::future::pending().await
+                        }
+                    };
+                    let udp_timeout_fut = async {
+                        match udp_deadline {
+                            Some(deadline) => Timer::at(deadline).await,
+                            None => core::future::pending().await,
+                        }
+                    };
+                    let accept_res_fut = async {
+                        match immediate_accept {
+                            Some(res) => res,
+                            None => accept_fut.as_mut().await,
+                        }
+                    };
+
+                    select3(accept_res_fut, udp_recv_fut, udp_timeout_fut).await
                 }
             };
 
-            match select3(
-                tcp_sock.accept(OPENDISPLAY_TCP_PORT),
-                udp_recv_fut,
-                udp_timeout_fut,
-            )
-            .await
-            {
+            match event {
                 Either3::First(Ok(())) => {
                     let now = Instant::now().as_millis();
                     if udp_owner.poll_expire(now) {
