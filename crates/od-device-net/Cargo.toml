@@ -8,6 +8,7 @@ description = "Allocation-free no_std IP (Thread TCPlp/UDPv6 + Wi-Fi TCP) transp
 [dependencies]
 embedded-io-async = "0.7"
 od-device = { path = "../od-device" }
+od-ota = { path = "../od-ota" }
 od-proto = { path = "../od-proto" }
 
 [dev-dependencies]

@@ -181,6 +181,7 @@ fn tcp_session_handles_framed_read_ident_and_relaxes_cadence_on_eof() {
     let mut device = SharedDevice::<64>::new(display).unwrap();
     let mut sink = NoopDisplaySink;
     let mut control = TestControl { display };
+    let mut ota_sink = od_device::ota::NoopOtaSink;
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut rx_buf = [0u8; 256];
     let mut chunk_buf = [0u8; 64];
@@ -192,6 +193,7 @@ fn tcp_session_handles_framed_read_ident_and_relaxes_cadence_on_eof() {
         &mut device,
         &mut sink,
         &mut control,
+        &mut ota_sink,
         &mut cadence,
         &mut rx_buf,
         &mut chunk_buf,

@@ -7,6 +7,7 @@ use od_device::control::{
     config_read_chunk_count, encode_config_chunk, encode_fw_version_reply, encode_ident_reply,
     ControlCommitError, DeviceControl, MAX_CONFIG_CHUNK_FRAME_LEN, MAX_PROBE_REPLY_LEN,
 };
+use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
 use od_device::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use od_device::{DeviceError, DisplaySink, SharedDevice};
 use od_proto::generated::wire_constants as wire;
@@ -104,11 +105,12 @@ pub enum TcpSessionError<IoErr, SinkErr> {
 /// Always disconnects `generation` from `device` and aborts `sink` if an active
 /// upload was interrupted.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_tcp_connection<const CAPACITY: usize, S, D, C, ClockFn>(
+pub async fn serve_tcp_connection<const CAPACITY: usize, S, D, C, O, ClockFn>(
     stream: &mut S,
     device: &mut SharedDevice<CAPACITY>,
     sink: &mut D,
     control: &mut C,
+    ota_sink: &mut O,
     cadence: &mut RadioCadence,
     rx_buf: &mut [u8],
     chunk_buf: &mut [u8],
@@ -119,10 +121,12 @@ where
     S: Read + Write,
     D: DisplaySink,
     C: DeviceControl,
+    O: OtaSink,
     ClockFn: FnMut() -> u64,
 {
     let generation = device.connect().map_err(TcpSessionError::Device)?;
     let mut config_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = OtaReceiver::default();
     let mut pending_reboot = false;
 
     let outcome: Result<(), TcpSessionError<S::Error, D::Error>> = async {
@@ -137,9 +141,55 @@ where
             let t_rx = now_ms();
             let frame = &rx_buf[..len];
 
-            // Handle transport-neutral control opcodes (0x00 prefix) identically to BLE.
+            // Handle transport-neutral control & OTA opcodes (0x00 prefix) identically to BLE.
             if frame.len() >= 2 && frame[0] == 0x00 {
                 let cmd_lo = u32::from(frame[1]);
+                if matches!(
+                    u16::from(frame[1]),
+                    od_ota::wire::CMD_OTA_START
+                        | od_ota::wire::CMD_OTA_DATA
+                        | od_ota::wire::CMD_OTA_FINISH
+                        | od_ota::wire::CMD_OTA_ABORT
+                ) {
+                    let mut ota_reply = [0u8; 16];
+                    let action = match device.inflater_mut() {
+                        Some(inflater) => {
+                            ota_rx
+                                .handle_frame(
+                                    frame,
+                                    ota_sink,
+                                    inflater,
+                                    config_scratch,
+                                    control.allow_write(),
+                                    &mut ota_reply,
+                                )
+                                .await
+                        }
+                        None => {
+                            ota_reply[0] = wire::RESP_NACK as u8;
+                            ota_reply[1] = frame[1];
+                            ota_reply[2] = od_ota::wire::OtaErrorCode::BadState as u8;
+                            OtaAction::Reply(3)
+                        }
+                    };
+                    cadence.on_activity(t_rx, ota_rx.is_active());
+                    match action {
+                        OtaAction::None => {}
+                        OtaAction::Reply(n) => {
+                            write_frame(stream, &ota_reply[..n])
+                                .await
+                                .map_err(TcpSessionError::Frame)?;
+                        }
+                        OtaAction::RebootAfterReply(n) => {
+                            write_frame(stream, &ota_reply[..n])
+                                .await
+                                .map_err(TcpSessionError::Frame)?;
+                            pending_reboot = true;
+                            return Ok(());
+                        }
+                    }
+                    continue;
+                }
                 if frame.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
                     let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
                     let send = match encode_ident_reply(&control.ident(), &mut reply_buf) {
@@ -183,7 +233,7 @@ where
                 }
                 if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
                     let mut nack_buf = [wire::RESP_NACK as u8, frame[1], 0];
-                    let send: &[u8] = if device.is_upload_active() {
+                    let send: &[u8] = if device.is_upload_active() || ota_rx.is_active() {
                         nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
                         &nack_buf
                     } else {
@@ -250,6 +300,14 @@ where
                 }
             }
 
+            if ota_rx.is_active() {
+                let nack = [wire::RESP_NACK as u8, frame.get(1).copied().unwrap_or(0)];
+                write_frame(stream, &nack)
+                    .await
+                    .map_err(TcpSessionError::Frame)?;
+                continue;
+            }
+
             let reply = device
                 .on_request_with_async_sink(generation, frame, chunk_buf, async |offset, chunk| {
                     sink.write_chunk(offset as usize, chunk).await
@@ -293,6 +351,7 @@ where
     }
     .await;
 
+    ota_rx.abort_if_active(ota_sink).await;
     if device.disconnect(generation) {
         sink.abort().await;
     }

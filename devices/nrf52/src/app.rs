@@ -621,6 +621,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                         board: app_cfg.board,
                     },
                 };
+                let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
                 crate::thread::run_thread_server(
                     radio,
                     seed,
@@ -635,6 +636,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     &mut *device.borrow_mut(),
                     &mut sink,
                     &mut control,
+                    &mut ota_sink,
                 )
                 .await;
             }
@@ -737,6 +739,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             board: Some("en04"),
         },
     };
+    let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
     crate::thread::run_thread_server(
         thread_radio.0,
         thread_radio.1,
@@ -751,6 +754,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         &mut *device.borrow_mut(),
         &mut sink,
         &mut control,
+        &mut ota_sink,
     )
     .await;
 }

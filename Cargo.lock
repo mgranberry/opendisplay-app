@@ -1375,6 +1375,7 @@ dependencies = [
  "embedded-io-async",
  "futures",
  "od-device",
+ "od-ota",
  "od-proto",
 ]
 

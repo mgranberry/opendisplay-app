@@ -9,6 +9,7 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::{Config as NetConfig, ConfigV6, Ipv6Cidr, StackResources, StaticConfigV6};
 use embassy_time::{Duration, Instant, Timer};
 use od_device::control::DeviceControl;
+use od_device::ota::OtaSink;
 use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
 use od_device_net::session::serve_tcp_connection;
@@ -102,13 +103,19 @@ pub struct ThreadServerConfig<'a> {
 
 /// Runs OpenThread (SED) + SRP registration (`_opendisplay._tcp`) + `embassy-net`
 /// IPv6 TCP server feeding [`od_device_net::session::serve_tcp_connection`].
-pub async fn run_thread_server<const CAPACITY: usize, D: DisplaySink, C: DeviceControl>(
+pub async fn run_thread_server<
+    const CAPACITY: usize,
+    D: DisplaySink,
+    C: DeviceControl,
+    O: OtaSink,
+>(
     radio: nrf_802154::Radio<'static>,
     rng_seed: [u8; 32],
     cfg: ThreadServerConfig<'_>,
     device: &mut SharedDevice<CAPACITY>,
     sink: &mut D,
     control: &mut C,
+    ota_sink: &mut O,
 ) -> ! {
     let mut ot_radio = NrfRadio::new(radio);
     let radio_caps = match ot_radio.init().await {
@@ -282,6 +289,7 @@ pub async fn run_thread_server<const CAPACITY: usize, D: DisplaySink, C: DeviceC
                 device,
                 sink,
                 control,
+                ota_sink,
                 &mut cadence,
                 &mut rx_buf,
                 &mut chunk_buf,
