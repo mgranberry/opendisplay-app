@@ -383,7 +383,7 @@ pub struct MirrorClaim {
 /// Compact wake projection written at the top of the single versioned commit
 /// document so Kotlin `NotificationMirrorService` and `MirrorJobScheduler` can
 /// stream just this header without parsing or duplicating rule math.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeupPlan {
     pub schema_version: u32,
@@ -404,6 +404,13 @@ pub struct WakeupPlan {
     /// policy-allowed rules (`OD-142` CDM standby-notification evaluation).
     #[serde(default)]
     pub enabled_target_keys: Vec<String>,
+    /// Normalized watch-region bounding rect per package ONLY when every
+    /// enabled, policy-allowed rule interested in that package is a direct
+    /// notification rule with an explicit `watch_region`. Omitted (fail-open)
+    /// whenever any layout rule or full-frame notification rule also watches
+    /// the package, so Kotlin's pre-filter can never suppress a needed wake.
+    #[serde(default)]
+    pub package_watch_regions: BTreeMap<String, WatchRegion>,
 }
 
 /// Authoritative mirror state persisted alongside its projected [`WakeupPlan`].
@@ -629,6 +636,8 @@ impl MirrorState {
         let mut next_global: Option<i64> = None;
         let mut pkg_elig: BTreeMap<String, i64> = BTreeMap::new();
         let mut enabled_targets: BTreeSet<String> = BTreeSet::new();
+        let mut pkg_watch: BTreeMap<String, WatchRegion> = BTreeMap::new();
+        let mut unbounded_watch_pkgs: BTreeSet<String> = BTreeSet::new();
 
         for rule in self.rules.values() {
             if !rule.enabled || rule.target_device_keys.is_empty() {
@@ -643,6 +652,26 @@ impl MirrorState {
             has_enabled_rules = true;
 
             let pkgs = self.rule_interested_packages(rule);
+            if rule.kind == MirrorRuleKind::Notification {
+                if let Some(wr) = rule.watch_region {
+                    let norm = wr.normalized();
+                    pkg_watch
+                        .entry(rule.source_id.clone())
+                        .and_modify(|cur| {
+                            cur.left = cur.left.min(norm.left);
+                            cur.top = cur.top.min(norm.top);
+                            cur.right = cur.right.max(norm.right);
+                            cur.bottom = cur.bottom.max(norm.bottom);
+                        })
+                        .or_insert(norm);
+                } else {
+                    unbounded_watch_pkgs.insert(rule.source_id.clone());
+                }
+            } else {
+                for pkg in &pkgs {
+                    unbounded_watch_pkgs.insert(pkg.clone());
+                }
+            }
             for target in &rule.target_device_keys {
                 enabled_targets.insert(target.clone());
                 if !pkgs.is_empty() {
@@ -667,6 +696,10 @@ impl MirrorState {
             }
         }
 
+        for pkg in &unbounded_watch_pkgs {
+            pkg_watch.remove(pkg);
+        }
+
         WakeupPlan {
             schema_version: MIRROR_SCHEMA_VERSION,
             state_generation: self.state_generation,
@@ -676,6 +709,7 @@ impl MirrorState {
             next_global_wake_at_ms: next_global,
             package_eligibility_at_ms: pkg_elig,
             enabled_target_keys: enabled_targets.into_iter().collect(),
+            package_watch_regions: pkg_watch,
         }
     }
 
@@ -2879,5 +2913,44 @@ mod tests {
             )
             .expect("immediate catch-up claim after onDeviceAppeared");
         assert_eq!(claim2.target_key, "ble:AA:BB:CC:DD:EE:01");
+    }
+
+    #[test]
+    fn wake_plan_projects_watch_region_union_and_omits_unbounded_packages() {
+        let mut st = MirrorState::default();
+        let mut r1 = sample_rule("notif:dex1", "com.dexcom.g7", &["t1"], 60);
+        r1.watch_region = Some(WatchRegion {
+            left: 0.1,
+            top: 0.2,
+            right: 0.5,
+            bottom: 0.6,
+        });
+        st.upsert_rule(r1).unwrap();
+
+        let mut r2 = sample_rule("notif:dex2", "com.dexcom.g7", &["t2"], 60);
+        r2.watch_region = Some(WatchRegion {
+            left: 0.3,
+            top: 0.1,
+            right: 0.8,
+            bottom: 0.5,
+        });
+        st.upsert_rule(r2).unwrap();
+
+        // Union of two watch-region rules on the same package.
+        let plan1 = st.project_wake_plan(1000);
+        let wr = plan1
+            .package_watch_regions
+            .get("com.dexcom.g7")
+            .expect("watch region projected");
+        assert!((wr.left - 0.1).abs() < 1e-9);
+        assert!((wr.top - 0.1).abs() < 1e-9);
+        assert!((wr.right - 0.8).abs() < 1e-9);
+        assert!((wr.bottom - 0.6).abs() < 1e-9);
+
+        // Adding a full-frame rule (watch_region = None) for the same package removes it (fail-open).
+        let r3 = sample_rule("notif:dex3", "com.dexcom.g7", &["t3"], 60);
+        st.upsert_rule(r3).unwrap();
+        let plan2 = st.project_wake_plan(1000);
+        assert!(!plan2.package_watch_regions.contains_key("com.dexcom.g7"));
     }
 }

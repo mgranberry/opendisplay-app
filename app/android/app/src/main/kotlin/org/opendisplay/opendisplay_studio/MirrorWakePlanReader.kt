@@ -16,6 +16,55 @@ import java.io.StringReader
  * reading before the opaque `state` payload. Never duplicates rule JSON
  * parsing, backoff, or heartbeat math in Kotlin.
  */
+data class WatchRegionRect(
+    val left: Double,
+    val top: Double,
+    val right: Double,
+    val bottom: Double,
+) {
+    fun toFloatArray(): FloatArray {
+        val l = left.toFloat().coerceIn(0f, 0.95f)
+        val t = top.toFloat().coerceIn(0f, 0.95f)
+        val r = right.toFloat().coerceIn(l + 0.05f, 1f)
+        val b = bottom.toFloat().coerceIn(t + 0.05f, 1f)
+        return floatArrayOf(l, t, r, b)
+    }
+}
+
+/**
+ * Pure, zero-allocation 64-bit MurmurHash3 word mixer over exact ARGB crop
+ * pixels and crop bounds (`OD-146` / `OD-131` native watch-region pre-filter).
+ */
+object WatchRegionHasher {
+    fun hashArgbRegion(x0: Int, y0: Int, rw: Int, rh: Int, pixels: IntArray): Long {
+        val c1 = -0x783c846eeebdac2bL // 0x87c37b91114253d5
+        val c2 = 0x4cf5ad432745937fL
+        var h1 = (x0.toLong() shl 48) xor (y0.toLong() shl 32) xor (rw.toLong() shl 16) xor rh.toLong()
+        var i = 0
+        val n = pixels.size
+        while (i + 1 < n) {
+            var k1 = (pixels[i].toLong() and 0xFFFFFFFFL) or (pixels[i + 1].toLong() shl 32)
+            k1 *= c1
+            k1 = java.lang.Long.rotateLeft(k1, 31)
+            k1 *= c2
+            h1 = h1 xor k1
+            h1 = java.lang.Long.rotateLeft(h1, 27) * 5L + 0x52dce729L
+            i += 2
+        }
+        if (i < n) {
+            var k1 = pixels[i].toLong() and 0xFFFFFFFFL
+            k1 *= c1
+            k1 = java.lang.Long.rotateLeft(k1, 31)
+            k1 *= c2
+            h1 = h1 xor k1
+        }
+        h1 = h1 xor (n.toLong() * 4L)
+        h1 = (h1 xor (h1 ushr 33)) * -0xae502812aa7333L // 0xff51afd7ed558ccd
+        h1 = (h1 xor (h1 ushr 33)) * -0x3b314601e57a13adL // 0xc4ceb9fe1a85ec53
+        return h1 xor (h1 ushr 33)
+    }
+}
+
 data class MirrorWakePlan(
     val schemaVersion: Int,
     val stateGeneration: Long,
@@ -25,6 +74,7 @@ data class MirrorWakePlan(
     val nextGlobalWakeAtMs: Long?,
     val packageEligibilityAtMs: Map<String, Long>,
     val enabledTargetKeys: List<String> = emptyList(),
+    val packageWatchRegions: Map<String, WatchRegionRect> = emptyMap(),
 )
 
 sealed class WakePlanReadResult {
@@ -162,6 +212,7 @@ object MirrorWakePlanReader {
         var nextGlobalWakeAtMs: Long? = null
         val pkgElig = LinkedHashMap<String, Long>()
         val enabledTargets = ArrayList<String>()
+        val pkgWatchRegions = LinkedHashMap<String, WatchRegionRect>()
 
         if (!scanner.peekIs('}')) {
             while (true) {
@@ -198,6 +249,19 @@ object MirrorWakePlanReader {
                         }
                         scanner.expectChar(']')
                     }
+                    "packageWatchRegions" -> {
+                        scanner.expectChar('{')
+                        if (!scanner.peekIs('}')) {
+                            while (true) {
+                                val pkg = scanner.readString()
+                                scanner.expectChar(':')
+                                pkgWatchRegions[pkg] = readWatchRegionObject(scanner)
+                                if (scanner.tryConsume(',')) continue
+                                break
+                            }
+                        }
+                        scanner.expectChar('}')
+                    }
                     else -> scanner.skipValue()
                 }
                 if (scanner.tryConsume(',')) continue
@@ -214,7 +278,33 @@ object MirrorWakePlanReader {
             nextGlobalWakeAtMs = nextGlobalWakeAtMs,
             packageEligibilityAtMs = pkgElig,
             enabledTargetKeys = enabledTargets,
+            packageWatchRegions = pkgWatchRegions,
         )
+    }
+
+    private fun readWatchRegionObject(scanner: JsonHeaderScanner): WatchRegionRect {
+        scanner.expectChar('{')
+        var left = 0.0
+        var top = 0.0
+        var right = 1.0
+        var bottom = 1.0
+        if (!scanner.peekIs('}')) {
+            while (true) {
+                val key = scanner.readString()
+                scanner.expectChar(':')
+                when (key) {
+                    "left" -> left = scanner.readDouble()
+                    "top" -> top = scanner.readDouble()
+                    "right" -> right = scanner.readDouble()
+                    "bottom" -> bottom = scanner.readDouble()
+                    else -> scanner.skipValue()
+                }
+                if (scanner.tryConsume(',')) continue
+                break
+            }
+        }
+        scanner.expectChar('}')
+        return WatchRegionRect(left = left, top = top, right = right, bottom = bottom)
     }
 
     /** Minimal strict streaming JSON scanner with 1-char lookahead. */
@@ -319,6 +409,27 @@ object MirrorWakePlanReader {
             }
             if (sb.isEmpty()) throw IllegalArgumentException("Expected integer")
             return sb.toString().toLong()
+        }
+
+        fun readDouble(): Double {
+            skipWs()
+            val sb = StringBuilder()
+            while (true) {
+                val c = peekRaw()
+                if (c in '0'.code..'9'.code ||
+                    c == '-'.code ||
+                    c == '+'.code ||
+                    c == '.'.code ||
+                    c == 'e'.code ||
+                    c == 'E'.code
+                ) {
+                    sb.append(nextRaw().toChar())
+                } else {
+                    break
+                }
+            }
+            if (sb.isEmpty()) throw IllegalArgumentException("Expected number")
+            return sb.toString().toDouble()
         }
 
         fun readNullableLong(): Long? {

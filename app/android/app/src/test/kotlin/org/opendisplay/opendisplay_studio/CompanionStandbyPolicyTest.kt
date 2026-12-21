@@ -88,7 +88,10 @@ class CompanionStandbyPolicyTest {
                 "widgetsEnabled": false,
                 "nextGlobalWakeAtMs": 5000,
                 "packageEligibilityAtMs": {"com.example.app": 0},
-                "enabledTargetKeys": ["ble:AA:BB:CC:DD:EE:01", "lan:192.168.88.50:2446"]
+                "enabledTargetKeys": ["ble:AA:BB:CC:DD:EE:01", "lan:192.168.88.50:2446"],
+                "packageWatchRegions": {
+                  "com.dexcom.g7": {"left": 0.1, "top": 0.2, "right": 0.6, "bottom": 0.8}
+                }
               },
               "state": {}
             }
@@ -100,6 +103,11 @@ class CompanionStandbyPolicyTest {
             listOf("ble:AA:BB:CC:DD:EE:01", "lan:192.168.88.50:2446"),
             plan.enabledTargetKeys,
         )
+        val wr = plan.packageWatchRegions["com.dexcom.g7"]!!
+        assertEquals(0.1, wr.left, 1e-6)
+        assertEquals(0.2, wr.top, 1e-6)
+        assertEquals(0.6, wr.right, 1e-6)
+        assertEquals(0.8, wr.bottom, 1e-6)
     }
 
     @Test
@@ -126,5 +134,21 @@ class CompanionStandbyPolicyTest {
         } finally {
             tmp.delete()
         }
+    }
+
+    @Test
+    fun murmur3RegionDigest_detectsSinglePixelAndCropBoundChanges() {
+        val base = intArrayOf(0xFFFFFFFF.toInt(), 0xFF000000.toInt(), 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        val d1 = WatchRegionHasher.hashArgbRegion(10, 20, 2, 2, base)
+        val d1Again = WatchRegionHasher.hashArgbRegion(10, 20, 2, 2, base.clone())
+        assertEquals(d1, d1Again)
+
+        val mutated = base.clone()
+        mutated[2] = 0xFF010101.toInt()
+        val d2 = WatchRegionHasher.hashArgbRegion(10, 20, 2, 2, mutated)
+        assertTrue(d1 != d2)
+
+        val shiftedCrop = WatchRegionHasher.hashArgbRegion(11, 20, 2, 2, base)
+        assertTrue(d1 != shiftedCrop)
     }
 }

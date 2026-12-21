@@ -242,7 +242,7 @@ class NotificationMirrorService : NotificationListenerService() {
             }
             return
         }
-        val (meta, assets, _) = encoded
+        val (meta, assets, watchCrc) = encoded
         val changed = pushIfChanged(meta, assets)
         if (!changed) {
             // Identical notification content (e.g. keepalive postTime bump):
@@ -253,6 +253,20 @@ class NotificationMirrorService : NotificationListenerService() {
         // inflate, do not wake background sync to send a mismatched fallback.
         if (meta["expectsRemoteView"] == true && meta["hasRemoteView"] != true) {
             return
+        }
+        // Native watch-region pre-filter: when every enabled rule for `pkg`
+        // declares a watch region (projected into `WakeupPlan.packageWatchRegions`)
+        // and the exact full-resolution crop CRC32 is unchanged since the last
+        // observed frame for the same region, skip waking the headless Flutter
+        // engine (saving ~90% of background phone wakes on 30 s countdowns like
+        // Dexcom G7; heartbeats still fire independently via `nextGlobalWakeAtMs`).
+        if (watchCrc != null) {
+            val prevCrc = watchCrcByPackage.put(pkg, watchCrc)
+            if (prevCrc != null && prevCrc == watchCrc) {
+                return
+            }
+        } else {
+            watchCrcByPackage.remove(pkg)
         }
         // Persist durable native demand off the main thread BEFORE choosing or
         // waking an engine — even while MainActivity is visible so hiding/killing
@@ -558,16 +572,7 @@ class NotificationMirrorService : NotificationListenerService() {
         val rh = y1 - y0
         val pixels = IntArray(rw * rh)
         bitmap.getPixels(pixels, 0, rw, x0, y0, rw, rh)
-        val crc = CRC32()
-        val buf = ByteArray(4)
-        for (px in pixels) {
-            buf[0] = (px ushr 24).toByte()
-            buf[1] = (px ushr 16).toByte()
-            buf[2] = (px ushr 8).toByte()
-            buf[3] = px.toByte()
-            crc.update(buf, 0, 4)
-        }
-        return crc.value
+        return WatchRegionHasher.hashArgbRegion(x0, y0, rw, rh, pixels)
     }
 
     /**

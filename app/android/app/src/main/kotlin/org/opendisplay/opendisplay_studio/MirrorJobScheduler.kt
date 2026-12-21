@@ -268,6 +268,13 @@ object MirrorJobScheduler {
      */
     fun watchRegionForPackage(context: Context, packageName: String): FloatArray? {
         if (packageName.isEmpty()) return null
+        when (val read = MirrorWakePlanReader.read(context)) {
+            is WakePlanReadResult.Valid -> {
+                return read.plan.packageWatchRegions[packageName]?.toFloatArray()
+            }
+            is WakePlanReadResult.FailedClosed -> return null
+            is WakePlanReadResult.Missing -> {}
+        }
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_MIRROR_RULES, null) ?: return null
         return try {
