@@ -35,6 +35,7 @@ use openthread::{
 use openthread_driver_nrf::NrfRadio;
 use rand_chacha::rand_core::SeedableRng as _;
 use rand_chacha::ChaCha12Rng;
+use static_cell::StaticCell;
 
 // Minimal C string shims required by OpenThread (`uri_paths.cpp`) and mbedTLS
 // (`pem.c`) on bare-metal `thumbv7em-none-eabihf` without newlib.
@@ -256,7 +257,9 @@ pub async fn run_thread_server<
     let mut settings_ref = &shared_settings;
     let mut ot_resources = OtResources::new();
     let mut srp_resources = OtSrpResources::<2, 640>::new();
-    let mut enet_state = EnetDriverState::<ENET_MTU, ENET_RX_BUFS, ENET_TX_BUFS>::new();
+    static ENET_STATE: StaticCell<EnetDriverState<ENET_MTU, ENET_RX_BUFS, ENET_TX_BUFS>> =
+        StaticCell::new();
+    let enet_state = ENET_STATE.init_with(EnetDriverState::new);
 
     let ot = match OpenThread::new_with_srp(
         eui64,
@@ -365,7 +368,7 @@ pub async fn run_thread_server<
     let initial_srp_ok = register_srp(false);
 
     let (state_runner, mut enet_runner, enet_driver) =
-        openthread::enet::new(ot.clone(), &mut enet_state);
+        openthread::enet::new(ot.clone(), enet_state);
 
     let net_seed = u64::from_le_bytes([
         rng_seed[0],
@@ -377,11 +380,12 @@ pub async fn run_thread_server<
         rng_seed[6],
         rng_seed[7],
     ]);
-    let mut net_resources = StackResources::<4>::new();
+    static NET_RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+    let net_resources = NET_RESOURCES.init_with(StackResources::<4>::new);
     let (stack, mut net_runner) = embassy_net::new(
         enet_driver,
         NetConfig::default(),
-        &mut net_resources,
+        net_resources,
         net_seed,
     );
 
@@ -577,17 +581,29 @@ pub async fn run_thread_server<
     };
 
     let server_fut = async {
-        let mut tcp_rx = [0u8; TCP_RX_BUF_LEN];
-        let mut tcp_tx = [0u8; TCP_TX_BUF_LEN];
+        #[repr(align(4))]
+        struct ThreadServerBuffers {
+            tcp_rx: [u8; TCP_RX_BUF_LEN],
+            tcp_tx: [u8; TCP_TX_BUF_LEN],
+            udp_rx: [u8; UDP_RX_BUF_LEN],
+            udp_tx: [u8; UDP_TX_BUF_LEN],
+            rx_buf: [u8; FRAME_RX_BUF_LEN],
+            chunk_buf: [u8; CHUNK_BUF_LEN],
+            config_scratch: [u8; 4096],
+        }
+        static SERVER_BUFS: StaticCell<ThreadServerBuffers> = StaticCell::new();
+        let bufs = {
+            let slot = SERVER_BUFS.uninit();
+            // SAFETY: `ThreadServerBuffers` contains only `[u8; N]` arrays,
+            // which are valid for all-zero bit patterns; zeroing in place keeps
+            // ~28 KiB off `app::run`'s async future and stack frame.
+            unsafe {
+                slot.as_mut_ptr().write_bytes(0, 1);
+                slot.assume_init_mut()
+            }
+        };
         let mut udp_rx_meta = [PacketMetadata::EMPTY; 8];
         let mut udp_tx_meta = [PacketMetadata::EMPTY; 4];
-        let mut udp_rx = [0u8; UDP_RX_BUF_LEN];
-        let mut udp_tx = [0u8; UDP_TX_BUF_LEN];
-        let mut rx_buf = [0u8; FRAME_RX_BUF_LEN];
-        let mut chunk_buf = [0u8; CHUNK_BUF_LEN];
-        #[repr(align(4))]
-        struct AlignedScratch([u8; 4096]);
-        let mut config_scratch = AlignedScratch([0u8; 4096]);
         let mut cadence = RadioCadence::new(RadioCadenceConfig {
             idle_poll_ms: u32::from(idle_ms),
             active_poll_ms: u32::from(active_ms),
@@ -611,9 +627,9 @@ pub async fn run_thread_server<
         let mut udp_sock = UdpSocket::new(
             stack,
             &mut udp_rx_meta,
-            &mut udp_rx,
+            &mut bufs.udp_rx,
             &mut udp_tx_meta,
-            &mut udp_tx,
+            &mut bufs.udp_tx,
         );
         let mut udp_bound = false;
         if cfg.enable_udp {
@@ -638,7 +654,7 @@ pub async fn run_thread_server<
         let mut udp_ota_rx = OtaReceiver::default();
 
         loop {
-            let mut tcp_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
+            let mut tcp_sock = TcpSocket::new(stack, &mut bufs.tcp_rx, &mut bufs.tcp_tx);
             tcp_sock.set_timeout(Some(Duration::from_secs(30)));
 
             // Poll TCP accept once before publishing trial readiness so immediate
@@ -669,7 +685,7 @@ pub async fn run_thread_server<
 
                     let udp_recv_fut = async {
                         if udp_bound {
-                            udp_sock.recv_from(&mut rx_buf).await
+                            udp_sock.recv_from(&mut bufs.rx_buf).await
                         } else {
                             core::future::pending().await
                         }
@@ -725,9 +741,9 @@ pub async fn run_thread_server<
                         control,
                         ota_sink,
                         &mut cadence,
-                        &mut rx_buf,
-                        &mut chunk_buf,
-                        &mut config_scratch.0,
+                        &mut bufs.rx_buf,
+                        &mut bufs.chunk_buf,
+                        &mut bufs.config_scratch,
                         || Instant::now().as_millis(),
                     )
                     .await;
@@ -759,7 +775,7 @@ pub async fn run_thread_server<
                         let _ = ot.set_poll_period(u32::from(idle_ms));
                     }
                     if udp_owner.admit(peer, now) == PeerDecision::Busy {
-                        let op = rx_buf.get(1).copied().unwrap_or(0);
+                        let op = bufs.rx_buf.get(1).copied().unwrap_or(0);
                         let _ = embassy_time::with_timeout(
                             UDP_SEND_TIMEOUT,
                             udp_sock.send_to(&[wire::RESP_NACK as u8, op], peer),
@@ -787,7 +803,7 @@ pub async fn run_thread_server<
                     let _ = ot.set_poll_period(u32::from(active_ms));
                     let step = dispatch_frame(
                         gen_id,
-                        &rx_buf[..len],
+                        &bufs.rx_buf[..len],
                         now,
                         device,
                         sink,
@@ -796,8 +812,8 @@ pub async fn run_thread_server<
                         &mut udp_cfg_writer,
                         &mut udp_ota_rx,
                         &mut cadence,
-                        &mut chunk_buf,
-                        &mut config_scratch.0,
+                        &mut bufs.chunk_buf,
+                        &mut bufs.config_scratch,
                         || Instant::now().as_millis(),
                         async |reply| {
                             embassy_time::with_timeout(
