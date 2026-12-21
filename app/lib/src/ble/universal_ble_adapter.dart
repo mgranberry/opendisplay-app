@@ -331,6 +331,10 @@ class BleBridgeController extends ChangeNotifier {
   BigInt? _activeJobId;
   String? _activeUploadDeviceKey;
   final Set<String> _uploadingDeviceKeys = {};
+  final Map<String, BigInt> _activeJobIdByDevice = {};
+  final Map<BigInt, String> _jobIdToDeviceKey = {};
+  final Map<String, frb_ble.BleProgressEvent> _progressByDevice = {};
+  final Map<String, frb_ble.BleSessionReport> _reportByDevice = {};
   final Map<String, Future<void>> _cmdQueuesByDevice = {};
   static const MethodChannel _deviceStoreChannel = MethodChannel(
     'org.opendisplay.studio/device_store',
@@ -409,6 +413,11 @@ class BleBridgeController extends ChangeNotifier {
   bool get isUploading => _uploadingDeviceKeys.isNotEmpty;
   bool isUploadingDevice(String deviceKey) =>
       _uploadingDeviceKeys.contains(deviceKey);
+  Set<String> get uploadingDeviceKeys => Set.unmodifiable(_uploadingDeviceKeys);
+  frb_ble.BleProgressEvent? progressForDevice(String deviceKey) =>
+      _progressByDevice[deviceKey];
+  frb_ble.BleSessionReport? reportForDevice(String deviceKey) =>
+      _reportByDevice[deviceKey];
   String? get activeUploadDeviceKey => _activeUploadDeviceKey;
   bool get isProbing => _probing;
   String? get probingDeviceKey => _probingDeviceKey;
@@ -485,13 +494,13 @@ class BleBridgeController extends ChangeNotifier {
       ev,
     ) {
       if (_disposed) return;
-      if (_activeJobId == null || ev.jobId != _activeJobId) return;
+      final deviceKey = _jobIdToDeviceKey[ev.jobId];
+      if (deviceKey == null) return;
+      _progressByDevice[deviceKey] = ev;
       _latestProgress = ev;
-      final deviceKey = _activeUploadDeviceKey;
       final shouldSyncConfig =
           ev.stage != 'uploading' || _tagConfigs[deviceKey] == null;
-      if (deviceKey != null &&
-          shouldSyncConfig &&
+      if (shouldSyncConfig &&
           ev.panelWidth > 0 &&
           ev.panelHeight > 0) {
         final rustCached = frb.bleGetCachedTagConfig(deviceKey: deviceKey);
@@ -1223,6 +1232,9 @@ class BleBridgeController extends ChangeNotifier {
 
       final jobId = frb.allocateJobId();
       _activeJobId = jobId;
+      _activeJobIdByDevice[tag.deviceKey] = jobId;
+      _jobIdToDeviceKey[jobId] = tag.deviceKey;
+      _progressByDevice.remove(tag.deviceKey);
 
       final cached = _tagConfigs[tag.deviceKey];
       final fallbackReport = (_lastReport != null &&
@@ -1280,6 +1292,7 @@ class BleBridgeController extends ChangeNotifier {
             );
       if (_disposed) return null;
       _lastReport = report;
+      _reportByDevice[tag.deviceKey] = report;
       if (report.outcome == 'uncertain') {
         _uncertainDeviceKeys.add(tag.deviceKey);
       } else {
@@ -1351,6 +1364,11 @@ class BleBridgeController extends ChangeNotifier {
         await _ensureDisconnected(tag.deviceKey);
       }
       _uploadingDeviceKeys.remove(tag.deviceKey);
+      final finishedJobId = _activeJobIdByDevice.remove(tag.deviceKey);
+      if (finishedJobId != null) {
+        _jobIdToDeviceKey.remove(finishedJobId);
+      }
+      _progressByDevice.remove(tag.deviceKey);
       if (_activeUploadDeviceKey == tag.deviceKey) {
         _activeUploadDeviceKey = _uploadingDeviceKeys.isEmpty
             ? null
@@ -1358,12 +1376,24 @@ class BleBridgeController extends ChangeNotifier {
       }
       if (_uploadingDeviceKeys.isEmpty) {
         _activeJobId = null;
+      } else if (_activeJobId == finishedJobId) {
+        _activeJobId = _activeJobIdByDevice.values.firstOrNull;
       }
       _safeNotify();
     }
   }
 
-  Future<void> cancelUpload() async {
+  Future<void> cancelUpload({String? deviceKey}) async {
+    if (deviceKey != null) {
+      final jobId = _activeJobIdByDevice[deviceKey];
+      if (jobId != null) {
+        frb.cancelUpload(jobId: jobId);
+      }
+      return;
+    }
+    for (final jobId in _activeJobIdByDevice.values.toList(growable: false)) {
+      frb.cancelUpload(jobId: jobId);
+    }
     final jobId = _activeJobId;
     if (jobId != null) {
       frb.cancelUpload(jobId: jobId);

@@ -270,7 +270,7 @@ class _StudioShellPageState extends State<StudioShellPage>
   BigInt? _decodedGeneration;
   ui.Image? _decodedBlePreview;
   BigInt? _decodedBleGeneration;
-  BigInt? _dismissedReportJobId;
+  final Set<BigInt> _dismissedReportJobIds = {};
   final Map<String, _LastSentPreview> _lastSentPreviews = {};
 
   @override
@@ -787,14 +787,11 @@ class _StudioShellPageState extends State<StudioShellPage>
     final isSelected = selected?.deviceKey == tag.deviceKey;
     final cfg = _ble.cachedConfigFor(tag.deviceKey);
     final isProbingThis = _ble.isProbing && _ble.probingDeviceKey == tag.deviceKey;
-    final isUploadingThis =
-        _ble.isUploading && _ble.activeUploadDeviceKey == tag.deviceKey;
+    final isUploadingThis = _ble.isUploadingDevice(tag.deviceKey);
     final lastSent = _lastSentPreviews[tag.deviceKey];
-    final report = _ble.lastReport;
+    final report = _ble.reportForDevice(tag.deviceKey);
     final matchingReport =
-        (report != null &&
-                report.deviceKey == tag.deviceKey &&
-                _dismissedReportJobId != report.jobId)
+        (report != null && !_dismissedReportJobIds.contains(report.jobId))
             ? report
             : null;
     final activeWire = isSelected && _colorModeWire != 0xFF
@@ -810,7 +807,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       isLan: _ble.isLanDevice(tag.deviceKey),
       isProbing: isProbingThis,
       isUploadingThis: isUploadingThis,
-      anyUploading: _ble.isUploading,
+      anyUploading: isUploadingThis,
       config: cfg,
       lastSentImage: lastSent?.image,
       primedPreviewImage: isSelected ? _decodedBlePreview : null,
@@ -825,7 +822,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       algorithm: _intake.algorithm,
       selectedDriveMode: isSelected ? _selectedDriveMode : null,
       activeColorSchemeWire: activeWire,
-      progress: isUploadingThis ? _ble.latestProgress : null,
+      progress: isUploadingThis ? _ble.progressForDevice(tag.deviceKey) : null,
       report: matchingReport,
       onSelect: () => _ble.selectTag(tag),
       onClaim: () => _ble.claimTag(tag.deviceKey),
@@ -888,13 +885,14 @@ class _StudioShellPageState extends State<StudioShellPage>
         }
       },
       onSend: () => unawaited(_sendToSelectedTag()),
-      onCancelUpload: () => unawaited(_ble.cancelUpload()),
+      onCancelUpload: () =>
+          unawaited(_ble.cancelUpload(deviceKey: tag.deviceKey)),
       onDismissReport: () {
         if (report != null) {
           if (report.outcome == 'uncertain') {
             _ble.acknowledgeUncertainUpload(report.deviceKey);
           }
-          setState(() => _dismissedReportJobId = report.jobId);
+          setState(() => _dismissedReportJobIds.add(report.jobId));
         }
       },
     );
@@ -1830,7 +1828,7 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   Future<void> _runDueAutoMirrorRules({bool force = false}) async {
-    if (_autoMirrorBusy || _ble.isUploading || !mounted) return;
+    if (_autoMirrorBusy || !mounted) return;
     _autoMirrorBusy = true;
     try {
       final dispatcher = MirrorDispatcher(
@@ -2983,7 +2981,6 @@ class _StudioShellPageState extends State<StudioShellPage>
     final tag = _ble.selectedTag;
     if (photo == null || tag == null) return false;
 
-    setState(() => _dismissedReportJobId = null);
     final deviceKey = tag.deviceKey;
     final capturedImage = _decodedBlePreview?.clone();
     final capturedPreview = _intake.preview;
