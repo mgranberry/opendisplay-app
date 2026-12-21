@@ -5,6 +5,10 @@ edition.workspace = true
 publish = false
 description = "Allocation-free no_std IP (Thread TCPlp/UDPv6 + Wi-Fi TCP) transport layer for OpenDisplay embedded devices"
 
+[features]
+default = []
+sec2-ecdh = ["od-device/sec2-ecdh"]
+
 [dependencies]
 embedded-io-async = "0.7"
 od-device = { path = "../od-device" }

@@ -273,7 +273,11 @@ pub enum Sec2DispatchOutcome {
     /// [`build_claimed_security_config`] and commit it to flash.
     Claimed(Sec2ClaimOutcome),
     /// Auth handshake completed; session keys have been installed into `backend`.
-    Authenticated { session_timeout_s: u16 },
+    Authenticated {
+        session_timeout_s: u16,
+        k_h2d: [u8; CRYPTO_KEY_LEN],
+        k_d2h: [u8; CRYPTO_KEY_LEN],
+    },
     /// Fragment or handshake failed; caller receives the exact error code.
     Error(u8),
 }
@@ -503,6 +507,8 @@ impl Sec2SessionDispatcher {
                     }
                     Sec2DispatchOutcome::Authenticated {
                         session_timeout_s: outcome.session_timeout_s,
+                        k_h2d: outcome.session_keys.k_h2d,
+                        k_d2h: outcome.session_keys.k_d2h,
                     }
                 }
                 Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),

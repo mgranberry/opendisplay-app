@@ -11,6 +11,7 @@ inflate-compact = ["bounded-inflate", "od-proto/inflate-compact"]
 inflate-fastloop = ["bounded-inflate", "od-proto/inflate-fastloop"]
 inflate-wide-lut = ["bounded-inflate", "od-proto/inflate-wide-lut"]
 epd = ["dep:embedded-hal", "dep:embedded-hal-async", "dep:embassy-time"]
+sec2-ecdh = ["od-crypto-rust/ecdh"]
 
 [dependencies]
 od-crypto-rust = { path = "../od-crypto-rust" }

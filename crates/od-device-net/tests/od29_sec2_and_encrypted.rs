@@ -602,7 +602,8 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     assert!(matches!(
         a2,
         Sec2DispatchOutcome::Authenticated {
-            session_timeout_s: 3600
+            session_timeout_s: 3600,
+            ..
         }
     ));
     let cli_auth = auth_cli.handle_finish_reply::<()>(&finish_reply).unwrap();

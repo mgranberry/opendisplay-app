@@ -1,0 +1,256 @@
+//! Live P-256 ECDH SEC2 (`0x0055` claiming / `0x0056` mutual auth) end-to-end
+//! integration test using real `EphemeralKeyPair` agreement and durable config
+//! persistence (`OD-29` / `A1`).
+#![cfg(feature = "sec2-ecdh")]
+
+use od_crypto_rust::handshake::{
+    encode_sec2_fragments, Sec2AuthClient, Sec2ClaimClient, Sec2Reassembler, SEC2_MAX_BODY_LEN,
+};
+use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
+use od_crypto_rust::RandomSource;
+use od_device::control::{ControlCommitError, DeviceControl, DeviceIdentConfig};
+use od_device::sec2_live::{LiveSec2Outcome, LiveSec2Session};
+use od_device::DisplayConfiguration;
+use od_proto::config::FlexEnvelope;
+use od_proto::generated::tlv_schema::SecurityConfig;
+use od_proto::generated::wire_constants as wire;
+use od_proto::identity::FirmwareTarget;
+
+struct DeterministicRng(u8);
+impl RandomSource for DeterministicRng {
+    type Error = ();
+    fn fill_random(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        for b in dest.iter_mut() {
+            self.0 = self.0.wrapping_mul(31).wrapping_add(17);
+            *b = self.0.max(1);
+        }
+        Ok(())
+    }
+}
+
+struct FakePersistentControl {
+    display: DisplayConfiguration,
+    stored: Vec<u8>,
+    rng: DeterministicRng,
+    fail_commit: bool,
+}
+
+impl DeviceControl for FakePersistentControl {
+    fn ident(&self) -> DeviceIdentConfig {
+        DeviceIdentConfig {
+            display: self.display,
+            target: FirmwareTarget::Esp32,
+            panel_ic_type: 0,
+            board: Some("x4"),
+        }
+    }
+    fn current_config(&self) -> &[u8] {
+        &self.stored
+    }
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
+        if self.fail_commit {
+            return Err(ControlCommitError::Failed);
+        }
+        self.stored = blob.to_vec();
+        Ok(())
+    }
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        self.rng.fill_random(dest).is_ok()
+    }
+    fn reboot(&mut self) -> ! {
+        panic!("unexpected reboot")
+    }
+}
+
+fn send_live(
+    sess: &mut LiveSec2Session,
+    control: &mut FakePersistentControl,
+    scratch: &mut [u8],
+    cmd_lo: u8,
+    sub_op: u8,
+    body: &[u8],
+    frag_max: usize,
+) -> (LiveSec2Outcome, Vec<u8>) {
+    let mut frags: Vec<Vec<u8>> = Vec::new();
+    encode_sec2_fragments(cmd_lo, sub_op, body, frag_max, |f| -> Result<(), ()> {
+        frags.push(f.to_vec());
+        Ok(())
+    })
+    .unwrap();
+
+    let mut last_outcome = LiveSec2Outcome::Unhandled;
+    let mut reply_reasm = Sec2Reassembler::new();
+    let mut reply_body = Vec::new();
+    for f in &frags {
+        let mut out_frags: Vec<Vec<u8>> = Vec::new();
+        last_outcome = futures::executor::block_on(sess.handle_fragment(
+            f,
+            control,
+            scratch,
+            |rf| -> Result<(), ()> {
+                out_frags.push(rf.to_vec());
+                Ok(())
+            },
+        ));
+        for rf in &out_frags {
+            if let Ok(Some(msg)) = reply_reasm.push(rf) {
+                reply_body = msg.body.to_vec();
+            }
+        }
+    }
+    (last_outcome, reply_body)
+}
+
+#[test]
+fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
+    let display = DisplayConfiguration {
+        width: 800,
+        height: 480,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let uid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let dflags = 0u8;
+    let timeout_s = 120u16;
+    let frag_max = 64usize;
+
+    let mut control = FakePersistentControl {
+        display,
+        stored: Vec::new(),
+        rng: DeterministicRng(0x23),
+        fail_commit: false,
+    };
+    let mut scratch = [0u8; 512];
+    let mut dev = LiveSec2Session::new(uid, dflags, timeout_s, None, frag_max);
+    dev.set_claim_mode(true);
+
+    let mut cli_rng = DeterministicRng(0x91);
+    let cli_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let cli_qc = cli_kp.public_xy();
+    let mut cli_nc = [0u8; 16];
+    cli_rng.fill_random(&mut cli_nc).unwrap();
+    let mut cli = Sec2ClaimClient::new(uid, cli_qc, cli_nc);
+
+    let mut buf = [0u8; SEC2_MAX_BODY_LEN];
+    let begin_len = cli.encode_begin_body(frag_max as u8, &mut buf).unwrap();
+    let (o1, begin_reply) = send_live(
+        &mut dev,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        &buf[..begin_len],
+        frag_max,
+    );
+    assert!(matches!(o1, LiveSec2Outcome::Replied), "got {o1:?}");
+    let nonce_len = cli
+        .handle_begin_reply(&begin_reply, |peer| cli_kp.agree(peer), &mut buf)
+        .unwrap();
+
+    let (o2, nonce_reply) = send_live(
+        &mut dev,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_NONCE as u8,
+        &buf[..nonce_len],
+        frag_max,
+    );
+    assert!(matches!(o2, LiveSec2Outcome::Replied), "got {o2:?}");
+    let (confirm_len, _code) = cli
+        .handle_nonce_reply::<()>(&nonce_reply, &mut buf)
+        .unwrap();
+
+    let (o3, confirm_reply) = send_live(
+        &mut dev,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_CONFIRM as u8,
+        &buf[..confirm_len],
+        frag_max,
+    );
+    let LiveSec2Outcome::Claimed {
+        k_h2d: dev_claim_h2d,
+        k_d2h: dev_claim_d2h,
+        ..
+    } = o3
+    else {
+        panic!("expected Claimed, got {o3:?}");
+    };
+    let cli_claim = cli.handle_confirm_reply::<()>(&confirm_reply).unwrap();
+    assert_eq!(dev_claim_h2d, cli_claim.session_keys.k_h2d);
+    assert_eq!(dev_claim_d2h, cli_claim.session_keys.k_d2h);
+
+    // Verify durable config committed with reserved[0] = 2 and flags = 0 (no SHOW_KEY_ON_SCREEN).
+    let env = FlexEnvelope::parse(&control.stored).unwrap();
+    let sec = env
+        .tlvs()
+        .get::<SecurityConfig>()
+        .unwrap()
+        .expect("committed SecurityConfig present");
+    assert_eq!(sec.encryption_enabled(), 1);
+    assert_eq!(sec.encryption_key(), &cli_claim.k_new);
+    assert_eq!(sec.flags(), 0);
+    assert_eq!(sec.reserved()[0], wire::OD_SEC27_AT_REST_SEC2 as u8);
+
+    // Disconnect wipes session keys.
+    dev.on_disconnect();
+    assert!(dev.session_keys().is_none());
+
+    // Reload fresh LiveSec2Session from persisted store and run live P-256 0x0056 AUTH.
+    let mut dev_after = LiveSec2Session::new(
+        uid,
+        dflags,
+        sec.session_timeout_seconds(),
+        Some(sec.encryption_key()),
+        frag_max,
+    );
+    let auth_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let auth_qc = auth_kp.public_xy();
+    let mut auth_nc = [0u8; 16];
+    cli_rng.fill_random(&mut auth_nc).unwrap();
+    let mut auth_cli = Sec2AuthClient::new(uid, sec.encryption_key(), auth_qc, auth_nc);
+
+    let hello_len = auth_cli
+        .encode_hello_body(frag_max as u8, &mut buf)
+        .unwrap();
+    let (a1, hello_reply) = send_live(
+        &mut dev_after,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello_len],
+        frag_max,
+    );
+    assert!(matches!(a1, LiveSec2Outcome::Replied), "got {a1:?}");
+    let finish_len = auth_cli
+        .handle_hello_reply(&hello_reply, |peer| auth_kp.agree(peer), &mut buf)
+        .unwrap();
+
+    let (a2, finish_reply) = send_live(
+        &mut dev_after,
+        &mut control,
+        &mut scratch,
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &buf[..finish_len],
+        frag_max,
+    );
+    let LiveSec2Outcome::Authenticated {
+        k_h2d: dev_auth_h2d,
+        k_d2h: dev_auth_d2h,
+        ..
+    } = a2
+    else {
+        panic!("expected Authenticated, got {a2:?}");
+    };
+    let cli_auth = auth_cli.handle_finish_reply::<()>(&finish_reply).unwrap();
+    assert_eq!(dev_auth_h2d, cli_auth.session_keys.k_h2d);
+    assert_eq!(dev_auth_d2h, cli_auth.session_keys.k_d2h);
+    assert_eq!(
+        dev_after.session_keys(),
+        Some((cli_auth.session_keys.k_h2d, cli_auth.session_keys.k_d2h))
+    );
+}
