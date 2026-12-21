@@ -581,11 +581,13 @@ impl OtaReceiver {
 /// flash erase begins, fences async erase completions by `(generation, offset)`,
 /// holds ownership through `finish()` → reboot, and releases only after `abort()`
 /// has drained any in-flight erase work.
+#[cfg(target_has_atomic = "32")]
 pub struct OtaSlotGuard {
     owner: core::sync::atomic::AtomicU8,
     generation: core::sync::atomic::AtomicU32,
 }
 
+#[cfg(target_has_atomic = "32")]
 impl OtaSlotGuard {
     pub const fn new() -> Self {
         Self {
@@ -643,6 +645,7 @@ impl OtaSlotGuard {
     }
 }
 
+#[cfg(target_has_atomic = "32")]
 impl Default for OtaSlotGuard {
     fn default() -> Self {
         Self::new()

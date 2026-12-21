@@ -3,7 +3,12 @@ mod protocol_header;
 mod protocol_structs;
 mod tlv;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -17,7 +22,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         None | Some("help") => {
-            println!("Usage: cargo xtask sync-spec [--check]\n\nGenerates or checks Rust wire and TLV codecs and Quint constants.");
+            println!(
+                "Usage:\n  cargo xtask sync-spec [--check]\n  cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]\n\nGenerates/checks protocol codecs or audits embedded board ELF stack headroom."
+            );
             Ok(())
         }
         Some("sync-spec") => match (args.next().as_deref(), args.next()) {
@@ -25,6 +32,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             (Some("--check"), None) => generate(true),
             _ => Err("Usage: cargo xtask sync-spec [--check]".into()),
         },
+        Some("check-stacks") => check_stacks(args),
         _ => Err("Unknown command or arguments. Run cargo xtask help.".into()),
     }
 }
@@ -349,6 +357,133 @@ fn write_or_check_artifact(
         fs::write(path, generated)?;
         Ok(())
     }
+}
+
+struct BoardStackSpec {
+    name: &'static str,
+    dir: &'static str,
+    cargo_args: &'static [&'static str],
+    elf_rel: &'static str,
+    checker_rel: &'static str,
+    needs_nrf_bindgen: bool,
+}
+
+const BOARD_STACK_SPECS: &[BoardStackSpec] = &[
+    BoardStackSpec {
+        name: "nrf52",
+        dir: "devices/nrf52",
+        cargo_args: &[
+            "build",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--locked",
+            "--offline",
+            "--release",
+        ],
+        elf_rel: "devices/nrf52/target/thumbv7em-none-eabihf/release/od-device-nrf52",
+        checker_rel: "devices/nrf52/check-stack.py",
+        needs_nrf_bindgen: true,
+    },
+    BoardStackSpec {
+        name: "xiao-nrf52",
+        dir: "devices/xiao-nrf52",
+        cargo_args: &[
+            "build",
+            "--target",
+            "thumbv7em-none-eabihf",
+            "--locked",
+            "--offline",
+            "--release",
+        ],
+        elf_rel: "devices/xiao-nrf52/target/thumbv7em-none-eabihf/release/od-device-xiao-nrf52",
+        checker_rel: "devices/nrf52/check-stack.py",
+        needs_nrf_bindgen: true,
+    },
+    BoardStackSpec {
+        name: "xteink-x4",
+        dir: "devices/xteink-x4",
+        cargo_args: &["build", "--release", "--offline"],
+        elf_rel: "devices/xteink-x4/target/riscv32imc-unknown-none-elf/release/od-device-xteink-x4",
+        checker_rel: "devices/xteink-x4/check-stack.py",
+        needs_nrf_bindgen: false,
+    },
+];
+
+fn run_checked(cmd: &mut Command, label: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(format!("{label} failed with status {status}").into());
+    }
+    Ok(())
+}
+
+fn check_stacks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut board_filter: Option<String> = None;
+    let mut no_build = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--board" => {
+                let name = args
+                    .next()
+                    .ok_or("Usage: cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]")?;
+                board_filter = Some(name);
+            }
+            "--no-build" => no_build = true,
+            _ => return Err(
+                "Usage: cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]"
+                    .into(),
+            ),
+        }
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let selected: Vec<&BoardStackSpec> = BOARD_STACK_SPECS
+        .iter()
+        .filter(|spec| board_filter.as_deref().is_none_or(|b| b == spec.name))
+        .collect();
+    if selected.is_empty() {
+        return Err(format!(
+            "unknown board {:?} (expected one of: nrf52, xiao-nrf52, xteink-x4)",
+            board_filter.unwrap_or_default()
+        )
+        .into());
+    }
+
+    // 1. Run Python unit tests for each checker used by the selected boards.
+    let mut tested_checkers = Vec::new();
+    for spec in &selected {
+        let test_script = Path::new(spec.checker_rel).with_file_name("test_check_stack.py");
+        if !tested_checkers.contains(&test_script) {
+            tested_checkers.push(test_script.clone());
+            println!("=== {} ===", test_script.display());
+            let mut cmd = Command::new("python3");
+            cmd.arg(root.join(&test_script));
+            run_checked(&mut cmd, &test_script.display().to_string())?;
+        }
+    }
+
+    // 2. Build (unless --no-build) and audit each selected board ELF.
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    for spec in selected {
+        println!("=== stack check: {} ===", spec.name);
+        if !no_build {
+            let mut build = Command::new(&cargo);
+            build.current_dir(root.join(spec.dir)).args(spec.cargo_args);
+            if spec.needs_nrf_bindgen && env::var_os("BINDGEN_EXTRA_CLANG_ARGS").is_none() {
+                build.env(
+                    "BINDGEN_EXTRA_CLANG_ARGS",
+                    "-isystem /usr/lib/llvm-18/lib/clang/18/include -ffreestanding",
+                );
+            }
+            run_checked(&mut build, &format!("cargo build ({})", spec.name))?;
+        }
+        let mut check = Command::new("python3");
+        check
+            .arg(root.join(spec.checker_rel))
+            .arg(root.join(spec.elf_rel));
+        run_checked(&mut check, &format!("check-stack ({})", spec.name))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

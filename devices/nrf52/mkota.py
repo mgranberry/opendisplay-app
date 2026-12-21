@@ -5,6 +5,7 @@
      at 0x1000 + `od-device-nrf52` at 0x3000 (leaves config/bonds at 0xE4000 untouched).
 """
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -72,6 +73,10 @@ def main() -> None:
         raise SystemExit("stage-2 bootloader exceeds its flash slot")
     if len(app_data) > ACTIVE_SLOT_END - APP_ORIGIN:
         raise SystemExit("application exceeds the active flash slot")
+    subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("check-stack.py")), str(app_elf)],
+        check=True,
+    )
     out_bin.write_bytes(app_data)
     # The stage-2 image fills its whole slot so no stale bytes of the previous app remain there.
     uf2 = make_uf2_blocks(

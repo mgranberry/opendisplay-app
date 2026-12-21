@@ -10,7 +10,7 @@ MIN_RESERVED_BYTES = 73_728  # 72 KiB reserved floor
 MIN_REMAINING_BYTES = 65_536  # 64 KiB headroom beyond main->app::run call chain
 
 FUNC_HEADER_RE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-CALL_TARGET_RE = re.compile(r"\b(?:jal|j|call|tail)\b[^<]*<(.+?)(?:\+0x[0-9a-f]+)?>\s*$")
+CALL_TARGET_RE = re.compile(r"\b(?:jal|jalr|j|call|tail)\b[^<]*<(.+?)(?:\+0x[0-9a-f]+)?>\s*$")
 BRANCH_OR_CALL_RE = re.compile(r"\b(?:jal|jalr|call|tail|ret|jr|beq|bne|blt|bge|bltu|bgeu|beqz|bnez)\b")
 
 
