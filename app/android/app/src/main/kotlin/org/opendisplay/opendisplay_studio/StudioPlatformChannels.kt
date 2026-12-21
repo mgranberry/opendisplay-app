@@ -472,14 +472,17 @@ object StudioPlatformChannels {
             if (handler == null) {
                 channel.setMethodCallHandler(null)
             } else {
-                channel.setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                channel.setMethodCallHandler { call: MethodCall, resultCallback: MethodChannel.Result ->
                     handler(
                         StudioChannelCall(call.method, call.arguments),
                         object : StudioChannelResult {
-                            override fun success(r: Any?) = result.success(r)
-                            override fun error(code: String, msg: String?, details: Any?) =
-                                result.error(code, msg, details)
-                            override fun notImplemented() = result.notImplemented()
+                            override fun success(result: Any?) = resultCallback.success(result)
+                            override fun error(
+                                errorCode: String,
+                                errorMessage: String?,
+                                errorDetails: Any?,
+                            ) = resultCallback.error(errorCode, errorMessage, errorDetails)
+                            override fun notImplemented() = resultCallback.notImplemented()
                         },
                     )
                 }
@@ -651,5 +654,125 @@ object StudioPlatformChannels {
             isOwnerAlive = isOwnerAlive,
             onClosed = onClosed,
         )
+    }
+}
+
+/**
+ * Pure state machine managing a single Activity's in-flight `AppWidget`
+ * pick/bind/configure request (`OD-144`).
+ *
+ * Guarantees:
+ * - A restored outstanding [pendingWidgetId] (after Activity recreation without
+ *   a live [StudioChannelResult]) remains busy so an overlapping bind B cannot
+ *   overwrite it or be deleted by A's result.
+ * - Results carrying a different explicit widget ID are ignored rather than
+ *   cancelling the active request.
+ * - Each allocated widget ID is deleted at most once on cancellation, error, or
+ *   final Activity destruction.
+ */
+class WidgetBindState(
+    private val invalidId: Int = 0,
+) {
+    var pendingWidgetId: Int = invalidId
+        private set
+
+    private var pendingResult: StudioChannelResult? = null
+
+    val isBusy: Boolean
+        get() = pendingWidgetId != invalidId || pendingResult != null
+
+    fun restorePendingId(restoredId: Int) {
+        pendingWidgetId = if (restoredId != invalidId) restoredId else invalidId
+        pendingResult = null
+    }
+
+    fun beginRequest(allocateId: () -> Int, result: StudioChannelResult): Int? {
+        if (isBusy) {
+            result.error("widget_picker_busy", "Another widget picker request is active", null)
+            return null
+        }
+        val allocated = allocateId()
+        pendingWidgetId = allocated
+        pendingResult = result
+        return allocated
+    }
+
+    fun onEngineDetached() {
+        pendingResult = null
+    }
+
+    fun completeSuccess(
+        appWidgetId: Int,
+        onRecordSuccess: (Int) -> Map<String, Any?>?,
+        onDeleteId: (Int) -> Unit,
+    ) {
+        val activeId = pendingWidgetId
+        if (activeId == invalidId || activeId != appWidgetId) return
+        pendingWidgetId = invalidId
+        val callback = pendingResult
+        pendingResult = null
+        val payload = onRecordSuccess(activeId)
+        if (payload == null) {
+            onDeleteId(activeId)
+            callback?.success(null)
+        } else {
+            callback?.success(payload)
+        }
+    }
+
+    fun failPending(code: String, message: String, onDeleteId: (Int) -> Unit) {
+        val activeId = pendingWidgetId
+        pendingWidgetId = invalidId
+        val callback = pendingResult
+        pendingResult = null
+        if (activeId != invalidId) {
+            onDeleteId(activeId)
+        }
+        callback?.error(code, message, null)
+    }
+
+    fun cancelPending(onDeleteId: (Int) -> Unit) {
+        val activeId = pendingWidgetId
+        pendingWidgetId = invalidId
+        val callback = pendingResult
+        pendingResult = null
+        if (activeId != invalidId) {
+            onDeleteId(activeId)
+        }
+        callback?.success(null)
+    }
+
+    fun onActivityResult(
+        isConfigureStep: Boolean,
+        isOk: Boolean,
+        returnedId: Int?,
+        onNeedsConfigure: (Int) -> Unit,
+        onRecordSuccess: (Int) -> Map<String, Any?>?,
+        onDeleteId: (Int) -> Unit,
+    ) {
+        val activeId = pendingWidgetId
+        if (activeId == invalidId) return
+        if (returnedId != null && returnedId != invalidId && returnedId != activeId) {
+            // Stale result belonging to a different widget allocation: ignore.
+            return
+        }
+        if (isOk && (returnedId == null || returnedId == activeId)) {
+            if (isConfigureStep) {
+                completeSuccess(activeId, onRecordSuccess, onDeleteId)
+            } else {
+                onNeedsConfigure(activeId)
+            }
+        } else {
+            cancelPending(onDeleteId)
+        }
+    }
+
+    fun onDestroy(isChangingConfigurations: Boolean, onDeleteId: (Int) -> Unit) {
+        pendingResult = null
+        if (!isChangingConfigurations && pendingWidgetId != invalidId) {
+            val activeId = pendingWidgetId
+            pendingWidgetId = invalidId
+            onDeleteId(activeId)
+        }
     }
 }

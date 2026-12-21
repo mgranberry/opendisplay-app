@@ -503,4 +503,96 @@ class StudioPlatformChannelsTest {
 
         actReg2.close()
     }
+
+    @Test
+    fun restoredWidgetBindRemainsBusyAndCorrelatesSuccessCancelAndMissingId() {
+        // Case 1: Restore ID A (101) without a callback -> overlapping B is rejected ->
+        // mismatched ID is ignored -> A succeeds cleanly and surfaces bound state -> B admitted.
+        val state1 = WidgetBindState(invalidId = 0)
+        state1.restorePendingId(101)
+        assertTrue(state1.isBusy)
+
+        var nextAlloc = 200
+        val deleted = mutableListOf<Int>()
+        val recorded = mutableListOf<Int>()
+
+        val busyRes = RecordingResult()
+        assertNull(state1.beginRequest(allocateId = { ++nextAlloc }, result = busyRes))
+        assertEquals("widget_picker_busy", busyRes.lastErrorCode)
+        assertEquals(200, nextAlloc) // No ID allocated for B!
+        assertEquals(101, state1.pendingWidgetId)
+
+        // Mismatched stale cancel for ID 999 must NOT delete or clear A (101).
+        state1.onActivityResult(
+            isConfigureStep = false,
+            isOk = false,
+            returnedId = 999,
+            onNeedsConfigure = { state1.completeSuccess(it, { id -> recorded.add(id); mapOf("id" to id) }, deleted::add) },
+            onRecordSuccess = { id -> recorded.add(id); mapOf("id" to id) },
+            onDeleteId = deleted::add,
+        )
+        assertTrue(state1.isBusy)
+        assertTrue(deleted.isEmpty())
+
+        // A (101) succeeds after recreation (no callback crossed engines, bound widget persisted).
+        state1.onActivityResult(
+            isConfigureStep = false,
+            isOk = true,
+            returnedId = 101,
+            onNeedsConfigure = { state1.completeSuccess(it, { id -> recorded.add(id); mapOf("id" to id) }, deleted::add) },
+            onRecordSuccess = { id -> recorded.add(id); mapOf("id" to id) },
+            onDeleteId = deleted::add,
+        )
+        assertFalse(state1.isBusy)
+        assertEquals(listOf(101), recorded)
+        assertTrue(deleted.isEmpty())
+
+        // Now B can be admitted cleanly and A cannot delete it.
+        val resB = RecordingResult()
+        val idB = state1.beginRequest(allocateId = { ++nextAlloc }, result = resB)
+        assertEquals(201, idB)
+        state1.onActivityResult(
+            isConfigureStep = false,
+            isOk = false,
+            returnedId = 101, // late stale cancel from A!
+            onNeedsConfigure = {},
+            onRecordSuccess = { null },
+            onDeleteId = deleted::add,
+        )
+        assertEquals(201, state1.pendingWidgetId)
+        assertTrue(deleted.isEmpty())
+        assertEquals(0, resB.totalReplies)
+
+        // Case 2: Restored ID A (102) receives explicit cancel -> deleted exactly once.
+        val state2 = WidgetBindState(invalidId = 0)
+        val deleted2 = mutableListOf<Int>()
+        state2.restorePendingId(102)
+        state2.onActivityResult(
+            isConfigureStep = false,
+            isOk = false,
+            returnedId = 102,
+            onNeedsConfigure = {},
+            onRecordSuccess = { null },
+            onDeleteId = deleted2::add,
+        )
+        assertFalse(state2.isBusy)
+        assertEquals(listOf(102), deleted2)
+        state2.onDestroy(isChangingConfigurations = false, onDeleteId = deleted2::add)
+        assertEquals(listOf(102), deleted2) // Still exactly once!
+
+        // Case 3: Restored ID A (103) receives cancel with missing ID (null) -> deleted once.
+        val state3 = WidgetBindState(invalidId = 0)
+        val deleted3 = mutableListOf<Int>()
+        state3.restorePendingId(103)
+        state3.onActivityResult(
+            isConfigureStep = false,
+            isOk = false,
+            returnedId = null,
+            onNeedsConfigure = {},
+            onRecordSuccess = { null },
+            onDeleteId = deleted3::add,
+        )
+        assertFalse(state3.isBusy)
+        assertEquals(listOf(103), deleted3)
+    }
 }
