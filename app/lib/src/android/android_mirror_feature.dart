@@ -58,6 +58,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     MirrorRuleStore Function()? createRuleStore,
     BackgroundMirrorStatusQuery? queryBackgroundStatus,
     this.enableForegroundScheduler = true,
+    this._foregroundWorkSignals,
     DateTime Function()? clock,
   }) : assert(capabilities.hasAnyMirrorSource),
        _queryBackgroundStatus =
@@ -102,8 +103,11 @@ class AndroidMirrorFeature extends ChangeNotifier {
   final DisplayMetricsSpec Function() resolveDisplayMetrics;
   final void Function(String message) onShowSnack;
   final BackgroundMirrorStatusQuery _queryBackgroundStatus;
+  final Stream<void>? _foregroundWorkSignals;
   final bool enableForegroundScheduler;
   final DateTime Function() _clock;
+  StreamSubscription<Object?>? _foregroundWorkSub;
+  bool _pendingForegroundWorkSignal = false;
 
   late final MirrorRuleStore ruleStore;
   late final bool _ownsRuleStore;
@@ -206,8 +210,33 @@ class AndroidMirrorFeature extends ChangeNotifier {
       unawaited(widgetMirror!.refresh());
     }
 
+    if (enableForegroundScheduler) {
+      final stream =
+          _foregroundWorkSignals ??
+          const EventChannel(
+            'org.opendisplay.studio/mirror_work_events',
+          ).receiveBroadcastStream();
+      try {
+        _foregroundWorkSub = stream.listen(
+          (_) => _onForegroundWorkAvailable(),
+          onError: (_) {},
+        );
+      } on MissingPluginException {
+        // Non-Android / unit test host without platform channel.
+      }
+    }
+
     // Let startup BLE discovery & initial notification burst settle first.
     scheduleMirrorWork(const Duration(seconds: 3));
+  }
+
+  void _onForegroundWorkAvailable() {
+    if (_disposed || !enableForegroundScheduler) return;
+    if (_autoMirrorBusy || !_isForeground) {
+      _pendingForegroundWorkSignal = true;
+      return;
+    }
+    scheduleMirrorWork(Duration.zero);
   }
 
   /// Called by parent when `StudioMockStore` changes so privacy/master-switch
@@ -640,6 +669,10 @@ class AndroidMirrorFeature extends ChangeNotifier {
     } finally {
       tempLayouts?.dispose();
       _autoMirrorBusy = false;
+      if (_pendingForegroundWorkSignal && !_disposed && _isForeground) {
+        _pendingForegroundWorkSignal = false;
+        scheduleMirrorWork(Duration.zero);
+      }
     }
   }
 
@@ -1229,6 +1262,8 @@ class AndroidMirrorFeature extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _foregroundWorkSub?.cancel();
+    _foregroundWorkSub = null;
     _scheduler.dispose();
     _notifPreviewGeneration++;
     _layoutCacheGeneration++;

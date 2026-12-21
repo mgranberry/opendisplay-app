@@ -168,6 +168,19 @@ class CapturedNotification {
   }
 }
 
+/// Thrown when reading the live Android notification snapshot fails or returns
+/// null (`M5`), distinguishing unavailability from a confirmed empty list.
+class NotificationSnapshotUnavailableException implements Exception {
+  const NotificationSnapshotUnavailableException([this.message]);
+
+  final String? message;
+
+  @override
+  String toString() => message == null
+      ? 'NotificationSnapshotUnavailableException'
+      : 'NotificationSnapshotUnavailableException: $message';
+}
+
 /// Platform abstraction for Android notification mirroring.
 abstract class NotificationMirrorDriver {
   Future<bool> isAccessEnabled();
@@ -224,15 +237,17 @@ class MethodChannelNotificationMirrorDriver
       final raw = await _methodChannel.invokeMethod<List<Object?>>(
         'getCapturedNotifications',
       );
-      if (raw == null) return const [];
+      if (raw == null) {
+        throw const NotificationSnapshotUnavailableException('null reply');
+      }
       return raw
           .whereType<Map<Object?, Object?>>()
           .map(CapturedNotification.fromMap)
           .toList(growable: false);
-    } on MissingPluginException {
-      return const [];
-    } on PlatformException {
-      return const [];
+    } on MissingPluginException catch (e) {
+      throw NotificationSnapshotUnavailableException(e.message);
+    } on PlatformException catch (e) {
+      throw NotificationSnapshotUnavailableException(e.message);
     }
   }
 
@@ -320,9 +335,14 @@ class NotificationMirrorController extends ChangeNotifier {
     if (_disposed || gen != _generation) return;
     _accessEnabled = enabled;
     if (enabled) {
-      final items = await driver.getCapturedNotifications();
-      if (_disposed || gen != _generation) return;
-      _notifications = items;
+      try {
+        final items = await driver.getCapturedNotifications();
+        if (_disposed || gen != _generation) return;
+        _notifications = items;
+      } on NotificationSnapshotUnavailableException {
+        if (_disposed || gen != _generation) return;
+        _notifications = const [];
+      }
     } else {
       _notifications = const [];
     }
@@ -332,8 +352,12 @@ class NotificationMirrorController extends ChangeNotifier {
   /// Fetches a live notification snapshot directly from [driver] (triggering
   /// bounded native RemoteViews recapture when eligible, `M3a`) while fencing
   /// disposal and newer stream generations without recursively notifying.
+  ///
+  /// Propagates [NotificationSnapshotUnavailableException] so callers (`M5`)
+  /// defer work instead of treating a failed read as an empty list.
   Future<List<CapturedNotification>> fetchLiveNotifications() async {
-    if (_disposed || !_accessEnabled) return const [];
+    if (_disposed) return const [];
+    if (!_accessEnabled) return const [];
     final gen = _generation;
     final items = await driver.getCapturedNotifications();
     if (_disposed) return const [];

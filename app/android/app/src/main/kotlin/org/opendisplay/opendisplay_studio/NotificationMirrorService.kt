@@ -392,16 +392,22 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     private fun recaptureMissingRemoteViewsFromActive() {
-        val activeByKey: Map<String, StatusBarNotification>? = try {
-            activeNotifications?.associateBy { it.key } ?: emptyMap()
-        } catch (_: SecurityException) {
-            null
-        }
+        // Lazily obtain and index activeNotifications only when at least one
+        // missing key is actually eligible for recapture (`M3c` perf + `M5`).
+        var loaded = false
+        var activeByKey: Map<String, StatusBarNotification>? = null
         recaptureMissingRemoteViews { key ->
-            if (activeByKey == null) {
-                return@recaptureMissingRemoteViews RecaptureLookupResult.Unavailable
+            if (!loaded) {
+                loaded = true
+                activeByKey = try {
+                    activeNotifications?.associateBy { it.key }
+                } catch (_: SecurityException) {
+                    null
+                }
             }
-            val sbn = activeByKey[key]
+            val map = activeByKey
+                ?: return@recaptureMissingRemoteViews RecaptureLookupResult.Unavailable
+            val sbn = map[key]
                 ?: return@recaptureMissingRemoteViews RecaptureLookupResult.Removed
             val encoded = encodeNotification(sbn)
             if (encoded != null && encoded.first["hasRemoteView"] == true) {

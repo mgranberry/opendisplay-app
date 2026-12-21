@@ -257,12 +257,30 @@ class MirrorDispatcher {
           // Snapshot live notifications AFTER claim admission so any event
           // recorded before the claim is visible here, and any event recorded
           // after the claim bumps source_seq and survives completion.
-          final capturedNotifs =
-              (liveRule.kind == MirrorRuleKind.notification ||
-                      liveRule.kind == MirrorRuleKind.layout) &&
-                  policyAtStart.notificationsEnabled
-              ? await getCapturedNotifications()
-              : const <CapturedNotification>[];
+          final List<CapturedNotification> capturedNotifs;
+          if ((liveRule.kind == MirrorRuleKind.notification ||
+                  liveRule.kind == MirrorRuleKind.layout) &&
+              policyAtStart.notificationsEnabled) {
+            try {
+              capturedNotifs = await getCapturedNotifications();
+            } on NotificationSnapshotUnavailableException {
+              debugPrint(
+                '[mirror] rule=${liveRule.id} target=$targetKey deferred: notification snapshot unavailable',
+              );
+              if (activeClaim != null) {
+                await ruleStore.completeClaimDeferred(
+                  activeClaim.attemptId,
+                  retryDelayMs: 5000,
+                );
+                activeClaim = null;
+              }
+              invalidFrameDeferred = true;
+              skipped++;
+              continue;
+            }
+          } else {
+            capturedNotifs = const <CapturedNotification>[];
+          }
 
           final cfg = ble.cachedConfigFor(targetKey);
           final width = (cfg != null && cfg.panelWidth > 0)
@@ -453,6 +471,16 @@ class MirrorDispatcher {
                 layoutIncludedNotifications = true;
               }
             }
+            if (exhaustedLayoutTileFailure) {
+              debugPrint(
+                '[mirror] rule=${liveRule.id} target=$targetKey skipped: layout tile RemoteViews recapture exhausted',
+              );
+              final c = activeClaim;
+              activeClaim = null;
+              await resolveNoSend(liveRule.id, c);
+              skipped++;
+              continue;
+            }
             if (transientLayoutTileFailure) {
               debugPrint(
                 '[mirror] rule=${liveRule.id} target=$targetKey deferred: layout tile asset unavailable',
@@ -465,16 +493,6 @@ class MirrorDispatcher {
                 activeClaim = null;
               }
               invalidFrameDeferred = true;
-              skipped++;
-              continue;
-            }
-            if (exhaustedLayoutTileFailure) {
-              debugPrint(
-                '[mirror] rule=${liveRule.id} target=$targetKey skipped: layout tile RemoteViews recapture exhausted',
-              );
-              final c = activeClaim;
-              activeClaim = null;
-              await resolveNoSend(liveRule.id, c);
               skipped++;
               continue;
             }

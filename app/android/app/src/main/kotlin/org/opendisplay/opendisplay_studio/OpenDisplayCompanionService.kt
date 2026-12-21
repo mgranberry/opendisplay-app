@@ -60,7 +60,10 @@ class OpenDisplayCompanionService : CompanionDeviceService() {
         // Record durable target-appeared demand (`OD-142` + `OD-146`) so Rust
         // clears any out-of-range failure backoff for this MAC and flushes immediately.
         MirrorDemandInbox.recordTargetAppeared(appCtx, mac)
-        if (!MainActivity.isInForeground && !MirrorBackgroundService.triggerImmediate(appCtx)) {
+        if (MainActivity.isInForeground) {
+            // Wake the attached foreground scheduler immediately after the durable write (`M4`).
+            ForegroundWorkBridge.notifyWorkAvailable()
+        } else if (!MirrorBackgroundService.triggerImmediate(appCtx)) {
             MirrorJobScheduler.scheduleImmediate(appCtx, force = true)
         }
     }

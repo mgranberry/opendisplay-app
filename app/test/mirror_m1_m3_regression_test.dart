@@ -636,6 +636,279 @@ void main() {
         ruleStore.dispose();
       },
     );
+
+    test(
+      'M3b: terminal exhausted notification overrides transient sibling widget failure',
+      () async {
+        final ruleStore = MirrorRuleStore(persistence: _InMemoryPersistence());
+        final layoutStore = WidgetLayoutStore(mirrorRuleStore: ruleStore);
+        await ruleStore.savePolicy(
+          const MirrorPolicy(
+            notificationsEnabled: true,
+            widgetsEnabled: true,
+            privacyFilter: MirrorPrivacyFilter.full,
+          ),
+        );
+        await layoutStore.load();
+        final board = WidgetLayoutBoard(
+          id: 'default',
+          name: 'Default',
+          items: const [
+            WidgetLayoutItem(
+              id: 'w1',
+              kind: LayoutItemKind.widget,
+              sourceId: '42',
+              label: 'Clock',
+              x: 0,
+              y: 0,
+              w: 0.5,
+              h: 1.0,
+            ),
+            WidgetLayoutItem(
+              id: 'n1',
+              kind: LayoutItemKind.notification,
+              sourceId: 'com.dexcom.g7',
+              label: 'Dexcom',
+              x: 0.5,
+              y: 0,
+              w: 0.5,
+              h: 1.0,
+              privacyFilter: MirrorPrivacyFilter.full,
+            ),
+          ],
+        );
+        await layoutStore.saveBoard(board);
+        await ruleStore.upsert(
+          MirrorRule(
+            id: MirrorRule.layoutId(board.id),
+            kind: MirrorRuleKind.layout,
+            sourceId: board.id,
+            label: 'Default',
+            targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
+            privacyFilter: MirrorPrivacyFilter.full,
+            minIntervalSeconds: 0,
+            enabled: true,
+          ),
+        );
+
+        final ble = _RecordingBleController(
+          driver: _StubBleDriver(),
+          store: _InMemoryDeviceStore(
+            jsonEncode({
+              'devices': [
+                {
+                  'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
+                  'name': 'Tag A',
+                  'transport': 'ble',
+                  'claimed': true,
+                },
+              ],
+            }),
+          ),
+        );
+        await ble.loadRememberedDevices();
+
+        final healthyPng = await _make400x400RemoteView(drawBlackRect: true);
+        var widgetAvailable = false;
+        var snapshot = const [
+          CapturedNotification(
+            key: 'k-layout-ex-mix',
+            packageName: 'com.dexcom.g7',
+            appLabel: 'Dexcom',
+            title: '',
+            text: '',
+            subText: '',
+            postTimeMs: 1000,
+            expectsRemoteView: true,
+            hasRemoteView: false,
+            remoteViewRecaptureExhausted: true,
+          ),
+        ];
+
+        final dispatcher = MirrorDispatcher(
+          ble: ble,
+          ruleStore: ruleStore,
+          layoutStore: layoutStore,
+          notificationsEnabled: true,
+          widgetsEnabled: true,
+          getCapturedNotifications: () async => snapshot,
+          getNotificationAssets: (_) async =>
+              snapshot.first.hasRemoteView
+                  ? NotificationAssets(remoteViewPng: healthyPng)
+                  : null,
+          captureWidgetSnapshot: ({
+            required int appWidgetId,
+            required int width,
+            required int height,
+            required double scaleFactor,
+            required double targetDensity,
+          }) async => widgetAvailable ? healthyPng : null,
+        );
+
+        // Both widget transient failure AND notification terminal exhaustion ->
+        // terminal exhaustion wins: zero uploads and nextPendingDelayMs == null!
+        final r1 = await dispatcher.dispatchDue();
+        expect(ble.uploadCount, 0);
+        expect(r1.sent, 0);
+        expect(r1.skipped, 1);
+        expect(r1.nextPendingDelayMs, isNull);
+
+        // Both restored -> uploads complete board once.
+        widgetAvailable = true;
+        snapshot = const [
+          CapturedNotification(
+            key: 'k-layout-ex-mix',
+            packageName: 'com.dexcom.g7',
+            appLabel: 'Dexcom',
+            title: '',
+            text: '',
+            subText: '',
+            postTimeMs: 2000,
+            expectsRemoteView: true,
+            hasRemoteView: true,
+            remoteViewRecaptureExhausted: false,
+          ),
+        ];
+        final r2 = await dispatcher.dispatchDue();
+        expect(ble.uploadCount, 1);
+        expect(r2.sent, 1);
+
+        ble.dispose();
+        layoutStore.dispose();
+        ruleStore.dispose();
+      },
+    );
+
+    test(
+      'M5: failed live notification read defers with zero uploads and recovers without new post',
+      () async {
+        final ruleStore = MirrorRuleStore(persistence: _InMemoryPersistence());
+        final layoutStore = WidgetLayoutStore(mirrorRuleStore: ruleStore);
+        await ruleStore.savePolicy(
+          const MirrorPolicy(
+            notificationsEnabled: true,
+            widgetsEnabled: true,
+            privacyFilter: MirrorPrivacyFilter.full,
+          ),
+        );
+        await layoutStore.load();
+        final board = WidgetLayoutBoard(
+          id: 'default',
+          name: 'Default',
+          items: const [
+            WidgetLayoutItem(
+              id: 'w1',
+              kind: LayoutItemKind.widget,
+              sourceId: '42',
+              label: 'Clock',
+              x: 0,
+              y: 0,
+              w: 0.5,
+              h: 1.0,
+            ),
+            WidgetLayoutItem(
+              id: 'n1',
+              kind: LayoutItemKind.notification,
+              sourceId: 'com.dexcom.g7',
+              label: 'Dexcom',
+              x: 0.5,
+              y: 0,
+              w: 0.5,
+              h: 1.0,
+              privacyFilter: MirrorPrivacyFilter.full,
+            ),
+          ],
+        );
+        await layoutStore.saveBoard(board);
+        await ruleStore.upsert(
+          MirrorRule(
+            id: MirrorRule.layoutId(board.id),
+            kind: MirrorRuleKind.layout,
+            sourceId: board.id,
+            label: 'Default',
+            targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
+            privacyFilter: MirrorPrivacyFilter.full,
+            minIntervalSeconds: 0,
+            enabled: true,
+          ),
+        );
+
+        final ble = _RecordingBleController(
+          driver: _StubBleDriver(),
+          store: _InMemoryDeviceStore(
+            jsonEncode({
+              'devices': [
+                {
+                  'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
+                  'name': 'Tag A',
+                  'transport': 'ble',
+                  'claimed': true,
+                },
+              ],
+            }),
+          ),
+        );
+        await ble.loadRememberedDevices();
+
+        final healthyPng = await _make400x400RemoteView(drawBlackRect: true);
+        var failRead = true;
+        final dispatcher = MirrorDispatcher(
+          ble: ble,
+          ruleStore: ruleStore,
+          layoutStore: layoutStore,
+          notificationsEnabled: true,
+          widgetsEnabled: true,
+          getCapturedNotifications: () async {
+            if (failRead) {
+              throw const NotificationSnapshotUnavailableException(
+                'simulated channel error',
+              );
+            }
+            return const [
+              CapturedNotification(
+                key: 'k-m5',
+                packageName: 'com.dexcom.g7',
+                appLabel: 'Dexcom',
+                title: '',
+                text: '',
+                subText: '',
+                postTimeMs: 1000,
+                expectsRemoteView: true,
+                hasRemoteView: true,
+              ),
+            ];
+          },
+          getNotificationAssets: (_) async =>
+              NotificationAssets(remoteViewPng: healthyPng),
+          captureWidgetSnapshot: ({
+            required int appWidgetId,
+            required int width,
+            required int height,
+            required double scaleFactor,
+            required double targetDensity,
+          }) async => healthyPng,
+        );
+
+        // Channel failure -> zero uploads (must NOT upload widget-only board!)
+        // and bounded 5s retry delay.
+        final r1 = await dispatcher.dispatchDue();
+        expect(ble.uploadCount, 0);
+        expect(r1.sent, 0);
+        expect(r1.skipped, 1);
+        expect(r1.nextPendingDelayMs, 5000);
+
+        // Channel recovers without another post -> complete board delivered once.
+        failRead = false;
+        final r2 = await dispatcher.dispatchDue();
+        expect(ble.uploadCount, 1);
+        expect(r2.sent, 1);
+        expect(r2.nextPendingDelayMs, isNull);
+
+        ble.dispose();
+        layoutStore.dispose();
+        ruleStore.dispose();
+      },
+    );
   });
 }
 

@@ -35,6 +35,8 @@ class MainActivity : FlutterActivity() {
         private const val QUICK_SEND_EVENT_CHANNEL = "org.opendisplay.studio/quick_send_events"
         private const val NOTIFICATION_MIRROR_EVENT_CHANNEL =
             "org.opendisplay.studio/notification_mirror_events"
+        private const val MIRROR_WORK_EVENT_CHANNEL =
+            "org.opendisplay.studio/mirror_work_events"
         private const val STATE_PENDING_WIDGET_ID = "od_pending_widget_id"
         private const val STATE_PENDING_WIDGET_STEP = "od_pending_widget_step"
         private const val REQ_PICK_SINGLE = 4101
@@ -367,6 +369,27 @@ class MainActivity : FlutterActivity() {
                 }
             })
         }
+
+        val mirrorWorkEventChannel = EventChannel(messenger, MIRROR_WORK_EVENT_CHANNEL)
+        var mirrorWorkSink: EventChannel.EventSink? = null
+        val mirrorWorkListener: () -> Unit = {
+            if (!isDestroyed && !isFinishing) {
+                mirrorWorkSink?.success(true)
+            }
+        }
+        mirrorWorkEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                mirrorWorkSink = events
+                if (events != null) {
+                    ForegroundWorkBridge.attach(mirrorWorkListener)
+                }
+            }
+
+            override fun onCancel(arguments: Any?) {
+                ForegroundWorkBridge.detach(mirrorWorkListener)
+                mirrorWorkSink = null
+            }
+        })
     }
 
     private fun launchWidgetPickOrBind(providerStr: String?, result: StudioChannelResult) {

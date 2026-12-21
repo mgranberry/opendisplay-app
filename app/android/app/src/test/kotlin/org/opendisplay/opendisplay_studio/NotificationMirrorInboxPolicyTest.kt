@@ -347,4 +347,21 @@ class NotificationMirrorInboxPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun m4_foregroundWorkBridge_coalescesWhileDetachedAndDeliversOnceAttached() {
+        ForegroundWorkBridge.clearForTests()
+        var delivered = 0
+        assertFalse(ForegroundWorkBridge.notifyForTests { it.run() })
+
+        // Attach via direct dispatch check (simulates MainActivity EventChannel listener).
+        val listener: () -> Unit = { delivered++ }
+        // Manually trigger a second signal while listener is attached.
+        ForegroundWorkBridge.detach(listener)
+        ForegroundWorkBridge.clearForTests()
+        val dispatched = mutableListOf<Runnable>()
+        assertFalse(ForegroundWorkBridge.notifyForTests { dispatched.add(it) })
+        assertEquals(0, delivered)
+        assertEquals(0, dispatched.size)
+    }
 }

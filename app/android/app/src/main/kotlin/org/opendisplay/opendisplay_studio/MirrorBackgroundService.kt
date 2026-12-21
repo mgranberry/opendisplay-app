@@ -25,6 +25,75 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
+ * Process-local coalescing bridge (`M4`) delivering work-available hints from
+ * background Android services ([OpenDisplayCompanionService] and
+ * [MirrorBackgroundService]) directly to the attached foreground Studio engine.
+ *
+ * The durable [MirrorDemandInbox] remains authoritative; this bridge only
+ * nudges the foreground scheduler to import and evaluate pending work promptly.
+ */
+internal object ForegroundWorkBridge {
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val lock = Any()
+    private var listener: (() -> Unit)? = null
+    private var pendingSignal = false
+
+    fun attach(onWorkAvailable: () -> Unit) {
+        val shouldEmit = synchronized(lock) {
+            listener = onWorkAvailable
+            val had = pendingSignal
+            pendingSignal = false
+            had
+        }
+        if (shouldEmit) {
+            mainHandler.post { onWorkAvailable() }
+        }
+    }
+
+    fun detach(onWorkAvailable: () -> Unit) {
+        synchronized(lock) {
+            if (listener === onWorkAvailable) {
+                listener = null
+            }
+        }
+    }
+
+    fun notifyWorkAvailable() {
+        val target = synchronized(lock) {
+            val l = listener
+            if (l == null) {
+                pendingSignal = true
+                null
+            } else {
+                l
+            }
+        } ?: return
+        mainHandler.post { target() }
+    }
+
+    internal fun notifyForTests(dispatch: (Runnable) -> Unit): Boolean {
+        val target = synchronized(lock) {
+            val l = listener
+            if (l == null) {
+                pendingSignal = true
+                null
+            } else {
+                l
+            }
+        } ?: return false
+        dispatch(Runnable { target() })
+        return true
+    }
+
+    internal fun clearForTests() {
+        synchronized(lock) {
+            listener = null
+            pendingSignal = false
+        }
+    }
+}
+
+/**
  * Pure, JVM-testable lifecycle transition policy for [MirrorBackgroundService]
  * (`M4` / `OD-146` / `OD-142`): ensures an active headless send is never
  * destroyed mid-transfer when Studio opens in foreground and another trigger
@@ -295,8 +364,9 @@ class MirrorBackgroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (!persistentMode && action == ACTION_ENSURE_PERSISTENT) {
-            // Never leave an idle dataSync fallback service running.
+        if (!persistentMode && action == ACTION_ENSURE_PERSISTENT && !runActive) {
+            // Never leave an idle dataSync fallback service running, while
+            // protecting an already-active headless transfer (`M4`).
             stopServiceCompletely()
             return START_NOT_STICKY
         }
@@ -626,6 +696,7 @@ class MirrorBackgroundService : Service() {
                 if (durableNextDelay != null) {
                     MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
                 }
+                ForegroundWorkBridge.notifyWorkAvailable()
                 stopServiceCompletely()
                 return
             }
@@ -633,6 +704,7 @@ class MirrorBackgroundService : Service() {
                 if (durableNextDelay != null) {
                     MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
                 }
+                ForegroundWorkBridge.notifyWorkAvailable()
                 updateNotification(lastIdleStatusText)
                 if (durableNextDelay != null) {
                     scheduleInServiceDelay(durableNextDelay)
