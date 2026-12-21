@@ -869,6 +869,12 @@ impl ConfigWriteReassembler {
         }
     }
 
+    /// Returns `true` while a multi-chunk `CMD_CONFIG_WRITE` is awaiting
+    /// follow-up `CMD_CONFIG_CHUNK` frames (`T2`).
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub fn reset(&mut self) {
         self.expected_len = 0;
         self.received = 0;
