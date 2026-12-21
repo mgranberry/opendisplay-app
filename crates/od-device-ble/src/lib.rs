@@ -1598,8 +1598,9 @@ async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: ConfigPersist
 ) -> bool {
     let att_payload_cap =
         usize::from(connection.raw().att_mtu().saturating_sub(3)).min(CHARACTERISTIC_CAPACITY);
-    // Reject oversized notifications before trouble-host can silently truncate them to ATT MTU (A10).
-    if payload.len() > att_payload_cap {
+    // trouble-host 0.8.0's notify_raw returns Ok(()) when CCCD notifications are
+    // disabled and silently truncates values larger than ATT MTU - 3 (A10).
+    if !command.should_notify(connection) || payload.len() > att_payload_cap {
         teardown_session(client, sink, persistence, timings, connection, true).await;
         return false;
     }
@@ -1963,8 +1964,8 @@ where
                                     persistence.current_config().len(),
                                 );
                                 // Preflight every chunk's sealed size before emitting any byte (A10).
-                                let mut all_fit = true;
-                                {
+                                let mut all_fit = command.should_notify(connection);
+                                if all_fit {
                                     let blob = persistence.current_config();
                                     let mut cbuf =
                                         [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
