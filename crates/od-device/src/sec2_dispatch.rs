@@ -1,0 +1,388 @@
+//! Modular FW 3.x SEC2 (`0x0055` claiming / `0x0056` auth) per-connection
+//! dispatcher (`OD-29`).
+//!
+//! Kept separate from [`crate::security`] so v1 policy/session code and SEC2
+//! fragment/ECDH orchestration stay small and independently testable.
+
+use od_crypto_rust::handshake::{
+    encode_sec2_fragments, HandshakeError, Sec2AuthDevice, Sec2ClaimDevice, Sec2ClaimOutcome,
+    Sec2Message, Sec2Reassembler, D2H_KEY_SLOT, H2D_KEY_SLOT, SEC2_MAX_BODY_LEN,
+};
+use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
+use od_crypto_rust::{RandomSource, RustCryptoBackend};
+use od_proto::config::FlexBuilder;
+use od_proto::crypto::{CryptoBackend, CRYPTO_KEY_LEN};
+use od_proto::generated::tlv_schema::SecurityConfig;
+use od_proto::generated::wire_constants as wire;
+
+use crate::security::{DeviceAuthSession, EncryptedFrameError, V1_SESSION_KEY_SLOT};
+
+/// Minimum length of a v1 encrypted frame: `[cmd:2][nonce_full:16][len:1][tag:12]`.
+pub const V1_MIN_ENCRYPTED_FRAME_LEN: usize = 2 + 16 + 1 + 12;
+
+/// Result of attempting to unwrap an incoming v1 encrypted frame before dispatch.
+pub enum V1UnwrapOutcome {
+    /// Frame should be dispatched normally as plaintext.
+    Plaintext,
+    /// Frame was decrypted into `plain_out[..len]` with header `[cmd_hi, cmd_lo]`.
+    Decrypted { opcode: u16, plain_len: usize },
+    /// Frame failed decryption/auth/replay; send `error_reply[..reply_len]` and stop.
+    Rejected { reply_len: usize },
+}
+
+/// Attempts to open a v1 encrypted command frame when `auth` holds an active session
+/// and `frame` is neither an always-plaintext opcode nor shorter than the v1 envelope.
+///
+/// On success writes `[cmd_hi, cmd_lo, payload...]` into `plain_out` and returns
+/// `V1UnwrapOutcome::Decrypted`. On failure writes `[RESP_ACK, cmd_lo, 0xFF]` for
+/// integrity errors or `[RESP_NACK, cmd_lo, OD_SEC_NACK_REPLAY]` for replays.
+pub fn try_open_v1_command<R: RandomSource>(
+    auth: &mut DeviceAuthSession,
+    backend: &mut RustCryptoBackend<R, 4>,
+    session_key: &[u8; CRYPTO_KEY_LEN],
+    frame: &[u8],
+    now_ms: u64,
+    plain_out: &mut [u8],
+    error_reply: &mut [u8; 3],
+) -> V1UnwrapOutcome {
+    if !auth.is_authenticated(now_ms) || frame.len() < V1_MIN_ENCRYPTED_FRAME_LEN {
+        return V1UnwrapOutcome::Plaintext;
+    }
+    let opcode = u16::from_be_bytes([frame[0], frame[1]]);
+    if matches!(
+        u32::from(opcode),
+        wire::CMD_READ_IDENT
+            | wire::CMD_READ_MSD
+            | wire::CMD_AUTHENTICATE
+            | wire::CMD_SEC_CLAIM
+            | wire::CMD_SEC_AUTH
+    ) {
+        return V1UnwrapOutcome::Plaintext;
+    }
+    if plain_out.len() < 2 {
+        return V1UnwrapOutcome::Rejected {
+            reply_len: DeviceAuthSession::encode_integrity_failure(opcode, error_reply),
+        };
+    }
+    let _ = backend.set_key::<()>(V1_SESSION_KEY_SLOT, *session_key);
+    match auth.open_v1_command(backend, frame, now_ms, &mut plain_out[2..]) {
+        Ok((op, payload_len)) => {
+            let cmd_bytes = op.to_be_bytes();
+            plain_out[0] = cmd_bytes[0];
+            plain_out[1] = cmd_bytes[1];
+            V1UnwrapOutcome::Decrypted {
+                opcode: op,
+                plain_len: 2 + payload_len,
+            }
+        }
+        Err(EncryptedFrameError::ReplayCounter) => {
+            error_reply[0] = wire::RESP_NACK as u8;
+            error_reply[1] = (opcode & 0xFF) as u8;
+            error_reply[2] = wire::OD_SEC_NACK_REPLAY as u8;
+            V1UnwrapOutcome::Rejected { reply_len: 3 }
+        }
+        Err(_) => V1UnwrapOutcome::Rejected {
+            reply_len: DeviceAuthSession::encode_integrity_failure(opcode, error_reply),
+        },
+    }
+}
+
+/// Seals a plaintext response payload (`reply[2..]` for opcode `opcode`) into a v1
+/// encrypted response frame inside `out`.
+pub fn seal_v1_reply<R: RandomSource>(
+    auth: &mut DeviceAuthSession,
+    backend: &mut RustCryptoBackend<R, 4>,
+    session_key: &[u8; CRYPTO_KEY_LEN],
+    opcode: u16,
+    plain_reply: &[u8],
+    now_ms: u64,
+    out: &mut [u8],
+) -> Result<usize, EncryptedFrameError<<RustCryptoBackend<R, 4> as CryptoBackend>::Error>> {
+    let _ = backend.set_key::<()>(V1_SESSION_KEY_SLOT, *session_key);
+    auth.seal_v1_response(backend, opcode, plain_reply, now_ms, out)
+}
+
+/// Outcome of handling one incoming SEC2 (`0x0055` / `0x0056`) wire fragment.
+#[derive(Debug)]
+pub enum Sec2DispatchOutcome {
+    /// Fragment was not a SEC2 `0x0055` / `0x0056` frame.
+    Unhandled,
+    /// Fragment buffered; waiting for more fragments.
+    NeedMoreFragments,
+    /// Handshake step succeeded and emitted D->H fragments.
+    Replied,
+    /// Claim handshake completed; caller should persist `outcome.k_new` via
+    /// [`build_claimed_security_config`] and commit it to flash.
+    Claimed(Sec2ClaimOutcome),
+    /// Auth handshake completed; session keys have been installed into `backend`.
+    Authenticated { session_timeout_s: u16 },
+    /// Fragment or handshake failed; caller receives the exact error code.
+    Error(u8),
+}
+
+/// Per-connection SEC2 (`0x0055` claiming / `0x0056` auth) fragment + state machine.
+pub struct Sec2SessionDispatcher {
+    reassembler: Sec2Reassembler,
+    claim: Sec2ClaimDevice,
+    auth: Option<Sec2AuthDevice>,
+    frag_max: usize,
+}
+
+impl Sec2SessionDispatcher {
+    /// Creates a dispatcher for a device with `uid`, `dflags`, and default timeout.
+    pub fn new(
+        uid: [u8; UID_LEN],
+        dflags: u8,
+        session_timeout_s: u16,
+        existing_k_dev: Option<&[u8; CRYPTO_KEY_LEN]>,
+        frag_max: usize,
+    ) -> Self {
+        Self {
+            reassembler: Sec2Reassembler::new(),
+            claim: Sec2ClaimDevice::new(uid, dflags, session_timeout_s),
+            auth: existing_k_dev.map(|k| Sec2AuthDevice::new(uid, dflags, k, session_timeout_s)),
+            frag_max,
+        }
+    }
+
+    /// Enables or disables physical/gesture claim mode (`0x0055`).
+    pub fn set_claim_mode(&mut self, active: bool) {
+        self.claim.set_claim_mode(active);
+    }
+
+    /// Clears all in-flight fragment and handshake state on transport disconnect.
+    pub fn on_disconnect(&mut self) {
+        self.reassembler.reset();
+        self.claim.abort();
+    }
+
+    /// Handles one incoming wire fragment, emitting zero or more D->H fragments via `emit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_fragment<R: RandomSource, E>(
+        &mut self,
+        backend: &mut RustCryptoBackend<R, 4>,
+        frame: &[u8],
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        k_new: [u8; CRYPTO_KEY_LEN],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Sec2DispatchOutcome {
+        if frame.len() < 2
+            || frame[0] != 0x00
+            || !matches!(
+                u32::from(frame[1]),
+                wire::CMD_SEC_CLAIM | wire::CMD_SEC_AUTH
+            )
+        {
+            return Sec2DispatchOutcome::Unhandled;
+        }
+        let mut body_buf = [0u8; SEC2_MAX_BODY_LEN];
+        let (cmd_lo, sub_op, body_len) = match self.reassembler.push(frame) {
+            Ok(Some(m)) => {
+                body_buf[..m.body.len()].copy_from_slice(m.body);
+                (m.cmd_lo, m.sub_op, m.body.len())
+            }
+            Ok(None) => return Sec2DispatchOutcome::NeedMoreFragments,
+            Err(_) => return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_MALFORMED as u8),
+        };
+        let msg = Sec2Message {
+            cmd_lo,
+            sub_op,
+            body: &body_buf[..body_len],
+        };
+        let mut out_body = [0u8; SEC2_MAX_BODY_LEN];
+        match u32::from(msg.cmd_lo) {
+            wire::CMD_SEC_CLAIM => self.dispatch_claim(
+                backend,
+                msg,
+                qd,
+                nd,
+                k_new,
+                ecdh_z,
+                &mut out_body,
+                &mut emit,
+            ),
+            wire::CMD_SEC_AUTH => {
+                self.dispatch_auth(backend, msg, qd, nd, ecdh_z, &mut out_body, &mut emit)
+            }
+            _ => Sec2DispatchOutcome::Unhandled,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_claim<R: RandomSource, E>(
+        &mut self,
+        backend: &mut RustCryptoBackend<R, 4>,
+        msg: Sec2Message<'_>,
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        k_new: [u8; CRYPTO_KEY_LEN],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out_body: &mut [u8; SEC2_MAX_BODY_LEN],
+        emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Sec2DispatchOutcome {
+        match u32::from(msg.sub_op) {
+            wire::OD_SEC2_CLAIM_BEGIN => {
+                match self
+                    .claim
+                    .handle_begin(msg.body, qd, nd, k_new, ecdh_z, out_body)
+                {
+                    Ok(n) => {
+                        if encode_sec2_fragments(
+                            msg.cmd_lo,
+                            msg.sub_op,
+                            &out_body[..n],
+                            self.frag_max,
+                            emit,
+                        )
+                        .is_err()
+                        {
+                            return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                        }
+                        Sec2DispatchOutcome::Replied
+                    }
+                    Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
+                }
+            }
+            wire::OD_SEC2_CLAIM_NONCE => match self.claim.handle_nonce::<()>(msg.body, out_body) {
+                Ok((n, _code)) => {
+                    if encode_sec2_fragments(
+                        msg.cmd_lo,
+                        msg.sub_op,
+                        &out_body[..n],
+                        self.frag_max,
+                        emit,
+                    )
+                    .is_err()
+                    {
+                        return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                    }
+                    Sec2DispatchOutcome::Replied
+                }
+                Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
+            },
+            wire::OD_SEC2_CLAIM_CONFIRM => {
+                match self.claim.handle_confirm::<()>(msg.body, out_body) {
+                    Ok((n, outcome)) => {
+                        let _ = backend.set_key::<()>(H2D_KEY_SLOT, outcome.session_keys.k_h2d);
+                        let _ = backend.set_key::<()>(D2H_KEY_SLOT, outcome.session_keys.k_d2h);
+                        if encode_sec2_fragments(
+                            msg.cmd_lo,
+                            msg.sub_op,
+                            &out_body[..n],
+                            self.frag_max,
+                            emit,
+                        )
+                        .is_err()
+                        {
+                            return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                        }
+                        Sec2DispatchOutcome::Claimed(outcome)
+                    }
+                    Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
+                }
+            }
+            wire::OD_SEC2_CLAIM_ABORT | wire::OD_SEC2_CLAIM_EXIT => {
+                self.claim.abort();
+                if encode_sec2_fragments(msg.cmd_lo, msg.sub_op, &[], self.frag_max, emit).is_err()
+                {
+                    return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                }
+                Sec2DispatchOutcome::Replied
+            }
+            _ => Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_MALFORMED as u8),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_auth<R: RandomSource, E>(
+        &mut self,
+        backend: &mut RustCryptoBackend<R, 4>,
+        msg: Sec2Message<'_>,
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out_body: &mut [u8; SEC2_MAX_BODY_LEN],
+        emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Sec2DispatchOutcome {
+        let Some(auth) = self.auth.as_mut() else {
+            return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_NOT_CLAIMED as u8);
+        };
+        match u32::from(msg.sub_op) {
+            wire::OD_SEC2_AUTH_HELLO => match auth.handle_hello(msg.body, qd, nd, ecdh_z, out_body)
+            {
+                Ok(n) => {
+                    if encode_sec2_fragments(
+                        msg.cmd_lo,
+                        msg.sub_op,
+                        &out_body[..n],
+                        self.frag_max,
+                        emit,
+                    )
+                    .is_err()
+                    {
+                        return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                    }
+                    Sec2DispatchOutcome::Replied
+                }
+                Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
+            },
+            wire::OD_SEC2_AUTH_FINISH => match auth.handle_finish::<()>(msg.body, out_body) {
+                Ok((n, outcome)) => {
+                    let _ = backend.set_key::<()>(H2D_KEY_SLOT, outcome.session_keys.k_h2d);
+                    let _ = backend.set_key::<()>(D2H_KEY_SLOT, outcome.session_keys.k_d2h);
+                    if encode_sec2_fragments(
+                        msg.cmd_lo,
+                        msg.sub_op,
+                        &out_body[..n],
+                        self.frag_max,
+                        emit,
+                    )
+                    .is_err()
+                    {
+                        return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                    }
+                    Sec2DispatchOutcome::Authenticated {
+                        session_timeout_s: outcome.session_timeout_s,
+                    }
+                }
+                Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
+            },
+            _ => Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_MALFORMED as u8),
+        }
+    }
+}
+
+fn map_handshake_err<E>(err: HandshakeError<E>) -> u8 {
+    match err {
+        HandshakeError::Rejected(code) => code,
+        HandshakeError::InvalidState => wire::OD_SEC_ERR_BAD_STATE as u8,
+        HandshakeError::MalformedFrame | HandshakeError::BufferTooSmall => {
+            wire::OD_SEC_ERR_MALFORMED as u8
+        }
+        HandshakeError::ProofMismatch | HandshakeError::CommitmentMismatch => {
+            wire::OD_SEC_ERR_AUTH_FAILED as u8
+        }
+        _ => wire::OD_SEC_ERR_CRYPTO_ERROR as u8,
+    }
+}
+
+/// Builds a Flex TLV config blob containing `SecurityConfig` (`0x27`) updated for
+/// a completed SEC2 claim (`k_new`, `encryption_enabled = 1`, `session_timeout_s`).
+pub fn build_claimed_security_config<'a>(
+    k_new: &[u8; CRYPTO_KEY_LEN],
+    session_timeout_s: u16,
+    _base_blob: &[u8],
+    out: &'a mut [u8],
+) -> Result<&'a [u8], od_proto::config::ConfigError> {
+    let mut sec = SecurityConfig::zeroed();
+    sec.set_encryption_enabled(1);
+    sec.set_encryption_key(k_new);
+    sec.set_session_timeout_seconds(session_timeout_s);
+    sec.set_flags(wire::OD_SEC27_AT_REST_SEC2 as u8);
+
+    let mut b = FlexBuilder::new(out)?;
+    b.push(&sec)?;
+    b.finish()
+}

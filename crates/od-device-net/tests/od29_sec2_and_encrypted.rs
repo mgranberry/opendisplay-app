@@ -1,0 +1,487 @@
+//! Standalone `OD-29` integration tests covering:
+//! 1. Legacy v1 encrypted command/response round-trip through `dispatch_frame`
+//!    (`try_open_v1_command` / `seal_v1_reply`), plus distinct `IntegrityFailure`
+//!    (`0xFF`) and replay (`0xF2`) rejections.
+//! 2. FW 3.x SEC2 fragmented claim (`0x0055`) -> durable `SecurityConfig` (`0x27`)
+//!    commit -> restart -> reopen with fragmented `0x0056` mutual auth and sealed
+//!    record verification.
+
+use core::convert::Infallible;
+
+use od_crypto_rust::handshake::{
+    encode_sec2_fragments, Sec2AuthClient, Sec2ClaimClient, D2H_KEY_SLOT, H2D_KEY_SLOT,
+};
+use od_crypto_rust::{RandomSource, RustCryptoBackend};
+use od_device::control::{ControlCommitError, DeviceControl, DeviceIdentConfig, TransferTransport};
+use od_device::ota::{NoopOtaSink, OtaReceiver};
+use od_device::sec2_dispatch::{
+    build_claimed_security_config, seal_v1_reply, try_open_v1_command, Sec2DispatchOutcome,
+    Sec2SessionDispatcher, V1UnwrapOutcome,
+};
+use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
+use od_device::storage::ConfigWriteReassembler;
+use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
+use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
+use od_device_net::session::{dispatch_frame, NetTransferTracker};
+use od_proto::config::{FlexBuilder, FlexEnvelope};
+use od_proto::crypto::{open_sec2_record, sec2_nonce, CryptoBackend, CRYPTO_TAG_LEN};
+use od_proto::generated::tlv_schema::SecurityConfig;
+use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
+use od_proto::identity::FirmwareTarget;
+use od_proto::response::{Response, ResponseDecoder, SessionPhase};
+
+struct SeqRng(u8);
+impl RandomSource for SeqRng {
+    type Error = ();
+    fn fill_random(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        for b in dest.iter_mut() {
+            *b = self.0;
+            self.0 = self.0.wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
+struct NoopDisplaySink;
+impl DisplaySink for NoopDisplaySink {
+    type Error = Infallible;
+    async fn begin_frame(
+        &mut self,
+        _display: DisplayConfiguration,
+        _partial_rect: Option<od_device::PartialRect>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    async fn write_chunk(&mut self, _offset: usize, _data: &[u8]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    async fn refresh(&mut self, _mode: od_device::RefreshMode) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    async fn abort(&mut self) {}
+}
+
+struct TestLockedControl<'a> {
+    display: DisplayConfiguration,
+    config: &'a [u8],
+    rng_seed: u8,
+}
+impl DeviceControl for TestLockedControl<'_> {
+    fn ident(&self) -> DeviceIdentConfig {
+        DeviceIdentConfig {
+            display: self.display,
+            target: FirmwareTarget::Nrf52840,
+            panel_ic_type: 0,
+            board: Some("test"),
+        }
+    }
+    fn current_config(&self) -> &[u8] {
+        self.config
+    }
+    async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+        Ok(())
+    }
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        for b in dest.iter_mut() {
+            *b = self.rng_seed;
+            self.rng_seed = self.rng_seed.wrapping_add(1);
+        }
+        true
+    }
+    fn reboot(&mut self) -> ! {
+        panic!("unexpected reboot")
+    }
+}
+
+#[test]
+fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and_replay() {
+    use od_crypto_rust::handshake::V1AuthClient;
+
+    let key = [0x91u8; 16];
+    let mut sec = SecurityConfig::zeroed();
+    sec.set_encryption_enabled(1);
+    sec.set_encryption_key(&key);
+    sec.set_session_timeout_seconds(60);
+    let mut blob = [0u8; 256];
+    let mut b = FlexBuilder::new(&mut blob).unwrap();
+    b.push(&sec).unwrap();
+    let config = b.finish().unwrap();
+
+    let display = DisplayConfiguration {
+        width: 8,
+        height: 8,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let mut device = SharedDevice::<64>::new(display).unwrap();
+    let gen = device.connect().unwrap();
+    let mut sink = NoopDisplaySink;
+    let mut control = TestLockedControl {
+        display,
+        config,
+        rng_seed: 0x33,
+    };
+    let mut ota_sink = NoopOtaSink;
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = OtaReceiver::default();
+    let mut auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
+    let mut chunk_buf = [0u8; 64];
+    let mut scratch = [0u8; 256];
+    let mut dev_backend = RustCryptoBackend::new(SeqRng(0x10));
+    let mut cli_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(0x90));
+
+    let mut send_plain = |frame: &[u8],
+                          now_ms: u64,
+                          device: &mut SharedDevice<64>,
+                          auth: &mut DeviceAuthSession|
+     -> Vec<u8> {
+        let mut out = Vec::new();
+        futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
+            gen,
+            frame,
+            now_ms,
+            device,
+            &mut sink,
+            &mut control,
+            &mut ota_sink,
+            &mut cfg_writer,
+            &mut ota_rx,
+            auth,
+            &mut cadence,
+            &mut tracker,
+            &mut chunk_buf,
+            &mut scratch,
+            || now_ms,
+            async |r| {
+                out.extend_from_slice(r);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        out
+    };
+
+    // 1. Complete v1 mutual-auth handshake over dispatch_frame.
+    let chal = send_plain(
+        &[0x00, wire::CMD_AUTHENTICATE as u8],
+        1_000,
+        &mut device,
+        &mut auth,
+    );
+    let mut cli = V1AuthClient::new(key);
+    let mut req2 = [0u8; 40];
+    let req2_len = cli
+        .handle_challenge_with_nonce::<()>([0x44u8; 16], &chal, &mut req2)
+        .unwrap();
+    let proof_reply = send_plain(&req2[..req2_len], 1_100, &mut device, &mut auth);
+    let mut cli_sess = cli.verify_proof::<()>(&proof_reply).unwrap();
+    let session_key = cli_sess.session_key;
+    cli_backend
+        .set_key::<()>(H2D_KEY_SLOT, session_key)
+        .unwrap();
+
+    // 2. Client seals a valid CMD_DIRECT_WRITE_START and sends it encrypted.
+    let mut sealed_cmd = [0u8; 64];
+    let sealed_len = cli_sess
+        .seal_command(
+            &mut cli_backend,
+            wire::CMD_DIRECT_WRITE_START as u16,
+            &[],
+            &mut sealed_cmd,
+        )
+        .unwrap();
+
+    // Tampered tag MUST return distinct 0xFF IntegrityFailure and NOT start upload.
+    let mut tampered = sealed_cmd[..sealed_len].to_vec();
+    *tampered.last_mut().unwrap() ^= 0x40;
+    let mut plain_buf = [0u8; 64];
+    let mut err_reply = [0u8; 3];
+    match try_open_v1_command(
+        &mut auth,
+        &mut dev_backend,
+        &session_key,
+        &tampered,
+        1_200,
+        &mut plain_buf,
+        &mut err_reply,
+    ) {
+        V1UnwrapOutcome::Rejected { reply_len } => {
+            assert_eq!(
+                ResponseDecoder::decode(
+                    CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16),
+                    SessionPhase::Reply,
+                    &err_reply[..reply_len],
+                ),
+                Ok(Response::IntegrityFailure {
+                    opcode: CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16),
+                })
+            );
+        }
+        _ => panic!("expected IntegrityFailure on tampered encrypted frame"),
+    }
+    assert!(!device.is_upload_active());
+
+    // Valid encrypted command decrypts, dispatches through dispatch_frame, and seals reply.
+    let (opcode, plain_len) = match try_open_v1_command(
+        &mut auth,
+        &mut dev_backend,
+        &session_key,
+        &sealed_cmd[..sealed_len],
+        1_201,
+        &mut plain_buf,
+        &mut err_reply,
+    ) {
+        V1UnwrapOutcome::Decrypted { opcode, plain_len } => (opcode, plain_len),
+        _ => panic!("expected Decrypted outcome for valid encrypted frame"),
+    };
+    assert_eq!(opcode, wire::CMD_DIRECT_WRITE_START as u16);
+
+    let plain_reply = send_plain(&plain_buf[..plain_len], 1_201, &mut device, &mut auth);
+    assert_eq!(
+        plain_reply,
+        vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+    );
+    assert!(device.is_upload_active());
+
+    // Seal response and verify client decrypts exact ACK payload.
+    let mut sealed_resp = [0u8; 64];
+    let rlen = seal_v1_reply(
+        &mut auth,
+        &mut dev_backend,
+        &session_key,
+        opcode,
+        &plain_reply,
+        1_201,
+        &mut sealed_resp,
+    )
+    .unwrap();
+    let mut cli_plain = [0u8; 64];
+    let (rop, rplen) = cli_sess
+        .open_response(&mut cli_backend, &sealed_resp[..rlen], &mut cli_plain)
+        .unwrap();
+    assert_eq!(rop, opcode);
+    assert_eq!(&cli_plain[..rplen], plain_reply.as_slice());
+
+    // Replaying the same encrypted frame MUST return OD_SEC_NACK_REPLAY (0xF2).
+    match try_open_v1_command(
+        &mut auth,
+        &mut dev_backend,
+        &session_key,
+        &sealed_cmd[..sealed_len],
+        1_202,
+        &mut plain_buf,
+        &mut err_reply,
+    ) {
+        V1UnwrapOutcome::Rejected { reply_len } => {
+            assert_eq!(
+                &err_reply[..reply_len],
+                &[
+                    wire::RESP_NACK as u8,
+                    wire::CMD_DIRECT_WRITE_START as u8,
+                    wire::OD_SEC_NACK_REPLAY as u8,
+                ]
+            );
+        }
+        _ => panic!("expected Replay rejection"),
+    }
+}
+
+#[test]
+fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
+    let uid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+    let dflags = 0x01u8;
+    let qc = [0x11u8; 64];
+    let qd = [0x22u8; 64];
+    let nc = [0xC0u8; 16];
+    let nd = [0xD0u8; 16];
+    let k_new = [0xE0u8; 16];
+    let z = [0x7Au8; 32];
+    let timeout_s = 3600u16;
+    let frag_max = 20usize;
+
+    let mut dev_backend = RustCryptoBackend::new(SeqRng(1));
+    let mut cli_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(2));
+
+    // 1. Fragmented 0x0055 CLAIM handshake through Sec2SessionDispatcher.
+    let mut dev = Sec2SessionDispatcher::new(uid, dflags, timeout_s, None, frag_max);
+    dev.set_claim_mode(true);
+    let mut cli = Sec2ClaimClient::new(uid, qc, nc);
+
+    let send_frags = |cmd_lo: u8,
+                      sub_op: u8,
+                      body: &[u8],
+                      dev: &mut Sec2SessionDispatcher,
+                      backend: &mut RustCryptoBackend<SeqRng, 4>|
+     -> (Sec2DispatchOutcome, Vec<u8>) {
+        let mut h2d = Vec::new();
+        encode_sec2_fragments(cmd_lo, sub_op, body, frag_max, |f| {
+            h2d.push(f.to_vec());
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let mut d2h_frags = Vec::new();
+        let mut last_outcome = Sec2DispatchOutcome::NeedMoreFragments;
+        for f in &h2d {
+            last_outcome = dev.handle_fragment(
+                backend,
+                f,
+                qd,
+                nd,
+                k_new,
+                |_| Ok::<_, ()>(z),
+                |out| {
+                    d2h_frags.push(out.to_vec());
+                    Ok(())
+                },
+            );
+        }
+        let mut body_out = Vec::new();
+        for f in &d2h_frags {
+            body_out.extend_from_slice(&f[4..]);
+        }
+        (last_outcome, body_out)
+    };
+
+    let mut buf = [0u8; 96];
+    let begin_len = cli.encode_begin_body(frag_max as u8, &mut buf).unwrap();
+    let (out1, begin_reply) = send_frags(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        &buf[..begin_len],
+        &mut dev,
+        &mut dev_backend,
+    );
+    assert!(matches!(out1, Sec2DispatchOutcome::Replied));
+
+    let nonce_len = cli
+        .handle_begin_reply(&begin_reply, |_| Ok::<_, ()>(z), &mut buf)
+        .unwrap();
+    let (out2, nonce_reply) = send_frags(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_NONCE as u8,
+        &buf[..nonce_len],
+        &mut dev,
+        &mut dev_backend,
+    );
+    assert!(matches!(out2, Sec2DispatchOutcome::Replied));
+
+    let (confirm_len, _cli_code) = cli
+        .handle_nonce_reply::<()>(&nonce_reply, &mut buf)
+        .unwrap();
+    let (out3, confirm_reply) = send_frags(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_CONFIRM as u8,
+        &buf[..confirm_len],
+        &mut dev,
+        &mut dev_backend,
+    );
+    let Sec2DispatchOutcome::Claimed(claim_outcome) = out3 else {
+        panic!("expected Claimed outcome, got {out3:?}");
+    };
+    let cli_claim = cli.handle_confirm_reply::<()>(&confirm_reply).unwrap();
+    assert_eq!(cli_claim.k_new, k_new);
+    assert_eq!(claim_outcome.k_new, k_new);
+
+    // 2. Durably commit SecurityConfig (0x27) into a new Flex config blob.
+    let mut base_buf = [0u8; 64];
+    let base_blob = FlexBuilder::new(&mut base_buf).unwrap().finish().unwrap();
+    let mut committed_buf = [0u8; 256];
+    let committed = build_claimed_security_config(
+        &claim_outcome.k_new,
+        claim_outcome.session_timeout_s,
+        base_blob,
+        &mut committed_buf,
+    )
+    .unwrap();
+
+    // Parse back after simulated restart.
+    let parsed_sec = FlexEnvelope::parse(committed)
+        .unwrap()
+        .tlvs()
+        .get::<SecurityConfig>()
+        .unwrap()
+        .expect("committed SecurityConfig present");
+    assert_eq!(parsed_sec.encryption_enabled(), 1);
+    assert_eq!(parsed_sec.encryption_key(), &k_new);
+    assert_eq!(parsed_sec.session_timeout_seconds(), timeout_s);
+
+    // 3. Reopen after restart with a fresh Sec2SessionDispatcher and run 0x0056 AUTH.
+    let mut dev_after = Sec2SessionDispatcher::new(
+        uid,
+        dflags,
+        parsed_sec.session_timeout_seconds(),
+        Some(parsed_sec.encryption_key()),
+        frag_max,
+    );
+    let mut dev_backend_after = RustCryptoBackend::new(SeqRng(3));
+    let mut auth_cli = Sec2AuthClient::new(uid, parsed_sec.encryption_key(), qc, nc);
+
+    let hello_len = auth_cli
+        .encode_hello_body(frag_max as u8, &mut buf)
+        .unwrap();
+    let (a1, hello_reply) = send_frags(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello_len],
+        &mut dev_after,
+        &mut dev_backend_after,
+    );
+    assert!(matches!(a1, Sec2DispatchOutcome::Replied));
+
+    let finish_len = auth_cli
+        .handle_hello_reply(&hello_reply, |_| Ok::<_, ()>(z), &mut buf)
+        .unwrap();
+    let (a2, finish_reply) = send_frags(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &buf[..finish_len],
+        &mut dev_after,
+        &mut dev_backend_after,
+    );
+    assert!(matches!(
+        a2,
+        Sec2DispatchOutcome::Authenticated {
+            session_timeout_s: 3600
+        }
+    ));
+    let cli_auth = auth_cli.handle_finish_reply::<()>(&finish_reply).unwrap();
+    cli_backend
+        .set_key::<()>(H2D_KEY_SLOT, cli_auth.session_keys.k_h2d)
+        .unwrap();
+    cli_backend
+        .set_key::<()>(D2H_KEY_SLOT, cli_auth.session_keys.k_d2h)
+        .unwrap();
+
+    // Verify reopened session keys seal & open a real SEC2 D->H record.
+    let nonce = sec2_nonce(true, 1);
+    let mut payload = [0x00, 0x41];
+    let mut tag = [0u8; CRYPTO_TAG_LEN];
+    dev_backend_after
+        .seal_in_place(
+            D2H_KEY_SLOT,
+            &nonce,
+            &[0x02, wire::OD_SEC2_SEALED_STATUS as u8],
+            &mut payload,
+            &mut tag,
+        )
+        .unwrap();
+    let mut frame = Vec::new();
+    frame.push(wire::OD_SEC2_SEALED_STATUS as u8);
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    frame.extend_from_slice(&tag);
+    let mut pt = [0u8; 16];
+    let mut last_ctr = 0u32;
+    let n = open_sec2_record(
+        &mut cli_backend,
+        D2H_KEY_SLOT,
+        &frame,
+        &mut pt,
+        &mut last_ctr,
+    )
+    .unwrap();
+    assert_eq!(&pt[..n], &[0x00, 0x41]);
+    assert_eq!(last_ctr, 1);
+}
