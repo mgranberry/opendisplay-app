@@ -5,7 +5,10 @@ import '../android/mirror_rules.dart';
 import '../android/notification_mirror_bridge.dart';
 import '../android/quick_send_bridge.dart';
 import '../android/widget_mirror_bridge.dart';
+import '../intake/image_intake.dart';
 import '../shell/studio_capabilities.dart';
+
+ImageIntakeDriver _createNoopIntakeDriver() => const NoopImageIntakeDriver();
 
 /// Platform entry-point configuration (`OD-147`).
 ///
@@ -18,6 +21,7 @@ class StudioPlatformConfig {
     this.autoDiscoverOnBoot,
     this.enableForegroundMirrorScheduler,
     this.clock = DateTime.now,
+    this.createImageIntakeDriver,
     this.createNotificationMirrorDriver,
     this.createWidgetMirrorDriver,
     this.createQuickSendDriver,
@@ -39,6 +43,7 @@ class StudioPlatformConfig {
       autoDiscoverOnBoot: autoDiscoverOnBoot,
       enableForegroundMirrorScheduler: enableForegroundMirrorScheduler,
       clock: clock,
+      createImageIntakeDriver: isAndroid ? null : _createNoopIntakeDriver,
     );
   }
 
@@ -46,6 +51,7 @@ class StudioPlatformConfig {
   const StudioPlatformConfig.portable({
     this.autoDiscoverOnBoot = false,
     this.clock = DateTime.now,
+    this.createImageIntakeDriver = _createNoopIntakeDriver,
     this.createNotificationMirrorDriver,
     this.createWidgetMirrorDriver,
     this.createQuickSendDriver,
@@ -59,6 +65,7 @@ class StudioPlatformConfig {
   final bool? enableForegroundMirrorScheduler;
   final DateTime Function() clock;
 
+  final ImageIntakeDriver Function()? createImageIntakeDriver;
   final NotificationMirrorDriver Function()? createNotificationMirrorDriver;
   final WidgetMirrorDriver Function()? createWidgetMirrorDriver;
   final QuickSendDriver Function()? createQuickSendDriver;

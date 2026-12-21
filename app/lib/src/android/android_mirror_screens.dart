@@ -40,6 +40,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
             key: const ValueKey('mirror_view'),
             padding: const EdgeInsets.all(16),
             children: [
+              _buildSavedMirrorRulesCard(context, mode: mode),
               _buildInlineMirrorPreviewCard(context),
               _buildNotificationMirrorSection(context),
             ],
@@ -48,6 +49,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
             key: const ValueKey('widgets_view'),
             padding: const EdgeInsets.all(16),
             children: [
+              _buildSavedMirrorRulesCard(context, mode: mode),
               _buildInlineMirrorPreviewCard(context),
               _buildWidgetStudioSection(context),
               const SizedBox(height: 12),
@@ -58,7 +60,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
             key: const ValueKey('widgets_and_mirror_view'),
             padding: const EdgeInsets.all(16),
             children: [
-              _buildSavedMirrorRulesCard(context),
+              _buildSavedMirrorRulesCard(context, mode: mode),
               _buildInlineMirrorPreviewCard(context),
               if (feature.capabilities.notificationMirror)
                 _buildNotificationMirrorSection(context),
@@ -410,8 +412,27 @@ class AndroidMirrorScreenHost extends StatelessWidget {
     );
   }
 
-  Widget _buildSavedMirrorRulesCard(BuildContext context) {
-    final rules = feature.ruleStore.rules;
+  Widget _buildSavedMirrorRulesCard(
+    BuildContext context, {
+    required AndroidMirrorScreenMode mode,
+  }) {
+    final rules = feature.ruleStore.rules
+        .where((r) {
+          return switch (mode) {
+            AndroidMirrorScreenMode.notificationsOnly =>
+              r.kind == MirrorRuleKind.notification,
+            AndroidMirrorScreenMode.widgetsOnly =>
+              r.kind == MirrorRuleKind.widget ||
+                  r.kind == MirrorRuleKind.layout,
+            AndroidMirrorScreenMode.grouped =>
+              (r.kind == MirrorRuleKind.notification &&
+                      feature.capabilities.notificationMirror) ||
+                  ((r.kind == MirrorRuleKind.widget ||
+                          r.kind == MirrorRuleKind.layout) &&
+                      feature.capabilities.widgetMirror),
+          };
+        })
+        .toList(growable: false);
     if (rules.isEmpty) return const SizedBox.shrink();
     final bg = feature.bgMirrorStatus;
     return Padding(
@@ -814,7 +835,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                 ),
                 value: mocks.widgetMirrorEnabled,
-                onChanged: mocks.setWidgetMirrorEnabled,
+                onChanged: feature.setWidgetsEnabled,
               ),
               const SizedBox(height: 4),
               Wrap(
@@ -1014,7 +1035,9 @@ class AndroidMirrorScreenHost extends StatelessWidget {
         onItemResized: (item) =>
             unawaited(feature.refreshSingleLayoutItem(item)),
         onAddWidget: () => unawaited(_addWidgetToLayout(context)),
-        onAddNotification: () => unawaited(_addNotificationToLayout(context)),
+        onAddNotification: feature.capabilities.notificationMirror
+            ? () => unawaited(_addNotificationToLayout(context))
+            : null,
         onRefreshPreviews: () => unawaited(feature.refreshLayoutPreviews()),
         onSendLayout: () => unawaited(feature.sendComposedLayout()),
         autoRuleEnabled: layoutRule?.enabled ?? false,

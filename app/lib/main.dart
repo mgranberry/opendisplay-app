@@ -178,7 +178,12 @@ class _StudioShellPageState extends State<StudioShellPage>
     _ownsIntake = widget.intakeController == null;
     _intake =
         widget.intakeController ??
-        ImageIntakeController(driver: AndroidImageIntakeDriver());
+        ImageIntakeController(
+          driver: _capabilities.galleryInput
+              ? (_platformConfig.createImageIntakeDriver?.call() ??
+                    AndroidImageIntakeDriver())
+              : const NoopImageIntakeDriver(),
+        );
     _intake.addListener(_onIntakeChanged);
 
     _ownsMocks = widget.mockStore == null;
@@ -186,7 +191,9 @@ class _StudioShellPageState extends State<StudioShellPage>
     _mocks.addListener(_onMocksChanged);
 
     unawaited(_controller.initialize());
-    unawaited(_intake.initialize());
+    if (_capabilities.galleryInput) {
+      unawaited(_intake.initialize());
+    }
     unawaited(_ble.loadRememberedDevices());
 
     if (_capabilities.hasAnyMirrorSource) {
@@ -636,6 +643,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     final cardCallbacks = DisplayCardViewCallbacks(
       ble: _ble,
       intake: _intake,
+      allowGalleryInput: _capabilities.galleryInput,
       colorModeWire: _colorModeWire,
       selectedDriveMode: _selectedDriveMode,
       decodedBlePreview: _decodedBlePreview,
@@ -714,7 +722,9 @@ class _StudioShellPageState extends State<StudioShellPage>
             decodedPreview: _decodedPreview,
             showWidgetMirrorToggle: _capabilities.widgetMirror,
             widgetMirrorEnabled: _mocks.widgetMirrorEnabled,
-            onWidgetMirrorEnabledChanged: _mocks.setWidgetMirrorEnabled,
+            onWidgetMirrorEnabledChanged: _androidMirror != null
+                ? _androidMirror!.setWidgetsEnabled
+                : _mocks.setWidgetMirrorEnabled,
             onShowSnack: _showSnack,
           ),
         };

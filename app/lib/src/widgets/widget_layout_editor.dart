@@ -19,7 +19,7 @@ class WidgetLayoutEditorCard extends StatefulWidget {
     required this.itemPreviews,
     required this.onBoardChanged,
     required this.onAddWidget,
-    required this.onAddNotification,
+    this.onAddNotification,
     required this.onRefreshPreviews,
     required this.onSendLayout,
     required this.autoRuleEnabled,
@@ -40,7 +40,7 @@ class WidgetLayoutEditorCard extends StatefulWidget {
   onCommitBoard;
   final ValueChanged<WidgetLayoutItem>? onItemResized;
   final VoidCallback onAddWidget;
-  final VoidCallback onAddNotification;
+  final VoidCallback? onAddNotification;
   final VoidCallback onRefreshPreviews;
   final VoidCallback onSendLayout;
   final bool autoRuleEnabled;
@@ -847,11 +847,12 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   icon: const Icon(Icons.widgets_outlined, size: 16),
                   label: const Text('Add Widget'),
                 ),
-                OutlinedButton.icon(
-                  onPressed: widget.onAddNotification,
-                  icon: const Icon(Icons.notifications_outlined, size: 16),
-                  label: const Text('Add Alert'),
-                ),
+                if (widget.onAddNotification != null)
+                  OutlinedButton.icon(
+                    onPressed: widget.onAddNotification,
+                    icon: const Icon(Icons.notifications_outlined, size: 16),
+                    label: const Text('Add Alert'),
+                  ),
                 FilledButton.icon(
                   onPressed: widget.board.items.isEmpty
                       ? null

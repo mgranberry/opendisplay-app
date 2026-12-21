@@ -731,6 +731,8 @@ void main() {
         MethodChannel('org.opendisplay.studio/notification_mirror'),
         MethodChannel('org.opendisplay.studio/widget_mirror'),
         MethodChannel('org.opendisplay.studio/quick_send'),
+        MethodChannel('org.opendisplay.studio/image_intake'),
+        MethodChannel('org.opendisplay.studio/image_intake_events'),
       ];
       for (final ch in mirrorChannels) {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -777,6 +779,20 @@ void main() {
             throw StateError('bg mirror status must not be queried'),
       );
 
+      // Boot WITHOUT injecting intakeController so production StudioPlatformConfig.portable()
+      // exercises its default NoopImageIntakeDriver (zero Android intake channel calls).
+      await tester.pumpWidget(
+        OpenDisplayStudioApp(
+          platformConfig: portableConfig,
+          bridge: _OfflineBridge(),
+          bleController: ble,
+          mockStore: mocks,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(androidChannelCalls, 0);
+
+      // Re-mount with controllable intake for subsequent in-memory test steps.
       await tester.pumpWidget(
         OpenDisplayStudioApp(
           platformConfig: portableConfig,
@@ -1523,6 +1539,117 @@ void main() {
       expect(cancelledReq.panelRefreshCounter, 0);
       expect(rendezvous.activeDeviceLeases, 0);
 
+      ble.dispose();
+      await bleDriver.dispose();
+    },
+  );
+
+  testWidgets(
+    'OD-147 desktop widgetsOnly shows scoped Saved Auto-Mirror Rules, hides Add Alert when notificationMirror=false, and disabling widgets drops delayed snapshot',
+    (tester) async {
+      tester.view.physicalSize = const Size(1100, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final bleDriver = _StubBleDriver();
+      final tag = frb_ble.BleDiscoveredTag(
+        deviceKey: 'ble:AA:BB:CC:DD:EE:11',
+        scanGeneration: BigInt.one,
+        localName: 'Office 7.5',
+        rssi: -48,
+        hasMsd: true,
+      );
+      final ble = _ControllableBleController(
+        driver: bleDriver,
+        initialTags: [tag],
+      );
+      const clockWidget = BoundAndroidWidget(
+        appWidgetId: 77,
+        label: 'Desk Clock',
+        provider: 'com.example/.ClockWidget',
+        packageName: 'com.example',
+      );
+      final widgetDriver = _DelayedWidgetDriver()..bound.add(clockWidget);
+      final ruleStore = MirrorRuleStore(persistence: _MemoryRulePersistence());
+      await ruleStore.upsert(
+        MirrorRule(
+          id: MirrorRule.widgetId(77),
+          kind: MirrorRuleKind.widget,
+          sourceId: '77',
+          label: 'Desk Clock',
+          targetDeviceKeys: [tag.deviceKey],
+          minIntervalSeconds: 300,
+        ),
+      );
+      await ruleStore.upsert(
+        MirrorRule(
+          id: MirrorRule.notificationId('com.dexcom.g7'),
+          kind: MirrorRuleKind.notification,
+          sourceId: 'com.dexcom.g7',
+          label: 'Dexcom G7',
+          targetDeviceKeys: [tag.deviceKey],
+          minIntervalSeconds: 60,
+        ),
+      );
+
+      final config = StudioPlatformConfig(
+        capabilities: const StudioCapabilities(
+          notificationMirror: false,
+          widgetMirror: true,
+          quickSend: false,
+          galleryInput: false,
+        ),
+        autoDiscoverOnBoot: false,
+        enableForegroundMirrorScheduler: false,
+        createWidgetMirrorDriver: () => widgetDriver,
+        createMirrorRuleStore: () => ruleStore,
+        queryBackgroundMirrorStatus: () async => const {},
+      );
+
+      await tester.pumpWidget(
+        OpenDisplayStudioApp(
+          platformConfig: config,
+          initialDestination: StudioDestination.widgets,
+          bridge: _OfflineBridge(),
+          bleController: ble,
+          mirrorRuleStore: ruleStore,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Desktop widgetsOnly renders Saved Auto-Mirror Rules + Run Now, scoped to widget/layout rules!
+      expect(find.byKey(const ValueKey('widgets_view')), findsOneWidget);
+      expect(find.text('Saved Auto-Mirror Rules'), findsOneWidget);
+      expect(find.text('Run Now'), findsOneWidget);
+      expect(find.text('Dexcom G7'), findsNothing);
+      // Start an in-flight widget snapshot, then disable Widget Mirroring before it resolves.
+      final snapGate = Completer<Uint8List?>();
+      widgetDriver.snapshotGate = snapGate;
+      await tester.tap(find.text('Snapshot'));
+      await tester.pump();
+      await tester.tap(find.text('Enable Widget Mirroring'));
+      await tester.pump();
+
+      // Complete delayed snapshot AFTER widgets disabled -> must be rejected!
+      snapGate.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 1, 2, 3]));
+      await tester.pumpAndSettle();
+      expect(find.text('Open in Studio'), findsNothing);
+
+      // Scroll down to WidgetLayoutEditorCard: notificationMirror=false hides 'Add Alert'.
+      await tester.drag(
+        find.byKey(const ValueKey('widgets_view')),
+        const Offset(0, -600),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Add Widget'), findsOneWidget);
+      expect(find.text('Add Alert'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      ruleStore.dispose();
       ble.dispose();
       await bleDriver.dispose();
     },

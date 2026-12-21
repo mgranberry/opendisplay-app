@@ -76,7 +76,7 @@ class QuickSendCoordinator {
     final cfg = ble.selectedTagConfig;
     final targetName =
         cfg?.friendlyName ?? selected?.localName ?? selected?.deviceKey;
-    final state = ble.isUploading
+    final state = (selected != null && ble.isUploadingDevice(selected.deviceKey))
         ? 'uploading'
         : (selected == null
               ? 'no_device'
@@ -93,8 +93,10 @@ class QuickSendCoordinator {
   }
 
   _QuickSendAdmission _checkAdmission(frb_ble.BleDiscoveredTag? selected) {
-    if (ble.isUploading) return _QuickSendAdmission.busy;
     if (selected == null) return _QuickSendAdmission.noDevice;
+    if (ble.isUploadingDevice(selected.deviceKey)) {
+      return _QuickSendAdmission.busy;
+    }
     if (ble.hasUncertainUpload(selected.deviceKey)) {
       return _QuickSendAdmission.uncertainUpload;
     }
@@ -177,7 +179,7 @@ class QuickSendCoordinator {
         return;
       }
 
-      unawaited(onSendToSelectedTag(trigger: 'quick_send'));
+      await onSendToSelectedTag(trigger: 'quick_send');
     } finally {
       _busy = false;
     }

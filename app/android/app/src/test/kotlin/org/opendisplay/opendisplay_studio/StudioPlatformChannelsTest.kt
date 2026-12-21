@@ -731,4 +731,51 @@ class StudioPlatformChannelsTest {
         activityReg.close()
         headlessReg.close()
     }
+
+    @Test
+    fun deviceStoreRevisionCommitterIgnoresNestedFieldsArraysAndStringValues() {
+        val trickyExisting = """
+            {
+              "note": "\"revision\": 999, \"schemaVersion\": 99",
+              "targets": [
+                "\"revision\": 888",
+                {"targetId": "A", "revision": 777, "schemaVersion": 88}
+              ],
+              "schemaVersion": 2,
+              "revision": 7
+            }
+        """.trimIndent()
+        assertEquals(2L, DeviceStoreRevisionCommitter.extractTopLevelIntField(trickyExisting, "schemaVersion"))
+        assertEquals(7L, DeviceStoreRevisionCommitter.extractTopLevelIntField(trickyExisting, "revision"))
+
+        var stored: String? = trickyExisting
+        val badAttempt = DeviceStoreRevisionCommitter.commit(
+            expectedRevision = 777L,
+            nextRevision = 778L,
+            candidateJson = """{"schemaVersion":2,"revision":778,"targets":[]}""",
+            readCurrent = { stored },
+            writeNew = { next -> stored = next; true },
+        )
+        assertEquals(false, badAttempt["committed"])
+        assertEquals(true, badAttempt["conflict"])
+        assertEquals(7L, badAttempt["currentRevision"])
+
+        val goodCandidate = """
+            {
+              "targets": [{"targetId": "A", "revision": 777}],
+              "note": "hello, \"revision\": 555",
+              "revision": 8,
+              "schemaVersion": 2
+            }
+        """.trimIndent()
+        val okAttempt = DeviceStoreRevisionCommitter.commit(
+            expectedRevision = 7L,
+            nextRevision = 8L,
+            candidateJson = goodCandidate,
+            readCurrent = { stored },
+            writeNew = { next -> stored = next; true },
+        )
+        assertEquals(true, okAttempt["committed"])
+        assertEquals(8L, okAttempt["revision"])
+    }
 }

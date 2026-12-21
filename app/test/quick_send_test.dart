@@ -210,6 +210,10 @@ class _FakeBleController extends BleBridgeController {
   bool get isUploading => _fakeUploading;
 
   @override
+  bool isUploadingDevice(String deviceKey) =>
+      _fakeUploading && _fakeSelected?.deviceKey == deviceKey;
+
+  @override
   bool get isScanning => _fakeScanning;
 
   @override

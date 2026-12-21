@@ -117,6 +117,34 @@ abstract class ImageIntakeDriver {
   Future<Uint8List> readItemBytes(IntakeItem item);
 }
 
+/// Portable no-op intake driver that touches zero Android platform channels
+/// (`OD-147`). Used when `StudioCapabilities.galleryInput` is `false` or on
+/// non-Android portable targets; still supports in-memory images via
+/// [ImageIntakeController.loadInMemoryImage].
+class NoopImageIntakeDriver implements ImageIntakeDriver {
+  const NoopImageIntakeDriver();
+
+  @override
+  Stream<ImageIntakeBatch> get incomingShareStream => const Stream.empty();
+
+  @override
+  Future<ImageIntakeBatch?> getInitialSharedBatch() async => null;
+
+  @override
+  Future<ImageIntakeBatch?> pickVisualMedia({
+    required bool allowMultiple,
+    int maxItems = 10,
+    ImageRetentionMode retention = ImageRetentionMode.transient,
+  }) async => null;
+
+  @override
+  Future<void> clearTransientIntakeCache() async {}
+
+  @override
+  Future<Uint8List> readItemBytes(IntakeItem item) async =>
+      item.inlineBytes ?? Uint8List(0);
+}
+
 class AndroidImageIntakeDriver implements ImageIntakeDriver {
   AndroidImageIntakeDriver({
     MethodChannel? methodChannel,

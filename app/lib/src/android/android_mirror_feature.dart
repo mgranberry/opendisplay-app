@@ -393,10 +393,36 @@ class AndroidMirrorFeature extends ChangeNotifier {
     _safeNotify();
   }
 
+  /// Invalidates all cached and in-flight widget/layout previews when widget
+  /// mirroring is disabled (`OD-147`).
+  void invalidateWidgetPreviews() {
+    _layoutCacheGeneration++;
+    _layoutItemPreviews.clear();
+    _layoutItemPreviewGen.clear();
+    if (!_lastMirrorPreviewIsNotification) {
+      _mirrorPreviewGeneration++;
+      _lastMirrorPreviewPng = null;
+      _lastMirrorPreviewLabel = null;
+      _lastMirrorPreviewId = null;
+      _lastMirrorPreviewWidth = 0;
+      _lastMirrorPreviewHeight = 0;
+    }
+    _safeNotify();
+  }
+
   void setNotificationsEnabled(bool enabled) {
     mocks.setMirrorNotificationsEnabled(enabled);
     if (!enabled) {
       invalidateNotificationPreviews();
+    } else {
+      _safeNotify();
+    }
+  }
+
+  void setWidgetsEnabled(bool enabled) {
+    mocks.setWidgetMirrorEnabled(enabled);
+    if (!enabled) {
+      invalidateWidgetPreviews();
     } else {
       _safeNotify();
     }
@@ -746,7 +772,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
 
   Future<void> snapshotAndroidWidget(BoundAndroidWidget bound) async {
     final wm = widgetMirror;
-    if (_disposed || wm == null) return;
+    if (_disposed || wm == null || !mocks.widgetMirrorEnabled) return;
     final gen = ++_mirrorPreviewGeneration;
     final metrics = resolveDisplayMetrics();
     final png = await wm.captureSnapshot(
@@ -755,7 +781,11 @@ class AndroidMirrorFeature extends ChangeNotifier {
       height: metrics.panelHeight,
       targetDensity: metrics.effectiveDensity,
     );
-    if (_disposed || gen != _mirrorPreviewGeneration) return;
+    if (_disposed ||
+        gen != _mirrorPreviewGeneration ||
+        !mocks.widgetMirrorEnabled) {
+      return;
+    }
     // Reject delayed snapshot if the widget was removed while capturing.
     final stillBound = wm.boundWidgets.any(
       (w) => w.appWidgetId == bound.appWidgetId,
@@ -809,7 +839,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     if (item.kind == LayoutItemKind.widget) {
       final wm = widgetMirror;
       final wid = int.tryParse(item.sourceId);
-      if (wm == null || wid == null) return;
+      if (wm == null || wid == null || !mocks.widgetMirrorEnabled) return;
       snap = await wm.captureSnapshot(
         appWidgetId: wid,
         width: rect.width,
@@ -817,6 +847,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
         scaleFactor: item.scaleFactor,
         targetDensity: metrics.effectiveDensity,
       );
+      if (!mocks.widgetMirrorEnabled) return;
     } else {
       final notif = notificationMirror;
       if (notif == null || !notif.accessEnabled) return;
@@ -872,7 +903,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
       if (item.kind == LayoutItemKind.widget) {
         final wm = widgetMirror;
         final wid = int.tryParse(item.sourceId);
-        if (wm == null || wid == null) continue;
+        if (wm == null || wid == null || !mocks.widgetMirrorEnabled) continue;
         snap = await wm.captureSnapshot(
           appWidgetId: wid,
           width: rect.width,
@@ -880,6 +911,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
           scaleFactor: item.scaleFactor,
           targetDensity: metrics.effectiveDensity,
         );
+        if (!mocks.widgetMirrorEnabled) return null;
       } else {
         final notif = notificationMirror;
         if (notif == null || !notif.accessEnabled) continue;
@@ -1098,7 +1130,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     onShowSnack(
       'Auto-updating ${item.appLabel} → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
     );
-    unawaited(runDueAutoMirrorRules());
+    scheduleMirrorWork(const Duration(milliseconds: 250));
   }
 
   Future<void> toggleWidgetAutoRule(
@@ -1139,7 +1171,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     onShowSnack(
       'Auto-updating ${bound.label} → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
     );
-    unawaited(runDueAutoMirrorRules());
+    scheduleMirrorWork(const Duration(milliseconds: 250));
   }
 
   Future<void> toggleLayoutAutoRule(bool enable) async {
@@ -1181,6 +1213,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     onShowSnack(
       'Auto-updating layout → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
     );
+    scheduleMirrorWork(const Duration(milliseconds: 250));
   }
 
   void _safeNotify() {

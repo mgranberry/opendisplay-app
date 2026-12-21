@@ -43,10 +43,12 @@ class DisplayCardViewCallbacks {
     required this.onDriveModeChanged,
     required this.onSendToSelectedTag,
     required this.onDismissReport,
+    this.allowGalleryInput = true,
   });
 
   final BleBridgeController ble;
   final ImageIntakeController intake;
+  final bool allowGalleryInput;
   final int colorModeWire;
   final int? selectedDriveMode;
   final ui.Image? decodedBlePreview;
@@ -102,12 +104,14 @@ class DisplayCardViewCallbacks {
       onClaim: () => ble.claimTag(tag.deviceKey),
       onIgnore: () => ble.ignoreTag(tag.deviceKey),
       onPickPhoto: () {
+        if (!allowGalleryInput) return;
         if (!isSelected) {
           ble.selectTag(tag);
         }
         unawaited(intake.pickSingle());
       },
       onPickMultiple: () {
+        if (!allowGalleryInput) return;
         if (!isSelected) {
           ble.selectTag(tag);
         }

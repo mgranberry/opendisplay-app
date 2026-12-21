@@ -1001,13 +1001,15 @@ object DeviceStoreRevisionCommitter {
     /** Process-wide serialization lock shared across all Flutter engines. */
     val PROCESS_LOCK: Any = Any()
 
-    private fun extractTopLevelIntField(json: String?, fieldName: String): Long? {
+    internal fun extractTopLevelIntField(json: String?, fieldName: String): Long? {
         if (json.isNullOrBlank()) return null
         val s = json.trim()
         if (!s.startsWith("{") || !s.endsWith("}")) return null
         var i = 0
         val n = s.length
-        var depth = 0
+        var braceDepth = 0
+        var bracketDepth = 0
+        var expectingTopKey = false
         var inString = false
         var escape = false
         while (i < n) {
@@ -1025,15 +1027,36 @@ object DeviceStoreRevisionCommitter {
             }
             when (ch) {
                 '{' -> {
-                    depth++
+                    braceDepth++
+                    if (braceDepth == 1 && bracketDepth == 0) {
+                        expectingTopKey = true
+                    }
                     i++
                 }
                 '}' -> {
-                    depth--
+                    if (braceDepth == 1 && bracketDepth == 0) {
+                        expectingTopKey = false
+                    }
+                    braceDepth--
+                    i++
+                }
+                '[' -> {
+                    bracketDepth++
+                    i++
+                }
+                ']' -> {
+                    bracketDepth--
+                    i++
+                }
+                ',' -> {
+                    if (braceDepth == 1 && bracketDepth == 0) {
+                        expectingTopKey = true
+                    }
                     i++
                 }
                 '"' -> {
-                    if (depth == 1) {
+                    if (braceDepth == 1 && bracketDepth == 0 && expectingTopKey) {
+                        expectingTopKey = false
                         val keyStart = i + 1
                         var j = keyStart
                         var esc = false
