@@ -59,7 +59,8 @@ const PANEL: DrivePreset = DrivePreset {
 const X4_PANEL_IC_TYPE: u16 = PANEL.panel_ic_type;
 const X4_WIDTH: u16 = PANEL.width;
 const X4_HEIGHT: u16 = PANEL.height;
-const FRAME_CAPACITY: usize = 96_000;
+/// Streaming frame-size upper bound (allocates zero RAM; allows up to 13.3" 4bpp Spectra 6).
+const FRAME_CAPACITY: usize = 1_048_576;
 const X4_COLOR_SCHEME: u8 = if cfg!(feature = "gray4") {
     wire::ColorScheme::Gray4 as u8
 } else {

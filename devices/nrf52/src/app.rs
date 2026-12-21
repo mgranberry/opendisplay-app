@@ -20,7 +20,8 @@ use od_proto::identity::FirmwareTarget;
 use static_cell::StaticCell;
 
 use crate::en04::{build_en04_config, PANEL};
-const FRAME_CAPACITY: usize = 96_000;
+/// Streaming frame-size upper bound (allocates zero RAM; allows up to 13.3" 4bpp Spectra 6).
+const FRAME_CAPACITY: usize = 1_048_576;
 
 pub static TELEMETRY: BoardTelemetry = BoardTelemetry::new();
 
