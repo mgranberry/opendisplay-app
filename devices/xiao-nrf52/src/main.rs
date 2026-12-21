@@ -373,9 +373,14 @@ async fn main(spawner: Spawner) {
         enter_time: 1,
         exit_time: 2,
     });
-    let ext_qspi = Qspi::new(
+    let mut ext_qspi = Qspi::new(
         p.QSPI, Irqs, p.P0_21, p.P0_25, p.P0_20, p.P0_24, p.P0_22, p.P0_23, qspi_cfg,
     );
+    // Release P25Q16H from Deep Power-Down (0xAB) left by stage-2 bootloader drop.
+    let _ = ext_qspi.blocking_custom_instruction(0xAB, &[], &mut []);
+    cortex_m::asm::delay(3200); // >30 us tRES1 at 64 MHz
+    let mut jedec = [0u8; 3];
+    let _ = ext_qspi.blocking_custom_instruction(0x9F, &[], &mut jedec);
     let qspi_dfu = ota::init_qspi_dfu(ext_qspi);
 
     if boot_usb {
@@ -440,7 +445,12 @@ async fn main(spawner: Spawner) {
     if boot_usb {
         Timer::after_millis(2500).await;
     }
-    usb_println!("stage 3: flash (QSPI DFU 896K)");
+    usb_println!(
+        "stage 3: flash (QSPI DFU 896K jedec={:02x}{:02x}{:02x})",
+        jedec[0],
+        jedec[1],
+        jedec[2]
+    );
     Timer::after_millis(20).await;
 
     static SHARED_FLASH: StaticCell<SharedFlash> = StaticCell::new();

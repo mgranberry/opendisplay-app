@@ -222,10 +222,12 @@ impl<'a> NrfOtaSink<'a> {
             .await
             .map_err(|_| OtaErrorCode::FlashError)?;
         reset_log::progress(Phase::Verifying, self.stage_base);
-        let mut written = [0u8; READBACK_LEN];
+        #[repr(align(4))]
+        struct AlignedReadback([u8; READBACK_LEN]);
+        let mut written = AlignedReadback([0u8; READBACK_LEN]);
         for (index, expected) in stage[..aligned_len].chunks(READBACK_LEN).enumerate() {
             let offset = self.stage_base + (index * READBACK_LEN) as u32;
-            let readback = &mut written[..expected.len()];
+            let readback = &mut written.0[..expected.len()];
             dfu.read(offset, readback)
                 .await
                 .map_err(|_| OtaErrorCode::FlashError)?;

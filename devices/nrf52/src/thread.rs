@@ -377,7 +377,9 @@ pub async fn run_thread_server<
         let mut udp_tx = [0u8; UDP_TX_BUF_LEN];
         let mut rx_buf = [0u8; FRAME_RX_BUF_LEN];
         let mut chunk_buf = [0u8; CHUNK_BUF_LEN];
-        let mut config_scratch = [0u8; 4096];
+        #[repr(align(4))]
+        struct AlignedScratch([u8; 4096]);
+        let mut config_scratch = AlignedScratch([0u8; 4096]);
         let mut cadence = RadioCadence::new(RadioCadenceConfig {
             idle_poll_ms: u32::from(idle_ms),
             active_poll_ms: u32::from(active_ms),
@@ -428,7 +430,7 @@ pub async fn run_thread_server<
                         &mut cadence,
                         &mut rx_buf,
                         &mut chunk_buf,
-                        &mut config_scratch,
+                        &mut config_scratch.0,
                         || Instant::now().as_millis(),
                     )
                     .await;
@@ -481,7 +483,7 @@ pub async fn run_thread_server<
                         &mut udp_ota_rx,
                         &mut cadence,
                         &mut chunk_buf,
-                        &mut config_scratch,
+                        &mut config_scratch.0,
                         || Instant::now().as_millis(),
                         async |reply| {
                             udp_sock

@@ -38,9 +38,12 @@ fn main() -> ! {
     });
 
     // Seeed XIAO nRF52840 Plus onboard P25Q16H QSPI NOR pins.
-    let ext_flash = Qspi::new(
+    let mut ext_flash = Qspi::new(
         p.QSPI, Irqs, p.P0_21, p.P0_25, p.P0_20, p.P0_24, p.P0_22, p.P0_23, qspi_cfg,
     );
+    // Wake P25Q16H out of Deep Power-Down (0xAB) left by a previous boot or app drop.
+    let _ = ext_flash.blocking_custom_instruction(0xAB, &[], &mut []);
+    cortex_m::asm::delay(3200); // >30 us tRES1 at 64 MHz
     let dfu = Mutex::new(RefCell::new(ext_flash));
 
     let config = BootLoaderConfig::from_linkerfile_blocking(&nvmc, &dfu, &nvmc);
