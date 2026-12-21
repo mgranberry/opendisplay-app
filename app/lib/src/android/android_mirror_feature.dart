@@ -590,8 +590,12 @@ class AndroidMirrorFeature extends ChangeNotifier {
             (notificationMirror?.accessEnabled ?? false),
         widgetsEnabled: capabilities.widgetMirror && mocks.widgetMirrorEnabled,
         getLivePolicy: _currentMirrorPolicy,
-        getCapturedNotifications: () async =>
-            notificationMirror?.notifications ?? const [],
+        getCapturedNotifications: () async {
+          if (_disposed) return const [];
+          final mirror = notificationMirror;
+          if (mirror == null) return const [];
+          return mirror.fetchLiveNotifications();
+        },
         getNotificationAssets: notificationMirror != null
             ? notificationMirror!.getAssets
             : (_) async => null,

@@ -25,6 +25,75 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
+ * Pure, JVM-testable lifecycle transition policy for [MirrorBackgroundService]
+ * (`M4` / `OD-146` / `OD-142`): ensures an active headless send is never
+ * destroyed mid-transfer when Studio opens in foreground and another trigger
+ * arrives, while preserving rule revocation and clean handoff on completion.
+ */
+internal enum class HeadlessTriggerDecision {
+    STOP_REVOKED,
+    COALESCE_ACTIVE_RUN,
+    DEFER_TO_FOREGROUND_AND_STOP,
+    DEFER_TO_FOREGROUND_KEEP_PERSISTENT,
+    START_RUN,
+}
+
+internal enum class HeadlessCompletionDecision {
+    HANDOFF_TO_FOREGROUND_AND_STOP,
+    HANDOFF_TO_FOREGROUND_KEEP_PERSISTENT,
+    SCHEDULE_RERUN_AND_KEEP_PERSISTENT,
+    SCHEDULE_RERUN_AND_STOP,
+    IDLE_KEEP_PERSISTENT,
+    IDLE_STOP,
+}
+
+internal object HeadlessRunLifecyclePolicy {
+    fun onTrigger(
+        hasEnabledRules: Boolean,
+        runActive: Boolean,
+        isInForeground: Boolean,
+        persistentMode: Boolean,
+    ): HeadlessTriggerDecision {
+        if (!hasEnabledRules) return HeadlessTriggerDecision.STOP_REVOKED
+        if (runActive) return HeadlessTriggerDecision.COALESCE_ACTIVE_RUN
+        if (isInForeground) {
+            return if (persistentMode) {
+                HeadlessTriggerDecision.DEFER_TO_FOREGROUND_KEEP_PERSISTENT
+            } else {
+                HeadlessTriggerDecision.DEFER_TO_FOREGROUND_AND_STOP
+            }
+        }
+        return HeadlessTriggerDecision.START_RUN
+    }
+
+    fun onRunCompleted(
+        pendingRerun: Boolean,
+        isInForeground: Boolean,
+        keepPersistent: Boolean,
+    ): HeadlessCompletionDecision {
+        if (pendingRerun && isInForeground) {
+            return if (keepPersistent) {
+                HeadlessCompletionDecision.HANDOFF_TO_FOREGROUND_KEEP_PERSISTENT
+            } else {
+                HeadlessCompletionDecision.HANDOFF_TO_FOREGROUND_AND_STOP
+            }
+        }
+        if (pendingRerun) {
+            return if (keepPersistent) {
+                HeadlessCompletionDecision.SCHEDULE_RERUN_AND_KEEP_PERSISTENT
+            } else {
+                HeadlessCompletionDecision.SCHEDULE_RERUN_AND_STOP
+            }
+        }
+        return if (keepPersistent) {
+            HeadlessCompletionDecision.IDLE_KEEP_PERSISTENT
+        } else {
+            HeadlessCompletionDecision.IDLE_STOP
+        }
+    }
+}
+
+/**
  * Persistent `connectedDevice` foreground service (when auto-mirror rules are
  * enabled) that hosts a short-lived headless [FlutterEngine] on demand to run
  * `backgroundMirrorEntrypoint()` via `libod_bridge.so` (BLE + LAN).
@@ -271,25 +340,40 @@ class MirrorBackgroundService : Service() {
     }
 
     private fun beginRunIfAllowed(action: String) {
-        if (!MirrorJobScheduler.hasEnabledRules(applicationContext)) {
-            stopServiceCompletely()
-            return
-        }
-        if (MainActivity.isInForeground) {
-            // Foreground UI's MirrorDispatcher already handles updates while open.
-            MirrorJobScheduler.recordStatus(
-                applicationContext,
-                "deferred",
-                "Skipped headless run while app is in foreground",
+        when (
+            HeadlessRunLifecyclePolicy.onTrigger(
+                hasEnabledRules = MirrorJobScheduler.hasEnabledRules(applicationContext),
+                runActive = runActive,
+                isInForeground = MainActivity.isInForeground,
+                persistentMode = persistentMode,
             )
-            if (!persistentMode) {
+        ) {
+            HeadlessTriggerDecision.STOP_REVOKED -> {
                 stopServiceCompletely()
+                return
             }
-            return
-        }
-        if (runActive) {
-            pendingRerun = true
-            return
+            HeadlessTriggerDecision.COALESCE_ACTIVE_RUN -> {
+                pendingRerun = true
+                return
+            }
+            HeadlessTriggerDecision.DEFER_TO_FOREGROUND_AND_STOP -> {
+                MirrorJobScheduler.recordStatus(
+                    applicationContext,
+                    "deferred",
+                    "Skipped headless run while app is in foreground",
+                )
+                stopServiceCompletely()
+                return
+            }
+            HeadlessTriggerDecision.DEFER_TO_FOREGROUND_KEEP_PERSISTENT -> {
+                MirrorJobScheduler.recordStatus(
+                    applicationContext,
+                    "deferred",
+                    "Skipped headless run while app is in foreground",
+                )
+                return
+            }
+            HeadlessTriggerDecision.START_RUN -> Unit
         }
 
         mainHandler.removeCallbacks(delayedRunRunnable)
@@ -531,22 +615,55 @@ class MirrorBackgroundService : Service() {
         // Dart-vs-native delay merge).
         MirrorWakePlanReader.invalidateCache()
         val durableNextDelay = MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
-        if (shouldRerun && !MainActivity.isInForeground) {
-            MirrorJobScheduler.scheduleDelayed(applicationContext, IMMEDIATE_TRIGGER_DEBOUNCE_MS)
-        } else if (durableNextDelay != null) {
-            MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
-        }
-
-        if (!persistentMode || !needsPersistentStandby(applicationContext)) {
-            stopServiceCompletely()
-            return
-        }
-
-        updateNotification(lastIdleStatusText)
-        if (shouldRerun && !MainActivity.isInForeground) {
-            scheduleInServiceDelay(IMMEDIATE_TRIGGER_DEBOUNCE_MS)
-        } else if (durableNextDelay != null) {
-            scheduleInServiceDelay(durableNextDelay)
+        val keepPersistent = persistentMode && needsPersistentStandby(applicationContext)
+        val completion = HeadlessRunLifecyclePolicy.onRunCompleted(
+            pendingRerun = shouldRerun,
+            isInForeground = MainActivity.isInForeground,
+            keepPersistent = keepPersistent,
+        )
+        when (completion) {
+            HeadlessCompletionDecision.HANDOFF_TO_FOREGROUND_AND_STOP -> {
+                if (durableNextDelay != null) {
+                    MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
+                }
+                stopServiceCompletely()
+                return
+            }
+            HeadlessCompletionDecision.HANDOFF_TO_FOREGROUND_KEEP_PERSISTENT -> {
+                if (durableNextDelay != null) {
+                    MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
+                }
+                updateNotification(lastIdleStatusText)
+                if (durableNextDelay != null) {
+                    scheduleInServiceDelay(durableNextDelay)
+                }
+            }
+            HeadlessCompletionDecision.SCHEDULE_RERUN_AND_STOP -> {
+                MirrorJobScheduler.scheduleDelayed(applicationContext, IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+                stopServiceCompletely()
+                return
+            }
+            HeadlessCompletionDecision.SCHEDULE_RERUN_AND_KEEP_PERSISTENT -> {
+                MirrorJobScheduler.scheduleDelayed(applicationContext, IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+                updateNotification(lastIdleStatusText)
+                scheduleInServiceDelay(IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+            }
+            HeadlessCompletionDecision.IDLE_STOP -> {
+                if (durableNextDelay != null) {
+                    MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
+                }
+                stopServiceCompletely()
+                return
+            }
+            HeadlessCompletionDecision.IDLE_KEEP_PERSISTENT -> {
+                if (durableNextDelay != null) {
+                    MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
+                }
+                updateNotification(lastIdleStatusText)
+                if (durableNextDelay != null) {
+                    scheduleInServiceDelay(durableNextDelay)
+                }
+            }
         }
     }
 

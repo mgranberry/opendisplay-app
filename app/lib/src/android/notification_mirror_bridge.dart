@@ -329,6 +329,20 @@ class NotificationMirrorController extends ChangeNotifier {
     _safeNotify();
   }
 
+  /// Fetches a live notification snapshot directly from [driver] (triggering
+  /// bounded native RemoteViews recapture when eligible, `M3a`) while fencing
+  /// disposal and newer stream generations without recursively notifying.
+  Future<List<CapturedNotification>> fetchLiveNotifications() async {
+    if (_disposed || !_accessEnabled) return const [];
+    final gen = _generation;
+    final items = await driver.getCapturedNotifications();
+    if (_disposed) return const [];
+    if (gen == _generation) {
+      _notifications = items;
+    }
+    return _notifications;
+  }
+
   Future<NotificationAssets?> getAssets(String key) async {
     if (_disposed) return null;
     return driver.getNotificationAssets(key);

@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:opendisplay_studio/src/android/android_mirror_feature.dart';
 import 'package:opendisplay_studio/src/android/mirror_dispatcher.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
@@ -11,9 +13,11 @@ import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/shell/studio_capabilities.dart';
 
 class _InMemoryPersistence extends MirrorRulePersistence {
   String? _json;
+  String? _policyJson;
 
   @override
   Future<String?> loadJson() async => _json;
@@ -21,6 +25,14 @@ class _InMemoryPersistence extends MirrorRulePersistence {
   @override
   Future<void> saveJson(String json) async {
     _json = json;
+  }
+
+  @override
+  Future<String?> loadPolicyJson() async => _policyJson;
+
+  @override
+  Future<void> savePolicyJson(String json) async {
+    _policyJson = json;
   }
 
   @override
@@ -372,5 +384,294 @@ void main() {
         ruleStore.dispose();
       },
     );
+
+    test(
+      'M3a: AndroidMirrorFeature foreground retry fetches live native notifications without stream event',
+      () async {
+        final healthyPng = await _make400x400RemoteView(drawBlackRect: true);
+        final driver = _ControllableNotificationDriver(
+          initial: const [
+            CapturedNotification(
+              key: 'k-fg',
+              packageName: 'com.dexcom.g7',
+              appLabel: 'Dexcom',
+              title: '',
+              text: '',
+              subText: '',
+              postTimeMs: 1000,
+              expectsRemoteView: true,
+              hasRemoteView: false,
+            ),
+          ],
+          assets: {'k-fg': NotificationAssets(remoteViewPng: healthyPng)},
+        );
+
+        final ruleStore = MirrorRuleStore(persistence: _InMemoryPersistence());
+        await ruleStore.load();
+        await ruleStore.savePolicy(
+          const MirrorPolicy(
+            notificationsEnabled: true,
+            privacyFilter: MirrorPrivacyFilter.full,
+          ),
+        );
+        await ruleStore.upsert(
+          MirrorRule(
+            id: MirrorRule.notificationId('com.dexcom.g7'),
+            kind: MirrorRuleKind.notification,
+            sourceId: 'com.dexcom.g7',
+            label: 'Dexcom',
+            targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
+            privacyFilter: MirrorPrivacyFilter.full,
+            minIntervalSeconds: 0,
+            enabled: true,
+          ),
+        );
+
+        final ble = _RecordingBleController(
+          driver: _StubBleDriver(),
+          store: _InMemoryDeviceStore(
+            jsonEncode({
+              'devices': [
+                {
+                  'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
+                  'name': 'Tag A',
+                  'transport': 'ble',
+                  'claimed': true,
+                },
+              ],
+            }),
+          ),
+        );
+        await ble.loadRememberedDevices();
+
+        final mocks = StudioMockStore()
+          ..setMirrorNotificationsEnabled(true)
+          ..setPrivacyFilter(MirrorPrivacyFilter.full);
+
+        final feature = AndroidMirrorFeature(
+          capabilities: const StudioCapabilities.android(),
+          ble: ble,
+          mocks: mocks,
+          resolveDimensions: () => (width: 800, height: 480),
+          resolveDisplayMetrics: () =>
+              const DisplayMetricsSpec(panelWidth: 800, panelHeight: 480),
+          onShowSnack: (_) {},
+          createNotificationDriver: () => driver,
+          createRuleStore: () => ruleStore,
+          queryBackgroundStatus: () async => const {},
+          enableForegroundScheduler: false,
+        );
+        feature.start();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        final readsAfterInit = driver.fetchCount;
+
+        // First foreground dispatch sees missing RemoteViews -> defers 5s, zero uploads.
+        final r1 = await feature.runDueAutoMirrorRules();
+        expect(driver.fetchCount, greaterThan(readsAfterInit));
+        expect(ble.uploadCount, 0);
+        expect(r1?.nextPendingDelayMs, 5000);
+
+        // Next native fetch returns healthy recaptured data with NO stream event!
+        final readsBeforeRetry = driver.fetchCount;
+        driver.nextSnapshot = const [
+          CapturedNotification(
+            key: 'k-fg',
+            packageName: 'com.dexcom.g7',
+            appLabel: 'Dexcom',
+            title: '',
+            text: '',
+            subText: '',
+            postTimeMs: 1000,
+            expectsRemoteView: true,
+            hasRemoteView: true,
+          ),
+        ];
+
+        final r2 = await feature.runDueAutoMirrorRules();
+        expect(driver.fetchCount, greaterThan(readsBeforeRetry));
+        expect(ble.uploadCount, 1);
+        expect(r2?.sent, 1);
+        expect(r2?.nextPendingDelayMs, isNull);
+
+        feature.dispose();
+        ble.dispose();
+      },
+    );
+
+    test(
+      'M3b: layout rule stops 5s retries after exhausted RemoteViews without uploading incomplete board, and delivers on healthy repost',
+      () async {
+        final ruleStore = MirrorRuleStore(persistence: _InMemoryPersistence());
+        final layoutStore = WidgetLayoutStore(mirrorRuleStore: ruleStore);
+        await ruleStore.savePolicy(
+          const MirrorPolicy(
+            notificationsEnabled: true,
+            widgetsEnabled: true,
+            privacyFilter: MirrorPrivacyFilter.full,
+          ),
+        );
+        await layoutStore.load();
+        final board = WidgetLayoutBoard(
+          id: 'default',
+          name: 'Default',
+          items: const [
+            WidgetLayoutItem(
+              id: 'n1',
+              kind: LayoutItemKind.notification,
+              sourceId: 'com.dexcom.g7',
+              label: 'Dexcom',
+              x: 0,
+              y: 0,
+              w: 0.5,
+              h: 1.0,
+              privacyFilter: MirrorPrivacyFilter.full,
+            ),
+            WidgetLayoutItem(
+              id: 'w1',
+              kind: LayoutItemKind.widget,
+              sourceId: '42',
+              label: 'Clock',
+              x: 0.5,
+              y: 0,
+              w: 0.5,
+              h: 1.0,
+            ),
+          ],
+        );
+        await layoutStore.saveBoard(board);
+        await ruleStore.upsert(
+          MirrorRule(
+            id: MirrorRule.layoutId(board.id),
+            kind: MirrorRuleKind.layout,
+            sourceId: board.id,
+            label: 'Default',
+            targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
+            privacyFilter: MirrorPrivacyFilter.full,
+            minIntervalSeconds: 0,
+            enabled: true,
+          ),
+        );
+
+        final ble = _RecordingBleController(
+          driver: _StubBleDriver(),
+          store: _InMemoryDeviceStore(
+            jsonEncode({
+              'devices': [
+                {
+                  'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
+                  'name': 'Tag A',
+                  'transport': 'ble',
+                  'claimed': true,
+                },
+              ],
+            }),
+          ),
+        );
+        await ble.loadRememberedDevices();
+
+        final healthyPng = await _make400x400RemoteView(drawBlackRect: true);
+        var snapshot = const [
+          CapturedNotification(
+            key: 'k-layout-ex',
+            packageName: 'com.dexcom.g7',
+            appLabel: 'Dexcom',
+            title: '',
+            text: '',
+            subText: '',
+            postTimeMs: 1000,
+            expectsRemoteView: true,
+            hasRemoteView: false,
+            remoteViewRecaptureExhausted: true,
+          ),
+        ];
+
+        final dispatcher = MirrorDispatcher(
+          ble: ble,
+          ruleStore: ruleStore,
+          layoutStore: layoutStore,
+          notificationsEnabled: true,
+          widgetsEnabled: true,
+          getCapturedNotifications: () async => snapshot,
+          getNotificationAssets: (_) async =>
+              snapshot.first.hasRemoteView
+                  ? NotificationAssets(remoteViewPng: healthyPng)
+                  : null,
+          captureWidgetSnapshot: ({
+            required int appWidgetId,
+            required int width,
+            required int height,
+            required double scaleFactor,
+            required double targetDensity,
+          }) async => healthyPng, // Widget tile is healthy, notification tile exhausted!
+        );
+
+        // Exhausted notification tile on mixed board -> zero upload (no incomplete board!) and NO 5s retry!
+        final r1 = await dispatcher.dispatchDue();
+        expect(ble.uploadCount, 0);
+        expect(r1.sent, 0);
+        expect(r1.skipped, 1);
+        expect(r1.nextPendingDelayMs, isNull);
+
+        // Later healthy repost arrives -> full mixed board uploads once.
+        snapshot = const [
+          CapturedNotification(
+            key: 'k-layout-ex',
+            packageName: 'com.dexcom.g7',
+            appLabel: 'Dexcom',
+            title: '',
+            text: '',
+            subText: '',
+            postTimeMs: 2000,
+            expectsRemoteView: true,
+            hasRemoteView: true,
+            remoteViewRecaptureExhausted: false,
+          ),
+        ];
+        final r2 = await dispatcher.dispatchDue();
+        expect(ble.uploadCount, 1);
+        expect(r2.sent, 1);
+
+        ble.dispose();
+        layoutStore.dispose();
+        ruleStore.dispose();
+      },
+    );
   });
+}
+
+class _ControllableNotificationDriver implements NotificationMirrorDriver {
+  _ControllableNotificationDriver({
+    required List<CapturedNotification> initial,
+    this.assets = const {},
+  }) : nextSnapshot = initial;
+
+  List<CapturedNotification> nextSnapshot;
+  final Map<String, NotificationAssets> assets;
+  final StreamController<List<CapturedNotification>> _events =
+      StreamController<List<CapturedNotification>>.broadcast();
+  int fetchCount = 0;
+
+  @override
+  Future<bool> isAccessEnabled() async => true;
+
+  @override
+  Future<void> openAccessSettings() async {}
+
+  @override
+  Future<List<CapturedNotification>> getCapturedNotifications() async {
+    fetchCount++;
+    return nextSnapshot;
+  }
+
+  @override
+  Future<NotificationAssets?> getNotificationAssets(String key) async =>
+      assets[key];
+
+  @override
+  Future<void> clearNotifications() async {
+    nextSnapshot = const [];
+  }
+
+  @override
+  Stream<List<CapturedNotification>> get notificationEvents => _events.stream;
 }

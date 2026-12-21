@@ -48,10 +48,10 @@ class NotificationMirrorInboxPolicyTest {
                 picturePng = null,
                 largeIconPng = null,
             )
-            // First post records durable demand.
             val recorded1 = NotificationMirrorService.ingestPosted(
-                sampleMeta(postTimeMs = 1000L, fingerprint = "4:0:aaa"),
+                sampleMeta(postTimeMs = 1000L, fingerprint = "4:0:0:aaa"),
                 assets1,
+                nowMs = 1000L,
             ) { pkg, ver ->
                 MirrorDemandInbox.recordPackageChangeToFile(
                     inboxFile,
@@ -68,8 +68,9 @@ class NotificationMirrorInboxPolicyTest {
 
             // Unchanged control (same contentFingerprint, bumped postTimeMs) -> no new demand.
             val recordedUnchanged = NotificationMirrorService.ingestPosted(
-                sampleMeta(postTimeMs = 2000L, fingerprint = "4:0:aaa"),
+                sampleMeta(postTimeMs = 2000L, fingerprint = "4:0:0:aaa"),
                 assets1,
+                nowMs = 2000L,
             ) { pkg, ver ->
                 MirrorDemandInbox.recordPackageChangeToFile(
                     inboxFile,
@@ -80,18 +81,21 @@ class NotificationMirrorInboxPolicyTest {
                 )
             }
             assertFalse(recordedUnchanged)
-            assertEquals(ev1, MirrorDemandInbox.readSnapshotFromFile(inboxFile).entries["com.dexcom.g7"]!!.eventNumber)
+            assertEquals(
+                ev1,
+                MirrorDemandInbox.readSnapshotFromFile(inboxFile).entries["com.dexcom.g7"]!!.eventNumber,
+            )
 
-            // Changed RemoteViews bitmap (e.g. changed pixel outside naive source crop,
-            // inside target-scaled watch region) -> MUST record durable demand.
+            // Changed RemoteViews bitmap -> MUST record durable demand.
             val assets2 = NotificationMirrorService.NotificationAssets(
                 remoteViewPng = byteArrayOf(1, 2, 3, 99),
                 picturePng = null,
                 largeIconPng = null,
             )
             val recorded2 = NotificationMirrorService.ingestPosted(
-                sampleMeta(postTimeMs = 3000L, fingerprint = "4:0:bbb"),
+                sampleMeta(postTimeMs = 3000L, fingerprint = "4:0:0:bbb"),
                 assets2,
+                nowMs = 3000L,
             ) { pkg, ver ->
                 MirrorDemandInbox.recordPackageChangeToFile(
                     inboxFile,
@@ -111,125 +115,236 @@ class NotificationMirrorInboxPolicyTest {
     }
 
     @Test
-    fun m3_failedRemoteViewRecordsDurableDemand_andBoundedRecaptureRecoversThenStops() {
-        val inboxFile = File.createTempFile("od_m3_inbox_", ".json")
+    fun m3c_immediateReadsDoNotBurnBudget_spacedRetriesRecoverAndCoalesce() {
+        val inboxFile = File.createTempFile("od_m3c_inbox_", ".json")
         inboxFile.delete()
         try {
-            // 1. Initial post with failed RemoteViews inflation -> MUST still record durable demand.
-            val recorded = NotificationMirrorService.ingestPosted(
-                sampleMeta(
-                    postTimeMs = 1000L,
-                    expectsRemoteView = true,
-                    hasRemoteView = false,
-                    fingerprint = "0:0:empty",
-                ),
-                assets = null,
-            ) { pkg, ver ->
-                MirrorDemandInbox.recordPackageChangeToFile(
-                    inboxFile,
-                    pkg,
-                    MirrorDemandInbox.CHANGE_UPDATED,
-                    ver,
-                    nowMs = 1000L,
-                )
-            }
-            assertTrue(recorded)
+            val t0 = 10_000L
+            assertTrue(
+                NotificationMirrorService.ingestPosted(
+                    sampleMeta(
+                        postTimeMs = t0,
+                        expectsRemoteView = true,
+                        hasRemoteView = false,
+                        fingerprint = "0:0:0:empty",
+                    ),
+                    assets = null,
+                    nowMs = t0,
+                ) { pkg, ver ->
+                    MirrorDemandInbox.recordPackageChangeToFile(
+                        inboxFile,
+                        pkg,
+                        MirrorDemandInbox.CHANGE_UPDATED,
+                        ver,
+                        nowMs = t0,
+                    )
+                },
+            )
             assertEquals(1, MirrorDemandInbox.readSnapshotFromFile(inboxFile).entries.size)
 
-            // 2. First recapture attempt still fails -> increments count, not yet exhausted.
+            // Three immediate reads right after post (e.g. 3 targets in one dispatch)
+            // MUST NOT burn recapture attempts!
             var calls = 0
+            repeat(3) { i ->
+                assertFalse(
+                    NotificationMirrorService.recaptureMissingRemoteViews(nowMs = t0 + i * 100L) {
+                        calls++
+                        NotificationMirrorService.RecaptureLookupResult.StillMissing
+                    },
+                )
+            }
+            assertEquals(0, calls)
+            assertEquals(0, NotificationMirrorService.getCaptured().single()["remoteViewRecaptureAttempts"])
+
+            // At t0 + 5000ms (first retry), 3 back-to-back reads coalesce to 1 attempt.
             assertTrue(
-                NotificationMirrorService.recaptureMissingRemoteViews {
+                NotificationMirrorService.recaptureMissingRemoteViews(nowMs = t0 + 5_000L) {
                     calls++
-                    null
+                    NotificationMirrorService.RecaptureLookupResult.StillMissing
                 },
             )
+            repeat(2) {
+                assertFalse(
+                    NotificationMirrorService.recaptureMissingRemoteViews(nowMs = t0 + 5_050L) {
+                        calls++
+                        NotificationMirrorService.RecaptureLookupResult.StillMissing
+                    },
+                )
+            }
             assertEquals(1, calls)
-            var current = NotificationMirrorService.getCaptured().single()
-            assertEquals(false, current["hasRemoteView"])
-            assertEquals(1, current["remoteViewRecaptureAttempts"])
-            assertEquals(false, current["remoteViewRecaptureExhausted"])
+            assertEquals(1, NotificationMirrorService.getCaptured().single()["remoteViewRecaptureAttempts"])
+            assertEquals(false, NotificationMirrorService.getCaptured().single()["remoteViewRecaptureExhausted"])
 
-            // 3. Second recapture succeeds -> asset stored, hasRemoteView=true, no further recapture.
+            // At t0 + 10000ms, recapture succeeds -> asset stored, hasRemoteView=true.
             val recoveredPng = byteArrayOf(9, 8, 7, 6)
             assertTrue(
-                NotificationMirrorService.recaptureMissingRemoteViews { key ->
+                NotificationMirrorService.recaptureMissingRemoteViews(nowMs = t0 + 10_000L) { key ->
                     calls++
-                    sampleMeta(
-                        key = key,
-                        postTimeMs = 1000L,
-                        expectsRemoteView = true,
-                        hasRemoteView = true,
-                        fingerprint = "4:0:rec",
-                    ) to NotificationMirrorService.NotificationAssets(recoveredPng, null, null)
+                    NotificationMirrorService.RecaptureLookupResult.Recovered(
+                        sampleMeta(
+                            key = key,
+                            postTimeMs = t0,
+                            expectsRemoteView = true,
+                            hasRemoteView = true,
+                            fingerprint = "4:0:0:rec",
+                        ),
+                        NotificationMirrorService.NotificationAssets(recoveredPng, null, null),
+                    )
                 },
             )
             assertEquals(2, calls)
-            current = NotificationMirrorService.getCaptured().single()
+            val current = NotificationMirrorService.getCaptured().single()
             assertEquals(true, current["hasRemoteView"])
             assertNotNull(NotificationMirrorService.getAssets(current["key"] as String)?.get("remoteViewPng"))
-            assertFalse(NotificationMirrorService.recaptureMissingRemoteViews {
-                calls++
-                null
-            })
-            assertEquals(2, calls)
         } finally {
             inboxFile.delete()
         }
     }
 
     @Test
-    fun m3_boundedRecaptureExhaustsAfterMaxAttempts_andLaterHealthyRepostResets() {
-        val key = "0|com.dexcom.g7|2|null|10001"
+    fun m3c_emptyActiveListEvictsRemovedNotification_andPermissionFailureConvergesToExhaustion() {
+        val keyRemoved = "0|com.dexcom.g7|removed|null|10001"
+        val t0 = 20_000L
         NotificationMirrorService.ingestPosted(
             sampleMeta(
-                key = key,
-                postTimeMs = 1000L,
+                key = keyRemoved,
+                postTimeMs = t0,
                 expectsRemoteView = true,
                 hasRemoteView = false,
-                fingerprint = "0:0:fail",
+                fingerprint = "0:0:0:rem",
             ),
             assets = null,
+            nowMs = t0,
+        ) { _, _ -> }
+
+        // Empty active notification list -> Removed -> stale entry evicted cleanly.
+        assertTrue(
+            NotificationMirrorService.recaptureMissingRemoteViews(nowMs = t0 + 5_000L) {
+                NotificationMirrorService.RecaptureLookupResult.Removed
+            },
+        )
+        assertTrue(NotificationMirrorService.getCaptured().isEmpty())
+
+        // Permission failure (Unavailable) advances attempts to exhaustion and stops.
+        val keyDenied = "0|com.dexcom.g7|denied|null|10001"
+        NotificationMirrorService.ingestPosted(
+            sampleMeta(
+                key = keyDenied,
+                postTimeMs = t0,
+                expectsRemoteView = true,
+                hasRemoteView = false,
+                fingerprint = "0:0:0:denied",
+            ),
+            assets = null,
+            nowMs = t0,
         ) { _, _ -> }
 
         var calls = 0
-        repeat(NotificationMirrorService.MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS) {
+        for (i in 1..NotificationMirrorService.MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS) {
             assertTrue(
-                NotificationMirrorService.recaptureMissingRemoteViews {
+                NotificationMirrorService.recaptureMissingRemoteViews(nowMs = t0 + i * 5_000L) {
                     calls++
-                    null
+                    NotificationMirrorService.RecaptureLookupResult.Unavailable
                 },
             )
         }
         assertEquals(NotificationMirrorService.MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS, calls)
         assertEquals(true, NotificationMirrorService.getCaptured().single()["remoteViewRecaptureExhausted"])
 
-        // Further recapture calls are bounded no-ops.
+        // Further spaced attempts are no-ops once exhausted.
         assertFalse(
-            NotificationMirrorService.recaptureMissingRemoteViews {
+            NotificationMirrorService.recaptureMissingRemoteViews(nowMs = t0 + 50_000L) {
                 calls++
-                null
+                NotificationMirrorService.RecaptureLookupResult.Unavailable
             },
         )
         assertEquals(NotificationMirrorService.MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS, calls)
 
-        // A later healthy repost resets state and delivers cleanly.
-        var demandRecorded = false
+        // Later healthy repost resets exhausted state cleanly.
         assertTrue(
             NotificationMirrorService.ingestPosted(
                 sampleMeta(
-                    key = key,
-                    postTimeMs = 9000L,
+                    key = keyDenied,
+                    postTimeMs = t0 + 60_000L,
                     expectsRemoteView = true,
                     hasRemoteView = true,
-                    fingerprint = "4:0:healthy",
+                    fingerprint = "4:0:0:healthy",
                 ),
                 NotificationMirrorService.NotificationAssets(byteArrayOf(7, 7, 7, 7), null, null),
-            ) { _, _ -> demandRecorded = true },
+                nowMs = t0 + 60_000L,
+            ) { _, _ -> },
         )
-        assertTrue(demandRecorded)
         val latest = NotificationMirrorService.getCaptured().single()
         assertEquals(true, latest["hasRemoteView"])
         assertEquals(false, latest["remoteViewRecaptureExhausted"])
+    }
+
+    @Test
+    fun m4_headlessRunLifecycle_coalescesForegroundTriggerWhileActiveAndHandsOffOnCompletion() {
+        // 1. Short-lived CDM run starts in background.
+        assertEquals(
+            HeadlessTriggerDecision.START_RUN,
+            HeadlessRunLifecyclePolicy.onTrigger(
+                hasEnabledRules = true,
+                runActive = false,
+                isInForeground = false,
+                persistentMode = false,
+            ),
+        )
+
+        // 2. User opens Studio mid-transfer, then a second trigger arrives ->
+        //    MUST coalesce active run, NEVER stop/destroy engine mid-upload!
+        assertEquals(
+            HeadlessTriggerDecision.COALESCE_ACTIVE_RUN,
+            HeadlessRunLifecyclePolicy.onTrigger(
+                hasEnabledRules = true,
+                runActive = true,
+                isInForeground = true,
+                persistentMode = false,
+            ),
+        )
+
+        // 3. Active send finishes while Studio is visible with pendingRerun=true ->
+        //    hand off subsequent demand to foreground runner and stop short-lived service.
+        assertEquals(
+            HeadlessCompletionDecision.HANDOFF_TO_FOREGROUND_AND_STOP,
+            HeadlessRunLifecyclePolicy.onRunCompleted(
+                pendingRerun = true,
+                isInForeground = true,
+                keepPersistent = false,
+            ),
+        )
+
+        // 4. When no run is active and Studio is in foreground -> defer & stop (non-persistent)
+        //    or defer & keep persistent (persistent).
+        assertEquals(
+            HeadlessTriggerDecision.DEFER_TO_FOREGROUND_AND_STOP,
+            HeadlessRunLifecyclePolicy.onTrigger(
+                hasEnabledRules = true,
+                runActive = false,
+                isInForeground = true,
+                persistentMode = false,
+            ),
+        )
+        assertEquals(
+            HeadlessTriggerDecision.DEFER_TO_FOREGROUND_KEEP_PERSISTENT,
+            HeadlessRunLifecyclePolicy.onTrigger(
+                hasEnabledRules = true,
+                runActive = false,
+                isInForeground = true,
+                persistentMode = true,
+            ),
+        )
+
+        // 5. Rule revocation still stops immediately even if a run is active.
+        assertEquals(
+            HeadlessTriggerDecision.STOP_REVOKED,
+            HeadlessRunLifecyclePolicy.onTrigger(
+                hasEnabledRules = false,
+                runActive = true,
+                isInForeground = false,
+                persistentMode = false,
+            ),
+        )
     }
 }

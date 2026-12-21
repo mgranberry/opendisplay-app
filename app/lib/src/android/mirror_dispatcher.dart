@@ -395,6 +395,7 @@ class MirrorDispatcher {
             }
             final itemPngs = <String, Uint8List>{};
             var transientLayoutTileFailure = false;
+            var exhaustedLayoutTileFailure = false;
             for (final item in board.items) {
               final rect = item.pixelRect(width, height);
               if (item.kind == LayoutItemKind.widget) {
@@ -425,7 +426,11 @@ class MirrorDispatcher {
                 if (itemPrivacy == MirrorPrivacyFilter.full &&
                     match.expectsRemoteView &&
                     !match.hasRemoteView) {
-                  transientLayoutTileFailure = true;
+                  if (match.remoteViewRecaptureExhausted) {
+                    exhaustedLayoutTileFailure = true;
+                  } else {
+                    transientLayoutTileFailure = true;
+                  }
                   continue;
                 }
                 NotificationAssets? assets;
@@ -460,6 +465,16 @@ class MirrorDispatcher {
                 activeClaim = null;
               }
               invalidFrameDeferred = true;
+              skipped++;
+              continue;
+            }
+            if (exhaustedLayoutTileFailure) {
+              debugPrint(
+                '[mirror] rule=${liveRule.id} target=$targetKey skipped: layout tile RemoteViews recapture exhausted',
+              );
+              final c = activeClaim;
+              activeClaim = null;
+              await resolveNoSend(liveRule.id, c);
               skipped++;
               continue;
             }

@@ -45,6 +45,16 @@ class NotificationMirrorService : NotificationListenerService() {
         val largeIconPng: ByteArray?,
     )
 
+    internal sealed class RecaptureLookupResult {
+        data class Recovered(
+            val meta: Map<String, Any?>,
+            val assets: NotificationAssets?,
+        ) : RecaptureLookupResult()
+        object StillMissing : RecaptureLookupResult()
+        object Removed : RecaptureLookupResult()
+        object Unavailable : RecaptureLookupResult()
+    }
+
     companion object {
         private const val MAX_CAPTURED = 25
         private const val MAX_TITLE_CHARS = 256
@@ -56,6 +66,13 @@ class NotificationMirrorService : NotificationListenerService() {
         private const val MAX_ICON_SIZE = 96
         private const val INITIAL_SETTLE_MS = 2_500L
         internal const val MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS = 3
+        internal const val MIN_RECAPTURE_INTERVAL_MS = 4_000L
+
+        internal data class RecaptureState(
+            val captureVersion: Long,
+            val attempts: Int,
+            val lastAttemptMs: Long,
+        )
 
         @Volatile
         private var connectedAtMs: Long = 0L
@@ -70,7 +87,7 @@ class NotificationMirrorService : NotificationListenerService() {
         private val captured = ArrayDeque<Map<String, Any?>>()
         private val assetsByKey = ConcurrentHashMap<String, NotificationAssets>()
         private val fingerprintByKey = ConcurrentHashMap<String, String>()
-        private val recaptureAttemptsByKey = ConcurrentHashMap<String, Int>()
+        private val recaptureStateByKey = ConcurrentHashMap<String, RecaptureState>()
         private val listeners = CopyOnWriteArraySet<(Long, List<Map<String, Any?>>) -> Unit>()
 
         fun isAccessEnabled(context: Context): Boolean {
@@ -106,7 +123,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 captured.clear()
                 assetsByKey.clear()
                 fingerprintByKey.clear()
-                recaptureAttemptsByKey.clear()
+                recaptureStateByKey.clear()
                 seq.incrementAndGet() to emptyList<Map<String, Any?>>()
             }
             notifyListeners(version, snapshot)
@@ -120,12 +137,16 @@ class NotificationMirrorService : NotificationListenerService() {
             listeners.remove(listener)
         }
 
-        private fun replaceAll(items: List<Pair<Map<String, Any?>, NotificationAssets?>>) {
+        private fun replaceAll(
+            items: List<Pair<Map<String, Any?>, NotificationAssets?>>,
+            nowMs: Long = System.currentTimeMillis(),
+        ) {
             val (version, snapshot) = synchronized(lock) {
                 captured.clear()
                 assetsByKey.clear()
                 fingerprintByKey.clear()
-                recaptureAttemptsByKey.clear()
+                recaptureStateByKey.clear()
+                val nextVer = seq.incrementAndGet()
                 for ((meta, assets) in items.take(MAX_CAPTURED)) {
                     captured.addLast(meta)
                     val key = meta["key"] as? String
@@ -136,8 +157,15 @@ class NotificationMirrorService : NotificationListenerService() {
                     if (key != null && fp != null) {
                         fingerprintByKey[key] = fp
                     }
+                    if (key != null && meta["expectsRemoteView"] == true && meta["hasRemoteView"] != true) {
+                        recaptureStateByKey[key] = RecaptureState(
+                            captureVersion = nextVer,
+                            attempts = 0,
+                            lastAttemptMs = nowMs,
+                        )
+                    }
                 }
-                seq.incrementAndGet() to captured.toList()
+                nextVer to captured.toList()
             }
             notifyListeners(version, snapshot)
         }
@@ -147,7 +175,11 @@ class NotificationMirrorService : NotificationListenerService() {
          * content fingerprint actually changed compared to the previous post
          * for the same key (ignoring `sbn.postTime` keepalive bumps).
          */
-        private fun pushIfChanged(item: Map<String, Any?>, assets: NotificationAssets?): Boolean {
+        private fun pushIfChanged(
+            item: Map<String, Any?>,
+            assets: NotificationAssets?,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Boolean {
             val key = item["key"] as? String
             val fp = item["contentFingerprint"] as? String
             val (changed, version, snapshot) = synchronized(lock) {
@@ -157,7 +189,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 if (key != null) {
                     captured.removeAll { it["key"] == key }
                     assetsByKey.remove(key)
-                    recaptureAttemptsByKey.remove(key)
+                    recaptureStateByKey.remove(key)
                     if (fp != null) fingerprintByKey[key] = fp
                 }
                 captured.addFirst(item)
@@ -170,10 +202,18 @@ class NotificationMirrorService : NotificationListenerService() {
                     if (evictedKey != null) {
                         assetsByKey.remove(evictedKey)
                         fingerprintByKey.remove(evictedKey)
-                        recaptureAttemptsByKey.remove(evictedKey)
+                        recaptureStateByKey.remove(evictedKey)
                     }
                 }
-                Triple(true, seq.incrementAndGet(), captured.toList())
+                val nextVer = seq.incrementAndGet()
+                if (key != null && item["expectsRemoteView"] == true && item["hasRemoteView"] != true) {
+                    recaptureStateByKey[key] = RecaptureState(
+                        captureVersion = nextVer,
+                        attempts = 0,
+                        lastAttemptMs = nowMs,
+                    )
+                }
+                Triple(true, nextVer, captured.toList())
             }
             if (changed) {
                 notifyListeners(version, snapshot)
@@ -187,7 +227,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 val removedMeta = captured.removeAll { it["key"] == key }
                 val removedAssets = assetsByKey.remove(key) != null
                 fingerprintByKey.remove(key)
-                recaptureAttemptsByKey.remove(key)
+                recaptureStateByKey.remove(key)
                 if (!removedMeta && !removedAssets) return false
                 seq.incrementAndGet() to captured.toList()
             }
@@ -196,60 +236,88 @@ class NotificationMirrorService : NotificationListenerService() {
         }
 
         /**
-         * Bounded recapture helper (`M3`): for any captured notification with
-         * `expectsRemoteView == true && hasRemoteView != true` and fewer than
-         * [MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS] attempts, invokes [recapture]
-         * on the live notification key. Updates the snapshot in place if
-         * inflation succeeds, or marks `remoteViewRecaptureExhausted = true`
-         * once the retry bound is reached so the dispatcher stops spinning.
+         * Bounded, version- and time-gated recapture helper (`M3c`):
+         *
+         * - Ordinary back-to-back `getCaptured()` reads (e.g. multiple targets
+         *   in one dispatch or UI reads) within [MIN_RECAPTURE_INTERVAL_MS]
+         *   do not consume recapture budget.
+         * - Distinguishes active-list removal ([RecaptureLookupResult.Removed],
+         *   evicting the stale entry) from transient failure / permission loss
+         *   ([RecaptureLookupResult.StillMissing] / [RecaptureLookupResult.Unavailable],
+         *   advancing attempts to [MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS] so
+         *   retries converge to `remoteViewRecaptureExhausted = true`).
          */
         internal fun recaptureMissingRemoteViews(
-            recapture: (String) -> Pair<Map<String, Any?>, NotificationAssets?>?,
+            nowMs: Long = System.currentTimeMillis(),
+            recapture: (String) -> RecaptureLookupResult,
         ): Boolean {
-            val missingKeys = synchronized(lock) {
+            val eligible = synchronized(lock) {
                 captured.mapNotNull { item ->
                     val key = item["key"] as? String ?: return@mapNotNull null
-                    val expects = item["expectsRemoteView"] == true
-                    val has = item["hasRemoteView"] == true
-                    val attempts = recaptureAttemptsByKey[key] ?: 0
-                    if (expects && !has && attempts < MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS) {
-                        key
-                    } else {
-                        null
+                    if (item["expectsRemoteView"] != true || item["hasRemoteView"] == true) {
+                        return@mapNotNull null
                     }
+                    val state = recaptureStateByKey[key] ?: RecaptureState(
+                        captureVersion = seq.get(),
+                        attempts = 0,
+                        lastAttemptMs = 0L,
+                    )
+                    if (state.attempts >= MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS) {
+                        return@mapNotNull null
+                    }
+                    if (nowMs - state.lastAttemptMs < MIN_RECAPTURE_INTERVAL_MS) {
+                        return@mapNotNull null
+                    }
+                    key to state.captureVersion
                 }
             }
-            if (missingKeys.isEmpty()) return false
+            if (eligible.isEmpty()) return false
             var anyUpdated = false
-            for (key in missingKeys) {
-                val fresh = recapture(key)
-                val freshMeta = fresh?.first
-                val freshAssets = fresh?.second
+            for ((key, expectedVersion) in eligible) {
+                val outcome = recapture(key)
                 val (updated, version, snapshot) = synchronized(lock) {
                     val idx = captured.indexOfFirst { it["key"] == key }
-                    if (idx < 0) {
+                    val curState = recaptureStateByKey[key]
+                    if (idx < 0 || (curState != null && curState.captureVersion != expectedVersion)) {
                         Triple(false, 0L, emptyList<Map<String, Any?>>())
-                    } else if (freshMeta != null && freshMeta["hasRemoteView"] == true) {
-                        captured.removeAt(idx)
-                        captured.add(idx, freshMeta)
-                        if (freshAssets != null) {
-                            assetsByKey[key] = freshAssets
-                        }
-                        val fp = freshMeta["contentFingerprint"] as? String
-                        if (fp != null) {
-                            fingerprintByKey[key] = fp
-                        }
-                        recaptureAttemptsByKey.remove(key)
-                        Triple(true, seq.incrementAndGet(), captured.toList())
                     } else {
-                        val nextAttempts = (recaptureAttemptsByKey[key] ?: 0) + 1
-                        recaptureAttemptsByKey[key] = nextAttempts
-                        val existing = captured.removeAt(idx).toMutableMap()
-                        existing["remoteViewRecaptureAttempts"] = nextAttempts
-                        existing["remoteViewRecaptureExhausted"] =
-                            nextAttempts >= MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS
-                        captured.add(idx, existing)
-                        Triple(true, seq.incrementAndGet(), captured.toList())
+                        when (outcome) {
+                            is RecaptureLookupResult.Recovered -> {
+                                captured.removeAt(idx)
+                                captured.add(idx, outcome.meta)
+                                if (outcome.assets != null) {
+                                    assetsByKey[key] = outcome.assets
+                                }
+                                val fp = outcome.meta["contentFingerprint"] as? String
+                                if (fp != null) {
+                                    fingerprintByKey[key] = fp
+                                }
+                                recaptureStateByKey.remove(key)
+                                Triple(true, seq.incrementAndGet(), captured.toList())
+                            }
+                            RecaptureLookupResult.Removed -> {
+                                captured.removeAt(idx)
+                                assetsByKey.remove(key)
+                                fingerprintByKey.remove(key)
+                                recaptureStateByKey.remove(key)
+                                Triple(true, seq.incrementAndGet(), captured.toList())
+                            }
+                            RecaptureLookupResult.StillMissing,
+                            RecaptureLookupResult.Unavailable -> {
+                                val prev = curState ?: RecaptureState(expectedVersion, 0, 0L)
+                                val nextAttempts = prev.attempts + 1
+                                recaptureStateByKey[key] = prev.copy(
+                                    attempts = nextAttempts,
+                                    lastAttemptMs = nowMs,
+                                )
+                                val existing = captured.removeAt(idx).toMutableMap()
+                                existing["remoteViewRecaptureAttempts"] = nextAttempts
+                                existing["remoteViewRecaptureExhausted"] =
+                                    nextAttempts >= MAX_REMOTE_VIEW_RECAPTURE_ATTEMPTS
+                                captured.add(idx, existing)
+                                Triple(true, seq.incrementAndGet(), captured.toList())
+                            }
+                        }
                     }
                 }
                 if (updated) {
@@ -262,24 +330,15 @@ class NotificationMirrorService : NotificationListenerService() {
 
         /**
          * Pure, JVM-testable admission path for [onNotificationPosted] (`M1` + `M3`).
-         *
-         * - Suppresses identical reposts (keepalive `postTime` bumps) via exact
-         *   full-frame [pushIfChanged] fingerprint equality.
-         * - Never suppresses changed notifications using source-bitmap watch
-         *   crops (`M1`): target-space scaling, margins, centering, and privacy
-         *   rendering are authoritative in Dart.
-         * - Never drops an `expectsRemoteView && !hasRemoteView` notification
-         *   before durable inbox recording (`M3`), so the dispatcher admits the
-         *   attempt, preserves the mismatched-fallback guard (zero uploads),
-         *   and runs bounded recapture on retry.
          */
         internal fun ingestPosted(
             meta: Map<String, Any?>,
             assets: NotificationAssets?,
+            nowMs: Long = System.currentTimeMillis(),
             recordDemand: (packageName: String, captureVersion: Long) -> Unit,
         ): Boolean {
             val pkg = meta["packageName"] as? String ?: return false
-            val changed = pushIfChanged(meta, assets)
+            val changed = pushIfChanged(meta, assets, nowMs = nowMs)
             if (!changed) {
                 return false
             }
@@ -333,15 +392,23 @@ class NotificationMirrorService : NotificationListenerService() {
     }
 
     private fun recaptureMissingRemoteViewsFromActive() {
-        val activeByKey = try {
-            activeNotifications?.associateBy { it.key }.orEmpty()
+        val activeByKey: Map<String, StatusBarNotification>? = try {
+            activeNotifications?.associateBy { it.key } ?: emptyMap()
         } catch (_: SecurityException) {
-            emptyMap()
+            null
         }
-        if (activeByKey.isEmpty()) return
         recaptureMissingRemoteViews { key ->
-            val sbn = activeByKey[key] ?: return@recaptureMissingRemoteViews null
-            encodeNotification(sbn)
+            if (activeByKey == null) {
+                return@recaptureMissingRemoteViews RecaptureLookupResult.Unavailable
+            }
+            val sbn = activeByKey[key]
+                ?: return@recaptureMissingRemoteViews RecaptureLookupResult.Removed
+            val encoded = encodeNotification(sbn)
+            if (encoded != null && encoded.first["hasRemoteView"] == true) {
+                RecaptureLookupResult.Recovered(encoded.first, encoded.second)
+            } else {
+                RecaptureLookupResult.StillMissing
+            }
         }
     }
 
@@ -481,11 +548,13 @@ class NotificationMirrorService : NotificationListenerService() {
         }
 
         val fingerprint = computeContentFingerprint(
+            sender = sender,
             title = title,
             body = body,
             subText = subText,
             remoteViewPng = remoteViewPng,
             picturePng = picturePng,
+            largeIconPng = largeIconPng,
         )
 
         val meta = mapOf(
@@ -512,12 +581,14 @@ class NotificationMirrorService : NotificationListenerService() {
         return meta to assets
     }
 
-    private fun computeContentFingerprint(
+    internal fun computeContentFingerprint(
+        sender: String?,
         title: String,
         body: String,
         subText: String,
         remoteViewPng: ByteArray?,
         picturePng: ByteArray?,
+        largeIconPng: ByteArray?,
     ): String {
         val crc = CRC32()
         fun feed(s: String) {
@@ -525,6 +596,7 @@ class NotificationMirrorService : NotificationListenerService() {
             crc.update(b, 0, b.size)
             crc.update(0)
         }
+        feed(sender.orEmpty())
         feed(title)
         feed(body)
         feed(subText)
@@ -534,7 +606,10 @@ class NotificationMirrorService : NotificationListenerService() {
         if (picturePng != null) {
             crc.update(picturePng, 0, picturePng.size)
         }
-        return "${remoteViewPng?.size ?: 0}:${picturePng?.size ?: 0}:${crc.value.toString(16)}"
+        if (largeIconPng != null) {
+            crc.update(largeIconPng, 0, largeIconPng.size)
+        }
+        return "${remoteViewPng?.size ?: 0}:${picturePng?.size ?: 0}:${largeIconPng?.size ?: 0}:${crc.value.toString(16)}"
     }
 
     private fun extractStructuredSender(notification: Notification): String? {
