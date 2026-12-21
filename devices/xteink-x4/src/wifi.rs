@@ -1,6 +1,7 @@
 //! ESP32-C3 Wi-Fi STA (`esp-radio` + `embassy-net` DHCPv4) + mDNS discovery
 //! (`_opendisplay._tcp.local`) bridging into [`od_device_net`] (`OD-158`).
 
+use core::cell::Cell;
 use core::net::Ipv4Addr;
 
 use embassy_futures::join::join3;
@@ -8,6 +9,8 @@ use embassy_futures::select::{select3, select4, Either3, Either4};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Config as NetConfig, IpEndpoint, StackResources};
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{
@@ -30,6 +33,7 @@ use od_device_net::session::{
     serve_tcp_connection, UdpSession, UdpStep, DEFAULT_TCP_PIPE_LIMITS, UDP_PEER_TIMEOUT_MS,
 };
 pub use od_device_net::wifi_config::{extract_wifi_config, WifiCredentials};
+use od_device_net::wifi_power::{WifiPowerConfig, WifiPowerPolicy, WifiPowerState};
 use od_proto::generated::wire_constants as wire;
 use static_cell::StaticCell;
 
@@ -57,6 +61,7 @@ pub async fn run_wifi_server<
     control: &mut C,
     ota_sink: &mut O,
 ) -> ! {
+    let power_cfg = WifiPowerConfig::default();
     let mut controller = match WifiController::new(wifi_periph, ControllerConfig::default()) {
         Ok(c) => c,
         Err(err) => {
@@ -65,7 +70,12 @@ pub async fn run_wifi_server<
             unreachable!()
         }
     };
-    let _ = controller.set_power_saving(PowerSaveMode::Minimum);
+    let initial_usb = crate::app::TELEMETRY.snapshot().usb_powered;
+    let _ = controller.set_power_saving(if initial_usb {
+        PowerSaveMode::None
+    } else {
+        PowerSaveMode::Maximum
+    });
 
     let auth = if creds.password().is_empty() {
         AuthenticationMethodConfig::Open
@@ -86,7 +96,8 @@ pub async fn run_wifi_server<
     };
     let sta_cfg = StationConfig::default()
         .with_ssid(ssid)
-        .with_authentication(auth);
+        .with_authentication(auth)
+        .with_listen_interval(power_cfg.listen_interval);
     if let Err(err) = controller.set_config(&WifiConfigMode::Station(sta_cfg)) {
         esp_println::println!("wifi: set_config failed: {:?}", err);
         core::future::pending::<()>().await;
@@ -116,7 +127,23 @@ pub async fn run_wifi_server<
         OPENDISPLAY_TCP_PORT
     );
 
+    // Shared intra-task power-save coordination between `server_fut` (session
+    // activity) and `conn_fut` (which owns `WifiController`).
+    let session_active = Cell::new(false);
+    let last_activity_ms = Cell::new(0u64);
+    let power_notify: Signal<NoopRawMutex, ()> = Signal::new();
+    let mark_activity = |active: bool| {
+        session_active.set(active);
+        last_activity_ms.set(Instant::now().as_millis());
+        power_notify.signal(());
+    };
+
     let conn_fut = async {
+        // ESP32-C3 is Wi-Fi 4 (802.11b/g/n); Wi-Fi 6 Individual TWT is enabled
+        // via `--features wifi-twt` on Wi-Fi 6 targets (ESP32-C5/C6).
+        let hw_supports_twt = cfg!(feature = "wifi-twt");
+        let mut policy = WifiPowerPolicy::new(power_cfg, hw_supports_twt);
+
         loop {
             match controller.connect_async().await {
                 Ok(info) => {
@@ -125,8 +152,71 @@ pub async fn run_wifi_server<
                         info.channel,
                         esp_alloc::HEAP.free()
                     );
-                    let _ = controller.wait_for_disconnect_async().await;
-                    esp_println::println!("wifi: disconnected, retrying in 5s");
+                    let mut applied_state: Option<WifiPowerState> = None;
+                    let mut applied_tx_qdbm: Option<i8> = None;
+                    let mut twt_active = false;
+
+                    loop {
+                        let now_ms = Instant::now().as_millis();
+                        let act_ms = last_activity_ms.get();
+                        if act_ms != 0 {
+                            policy.on_activity(act_ms);
+                        }
+                        let usb = crate::app::TELEMETRY.snapshot().usb_powered;
+                        let active = session_active.get();
+                        let want_state = policy.target_state(usb, active, now_ms);
+                        let want_tx = policy.target_tx_power_qdbm(usb);
+
+                        if applied_tx_qdbm != Some(want_tx) {
+                            let _ = controller.set_max_tx_power(want_tx);
+                            applied_tx_qdbm = Some(want_tx);
+                        }
+                        if applied_state != Some(want_state) {
+                            let ps = match want_state {
+                                WifiPowerState::HighPerformance => PowerSaveMode::None,
+                                WifiPowerState::ModemSleepMin => PowerSaveMode::Minimum,
+                                WifiPowerState::ModemSleepMax | WifiPowerState::TwtSleep => {
+                                    PowerSaveMode::Maximum
+                                }
+                            };
+                            let _ = controller.set_power_saving(ps);
+                            let final_state = apply_twt_state(
+                                &controller,
+                                want_state,
+                                policy.config().twt,
+                                &mut twt_active,
+                                &mut policy,
+                            )
+                            .await;
+                            esp_println::println!(
+                                "wifi: ps={} tx_qdbm={} usb={} listen={}",
+                                final_state.as_str(),
+                                want_tx,
+                                usb,
+                                power_cfg.listen_interval
+                            );
+                            applied_state = Some(final_state);
+                        }
+
+                        let poll_wait = match policy.grace_remaining_ms(usb, active, now_ms) {
+                            Some(rem) => Duration::from_millis(rem.max(50)),
+                            None => Duration::from_secs(2),
+                        };
+                        match select3(
+                            controller.wait_for_disconnect_async(),
+                            power_notify.wait(),
+                            Timer::after(poll_wait),
+                        )
+                        .await
+                        {
+                            Either3::First(_) => {
+                                policy.on_disconnected();
+                                esp_println::println!("wifi: disconnected, retrying in 5s");
+                                break;
+                            }
+                            Either3::Second(()) | Either3::Third(()) => {}
+                        }
+                    }
                 }
                 Err(err) => {
                     esp_println::println!("wifi: connect failed: {:?}, retrying in 5s", err);
@@ -300,6 +390,7 @@ pub async fn run_wifi_server<
                         continue;
                     }
                     esp_println::println!("wifi: tcp accept");
+                    mark_activity(true);
                     udp_cfg_writer.reset();
                     let _ = device.set_pipe_limits(DEFAULT_TCP_PIPE_LIMITS);
                     let res = serve_tcp_connection(
@@ -319,6 +410,7 @@ pub async fn run_wifi_server<
                         esp_println::println!("wifi: tcp session ended with error");
                     }
                     tcp_sock.close();
+                    mark_activity(false);
                 }
                 Either4::First(Err(err)) => {
                     esp_println::println!("wifi: tcp accept err={:?}", err);
@@ -356,10 +448,12 @@ pub async fn run_wifi_server<
                     match step {
                         UdpStep::Busy => {}
                         UdpStep::Active => {
+                            mark_activity(true);
                             udp_deadline =
                                 Some(now_inst + Duration::from_millis(UDP_PEER_TIMEOUT_MS));
                         }
                         UdpStep::Idle => {
+                            mark_activity(false);
                             udp_deadline = None;
                         }
                         UdpStep::Reboot => {
@@ -413,6 +507,7 @@ pub async fn run_wifi_server<
                             udp_cfg_writer,
                         )
                         .await;
+                    mark_activity(false);
                     udp_deadline = None;
                 }
             }
@@ -421,4 +516,68 @@ pub async fn run_wifi_server<
 
     let _ = join3(conn_fut, net_runner.run(), server_fut).await;
     unreachable!()
+}
+
+/// Applies Wi-Fi 6 Individual TWT setup/teardown transitions on targets with
+/// 802.11ax hardware (`esp_radio::wifi::twt`), falling back cleanly to
+/// [`WifiPowerState::ModemSleepMax`] when the AP rejects TWT or on Wi-Fi 4 chips.
+#[cfg(feature = "wifi-twt")]
+async fn apply_twt_state(
+    controller: &WifiController<'_>,
+    want_state: WifiPowerState,
+    twt: od_device_net::wifi_power::WifiTwtParams,
+    twt_active: &mut bool,
+    policy: &mut WifiPowerPolicy,
+) -> WifiPowerState {
+    use esp_radio::wifi::twt::{FlowTarget, FlowType, ITwtConfig, SetupCommand};
+    use esp_hal::time::Duration as HalDuration;
+
+    match want_state {
+        WifiPowerState::TwtSleep => {
+            if !*twt_active {
+                let mut cfg = ITwtConfig::default()
+                    .with_setup_cmd(SetupCommand::Request)
+                    .with_trigger_enabled(twt.trigger_enabled)
+                    .with_flow_type(if twt.unannounced {
+                        FlowType::Unannounced
+                    } else {
+                        FlowType::Announced
+                    })
+                    .with_wake_interval(HalDuration::from_millis(u64::from(twt.wake_interval_ms)))
+                    .with_min_wake_duration(HalDuration::from_millis(u64::from(
+                        twt.min_wake_duration_ms,
+                    )));
+                match controller.itwt_setup(cfg).await {
+                    Ok(_) => {
+                        *twt_active = true;
+                        WifiPowerState::TwtSleep
+                    }
+                    Err(_) => {
+                        policy.on_twt_rejected();
+                        WifiPowerState::ModemSleepMax
+                    }
+                }
+            } else {
+                WifiPowerState::TwtSleep
+            }
+        }
+        other => {
+            if *twt_active {
+                let _ = controller.itwt_teardown(FlowTarget::All).await;
+                *twt_active = false;
+            }
+            other
+        }
+    }
+}
+
+#[cfg(not(feature = "wifi-twt"))]
+async fn apply_twt_state(
+    _controller: &WifiController<'_>,
+    want_state: WifiPowerState,
+    _twt: od_device_net::wifi_power::WifiTwtParams,
+    _twt_active: &mut bool,
+    _policy: &mut WifiPowerPolicy,
+) -> WifiPowerState {
+    want_state
 }

@@ -24,6 +24,34 @@ use crate::update::{AsyncClock, AsyncTransport};
 
 use super::framing::{encode_lan_frame, LanFrameDecoder};
 
+/// Connects to `addr` with `timeout`, retrying transient `ConnectionRefused`
+/// errors with short linear backoff so back-to-back TCP sessions against
+/// single-socket embedded servers (`embassy-net` `close()` -> `accept()`)
+/// succeed without race failures.
+pub fn connect_tcp_with_retry(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    const RETRY_DELAYS_MS: [u64; 5] = [50, 100, 150, 200, 250];
+    let deadline = Instant::now() + timeout;
+    let mut attempt = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step_timeout = remaining.max(Duration::from_millis(50));
+        match TcpStream::connect_timeout(&addr, step_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ConnectionRefused
+                    && attempt < RETRY_DELAYS_MS.len()
+                    && Instant::now() < deadline =>
+            {
+                let delay = Duration::from_millis(RETRY_DELAYS_MS[attempt])
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                thread::sleep(delay);
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Wall-clock [`AsyncClock`] implementation backed by `std::time::Instant`.
 #[derive(Clone)]
 pub struct SystemAsyncClock {
@@ -242,8 +270,7 @@ impl AsyncTransport for TcpTransport {
                         .map_err(|e| e.to_string())
                         .and_then(|mut it| it.next().ok_or_else(|| "no resolved address".into()));
                     match addr_res.and_then(|a| {
-                        TcpStream::connect_timeout(&a, Duration::from_secs(3))
-                            .map_err(|e| e.to_string())
+                        connect_tcp_with_retry(a, Duration::from_secs(3)).map_err(|e| e.to_string())
                     }) {
                         Ok(stream) => {
                             let _ = stream.set_nodelay(true);
@@ -740,5 +767,30 @@ impl Drop for LoopbackLanServer {
         if let Some(jh) = self.accept_thread.take() {
             let _ = jh.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_tcp_with_retry_recovers_from_transient_connection_refused() {
+        // Reserve an ephemeral port, drop it so initial connect sees ECONNREFUSED,
+        // then re-bind after 80 ms on a background thread.
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            let listener = TcpListener::bind(addr).expect("rebind listener");
+            let (_stream, _) = listener.accept().expect("accept client");
+        });
+
+        let stream = connect_tcp_with_retry(addr, Duration::from_secs(2))
+            .expect("retry should connect once listener binds");
+        drop(stream);
+        server.join().expect("server thread");
     }
 }

@@ -16,3 +16,4 @@ pub mod mdns;
 pub mod session;
 pub mod thread_config;
 pub mod wifi_config;
+pub mod wifi_power;

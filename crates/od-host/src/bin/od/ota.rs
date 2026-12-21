@@ -435,7 +435,7 @@ fn run_tcp_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
     let mut last_err = None;
     let mut connected = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, connect_timeout) {
+        match od_host::lan::tcp::connect_tcp_with_retry(addr, connect_timeout) {
             Ok(s) => {
                 connected = Some(s);
                 break;
