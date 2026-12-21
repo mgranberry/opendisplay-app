@@ -1583,6 +1583,19 @@ async fn teardown_session<const FRAME: usize, S: DisplaySink, P: ConfigPersisten
     }
 }
 
+/// Returns `true` when CCCD notifications are enabled and `payload_len` fits
+/// inside the negotiated ATT notification value capacity (`trouble-host 0.8.0`
+/// returns `Ok(())` when unsubscribed and silently truncates oversized values, `A10`).
+fn can_send_notify(
+    command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    payload_len: usize,
+) -> bool {
+    let att_payload_cap =
+        usize::from(connection.raw().att_mtu().saturating_sub(3)).min(CHARACTERISTIC_CAPACITY);
+    command.should_notify(connection) && payload_len <= att_payload_cap
+}
+
 /// Send a GATT notification bounded by `deadline`, running [`teardown_session`]
 /// and returning `false` if the notification fails or times out.
 #[allow(clippy::too_many_arguments)]
@@ -1596,11 +1609,7 @@ async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: ConfigPersist
     persistence: &mut P,
     timings: &mut TransferTimings,
 ) -> bool {
-    let att_payload_cap =
-        usize::from(connection.raw().att_mtu().saturating_sub(3)).min(CHARACTERISTIC_CAPACITY);
-    // trouble-host 0.8.0's notify_raw returns Ok(()) when CCCD notifications are
-    // disabled and silently truncates values larger than ATT MTU - 3 (A10).
-    if !command.should_notify(connection) || payload.len() > att_payload_cap {
+    if !can_send_notify(command, connection, payload.len()) {
         teardown_session(client, sink, persistence, timings, connection, true).await;
         return false;
     }
@@ -2316,6 +2325,9 @@ where
                                     ctrl_plain[..reply.len()].copy_from_slice(reply);
                                     ctrl_plain_len = Some(reply.len());
                                     return Ok(());
+                                }
+                                if !can_send_notify(command, connection, reply.len()) {
+                                    return Err(());
                                 }
                                 if matches!(
                                     select(
