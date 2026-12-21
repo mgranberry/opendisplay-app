@@ -25,8 +25,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"], optiona
 name = "ble_idle_relax_bench"
 required-features = ["ble-btleplug"]
 
+[[example]]
+name = "provision_thread"
+required-features = ["ble-btleplug"]
+
 [dev-dependencies]
 od-device = { path = "../od-device", features = ["epd", "bounded-inflate"] }
+od-device-net = { path = "../od-device-net" }
+futures = "0.3"
 embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 embedded-hal = "1"
 embedded-hal-async = "1"
