@@ -71,6 +71,7 @@ struct NrfConfigPersistence<'d> {
     has_wake_source: bool,
     config_loaded: bool,
     ota_settled: bool,
+    auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
 }
 
 impl<'d> NrfConfigPersistence<'d> {
@@ -133,6 +134,7 @@ impl<'d> NrfConfigPersistence<'d> {
             has_wake_source: false,
             config_loaded,
             ota_settled: false,
+            auth_rng: None,
         }
     }
 }
@@ -191,6 +193,14 @@ fn log_transfer_timings(t: &TransferTimings) {
 }
 
 impl ConfigPersistence for NrfConfigPersistence<'_> {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        let Some(rng) = self.auth_rng.as_mut() else {
+            return false;
+        };
+        rng.fill_bytes(dest);
+        true
+    }
+
     fn current_config(&self) -> &[u8] {
         self.active_config
     }
@@ -574,6 +584,12 @@ impl BootConfig<'_> {
         self.persistence.has_wake_source = has_wake_source;
     }
 
+    pub fn set_auth_seed(&mut self, seed: [u8; 32]) {
+        let mut ble_seed = seed;
+        ble_seed[0] ^= 0xA5;
+        self.persistence.auth_rng = Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
+    }
+
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
         od_device::config::spi_speed_hz_from_blob(self.current_config(), default_hz)
     }
@@ -876,16 +892,12 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         let Some((ble_sink, mut thread_sink)) = sink_pool.try_split() else {
             od_nrf::power::reboot();
         };
+        let ble_auth_rng = persistence.auth_rng.take();
         let persistence_mutex =
             embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
                 persistence,
             );
 
-        let ble_auth_rng = thread_radio.as_ref().map(|(_, seed)| {
-            let mut ble_seed = *seed;
-            ble_seed[0] ^= 0xA5;
-            od_nrf::crypto::NrfSeededRng::from_seed(ble_seed)
-        });
         let mut ble_persistence = SharedBlePersistence {
             mutex: &persistence_mutex,
             active_blob,

@@ -806,6 +806,13 @@ async fn main(spawner: Spawner) {
     static RNG_CELL: StaticCell<rng::Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
     let rng = RNG_CELL.init(rng::Rng::new(p.RNG, Irqs));
 
+    // Harvest a hardware TRNG seed for auth challenges before `nrf-sdc` takes `rng`.
+    {
+        let mut auth_seed = [0u8; 32];
+        rng.blocking_fill_bytes(&mut auth_seed);
+        boot_cfg.set_auth_seed(auth_seed);
+    }
+
     #[cfg(feature = "thread")]
     let thread_radio = {
         let mut ot_seed = [0u8; 32];
