@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/main.dart';
+import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/android/widget_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
@@ -625,4 +626,94 @@ void main() {
     expect(find.text('Calendar Agenda'), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  test(
+    'OD-131/132 concurrent recordSent preserves both targets and racing disable is not overwritten',
+    () async {
+      final persistence = _AsyncMemoryRulePersistence();
+      final store1 = MirrorRuleStore(persistence: persistence);
+      final store2 = MirrorRuleStore(persistence: persistence);
+      await store1.load();
+      await store2.load();
+
+      final rule = MirrorRule(
+        id: MirrorRule.notificationId('com.dexcom.g7'),
+        kind: MirrorRuleKind.notification,
+        sourceId: 'com.dexcom.g7',
+        label: 'Dexcom G7',
+        targetDeviceKeys: const ['tag-A', 'tag-B'],
+        refreshMode: 'fast',
+        fullRefreshEvery: 5,
+      );
+      // Fresh fast rule must promote first send to 'full' to establish baseline.
+      expect(rule.effectiveRefreshModeFor('tag-A'), 'full');
+
+      await store1.upsert(rule);
+      await store2.load();
+
+      // Parallel recordSent on one store must keep both target checkpoints.
+      await Future.wait([
+        store1.recordSent(rule.id, 'tag-A', 100, contentKey: 'sigA'),
+        store1.recordSent(rule.id, 'tag-B', 100, contentKey: 'sigB'),
+      ]);
+      await store2.load();
+      final afterBoth = store2.ruleForId(rule.id)!;
+      expect(afterBoth.lastSentByTargetMs['tag-A'], 100);
+      expect(afterBoth.lastSentByTargetMs['tag-B'], 100);
+      // Subsequent send after baseline exists may use fast refresh.
+      expect(afterBoth.effectiveRefreshModeFor('tag-A'), 'fast');
+
+      // Racing disable on store1 against recordSent on store2 must leave rule disabled.
+      final revBeforeDisable = afterBoth.revision;
+      await Future.wait([
+        store1.setEnabled(rule.id, false),
+        store2.recordSent(
+          rule.id,
+          'tag-A',
+          200,
+          contentKey: 'sigA2',
+          expectedRevision: revBeforeDisable,
+        ),
+      ]);
+      await store1.load();
+      expect(store1.ruleForId(rule.id)!.enabled, isFalse);
+
+      // MirrorPolicy persistence round-trip.
+      const policy = MirrorPolicy(
+        notificationsEnabled: false,
+        widgetsEnabled: false,
+        privacyFilter: MirrorPrivacyFilter.icon,
+      );
+      await store1.savePolicy(policy);
+      expect(await store2.loadPolicy(), policy);
+
+      store1.dispose();
+      store2.dispose();
+    },
+  );
+}
+
+class _AsyncMemoryRulePersistence extends MirrorRulePersistence {
+  String? _rulesJson;
+  String? _policyJson;
+
+  @override
+  Future<String?> loadJson() async {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    return _rulesJson;
+  }
+
+  @override
+  Future<void> saveJson(String json) async {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    _rulesJson = json;
+  }
+
+  @override
+  Future<String?> loadPolicyJson() async => _policyJson;
+
+  @override
+  Future<void> savePolicyJson(String json) async {
+    _policyJson = json;
+  }
 }

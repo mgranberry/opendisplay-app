@@ -261,6 +261,18 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
   }
 }
 
+class _CancelledBleException implements Exception {
+  const _CancelledBleException();
+  @override
+  String toString() => 'cancelled';
+}
+
+class _BusyBleException implements Exception {
+  const _BusyBleException();
+  @override
+  String toString() => 'device busy';
+}
+
 /// Bridges `universal_ble` (or a test `BlePlatformDriver`) to per-connection
 /// Rust `BleLink` handles, keeping protocol state, retries, timeouts, and
 /// image encoding in Rust with zero process-global session locks or sinks.
@@ -434,11 +446,20 @@ class BleBridgeController extends ChangeNotifier {
   }
 
   /// Opens a self-contained GATT connection + Rust [frb.BleLink] for
-  /// [deviceKey], runs [run], and tears down cleanly in `finally`.
+  /// [deviceKey] under a process-wide per-device lease, runs [run], and tears
+  /// down every resource independently in `finally`.
   Future<T> _withBleLink<T>(
     String deviceKey,
+    BigInt jobId,
     Future<T> Function(frb.BleLink link) run,
   ) async {
+    if (_disposed || frb.isJobCancelled(jobId: jobId)) {
+      throw const _CancelledBleException();
+    }
+    if (!frb.bleTryAcquireDeviceLease(deviceKey: deviceKey, jobId: jobId)) {
+      throw const _BusyBleException();
+    }
+
     StreamSubscription<bool>? connSub;
     StreamSubscription<Uint8List>? notifySub;
     StreamSubscription<frb_ble.BleTxCommand>? txSub;
@@ -446,25 +467,39 @@ class BleBridgeController extends ChangeNotifier {
     frb.BleLink? link;
     BleDiscoveredCharInfo? charInfo;
     var established = false;
+    var earlyDisconnected = false;
     var writeChain = Future<void>.value();
+
+    void checkCancelledOrDisconnected() {
+      if (_disposed || frb.isJobCancelled(jobId: jobId)) {
+        throw const _CancelledBleException();
+      }
+      if (earlyDisconnected) {
+        throw StateError('platform_disconnected');
+      }
+    }
 
     try {
       connSub = _driver.connectionStream(deviceKey).listen((connected) {
         if (connected) {
           established = true;
-        } else if (established && link != null && !link.isDisposed) {
-          link.onDisconnected(reason: 'platform_disconnected');
+        } else if (established) {
+          if (link != null && !link.isDisposed) {
+            link.onDisconnected(reason: 'platform_disconnected');
+          } else {
+            earlyDisconnected = true;
+          }
         }
       });
 
       await _driver.connect(deviceKey).timeout(_gattConnectTimeout);
       established = true;
-      if (_disposed) throw StateError('controller disposed');
+      checkCancelledOrDisconnected();
 
       charInfo = await _driver
           .discoverOpenDisplayChar(deviceKey)
           .timeout(_gattDiscoverTimeout);
-      if (_disposed) throw StateError('controller disposed');
+      checkCancelledOrDisconnected();
 
       int? attMtu;
       try {
@@ -474,6 +509,7 @@ class BleBridgeController extends ChangeNotifier {
       } catch (_) {
         attMtu = null;
       }
+      checkCancelledOrDisconnected();
 
       link = frb.BleLink.create(
         deviceKey: deviceKey,
@@ -501,10 +537,15 @@ class BleBridgeController extends ChangeNotifier {
             activeChar.characteristicUuid,
           )
           .timeout(_gattSubscribeTimeout);
+      checkCancelledOrDisconnected();
 
       txSub = activeLink.openTxStream().listen((tx) {
         writeChain = writeChain.then((_) async {
-          if (_disposed || activeLink.isDisposed) return;
+          if (_disposed ||
+              activeLink.isDisposed ||
+              frb.isJobCancelled(jobId: jobId)) {
+            return;
+          }
           try {
             await _driver
                 .write(
@@ -530,7 +571,7 @@ class BleBridgeController extends ChangeNotifier {
       });
 
       progressSub = activeLink.openProgressStream().listen((ev) {
-        if (_disposed) return;
+        if (_disposed || ev.jobId != jobId) return;
         _progressByDevice[deviceKey] = ev;
         _latestProgress = ev;
         final shouldSyncConfig =
@@ -551,14 +592,26 @@ class BleBridgeController extends ChangeNotifier {
       return await run(activeLink);
     } finally {
       _activeLinks.remove(deviceKey);
-      if (link != null && !link.isDisposed) {
-        link.dispose();
-      }
-      unawaited(txSub?.cancel());
-      unawaited(progressSub?.cancel());
-      await notifySub?.cancel();
-      await connSub?.cancel();
-      await writeChain.timeout(_cmdQueueDrainTimeout, onTimeout: () {});
+      try {
+        if (link != null && !link.isDisposed) {
+          link.dispose();
+        }
+      } catch (_) {}
+      try {
+        unawaited(txSub?.cancel().catchError((_) {}));
+      } catch (_) {}
+      try {
+        unawaited(progressSub?.cancel().catchError((_) {}));
+      } catch (_) {}
+      try {
+        await notifySub?.cancel();
+      } catch (_) {}
+      try {
+        await connSub?.cancel();
+      } catch (_) {}
+      try {
+        await writeChain.timeout(_cmdQueueDrainTimeout, onTimeout: () {});
+      } catch (_) {}
       if (charInfo != null) {
         try {
           await _driver
@@ -572,6 +625,9 @@ class BleBridgeController extends ChangeNotifier {
       }
       try {
         await _driver.disconnect(deviceKey).timeout(_gattDisconnectTimeout);
+      } catch (_) {}
+      try {
+        frb.bleReleaseDeviceLease(deviceKey: deviceKey, jobId: jobId);
       } catch (_) {}
     }
   }
@@ -1036,23 +1092,32 @@ class BleBridgeController extends ChangeNotifier {
 
       final jobId = frb.allocateJobId();
       _probingJobId = jobId;
-      final cfg = lanEndpoint != null
-          ? await frb.lanProbeTag(
-              jobId: jobId,
-              host: lanEndpoint.host,
-              port: lanEndpoint.port,
-              deviceKey: deviceKey,
-            )
-          : await _withBleLink(
-              deviceKey,
-              (link) => link.probe(jobId: jobId),
-            );
-      if (_disposed) return null;
-      if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
-        _tagConfigs[deviceKey] = _mergeCachedConfig(_tagConfigs[deviceKey], cfg);
-        _persistRememberedDevices();
+      try {
+        final cfg = lanEndpoint != null
+            ? await frb.lanProbeTag(
+                jobId: jobId,
+                host: lanEndpoint.host,
+                port: lanEndpoint.port,
+                deviceKey: deviceKey,
+              )
+            : await _withBleLink(
+                deviceKey,
+                jobId,
+                (link) => link.probe(jobId: jobId),
+              );
+        if (_disposed) return null;
+        if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
+          _tagConfigs[deviceKey] = _mergeCachedConfig(_tagConfigs[deviceKey], cfg);
+          _persistRememberedDevices();
+        }
+        return cfg;
+      } finally {
+        frb.releaseJobId(jobId: jobId);
       }
-      return cfg;
+    } on _BusyBleException {
+      return null;
+    } on _CancelledBleException {
+      return null;
     } catch (err) {
       if (!_disposed &&
           _selectedTag?.deviceKey == deviceKey &&
@@ -1223,6 +1288,40 @@ class BleBridgeController extends ChangeNotifier {
   /// boundary into an owned Rust `Vec<u8>` when `bleRunUploadSession` or
   /// `lanRunUploadSession` is invoked, so caller mutations to the Dart list
   /// after the call starts do not alias native memory.
+  frb_ble.BleSessionReport _syntheticReport({
+    required BigInt jobId,
+    required String deviceKey,
+    required String outcome,
+    int panelWidth = 0,
+    int panelHeight = 0,
+    int colorSchemeWire = 0xFF,
+    String? error,
+  }) {
+    return frb_ble.BleSessionReport(
+      jobId: jobId,
+      connectionId: BigInt.zero,
+      deviceKey: deviceKey,
+      simulated: simulated,
+      attMtu: null,
+      maxWriteValue: 0,
+      maxWriteNrValue: 0,
+      configReadOk: false,
+      panelWidth: panelWidth,
+      panelHeight: panelHeight,
+      colorSchemeWire: colorSchemeWire,
+      compressedUpload: false,
+      outcome: outcome,
+      writes: BigInt.zero,
+      retransmissions: BigInt.zero,
+      rawBytes: BigInt.zero,
+      encodedBytes: BigInt.zero,
+      transferUs: BigInt.zero,
+      refreshUs: BigInt.zero,
+      e2EUs: BigInt.zero,
+      error: error,
+    );
+  }
+
   Future<frb_ble.BleSessionReport?> sendTestPattern({
     String? deviceKeyOverride,
     String refreshMode = 'full',
@@ -1239,10 +1338,15 @@ class BleBridgeController extends ChangeNotifier {
     final tag = deviceKeyOverride != null
         ? _rememberedTags[deviceKeyOverride]
         : _selectedTag;
-    if (_disposed ||
-        tag == null ||
-        _uploadingDeviceKeys.contains(tag.deviceKey)) {
+    if (_disposed || tag == null) {
       return null;
+    }
+    if (_uploadingDeviceKeys.contains(tag.deviceKey)) {
+      return _syntheticReport(
+        jobId: BigInt.zero,
+        deviceKey: tag.deviceKey,
+        outcome: 'busy',
+      );
     }
     final lanEndpoint = _lanEndpoints[tag.deviceKey];
     // Mark this device uploading synchronously before the first await so
@@ -1256,8 +1360,9 @@ class BleBridgeController extends ChangeNotifier {
     _lastError = null;
     _safeNotify();
 
+    BigInt? allocatedJobId;
     try {
-      if (_probing) {
+      if (_probing && _probingDeviceKey == tag.deviceKey) {
         await _cancelInFlightProbe();
         if (_disposed) return null;
       }
@@ -1268,6 +1373,7 @@ class BleBridgeController extends ChangeNotifier {
       if (_disposed) return null;
 
       final jobId = frb.allocateJobId();
+      allocatedJobId = jobId;
       _activeJobId = jobId;
       _activeJobIdByDevice[tag.deviceKey] = jobId;
       _progressByDevice.remove(tag.deviceKey);
@@ -1307,6 +1413,7 @@ class BleBridgeController extends ChangeNotifier {
             )
           : await _withBleLink(
               tag.deviceKey,
+              jobId,
               (link) => link.runUpload(
                 req: frb_ble.BleUploadSessionRequest(
                   jobId: jobId,
@@ -1381,16 +1488,42 @@ class BleBridgeController extends ChangeNotifier {
         '${report.error != null ? " err=${report.error}" : ""}',
       );
       return report;
+    } on _BusyBleException {
+      return _syntheticReport(
+        jobId: allocatedJobId ?? BigInt.zero,
+        deviceKey: tag.deviceKey,
+        outcome: 'busy',
+      );
+    } on _CancelledBleException {
+      final report = _syntheticReport(
+        jobId: allocatedJobId ?? BigInt.zero,
+        deviceKey: tag.deviceKey,
+        outcome: 'cancelled',
+      );
+      if (!_disposed) {
+        _lastReport = report;
+        _reportByDevice[tag.deviceKey] = report;
+      }
+      return report;
     } catch (err) {
       final msg = err.toString();
       debugPrint('BLE sendTestPattern error (${tag.deviceKey}): $msg');
-      final isBenignContention =
-          trigger != 'foreground' && msg.contains('already in progress');
-      if (!_disposed && !isBenignContention) {
+      final report = _syntheticReport(
+        jobId: allocatedJobId ?? BigInt.zero,
+        deviceKey: tag.deviceKey,
+        outcome: 'error',
+        error: msg,
+      );
+      if (!_disposed) {
+        _lastReport = report;
+        _reportByDevice[tag.deviceKey] = report;
         _lastError = msg;
       }
-      return null;
+      return report;
     } finally {
+      if (allocatedJobId != null && _bound) {
+        frb.releaseJobId(jobId: allocatedJobId);
+      }
       _uploadingDeviceKeys.remove(tag.deviceKey);
       final finishedJobId = _activeJobIdByDevice.remove(tag.deviceKey);
       _progressByDevice.remove(tag.deviceKey);

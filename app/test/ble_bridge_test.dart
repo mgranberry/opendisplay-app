@@ -32,6 +32,8 @@ class _FakeBlePlatformDriver implements BlePlatformDriver {
   bool hasNotificationListener = false;
   int connectCount = 0;
   int disconnectCount = 0;
+  int writeCount = 0;
+  Completer<void>? connectGate;
 
   final _availCtrl = StreamController<BleAdapterStatus>.broadcast();
   final _scanCtrl = StreamController<BlePlatformAdv>.broadcast();
@@ -71,7 +73,11 @@ class _FakeBlePlatformDriver implements BlePlatformDriver {
     connectCount += 1;
     // Emit a stale/premature `false` before connect completes; must be ignored.
     _connCtrls[deviceKey]?.add(false);
-    await Future<void>.delayed(const Duration(milliseconds: 5));
+    if (connectGate != null) {
+      await connectGate!.future;
+    } else {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
     _connCtrls[deviceKey]?.add(true);
   }
 
@@ -121,6 +127,7 @@ class _FakeBlePlatformDriver implements BlePlatformDriver {
     Uint8List data, {
     required bool withResponse,
   }) async {
+    writeCount += 1;
     // Emit a minimal READ_IDENT ACK notification synchronously before write returns.
     final op = data.length >= 2 ? data[1] : 0;
     if (op == 0x46) {
@@ -259,10 +266,10 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(controller.selectedTag?.deviceKey, 'AA:BB:CC:DD:EE:09');
 
-      // Double-tap sendTestPattern synchronously: second call must return null immediately.
+      // Double-tap sendTestPattern synchronously: second call returns typed 'busy' immediately.
       final f1 = controller.sendTestPattern();
       final f2 = controller.sendTestPattern();
-      expect(await f2, isNull);
+      expect((await f2)?.outcome, 'busy');
       await Future<void>.delayed(const Duration(milliseconds: 40));
       // Premature false during connect() must NOT have aborted the connection.
       expect(driver.connectCount, 1);
@@ -509,6 +516,81 @@ void main() {
 
       c2.dispose();
       await driver2.dispose();
+    },
+    skip: libPath == null
+        ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'
+        : false,
+  );
+
+  test(
+    'OD-141 shared per-device lease blocks competing controller and early cancel prevents writes',
+    () async {
+      final sharedDriver = _FakeBlePlatformDriver();
+      final gate = Completer<void>();
+      sharedDriver.connectGate = gate;
+
+      final c1 = BleBridgeController(
+        driver: sharedDriver,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath!),
+      );
+      final c2 = BleBridgeController(
+        driver: sharedDriver,
+        simulated: true,
+        externalLibrary: ExternalLibrary.open(libPath),
+      );
+      const adv = BlePlatformAdv(
+        deviceKey: 'AA:BB:CC:DD:EE:99',
+        localName: 'Shared-Tag',
+        serviceUuids16: [0x2446],
+      );
+      await c1.startScan();
+      sharedDriver.emitAdv(adv);
+      await Future<void>.delayed(Duration.zero);
+      await c1.stopScan();
+      await c2.startScan();
+      sharedDriver.emitAdv(adv);
+      await Future<void>.delayed(Duration.zero);
+      await c2.stopScan();
+
+      // Start first upload (holds inside connectGate) and compete from c2.
+      final f1 = c1.sendTestPattern(deviceKeyOverride: 'AA:BB:CC:DD:EE:99');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(sharedDriver.connectCount, 1);
+
+      final r2 = await c2.sendTestPattern(deviceKeyOverride: 'AA:BB:CC:DD:EE:99');
+      expect(r2?.outcome, 'busy');
+      // Competing controller must NEVER issue a second GATT connect.
+      expect(sharedDriver.connectCount, 1);
+
+      // Cancel c1 while still inside connect, then release connectGate.
+      await c1.cancelUpload(deviceKey: 'AA:BB:CC:DD:EE:99');
+      gate.complete();
+      final r1 = await f1;
+      expect(r1?.outcome, 'cancelled');
+      // Early cancellation must prevent any GATT writes after connect releases.
+      expect(sharedDriver.writeCount, 0);
+
+      // Lease must be cleanly released so a subsequent attempt can proceed.
+      sharedDriver.connectGate = null;
+      expect(
+        frb.bleTryAcquireDeviceLease(
+          deviceKey: 'AA:BB:CC:DD:EE:99',
+          jobId: BigInt.from(99999),
+        ),
+        isTrue,
+      );
+      expect(
+        frb.bleReleaseDeviceLease(
+          deviceKey: 'AA:BB:CC:DD:EE:99',
+          jobId: BigInt.from(99999),
+        ),
+        isTrue,
+      );
+
+      c1.dispose();
+      c2.dispose();
+      await sharedDriver.dispose();
     },
     skip: libPath == null
         ? 'Run `cargo build -p od-bridge` to enable live BLE bridge FFI test'

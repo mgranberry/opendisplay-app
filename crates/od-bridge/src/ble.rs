@@ -410,6 +410,36 @@ pub(crate) fn device_cache() -> &'static Mutex<DeviceCache> {
     CACHE.get_or_init(|| Mutex::new(DeviceCache::default()))
 }
 
+fn device_leases() -> &'static Mutex<HashMap<String, u64>> {
+    static LEASES: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    LEASES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Acquires a process-wide per-device exclusive BLE lease for `device_key`.
+/// Distinct devices never block each other; competing controllers/engines
+/// targeting the same `device_key` are serialized cleanly.
+pub fn ble_try_acquire_device_lease(device_key: String, job_id: u64) -> bool {
+    let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
+    match leases.entry(device_key) {
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(job_id);
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(_) => false,
+    }
+}
+
+/// Releases the per-device BLE lease iff currently held by `job_id`.
+pub fn ble_release_device_lease(device_key: String, job_id: u64) -> bool {
+    let mut leases = device_leases().lock().unwrap_or_else(|e| e.into_inner());
+    if leases.get(&device_key).copied() == Some(job_id) {
+        leases.remove(&device_key);
+        true
+    } else {
+        false
+    }
+}
+
 type TxSinkFn = Arc<dyn Fn(BleTxCommand) + Send + Sync>;
 type ProgressSinkFn = Arc<dyn Fn(BleProgressEvent) + Send + Sync>;
 
@@ -422,7 +452,9 @@ struct BleLinkInner {
     device_id: DeviceId,
     handle: ConnectionHandle,
     generation: ConnectionGeneration,
-    pending_writes: HashMap<u64, WriteId>,
+    session_epoch: u64,
+    next_link_write_token: u64,
+    pending_writes: HashMap<u64, (u64, BleWriteToken, WriteId)>,
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
     tx_sink: Option<TxSinkFn>,
@@ -591,6 +623,8 @@ impl BleLinkHandle {
                 device_id: DeviceId(0),
                 handle: ConnectionHandle(1),
                 generation: ConnectionGeneration(0),
+                session_epoch: 1,
+                next_link_write_token: 1,
                 pending_writes: HashMap::new(),
                 events: VecDeque::new(),
                 waker: None,
@@ -644,16 +678,22 @@ impl BleLinkHandle {
     pub fn on_write_complete(&self, write_token: u64, error: Option<String>) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed_us = inner.elapsed_us();
-        let coord_write_id = inner.pending_writes.remove(&write_token);
+        let Some((write_epoch, session_token, coord_write_id)) =
+            inner.pending_writes.remove(&write_token)
+        else {
+            return false;
+        };
+        if write_epoch != inner.session_epoch {
+            return false;
+        }
         let Some(sess) = inner.session.as_mut() else {
             return false;
         };
-        let token = BleWriteToken(write_token);
         let accepted = match &error {
             None => sess
-                .on_write_completed(BleConnectionId(1), token)
+                .on_write_completed(BleConnectionId(1), session_token)
                 .unwrap_or(false),
-            Some(_) => sess.on_write_failed(BleConnectionId(1), token),
+            Some(_) => sess.on_write_failed(BleConnectionId(1), session_token),
         };
         if !accepted {
             return false;
@@ -666,28 +706,26 @@ impl BleLinkHandle {
                 }
             }
         }
-        if let Some(write_id) = coord_write_id {
-            let device_id = inner.device_id;
-            let handle = inner.handle;
-            let generation = inner.generation;
-            if let Some(err) = error {
-                inner.push_event(CoordinatorEvent::WriteFailed {
-                    device_id,
-                    handle,
-                    generation,
-                    write_id,
-                    reason: err,
-                });
-            } else {
-                inner.dispatch_rx_frames(frames, elapsed_us);
-                inner.metrics.last_local_complete_us = Some(elapsed_us);
-                inner.push_event(CoordinatorEvent::WriteCompleted {
-                    device_id,
-                    handle,
-                    generation,
-                    write_id,
-                });
-            }
+        let device_id = inner.device_id;
+        let handle = inner.handle;
+        let generation = inner.generation;
+        if let Some(err) = error {
+            inner.push_event(CoordinatorEvent::WriteFailed {
+                device_id,
+                handle,
+                generation,
+                write_id: coord_write_id,
+                reason: err,
+            });
+        } else {
+            inner.dispatch_rx_frames(frames, elapsed_us);
+            inner.metrics.last_local_complete_us = Some(elapsed_us);
+            inner.push_event(CoordinatorEvent::WriteCompleted {
+                device_id,
+                handle,
+                generation,
+                write_id: coord_write_id,
+            });
         }
         true
     }
@@ -1244,6 +1282,7 @@ impl AsyncTransport for BleLinkTransport {
                         let _ = sess.install_listener();
                         let _ = sess.finish_subscribe(Ok(()));
                         inner.session = Some(sess);
+                        inner.session_epoch = inner.session_epoch.wrapping_add(1).max(1);
                     }
                     inner.pending_writes.clear();
                     inner.device_id = device_id;
@@ -1262,6 +1301,8 @@ impl AsyncTransport for BleLinkTransport {
                     generation,
                 } => {
                     let mut inner = self.link.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.session_epoch = inner.session_epoch.wrapping_add(1).max(1);
+                    inner.pending_writes.clear();
                     if let Some(mut sess) = inner.session.take() {
                         let _ = sess.retire("disconnected");
                     }
@@ -1361,12 +1402,18 @@ impl AsyncTransport for BleLinkTransport {
 
                     let tx_to_send = match write_res {
                         Ok((tok, mode)) => {
-                            inner.pending_writes.insert(tok.0, write_id);
+                            let link_tok = inner.next_link_write_token;
+                            inner.next_link_write_token =
+                                inner.next_link_write_token.wrapping_add(1).max(1);
+                            let epoch = inner.session_epoch;
+                            inner
+                                .pending_writes
+                                .insert(link_tok, (epoch, tok, write_id));
                             inner.tx_sink.as_ref().map(|sink| {
                                 (
                                     Arc::clone(sink),
                                     BleTxCommand {
-                                        write_token: tok.0,
+                                        write_token: link_tok,
                                         with_response: mode == BleWriteMode::WithResponse,
                                         data: frame,
                                     },

@@ -75,6 +75,7 @@ class MirrorDispatcher {
     this.globalPrivacyFilter = MirrorPrivacyFilter.full,
     this.notificationsEnabled = true,
     this.widgetsEnabled = true,
+    this.getLivePolicy,
   });
 
   final BleBridgeController ble;
@@ -93,6 +94,15 @@ class MirrorDispatcher {
   final MirrorPrivacyFilter globalPrivacyFilter;
   final bool notificationsEnabled;
   final bool widgetsEnabled;
+  final MirrorPolicy Function()? getLivePolicy;
+
+  MirrorPolicy _effectivePolicy() =>
+      getLivePolicy?.call() ??
+      MirrorPolicy(
+        notificationsEnabled: notificationsEnabled,
+        widgetsEnabled: widgetsEnabled,
+        privacyFilter: globalPrivacyFilter,
+      );
 
   /// Dispatches all due (or all enabled when [force] is true) rules grouped by
   /// device: pick a device, run its pending mirror updates, disconnect cleanly
@@ -152,20 +162,33 @@ class MirrorDispatcher {
         try {
           // Check latest persisted rule state right before rendering/sending.
           final liveRule = ruleStore.ruleForId(rule.id);
+          final policyAtStart = _effectivePolicy();
           if (liveRule == null ||
               !liveRule.enabled ||
               !liveRule.targetDeviceKeys.contains(targetKey)) {
             skipped++;
             continue;
           }
+          final capturedRevision = liveRule.revision;
+          if (liveRule.kind == MirrorRuleKind.notification &&
+              !policyAtStart.notificationsEnabled) {
+            skipped++;
+            continue;
+          }
+          if ((liveRule.kind == MirrorRuleKind.widget ||
+                  liveRule.kind == MirrorRuleKind.layout) &&
+              !policyAtStart.widgetsEnabled) {
+            skipped++;
+            continue;
+          }
 
-        final cfg = ble.cachedConfigFor(targetKey);
-        final width = (cfg != null && cfg.panelWidth > 0)
-            ? cfg.panelWidth
-            : MirrorRenderProfile.fallbackWidth;
-        final height = (cfg != null && cfg.panelHeight > 0)
-            ? cfg.panelHeight
-            : MirrorRenderProfile.fallbackHeight;
+          final cfg = ble.cachedConfigFor(targetKey);
+          final width = (cfg != null && cfg.panelWidth > 0)
+              ? cfg.panelWidth
+              : MirrorRenderProfile.fallbackWidth;
+          final height = (cfg != null && cfg.panelHeight > 0)
+              ? cfg.panelHeight
+              : MirrorRenderProfile.fallbackHeight;
           final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
           final metrics = DisplayMetricsSpec(
             panelWidth: width,
@@ -175,7 +198,7 @@ class MirrorDispatcher {
             screenDiagonalTenthsInch: cfg?.screenDiagonalTenthsInch ?? 0,
           );
           final effectivePrivacy = mostRestrictivePrivacy(
-            globalPrivacyFilter,
+            policyAtStart.privacyFilter,
             liveRule.privacyFilter,
           );
 
@@ -323,9 +346,37 @@ class MirrorDispatcher {
             continue;
           }
 
-          // Re-verify policy and cancellation immediately before transmission.
+          // Re-verify policy, rule revision, and cancellation immediately before transmission.
           if (shouldContinue != null && !shouldContinue()) break;
           if (ble.isUploadingDevice(targetKey)) break;
+          final policyBeforeSend = _effectivePolicy();
+          final freshRule = ruleStore.ruleForId(liveRule.id);
+          if (freshRule == null ||
+              !freshRule.enabled ||
+              freshRule.revision != capturedRevision ||
+              !freshRule.targetDeviceKeys.contains(targetKey)) {
+            skipped++;
+            continue;
+          }
+          if (freshRule.kind == MirrorRuleKind.notification &&
+              !policyBeforeSend.notificationsEnabled) {
+            skipped++;
+            continue;
+          }
+          if ((freshRule.kind == MirrorRuleKind.widget ||
+                  freshRule.kind == MirrorRuleKind.layout) &&
+              !policyBeforeSend.widgetsEnabled) {
+            skipped++;
+            continue;
+          }
+          if (mostRestrictivePrivacy(
+                policyBeforeSend.privacyFilter,
+                freshRule.privacyFilter,
+              ) !=
+              effectivePrivacy) {
+            skipped++;
+            continue;
+          }
 
           final matchingMode = cfg?.driveModes
               .where((m) => m.supported && m.name == effectiveRefreshMode)
@@ -334,47 +385,47 @@ class MirrorDispatcher {
           final report = await ble.sendTestPattern(
             deviceKeyOverride: targetKey,
             refreshMode: effectiveRefreshMode,
-            algorithm: liveRule.algorithm,
+            algorithm: freshRule.algorithm,
             colorSchemeWire: colorSchemeWire,
             driveMode: matchingMode?.modeIndex,
             encodedImage: png,
             rotationDeg: MirrorRenderProfile.rotationDeg,
             fitMode: MirrorRenderProfile.fitMode,
             contrast: MirrorRenderProfile.contrast,
-            autoContrast: liveRule.autoContrast,
+            autoContrast: freshRule.autoContrast,
             trigger: trigger,
           );
+          final outcome = report?.outcome ?? 'error';
           final ok =
               report != null &&
-              report.outcome == 'completed' &&
+              outcome == 'completed' &&
               report.deviceKey == targetKey;
           debugPrint(
-            '[mirror] rule=${liveRule.id} target=$targetKey mode=$effectiveRefreshMode '
-            'trigger=$trigger outcome=${report?.outcome ?? "null"}'
-            '${report == null && ble.lastError != null ? " err=${ble.lastError}" : ""}',
+            '[mirror] rule=${freshRule.id} target=$targetKey mode=$effectiveRefreshMode '
+            'trigger=$trigger outcome=$outcome'
+            '${report?.error != null ? " err=${report!.error}" : ""}',
           );
           if (ok) {
             sent++;
             await ruleStore.recordSent(
-              liveRule.id,
+              freshRule.id,
               targetKey,
               DateTime.now().millisecondsSinceEpoch,
               contentKey: contentKey,
               usedFullRefresh: effectiveRefreshMode == 'full',
+              expectedRevision: capturedRevision,
             );
-          } else if (report == null &&
-              (ble.lastError == null ||
-                  ble.lastError!.contains('already in progress'))) {
-            // Another engine (e.g. background mirror) is already uploading to
-            // this tag right now — skip without recording failure backoff.
+          } else if (outcome == 'busy' || outcome == 'cancelled') {
+            // Contention or explicit cancellation — never record failure backoff.
             skipped++;
             break;
           } else {
             failed++;
             await ruleStore.recordFailed(
-              liveRule.id,
+              freshRule.id,
               targetKey,
               DateTime.now().millisecondsSinceEpoch,
+              expectedRevision: capturedRevision,
             );
             // Device is likely out of range or unreachable; skip remaining
             // rules for this target in the current pass and move to next tag.

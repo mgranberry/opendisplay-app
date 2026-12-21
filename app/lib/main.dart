@@ -310,6 +310,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     unawaited(_ble.loadRememberedDevices());
     if (widget.mirrorRuleStore == null) {
       unawaited(_mirrorRules.load());
+      unawaited(_loadPersistedMirrorPolicy());
     }
     unawaited(
       _widgetLayouts.load().then((_) {
@@ -350,16 +351,39 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   bool _isForeground = true;
+  DateTime? _mirrorWorkCeiling;
 
-  /// Single serialized scheduler for foreground mirror work: waits [delay],
-  /// skips if paused/backgrounded or BLE is busy, then runs one device
-  /// at a time via [MirrorDispatcher].
+  MirrorPolicy _currentMirrorPolicy() => MirrorPolicy(
+    notificationsEnabled:
+        _mocks.mirrorNotificationsEnabled && _notificationMirror.accessEnabled,
+    widgetsEnabled: _mocks.widgetMirrorEnabled,
+    privacyFilter: _mocks.privacyFilter,
+  );
+
+  /// Single serialized scheduler for foreground mirror work: waits [delay]
+  /// (capped at 3 s from the first queued trigger so rapid notification bursts
+  /// cannot starve dispatch), skips if paused/backgrounded or BLE is busy,
+  /// then runs via [MirrorDispatcher].
   void _scheduleMirrorWork(Duration delay) {
     if (widget.bleController != null || widget.bridge != null) return;
     if (!_isForeground) return;
+    final now = DateTime.now();
+    var effectiveDelay = delay;
+    if (delay <= const Duration(seconds: 3)) {
+      _mirrorWorkCeiling ??= now.add(const Duration(seconds: 3));
+      final remToCeiling = _mirrorWorkCeiling!.difference(now);
+      if (remToCeiling <= Duration.zero) {
+        effectiveDelay = Duration.zero;
+      } else if (remToCeiling < effectiveDelay) {
+        effectiveDelay = remToCeiling;
+      }
+    } else {
+      _mirrorWorkCeiling = null;
+    }
     _mirrorWorkTimer?.cancel();
-    _mirrorWorkTimer = Timer(delay, () {
+    _mirrorWorkTimer = Timer(effectiveDelay, () {
       _mirrorWorkTimer = null;
+      _mirrorWorkCeiling = null;
       if (!mounted || !_isForeground) return;
       if (_ble.isScanning || _ble.isProbing || _ble.isUploading) {
         _scheduleMirrorWork(const Duration(seconds: 3));
@@ -372,6 +396,7 @@ class _StudioShellPageState extends State<StudioShellPage>
   void _stopForegroundMirrorTimers() {
     _mirrorWorkTimer?.cancel();
     _mirrorWorkTimer = null;
+    _mirrorWorkCeiling = null;
   }
 
   @override
@@ -507,12 +532,42 @@ class _StudioShellPageState extends State<StudioShellPage>
     unawaited(_sendToSelectedTag(trigger: 'quick_send'));
   }
 
+  MirrorPolicy? _lastSavedPolicy;
+  bool _policyHydrated = false;
+
+  Future<void> _loadPersistedMirrorPolicy() async {
+    final policy = await _mirrorRules.loadPolicy();
+    if (!mounted) return;
+    _policyHydrated = true;
+    _lastSavedPolicy = policy;
+    if (_mocks.mirrorNotificationsEnabled != policy.notificationsEnabled) {
+      _mocks.setMirrorNotificationsEnabled(policy.notificationsEnabled);
+    }
+    if (_mocks.widgetMirrorEnabled != policy.widgetsEnabled) {
+      _mocks.setWidgetMirrorEnabled(policy.widgetsEnabled);
+    }
+    if (_mocks.privacyFilter != policy.privacyFilter) {
+      _mocks.setPrivacyFilter(policy.privacyFilter);
+    }
+  }
+
   void _onMocksChanged() {
     if (_tagsSearchController.text != _mocks.searchQuery) {
       _tagsSearchController.value = TextEditingValue(
         text: _mocks.searchQuery,
         selection: TextSelection.collapsed(offset: _mocks.searchQuery.length),
       );
+    }
+    if (_policyHydrated) {
+      final policy = MirrorPolicy(
+        notificationsEnabled: _mocks.mirrorNotificationsEnabled,
+        widgetsEnabled: _mocks.widgetMirrorEnabled,
+        privacyFilter: _mocks.privacyFilter,
+      );
+      if (policy != _lastSavedPolicy) {
+        _lastSavedPolicy = policy;
+        unawaited(_mirrorRules.savePolicy(policy));
+      }
     }
     if (mounted) setState(() {});
   }
@@ -1840,6 +1895,7 @@ class _StudioShellPageState extends State<StudioShellPage>
             _mocks.mirrorNotificationsEnabled &&
             _notificationMirror.accessEnabled,
         widgetsEnabled: _mocks.widgetMirrorEnabled,
+        getLivePolicy: _currentMirrorPolicy,
         getCapturedNotifications: () async => _notificationMirror.notifications,
         getNotificationAssets: _notificationMirror.getAssets,
         captureWidgetSnapshot: _widgetMirror.captureSnapshot,
@@ -1847,7 +1903,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       final report = await dispatcher.dispatchDue(
         force: force,
         trigger: force ? 'manual_mirror_now' : 'auto_mirror',
-        shouldContinue: () => mounted,
+        shouldContinue: () => mounted && _isForeground,
       );
       final nextDelay = report.nextPendingDelayMs;
       if (nextDelay != null && mounted) {

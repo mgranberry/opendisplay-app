@@ -234,18 +234,16 @@ class NotificationMirrorService : NotificationListenerService() {
             (meta["hasPicture"] == true)
         val isKeepalive = sbn.isOngoing && !hasVisual
         if (!isKeepalive && !MainActivity.isInForeground) {
-            val watchChanged = if (watchCrc != null) {
-                val prev = watchCrcByPackage.put(sbn.packageName, watchCrc)
-                prev == null || prev != watchCrc
-            } else {
-                true
-            }
+            // Finding #4: defer watch-region suppression to MirrorDispatcher's
+            // per-target rendered-frame signature comparison (single coordinate
+            // space, compared against each target's last successfully delivered
+            // frame) rather than cropping the raw source bitmap in Android.
             val now = System.currentTimeMillis()
             val settleRem = (connectedAtMs + INITIAL_SETTLE_MS - now).coerceAtLeast(0L)
             val delayMs = MirrorJobScheduler.nextNotificationDelayMs(
                 applicationContext,
                 sbn.packageName,
-                watchRegionChanged = watchChanged,
+                watchRegionChanged = true,
             )
             if (delayMs != null) {
                 val effectiveDelay = maxOf(delayMs, settleRem)

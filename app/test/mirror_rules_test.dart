@@ -10,7 +10,7 @@ import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/widgets/mirror_rule_sheet.dart';
 
-class _InMemoryRulePersistence implements MirrorRulePersistence {
+class _InMemoryRulePersistence extends MirrorRulePersistence {
   String? stored;
   Completer<String?>? loadGate;
 
@@ -337,7 +337,10 @@ void main() {
     );
     await store.upsert(rule);
 
-    // Two partial sends, then third promotes to full and resets counter.
+    // First send promotes to 'full' to establish a clean baseline, then two
+    // partial sends promote the third to 'full' and reset the counter.
+    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'full');
+    await store.recordSent(rule.id, 'TAG-A', 500, contentKey: 'k0', usedFullRefresh: true);
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
     await store.recordSent(rule.id, 'TAG-A', 1000, contentKey: 'k1', usedFullRefresh: false);
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');

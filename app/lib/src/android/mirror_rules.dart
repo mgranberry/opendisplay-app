@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' as ui;
 
@@ -5,6 +6,50 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../mock/studio_mocks.dart';
+
+/// Persisted global mirroring policy shared between foreground UI and headless
+/// background runs (`OD-131` / `OD-132`).
+@immutable
+class MirrorPolicy {
+  const MirrorPolicy({
+    this.notificationsEnabled = true,
+    this.widgetsEnabled = true,
+    this.privacyFilter = MirrorPrivacyFilter.full,
+  });
+
+  final bool notificationsEnabled;
+  final bool widgetsEnabled;
+  final MirrorPrivacyFilter privacyFilter;
+
+  Map<String, Object?> toJson() => {
+    'notificationsEnabled': notificationsEnabled,
+    'widgetsEnabled': widgetsEnabled,
+    'privacyFilter': privacyFilter.name,
+  };
+
+  factory MirrorPolicy.fromJson(Map<String, Object?> json) {
+    final privStr = json['privacyFilter'] as String? ?? 'full';
+    return MirrorPolicy(
+      notificationsEnabled: (json['notificationsEnabled'] as bool?) ?? true,
+      widgetsEnabled: (json['widgetsEnabled'] as bool?) ?? true,
+      privacyFilter: MirrorPrivacyFilter.values.firstWhere(
+        (p) => p.name == privStr,
+        orElse: () => MirrorPrivacyFilter.icon,
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is MirrorPolicy &&
+      notificationsEnabled == other.notificationsEnabled &&
+      widgetsEnabled == other.widgetsEnabled &&
+      privacyFilter == other.privacyFilter;
+
+  @override
+  int get hashCode =>
+      Object.hash(notificationsEnabled, widgetsEnabled, privacyFilter);
+}
 
 enum MirrorRuleKind { notification, widget, layout }
 
@@ -190,6 +235,7 @@ class MirrorRule {
     Map<String, int> lastFailedByTargetMs = const {},
     Map<String, int> failureCountByTarget = const {},
     Set<String> pendingTargets = const {},
+    this.revision = 0,
   }) : targetDeviceKeys = List.unmodifiable(
          targetDeviceKeys.where((k) => k.isNotEmpty).toSet(),
        ),
@@ -235,6 +281,10 @@ class MirrorRule {
   /// latest data as soon as [minIntervalSeconds] elapses.
   final Set<String> pendingTargets;
 
+  /// Monotonic configuration revision incremented on user edits/toggles so
+  /// stale in-flight background sends cannot resurrect or overwrite newer state.
+  final int revision;
+
   static String notificationId(String packageName) => 'notif:$packageName';
   static String widgetId(int appWidgetId) => 'widget:$appWidgetId';
   static String layoutId(String boardId) => 'layout:$boardId';
@@ -266,6 +316,7 @@ class MirrorRule {
     Map<String, int>? lastFailedByTargetMs,
     Map<String, int>? failureCountByTarget,
     Set<String>? pendingTargets,
+    int? revision,
   }) {
     return MirrorRule(
       id: id,
@@ -294,6 +345,7 @@ class MirrorRule {
       lastFailedByTargetMs: lastFailedByTargetMs ?? this.lastFailedByTargetMs,
       failureCountByTarget: failureCountByTarget ?? this.failureCountByTarget,
       pendingTargets: pendingTargets ?? this.pendingTargets,
+      revision: revision ?? this.revision,
     );
   }
 
@@ -338,10 +390,13 @@ class MirrorRule {
     return rem > 0 ? rem : 0;
   }
 
-  /// Effective refresh mode for [targetKey], promoting to `'full'` when
-  /// [fullRefreshEvery] consecutive non-full refreshes have elapsed.
+  /// Effective refresh mode for [targetKey], always promoting the first send
+  /// to `'full'` to establish a clean display baseline, and promoting again
+  /// once [fullRefreshEvery] consecutive non-full refreshes have elapsed.
   String effectiveRefreshModeFor(String targetKey) {
-    if (refreshMode == 'full' || fullRefreshEvery <= 0) return refreshMode;
+    if (refreshMode == 'full') return 'full';
+    if ((lastSentByTargetMs[targetKey] ?? 0) <= 0) return 'full';
+    if (fullRefreshEvery <= 0) return refreshMode;
     final count = partialCountByTarget[targetKey] ?? 0;
     return count >= fullRefreshEvery ? 'full' : refreshMode;
   }
@@ -429,6 +484,7 @@ class MirrorRule {
     if (failureCountByTarget.isNotEmpty)
       'failureCountByTarget': failureCountByTarget,
     'pendingTargets': pendingTargets.toList(growable: false),
+    'revision': revision,
   };
 
   factory MirrorRule.fromJson(Map<String, Object?> json) {
@@ -546,6 +602,7 @@ class MirrorRule {
       lastFailedByTargetMs: failedMap,
       failureCountByTarget: failCountMap,
       pendingTargets: pending,
+      revision: (json['revision'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -554,6 +611,8 @@ class MirrorRule {
 abstract class MirrorRulePersistence {
   Future<String?> loadJson();
   Future<void> saveJson(String json);
+  Future<String?> loadPolicyJson() async => null;
+  Future<void> savePolicyJson(String json) async {}
 }
 
 class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
@@ -578,6 +637,28 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
   Future<void> saveJson(String json) async {
     try {
       await _channel.invokeMethod<bool>('saveMirrorRules', {'json': json});
+    } on MissingPluginException {
+      // Non-Android / unit test host.
+    } on PlatformException {
+      // Best-effort persistence.
+    }
+  }
+
+  @override
+  Future<String?> loadPolicyJson() async {
+    try {
+      return await _channel.invokeMethod<String>('loadMirrorPolicy');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> savePolicyJson(String json) async {
+    try {
+      await _channel.invokeMethod<bool>('saveMirrorPolicy', {'json': json});
     } on MissingPluginException {
       // Non-Android / unit test host.
     } on PlatformException {
@@ -637,11 +718,50 @@ class MirrorRuleStore extends ChangeNotifier {
     }
   }
 
-  Future<void> load() async {
+  static final Expando<Future<void>> _persistenceLocks = Expando<Future<void>>();
+  static Future<void> _methodChannelLock = Future<void>.value();
+
+  Future<T> _withPersistenceLock<T>(Future<T> Function() action) {
+    final isMethodChannel = _persistence is MethodChannelMirrorRulePersistence;
+    final prev = isMethodChannel
+        ? _methodChannelLock
+        : (_persistenceLocks[_persistence] ?? Future<void>.value());
+    final completer = Completer<void>();
+    final next = completer.future;
+    if (isMethodChannel) {
+      _methodChannelLock = next;
+    } else {
+      _persistenceLocks[_persistence] = next;
+    }
+    return prev
+        .catchError((_) {})
+        .then((_) => action())
+        .whenComplete(() {
+          if (!completer.isCompleted) completer.complete();
+        });
+  }
+
+  Future<void> load() => _withPersistenceLock(() async {
     await _reloadIntoMap();
     if (_disposed) return;
     _loaded = true;
     _safeNotify();
+  });
+
+  Future<MirrorPolicy> loadPolicy() async {
+    final raw = await _persistence.loadPolicyJson();
+    if (raw == null || raw.isEmpty) return const MirrorPolicy();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, Object?>) {
+        return MirrorPolicy.fromJson(decoded);
+      }
+    } catch (_) {}
+    return const MirrorPolicy();
+  }
+
+  Future<void> savePolicy(MirrorPolicy policy) async {
+    await _persistence.savePolicyJson(jsonEncode(policy.toJson()));
   }
 
   Future<void> _persist() async {
@@ -651,7 +771,7 @@ class MirrorRuleStore extends ChangeNotifier {
     await _persistence.saveJson(encoded);
   }
 
-  Future<void> _mutate(void Function() fn) async {
+  Future<void> _mutate(void Function() fn) => _withPersistenceLock(() async {
     if (_loaded) {
       await _reloadIntoMap();
       if (_disposed) return;
@@ -659,10 +779,12 @@ class MirrorRuleStore extends ChangeNotifier {
     fn();
     _safeNotify();
     await _persist();
-  }
+  });
 
   Future<void> upsert(MirrorRule rule) => _mutate(() {
-    _rules[rule.id] = rule;
+    final prev = _rules[rule.id];
+    final nextRev = (prev != null ? prev.revision : rule.revision) + 1;
+    _rules[rule.id] = rule.copyWith(revision: nextRev);
   });
 
   Future<void> remove(String id) => _mutate(() {
@@ -672,21 +794,28 @@ class MirrorRuleStore extends ChangeNotifier {
   Future<void> setEnabled(String id, bool enabled) => _mutate(() {
     final existing = _rules[id];
     if (existing == null) return;
-    _rules[id] = existing.copyWith(enabled: enabled);
+    _rules[id] = existing.copyWith(
+      enabled: enabled,
+      revision: existing.revision + 1,
+    );
   });
 
   /// Records a completed send against the latest persisted state without
-  /// resurrecting a removed rule, re-enabling a disabled rule, or overwriting
-  /// a newer send timestamp.
+  /// resurrecting a removed rule, re-enabling a disabled rule, overwriting
+  /// a newer configuration revision, or overwriting a newer send timestamp.
   Future<void> recordSent(
     String id,
     String targetKey,
     int nowMs, {
     String? contentKey,
     bool usedFullRefresh = true,
+    int? expectedRevision,
   }) => _mutate(() {
     final existing = _rules[id];
     if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
+      return;
+    }
+    if (expectedRevision != null && existing.revision != expectedRevision) {
       return;
     }
     final prevTs = existing.lastSentByTargetMs[targetKey];
@@ -723,23 +852,29 @@ class MirrorRuleStore extends ChangeNotifier {
 
   /// Records a failed upload for [targetKey] so out-of-range devices back off
   /// (`2m -> 5m -> 15m`) instead of hammering BLE connects on every trigger.
-  Future<void> recordFailed(String id, String targetKey, int nowMs) => _mutate(
-    () {
-      final existing = _rules[id];
-      if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
-        return;
-      }
-      final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
-        ..[targetKey] = nowMs;
-      final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
-        ..[targetKey] = ((existing.failureCountByTarget[targetKey] ?? 0) + 1)
-            .clamp(1, 10);
-      _rules[id] = existing.copyWith(
-        lastFailedByTargetMs: nextFailed,
-        failureCountByTarget: nextFailCount,
-      );
-    },
-  );
+  Future<void> recordFailed(
+    String id,
+    String targetKey,
+    int nowMs, {
+    int? expectedRevision,
+  }) => _mutate(() {
+    final existing = _rules[id];
+    if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
+      return;
+    }
+    if (expectedRevision != null && existing.revision != expectedRevision) {
+      return;
+    }
+    final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
+      ..[targetKey] = nowMs;
+    final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
+      ..[targetKey] = ((existing.failureCountByTarget[targetKey] ?? 0) + 1)
+          .clamp(1, 10);
+    _rules[id] = existing.copyWith(
+      lastFailedByTargetMs: nextFailed,
+      failureCountByTarget: nextFailCount,
+    );
+  });
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
   Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate(
@@ -754,9 +889,16 @@ class MirrorRuleStore extends ChangeNotifier {
   );
 
   /// Removes [targetKey] from pendingTargets (e.g., when skipped as unchanged).
-  Future<void> clearPending(String id, String targetKey) => _mutate(() {
+  Future<void> clearPending(
+    String id,
+    String targetKey, {
+    int? expectedRevision,
+  }) => _mutate(() {
     final existing = _rules[id];
     if (existing == null || !existing.pendingTargets.contains(targetKey)) {
+      return;
+    }
+    if (expectedRevision != null && existing.revision != expectedRevision) {
       return;
     }
     final nextPending = Set<String>.of(existing.pendingTargets)

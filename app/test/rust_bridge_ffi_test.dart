@@ -55,8 +55,12 @@ void main() {
 
       final j1 = frb.allocateJobId();
       final j2 = frb.allocateJobId();
+      final j3 = frb.allocateJobId();
       expect(j2 > j1, isTrue);
+      expect(j3 > j2, isTrue);
       expect(frb.cancelUpload(jobId: j2), isFalse);
+      expect(frb.isJobCancelled(jobId: j2), isTrue);
+      frb.releaseJobId(jobId: j2);
 
       final monoSummary = await frb.runScriptedUploadOnce(
         req: frb.ScriptedUploadRequest(
@@ -75,7 +79,7 @@ void main() {
 
       final pipeSummary = await frb.runScriptedUploadOnce(
         req: frb.ScriptedUploadRequest(
-          jobId: j2,
+          jobId: j3,
           deviceId: 'scripted-pipe-24x8',
           fixtureName: 'aligned_24x8_zero',
           width: 24,

@@ -13,12 +13,41 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `JobGuard`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
-/// Allocate a fresh monotonic job identifier for Flutter upload requests.
+/// Allocate a fresh monotonic job identifier and pre-register its cancellation
+/// flag so early cancellation before entering Rust is never lost.
 BigInt allocateJobId() => RustLib.instance.api.crateApiAllocateJobId();
 
-/// Request cancellation of an in-flight upload job. Returns `true` if the job was active.
+/// Request cancellation of a job (even if it is still in platform GATT setup).
 bool cancelUpload({required BigInt jobId}) =>
     RustLib.instance.api.crateApiCancelUpload(jobId: jobId);
+
+/// Returns `true` if cancellation was requested for `job_id`.
+bool isJobCancelled({required BigInt jobId}) =>
+    RustLib.instance.api.crateApiIsJobCancelled(jobId: jobId);
+
+/// Releases a pre-registered job cancellation entry when a job exits before
+/// entering a Rust `JobGuard`.
+void releaseJobId({required BigInt jobId}) =>
+    RustLib.instance.api.crateApiReleaseJobId(jobId: jobId);
+
+/// Acquires the process-wide per-device exclusive BLE lease for `device_key`.
+/// Returns `false` if another controller or engine already holds the lease.
+bool bleTryAcquireDeviceLease({
+  required String deviceKey,
+  required BigInt jobId,
+}) => RustLib.instance.api.crateApiBleTryAcquireDeviceLease(
+  deviceKey: deviceKey,
+  jobId: jobId,
+);
+
+/// Releases the process-wide per-device BLE lease iff held by `job_id`.
+bool bleReleaseDeviceLease({
+  required String deviceKey,
+  required BigInt jobId,
+}) => RustLib.instance.api.crateApiBleReleaseDeviceLease(
+  deviceKey: deviceKey,
+  jobId: jobId,
+);
 
 /// List built-in scripted Rust devices for the `OD-42` A1 Studio shell and tests.
 List<BridgeDeviceInfo> listScriptedDevices() =>

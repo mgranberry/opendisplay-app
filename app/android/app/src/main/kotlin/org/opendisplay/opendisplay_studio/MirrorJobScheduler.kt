@@ -17,6 +17,7 @@ object MirrorJobScheduler {
     const val JOB_IMMEDIATE_ID = 0x4F4402
     const val PREFS_NAME = "opendisplay_studio_devices"
     const val KEY_MIRROR_RULES = "mirror_rules_json"
+    const val KEY_MIRROR_POLICY = "mirror_policy_json"
     const val KEY_WIDGET_LAYOUTS = "widget_layouts_json"
     const val KEY_LAST_BG_RUN_MS = "last_bg_run_ms"
     const val KEY_LAST_BG_STATUS = "last_bg_status"
@@ -291,6 +292,78 @@ object MirrorJobScheduler {
             .setOverrideDeadline(latency + 3_000L)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
         return scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
+    }
+
+    /**
+     * Computes the earliest upcoming deadline (ms from now) across all enabled
+     * rules for pending cooldowns, failure backoffs, and heartbeats, so
+     * background scheduling stays durable across skips and foreground handoff.
+     */
+    fun computeEarliestDeadlineMs(context: Context): Long? {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_MIRROR_RULES, null) ?: return null
+        val nowMs = System.currentTimeMillis()
+        var soonest: Long? = null
+        fun consider(ms: Long) {
+            if (ms <= 0L) return
+            if (soonest == null || ms < soonest!!) soonest = ms
+        }
+        return try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (!obj.optBoolean("enabled", true)) continue
+                val minMs = obj.optInt("minIntervalSeconds", 300).coerceIn(10, 86400) * 1000L
+                val maxSec = obj.optInt("maxIntervalSeconds", 0)
+                val maxMs = if (maxSec >= 30) maxSec.coerceIn(30, 86400) * 1000L else 0L
+                val sentMap = obj.optJSONObject("lastSentByTargetMs")
+                val failedMap = obj.optJSONObject("lastFailedByTargetMs")
+                val failCountMap = obj.optJSONObject("failureCountByTarget")
+                val pendingArr = obj.optJSONArray("pendingTargets")
+                val pendingSet = HashSet<String>()
+                if (pendingArr != null) {
+                    for (p in 0 until pendingArr.length()) {
+                        val k = pendingArr.optString(p, "")
+                        if (k.isNotEmpty()) pendingSet.add(k)
+                    }
+                }
+                val targets = obj.optJSONArray("targetDeviceKeys") ?: continue
+                for (t in 0 until targets.length()) {
+                    val key = targets.optString(t, "")
+                    if (key.isEmpty()) continue
+                    val count = failCountMap?.optInt(key, 0) ?: 0
+                    val lastFail = failedMap?.optLong(key, 0L) ?: 0L
+                    val backoffRem = if (count > 0 && lastFail > 0L) {
+                        val b = when (count) {
+                            1 -> 120_000L
+                            2 -> 300_000L
+                            else -> 900_000L
+                        }
+                        (b - (nowMs - lastFail)).coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
+                    val lastSent = if (sentMap != null && sentMap.has(key)) {
+                        sentMap.optLong(key, 0L)
+                    } else {
+                        0L
+                    }
+                    if (pendingSet.contains(key)) {
+                        val coolRem = if (lastSent > 0L) (minMs - (nowMs - lastSent)).coerceAtLeast(0L) else 0L
+                        consider(maxOf(coolRem, backoffRem).coerceAtLeast(1_500L))
+                    } else if (backoffRem > 0L) {
+                        consider(backoffRem)
+                    }
+                    if (maxMs > 0L && lastSent > 0L) {
+                        val hbRem = (maxMs - (nowMs - lastSent)).coerceAtLeast(0L)
+                        consider(maxOf(hbRem, backoffRem).coerceAtLeast(1_500L))
+                    }
+                }
+            }
+            soonest
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**

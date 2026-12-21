@@ -24,6 +24,7 @@ Future<void> runBackgroundMirror() async {
   WidgetsFlutterBinding.ensureInitialized();
   String status = 'ok';
   String summary = 'No due rules';
+  int? nextDelayMs;
 
   try {
     await RustLib.init();
@@ -42,12 +43,15 @@ Future<void> runBackgroundMirror() async {
       ]);
       await ble.bind();
 
-      final notifEnabled = await notifDriver.isAccessEnabled();
+      final accessEnabled = await notifDriver.isAccessEnabled();
+      final policy = await ruleStore.loadPolicy();
       final dispatcher = MirrorDispatcher(
         ble: ble,
         ruleStore: ruleStore,
         layoutStore: layoutStore,
-        notificationsEnabled: notifEnabled,
+        globalPrivacyFilter: policy.privacyFilter,
+        notificationsEnabled: accessEnabled && policy.notificationsEnabled,
+        widgetsEnabled: policy.widgetsEnabled,
         getCapturedNotifications: notifDriver.getCapturedNotifications,
         getNotificationAssets: notifDriver.getNotificationAssets,
         captureWidgetSnapshot: widgetDriver.captureWidgetSnapshot,
@@ -56,7 +60,8 @@ Future<void> runBackgroundMirror() async {
       final report = await dispatcher.dispatchDue(trigger: 'background_mirror');
       status = report.status;
       summary = report.summary;
-      debugPrint('[bg_mirror] $summary');
+      nextDelayMs = report.nextPendingDelayMs;
+      debugPrint('[bg_mirror] $summary nextDelayMs=$nextDelayMs');
     } finally {
       ble.dispose();
       ruleStore.dispose();
@@ -70,6 +75,7 @@ Future<void> runBackgroundMirror() async {
       await _bgChannel.invokeMethod<bool>('finishRun', {
         'status': status,
         'summary': summary,
+        'nextDelayMs': ?nextDelayMs,
       });
     } catch (_) {
       // Service may already be shutting down on safety timeout.

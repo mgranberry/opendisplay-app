@@ -187,10 +187,19 @@ class MirrorBackgroundService : Service() {
         } else {
             lastIdleStatusText
         }
-        startForegroundCompat(initialText, useConnectedDeviceOnly = canPersist)
+        if (!startForegroundCompat(initialText, useConnectedDeviceOnly = canPersist)) {
+            stopServiceCompletely()
+            return START_NOT_STICKY
+        }
         isPersistentAlive = persistentMode
 
         if (!rulesEnabled) {
+            stopServiceCompletely()
+            return START_NOT_STICKY
+        }
+
+        if (!persistentMode && action == ACTION_ENSURE_PERSISTENT) {
+            // Never leave an idle dataSync fallback service running.
             stopServiceCompletely()
             return START_NOT_STICKY
         }
@@ -327,29 +336,35 @@ class MirrorBackgroundService : Service() {
         }
     }
 
-    private fun startForegroundCompat(text: String, useConnectedDeviceOnly: Boolean) {
+    private fun startForegroundCompat(text: String, useConnectedDeviceOnly: Boolean): Boolean {
         val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (useConnectedDeviceOnly) {
-                try {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-                    )
-                    return
-                } catch (_: Exception) {
-                    // Fall back to short-lived dataSync if connectedDevice is rejected.
-                    persistentMode = false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                if (useConnectedDeviceOnly) {
+                    try {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                        )
+                        return true
+                    } catch (_: Exception) {
+                        // Fall back to short-lived dataSync if connectedDevice is rejected.
+                        persistentMode = false
+                    }
                 }
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
             }
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            true
+        } catch (_: Exception) {
+            persistentMode = false
+            false
         }
     }
 
@@ -374,9 +389,10 @@ class MirrorBackgroundService : Service() {
                 "finishRun" -> {
                     val status = call.argument<String>("status") ?: "ok"
                     val summary = call.argument<String>("summary") ?: ""
+                    val nextDelayMs = (call.argument<Number>("nextDelayMs"))?.toLong()
                     MirrorJobScheduler.recordStatus(applicationContext, status, summary)
                     result.success(true)
-                    mainHandler.post { finishActiveRun(status, summary) }
+                    mainHandler.post { finishActiveRun(status, summary, nextDelayMs) }
                 }
                 else -> result.notImplemented()
             }
@@ -393,6 +409,13 @@ class MirrorBackgroundService : Service() {
                 "loadMirrorRules" -> result.success(prefs.getString(MirrorJobScheduler.KEY_MIRROR_RULES, null))
                 "saveMirrorRules" -> {
                     prefs.edit().putString(MirrorJobScheduler.KEY_MIRROR_RULES, call.argument<String>("json")).apply()
+                    result.success(true)
+                }
+                "loadMirrorPolicy" -> result.success(
+                    prefs.getString(MirrorJobScheduler.KEY_MIRROR_POLICY, null),
+                )
+                "saveMirrorPolicy" -> {
+                    prefs.edit().putString(MirrorJobScheduler.KEY_MIRROR_POLICY, call.argument<String>("json")).apply()
                     result.success(true)
                 }
                 "loadWidgetLayouts" -> result.success(prefs.getString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, null))
@@ -538,7 +561,7 @@ class MirrorBackgroundService : Service() {
         isRunning = false
     }
 
-    private fun finishActiveRun(status: String, summary: String) {
+    private fun finishActiveRun(status: String, summary: String, nextDelayMs: Long? = null) {
         if (!runActive) return
         val shouldRerun = pendingRerun
         pendingRerun = false
@@ -551,6 +574,14 @@ class MirrorBackgroundService : Service() {
             "Auto-mirror active · Watching for updates ($timeStr)"
         }
 
+        val durableNextDelay = nextDelayMs
+            ?: MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
+        if (shouldRerun && !MainActivity.isInForeground) {
+            MirrorJobScheduler.scheduleDelayed(applicationContext, IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+        } else if (durableNextDelay != null && durableNextDelay > 0L) {
+            MirrorJobScheduler.scheduleDelayed(applicationContext, durableNextDelay)
+        }
+
         if (!persistentMode || !MirrorJobScheduler.hasEnabledRules(applicationContext)) {
             stopServiceCompletely()
             return
@@ -559,6 +590,8 @@ class MirrorBackgroundService : Service() {
         updateNotification(lastIdleStatusText)
         if (shouldRerun && !MainActivity.isInForeground) {
             scheduleInServiceDelay(IMMEDIATE_TRIGGER_DEBOUNCE_MS)
+        } else if (durableNextDelay != null && durableNextDelay > 0L) {
+            scheduleInServiceDelay(durableNextDelay)
         }
     }
 

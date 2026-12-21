@@ -20,8 +20,13 @@ class MirrorJobService : JobService() {
             MirrorJobScheduler.recordStatus(
                 applicationContext,
                 "blocked",
-                "OS blocked background foreground service start",
+                "OS blocked background foreground service start; rescheduling",
             )
+            // Retain pending work by asking JobScheduler to reschedule with backoff.
+            if (params != null) {
+                jobFinished(params, true)
+                return true
+            }
         }
         return false
     }

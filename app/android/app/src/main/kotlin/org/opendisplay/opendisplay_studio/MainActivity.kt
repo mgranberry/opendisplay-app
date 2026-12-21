@@ -132,6 +132,10 @@ class MainActivity : FlutterActivity() {
         if (::widgetMirrorHost.isInitialized) {
             widgetMirrorHost.stopListening()
         }
+        val nextDelay = MirrorJobScheduler.computeEarliestDeadlineMs(applicationContext)
+        if (nextDelay != null) {
+            MirrorBackgroundService.triggerDelayed(applicationContext, nextDelay)
+        }
         super.onStop()
     }
 
@@ -206,6 +210,16 @@ class MainActivity : FlutterActivity() {
                         val json = call.argument<String>("json")
                         prefs.edit().putString(MIRROR_RULES_KEY, json).apply()
                         MirrorJobScheduler.syncPeriodic(applicationContext)
+                        result.success(true)
+                    }
+                    "loadMirrorPolicy" -> result.success(
+                        prefs.getString(MirrorJobScheduler.KEY_MIRROR_POLICY, null),
+                    )
+                    "saveMirrorPolicy" -> {
+                        val json = call.argument<String>("json")
+                        prefs.edit()
+                            .putString(MirrorJobScheduler.KEY_MIRROR_POLICY, json)
+                            .apply()
                         result.success(true)
                     }
                     "loadWidgetLayouts" -> result.success(
