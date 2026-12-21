@@ -891,7 +891,13 @@ class TransportRunner {
       }
 
       if (report.panelWidth > 0 && report.panelHeight > 0) {
-        final rustCached = frb.bleGetCachedTagConfig(deviceKey: deviceKey);
+        final rustCached =
+            frb.bleGetCachedTagConfig(deviceKey: deviceKey) ??
+            (binding.canonicalTargetId != deviceKey
+                ? frb.bleGetCachedTagConfig(
+                    deviceKey: binding.canonicalTargetId,
+                  )
+                : null);
         if (rustCached != null && rustCached.panelWidth > 0) {
           _onProbeMetadata(
             TransportProbeMetadataDelta(

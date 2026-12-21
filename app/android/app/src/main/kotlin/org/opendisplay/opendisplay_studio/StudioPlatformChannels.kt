@@ -1001,20 +1001,89 @@ object DeviceStoreRevisionCommitter {
     /** Process-wide serialization lock shared across all Flutter engines. */
     val PROCESS_LOCK: Any = Any()
 
-    private val schemaRegex = Regex(""""schemaVersion"\s*:\s*(-?\d+)""")
-    private val revisionRegex = Regex(""""revision"\s*:\s*(-?\d+)""")
-
-    private fun extractIntField(json: String?, regex: Regex): Long? {
+    private fun extractTopLevelIntField(json: String?, fieldName: String): Long? {
         if (json.isNullOrBlank()) return null
-        val trimmed = json.trim()
-        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
-        return regex.find(trimmed)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val s = json.trim()
+        if (!s.startsWith("{") || !s.endsWith("}")) return null
+        var i = 0
+        val n = s.length
+        var depth = 0
+        var inString = false
+        var escape = false
+        while (i < n) {
+            val ch = s[i]
+            if (inString) {
+                if (escape) {
+                    escape = false
+                } else if (ch == '\\') {
+                    escape = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                i++
+                continue
+            }
+            when (ch) {
+                '{' -> {
+                    depth++
+                    i++
+                }
+                '}' -> {
+                    depth--
+                    i++
+                }
+                '"' -> {
+                    if (depth == 1) {
+                        val keyStart = i + 1
+                        var j = keyStart
+                        var esc = false
+                        while (j < n) {
+                            val c = s[j]
+                            if (esc) {
+                                esc = false
+                            } else if (c == '\\') {
+                                esc = true
+                            } else if (c == '"') {
+                                break
+                            }
+                            j++
+                        }
+                        if (j >= n) return null
+                        val key = s.substring(keyStart, j)
+                        var k = j + 1
+                        while (k < n && s[k].isWhitespace()) k++
+                        if (k < n && s[k] == ':') {
+                            k++
+                            while (k < n && s[k].isWhitespace()) k++
+                            if (key == fieldName) {
+                                val numStart = k
+                                if (k < n && s[k] == '-') k++
+                                while (k < n && s[k].isDigit()) k++
+                                if (k > numStart) {
+                                    return s.substring(numStart, k).toLongOrNull()
+                                }
+                                return null
+                            }
+                            i = k
+                            continue
+                        }
+                        i = j + 1
+                        continue
+                    } else {
+                        inString = true
+                        i++
+                    }
+                }
+                else -> i++
+            }
+        }
+        return null
     }
 
     fun isLegacySaveBlocked(existingJson: String?, candidateJson: String?): Boolean {
-        val existingSchema = extractIntField(existingJson, schemaRegex) ?: 1L
+        val existingSchema = extractTopLevelIntField(existingJson, "schemaVersion") ?: 1L
         if (existingSchema < CURRENT_SCHEMA_VERSION) return false
-        val candidateSchema = extractIntField(candidateJson, schemaRegex) ?: 1L
+        val candidateSchema = extractTopLevelIntField(candidateJson, "schemaVersion") ?: 1L
         return candidateSchema < CURRENT_SCHEMA_VERSION
     }
 
@@ -1038,9 +1107,9 @@ object DeviceStoreRevisionCommitter {
         val currentSchema = if (currentJson.isNullOrBlank()) {
             0L
         } else {
-            extractIntField(currentJson, schemaRegex) ?: 1L
+            extractTopLevelIntField(currentJson, "schemaVersion") ?: 1L
         }
-        val candidateSchema = extractIntField(trimmedCandidate, schemaRegex) ?: 1L
+        val candidateSchema = extractTopLevelIntField(trimmedCandidate, "schemaVersion") ?: 1L
 
         if (currentSchema >= CURRENT_SCHEMA_VERSION && candidateSchema < CURRENT_SCHEMA_VERSION) {
             return mapOf(
@@ -1061,7 +1130,7 @@ object DeviceStoreRevisionCommitter {
         val currentRev = if (currentJson.isNullOrBlank()) {
             0L
         } else {
-            extractIntField(currentJson, revisionRegex) ?: 0L
+            extractTopLevelIntField(currentJson, "revision") ?: 0L
         }
 
         if (expectedRevision != currentRev) {

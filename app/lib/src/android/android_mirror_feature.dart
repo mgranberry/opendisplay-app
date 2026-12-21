@@ -430,12 +430,13 @@ class AndroidMirrorFeature extends ChangeNotifier {
     } else {
       _safeNotify();
     }
-    if (ruleStore.isLoaded &&
+    if (_isForeground &&
+        ruleStore.isLoaded &&
         !_autoMirrorBusy &&
         !ble.isUploading &&
-        mocks.mirrorNotificationsEnabled &&
+        (mocks.mirrorNotificationsEnabled || mocks.widgetMirrorEnabled) &&
         enableForegroundScheduler) {
-      unawaited(runDueAutoMirrorRules());
+      _scheduler.requestDebounced(delay: const Duration(milliseconds: 250));
     }
   }
 
