@@ -9,9 +9,8 @@ name = "od-device-xiao-nrf52"
 path = "../nrf52/src/main.rs"
 
 [features]
-default = ["ble", "thread", "qspi-dfu"]
+default = ["ble", "thread"]
 ble = []
-qspi-dfu = []
 thread = [
     "dep:od-device-net",
     "dep:nrf-802154",

@@ -231,3 +231,416 @@ fn udp_peer_ownership_enforces_mutual_exclusion_and_timeout() {
     assert!(own.release(2u8));
     assert_eq!(own.active_peer(), None);
 }
+
+#[test]
+fn t11_cross_route_etag_sync_rejects_stale_partial_and_preserves_on_failed_refresh() {
+    use od_device::SharedCommittedEtag;
+    use od_proto::direct::{DirectRefreshMode, DirectTransfer};
+
+    static SHARED_ETAG: SharedCommittedEtag = SharedCommittedEtag::new();
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 8,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: true,
+    };
+    let full = |d: &mut SharedDevice<64>, etag: u32, byte: u8, ok: bool| {
+        let g = d.connect().unwrap();
+        let mut t = DirectTransfer::new();
+        let mut buf = [0u8; 64];
+        let n = t.start_direct(None, &[], &mut buf).unwrap();
+        let r = d.on_request(g, &buf[..n]).unwrap();
+        t.handle_frame(r.response()).unwrap();
+        let n = t.encode_data(&[byte; 16], &mut buf).unwrap();
+        d.on_request(g, &buf[..n]).unwrap();
+        let n = t
+            .encode_end(DirectRefreshMode::Full, Some(etag), &mut buf)
+            .unwrap();
+        assert!(d.on_request(g, &buf[..n]).unwrap().refresh_pending);
+        d.complete_refresh(g, ok).unwrap();
+        d.disconnect(g);
+    };
+    let accepts_partial = |d: &mut SharedDevice<64>, base_etag: u32| -> bool {
+        let g = d.connect().unwrap();
+        let mut p = [0u8; 19];
+        p[1] = wire::CMD_PARTIAL_WRITE_START as u8;
+        p[3..7].copy_from_slice(&base_etag.to_be_bytes());
+        p[7..11].copy_from_slice(&99u32.to_be_bytes());
+        p[16] = 8;
+        p[18] = 8;
+        let ok = d
+            .handle_direct_or_partial_start(g, &p)
+            .unwrap()
+            .0
+            .begin_frame_pending;
+        d.disconnect(g);
+        ok
+    };
+
+    let mut route_a = SharedDevice::<64>::new(display)
+        .unwrap()
+        .with_shared_etag(&SHARED_ETAG);
+    let mut route_b = SharedDevice::<64>::new(display)
+        .unwrap()
+        .with_shared_etag(&SHARED_ETAG);
+
+    full(&mut route_a, 1, 0xAA, true);
+    full(&mut route_b, 2, 0x55, true);
+    assert!(
+        !accepts_partial(&mut route_b, 1),
+        "route B must reject old ETag 1"
+    );
+    assert!(
+        !accepts_partial(&mut route_a, 1),
+        "route A must reject old ETag 1 after route B committed ETag 2"
+    );
+
+    // Failed refresh on route A must not clobber ETag 2.
+    full(&mut route_a, 3, 0x11, false);
+    assert!(
+        accepts_partial(&mut route_a, 2),
+        "route A should accept partial against preserved ETag 2"
+    );
+}
+
+#[test]
+fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_reads() {
+    use od_device::ota::OtaReceiver;
+    use od_device::storage::ConfigWriteReassembler;
+    use od_device_net::session::dispatch_frame;
+    use od_proto::direct::DirectTransfer;
+
+    struct LowBatteryControl {
+        display: DisplayConfiguration,
+    }
+    impl DeviceControl for LowBatteryControl {
+        fn allow_write(&self) -> bool {
+            false
+        }
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 0x0013,
+                board: Some("test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &[]
+        }
+        async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+            Ok(())
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!()
+        }
+    }
+
+    struct CountingSink {
+        begins: usize,
+        preheats: usize,
+        writes: usize,
+    }
+    impl DisplaySink for CountingSink {
+        type Error = Infallible;
+        async fn preheat(&mut self) {
+            self.preheats += 1;
+        }
+        async fn begin_frame(
+            &mut self,
+            _display: DisplayConfiguration,
+            _partial_rect: Option<PartialRect>,
+        ) -> Result<(), Self::Error> {
+            self.begins += 1;
+            Ok(())
+        }
+        async fn write_chunk(&mut self, _offset: usize, _packed: &[u8]) -> Result<(), Self::Error> {
+            self.writes += 1;
+            Ok(())
+        }
+        async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn abort(&mut self) {}
+    }
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 8,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: true,
+    };
+
+    // Build all four display start opcodes: Direct, Partial, Pipe, Drive.
+    let mut direct_buf = [0u8; 64];
+    let direct_len = DirectTransfer::new()
+        .start_direct(None, &[], &mut direct_buf)
+        .unwrap();
+    let partial_cmd = [0x00u8, wire::CMD_PARTIAL_WRITE_START as u8, 0, 0, 0, 0, 0];
+    let pipe_cmd = [
+        0x00u8,
+        wire::CMD_PIPE_WRITE_START as u8,
+        0,
+        4,
+        2,
+        0xF4,
+        0x00,
+    ];
+    let drive_cmd = [0x00u8, wire::CMD_DRIVE_WRITE_START as u8, 0, 0];
+
+    let start_frames: [&[u8]; 4] = [
+        &direct_buf[..direct_len],
+        &partial_cmd,
+        &pipe_cmd,
+        &drive_cmd,
+    ];
+
+    // 1. Over framed TCP: every start opcode gets NACK, zero panel activity, while READ_IDENT ACKs.
+    for frame in start_frames {
+        let mut rx = [0u8; 128];
+        let len = encode_framed(frame, &mut rx).unwrap();
+        let mut stream = MockTcpStream {
+            rx: rx[..len].to_vec(),
+            rx_pos: 0,
+            tx: Vec::new(),
+        };
+        let mut d = SharedDevice::<64>::new(display).unwrap();
+        let mut sink = CountingSink {
+            begins: 0,
+            preheats: 0,
+            writes: 0,
+        };
+        let mut ctl = LowBatteryControl { display };
+        futures::executor::block_on(serve_tcp_connection(
+            &mut stream,
+            &mut d,
+            &mut sink,
+            &mut ctl,
+            &mut od_device::ota::NoopOtaSink,
+            &mut RadioCadence::new(RadioCadenceConfig::default()),
+            &mut [0u8; 256],
+            &mut [0u8; 64],
+            &mut [0u8; 256],
+            || 1_000,
+        ))
+        .unwrap();
+        assert_eq!(stream.tx[LAN_HEADER_LEN], wire::RESP_NACK as u8);
+        assert_eq!(stream.tx[LAN_HEADER_LEN + 1], frame[1]);
+        assert_eq!((sink.begins, sink.preheats, sink.writes), (0, 0, 0));
+    }
+
+    // 2. Over UDP (dispatch_frame): all starts NACK, READ_IDENT still ACKs.
+    let mut d = SharedDevice::<64>::new(display).unwrap();
+    let gen = d.connect().unwrap();
+    let mut sink = CountingSink {
+        begins: 0,
+        preheats: 0,
+        writes: 0,
+    };
+    let mut ctl = LowBatteryControl { display };
+    let mut ota_sink = od_device::ota::NoopOtaSink;
+    let mut config_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = OtaReceiver::default();
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+
+    for frame in start_frames {
+        let mut reply = Vec::new();
+        futures::executor::block_on(dispatch_frame::<64, _, _, _, Infallible, _>(
+            gen,
+            frame,
+            1_000,
+            &mut d,
+            &mut sink,
+            &mut ctl,
+            &mut ota_sink,
+            &mut config_writer,
+            &mut ota_rx,
+            &mut cadence,
+            &mut [0u8; 64],
+            &mut [0u8; 256],
+            || 1_000,
+            async |r| {
+                reply.extend_from_slice(r);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        assert_eq!(reply[0], wire::RESP_NACK as u8);
+        assert_eq!(reply[1], frame[1]);
+    }
+    assert_eq!((sink.begins, sink.preheats, sink.writes), (0, 0, 0));
+
+    let mut ident_reply = Vec::new();
+    futures::executor::block_on(dispatch_frame::<64, _, _, _, Infallible, _>(
+        gen,
+        &[0x00, wire::CMD_READ_IDENT as u8],
+        1_000,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut config_writer,
+        &mut ota_rx,
+        &mut cadence,
+        &mut [0u8; 64],
+        &mut [0u8; 256],
+        || 1_000,
+        async |r| {
+            ident_reply.extend_from_slice(r);
+            Ok(())
+        },
+    ))
+    .unwrap();
+    assert_eq!(ident_reply[0], wire::RESP_ACK as u8);
+    assert_eq!(ident_reply[1], wire::CMD_READ_IDENT as u8);
+}
+
+#[test]
+fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
+    use od_device::ota::OtaReceiver;
+    use od_device::storage::ConfigWriteReassembler;
+    use od_device_net::session::{dispatch_frame, FrameOutcome};
+
+    struct RejectingSink {
+        allow: bool,
+        validations: usize,
+    }
+    impl DisplaySink for RejectingSink {
+        type Error = Infallible;
+        async fn begin_frame(
+            &mut self,
+            _display: DisplayConfiguration,
+            _partial_rect: Option<PartialRect>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn write_chunk(&mut self, _offset: usize, _packed: &[u8]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn abort(&mut self) {}
+        fn validate_config_commit(&mut self, _blob: &[u8]) -> bool {
+            self.validations += 1;
+            self.allow
+        }
+    }
+
+    struct CommitCountingControl {
+        display: DisplayConfiguration,
+        commits: usize,
+    }
+    impl DeviceControl for CommitCountingControl {
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 0x0013,
+                board: Some("test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &[]
+        }
+        async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+            self.commits += 1;
+            Ok(())
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!()
+        }
+    }
+
+    let raw_dataset = [0x0E, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+    let tlv = ThreadDatasetTlv {
+        flags: ThreadTransportFlags(ThreadTransportFlags::ENABLE_THREAD),
+        idle_poll_ms: 3_000,
+        active_poll_ms: 15,
+        dataset: &raw_dataset,
+    };
+    let mut cfg_buf = [0u8; 128];
+    let mut builder = FlexBuilder::new(&mut cfg_buf).unwrap();
+    builder.push(&tlv).unwrap();
+    let cfg_bytes = builder.finish().unwrap();
+
+    // Single-chunk CMD_CONFIG_WRITE: [0x00, 0x41, blob...] (blob starts with u16 LE total_len).
+    let mut cmd = Vec::with_capacity(2 + cfg_bytes.len());
+    cmd.extend_from_slice(&[0x00, wire::CMD_CONFIG_WRITE as u8]);
+    cmd.extend_from_slice(cfg_bytes);
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 8,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let mut d = SharedDevice::<64>::new(display).unwrap();
+    let gen = d.connect().unwrap();
+    let mut sink = RejectingSink {
+        allow: false,
+        validations: 0,
+    };
+    let mut ctl = CommitCountingControl {
+        display,
+        commits: 0,
+    };
+    let mut ota_sink = od_device::ota::NoopOtaSink;
+    let mut config_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = OtaReceiver::default();
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+
+    let mut reply = Vec::new();
+    let outcome = futures::executor::block_on(dispatch_frame::<64, _, _, _, Infallible, _>(
+        gen,
+        &cmd,
+        1_000,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut config_writer,
+        &mut ota_rx,
+        &mut cadence,
+        &mut [0u8; 64],
+        &mut [0u8; 256],
+        || 1_000,
+        async |r| {
+            reply.extend_from_slice(r);
+            Ok(())
+        },
+    ))
+    .unwrap();
+    assert_eq!(outcome, FrameOutcome::Continue);
+    assert_eq!(reply[0], wire::RESP_NACK as u8);
+    assert_eq!(sink.validations, 1);
+    assert_eq!(ctl.commits, 0, "rejected sink config must never commit");
+
+    // Known-good config accepted by sink -> commits and requests Reboot.
+    sink.allow = true;
+    reply.clear();
+    let outcome_ok = futures::executor::block_on(dispatch_frame::<64, _, _, _, Infallible, _>(
+        gen,
+        &cmd,
+        1_000,
+        &mut d,
+        &mut sink,
+        &mut ctl,
+        &mut ota_sink,
+        &mut config_writer,
+        &mut ota_rx,
+        &mut cadence,
+        &mut [0u8; 64],
+        &mut [0u8; 256],
+        || 1_000,
+        async |r| {
+            reply.extend_from_slice(r);
+            Ok(())
+        },
+    ))
+    .unwrap();
+    assert_eq!(outcome_ok, FrameOutcome::Reboot);
+    assert_eq!(reply[0], wire::RESP_ACK as u8);
+    assert_eq!(ctl.commits, 1);
+}

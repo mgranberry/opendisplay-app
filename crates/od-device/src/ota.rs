@@ -573,6 +573,96 @@ impl OtaReceiver {
     }
 }
 
+/// Single-source-of-truth DFU slot reservation guard shared across concurrent
+/// transports (e.g., BLE + Thread) that target the same physical staging slot (`T5`).
+///
+/// Acquires ownership atomically with a monotonic generation counter before any
+/// flash erase begins, fences async erase completions by `(generation, offset)`,
+/// holds ownership through `finish()` → reboot, and releases only after `abort()`
+/// has drained any in-flight erase work.
+pub struct OtaSlotGuard {
+    owner: core::sync::atomic::AtomicU8,
+    generation: core::sync::atomic::AtomicU32,
+}
+
+impl OtaSlotGuard {
+    pub const fn new() -> Self {
+        Self {
+            owner: core::sync::atomic::AtomicU8::new(0),
+            generation: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Reserve the DFU slot for `tag` (`1..=255`). Returns `Some(generation)` on
+    /// success, or `None` (`OtaErrorCode::Busy`) if any transport currently owns it.
+    pub fn try_acquire(&self, tag: u8) -> Option<u32> {
+        if tag == 0 {
+            return None;
+        }
+        self.owner
+            .compare_exchange(
+                0,
+                tag,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .ok()?;
+        let gen = self
+            .generation
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        Some(gen)
+    }
+
+    /// Release the DFU slot iff `(tag, gen)` is still the active owner.
+    pub fn release(&self, tag: u8, gen: u32) -> bool {
+        if tag == 0 {
+            return false;
+        }
+        if self.owner.load(core::sync::atomic::Ordering::Acquire) != tag
+            || self.generation.load(core::sync::atomic::Ordering::Acquire) != gen
+        {
+            return false;
+        }
+        self.owner
+            .compare_exchange(
+                tag,
+                0,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Returns `true` iff `(tag, gen)` currently owns the slot.
+    pub fn is_owned_by(&self, tag: u8, gen: u32) -> bool {
+        tag != 0
+            && self.owner.load(core::sync::atomic::Ordering::Acquire) == tag
+            && self.generation.load(core::sync::atomic::Ordering::Acquire) == gen
+    }
+}
+
+impl Default for OtaSlotGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Generation- and page-fenced erase request sent to a background DFU erase worker (`T5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtaEraseRequest {
+    pub generation: u32,
+    pub offset: u32,
+}
+
+/// Generation- and page-fenced erase completion returned by a background DFU erase worker (`T5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtaEraseResponse {
+    pub generation: u32,
+    pub offset: u32,
+    pub result: Result<(), OtaErrorCode>,
+}
+
 /// Single-source-of-truth OTA frame dispatcher shared across BLE (`od-device-ble`)
 /// and IP/Thread/Wi-Fi (`od-device-net`).
 ///
@@ -1076,6 +1166,54 @@ mod tests {
             assert!(!out.is_settled());
             assert_eq!(calls, OTA_CONFIRM_MAX_ATTEMPTS);
         }
+    }
+
+    #[test]
+    fn t5_ota_slot_guard_reserves_across_transports_and_fences_stale_generations() {
+        let guard = OtaSlotGuard::new();
+        assert_eq!(guard.try_acquire(0), None, "tag 0 is reserved for idle");
+
+        // 1. BLE (tag 1) acquires slot -> Thread (tag 2) gets None (Busy).
+        let gen_a = guard.try_acquire(1).expect("BLE acquires free slot");
+        assert!(guard.is_owned_by(1, gen_a));
+        assert_eq!(
+            guard.try_acquire(2),
+            None,
+            "Thread must be rejected while BLE owns slot"
+        );
+        assert!(
+            !guard.release(2, gen_a),
+            "wrong tag cannot release BLE slot"
+        );
+        assert!(
+            !guard.release(1, gen_a + 1),
+            "wrong generation cannot release slot"
+        );
+
+        // 2. Abort cleanup releases slot -> Thread (tag 2) acquires a strictly newer generation.
+        assert!(guard.release(1, gen_a));
+        let gen_b = guard
+            .try_acquire(2)
+            .expect("Thread acquires after BLE abort");
+        assert_ne!(gen_a, gen_b);
+        assert!(guard.is_owned_by(2, gen_b));
+        assert_eq!(
+            guard.try_acquire(1),
+            None,
+            "BLE must be rejected while Thread owns slot"
+        );
+
+        // 3. Stale erase completion from gen_a does not match Thread's active (gen_b, offset).
+        let stale_resp = OtaEraseResponse {
+            generation: gen_a,
+            offset: 0,
+            result: Ok(()),
+        };
+        assert_ne!(stale_resp.generation, gen_b);
+
+        // 4. Release Thread slot cleanly.
+        assert!(guard.release(2, gen_b));
+        assert!(!guard.is_owned_by(2, gen_b));
     }
 }
 

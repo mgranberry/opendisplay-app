@@ -1595,11 +1595,77 @@ fn encode_upload_start_nack(
     DeviceReply::from_slice(&nack[..len], false, false, None)
 }
 
+/// Returns `true` when `frame` is a display upload start command
+/// (`CMD_DIRECT_WRITE_START`, `CMD_PARTIAL_WRITE_START`, `CMD_PIPE_WRITE_START`,
+/// or `CMD_DRIVE_WRITE_START`). Shared across BLE and IP transports so battery
+/// write policy (`allow_write`) gates every display start identically (`T12`).
+pub const fn is_upload_start_frame(frame: &[u8]) -> bool {
+    if frame.len() < 2 || frame[0] != CURRENT_COMMAND_ENVELOPE_PREFIX {
+        return false;
+    }
+    matches!(
+        frame[1] as u32,
+        wire::CMD_DIRECT_WRITE_START
+            | wire::CMD_PARTIAL_WRITE_START
+            | wire::CMD_PIPE_WRITE_START
+            | wire::CMD_DRIVE_WRITE_START
+    )
+}
+
+/// Cross-transport committed panel ETag cell (`T11`).
+///
+/// When two [`SharedDevice`] instances (e.g., concurrent BLE and Thread) drive
+/// one physical panel, sharing a `SharedCommittedEtag` ensures a full or partial
+/// commit on route B immediately updates or invalidates route A's committed ETag
+/// baseline so stale partial updates are always rejected.
+pub struct SharedCommittedEtag {
+    valid: core::sync::atomic::AtomicBool,
+    etag: core::sync::atomic::AtomicU32,
+}
+
+impl SharedCommittedEtag {
+    pub const fn new() -> Self {
+        Self {
+            valid: core::sync::atomic::AtomicBool::new(false),
+            etag: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    pub fn load(&self) -> Option<u32> {
+        if self.valid.load(core::sync::atomic::Ordering::Acquire) {
+            Some(self.etag.load(core::sync::atomic::Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+
+    pub fn store(&self, etag: Option<u32>) {
+        match etag {
+            Some(v) => {
+                self.etag.store(v, core::sync::atomic::Ordering::Release);
+                self.valid
+                    .store(true, core::sync::atomic::Ordering::Release);
+            }
+            None => {
+                self.valid
+                    .store(false, core::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Default for SharedCommittedEtag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
     owner: Option<u32>,
     next_generation: u32,
     connections: [Option<u32>; 4],
+    shared_etag: Option<&'static SharedCommittedEtag>,
 }
 
 impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
@@ -1609,7 +1675,30 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             owner: None,
             next_generation: 0,
             connections: [None; 4],
+            shared_etag: None,
         })
+    }
+
+    /// Attach a shared cross-transport ETag cell so concurrent transports
+    /// (BLE + Thread/Wi-Fi) driving the same physical panel stay synchronized (`T11`).
+    pub fn with_shared_etag(mut self, shared: &'static SharedCommittedEtag) -> Self {
+        self.shared_etag = Some(shared);
+        self.sync_etag_from_shared();
+        self
+    }
+
+    fn sync_etag_from_shared(&mut self) {
+        if let Some(shared) = self.shared_etag {
+            let etag = shared.load();
+            self.core.receiver.set_committed_etag(etag);
+            self.core.pipe_receiver.set_committed_etag(etag);
+        }
+    }
+
+    fn publish_etag_to_shared(&self) {
+        if let Some(shared) = self.shared_etag {
+            shared.store(self.core.receiver.committed_etag());
+        }
     }
 
     /// Register a connection and return its unique generation. Generations are
@@ -1719,6 +1808,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
                 .map_err(|_| DeviceError::InvalidRequest)?;
             return DeviceReply::from_slice(&nack, false, false, None);
         }
+        if self.owner.is_none() {
+            self.sync_etag_from_shared();
+        }
         let result = self.core.on_request_with_fallible_sink(request, sink)?;
         if self.owner == Some(generation) && !self.core.is_active() {
             self.owner = None;
@@ -1751,6 +1843,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             ResponseEncoder::encode_nack(CommandOpcode(u16::from(command)), &[], &mut nack)
                 .map_err(|_| DeviceError::InvalidRequest)?;
             return DeviceReply::from_slice(&nack, false, false, None);
+        }
+        if self.owner.is_none() {
+            self.sync_etag_from_shared();
         }
         let result = self
             .core
@@ -1927,6 +2022,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
                 request.len(),
             ));
         }
+        if self.owner.is_none() {
+            self.sync_etag_from_shared();
+        }
         let (reply, offset) = self.core.handle_drive_write_start_with_scratch(
             request,
             config_blob,
@@ -1961,6 +2059,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
                 DeviceReply::from_slice(&nack, false, false, None)?,
                 request.len(),
             ));
+        }
+        if self.owner.is_none() {
+            self.sync_etag_from_shared();
         }
         let (reply, offset) = self.core.handle_direct_or_partial_start(request)?;
         if self.owner == Some(generation) && !self.core.is_active() {
@@ -2007,6 +2108,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return Err(DeviceError::InvalidRequest);
         }
         let reply = self.core.complete_refresh(success)?;
+        if success {
+            self.publish_etag_to_shared();
+        }
         self.owner = None;
         Ok(reply)
     }

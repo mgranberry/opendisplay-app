@@ -6,7 +6,8 @@ use embassy_boot::{AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig, State}
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use od_device::ota::{
-    confirm_ota_async_with_retries, OtaConfirmOutcome, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
+    confirm_ota_async_with_retries, OtaConfirmOutcome, OtaEraseRequest, OtaEraseResponse, OtaSink,
+    OtaSlotGuard, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_nrf::storage::SharedFlash;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
@@ -19,8 +20,9 @@ const ERASE_SIZE: u32 = 4096;
 const STAGE_LEN: usize = ERASE_SIZE as usize;
 const READBACK_LEN: usize = 256;
 
-static ERASE_REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
-static ERASE_RESULT: Signal<CriticalSectionRawMutex, Result<(), OtaErrorCode>> = Signal::new();
+static OTA_SLOT: OtaSlotGuard = OtaSlotGuard::new();
+static ERASE_REQUEST: Signal<CriticalSectionRawMutex, OtaEraseRequest> = Signal::new();
+static ERASE_RESULT: Signal<CriticalSectionRawMutex, OtaEraseResponse> = Signal::new();
 
 #[cfg(feature = "thread")]
 pub async fn load_ot_settings(_out: &mut [u8]) -> usize {
@@ -34,15 +36,19 @@ pub async fn save_ot_settings(_data: &[u8]) {}
 #[embassy_executor::task]
 pub async fn erase_worker(flash: &'static SharedFlash) {
     loop {
-        let start = ERASE_REQUEST.wait().await;
-        reset_log::erase(Some(start));
+        let req = ERASE_REQUEST.wait().await;
+        reset_log::erase(Some(req.offset));
         let mut dfu = FirmwareUpdaterConfig::from_linkerfile(flash, flash).dfu;
         let result = dfu
-            .erase(start, start + ERASE_SIZE)
+            .erase(req.offset, req.offset + ERASE_SIZE)
             .await
             .map_err(|_| OtaErrorCode::FlashError);
         reset_log::erase(None);
-        ERASE_RESULT.signal(result);
+        ERASE_RESULT.signal(OtaEraseResponse {
+            generation: req.generation,
+            offset: req.offset,
+            result,
+        });
     }
 }
 
@@ -71,6 +77,8 @@ pub async fn mark_ota_booted(flash: &SharedFlash) -> OtaConfirmOutcome {
 /// (mutually exclusive with image inflate and config writes).
 pub struct NrfOtaSink<'a> {
     flash: &'a SharedFlash,
+    transport_tag: u8,
+    active_gen: Option<u32>,
     stage_len: usize,
     stage_base: u32,
     image_len: u32,
@@ -81,8 +89,14 @@ pub struct NrfOtaSink<'a> {
 
 impl<'a> NrfOtaSink<'a> {
     pub fn new(flash: &'a SharedFlash) -> Self {
+        Self::new_for_transport(flash, 1)
+    }
+
+    pub fn new_for_transport(flash: &'a SharedFlash, transport_tag: u8) -> Self {
         Self {
             flash,
+            transport_tag,
+            active_gen: None,
             stage_len: 0,
             stage_base: 0,
             image_len: 0,
@@ -92,15 +106,27 @@ impl<'a> NrfOtaSink<'a> {
     }
 
     fn schedule_erase(&mut self) {
-        if self.next_erase < self.image_len && !self.erase_pending {
-            self.erase_pending = true;
-            ERASE_REQUEST.signal(self.next_erase);
+        if let Some(gen) = self.active_gen {
+            if self.next_erase < self.image_len && !self.erase_pending {
+                self.erase_pending = true;
+                ERASE_REQUEST.signal(OtaEraseRequest {
+                    generation: gen,
+                    offset: self.next_erase,
+                });
+            }
         }
     }
 
     async fn wait_for_erase(&mut self) -> Result<(), OtaErrorCode> {
         if self.erase_pending {
-            let result = ERASE_RESULT.wait().await;
+            let expected_gen = self.active_gen.ok_or(OtaErrorCode::BadState)?;
+            let expected_offset = self.next_erase;
+            let result = loop {
+                let resp = ERASE_RESULT.wait().await;
+                if resp.generation == expected_gen && resp.offset == expected_offset {
+                    break resp.result;
+                }
+            };
             self.erase_pending = false;
             result?;
             self.next_erase += ERASE_SIZE;
@@ -162,20 +188,25 @@ impl OtaSink for NrfOtaSink<'_> {
         if total_len == 0 {
             return Err(OtaErrorCode::LengthMismatch);
         }
-        // Drain an erase left in flight by an aborted transfer before reusing DFU.
-        let _ = self.wait_for_erase().await;
+        let gen = OTA_SLOT
+            .try_acquire(self.transport_tag)
+            .ok_or(OtaErrorCode::Busy)?;
         // A trial image still needs the previous image in DFU for rollback.
         let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
         let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
-        if updater
-            .get_state()
-            .await
-            .map_err(|_| OtaErrorCode::FlashError)?
-            != State::Boot
-        {
+        let state = match updater.get_state().await {
+            Ok(s) => s,
+            Err(_) => {
+                OTA_SLOT.release(self.transport_tag, gen);
+                return Err(OtaErrorCode::FlashError);
+            }
+        };
+        if state != State::Boot {
+            OTA_SLOT.release(self.transport_tag, gen);
             return Err(OtaErrorCode::BadState);
         }
+        self.active_gen = Some(gen);
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = total_len;
@@ -240,8 +271,12 @@ impl OtaSink for NrfOtaSink<'_> {
 
     async fn abort(&mut self) {
         reset_log::progress(Phase::Idle, 0);
+        let _ = self.wait_for_erase().await;
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = 0;
+        if let Some(gen) = self.active_gen.take() {
+            OTA_SLOT.release(self.transport_tag, gen);
+        }
     }
 }

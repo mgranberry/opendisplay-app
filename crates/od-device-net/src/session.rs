@@ -158,10 +158,51 @@ where
         };
     }
 
+    struct SinkValidatedControl<'a, C, D> {
+        control: &'a mut C,
+        sink: &'a mut D,
+    }
+    impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_, C, D> {
+        fn ident(&self) -> od_device::control::DeviceIdentConfig {
+            self.control.ident()
+        }
+        fn current_config(&self) -> &[u8] {
+            self.control.current_config()
+        }
+        async fn commit_config(
+            &mut self,
+            blob: &[u8],
+        ) -> Result<(), od_device::control::ControlCommitError> {
+            if !self.sink.validate_config_commit(blob) {
+                return Err(od_device::control::ControlCommitError::Failed);
+            }
+            self.control.commit_config(blob).await
+        }
+        fn allow_write(&self) -> bool {
+            self.control.allow_write()
+        }
+        fn clear_reboot_flag(&mut self) {
+            self.control.clear_reboot_flag();
+        }
+        fn msd_payload(&self) -> Option<[u8; 14]> {
+            self.control.msd_payload()
+        }
+        fn temperature_c(&self) -> i8 {
+            self.control.temperature_c()
+        }
+        fn power_off(&mut self) -> bool {
+            self.control.power_off()
+        }
+        fn reboot(&mut self) -> ! {
+            self.control.reboot()
+        }
+    }
+    let mut validated_control = SinkValidatedControl { control, sink };
+
     match dispatch_control_frame(
         frame,
         device.is_upload_active() || ota_rx.is_active(),
-        control,
+        &mut validated_control,
         config_writer,
         config_scratch,
         async |reply| send_reply(reply).await.map_err(TcpSessionError::Frame),
@@ -177,7 +218,7 @@ where
         ControlDispatchOutcome::Unhandled => {}
     }
 
-    if ota_rx.is_active() {
+    if ota_rx.is_active() || (od_device::is_upload_start_frame(frame) && !control.allow_write()) {
         let nack = [wire::RESP_NACK as u8, frame.get(1).copied().unwrap_or(0)];
         send_reply(&nack).await.map_err(TcpSessionError::Frame)?;
         return Ok(FrameOutcome::Continue);

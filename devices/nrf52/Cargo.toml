@@ -7,7 +7,6 @@ publish = false
 [features]
 default = ["ble"]
 ble = []
-qspi-dfu = []
 thread = [
     "dep:od-device-net",
     "dep:nrf-802154",

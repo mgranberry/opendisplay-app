@@ -331,8 +331,19 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
     }
 
     async fn preheat(&mut self) {
-        let cur = self.owner.load(core::sync::atomic::Ordering::Acquire);
-        if cur == 0 || cur == self.tag {
+        // Reserve ownership BEFORE powering the rail/HFCLK (`T13`) so a failed
+        // start ACK or disconnect before deferred `begin_frame` runs `abort()`.
+        let acquired = self
+            .owner
+            .compare_exchange(
+                0,
+                self.tag,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+            || self.owner.load(core::sync::atomic::Ordering::Acquire) == self.tag;
+        if acquired {
             self.inner.lock().await.preheat().await;
         }
     }
@@ -342,20 +353,27 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
         display: DisplayConfiguration,
         partial_rect: Option<od_device::PartialRect>,
     ) -> Result<(), ()> {
-        let cur = self.owner.load(core::sync::atomic::Ordering::Acquire);
-        if cur != 0 && cur != self.tag {
+        let acquired = self
+            .owner
+            .compare_exchange(
+                0,
+                self.tag,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+            || self.owner.load(core::sync::atomic::Ordering::Acquire) == self.tag;
+        if !acquired {
             return Err(());
         }
-        self.owner
-            .store(self.tag, core::sync::atomic::Ordering::Release);
-        let res = self
-            .inner
-            .lock()
-            .await
+        let mut inner = self.inner.lock().await;
+        let res = inner
             .begin_frame(display, partial_rect)
             .await
             .map_err(|_| ());
         if res.is_err() {
+            // Unwind panel power + HFCLK under ownership before releasing (`T13`).
+            inner.abort().await;
             self.owner.store(0, core::sync::atomic::Ordering::Release);
         }
         res
@@ -411,6 +429,18 @@ impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_,
         if let Ok(mut g) = self.inner.try_lock() {
             g.set_temperature_c(temp_c);
         }
+    }
+
+    fn validate_config_commit(&mut self, blob: &[u8]) -> bool {
+        // Require idle panel ownership across both transports (`T6` / `OD-97`)
+        // before running the real FlexDisplaySink hardware validator.
+        if self.owner.load(core::sync::atomic::Ordering::Acquire) != 0 {
+            return false;
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return false;
+        };
+        g.validate_config_commit(blob)
     }
 }
 
@@ -787,13 +817,17 @@ fn apply_friendly_name(
 }
 
 #[cfg(all(feature = "ble", feature = "thread"))]
+static SHARED_COMMITTED_ETAG: od_device::SharedCommittedEtag =
+    od_device::SharedCommittedEtag::new();
+
+#[cfg(all(feature = "ble", feature = "thread"))]
 #[inline(never)]
 fn init_thread_device(
     display: DisplayConfiguration,
 ) -> Option<&'static mut od_device::SharedDevice<FRAME_CAPACITY>> {
     static THREAD_DEVICE: StaticCell<od_device::SharedDevice<FRAME_CAPACITY>> = StaticCell::new();
     match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => Some(THREAD_DEVICE.init(dev)),
+        Ok(dev) => Some(THREAD_DEVICE.init(dev.with_shared_etag(&SHARED_COMMITTED_ETAG))),
         Err(err) => {
             crate::usb_println!("thread: device init failed: {:?}", err);
             None
@@ -808,7 +842,11 @@ fn init_shared_device(
     static SHARED_DEVICE: StaticCell<core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> =
         StaticCell::new();
     match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev))),
+        Ok(dev) => {
+            #[cfg(all(feature = "ble", feature = "thread"))]
+            let dev = dev.with_shared_etag(&SHARED_COMMITTED_ETAG);
+            Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev)))
+        }
         Err(err) => {
             crate::usb_println!("ble: device init failed: {:?}", err);
             None
@@ -959,7 +997,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                             board: app_cfg.board,
                         },
                     };
-                    let mut thread_ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
+                    let mut thread_ota_sink =
+                        crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
 
                     crate::usb_println!("radio: starting concurrent BLE + Thread");
                     embassy_futures::join::join(
@@ -969,7 +1008,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                             device,
                             ble_sink,
                             &mut ble_persistence,
-                            crate::ota::NrfOtaSink::new(shared_flash),
+                            crate::ota::NrfOtaSink::new_for_transport(shared_flash, 1),
                         ),
                         crate::thread::run_thread_server(
                             radio,

@@ -1804,18 +1804,27 @@ where
         self.plane_remaining = self.plane_bytes;
 
         self.power_gate.power_on().await;
-        self.dc.set_low().map_err(EpdError::Pin)?;
-        self.rst.set_low().map_err(EpdError::Pin)?;
-        Timer::after(Duration::from_millis(10)).await;
-        self.rst.set_high().map_err(EpdError::Pin)?;
-        Timer::after(Duration::from_millis(10)).await;
-        self.wait_busy_idle().await?;
+        let setup_res = async {
+            self.dc.set_low().map_err(EpdError::Pin)?;
+            self.rst.set_low().map_err(EpdError::Pin)?;
+            Timer::after(Duration::from_millis(10)).await;
+            self.rst.set_high().map_err(EpdError::Pin)?;
+            Timer::after(Duration::from_millis(10)).await;
+            self.wait_busy_idle().await?;
 
-        let found_image = self.step_until_image_or_end().await?;
-        if !found_image {
-            return Err(FlexEpdError::InvalidSequence);
+            let found_image = self.step_until_image_or_end().await?;
+            if !found_image {
+                return Err(FlexEpdError::InvalidSequence);
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        if setup_res.is_err() {
+            self.reset_active_frame_state();
+            self.keep_awake = false;
+            self.power_off_idle().await;
+        }
+        setup_res
     }
 
     async fn write_chunk(&mut self, _offset: usize, mut packed: &[u8]) -> Result<(), Self::Error> {
@@ -1869,6 +1878,11 @@ where
         }
         .await;
         self.reset_active_frame_state();
+        if res.is_err() {
+            self.keep_awake = false;
+            self.run_sleep_sequence().await;
+            self.power_off_idle().await;
+        }
         res
     }
 
