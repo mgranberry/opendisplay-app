@@ -1,23 +1,35 @@
-//! nRF52840 OpenThread (`embassy-net` IPv6 TCP + SRP discovery + SED cadence)
+//! nRF52840 OpenThread (`embassy-net` IPv6 TCP + UDPv6 + SRP discovery + SED cadence)
 //! adapter bridging `openthread` + `nrf-802154` into [`od_device_net`].
 
 use core::fmt::Write as _;
+use core::future::poll_fn;
 use core::net::Ipv6Addr;
 
-use embassy_futures::join::join3;
+use embassy_futures::join::join4;
+use embassy_futures::select::{select, Either};
 use embassy_net::tcp::TcpSocket;
-use embassy_net::{Config as NetConfig, ConfigV6, Ipv6Cidr, StackResources, StaticConfigV6};
+use embassy_net::udp::{PacketMetadata, UdpSocket};
+use embassy_net::{
+    Config as NetConfig, ConfigV6, IpEndpoint, Ipv6Cidr, StackResources, StaticConfigV6,
+};
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Duration, Instant, Timer};
 use od_device::control::DeviceControl;
-use od_device::ota::OtaSink;
+use od_device::ota::{OtaReceiver, OtaSink};
+use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
-use od_device_net::session::serve_tcp_connection;
+use od_device_net::framing::StreamFrameError;
+use od_device_net::session::{
+    dispatch_frame, serve_tcp_connection, FrameOutcome, PeerDecision, PeerOwnership,
+};
 use od_device_net::thread_config::ThreadDatasetTlv;
 use od_proto::config::{decode_config, FlexFraming, TlvView};
+use od_proto::generated::wire_constants as wire;
 use openthread::enet::{EnetDriverState, EnetLinkState};
 use openthread::{
-    OpenThread, OtResources, OtSrpResources, Radio as _, RamSettings, SrpConf, SrpService,
+    OpenThread, OtResources, OtSrpResources, Radio as _, RamSettings, RamSettingsChange,
+    SettingsKey, SharedRamSettings, SrpConf, SrpService,
 };
 use openthread_driver_nrf::NrfRadio;
 use rand_chacha::rand_core::SeedableRng as _;
@@ -58,7 +70,7 @@ pub unsafe extern "C" fn strstr(mut haystack: *const u8, needle: *const u8) -> *
     core::ptr::null()
 }
 
-/// Standard OpenDisplay-over-IP TCP port (`_opendisplay._tcp.local.`).
+/// Standard OpenDisplay-over-IP TCP & UDP port (`_opendisplay._tcp` / `_opendisplay._udp`).
 pub const OPENDISPLAY_TCP_PORT: u16 = 2446;
 
 const ENET_MTU: usize = 1280;
@@ -66,9 +78,12 @@ const ENET_RX_BUFS: usize = 2;
 const ENET_TX_BUFS: usize = 2;
 const TCP_RX_BUF_LEN: usize = 1024;
 const TCP_TX_BUF_LEN: usize = 512;
+const UDP_RX_BUF_LEN: usize = 512;
+const UDP_TX_BUF_LEN: usize = 512;
 const FRAME_RX_BUF_LEN: usize = 1024;
 const CHUNK_BUF_LEN: usize = 256;
 const RAM_SETTINGS_LEN: usize = 512;
+const UDP_PEER_TIMEOUT_MS: u64 = 15_000;
 
 /// Extracts the private-use `0xF0` Thread dataset & radio mode TLV from a
 /// validated Flex configuration blob, if present.
@@ -87,7 +102,6 @@ pub fn device_ieee_eui64() -> [u8; 8] {
     let lo = ficr.deviceid(0).read().to_le_bytes();
     let hi = ficr.deviceid(1).read().to_le_bytes();
     let mut eui = [hi[3], hi[2], hi[1], hi[0], lo[3], lo[2], lo[1], lo[0]];
-    // Set locally administered (bit 1) and clear multicast (bit 0).
     eui[0] = (eui[0] | 0x02) & !0x01;
     eui
 }
@@ -101,8 +115,55 @@ pub struct ThreadServerConfig<'a> {
     pub display: DisplayConfiguration,
 }
 
-/// Runs OpenThread (SED) + SRP registration (`_opendisplay._tcp`) + `embassy-net`
-/// IPv6 TCP server feeding [`od_device_net::session::serve_tcp_connection`].
+fn should_persist_ot_key(key: u16) -> bool {
+    key == SettingsKey::SrpEcdsaKey as u16 || key == SettingsKey::KeySlaacIidSecretKey as u16
+}
+
+fn load_persisted_entries<T: FnMut(RamSettingsChange) -> bool>(
+    settings: &mut RamSettings<'_, T>,
+    blob: &[u8],
+) -> usize {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos + 4 <= blob.len() {
+        let key = u16::from_le_bytes([blob[pos], blob[pos + 1]]);
+        let vlen = usize::from(u16::from_le_bytes([blob[pos + 2], blob[pos + 3]]));
+        pos += 4;
+        if pos + vlen > blob.len() {
+            break;
+        }
+        if should_persist_ot_key(key) {
+            let _ = settings.add(key, &blob[pos..pos + vlen]);
+            count += 1;
+        }
+        pos += vlen;
+    }
+    count
+}
+
+fn serialize_persisted_entries<T: FnMut(RamSettingsChange) -> bool>(
+    settings: &RamSettings<'_, T>,
+    out: &mut [u8],
+) -> usize {
+    let mut pos = 0usize;
+    for (key, val) in settings.iter() {
+        if !should_persist_ot_key(key) {
+            continue;
+        }
+        let needed = 4 + val.len();
+        if pos + needed > out.len() {
+            break;
+        }
+        out[pos..pos + 2].copy_from_slice(&key.to_le_bytes());
+        out[pos + 2..pos + 4].copy_from_slice(&(val.len() as u16).to_le_bytes());
+        out[pos + 4..pos + needed].copy_from_slice(val);
+        pos += needed;
+    }
+    pos
+}
+
+/// Runs OpenThread (SED) + SRP registration (`_opendisplay._tcp` & `_opendisplay._udp`)
+/// + `embassy-net` IPv6 TCP & UDPv6 servers feeding [`od_device_net`].
 pub async fn run_thread_server<
     const CAPACITY: usize,
     D: DisplaySink,
@@ -129,16 +190,39 @@ pub async fn run_thread_server<
 
     let mut rng = ChaCha12Rng::from_seed(rng_seed);
     let mut settings_buf = [0u8; RAM_SETTINGS_LEN];
-    let mut settings = RamSettings::new_with_signal_change(&mut settings_buf, |_| false);
+    let mut ram_settings = RamSettings::new_with_signal_change(&mut settings_buf, |change| {
+        let key = match change {
+            RamSettingsChange::Added { key, .. } | RamSettingsChange::Removed { key, .. } => key,
+            RamSettingsChange::Clear => return true,
+        };
+        should_persist_ot_key(key)
+    });
+
+    // Reload persisted SRP ECDSA key & SLAAC IID secret so IPv6 + SRP survive reboots.
+    let mut persist_buf = [0u8; RAM_SETTINGS_LEN];
+    let loaded_len = crate::ota::load_ot_settings(&mut persist_buf).await;
+    let loaded_keys = if loaded_len > 0 {
+        load_persisted_entries(&mut ram_settings, &persist_buf[..loaded_len])
+    } else {
+        0
+    };
+    crate::usb_println!(
+        "thread: loaded {} persisted OT keys ({}B)",
+        loaded_keys,
+        loaded_len
+    );
+
+    let shared_settings = SharedRamSettings::<NoopRawMutex, _>::new(ram_settings);
+    let mut settings_ref = &shared_settings;
     let mut ot_resources = OtResources::new();
-    let mut srp_resources = OtSrpResources::<1, 256>::new();
+    let mut srp_resources = OtSrpResources::<2, 256>::new();
     let mut enet_state = EnetDriverState::<ENET_MTU, ENET_RX_BUFS, ENET_TX_BUFS>::new();
 
     let ot = match OpenThread::new_with_srp(
         eui64,
         &radio_caps,
         &mut rng,
-        &mut settings,
+        &mut settings_ref,
         &mut ot_resources,
         &mut srp_resources,
     ) {
@@ -161,7 +245,7 @@ pub async fn run_thread_server<
     let _ = ot.enable_ipv6(true);
     let _ = ot.enable_thread(true);
 
-    // Configure SRP client so border routers advertise `_opendisplay._tcp.local.` over mDNS.
+    // Configure SRP client so border routers advertise both TCP and UDP over mDNS.
     let mut srp_conf = SrpConf::new();
     srp_conf.host_name = cfg.host_name;
     let _ = ot.srp_set_conf(&srp_conf);
@@ -181,19 +265,21 @@ pub async fn run_thread_server<
         ("proto", b"3"),
         ("pipe", b"1"),
     ];
-    let service = SrpService {
-        name: "_opendisplay._tcp",
-        instance_name: cfg.instance_name,
-        subtype_labels: core::iter::empty(),
-        txt_entries: txt_entries.into_iter(),
-        port: OPENDISPLAY_TCP_PORT,
-        priority: 0,
-        weight: 0,
-        lease_secs: 0,
-        key_lease_secs: 0,
-    };
-    if let Err(err) = ot.srp_add_service(&service) {
-        defmt::warn!("thread: srp_add_service failed: {:?}", err);
+    for svc_name in ["_opendisplay._tcp", "_opendisplay._udp"] {
+        let service = SrpService {
+            name: svc_name,
+            instance_name: cfg.instance_name,
+            subtype_labels: core::iter::empty(),
+            txt_entries: txt_entries.into_iter(),
+            port: OPENDISPLAY_TCP_PORT,
+            priority: 0,
+            weight: 0,
+            lease_secs: 0,
+            key_lease_secs: 0,
+        };
+        if let Err(err) = ot.srp_add_service(&service) {
+            defmt::warn!("thread: srp_add_service {} failed: {:?}", svc_name, err);
+        }
     }
 
     let (state_runner, mut enet_runner, enet_driver) =
@@ -209,7 +295,7 @@ pub async fn run_thread_server<
         rng_seed[6],
         rng_seed[7],
     ]);
-    let mut net_resources = StackResources::<3>::new();
+    let mut net_resources = StackResources::<4>::new();
     let (stack, mut net_runner) = embassy_net::new(
         enet_driver,
         NetConfig::default(),
@@ -225,22 +311,41 @@ pub async fn run_thread_server<
         active_ms
     );
 
+    let settings_persist_fut = async {
+        let mut snap = [0u8; RAM_SETTINGS_LEN];
+        loop {
+            poll_fn(|cx| shared_settings.poll_changed(cx)).await;
+            let n = shared_settings.with(|s| serialize_persisted_entries(s, &mut snap));
+            if n > 0 {
+                crate::ota::save_ot_settings(&snap[..n]).await;
+                crate::usb_println!("thread: persisted OT keys ({}B)", n);
+            }
+        }
+    };
+
     let ot_addr_fut = async {
         let mut last_addr: Option<Ipv6Addr> = None;
         loop {
-            let mut chosen: Option<(Ipv6Addr, u8)> = None;
+            let ml_prefix = ot.mesh_local_prefix();
+            let mut omr: Option<(Ipv6Addr, u8)> = None;
+            let mut mesh_local: Option<(Ipv6Addr, u8)> = None;
             let _ = ot.ipv6_addrs(|entry| {
                 if let Some((addr, prefix)) = entry {
-                    let seg0 = addr.segments()[0];
-                    // Prefer routable / ULA / mesh-local unicast over fe80:: link-local.
-                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                    if !is_link_local && chosen.is_none() {
-                        chosen = Some((addr, prefix));
+                    let octets = addr.octets();
+                    let is_link_local = octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80;
+                    if !is_link_local {
+                        if octets[..8] != ml_prefix {
+                            if omr.is_none() {
+                                omr = Some((addr, prefix));
+                            }
+                        } else if mesh_local.is_none() {
+                            mesh_local = Some((addr, prefix));
+                        }
                     }
                 }
                 Ok(())
             });
-            if let Some((addr, prefix)) = chosen {
+            if let Some((addr, prefix)) = omr.or(mesh_local) {
                 if last_addr != Some(addr) {
                     last_addr = Some(addr);
                     stack.set_config_v6(ConfigV6::Static(StaticConfigV6 {
@@ -251,10 +356,11 @@ pub async fn run_thread_server<
                     state_runner.set_link_state(EnetLinkState::Up);
                     defmt::info!("thread: ipv6 up role={:?}", ot.device_role());
                     crate::usb_println!(
-                        "thread: ipv6={}/{} role={:?}",
+                        "thread: ipv6={}/{} role={:?} omr={}",
                         addr,
                         prefix,
-                        ot.device_role()
+                        ot.device_role(),
+                        omr.is_some()
                     );
                 }
             }
@@ -262,9 +368,13 @@ pub async fn run_thread_server<
         }
     };
 
-    let tcp_fut = async {
+    let server_fut = async {
         let mut tcp_rx = [0u8; TCP_RX_BUF_LEN];
         let mut tcp_tx = [0u8; TCP_TX_BUF_LEN];
+        let mut udp_rx_meta = [PacketMetadata::EMPTY; 2];
+        let mut udp_tx_meta = [PacketMetadata::EMPTY; 2];
+        let mut udp_rx = [0u8; UDP_RX_BUF_LEN];
+        let mut udp_tx = [0u8; UDP_TX_BUF_LEN];
         let mut rx_buf = [0u8; FRAME_RX_BUF_LEN];
         let mut chunk_buf = [0u8; CHUNK_BUF_LEN];
         let mut config_scratch = [0u8; od_device::storage::MAX_PERSISTED_CONFIG_LEN];
@@ -274,41 +384,151 @@ pub async fn run_thread_server<
             grace_ms: 2_000,
         });
 
+        stack.wait_config_up().await;
+        let mut udp_sock = UdpSocket::new(
+            stack,
+            &mut udp_rx_meta,
+            &mut udp_rx,
+            &mut udp_tx_meta,
+            &mut udp_tx,
+        );
+        let _ = udp_sock.bind(OPENDISPLAY_TCP_PORT);
+
+        let mut udp_owner: PeerOwnership<IpEndpoint> = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
+        let mut udp_gen: Option<u32> = None;
+        let mut udp_cfg_writer = ConfigWriteReassembler::new();
+        let mut udp_ota_rx = OtaReceiver::default();
+
         loop {
-            stack.wait_config_up().await;
-            let mut socket = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
-            socket.set_timeout(Some(Duration::from_secs(30)));
-            if let Err(err) = socket.accept(OPENDISPLAY_TCP_PORT).await {
-                defmt::warn!("thread: tcp accept err={:?}", err);
-                Timer::after_millis(200).await;
-                continue;
-            }
-            let _ = ot.set_poll_period(u32::from(active_ms));
-            let res = serve_tcp_connection(
-                &mut socket,
-                device,
-                sink,
-                control,
-                ota_sink,
-                &mut cadence,
-                &mut rx_buf,
-                &mut chunk_buf,
-                &mut config_scratch,
-                || Instant::now().as_millis(),
+            let mut tcp_sock = TcpSocket::new(stack, &mut tcp_rx, &mut tcp_tx);
+            tcp_sock.set_timeout(Some(Duration::from_secs(30)));
+
+            match select(
+                tcp_sock.accept(OPENDISPLAY_TCP_PORT),
+                udp_sock.recv_from(&mut rx_buf),
             )
-            .await;
-            if res.is_err() {
-                defmt::warn!("thread: tcp session ended with error");
+            .await
+            {
+                Either::First(Ok(())) => {
+                    // Clean up any stale UDP session before starting TCP.
+                    if let Some(gen_id) = udp_gen.take() {
+                        udp_ota_rx.abort_if_active(ota_sink).await;
+                        if device.disconnect(gen_id) {
+                            sink.abort().await;
+                        }
+                        udp_owner = PeerOwnership::new(UDP_PEER_TIMEOUT_MS);
+                    }
+                    let _ = ot.set_poll_period(u32::from(active_ms));
+                    let res = serve_tcp_connection(
+                        &mut tcp_sock,
+                        device,
+                        sink,
+                        control,
+                        ota_sink,
+                        &mut cadence,
+                        &mut rx_buf,
+                        &mut chunk_buf,
+                        &mut config_scratch,
+                        || Instant::now().as_millis(),
+                    )
+                    .await;
+                    if res.is_err() {
+                        defmt::warn!("thread: tcp session ended with error");
+                    }
+                    tcp_sock.close();
+                    let _ = ot.set_poll_period(u32::from(idle_ms));
+                }
+                Either::First(Err(err)) => {
+                    defmt::warn!("thread: tcp accept err={:?}", err);
+                    Timer::after_millis(200).await;
+                }
+                Either::Second(Ok((len, meta))) => {
+                    let now = Instant::now().as_millis();
+                    let peer = meta.endpoint;
+                    if udp_owner.poll_expire(now) {
+                        if let Some(gen_id) = udp_gen.take() {
+                            udp_ota_rx.abort_if_active(ota_sink).await;
+                            if device.disconnect(gen_id) {
+                                sink.abort().await;
+                            }
+                        }
+                    }
+                    if udp_owner.admit(peer, now) == PeerDecision::Busy {
+                        let op = rx_buf.get(1).copied().unwrap_or(0);
+                        let _ = udp_sock.send_to(&[wire::RESP_NACK as u8, op], peer).await;
+                        continue;
+                    }
+                    let gen_id = match udp_gen {
+                        Some(g) => g,
+                        None => match device.connect() {
+                            Ok(g) => {
+                                udp_gen = Some(g);
+                                g
+                            }
+                            Err(_) => continue,
+                        },
+                    };
+                    let _ = ot.set_poll_period(u32::from(active_ms));
+                    let step = dispatch_frame(
+                        gen_id,
+                        &rx_buf[..len],
+                        now,
+                        device,
+                        sink,
+                        control,
+                        ota_sink,
+                        &mut udp_cfg_writer,
+                        &mut udp_ota_rx,
+                        &mut cadence,
+                        &mut chunk_buf,
+                        &mut config_scratch,
+                        || Instant::now().as_millis(),
+                        async |reply| {
+                            udp_sock
+                                .send_to(reply, peer)
+                                .await
+                                .map_err(|_| StreamFrameError::Io(()))
+                        },
+                    )
+                    .await;
+                    match step {
+                        Ok(FrameOutcome::Continue) => {
+                            if !device.is_upload_active() && !udp_ota_rx.is_active() {
+                                if let Some(g) = udp_gen.take() {
+                                    let _ = device.disconnect(g);
+                                }
+                                udp_owner.release(peer);
+                                let _ = ot.set_poll_period(u32::from(idle_ms));
+                            }
+                        }
+                        Ok(FrameOutcome::Close) | Err(_) => {
+                            udp_ota_rx.abort_if_active(ota_sink).await;
+                            if let Some(g) = udp_gen.take() {
+                                if device.disconnect(g) {
+                                    sink.abort().await;
+                                }
+                            }
+                            udp_owner.release(peer);
+                            let _ = ot.set_poll_period(u32::from(idle_ms));
+                        }
+                        Ok(FrameOutcome::Reboot) => {
+                            Timer::after_millis(150).await;
+                            control.reboot();
+                        }
+                    }
+                }
+                Either::Second(Err(_)) => {
+                    Timer::after_millis(50).await;
+                }
             }
-            socket.close();
-            let _ = ot.set_poll_period(u32::from(idle_ms));
         }
     };
 
-    let _ = join3(
+    let _ = join4(
         enet_runner.run(ot_radio),
         net_runner.run(),
-        embassy_futures::join::join(ot_addr_fut, tcp_fut),
+        settings_persist_fut,
+        embassy_futures::join::join(ot_addr_fut, server_fut),
     )
     .await;
     unreachable!()

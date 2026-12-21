@@ -22,6 +22,14 @@ const READBACK_LEN: usize = 256;
 static ERASE_REQUEST: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 static ERASE_RESULT: Signal<CriticalSectionRawMutex, Result<(), OtaErrorCode>> = Signal::new();
 
+#[cfg(feature = "thread")]
+pub async fn load_ot_settings(_out: &mut [u8]) -> usize {
+    0
+}
+
+#[cfg(feature = "thread")]
+pub async fn save_ot_settings(_data: &[u8]) {}
+
 /// Erase one page while the BLE receiver fills its RAM staging buffer.
 #[embassy_executor::task]
 pub async fn erase_worker(flash: &'static SharedFlash) {
