@@ -1134,5 +1134,63 @@ void main() {
         await driver.dispose();
       },
     );
+
+    test(
+      'BLE disconnect is always called after probe and upload completion or failure',
+      () async {
+        final driver = _BarrierBleDriver();
+        final controller = BleBridgeController(
+          driver: driver,
+          simulated: true,
+          externalLibrary: ExternalLibrary.open(libPath!),
+          registryStore: MemoryRememberedDeviceStore(),
+          ownerFencingChannel: _SimulatedAndroidOwnerFencing().channelForEngine(
+            99,
+          ),
+        );
+        await controller.bind();
+
+        const key = 'AA:BB:CC:DD:09:01';
+        await controller.registry.execute(
+          const ClaimTargetCommand(deviceKey: key),
+        );
+
+        // 1) Probe fails after connect (no peripheral response -> disconnect still runs).
+        final writeErr = Completer<void>()
+          ..completeError(StateError('simulated_gatt_write_failure'));
+        writeErr.future.ignore();
+        driver.writeGate[key] = writeErr;
+        await controller.probeTagByKey(key, force: true);
+        expect(driver.connectCount, 1);
+        expect(driver.disconnectCount, 1);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        // 2) Upload fails after connect -> disconnect still runs.
+        final failedReport = await controller.sendTestPattern(
+          deviceKeyOverride: key,
+        );
+        expect(failedReport?.outcome, isNot('completed'));
+        expect(driver.connectCount, 2);
+        expect(driver.disconnectCount, 2);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        // 3) Connect itself throws -> disconnect STILL runs to clean up Android BluetoothGatt.
+        final connectErr = Completer<void>()
+          ..completeError(StateError('gatt_status_133'));
+        connectErr.future.ignore();
+        driver.connectGate[key] = connectErr;
+        final connectErrReport = await controller.sendTestPattern(
+          deviceKeyOverride: key,
+        );
+        expect(connectErrReport?.outcome, 'error');
+        expect(driver.connectCount, 3);
+        expect(driver.disconnectCount, 3);
+        expect(frb.transportActiveLeaseCount(), 0);
+
+        await controller.close();
+        controller.dispose();
+        await driver.dispose();
+      },
+    );
   });
 }

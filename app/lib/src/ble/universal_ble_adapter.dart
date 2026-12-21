@@ -160,12 +160,20 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
   Future<void> stopScan() => uble.UniversalBle.stopScan();
 
   @override
-  Future<void> connect(String deviceKey) =>
-      uble.UniversalBle.connect(deviceKey);
+  Future<void> connect(String deviceKey) => uble.UniversalBle.connect(
+    deviceKey,
+    timeout: const Duration(seconds: 15),
+    autoConnect: false,
+    platformConfig: uble.ConnectionPlatformConfig(
+      android: uble.AndroidConnectionOptions(closeGattOnDetach: true),
+    ),
+  );
 
   @override
-  Future<void> disconnect(String deviceKey) =>
-      uble.UniversalBle.disconnect(deviceKey);
+  Future<void> disconnect(String deviceKey) => uble.UniversalBle.disconnect(
+    deviceKey,
+    timeout: const Duration(seconds: 5),
+  );
 
   @override
   Future<BleDiscoveredCharInfo> discoverOpenDisplayChar(

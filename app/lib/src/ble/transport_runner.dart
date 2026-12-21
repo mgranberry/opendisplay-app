@@ -1306,11 +1306,13 @@ class TransportRunner {
               charInfo.serviceUuid,
               charInfo.characteristicUuid,
             )
-            .timeout(_gattDisconnectTimeout);
+            .timeout(const Duration(milliseconds: 500));
       } catch (_) {}
     }
 
     // 4) Disconnect ONLY if this attempt actually initiated a connection.
+    // Always run disconnect() promptly so displays never stay connected/awake
+    // after probe, upload, cancel, or failure.
     var deferredRelease = false;
     if (attempt.connectAttempted && bleAddress != null) {
       final disconnectFuture = _driver.disconnect(bleAddress);
@@ -1320,6 +1322,10 @@ class TransportRunner {
         completed = true;
       } on TimeoutException {
         completed = false;
+        debugPrint(
+          'BLE disconnect timed out ($bleAddress, reason=${attempt.retirementReason}); '
+          'holding lease until disconnect settles',
+        );
       } catch (_) {
         // Terminal disconnect error still means the plugin call settled.
         completed = true;
