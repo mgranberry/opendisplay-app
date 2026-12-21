@@ -273,13 +273,261 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 }
 
-#[cfg(feature = "thread")]
+#[cfg(all(feature = "ble", feature = "thread"))]
+struct SharedDisplaySink<'a, S> {
+    inner: &'a embassy_sync::mutex::Mutex<embassy_sync::blocking_mutex::raw::NoopRawMutex, S>,
+    owner: &'a core::sync::atomic::AtomicU8,
+    tag: u8,
+}
+
+#[cfg(all(feature = "ble", feature = "thread"))]
+impl<S: od_device::DisplaySink> od_device::DisplaySink for SharedDisplaySink<'_, S> {
+    type Error = ();
+
+    fn validate_begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<od_device::PartialRect>,
+    ) -> Result<(), ()> {
+        let cur = self.owner.load(core::sync::atomic::Ordering::Acquire);
+        if cur != 0 && cur != self.tag {
+            return Err(());
+        }
+        let Ok(mut g) = self.inner.try_lock() else {
+            return Err(());
+        };
+        g.validate_begin_frame(display, partial_rect)
+            .map_err(|_| ())
+    }
+
+    async fn preheat(&mut self) {
+        let cur = self.owner.load(core::sync::atomic::Ordering::Acquire);
+        if cur == 0 || cur == self.tag {
+            self.inner.lock().await.preheat().await;
+        }
+    }
+
+    async fn begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<od_device::PartialRect>,
+    ) -> Result<(), ()> {
+        let cur = self.owner.load(core::sync::atomic::Ordering::Acquire);
+        if cur != 0 && cur != self.tag {
+            return Err(());
+        }
+        self.owner
+            .store(self.tag, core::sync::atomic::Ordering::Release);
+        let res = self
+            .inner
+            .lock()
+            .await
+            .begin_frame(display, partial_rect)
+            .await
+            .map_err(|_| ());
+        if res.is_err() {
+            self.owner.store(0, core::sync::atomic::Ordering::Release);
+        }
+        res
+    }
+
+    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), ()> {
+        if self.owner.load(core::sync::atomic::Ordering::Acquire) != self.tag {
+            return Err(());
+        }
+        self.inner
+            .lock()
+            .await
+            .write_chunk(offset, packed)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn refresh(&mut self, mode: od_device::RefreshMode) -> Result<(), ()> {
+        if self.owner.load(core::sync::atomic::Ordering::Acquire) != self.tag {
+            return Err(());
+        }
+        let res = self
+            .inner
+            .lock()
+            .await
+            .refresh(mode)
+            .await
+            .map_err(|_| ());
+        self.owner.store(0, core::sync::atomic::Ordering::Release);
+        res
+    }
+
+    async fn abort(&mut self) {
+        if self.owner.load(core::sync::atomic::Ordering::Acquire) == self.tag {
+            self.inner.lock().await.abort().await;
+            self.owner.store(0, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn select_drive_mode(&mut self, mode: Option<u8>) {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.select_drive_mode(mode);
+        }
+    }
+
+    fn set_keep_awake(&mut self, keep_awake: bool) {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.set_keep_awake(keep_awake);
+        }
+    }
+
+    fn set_temperature_c(&mut self, temp_c: i8) {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.set_temperature_c(temp_c);
+        }
+    }
+}
+
+#[cfg(all(feature = "ble", feature = "thread"))]
+struct SharedBlePersistence<'a, 'd> {
+    mutex: &'a embassy_sync::mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        NrfConfigPersistence<'d>,
+    >,
+    active_blob: &'static [u8],
+    reboot_flag: &'a core::sync::atomic::AtomicBool,
+    has_wake_source: bool,
+}
+
+#[cfg(all(feature = "ble", feature = "thread"))]
+impl ConfigPersistence for SharedBlePersistence<'_, '_> {
+    fn current_config(&self) -> &[u8] {
+        self.active_blob
+    }
+
+    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
+        self.mutex.lock().await.commit_config(blob).await
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_nrf::power::reboot();
+    }
+
+    fn power_off(&mut self) -> bool {
+        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
+            return false;
+        }
+        TELEMETRY.request_power_off();
+        crate::POWER_OFF_WAKE.signal(());
+        true
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        TELEMETRY.set_ble_connected(connected);
+    }
+
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        self.reboot_flag.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.reboot_flag
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    async fn mark_healthy(&mut self) {}
+
+    async fn confirm_advertising_healthy(&mut self) -> bool {
+        self.mutex.lock().await.confirm_advertising_healthy().await
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: fatal error ({msg}), rebooting");
+        od_nrf::power::reboot();
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        current_msd_telemetry(self.reboot_flag())
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: {}", msg);
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        if let Ok(mut g) = self.mutex.try_lock() {
+            g.on_transfer_timings(t);
+        }
+    }
+}
+
+#[cfg(all(feature = "ble", feature = "thread"))]
+struct SharedThreadControl<'a, 'd> {
+    mutex: &'a embassy_sync::mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        NrfConfigPersistence<'d>,
+    >,
+    active_blob: &'static [u8],
+    reboot_flag: &'a core::sync::atomic::AtomicBool,
+    has_wake_source: bool,
+    ident: od_device::control::DeviceIdentConfig,
+}
+
+#[cfg(all(feature = "ble", feature = "thread"))]
+impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
+    fn ident(&self) -> od_device::control::DeviceIdentConfig {
+        self.ident
+    }
+
+    fn current_config(&self) -> &[u8] {
+        self.active_blob
+    }
+
+    async fn commit_config(
+        &mut self,
+        blob: &[u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
+        self.mutex
+            .lock()
+            .await
+            .commit_config(blob)
+            .await
+            .map_err(|e| match e {
+                ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
+                ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
+            })
+    }
+
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.reboot_flag
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn power_off(&mut self) -> bool {
+        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
+            return false;
+        }
+        TELEMETRY.request_power_off();
+        crate::POWER_OFF_WAKE.signal(());
+        true
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_nrf::power::reboot();
+    }
+}
+
+#[cfg(all(feature = "thread", not(feature = "ble")))]
 struct NrfThreadControl<'a, 'd> {
     persistence: &'a mut NrfConfigPersistence<'d>,
     ident: od_device::control::DeviceIdentConfig,
 }
 
-#[cfg(feature = "thread")]
+#[cfg(all(feature = "thread", not(feature = "ble")))]
 impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     fn ident(&self) -> od_device::control::DeviceIdentConfig {
         self.ident
@@ -494,6 +742,21 @@ fn apply_friendly_name(
     }
 }
 
+#[cfg(all(feature = "ble", feature = "thread"))]
+#[inline(never)]
+fn init_thread_device(
+    display: DisplayConfiguration,
+) -> Option<&'static mut od_device::SharedDevice<FRAME_CAPACITY>> {
+    static THREAD_DEVICE: StaticCell<od_device::SharedDevice<FRAME_CAPACITY>> = StaticCell::new();
+    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
+        Ok(dev) => Some(THREAD_DEVICE.init(dev)),
+        Err(err) => {
+            crate::usb_println!("thread: device init failed: {:?}", err);
+            None
+        }
+    }
+}
+
 #[inline(never)]
 fn init_shared_device(
     display: DisplayConfiguration,
@@ -610,33 +873,79 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     if let Some((radio, seed)) = thread_radio {
         if let Some(tcfg) = crate::thread::extract_thread_config(&active_storage[..active_len]) {
             if tcfg.flags.thread_enabled() {
-                drop(controller);
-                let _ = persistence.confirm_advertising_healthy().await;
-                let mut control = NrfThreadControl {
-                    persistence: &mut persistence,
-                    ident: od_device::control::DeviceIdentConfig {
-                        display: app_cfg.display,
-                        target: app_cfg.target,
-                        panel_ic_type: app_cfg.panel_ic_type,
-                        board: app_cfg.board,
-                    },
-                };
-                let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
-                crate::thread::run_thread_server(
-                    radio,
-                    seed,
-                    crate::thread::ThreadServerConfig {
-                        dataset: tcfg.dataset,
-                        idle_poll_ms: tcfg.idle_poll_ms,
-                        active_poll_ms: tcfg.active_poll_ms,
-                        display: app_cfg.display,
-                    },
-                    &mut *device.borrow_mut(),
-                    &mut sink,
-                    &mut control,
-                    &mut ota_sink,
-                )
-                .await;
+                if let Some(thread_device) = init_thread_device(app_cfg.display) {
+                    let has_wake_source = persistence.has_wake_source;
+                    let reboot_flag = core::sync::atomic::AtomicBool::new(persistence.reboot_flag);
+                    let sink_mutex = embassy_sync::mutex::Mutex::<
+                        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+                        _,
+                    >::new(sink);
+                    let sink_owner = core::sync::atomic::AtomicU8::new(0);
+                    let persistence_mutex = embassy_sync::mutex::Mutex::<
+                        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+                        _,
+                    >::new(persistence);
+                    let active_blob = &active_storage[..active_len];
+
+                    let ble_sink = SharedDisplaySink {
+                        inner: &sink_mutex,
+                        owner: &sink_owner,
+                        tag: 1,
+                    };
+                    let mut thread_sink = SharedDisplaySink {
+                        inner: &sink_mutex,
+                        owner: &sink_owner,
+                        tag: 2,
+                    };
+                    let mut ble_persistence = SharedBlePersistence {
+                        mutex: &persistence_mutex,
+                        active_blob,
+                        reboot_flag: &reboot_flag,
+                        has_wake_source,
+                    };
+                    let mut thread_control = SharedThreadControl {
+                        mutex: &persistence_mutex,
+                        active_blob,
+                        reboot_flag: &reboot_flag,
+                        has_wake_source,
+                        ident: od_device::control::DeviceIdentConfig {
+                            display: app_cfg.display,
+                            target: app_cfg.target,
+                            panel_ic_type: app_cfg.panel_ic_type,
+                            board: app_cfg.board,
+                        },
+                    };
+                    let mut thread_ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
+
+                    crate::usb_println!("radio: starting concurrent BLE + Thread");
+                    embassy_futures::join::join(
+                        od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
+                            controller,
+                            app_cfg,
+                            device,
+                            ble_sink,
+                            &mut ble_persistence,
+                            crate::ota::NrfOtaSink::new(shared_flash),
+                        ),
+                        crate::thread::run_thread_server(
+                            radio,
+                            seed,
+                            crate::thread::ThreadServerConfig {
+                                dataset: tcfg.dataset,
+                                idle_poll_ms: tcfg.idle_poll_ms,
+                                active_poll_ms: tcfg.active_poll_ms,
+                                display: app_cfg.display,
+                            },
+                            thread_device,
+                            &mut thread_sink,
+                            &mut thread_control,
+                            &mut thread_ota_sink,
+                        ),
+                    )
+                    .await;
+                    crate::usb_println!("radio: concurrent runner exited, rebooting");
+                    od_nrf::power::reboot();
+                }
             }
         }
     }
