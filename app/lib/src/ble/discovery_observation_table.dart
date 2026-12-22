@@ -1,6 +1,26 @@
 // ignore_for_file: prefer_initializing_formals
 import 'device_registry_models.dart';
 
+final RegExp _macHexPattern = RegExp(
+  r'^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$',
+);
+
+/// Normalizes a 6-octet colon-separated hex MAC address (optionally prefixed
+/// with `ble:` or `lan:`) to uppercase `XX:XX:XX:XX:XX:XX`. Returns `null` for
+/// non-MAC identifiers (such as iOS UUIDs or `host:port` strings) and the
+/// all-zero sentinel MAC `00:00:00:00:00:00`.
+String? normalizeHardwareMac(String? raw) {
+  if (raw == null) return null;
+  var cleaned = raw.trim().toUpperCase();
+  if (cleaned.startsWith('BLE:')) {
+    cleaned = cleaned.substring(4);
+  } else if (cleaned.startsWith('LAN:')) {
+    cleaned = cleaned.substring(4);
+  }
+  if (cleaned == '00:00:00:00:00:00') return null;
+  return _macHexPattern.hasMatch(cleaned) ? cleaned : null;
+}
+
 /// Read-only view over active discovery observations at a given timestamp
 /// (`OD-161` Item 7). Callers such as [resolveTargetFromSnapshot] cannot mutate
 /// observations, membership, or durable storage.

@@ -161,4 +161,25 @@ void main() {
       expect(snapshot.targets.length, 1);
     },
   );
+
+  test(
+    'normalizeHardwareMac normalizes valid MACs and rejects sentinels or UUIDs',
+    () {
+      expect(
+        normalizeHardwareMac('ble:aa:bb:cc:dd:ee:01'),
+        'AA:BB:CC:DD:EE:01',
+      );
+      expect(
+        normalizeHardwareMac('lan:aa:bb:cc:dd:ee:01'),
+        'AA:BB:CC:DD:EE:01',
+      );
+      expect(normalizeHardwareMac('AA:BB:CC:DD:EE:01'), 'AA:BB:CC:DD:EE:01');
+      expect(normalizeHardwareMac('00:00:00:00:00:00'), isNull);
+      expect(normalizeHardwareMac('192.168.1.50:2446'), isNull);
+      expect(
+        normalizeHardwareMac('E621E1F8-C36C-495A-93FC-0C247A3E6E5F'),
+        isNull,
+      );
+    },
+  );
 }

@@ -350,8 +350,27 @@ class DeviceRegistry {
         final aliasObs = activeObservationFor(alias);
         if (aliasObs?.lanEndpoint != null) return aliasObs!.lanEndpoint;
       }
+      if (target.hardwareId != null) {
+        final now = _clock();
+        for (final o in _observationTable.activeObservationsAt(now)) {
+          if (o.hardwareId == target.hardwareId && o.lanEndpoint != null) {
+            return o.lanEndpoint;
+          }
+        }
+      }
     }
-    return activeObservationFor(key)?.lanEndpoint;
+    final direct = activeObservationFor(key);
+    if (direct?.lanEndpoint != null) return direct!.lanEndpoint;
+    final hwId = direct?.hardwareId ?? normalizeHardwareMac(key);
+    if (hwId != null) {
+      final now = _clock();
+      for (final o in _observationTable.activeObservationsAt(now)) {
+        if (o.hardwareId == hwId && o.lanEndpoint != null) {
+          return o.lanEndpoint;
+        }
+      }
+    }
+    return null;
   }
 
   bool isLanDevice(String key) => lanEndpointFor(key) != null;
@@ -402,8 +421,63 @@ class DeviceRegistry {
       );
     }
 
+    // Group remaining transient observations by verified hardwareId so a
+    // single physical display discovered over both BLE and LAN projects as one
+    // unified card (preferring the BLE key as the primary deviceKey while
+    // retaining all routes via lanEndpointFor / resolveTarget).
+    final transientByHw = <String, List<DiscoveryObservation>>{};
+    final unkeyedTransient = <DiscoveryObservation>[];
     for (final obs in _observationTable.activeObservationsAt(now)) {
       if (coveredObsKeys.contains(obs.deviceKey)) continue;
+      final hw = obs.hardwareId;
+      if (hw != null && hw.isNotEmpty) {
+        // Also fold into a remembered target if hardwareId matches.
+        final rememberedMatch = _snapshot.targets
+            .where((t) => t.hardwareId == hw)
+            .toList(growable: false);
+        if (rememberedMatch.length == 1) {
+          continue;
+        }
+        transientByHw.putIfAbsent(hw, () => []).add(obs);
+      } else {
+        unkeyedTransient.add(obs);
+      }
+    }
+
+    for (final group in transientByHw.values) {
+      final bleObs = group
+          .where((o) => o.source == RegistryRouteKind.ble)
+          .firstOrNull;
+      final primary = bleObs ?? group.first;
+      String? localName = primary.localName;
+      int? rssi = primary.rssi;
+      var hasMsd = primary.hasMsd;
+      int? batteryMv = primary.batteryMv;
+      int? temperatureC = primary.temperatureC;
+      BigInt scanGen = primary.scanGeneration ?? BigInt.zero;
+      for (final o in group) {
+        localName ??= o.localName;
+        rssi ??= o.rssi;
+        hasMsd = hasMsd || o.hasMsd;
+        batteryMv ??= o.batteryMv;
+        temperatureC ??= o.temperatureC;
+        final og = o.scanGeneration;
+        if (og != null && og > scanGen) scanGen = og;
+      }
+      out.add(
+        frb_ble.BleDiscoveredTag(
+          deviceKey: primary.deviceKey,
+          scanGeneration: scanGen,
+          localName: localName,
+          rssi: rssi,
+          hasMsd: hasMsd,
+          batteryMv: batteryMv,
+          temperatureC: temperatureC,
+        ),
+      );
+    }
+
+    for (final obs in unkeyedTransient) {
       out.add(obs.toDiscoveredTag());
     }
 

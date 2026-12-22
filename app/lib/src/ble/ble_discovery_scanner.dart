@@ -34,6 +34,12 @@ class BleDiscoveryScanner {
     required void Function(BleAdapterStatus status, {String? error})
     onStatusChanged,
     required void Function() onObservationsChanged,
+    void Function({
+      required String deviceKey,
+      required String hardwareId,
+      VerifiedRouteBinding? route,
+    })?
+    onVerifiedAliasDiscovered,
   }) : _driver = driver,
        _registry = registry,
        _clock = clock,
@@ -47,7 +53,8 @@ class BleDiscoveryScanner {
        _visibleTagKeys = visibleTagKeys,
        _probeTagByKey = probeTagByKey,
        _onStatusChanged = onStatusChanged,
-       _onObservationsChanged = onObservationsChanged;
+       _onObservationsChanged = onObservationsChanged,
+       _onVerifiedAliasDiscovered = onVerifiedAliasDiscovered;
 
   static const int maxScansPer30s = 5;
 
@@ -67,6 +74,12 @@ class BleDiscoveryScanner {
   final void Function(BleAdapterStatus status, {String? error})
   _onStatusChanged;
   final void Function() _onObservationsChanged;
+  final void Function({
+    required String deviceKey,
+    required String hardwareId,
+    VerifiedRouteBinding? route,
+  })?
+  _onVerifiedAliasDiscovered;
 
   BigInt? _scanGeneration;
   final List<DateTime> _recentScanStarts = [];
@@ -143,6 +156,7 @@ class BleDiscoveryScanner {
           if (tag.deviceKey != adv.deviceKey && tag.scanGeneration != scanGen) {
             continue;
           }
+          final hardwareId = normalizeHardwareMac(tag.deviceKey);
           _registry.recordBleObservation(
             scanGeneration: scanGen,
             deviceKey: tag.deviceKey,
@@ -151,7 +165,18 @@ class BleDiscoveryScanner {
             hasMsd: tag.hasMsd,
             batteryMv: tag.batteryMv,
             temperatureC: tag.temperatureC,
+            hardwareId: hardwareId,
           );
+          if (hardwareId != null) {
+            _onVerifiedAliasDiscovered?.call(
+              deviceKey: tag.deviceKey,
+              hardwareId: hardwareId,
+              route: VerifiedRouteBinding(
+                kind: RegistryRouteKind.ble,
+                address: tag.deviceKey,
+              ),
+            );
+          }
         }
         _onObservationsChanged();
       }
@@ -207,6 +232,7 @@ class BleDiscoveryScanner {
       for (final item in found) {
         final endpoint = LanEndpoint.tryParse(item.host, item.port);
         if (endpoint == null) continue;
+        final hardwareId = normalizeHardwareMac(item.mac);
         final recorded = _registry.recordLanObservation(
           lanGeneration: lanGen,
           deviceKey: item.deviceKey,
@@ -214,7 +240,19 @@ class BleDiscoveryScanner {
           localName: item.instanceName.isNotEmpty
               ? item.instanceName
               : '${item.host}:${item.port}',
+          hardwareId: hardwareId,
         );
+        if (hardwareId != null) {
+          _onVerifiedAliasDiscovered?.call(
+            deviceKey: item.deviceKey,
+            hardwareId: hardwareId,
+            route: VerifiedRouteBinding(
+              kind: RegistryRouteKind.lan,
+              address: item.deviceKey,
+              lanEndpoint: endpoint,
+            ),
+          );
+        }
         if (recorded) anyRecorded = true;
       }
       if (anyRecorded) {
@@ -249,11 +287,17 @@ class BleDiscoveryScanner {
       await stopScan();
     }
     await lanFuture;
-    if (_isDisposed() || _scanGeneration != myScanGen) return;
+    // If a newer scan started while we were waiting, let that scan own prefetch.
+    if (_isDisposed() ||
+        (_scanGeneration != null && _scanGeneration != myScanGen)) {
+      return;
+    }
 
     final keys = _visibleTagKeys();
     for (final key in keys) {
-      if (_isDisposed() || _isUploading() || _scanGeneration != myScanGen) {
+      if (_isDisposed() ||
+          _isUploading() ||
+          (_scanGeneration != null && _scanGeneration != myScanGen)) {
         break;
       }
       if (_isEffectivelyIgnored(key)) continue;

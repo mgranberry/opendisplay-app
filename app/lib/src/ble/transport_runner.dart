@@ -840,6 +840,7 @@ class TransportRunner {
       if (routeKind == 'lan') {
         report = await _runLanUpload(
           attempt,
+          binding,
           frb_lan.LanUploadRequest(
             jobId: jobId,
             host: binding.lanEndpoint!.host,
@@ -1065,12 +1066,115 @@ class TransportRunner {
     );
   }
 
+  void _recordProgress(
+    TransportAttempt attempt,
+    TransportTargetBinding binding,
+    frb_ble.BleProgressEvent ev,
+  ) {
+    _progressByDevice[attempt.requestedKey] = ev;
+    _latestProgress = ev;
+    final shouldSyncConfig =
+        ev.stage != 'uploading' ||
+        _cachedConfigFor(attempt.requestedKey) == null;
+    if (shouldSyncConfig && ev.panelWidth > 0 && ev.panelHeight > 0) {
+      final rustCached = frb.bleGetCachedTagConfig(
+        deviceKey: attempt.requestedKey,
+      );
+      if (rustCached != null && rustCached.panelWidth > 0) {
+        _onProbeMetadata(
+          TransportProbeMetadataDelta(
+            deviceKey: attempt.requestedKey,
+            expectedMembershipGeneration: binding.membershipGeneration,
+            config: rustCached,
+          ),
+        );
+      }
+    }
+    _onStateChanged();
+  }
+
+  void _emitSyntheticProgress(
+    TransportAttempt attempt,
+    TransportTargetBinding binding, {
+    required BigInt jobId,
+    required String stage,
+    required double fraction,
+    int panelWidth = 0,
+    int panelHeight = 0,
+    int colorSchemeWire = 0xFF,
+    BigInt? bytesTotal,
+    BigInt? bytesSent,
+    BigInt? bytesAcked,
+    BigInt? writes,
+    BigInt? elapsedMs,
+  }) {
+    final total = bytesTotal ?? BigInt.zero;
+    final sent = bytesSent ?? (stage == 'completed' ? total : BigInt.zero);
+    final acked = bytesAcked ?? (stage == 'completed' ? total : BigInt.zero);
+    _recordProgress(
+      attempt,
+      binding,
+      frb_ble.BleProgressEvent(
+        jobId: jobId,
+        stage: stage,
+        fraction: fraction.clamp(0.0, 1.0),
+        bytesSent: sent,
+        bytesAcked: acked,
+        totalBytes: total,
+        writes: writes ?? BigInt.zero,
+        elapsedMs: elapsedMs ?? BigInt.zero,
+        panelWidth: panelWidth,
+        panelHeight: panelHeight,
+        colorSchemeWire: colorSchemeWire,
+      ),
+    );
+  }
+
   Future<frb_ble.BleSessionReport> _runLanUpload(
     TransportAttempt attempt,
+    TransportTargetBinding binding,
     frb_lan.LanUploadRequest req,
   ) async {
+    final startedAt = DateTime.now();
     attempt.state = TransportAttemptState.transferring;
-    return _lanAdapter.runUploadSession(req: req);
+    final needsProbe = req.width <= 0 || req.height <= 0;
+    _emitSyntheticProgress(
+      attempt,
+      binding,
+      jobId: req.jobId,
+      stage: needsProbe ? 'probing' : 'uploading',
+      fraction: needsProbe ? 0.15 : 0.25,
+      panelWidth: req.width,
+      panelHeight: req.height,
+      colorSchemeWire: req.colorSchemeWire,
+    );
+    final report = await _lanAdapter.runUploadSession(req: req);
+    final elapsedMs = BigInt.from(
+      DateTime.now().difference(startedAt).inMilliseconds,
+    );
+    final terminalStage = switch (report.outcome) {
+      'completed' => 'completed',
+      'cancelled' => 'cancelled',
+      _ => 'error',
+    };
+    _emitSyntheticProgress(
+      attempt,
+      binding,
+      jobId: req.jobId,
+      stage: terminalStage,
+      fraction: terminalStage == 'completed' ? 1.0 : 0.25,
+      panelWidth: report.panelWidth > 0 ? report.panelWidth : req.width,
+      panelHeight: report.panelHeight > 0 ? report.panelHeight : req.height,
+      colorSchemeWire: report.colorSchemeWire != 0xFF
+          ? report.colorSchemeWire
+          : req.colorSchemeWire,
+      bytesTotal: report.rawBytes,
+      bytesSent: report.rawBytes,
+      bytesAcked: terminalStage == 'completed' ? report.rawBytes : BigInt.zero,
+      writes: report.writes,
+      elapsedMs: elapsedMs,
+    );
+    return report;
   }
 
   Future<T> _runWithBleLink<T>(
@@ -1105,28 +1209,7 @@ class TransportRunner {
       onTransferring: () {
         attempt.state = TransportAttemptState.transferring;
       },
-      onProgress: (ev) {
-        _progressByDevice[attempt.requestedKey] = ev;
-        _latestProgress = ev;
-        final shouldSyncConfig =
-            ev.stage != 'uploading' ||
-            _cachedConfigFor(attempt.requestedKey) == null;
-        if (shouldSyncConfig && ev.panelWidth > 0 && ev.panelHeight > 0) {
-          final rustCached = frb.bleGetCachedTagConfig(
-            deviceKey: attempt.requestedKey,
-          );
-          if (rustCached != null && rustCached.panelWidth > 0) {
-            _onProbeMetadata(
-              TransportProbeMetadataDelta(
-                deviceKey: attempt.requestedKey,
-                expectedMembershipGeneration: binding.membershipGeneration,
-                config: rustCached,
-              ),
-            );
-          }
-        }
-        _onStateChanged();
-      },
+      onProgress: (ev) => _recordProgress(attempt, binding, ev),
     );
     attempt.bleLink = bleLink;
     return bleLink.execute(run);

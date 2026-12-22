@@ -104,10 +104,8 @@ class DisplayCardViewCallbacks {
       onSelect: () => ble.selectTag(tag),
       onClaim: () {
         ble.claimTag(tag.deviceKey);
-        if (!ble.isLanDevice(tag.deviceKey)) {
-          final mac = tag.deviceKey
-              .replaceFirst(RegExp(r'^ble:', caseSensitive: false), '')
-              .toUpperCase();
+        final mac = normalizeHardwareMac(tag.deviceKey);
+        if (mac != null) {
           unawaited(() async {
             if (await CompanionDeviceBridge.isSupported()) {
               await CompanionDeviceBridge.associate(address: mac);

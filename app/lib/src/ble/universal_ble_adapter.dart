@@ -370,7 +370,50 @@ class BleBridgeController extends ChangeNotifier {
         }
         _safeNotify();
       },
+      onVerifiedAliasDiscovered: ({
+        required String deviceKey,
+        required String hardwareId,
+        VerifiedRouteBinding? route,
+      }) {
+        _recordVerifiedAliasIfRemembered(
+          deviceKey: deviceKey,
+          hardwareId: hardwareId,
+          route: route,
+        );
+      },
     );
+  }
+
+  /// Links a newly observed transport route (e.g., LAN mDNS `mac` matching a
+  /// remembered BLE device) onto the existing canonical [RememberedTarget].
+  /// Never writes to storage for unremembered transient devices.
+  void _recordVerifiedAliasIfRemembered({
+    required String deviceKey,
+    required String hardwareId,
+    VerifiedRouteBinding? route,
+  }) {
+    if (_disposed) return;
+    final matchingTarget = _registry.snapshot.targets.where(
+      (t) => t.matchesKey(deviceKey) || t.hardwareId == hardwareId || normalizeHardwareMac(t.legacyDeviceKey) == hardwareId,
+    );
+    if (matchingTarget.isEmpty) return;
+    final primary = matchingTarget.first;
+    final alreadyKnown =
+        primary.hardwareId == hardwareId &&
+        (primary.targetId == deviceKey ||
+            primary.legacyDeviceKey == deviceKey ||
+            primary.verifiedAliases.contains(deviceKey)) &&
+        (route == null || primary.verifiedRoutes.contains(route));
+    if (alreadyKnown) return;
+    _enqueueRegistryOp(() async {
+      await _registry.execute(
+        RecordVerifiedAliasCommand(
+          deviceKey: deviceKey,
+          hardwareId: hardwareId,
+          route: route,
+        ),
+      );
+    });
   }
 
   static const int maxScansPer30s = BleDiscoveryScanner.maxScansPer30s;
