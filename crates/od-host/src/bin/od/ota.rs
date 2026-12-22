@@ -185,6 +185,21 @@ trait OtaLink {
     async fn close(&mut self);
 }
 
+/// Checked OTA chunk payload length derived from `ready.max_frame` and the
+/// link's negotiated `frame_overhead()` (`OD-165`).
+///
+/// Note on units: `ready.max_frame` is the device's advertised max OTA chunk
+/// payload (capped at 240 B per `od-ota`); `od_ota::wire::encode_data` adds a
+/// 3-byte header (`CMD_OTA_DATA` u16 BE + `seq` u8). Subtracting
+/// `frame_overhead()` avoids inflating small SEC2 frames back up to 20 B.
+pub(crate) fn ota_chunk_len(max_frame: u16, frame_overhead: usize) -> Result<usize, String> {
+    od_proto::budget::effective_plaintext_budget(usize::from(max_frame), frame_overhead, 1)
+        .map(|cap| cap.0.min(240))
+        .map_err(|err| {
+            format!("OTA frame budget too small (max_frame={max_frame}, overhead={frame_overhead}): {err:?}")
+        })
+}
+
 /// Optional SEC2 wrapper over any [`OtaLink`] (authenticates once on connect,
 /// then seals outgoing OTA commands and opens sealed D->H OTA replies).
 struct Sec2OtaLink<L> {
@@ -295,19 +310,7 @@ async fn run_ota_session<L: OtaLink>(
         }
     };
 
-    let chunk_len = od_proto::budget::effective_plaintext_budget(
-        usize::from(ready.max_frame),
-        link.frame_overhead(),
-        1,
-    )
-    .map(|cap| cap.0.min(240))
-    .map_err(|err| {
-        format!(
-            "OTA frame budget too small (max_frame={}, overhead={}): {err:?}",
-            ready.max_frame,
-            link.frame_overhead()
-        )
-    })?;
+    let chunk_len = ota_chunk_len(ready.max_frame, link.frame_overhead())?;
     let ack_every = usize::from(ready.max_ack_every).max(1);
     let ack_timeout_ms = link.ack_timeout_ms();
     let chunks: Vec<&[u8]> = payload.chunks(chunk_len).collect();
@@ -991,5 +994,26 @@ mod tests {
                 other => panic!("prefix={prefix_len} expected DataAck(42), got {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod od165_ota_budget_tests {
+    use super::ota_chunk_len;
+    use od_proto::budget::ProtectionOverhead;
+
+    #[test]
+    fn od165_ota_chunk_len_never_clamps_up_to_twenty_and_caps_at_240() {
+        let h2d = ProtectionOverhead::Sec2H2d.bytes();
+        // 20 B - 16 B SEC2 overhead = 4 B (NOT 20 B).
+        assert_eq!(ota_chunk_len(20, h2d), Ok(20 - h2d));
+        // Exact 1 B minimum succeeds; 0 B available rejects.
+        assert_eq!(ota_chunk_len((h2d + 1) as u16, h2d), Ok(1));
+        assert!(ota_chunk_len(h2d as u16, h2d).is_err());
+        // Larger LAN frame caps at 240 B with or without SEC2 overhead.
+        assert_eq!(ota_chunk_len(1024, 0), Ok(240));
+        assert_eq!(ota_chunk_len(1024, h2d), Ok(240));
+        // Exact 240 B plaintext route without overhead yields 240 B.
+        assert_eq!(ota_chunk_len(240, 0), Ok(240));
     }
 }

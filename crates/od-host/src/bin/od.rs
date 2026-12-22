@@ -2381,3 +2381,27 @@ fn run_upload_ble(
     }
     EXIT_UNSUPPORTED
 }
+
+#[cfg(test)]
+mod od165_budget_tests {
+    use super::effective_cli_payload;
+    use od_proto::budget::ProtectionOverhead;
+
+    #[test]
+    fn od165_cli_effective_payload_never_clamps_up_to_twenty() {
+        let h2d = ProtectionOverhead::Sec2H2d.bytes();
+        // 20 B wire - 16 B SEC2 overhead = 4 B (NOT 20 B).
+        assert_eq!(effective_cli_payload(20, true), Ok(20 - h2d));
+        // Exact 2 B minimum passes; 1 B short rejects.
+        assert_eq!(effective_cli_payload(h2d + 2, true), Ok(2));
+        assert!(effective_cli_payload(h2d + 1, true).is_err());
+        assert!(effective_cli_payload(h2d, true).is_err());
+        // Standard BLE 244 B and larger LAN 1024 B frames.
+        assert_eq!(effective_cli_payload(244, false), Ok(244));
+        assert_eq!(effective_cli_payload(244, true), Ok(244 - h2d));
+        assert_eq!(effective_cli_payload(1024, false), Ok(1024));
+        assert_eq!(effective_cli_payload(1024, true), Ok(1024 - h2d));
+        // MTU reduction across attempts reflects the smaller route ceiling immediately.
+        assert_eq!(effective_cli_payload(185 - 3, true), Ok(182 - h2d));
+    }
+}
