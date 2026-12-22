@@ -2561,8 +2561,7 @@ mod tests {
         let payload = [0x5Au8; 16];
         let mut received = [0u8; 16];
         let mut rec_len = 0usize;
-        let (idx0, dlen0) = pt.next_data_frame(&payload[..5], &mut frame).unwrap();
-        pt.mark_data_write_submitted(idx0);
+        let (_, dlen0) = pt.next_data_frame(&payload[..5], &mut frame).unwrap();
         let reply0 = device
             .on_request_with_sink(a, &frame[..dlen0], |off, bytes| {
                 let s = off as usize;
@@ -2570,7 +2569,6 @@ mod tests {
                 rec_len += bytes.len();
             })
             .unwrap();
-        pt.mark_data_write_completed(idx0);
         assert!(!reply0.response().is_empty());
         assert!(!device.has_pending_sack(a));
         assert!(matches!(
@@ -2579,8 +2577,7 @@ mod tests {
         ));
 
         // Chunk 1 (10 of 16 bytes, < ack_every = 4): reply is empty, has_pending_sack() is true.
-        let (idx1, dlen1) = pt.next_data_frame(&payload[5..10], &mut frame).unwrap();
-        pt.mark_data_write_submitted(idx1);
+        let (_, dlen1) = pt.next_data_frame(&payload[5..10], &mut frame).unwrap();
         let reply1 = device
             .on_request_with_sink(a, &frame[..dlen1], |off, bytes| {
                 let s = off as usize;
@@ -2588,7 +2585,6 @@ mod tests {
                 rec_len += bytes.len();
             })
             .unwrap();
-        pt.mark_data_write_completed(idx1);
         assert!(reply1.response().is_empty());
         assert!(device.has_pending_sack(a));
         let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
@@ -2601,8 +2597,7 @@ mod tests {
         ));
 
         // Chunk 2 (completes 16/16 bytes -> PipeReceiver auto-commits refresh).
-        let (idx2, dlen2) = pt.next_data_frame(&payload[10..], &mut frame).unwrap();
-        pt.mark_data_write_submitted(idx2);
+        let (_, dlen2) = pt.next_data_frame(&payload[10..], &mut frame).unwrap();
         let reply2 = device
             .on_request_with_sink(a, &frame[..dlen2], |off, bytes| {
                 let s = off as usize;
@@ -2610,7 +2605,6 @@ mod tests {
                 rec_len += bytes.len();
             })
             .unwrap();
-        pt.mark_data_write_completed(idx2);
         assert!(reply2.refresh_pending);
         assert_eq!(
             reply2.response(),

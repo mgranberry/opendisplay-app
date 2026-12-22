@@ -36,7 +36,7 @@ The multiplexer is split into two layers:
 | `async_adapter.rs` | `AdapterCore`, `LocalCoordinatorDriver` / `LocalJobHandle` / `LocalProgressStream`, `NativeCoordinatorDriver` / `NativeJobHandle` / `NativeProgressStream`. |
 | `driver/mod.rs` | `DriverStep`, `SessionBuffers` (`control_epoch` + bounded early-frame queue), `UploadDeadlines`, and shared wire helpers. |
 | `driver/read.rs` | `ConfigReadDriver` (FlexTLV envelope parsing & `panel`/`drive_caps`/`transfer_caps` derivation) and `ReadIdentDriver`. |
-| `driver/pipe.rs` | `PipeUploadDriver` (drives `od_proto::pipe::PipeTransfer` directly for pipelined `PipeData` writes, unified per-slot local-write/retry tracking, SACK hole recovery, `pipe_ack_retry_timeout_ms`, and uncompressed full-frame auto-commit). |
+| `driver/pipe.rs` | `PipeUploadDriver` (thin host clock / early-notification / progress adapter over `od_proto::pipe_sender::PipeSender`, tagging every transmit with a unique `WriteKind::PipeTx(TxId)`). |
 | `driver/direct.rs` | `DirectUploadDriver` (strict ACK-gated Direct/Partial1bpp upload, `CompressionRefused` epoch reset & uncompressed replay). |
 
 ## Architectural Diagrams
@@ -72,7 +72,7 @@ flowchart TD
 
     subgraph Drivers["Protocol Step Drivers (driver/mod, read, pipe, direct)"]
         SBuf["SessionBuffers (control_epoch + Early-Frame Queue) + UploadDeadlines"]
-        Proto["od-proto (no_std: Session, ConfigReader, PipeSession, DirectSession)"]
+        Proto["od-proto (no_std: Session, ConfigReader, PipeSender, DirectSession)"]
     end
 
     subgraph Transports["Platform Transport Adapters (Events In / Effects Out)"]
@@ -196,23 +196,23 @@ sequenceDiagram
     Proto-->>Coord: Derive panel + DriveModeCapabilities + TransferCapabilities (transmission_modes)
 
     Coord->>Drv: Step 1 - Start PipeUploadDriver (clamped to PIPE_MAX_FRAME and route max_payload)
-    Drv->>Proto: Session start_pipe(PipeStartConfig)
+    Drv->>Proto: PipeSender poll_tx reserves START (TxId 1)
     Note over Drv: Verify control frame len <= route max_payload
-    Drv->>Xport: Transmit(WriteId 2 [Control], CMD_PIPE_WRITE_START)
+    Drv->>Xport: Transmit(WriteId 2 [PipeTx(1)], CMD_PIPE_WRITE_START)
     Xport-->>Coord: WriteCompleted(WriteId 2) + Pipe START ACK
-    Drv->>Proto: PipeSession emits PipeEvent Negotiated
+    Coord->>Drv: Deliver WriteCompleted and Notification
+    Drv->>Proto: PipeSender emits PipeEvent Negotiated
 
     Note over Drv,Xport: Pipelined DATA window up to max_concurrent_pipe_writes
-    Drv->>Proto: PipeSession queue_data(seq 0, seq 1)
-    Drv->>Xport: Transmit(WriteId 3 [PipeData(0)], DATA seq 0)
-    Drv->>Xport: Transmit(WriteId 4 [PipeData(1)], DATA seq 1)
+    Drv->>Proto: PipeSender poll_tx reserves DATA (TxId 2, TxId 3)
+    Drv->>Xport: Transmit(WriteId 3 [PipeTx(2)], DATA seq 0)
+    Drv->>Xport: Transmit(WriteId 4 [PipeTx(3)], DATA seq 1)
     Note over Coord,Xport: Local write queue bounded by write_timeout_ms and ack_retry_deadline_ms is NOT armed on submit
-    Xport-->>Coord: WriteCompleted(WriteId 3 [PipeData(0)])
-    Note over Drv: Arm the timeout probe only from the window base after its local write completes
-    Note over Drv: Later frames keep their own deadlines until they become the base
+    Xport-->>Coord: WriteCompleted(WriteId 3 [PipeTx(2)])
+    Note over Drv: PipeSender 4-byte eligible_mask arms PTO/TailProbe only when window_base drains
     Xport-->>Coord: Notification(SACK)
-    Drv->>Proto: Advance window or retransmit holes (even if offset == len)
-    Note over Drv: Suppress explicit CMD_PIPE_WRITE_END only on uncompressed full-frame once in_flight and data_writes_in_flight are 0
+    Drv->>Proto: Advance window, release replay slots >= min(base, min_pending_tx), queue FIFO retries
+    Note over Drv: Suppress explicit CMD_PIPE_WRITE_END only on uncompressed 0x0080 full-frame once all_acked and data_writes_in_flight are 0
 ```
 
 ## Key Safety Invariants & Contracts

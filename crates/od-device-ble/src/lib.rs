@@ -3316,12 +3316,10 @@ mod tests {
         assert!(sreply.begin_frame_pending);
         assert!(client.is_upload_active());
         pt.handle_frame(sreply.response()).unwrap();
-        let (idx0, dlen0) = pt.next_data_frame(&[0x33; 5], &mut frame).unwrap();
-        pt.mark_data_write_submitted(idx0);
+        let (_, dlen0) = pt.next_data_frame(&[0x33; 5], &mut frame).unwrap();
         let dreply0 = client
             .process_packet(&DevicePacket::copy_from(&frame[..dlen0]).unwrap())
             .unwrap();
-        pt.mark_data_write_completed(idx0);
         assert!(!dreply0.response().is_empty());
         assert!(!client.has_pending_sack());
         pt.handle_frame(dreply0.response()).unwrap();

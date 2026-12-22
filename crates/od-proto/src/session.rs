@@ -263,10 +263,6 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub(crate) const fn transmit_capacity(&self) -> usize {
-        self.tx.len()
-    }
-
     pub fn new(tx: &'a mut [u8], reply: &'a mut [u8]) -> Self {
         Self {
             tx,

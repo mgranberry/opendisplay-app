@@ -19,7 +19,6 @@ pub mod lifecycle;
 pub mod pipe;
 pub mod pipe_receiver;
 pub mod pipe_sender;
-pub mod pipe_session;
 pub mod response;
 pub mod sack;
 pub mod upload_policy;

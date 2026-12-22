@@ -7,7 +7,9 @@ use od_proto::direct::{DirectRefreshMode, DirectSecurity, TransferCapabilities};
 use od_proto::direct_session::{DirectSessionEvent, DirectStart};
 use od_proto::generated::wire_constants as wire;
 use od_proto::pipe::{PipeEvent, PipeRefreshMode, PipeStartConfig};
-use od_proto::pipe_session::PipeSessionEvent;
+use od_proto::pipe_sender::{
+    PipeSendStep, PipeSender, PullChunk, SequentialByteSource, SequentialReplayBuffer,
+};
 use od_proto::session::{Outcome, PollResult, Session, TransportEvent};
 
 struct Pattern {
@@ -33,6 +35,42 @@ impl ScanlineSource for Pattern {
             });
         }
         Ok(())
+    }
+}
+
+struct StreamPullAdapter<'a, 'profile, S: ScanlineSource> {
+    stream: CompressedFrameStream<'a, 'profile>,
+    source: S,
+    encoder: ZlibRsEncoder,
+    shape: ScanlineShape,
+    pixel_scratch: [u8; 32],
+}
+
+impl<S: ScanlineSource> SequentialByteSource for StreamPullAdapter<'_, '_, S> {
+    type Error = ();
+
+    fn pull_bytes(&mut self, out: &mut [u8]) -> Result<PullChunk, Self::Error> {
+        loop {
+            let progress = self
+                .stream
+                .next_payload(
+                    &mut self.source,
+                    &mut self.encoder,
+                    self.shape,
+                    &mut self.pixel_scratch,
+                    out,
+                )
+                .map_err(|_| ())?;
+            if progress.written != 0 {
+                return Ok(PullChunk::Chunk {
+                    len: progress.written,
+                    final_chunk: progress.finished,
+                });
+            }
+            if progress.finished {
+                return Ok(PullChunk::Eof);
+            }
+        }
     }
 }
 
@@ -89,106 +127,84 @@ fn pull_render_compress_and_session_upload_match_framebuffer() {
             }
             let packer = ScanlinePacker::new(WIDTH, HEIGHT, ColorScheme::Mono1Bpp, layout).unwrap();
             let mut raw_scratch = [0; 5];
-            let mut pixel_scratch = [0; 32];
-            let mut payload = [0; 5];
-            let mut source = Pattern {
+            let source = Pattern {
                 width: usize::from(WIDTH),
                 pixels: &PYTHON_PIXELS,
                 pattern: !python_fixture,
             };
-            let mut encoder = ZlibRsEncoder::new();
-            let mut stream = CompressedFrameStream::new(packer, &mut raw_scratch).unwrap();
+            let encoder = ZlibRsEncoder::new();
+            let stream = CompressedFrameStream::new(packer, &mut raw_scratch).unwrap();
+            let total_size = stream.total_size();
+            let adapter = StreamPullAdapter {
+                stream,
+                source,
+                encoder,
+                shape: ScanlineShape {
+                    byte_columns: 2,
+                    rows: 1,
+                },
+                pixel_scratch: [0; 32],
+            };
+            let mut replay = SequentialReplayBuffer::<_, 4, 5>::new(adapter);
             let config = PipeStartConfig {
                 flags: wire::PIPE_FLAG_COMPRESSED as u8,
                 req_window: 4,
                 req_ack_every: 1,
                 client_max_frame: 8,
-                total_size: stream.total_size(),
+                total_size,
                 partial: None,
             };
-            let mut tx = [0; 64];
-            let mut reply = [0; 32];
-            let mut frame = [0; 64];
-            let mut session = Session::new(&mut tx, &mut reply);
-            let mut pipe = session
-                .start_pipe(config, None, &mut frame, 0, 10_000)
+            let mut frame = [0u8; 64];
+            let mut sender = PipeSender::new_pipe(config, PipeRefreshMode::Full, Some(77), 4);
+            let PipeSendStep::TransmitStart { tx_id: stx, .. } =
+                sender.poll_tx(&mut replay, &mut frame).unwrap().step
+            else {
+                panic!("expected START");
+            };
+            assert_eq!(&frame[..2], &[0, 0x80]);
+            assert!(sender.on_tx_completed(stx).matched);
+            sender
+                .on_frame(&[0, 0x80, 1, 4, 1, 8, 0, 1], &mut replay)
                 .unwrap();
-            let operation = pipe.operation();
-            assert!(matches!(
-                pipe.poll(0),
-                PollResult::Transmit {
-                    frame: [0, 0x80, ..],
-                    ..
-                }
-            ));
-            pipe.on_event(operation, 0, TransportEvent::Sent).unwrap();
-            pipe.on_event(
-                operation,
-                1,
-                TransportEvent::Notification(&[0, 0x80, 1, 4, 1, 8, 0, 1]),
-            )
-            .unwrap();
+
             let mut encoded = Vec::new();
-            let mut now = 2;
             loop {
-                let progress = stream
-                    .next_payload(
-                        &mut source,
-                        &mut encoder,
-                        ScanlineShape {
-                            byte_columns: 2,
-                            rows: 1,
-                        },
-                        &mut pixel_scratch,
-                        &mut payload,
-                    )
-                    .unwrap();
-                if progress.written != 0 {
-                    let index = pipe
-                        .queue_data(now, &payload[..progress.written], &mut frame)
-                        .unwrap();
-                    match pipe.poll(now) {
-                        PollResult::Transmit { frame, .. } => {
-                            assert_eq!(&frame[..3], &[0, 0x81, index.sequence()]);
-                            encoded.extend_from_slice(&frame[3..]);
-                        }
-                        other => panic!("unexpected {other:?}"),
+                match sender.poll_tx(&mut replay, &mut frame).unwrap().step {
+                    PipeSendStep::TransmitData {
+                        tx_id,
+                        frame: idx,
+                        len,
+                        is_retry: false,
+                    } => {
+                        assert_eq!(&frame[..3], &[0, 0x81, idx.sequence()]);
+                        encoded.extend_from_slice(&frame[3..len]);
+                        assert!(
+                            sender
+                                .on_tx_completed_with_source(tx_id, &mut replay)
+                                .matched
+                        );
+                        let ack = [0, 0x81, idx.sequence(), 0xff, 0xff, 0xff, 0xff];
+                        sender.on_frame(&ack, &mut replay).unwrap();
                     }
-                    pipe.on_event(operation, now, TransportEvent::Sent).unwrap();
-                    let ack = [0, 0x81, index.sequence(), 0xff, 0xff, 0xff, 0xff];
-                    pipe.on_event(operation, now, TransportEvent::Notification(&ack))
-                        .unwrap();
-                    now += 1;
-                }
-                if progress.finished {
-                    break;
+                    PipeSendStep::TransmitEnd { tx_id, len } => {
+                        assert_eq!(&frame[..2], &[0, 0x82]);
+                        assert!(len >= 7);
+                        assert!(sender.on_tx_completed(tx_id).matched);
+                        break;
+                    }
+                    other => panic!("unexpected step {other:?}"),
                 }
             }
-            pipe.finish_input();
-            pipe.queue_end(now, PipeRefreshMode::Full, Some(77), &mut frame)
-                .unwrap();
-            assert!(matches!(
-                pipe.poll(now),
-                PollResult::Transmit {
-                    frame: [0, 0x82, ..],
-                    ..
-                }
-            ));
-            pipe.on_event(operation, now, TransportEvent::Sent).unwrap();
-            pipe.on_event(operation, now, TransportEvent::Notification(&[0, 0x82]))
-                .unwrap();
+            sender.on_frame(&[0, 0x82], &mut replay).unwrap();
             assert_eq!(
-                pipe.on_event(operation, now, TransportEvent::Notification(&[0, 0x73]))
-                    .unwrap(),
-                PipeSessionEvent::Pipe(PipeEvent::Complete { new_etag: Some(77) })
+                sender.on_frame(&[0, 0x73], &mut replay).unwrap().0,
+                PipeEvent::Complete { new_etag: Some(77) }
             );
             assert_eq!(
-                pipe.poll(now),
-                PollResult::Complete {
-                    operation,
-                    outcome: Outcome::Finished
-                }
+                sender.poll_tx(&mut replay, &mut frame).unwrap().step,
+                PipeSendStep::Complete { etag: Some(77) }
             );
+
             let mut decoded = vec![0; expected.len() + 1];
             let mut inflater = zlib_rs::Inflate::new(true, 15);
             assert_eq!(
@@ -201,7 +217,7 @@ fn pull_render_compress_and_session_upload_match_framebuffer() {
             if python_fixture && layout == FrameLayout::default() {
                 assert_eq!(
                     decoded, PYTHON_BYTES,
-                    "Python reference bytes through Pipe session"
+                    "Python reference bytes through PipeSender"
                 );
             } else {
                 assert_eq!(decoded, expected, "layout {layout:?}");
@@ -243,7 +259,7 @@ fn compressed_stream_rejects_an_already_started_packer() {
 }
 
 #[test]
-fn pinned_python_dual_plane_raster_crosses_compression_and_pipe_session() {
+fn pinned_python_dual_plane_raster_crosses_compression_and_pipe_sender() {
     const WIDTH: u16 = 9;
     const HEIGHT: u16 = 3;
     const PIXELS: [u8; 27] = [
@@ -256,127 +272,102 @@ fn pinned_python_dual_plane_raster_crosses_compression_and_pipe_session() {
     let layout = FrameLayout::default();
     let packer = ScanlinePacker::new(WIDTH, HEIGHT, scheme, layout).unwrap();
     let mut raw_scratch = [0; 6];
-    let mut stream = CompressedFrameStream::new(packer, &mut raw_scratch).unwrap();
+    let stream = CompressedFrameStream::new(packer, &mut raw_scratch).unwrap();
+    let total_size = stream.total_size();
+    let source = Pattern {
+        width: usize::from(WIDTH),
+        pixels: &PIXELS,
+        pattern: false,
+    };
+    let encoder = ZlibRsEncoder::new();
+    let adapter = StreamPullAdapter {
+        stream,
+        source,
+        encoder,
+        shape: ScanlineShape {
+            byte_columns: 1,
+            rows: 1,
+        },
+        pixel_scratch: [0; 32],
+    };
+    let mut replay = SequentialReplayBuffer::<_, 4, 5>::new(adapter);
     let config = PipeStartConfig {
         flags: wire::PIPE_FLAG_COMPRESSED as u8,
         req_window: 4,
         req_ack_every: 1,
         client_max_frame: 8,
-        total_size: stream.total_size(),
+        total_size,
         partial: None,
     };
-    let mut tx = [0; 64];
-    let mut reply = [0; 32];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(config, None, &mut frame, 0, 10_000)
-        .unwrap();
-    let operation = pipe.operation();
-    assert!(matches!(
-        pipe.poll(0),
-        PollResult::Transmit {
-            frame: [0, 0x80, ..],
-            ..
-        }
-    ));
-    pipe.on_event(operation, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        operation,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 4, 1, 8, 0, 1]),
-    )
-    .unwrap();
-
-    let mut source = Pattern {
-        width: usize::from(WIDTH),
-        pixels: &PIXELS,
-        pattern: false,
+    let mut frame = [0u8; 64];
+    let mut sender = PipeSender::new_pipe(config, PipeRefreshMode::Full, Some(78), 4);
+    let PipeSendStep::TransmitStart { tx_id: stx, .. } =
+        sender.poll_tx(&mut replay, &mut frame).unwrap().step
+    else {
+        panic!("expected START");
     };
-    let mut encoder = ZlibRsEncoder::new();
-    let mut pixel_scratch = [0; 32];
-    let mut payload = [0; 5];
+    assert_eq!(&frame[..2], &[0, 0x80]);
+    assert!(sender.on_tx_completed(stx).matched);
+    sender
+        .on_frame(&[0, 0x80, 1, 4, 1, 8, 0, 1], &mut replay)
+        .unwrap();
+
     let mut encoded = Vec::new();
-    let mut now = 2;
     let mut simulate_lost_data_ack = true;
     loop {
-        let progress = stream
-            .next_payload(
-                &mut source,
-                &mut encoder,
-                ScanlineShape {
-                    byte_columns: 1,
-                    rows: 1,
-                },
-                &mut pixel_scratch,
-                &mut payload,
-            )
-            .unwrap();
-        if progress.written != 0 {
-            let index = pipe
-                .queue_data(now, &payload[..progress.written], &mut frame)
-                .unwrap();
-            match pipe.poll(now) {
-                PollResult::Transmit { frame, .. } => {
-                    if !simulate_lost_data_ack {
-                        encoded.extend_from_slice(&frame[3..]);
-                    }
+        match sender.poll_tx(&mut replay, &mut frame).unwrap().step {
+            PipeSendStep::TransmitData {
+                tx_id,
+                frame: idx,
+                len,
+                is_retry: false,
+            } => {
+                assert!(
+                    sender
+                        .on_tx_completed_with_source(tx_id, &mut replay)
+                        .matched
+                );
+                if simulate_lost_data_ack {
+                    // Model the first DATA frame as lost -> timeout replays it from SequentialReplayBuffer!
+                    sender.on_ack_timeout::<()>(false).unwrap();
+                    let PipeSendStep::TransmitData {
+                        tx_id: rtx,
+                        frame: r_idx,
+                        len: r_len,
+                        is_retry: true,
+                    } = sender.poll_tx(&mut replay, &mut frame).unwrap().step
+                    else {
+                        panic!("expected retry from SequentialReplayBuffer");
+                    };
+                    assert_eq!(r_idx, idx);
+                    encoded.extend_from_slice(&frame[3..r_len]);
+                    assert!(sender.on_tx_completed_with_source(rtx, &mut replay).matched);
+                    let ack = [0, 0x81, r_idx.sequence(), 0xff, 0xff, 0xff, 0xff];
+                    sender.on_frame(&ack, &mut replay).unwrap();
+                    simulate_lost_data_ack = false;
+                } else {
+                    encoded.extend_from_slice(&frame[3..len]);
+                    let ack = [0, 0x81, idx.sequence(), 0xff, 0xff, 0xff, 0xff];
+                    sender.on_frame(&ack, &mut replay).unwrap();
                 }
-                other => panic!("unexpected {other:?}"),
             }
-            pipe.on_event(operation, now, TransportEvent::Sent).unwrap();
-            if simulate_lost_data_ack {
-                // Model the first DATA frame as lost, so the device has neither data nor ACK.
-                // TimerElapsed is supplied by the host; no timestamp is carried on wire.
-                let retry = pipe.timeout_retransmit().unwrap().iter().next().unwrap();
-                pipe.queue_retransmit(now + 1, retry, &payload[..progress.written], &mut frame)
-                    .unwrap();
-                match pipe.poll(now + 1) {
-                    PollResult::Transmit { frame, .. } => encoded.extend_from_slice(&frame[3..]),
-                    other => panic!("unexpected retransmit {other:?}"),
-                }
-                pipe.on_event(operation, now + 1, TransportEvent::Sent)
-                    .unwrap();
-                let ack = [0, 0x81, retry.sequence(), 0xff, 0xff, 0xff, 0xff];
-                pipe.on_event(operation, now + 2, TransportEvent::Notification(&ack))
-                    .unwrap();
-                simulate_lost_data_ack = false;
-                now += 2;
-                continue;
+            PipeSendStep::TransmitEnd { tx_id, len } => {
+                assert_eq!(&frame[..2], &[0, 0x82]);
+                assert!(len >= 7);
+                assert!(sender.on_tx_completed(tx_id).matched);
+                break;
             }
-            let ack = [0, 0x81, index.sequence(), 0xff, 0xff, 0xff, 0xff];
-            pipe.on_event(operation, now, TransportEvent::Notification(&ack))
-                .unwrap();
-            now += 1;
-        }
-        if progress.finished {
-            break;
+            other => panic!("unexpected step {other:?}"),
         }
     }
-    pipe.finish_input();
-    pipe.queue_end(now, PipeRefreshMode::Full, Some(78), &mut frame)
-        .unwrap();
-    assert!(matches!(
-        pipe.poll(now),
-        PollResult::Transmit {
-            frame: [0, 0x82, ..],
-            ..
-        }
-    ));
-    pipe.on_event(operation, now, TransportEvent::Sent).unwrap();
-    pipe.on_event(operation, now, TransportEvent::Notification(&[0, 0x82]))
-        .unwrap();
+    sender.on_frame(&[0, 0x82], &mut replay).unwrap();
     assert_eq!(
-        pipe.on_event(operation, now, TransportEvent::Notification(&[0, 0x73]))
-            .unwrap(),
-        PipeSessionEvent::Pipe(PipeEvent::Complete { new_etag: Some(78) })
+        sender.on_frame(&[0, 0x73], &mut replay).unwrap().0,
+        PipeEvent::Complete { new_etag: Some(78) }
     );
     assert_eq!(
-        pipe.poll(now),
-        PollResult::Complete {
-            operation,
-            outcome: Outcome::Finished
-        }
+        sender.poll_tx(&mut replay, &mut frame).unwrap().step,
+        PipeSendStep::Complete { etag: Some(78) }
     );
 
     let mut decoded = [0; EXPECTED.len() + 1];
@@ -391,7 +382,7 @@ fn pinned_python_dual_plane_raster_crosses_compression_and_pipe_session() {
     assert_eq!(
         &decoded[..EXPECTED.len()],
         EXPECTED,
-        "pinned Python plane bytes through Pipe"
+        "pinned Python plane bytes through PipeSender + SequentialReplayBuffer"
     );
 }
 

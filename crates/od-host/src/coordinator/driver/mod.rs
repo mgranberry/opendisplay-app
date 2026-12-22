@@ -1,17 +1,19 @@
 //! Protocol session driver adapting `od-proto` state machines (`Session`,
-//! `ConfigReader`, `DeviceIdentity`, `PipeSession`, `DirectSession`) to host
+//! `ConfigReader`, `DeviceIdentity`, `PipeSender`, `DirectSession`) to host
 //! transport events and monotonic deadlines.
 //!
 //! ## SACK lifetime & sequence-wrap guarantee
-//! `od_proto::pipe_session::PipeSession` tracks a sliding window of `FrameIndex`
-//! values (wrapping 8-bit wire sequence numbers). Retaining each compressed payload
-//! in `in_flight` until its index is below `SackUpdate::window_base` enables
+//! `od_proto::pipe_sender::PipeSender` tracks a sliding window of `FrameIndex`
+//! values (wrapping 8-bit wire sequence numbers). Retaining each encoded payload
+//! slot until its index is below `PipeSender::safe_release_bound()` enables
 //! retransmission; to prevent a delayed SACK for `H` from colliding with `H + 256`
 //! on a long Pipe upload, the transport adapter must guarantee ordered delivery
 //! or retirement of earlier SACKs before the sequence wraps.
 
 mod direct;
 mod pipe;
+#[cfg(test)]
+mod pipe_differential;
 mod read;
 mod write;
 
@@ -43,8 +45,6 @@ pub(super) const CONFIG_STAGING_CAP: usize = 8192;
 pub(super) const CONFIG_CHUNK_SLOTS: usize = 512;
 pub(super) const SESSION_TX_CAP: usize = 512;
 pub(super) const SESSION_REPLY_CAP: usize = 512;
-pub(super) const PIPE_END_FRAME_LEN: usize = 3;
-pub(super) const PIPE_END_ETAG_FRAME_LEN: usize = 7;
 /// Direct START wire header lengths (2-byte opcode + optional 4-byte size / 17-byte partial header).
 pub(super) const DIRECT_START_BARE_LEN: usize = 2;
 pub(super) const DIRECT_START_COMPRESSED_HEADER_LEN: usize = 6;

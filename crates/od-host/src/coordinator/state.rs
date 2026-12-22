@@ -19,7 +19,7 @@ use super::types::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteKind {
     Control,
-    PipeData(od_proto::sack::FrameIndex),
+    PipeTx(od_proto::pipe_sender::TxId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

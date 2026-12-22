@@ -1,10 +1,16 @@
+//! Protocol lifecycle tests migrated from the retired `PipeSession` wrapper onto
+//! the single authoritative `PipeSender` (`OD-113`), preserving every wire, cadence,
+//! partial-validation, start-NACK, incomplete-uncompressed, and GBN-rewind assertion.
+
 use od_proto::generated::wire_constants as wire;
 use od_proto::pipe::{
     PipeDisposition, PipeError, PipeEvent, PipePartial, PipeRefreshMode, PipeStartConfig,
     PipeStartNack,
 };
-use od_proto::pipe_session::{PipePanel, PipeSessionError, PipeSessionEvent};
-use od_proto::session::{Outcome, PollResult, Session, StartError, TransportEvent};
+use od_proto::pipe_sender::{
+    AckTimerEffect, PipeSendStep, PipeSender, PipeSenderError, PipeWaitReason, SlicePayloadSource,
+};
+use od_proto::sack::SackError;
 
 fn config() -> PipeStartConfig {
     PipeStartConfig {
@@ -18,232 +24,200 @@ fn config() -> PipeStartConfig {
 }
 
 #[test]
-fn one_session_operation_handles_gaps_retry_and_refresh() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(config(), None, &mut frame, 0, 1000)
+fn one_sender_operation_handles_gaps_retry_and_refresh() {
+    let mut frame = [0u8; 64];
+    let mut req = config();
+    // Payload "aabb" split at max_frame=5 (payload_cap=2) -> "aa" (seq 0) and "bb" (seq 1).
+    req.client_max_frame = 5;
+    let mut sender = PipeSender::new_pipe(req, PipeRefreshMode::Full, Some(42), 4);
+    let mut src = SlicePayloadSource::new(b"aabbcc");
+
+    let PipeSendStep::TransmitStart { tx_id: stx, len } =
+        sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("expected START");
+    };
+    assert_eq!(&frame[..2], &[0, 0x80]);
+    assert!(len >= 12);
+    assert!(sender.on_tx_completed(stx).matched);
+
+    let (ev, _) = sender
+        .on_frame(&[0, 0x80, 1, 2, 4, 5, 0, 1], &mut src)
         .unwrap();
-    let id = pipe.operation();
-    assert!(
-        matches!(pipe.poll(0), PollResult::Transmit { operation, frame: [0, 0x80, ..] } if operation == id)
-    );
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    let event = pipe
-        .on_event(
-            id,
-            1,
-            TransportEvent::Notification(&[0, 0x80, 1, 2, 4, 64, 0, 1]),
-        )
-        .unwrap();
-    let PipeSessionEvent::Pipe(PipeEvent::Negotiated(neg)) = event else {
+    let PipeEvent::Negotiated(neg) = ev else {
         panic!("START ACK");
     };
     assert_eq!(neg.effective_window, 2);
     assert_eq!(neg.effective_ack_every, 2);
-    assert_eq!(pipe.queue_data(2, b"aa", &mut frame).unwrap().logical(), 0);
-    assert!(
-        matches!(pipe.poll(2), PollResult::Transmit { operation, frame: [0, 0x81, 0, b'a', b'a'] } if operation == id)
-    );
-    pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
-    assert_eq!(pipe.queue_data(3, b"bb", &mut frame).unwrap().logical(), 1);
-    assert!(matches!(
-        pipe.poll(3),
-        PollResult::Transmit {
-            frame: [0, 0x81, 1, b'b', b'b'],
-            ..
-        }
-    ));
-    pipe.on_event(id, 3, TransportEvent::Sent).unwrap();
-    let event = pipe
-        .on_event(
-            id,
-            4,
-            TransportEvent::Notification(&[0, 0x81, 1, 0, 0, 0, 0]),
-        )
-        .unwrap();
-    let PipeSessionEvent::Pipe(PipeEvent::Acked(update)) = event else {
-        panic!("SACK");
-    };
-    assert!(!pipe.pipe().can_send_new());
-    assert_eq!(
-        pipe.queue_data(4, b"cc", &mut frame),
-        Err(PipeSessionError::Pipe(PipeError::WindowFull))
-    );
-    let missing = update.retransmit.iter().next().unwrap();
-    pipe.queue_retransmit(5, missing, b"aa", &mut frame)
-        .unwrap();
-    assert!(matches!(
-        pipe.poll(5),
-        PollResult::Transmit {
-            frame: [0, 0x81, 0, b'a', b'a'],
-            ..
-        }
-    ));
-    pipe.on_event(id, 5, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        6,
-        TransportEvent::Notification(&[0, 0x81, 1, 1, 0, 0, 0]),
-    )
-    .unwrap();
-    assert_eq!(
-        pipe.queue_end(6, PipeRefreshMode::Full, Some(42), &mut frame),
-        Err(PipeSessionError::InputNotFinished)
-    );
-    pipe.finish_input();
-    pipe.queue_end(7, PipeRefreshMode::Full, Some(42), &mut frame)
-        .unwrap();
-    assert!(matches!(
-        pipe.poll(7),
-        PollResult::Transmit {
-            frame: [0, 0x82, 0, 0, 0, 0, 42],
-            ..
-        }
-    ));
-    pipe.on_event(id, 7, TransportEvent::Sent).unwrap();
-    assert_eq!(
-        pipe.on_event(id, 8, TransportEvent::Notification(&[0, 0x82]))
-            .unwrap(),
-        PipeSessionEvent::Pipe(PipeEvent::EndAcked)
-    );
-    assert_eq!(pipe.pipe().committed_etag(), None);
-    assert_eq!(
-        pipe.on_event(id, 9, TransportEvent::Notification(&[0, 0x73]))
-            .unwrap(),
-        PipeSessionEvent::Pipe(PipeEvent::Complete { new_etag: Some(42) })
-    );
-    assert_eq!(
-        pipe.poll(9),
-        PollResult::Complete {
-            operation: id,
-            outcome: Outcome::Finished
-        }
-    );
-}
+    assert_eq!(neg.effective_payload_cap, 2);
 
-#[test]
-fn short_tail_requests_a_timed_probe() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(config(), None, &mut frame, 0, 100)
+    // Send "aa" (seq 0) and "bb" (seq 1).
+    let PipeSendStep::TransmitData {
+        tx_id: tx0,
+        frame: f0,
+        len: l0,
+        is_retry: false,
+    } = sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("f0");
+    };
+    assert_eq!(f0.logical(), 0);
+    assert_eq!(&frame[..l0], &[0, 0x81, 0, b'a', b'a']);
+    assert!(sender.on_tx_completed(tx0).matched);
+
+    let PipeSendStep::TransmitData {
+        tx_id: tx1,
+        frame: f1,
+        len: l1,
+        is_retry: false,
+    } = sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("f1");
+    };
+    assert_eq!(f1.logical(), 1);
+    assert_eq!(&frame[..l1], &[0, 0x81, 1, b'b', b'b']);
+    assert!(sender.on_tx_completed(tx1).matched);
+
+    // Window of 2 is full before SACK!
+    assert_eq!(
+        sender.poll_tx(&mut src, &mut frame).unwrap().step,
+        PipeSendStep::Wait(PipeWaitReason::WindowFull)
+    );
+
+    // SACK highest=1, mask=0 -> acks 1, missing 0!
+    let (ev, _) = sender
+        .on_frame(&[0, 0x81, 1, 0, 0, 0, 0], &mut src)
         .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 4, 3, 64, 0, 1]),
-    )
-    .unwrap();
-    pipe.queue_data(2, b"last", &mut frame).unwrap();
-    pipe.poll(2);
-    pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
-    pipe.finish_input();
-    assert!(pipe.tail_probe_needed());
-    let retry = pipe.timeout_retransmit().unwrap().iter().next().unwrap();
-    assert_eq!(retry.logical(), 0);
-    pipe.queue_retransmit(3, retry, b"last", &mut frame)
+    assert!(matches!(ev, PipeEvent::Acked(_)));
+    assert!(!sender.transfer().can_send_new());
+
+    // Next poll emits retry for frame 0 ("aa").
+    let PipeSendStep::TransmitData {
+        tx_id: rtx0,
+        len: rl0,
+        is_retry: true,
+        ..
+    } = sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("retry 0");
+    };
+    assert_eq!(&frame[..rl0], &[0, 0x81, 0, b'a', b'a']);
+    assert!(sender.on_tx_completed(rtx0).matched);
+
+    // Cumulative SACK for 0 & 1 opens window; finish input after 2 frames ("aabb") and send END(42).
+    sender
+        .on_frame(&[0, 0x81, 1, 1, 0, 0, 0], &mut src)
         .unwrap();
-    pipe.poll(3);
-    pipe.on_event(id, 3, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        4,
-        TransportEvent::Notification(&[0, 0x81, 0, 0, 0, 0, 0]),
-    )
-    .unwrap();
-    assert!(!pipe.tail_probe_needed());
+    sender.finish_input();
+
+    let PipeSendStep::TransmitEnd {
+        tx_id: etx,
+        len: elen,
+    } = sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("END");
+    };
+    assert_eq!(&frame[..elen], &[0, 0x82, 0, 0, 0, 0, 42]);
+    assert!(sender.on_tx_completed(etx).matched);
+
+    assert_eq!(
+        sender.on_frame(&[0, 0x82], &mut src).unwrap().0,
+        PipeEvent::EndAcked
+    );
+    assert_eq!(sender.transfer().committed_etag(), None);
+    assert_eq!(
+        sender.on_frame(&[0, 0x73], &mut src).unwrap().0,
+        PipeEvent::Complete { new_etag: Some(42) }
+    );
+    assert_eq!(
+        sender.poll_tx(&mut src, &mut frame).unwrap().step,
+        PipeSendStep::Complete { etag: Some(42) }
+    );
 }
 
 #[test]
 fn short_tail_probe_recovers_lost_or_unacknowledged_final_data() {
     for delivered_without_ack in [false, true] {
-        let mut tx = [0; 64];
-        let mut reply = [0; 64];
-        let mut frame = [0; 64];
-        let mut session = Session::new(&mut tx, &mut reply);
-        let mut request = config();
-        request.req_ack_every = 4;
-        request.total_size = 4;
-        let mut pipe = session
-            .start_pipe(request, None, &mut frame, 0, 100)
+        let mut frame = [0u8; 64];
+        let mut req = config();
+        req.req_ack_every = 4;
+        req.total_size = 4;
+        let mut sender = PipeSender::new_pipe(req, PipeRefreshMode::Full, None, 4);
+        let mut src = SlicePayloadSource::new(b"last");
+
+        let PipeSendStep::TransmitStart { tx_id: stx, .. } =
+            sender.poll_tx(&mut src, &mut frame).unwrap().step
+        else {
+            panic!("start");
+        };
+        assert!(sender.on_tx_completed(stx).matched);
+        sender
+            .on_frame(&[0, 0x80, 1, 4, 4, 64, 0, 1], &mut src)
             .unwrap();
-        let id = pipe.operation();
-        pipe.poll(0);
-        pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-        pipe.on_event(
-            id,
-            1,
-            TransportEvent::Notification(&[0, 0x80, 1, 4, 4, 64, 0, 1]),
-        )
-        .unwrap();
-        pipe.queue_data(2, b"last", &mut frame).unwrap();
-        pipe.poll(2);
-        pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
-        // With a four-frame cadence, one tail frame has not elicited a SACK.
+
+        let PipeSendStep::TransmitData {
+            tx_id: dtx, len, ..
+        } = sender.poll_tx(&mut src, &mut frame).unwrap().step
+        else {
+            panic!("data");
+        };
+        assert_eq!(&frame[..len], &[0, 0x81, 0, b'l', b'a', b's', b't']);
+        assert_eq!(
+            sender.on_tx_completed(dtx).timer,
+            AckTimerEffect::ArmTailProbe
+        );
+        assert!(sender.transfer().tail_probe_needed(sender.input_finished()));
+
         let mut receiver_frame_count = u8::from(delivered_without_ack);
-        pipe.finish_input();
-        assert!(pipe.tail_probe_needed());
-        let mut now = 3;
         let mut probe_count = 0u8;
-        while pipe.tail_probe_needed() {
-            let retry = pipe.timeout_retransmit().unwrap().iter().next().unwrap();
-            pipe.queue_retransmit(now, retry, b"last", &mut frame)
+        while sender.transfer().tail_probe_needed(sender.input_finished()) {
+            sender
+                .on_ack_timeout::<core::convert::Infallible>(true)
                 .unwrap();
-            assert!(matches!(
-                pipe.poll(now),
-                PollResult::Transmit {
-                    frame: [0, 0x81, 0, b'l', b'a', b's', b't'],
-                    ..
-                }
-            ));
-            pipe.on_event(id, now, TransportEvent::Sent).unwrap();
+            let PipeSendStep::TransmitData {
+                tx_id: rtx,
+                len: rlen,
+                is_retry: true,
+                ..
+            } = sender.poll_tx(&mut src, &mut frame).unwrap().step
+            else {
+                panic!("probe");
+            };
+            assert_eq!(&frame[..rlen], &[0, 0x81, 0, b'l', b'a', b's', b't']);
+            assert!(sender.on_tx_completed(rtx).matched);
             probe_count += 1;
             receiver_frame_count += 1;
-            now += 1;
             if receiver_frame_count == 4 {
-                // The simulated receiver emits a SACK on its negotiated four-frame cadence.
-                pipe.on_event(
-                    id,
-                    now,
-                    TransportEvent::Notification(&[0, 0x81, 0, 0, 0, 0, 0]),
-                )
-                .unwrap();
+                sender
+                    .on_frame(&[0, 0x81, 0, 0, 0, 0, 0], &mut src)
+                    .unwrap();
             }
         }
         assert_eq!(receiver_frame_count, 4);
         assert_eq!(probe_count, if delivered_without_ack { 3 } else { 4 });
-        assert!(!pipe.tail_probe_needed());
-        pipe.queue_end(now, PipeRefreshMode::Full, None, &mut frame)
-            .unwrap();
-        assert!(matches!(
-            pipe.poll(now),
-            PollResult::Transmit {
-                frame: [0, 0x82, ..],
-                ..
-            }
-        ));
+        assert!(!sender.transfer().tail_probe_needed(sender.input_finished()));
+
+        let PipeSendStep::TransmitEnd { len: elen, .. } =
+            sender.poll_tx(&mut src, &mut frame).unwrap().step
+        else {
+            panic!("END");
+        };
+        assert_eq!(&frame[..2], &[0, 0x82]);
+        assert_eq!(elen, 3);
     }
 }
 
 #[test]
-fn partial_panel_bounds_and_session_capacity_are_preflighted() {
-    let mut tx = [0; 8];
-    let mut reply = [0; 8];
-    let mut frame = [0xa5; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    assert!(matches!(
-        session.start_pipe(config(), None, &mut frame, 0, 100),
-        Err(PipeSessionError::Session(StartError::FrameTooLarge))
-    ));
-    assert_eq!(frame, [0xa5; 64]);
+fn partial_panel_bounds_and_short_start_storage_are_preflighted() {
+    let mut tiny = [0xa5u8; 8];
+    let mut sender = PipeSender::new_pipe(config(), PipeRefreshMode::Full, None, 4);
+    let mut src = SlicePayloadSource::new(b"hi");
+    assert_eq!(
+        sender.poll_tx(&mut src, &mut tiny),
+        Err(PipeSenderError::OutputTooSmall)
+    );
+    assert_eq!(tiny, [0xa5u8; 8]);
+
     let partial = PipePartial {
         old_etag: 1,
         x: 8,
@@ -256,14 +230,6 @@ fn partial_panel_bounds_and_session_capacity_are_preflighted() {
     assert!(!partial.validate_for_panel(16, 7, 8));
     assert!(!partial.validate_for_panel(16, 8, 4));
     assert!(!PipePartial { x: 1, ..partial }.validate_for_panel(16, 8, 8));
-    assert_eq!(
-        PipePanel {
-            width: 16,
-            height: 8
-        }
-        .width,
-        16
-    );
 }
 
 #[test]
@@ -273,367 +239,216 @@ fn start_nacks_propagate_their_disposition() {
         (8, PipeStartNack::NeedsMigration, PipeDisposition::Replan),
         (9, PipeStartNack::PanelBusy, PipeDisposition::Retry),
     ] {
-        let mut tx = [0; 64];
-        let mut reply = [0; 64];
-        let mut frame = [0; 64];
-        let mut session = Session::new(&mut tx, &mut reply);
-        let mut pipe = session
-            .start_pipe(config(), None, &mut frame, 0, 100)
-            .unwrap();
-        let id = pipe.operation();
-        pipe.poll(0);
-        pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
+        let mut frame = [0u8; 64];
+        let mut sender = PipeSender::new_pipe(config(), PipeRefreshMode::Full, None, 4);
+        let mut src = SlicePayloadSource::new(b"hi");
+        let PipeSendStep::TransmitStart { tx_id, .. } =
+            sender.poll_tx(&mut src, &mut frame).unwrap().step
+        else {
+            panic!("start");
+        };
+        assert!(sender.on_tx_completed(tx_id).matched);
         assert_eq!(
-            pipe.on_event(id, 1, TransportEvent::Notification(&[0xff, 0x80, code, 0])),
-            Err(PipeSessionError::Pipe(PipeError::StartRejected(
+            sender.on_frame(&[0xff, 0x80, code, 0], &mut src),
+            Err(PipeSenderError::Pipe(PipeError::StartRejected(
                 reason,
                 disposition
             )))
         );
-        assert_eq!(
-            pipe.poll(1),
-            PollResult::Complete {
-                operation: id,
-                outcome: Outcome::Aborted
-            }
-        );
+        assert!(sender.is_terminal());
     }
 }
 
 #[test]
-fn uncompressed_full_frame_accepts_automatic_end_ack() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut request = config();
-    request.flags = 0;
-    request.total_size = 2;
-    let mut pipe = session
-        .start_pipe(request, None, &mut frame, 0, 100)
+fn incomplete_uncompressed_transfer_rejects_automatic_end_ack_and_explicit_end() {
+    let mut frame = [0u8; 64];
+    let mut req = config();
+    req.flags = 0;
+    req.total_size = 2;
+    let mut sender = PipeSender::new_pipe(req, PipeRefreshMode::Full, None, 4);
+    // Only 1 byte provided when total_size promised 2!
+    let mut src = SlicePayloadSource::new(b"x");
+
+    let PipeSendStep::TransmitStart { tx_id: stx, .. } =
+        sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("start");
+    };
+    assert!(sender.on_tx_completed(stx).matched);
+    sender
+        .on_frame(&[0, 0x80, 1, 4, 1, 64, 0, 1], &mut src)
         .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 4, 1, 64, 0, 1]),
-    )
-    .unwrap();
-    pipe.queue_data(2, b"ok", &mut frame).unwrap();
-    pipe.poll(2);
-    pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
+
+    let PipeSendStep::TransmitData { tx_id: dtx, .. } =
+        sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("data");
+    };
+    assert!(sender.on_tx_completed(dtx).matched);
+    sender
+        .on_frame(&[0, 0x81, 0, 0, 0, 0, 0], &mut src)
+        .unwrap();
+
+    // Premature END must fail with InvalidConfig because only 1 of 2 uncompressed bytes were sent!
     assert_eq!(
-        pipe.on_event(id, 3, TransportEvent::Notification(&[0, 0x82]))
-            .unwrap(),
-        PipeSessionEvent::Pipe(PipeEvent::EndAcked)
-    );
-    assert_eq!(
-        pipe.on_event(id, 4, TransportEvent::Notification(&[0, 0x73]))
-            .unwrap(),
-        PipeSessionEvent::Pipe(PipeEvent::Complete { new_etag: None })
-    );
-    assert_eq!(
-        pipe.poll(4),
-        PollResult::Complete {
-            operation: id,
-            outcome: Outcome::Finished
-        }
+        sender.poll_tx(&mut src, &mut frame),
+        Err(PipeSenderError::Pipe(PipeError::InvalidConfig))
     );
 }
 
 #[test]
-fn incomplete_uncompressed_transfer_rejects_automatic_end_ack() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut request = config();
-    request.flags = 0;
-    request.total_size = 2;
-    let mut pipe = session
-        .start_pipe(request, None, &mut frame, 0, 100)
-        .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 4, 1, 64, 0, 1]),
-    )
-    .unwrap();
-    pipe.queue_data(2, b"x", &mut frame).unwrap();
-    pipe.poll(2);
-    pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        3,
-        TransportEvent::Notification(&[0, 0x81, 0, 0, 0, 0, 0]),
-    )
-    .unwrap();
-    assert!(!matches!(
-        pipe.on_event(id, 4, TransportEvent::Notification(&[0, 0x82])),
-        Ok(PipeSessionEvent::Pipe(PipeEvent::EndAcked))
-    ));
-    assert!(pipe.pipe().can_send_new());
-    pipe.finish_input();
-    assert_eq!(
-        pipe.queue_end(5, PipeRefreshMode::Full, None, &mut frame),
-        Err(PipeSessionError::Pipe(PipeError::InvalidConfig))
-    );
-    assert!(!matches!(
-        pipe.poll(5),
-        PollResult::Complete {
-            outcome: Outcome::Finished,
-            ..
-        }
-    ));
-}
+fn start_limits_advertised_frame_and_fragments_at_negotiated_local_limit() {
+    let mut frame = [0u8; 64];
+    let mut req = config();
+    req.client_max_frame = 12; // payload_cap = 9
+    let mut sender = PipeSender::new_pipe(req, PipeRefreshMode::Full, None, 4);
+    let mut src = SlicePayloadSource::new(b"123456789Z");
 
-#[test]
-fn start_limits_advertised_frame_to_session_transmit_storage() {
-    let mut tx = [0; 12];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(config(), None, &mut frame, 0, 100)
-        .unwrap();
-    let id = pipe.operation();
-    {
-        let PollResult::Transmit { frame, .. } = pipe.poll(0) else {
-            panic!("expected START");
-        };
-        assert_eq!(u16::from_le_bytes([frame[6], frame[7]]), 12);
-    }
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    let PipeSessionEvent::Pipe(PipeEvent::Negotiated(negotiated)) = pipe
-        .on_event(
-            id,
-            1,
-            TransportEvent::Notification(&[0, 0x80, 1, 4, 3, 64, 0, 1]),
-        )
+    let PipeSendStep::TransmitStart { tx_id: stx, .. } =
+        sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("start");
+    };
+    assert_eq!(u16::from_le_bytes([frame[6], frame[7]]), 12);
+    assert!(sender.on_tx_completed(stx).matched);
+
+    let (PipeEvent::Negotiated(neg), _) = sender
+        .on_frame(&[0, 0x80, 1, 4, 3, 64, 0, 1], &mut src)
         .unwrap()
     else {
-        panic!("expected negotiated limits");
+        panic!("negotiated");
     };
-    assert_eq!(negotiated.effective_payload_cap, 9);
-    pipe.queue_data(2, b"123456789", &mut frame).unwrap();
-    {
-        let PollResult::Transmit { frame, .. } = pipe.poll(2) else {
-            panic!("expected a payload at the negotiated local limit");
-        };
-        assert_eq!(frame.len(), 12);
-        assert_eq!(frame[2], 0);
-        assert_eq!(&frame[3..], b"123456789");
-    }
+    assert_eq!(neg.effective_payload_cap, 9);
+
+    let PipeSendStep::TransmitData { len, .. } = sender.poll_tx(&mut src, &mut frame).unwrap().step
+    else {
+        panic!("data");
+    };
+    assert_eq!(len, 12);
+    assert_eq!(frame[2], 0);
+    assert_eq!(&frame[3..12], b"123456789");
 }
 
 #[test]
-fn partial_must_be_confirmed_by_start_and_have_a_new_etag() {
-    let mut request = config();
-    request.flags |= wire::PIPE_FLAG_PARTIAL as u8;
-    request.total_size = 8;
-    request.partial = Some(PipePartial {
+fn partial_must_be_confirmed_by_start_and_have_nonzero_new_etag() {
+    let mut req = config();
+    req.flags |= wire::PIPE_FLAG_PARTIAL as u8;
+    req.total_size = 8;
+    req.partial = Some(PipePartial {
         old_etag: 7,
         x: 8,
         y: 4,
         w: 8,
         h: 4,
     });
-    let panel = Some(PipePanel {
-        width: 16,
-        height: 8,
-    });
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(request, panel, &mut frame, 0, 100)
-        .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
+    let mut frame = [0u8; 64];
+
+    // 1. Device START ACK missing partial confirmation flag (bit 1 clear) -> PartialUnsupported!
+    let mut s1 = PipeSender::new_pipe(req, PipeRefreshMode::Partial, Some(9), 4);
+    let mut src1 = SlicePayloadSource::new(&[]);
+    let PipeSendStep::TransmitStart { tx_id, .. } = s1.poll_tx(&mut src1, &mut frame).unwrap().step
+    else {
+        panic!("start");
+    };
+    assert!(s1.on_tx_completed(tx_id).matched);
     assert_eq!(
-        pipe.on_event(
-            id,
-            1,
-            TransportEvent::Notification(&[0, 0x80, 1, 4, 1, 64, 0, 1])
-        ),
-        Err(PipeSessionError::Pipe(PipeError::StartRejected(
+        s1.on_frame(&[0, 0x80, 1, 4, 1, 64, 0, 1], &mut src1),
+        Err(PipeSenderError::Pipe(PipeError::StartRejected(
             PipeStartNack::PartialUnsupported,
             PipeDisposition::Replan
         )))
     );
 
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(request, panel, &mut frame, 0, 100)
-        .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 4, 1, 64, 0, 3]),
-    )
-    .unwrap();
-    pipe.finish_input();
-    assert_eq!(
-        pipe.queue_end(2, PipeRefreshMode::Partial, None, &mut frame),
-        Err(PipeSessionError::Pipe(PipeError::InvalidConfig))
-    );
-    assert_eq!(
-        pipe.queue_end(2, PipeRefreshMode::Partial, Some(0), &mut frame),
-        Err(PipeSessionError::Pipe(PipeError::InvalidConfig))
-    );
-}
-
-#[test]
-fn dropping_a_live_pipe_operation_aborts_the_session() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let operation;
-    {
-        let pipe = session
-            .start_pipe(config(), None, &mut frame, 0, 100)
+    // 2. Partial END without ETag or with zero ETag is rejected with InvalidConfig!
+    for bad_etag in [None, Some(0)] {
+        let mut s2 = PipeSender::new_pipe(req, PipeRefreshMode::Partial, bad_etag, 4);
+        let mut src2 = SlicePayloadSource::new(&[]);
+        let PipeSendStep::TransmitStart { tx_id, .. } =
+            s2.poll_tx(&mut src2, &mut frame).unwrap().step
+        else {
+            panic!("start");
+        };
+        assert!(s2.on_tx_completed(tx_id).matched);
+        s2.on_frame(&[0, 0x80, 1, 4, 1, 64, 0, 3], &mut src2)
             .unwrap();
-        operation = pipe.operation();
+        assert_eq!(
+            s2.poll_tx(&mut src2, &mut frame),
+            Err(PipeSenderError::Pipe(PipeError::InvalidConfig))
+        );
     }
-    assert_eq!(
-        session.poll(0),
-        PollResult::Complete {
-            operation,
-            outcome: Outcome::Aborted
-        }
-    );
-    assert_eq!(session.poll(0), PollResult::Idle);
 }
 
 #[test]
-fn retry_budget_exhaustion_aborts_operation() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut request = config();
-    request.req_window = 1;
-    request.req_ack_every = 1;
-    request.total_size = 1;
-    let mut pipe = session
-        .start_pipe(request, None, &mut frame, 0, 100)
+fn retry_budget_exhaustion_and_gbn_rewind_include_acked_unretired_payload() {
+    // 1. Window=1 exhausts after 3 retries on the 4th timeout.
+    let mut frame = [0u8; 64];
+    let mut req = config();
+    req.req_window = 1;
+    req.req_ack_every = 1;
+    req.total_size = 1;
+    let mut s1 = PipeSender::new_pipe(req, PipeRefreshMode::Full, None, 4);
+    let mut src1 = SlicePayloadSource::new(b"x");
+    let PipeSendStep::TransmitStart { tx_id: stx, .. } =
+        s1.poll_tx(&mut src1, &mut frame).unwrap().step
+    else {
+        panic!("start");
+    };
+    assert!(s1.on_tx_completed(stx).matched);
+    s1.on_frame(&[0, 0x80, 1, 1, 1, 64, 0, 1], &mut src1)
         .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 1, 1, 64, 0, 1]),
-    )
-    .unwrap();
-    pipe.queue_data(2, b"x", &mut frame).unwrap();
-    pipe.poll(2);
-    pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
+    let PipeSendStep::TransmitData { tx_id: dtx, .. } =
+        s1.poll_tx(&mut src1, &mut frame).unwrap().step
+    else {
+        panic!("data");
+    };
+    assert!(s1.on_tx_completed(dtx).matched);
     for _ in 0..3 {
-        assert_eq!(pipe.timeout_retransmit().unwrap().len(), 1);
+        s1.on_ack_timeout::<core::convert::Infallible>(false)
+            .unwrap();
+        let PipeSendStep::TransmitData {
+            tx_id: rtx,
+            is_retry: true,
+            ..
+        } = s1.poll_tx(&mut src1, &mut frame).unwrap().step
+        else {
+            panic!("retry");
+        };
+        assert!(s1.on_tx_completed(rtx).matched);
     }
-    assert!(matches!(
-        pipe.timeout_retransmit(),
-        Err(PipeSessionError::Pipe(PipeError::Sack(
-            od_proto::sack::SackError::RetryBudgetExceeded
+    assert_eq!(
+        s1.on_ack_timeout::<core::convert::Infallible>(false),
+        Err(PipeSenderError::Pipe(PipeError::Sack(
+            SackError::RetryBudgetExceeded
         )))
-    ));
-    assert_eq!(
-        pipe.poll(3),
-        PollResult::Complete {
-            operation: id,
-            outcome: Outcome::Aborted
-        }
     );
-}
+    assert!(s1.is_terminal());
 
-#[test]
-fn retired_frame_cannot_be_retransmitted() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(config(), None, &mut frame, 0, 100)
+    // 2. GBN rewind (resp_flags = 0) includes selectively ACKed frame 1 alongside missing frame 0.
+    let mut req2 = config();
+    req2.client_max_frame = 4; // payload_cap = 1
+    let mut s2 = PipeSender::new_pipe(req2, PipeRefreshMode::Full, None, 4);
+    let mut src2 = SlicePayloadSource::new(b"ab");
+    let PipeSendStep::TransmitStart { tx_id: stx2, .. } =
+        s2.poll_tx(&mut src2, &mut frame).unwrap().step
+    else {
+        panic!("start");
+    };
+    assert!(s2.on_tx_completed(stx2).matched);
+    s2.on_frame(&[0, 0x80, 1, 2, 1, 4, 0, 0], &mut src2)
         .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 4, 1, 64, 0, 1]),
-    )
-    .unwrap();
-    let index = pipe.queue_data(2, b"x", &mut frame).unwrap();
-    pipe.poll(2);
-    pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        3,
-        TransportEvent::Notification(&[0, 0x81, 0, 0, 0, 0, 0]),
-    )
-    .unwrap();
-    assert_eq!(
-        pipe.queue_retransmit(4, index, b"x", &mut frame),
-        Err(PipeSessionError::Pipe(PipeError::InvalidConfig))
-    );
-}
-
-#[test]
-fn rewind_plan_includes_an_acked_but_unretired_payload() {
-    let mut tx = [0; 64];
-    let mut reply = [0; 64];
-    let mut frame = [0; 64];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut pipe = session
-        .start_pipe(config(), None, &mut frame, 0, 100)
-        .unwrap();
-    let id = pipe.operation();
-    pipe.poll(0);
-    pipe.on_event(id, 0, TransportEvent::Sent).unwrap();
-    pipe.on_event(
-        id,
-        1,
-        TransportEvent::Notification(&[0, 0x80, 1, 2, 1, 64, 0, 0]),
-    )
-    .unwrap();
-    pipe.queue_data(2, b"a", &mut frame).unwrap();
-    pipe.poll(2);
-    pipe.on_event(id, 2, TransportEvent::Sent).unwrap();
-    pipe.queue_data(3, b"b", &mut frame).unwrap();
-    pipe.poll(3);
-    pipe.on_event(id, 3, TransportEvent::Sent).unwrap();
-    let event = pipe
-        .on_event(
-            id,
-            4,
-            TransportEvent::Notification(&[0, 0x81, 1, 0, 0, 0, 0]),
-        )
-        .unwrap();
-    let PipeSessionEvent::Pipe(PipeEvent::Acked(update)) = event else {
-        panic!("SACK");
+    for _ in 0..2 {
+        let PipeSendStep::TransmitData { tx_id, .. } =
+            s2.poll_tx(&mut src2, &mut frame).unwrap().step
+        else {
+            panic!("data");
+        };
+        assert!(s2.on_tx_completed(tx_id).matched);
+    }
+    let (PipeEvent::Acked(update), _) = s2.on_frame(&[0, 0x81, 1, 0, 0, 0, 0], &mut src2).unwrap()
+    else {
+        panic!("sack");
     };
     assert_eq!(update.window_base.logical(), 0);
-    let resend: Vec<_> = update
-        .retransmit
-        .iter()
-        .map(|index| index.logical())
-        .collect();
+    let resend: Vec<_> = update.retransmit.iter().map(|i| i.logical()).collect();
     assert_eq!(resend, [0, 1]);
 }

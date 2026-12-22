@@ -1301,62 +1301,161 @@ fn compressed_multi_frame_pipe_round_trip_gbn_and_sr_and_failure_paths() {
 
 #[test]
 fn pipe_transfer_slot_reuse_and_retransmit_eligibility() {
-    let mut tx = PipeTransfer::new();
+    use od_proto::pipe_sender::{
+        AckTimerEffect, PipePayloadSource, PipeSendStep, PipeSender, PipeSourceError, PullChunk,
+    };
+
+    struct FixedTenBytes(u32);
+    impl PipePayloadSource for FixedTenBytes {
+        type Error = core::convert::Infallible;
+        fn replay_capacity_frames(&self) -> u8 {
+            32
+        }
+        fn pull_next(
+            &mut self,
+            _idx: FrameIndex,
+            _cap: usize,
+            out: &mut [u8],
+        ) -> Result<PullChunk, PipeSourceError<Self::Error>> {
+            if self.0 >= 40 {
+                return Ok(PullChunk::Eof);
+            }
+            out[..10].fill(0xAA);
+            self.0 += 1;
+            Ok(PullChunk::Chunk {
+                len: 10,
+                final_chunk: self.0 == 40,
+            })
+        }
+        fn read_retained(
+            &mut self,
+            _idx: FrameIndex,
+            out: &mut [u8],
+        ) -> Result<usize, PipeSourceError<Self::Error>> {
+            out[..10].fill(0xAA);
+            Ok(10)
+        }
+    }
+
+    let mut sender = PipeSender::new(32);
     let mut buf = [0u8; 64];
-    tx.start(
-        PipeStartConfig {
-            flags: 0,
-            req_window: 32,
-            req_ack_every: 1,
-            client_max_frame: 16,
-            total_size: 400,
-            partial: None,
-        },
-        &mut buf,
-    )
-    .unwrap();
-    // Negotiate window=32, max_frame=16 (payload_cap=13).
-    tx.handle_frame(&[0x00, 0x80, 0x01, 32, 1, 16, 0, 0x01])
+    let mut src = FixedTenBytes(0);
+    sender
+        .start::<core::convert::Infallible>(
+            PipeStartConfig {
+                flags: wire::PIPE_FLAG_COMPRESSED as u8,
+                req_window: 32,
+                req_ack_every: 1,
+                client_max_frame: 16,
+                total_size: 400,
+                partial: None,
+            },
+            &mut buf,
+        )
+        .unwrap();
+    sender
+        .on_frame(&[0x00, 0x80, 0x01, 32, 1, 16, 0, 0x01], &mut src)
         .unwrap();
 
     // Submit frame 0, then SACK retires 0..32 before frame 0's local write completes.
-    let (f0, _) = tx.next_data_frame(&[0xAA; 10], &mut buf).unwrap();
-    tx.mark_data_write_submitted(f0);
-    assert!(!tx.is_base_retry_eligible());
+    let PipeSendStep::TransmitData {
+        tx_id: tx0,
+        frame: f0,
+        ..
+    } = sender.poll_tx(&mut src, &mut buf).unwrap().step
+    else {
+        panic!("f0");
+    };
+    assert_eq!(f0.logical(), 0);
+    assert!(!sender.is_base_write_drained());
     for _ in 1..32 {
-        let (fi, _) = tx.next_data_frame(&[0xBB; 10], &mut buf).unwrap();
-        tx.mark_data_write_submitted(fi);
-        assert!(tx.mark_data_write_completed(fi));
+        let PipeSendStep::TransmitData { tx_id, .. } =
+            sender.poll_tx(&mut src, &mut buf).unwrap().step
+        else {
+            panic!("fi");
+        };
+        assert!(sender.on_tx_completed(tx_id).matched);
     }
     // Cumulative SACK up to frame 31 advances window_base to 32 while f0 is still pending!
-    tx.handle_frame(&[0x00, 0x81, 31, 0xFF, 0xFF, 0xFF, 0xFF])
+    sender
+        .on_frame(&[0x00, 0x81, 31, 0xFF, 0xFF, 0xFF, 0xFF], &mut src)
         .unwrap();
-    assert_eq!(tx.window_base().map(FrameIndex::logical), Some(32));
+    assert_eq!(
+        sender.transfer().window_base().map(FrameIndex::logical),
+        Some(32)
+    );
 
     // Frame 32 reuses slot 0 and is submitted.
-    let (f32, _) = tx.next_data_frame(&[0xCC; 10], &mut buf).unwrap();
+    let PipeSendStep::TransmitData {
+        tx_id: tx32_a,
+        frame: f32,
+        ..
+    } = sender.poll_tx(&mut src, &mut buf).unwrap().step
+    else {
+        panic!("f32");
+    };
     assert_eq!(f32.logical(), 32);
-    tx.mark_data_write_submitted(f32);
-    assert!(!tx.is_base_retry_eligible());
+    assert!(!sender.is_base_write_drained());
 
     // Delayed completion of retired f0 must NOT clear or arm slot 0 for f32.
-    assert!(!tx.mark_data_write_completed(f0));
-    assert!(!tx.is_base_retry_eligible());
-    assert_eq!(tx.data_writes_in_flight(), 1);
+    let r0 = sender.on_tx_completed(tx0);
+    assert!(r0.matched);
+    assert_eq!(r0.timer, AckTimerEffect::Unchanged);
+    assert!(!sender.is_base_write_drained());
+    assert_eq!(sender.data_writes_in_flight(), 1);
 
     // Completing f32 drains slot 0 and makes base retry-eligible.
-    assert!(tx.mark_data_write_completed(f32));
-    assert!(tx.is_base_retry_eligible());
-    assert_eq!(tx.data_writes_in_flight(), 0);
+    let r32 = sender.on_tx_completed(tx32_a);
+    assert!(r32.matched);
+    assert_eq!(r32.timer, AckTimerEffect::ArmPto);
+    assert!(sender.is_base_write_drained());
+    assert_eq!(sender.data_writes_in_flight(), 0);
 
-    // Retransmitting base while original local write is pending requires both completions.
-    tx.mark_data_write_submitted(f32);
-    tx.mark_data_write_submitted(f32);
-    assert!(!tx.is_base_retry_eligible());
-    assert!(!tx.mark_data_write_completed(f32));
-    assert!(!tx.is_base_retry_eligible());
-    assert!(tx.mark_data_write_completed(f32));
-    assert!(tx.is_base_retry_eligible());
+    // Retransmitting base while a retry write is already in flight requires BOTH completions!
+    assert_eq!(
+        sender
+            .on_ack_timeout::<core::convert::Infallible>(false)
+            .unwrap(),
+        AckTimerEffect::Cancel
+    );
+    let PipeSendStep::TransmitData {
+        tx_id: tx32_r1,
+        is_retry: true,
+        ..
+    } = sender.poll_tx(&mut src, &mut buf).unwrap().step
+    else {
+        panic!("retry 1");
+    };
+    // Queue a second retry via SACK hole at 32 (send 33, complete 33, SACK highest=33 mask=0 -> hole at 32)
+    // while tx32_r1 is STILL pending locally!
+    let PipeSendStep::TransmitData { tx_id: tx33, .. } =
+        sender.poll_tx(&mut src, &mut buf).unwrap().step
+    else {
+        panic!("f33");
+    };
+    assert!(sender.on_tx_completed(tx33).matched);
+    sender
+        .on_frame(&[0x00, 0x81, 33, 0, 0, 0, 0], &mut src)
+        .unwrap();
+    let PipeSendStep::TransmitData {
+        tx_id: tx32_r2,
+        frame: rf32,
+        is_retry: true,
+        ..
+    } = sender.poll_tx(&mut src, &mut buf).unwrap().step
+    else {
+        panic!("retry 2");
+    };
+    assert_eq!(rf32.logical(), 32);
+    assert!(!sender.is_base_write_drained());
+    let first_done = sender.on_tx_completed(tx32_r1);
+    assert!(first_done.matched);
+    assert_eq!(first_done.timer, AckTimerEffect::Unchanged);
+    assert!(!sender.is_base_write_drained());
+    let second_done = sender.on_tx_completed(tx32_r2);
+    assert!(second_done.matched);
+    assert_eq!(second_done.timer, AckTimerEffect::ArmPto);
+    assert!(sender.is_base_write_drained());
 }
 
 #[test]

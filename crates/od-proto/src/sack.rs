@@ -41,8 +41,7 @@ impl FrameIndex {
         self.0 as u8
     }
 
-    #[cfg(kani)]
-    pub(crate) const fn from_logical_for_kani(val: u32) -> Self {
+    pub(crate) const fn from_logical(val: u32) -> Self {
         Self(val)
     }
 }
@@ -336,19 +335,26 @@ impl SackWindow {
         self.retry_budget - self.retries_scheduled
     }
 
+    pub(crate) const fn peek_next(&self) -> Result<Option<FrameIndex>, SackError> {
+        if self.next_to_send - self.window_base >= self.window_limit as u32 {
+            return Ok(None);
+        }
+        if self.next_to_send == u32::MAX {
+            return Err(SackError::IndexExhausted);
+        }
+        Ok(Some(FrameIndex(self.next_to_send)))
+    }
+
     /// Reserve the next never-sent frame if negotiated window credit is available.
     ///
     /// The sequence number is `FrameIndex::sequence()`. Reserve before writing to
     /// an async or synchronous transport so an immediately received ACK is valid.
     /// If the transport write fails, abort this transfer instead of rolling back.
     pub fn reserve_next(&mut self) -> Result<Option<FrameIndex>, SackError> {
-        if self.next_to_send - self.window_base >= u32::from(self.window_limit) {
+        let Some(reserved) = self.peek_next()? else {
             return Ok(None);
-        }
-        let Some(after_reserved) = self.next_to_send.checked_add(1) else {
-            return Err(SackError::IndexExhausted);
         };
-        let reserved = FrameIndex(self.next_to_send);
+        let after_reserved = reserved.0 + 1;
         self.clear_acked(reserved);
         self.set_retry_state(reserved, RETRY_STATE_NEVER_SENT);
         self.next_to_send = after_reserved;
