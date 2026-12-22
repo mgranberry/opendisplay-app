@@ -1401,6 +1401,91 @@ impl<'a> WireStage<'a> {
 
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
+struct BleControlAdapter<'a, S, P> {
+    config: &'a ApplicationConfiguration<'a>,
+    sink: &'a mut S,
+    persistence: &'a mut P,
+}
+
+impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
+    for BleControlAdapter<'_, S, P>
+{
+    fn ident(&self) -> od_device::control::DeviceIdentConfig {
+        od_device::control::DeviceIdentConfig {
+            display: self.config.display,
+            target: self.config.target,
+            panel_ic_type: self.config.panel_ic_type,
+            board: self.config.board,
+        }
+    }
+    fn current_config(&self) -> &[u8] {
+        self.persistence.current_config()
+    }
+    async fn commit_config(
+        &mut self,
+        blob: &[u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
+        if !self.sink.validate_config_commit(blob) {
+            return Err(od_device::control::ControlCommitError::Failed);
+        }
+        self.persistence
+            .commit_config(blob)
+            .await
+            .map_err(|e| match e {
+                ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
+                ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
+            })
+    }
+    fn allow_write(&self) -> bool {
+        self.persistence.allow_write()
+    }
+    fn clear_reboot_flag(&mut self) {
+        self.persistence.clear_reboot_flag();
+    }
+    fn msd_payload(&self) -> Option<[u8; 14]> {
+        Some(build_msd_payload_from(self.persistence.msd_telemetry()))
+    }
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        self.persistence.fill_auth_random(dest)
+    }
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        self.persistence.aes_engine()
+    }
+    fn sec2_uid(&self) -> [u8; 8] {
+        self.persistence.sec2_uid()
+    }
+    fn sec2_dflags(&self) -> u8 {
+        self.persistence.sec2_dflags()
+    }
+    fn sec2_claim_mode(&self) -> bool {
+        self.persistence.sec2_claim_mode()
+    }
+    fn sec2_claim_window_s(&self) -> u16 {
+        self.persistence.sec2_claim_window_s()
+    }
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        self.persistence.sec2_claim_generation()
+    }
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        self.persistence.try_reserve_sec2_claim(generation)
+    }
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        self.persistence.release_sec2_claim_reservation(token);
+    }
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        self.persistence.consume_sec2_claim_reservation(token);
+    }
+    fn consume_sec2_claim_mode(&mut self) {
+        self.persistence.consume_sec2_claim_mode();
+    }
+    fn power_off(&mut self) -> bool {
+        self.persistence.power_off()
+    }
+    fn reboot(&mut self) -> ! {
+        self.persistence.reboot()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
@@ -1610,78 +1695,6 @@ where
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         #[cfg(feature = "sec2-ecdh")]
                         if od_device::security::is_sec2_frame(bytes) {
-                            struct BleSec2Control<'a, P>(&'a mut P);
-                            impl<P: ConfigPersistence> od_device::control::DeviceControl for BleSec2Control<'_, P> {
-                                fn ident(&self) -> od_device::control::DeviceIdentConfig {
-                                    od_device::control::DeviceIdentConfig {
-                                        display: DisplayConfiguration {
-                                            width: 0,
-                                            height: 0,
-                                            color_scheme: 0,
-                                            supports_partial: false,
-                                        },
-                                        target: od_proto::identity::FirmwareTarget::Nrf52840,
-                                        panel_ic_type: 0,
-                                        board: None,
-                                    }
-                                }
-                                fn current_config(&self) -> &[u8] {
-                                    self.0.current_config()
-                                }
-                                async fn commit_config(
-                                    &mut self,
-                                    blob: &[u8],
-                                ) -> Result<(), od_device::control::ControlCommitError>
-                                {
-                                    self.0.commit_config(blob).await.map_err(|e| match e {
-                                        ConfigCommitError::Busy => {
-                                            od_device::control::ControlCommitError::Busy
-                                        }
-                                        ConfigCommitError::Failed => {
-                                            od_device::control::ControlCommitError::Failed
-                                        }
-                                    })
-                                }
-                                fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-                                    self.0.fill_auth_random(dest)
-                                }
-                                fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-                                    self.0.aes_engine()
-                                }
-                                fn sec2_uid(&self) -> [u8; 8] {
-                                    self.0.sec2_uid()
-                                }
-                                fn sec2_dflags(&self) -> u8 {
-                                    self.0.sec2_dflags()
-                                }
-                                fn sec2_claim_mode(&self) -> bool {
-                                    self.0.sec2_claim_mode()
-                                }
-                                fn sec2_claim_window_s(&self) -> u16 {
-                                    self.0.sec2_claim_window_s()
-                                }
-                                fn sec2_claim_generation(&self) -> Option<u32> {
-                                    self.0.sec2_claim_generation()
-                                }
-                                fn try_reserve_sec2_claim(
-                                    &mut self,
-                                    generation: u32,
-                                ) -> Option<u32> {
-                                    self.0.try_reserve_sec2_claim(generation)
-                                }
-                                fn release_sec2_claim_reservation(&mut self, token: u32) {
-                                    self.0.release_sec2_claim_reservation(token);
-                                }
-                                fn consume_sec2_claim_reservation(&mut self, token: u32) {
-                                    self.0.consume_sec2_claim_reservation(token);
-                                }
-                                fn consume_sec2_claim_mode(&mut self) {
-                                    self.0.consume_sec2_claim_mode();
-                                }
-                                fn reboot(&mut self) -> ! {
-                                    self.0.reboot()
-                                }
-                            }
                             let live_frag_max =
                                 usize::from(connection.raw().att_mtu().saturating_sub(3))
                                     .min(CHARACTERISTIC_CAPACITY);
@@ -1689,7 +1702,11 @@ where
                                 || ota_rx.is_active()
                                 || config_writer.is_active();
                             let sec2_res = {
-                                let mut sec2_ctrl = BleSec2Control(persistence);
+                                let mut sec2_ctrl = BleControlAdapter {
+                                    config: &config,
+                                    sink,
+                                    persistence,
+                                };
                                 od_device::security::dispatch_sec2_transport_frame(
                                     &mut sec2,
                                     bytes,
@@ -2042,94 +2059,6 @@ where
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                             continue;
-                        }
-                        struct BleControlAdapter<'a, S, P> {
-                            config: &'a ApplicationConfiguration<'a>,
-                            sink: &'a mut S,
-                            persistence: &'a mut P,
-                        }
-                        impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
-                            for BleControlAdapter<'_, S, P>
-                        {
-                            fn ident(&self) -> od_device::control::DeviceIdentConfig {
-                                od_device::control::DeviceIdentConfig {
-                                    display: self.config.display,
-                                    target: self.config.target,
-                                    panel_ic_type: self.config.panel_ic_type,
-                                    board: self.config.board,
-                                }
-                            }
-                            fn current_config(&self) -> &[u8] {
-                                self.persistence.current_config()
-                            }
-                            async fn commit_config(
-                                &mut self,
-                                blob: &[u8],
-                            ) -> Result<(), od_device::control::ControlCommitError>
-                            {
-                                if !self.sink.validate_config_commit(blob) {
-                                    return Err(od_device::control::ControlCommitError::Failed);
-                                }
-                                self.persistence
-                                    .commit_config(blob)
-                                    .await
-                                    .map_err(|e| match e {
-                                        ConfigCommitError::Busy => {
-                                            od_device::control::ControlCommitError::Busy
-                                        }
-                                        ConfigCommitError::Failed => {
-                                            od_device::control::ControlCommitError::Failed
-                                        }
-                                    })
-                            }
-                            fn allow_write(&self) -> bool {
-                                self.persistence.allow_write()
-                            }
-                            fn clear_reboot_flag(&mut self) {
-                                self.persistence.clear_reboot_flag();
-                            }
-                            fn msd_payload(&self) -> Option<[u8; 14]> {
-                                Some(build_msd_payload_from(self.persistence.msd_telemetry()))
-                            }
-                            fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-                                self.persistence.fill_auth_random(dest)
-                            }
-                            fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-                                self.persistence.aes_engine()
-                            }
-                            fn sec2_uid(&self) -> [u8; 8] {
-                                self.persistence.sec2_uid()
-                            }
-                            fn sec2_dflags(&self) -> u8 {
-                                self.persistence.sec2_dflags()
-                            }
-                            fn sec2_claim_mode(&self) -> bool {
-                                self.persistence.sec2_claim_mode()
-                            }
-                            fn sec2_claim_window_s(&self) -> u16 {
-                                self.persistence.sec2_claim_window_s()
-                            }
-                            fn sec2_claim_generation(&self) -> Option<u32> {
-                                self.persistence.sec2_claim_generation()
-                            }
-                            fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-                                self.persistence.try_reserve_sec2_claim(generation)
-                            }
-                            fn release_sec2_claim_reservation(&mut self, token: u32) {
-                                self.persistence.release_sec2_claim_reservation(token);
-                            }
-                            fn consume_sec2_claim_reservation(&mut self, token: u32) {
-                                self.persistence.consume_sec2_claim_reservation(token);
-                            }
-                            fn consume_sec2_claim_mode(&mut self) {
-                                self.persistence.consume_sec2_claim_mode();
-                            }
-                            fn power_off(&mut self) -> bool {
-                                self.persistence.power_off()
-                            }
-                            fn reboot(&mut self) -> ! {
-                                self.persistence.reboot()
-                            }
                         }
                         let mut adapter = BleControlAdapter {
                             config: &config,
