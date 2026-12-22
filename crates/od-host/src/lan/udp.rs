@@ -9,7 +9,7 @@
 //! - Device firmware enforces `THREAD_UDP_PIPE_LIMITS` (`window=6, ack_every=3, max_frame=244`)
 //!   during `CMD_PIPE_WRITE_START` negotiation.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use od_proto::generated::wire_constants as wire;
+use od_proto::identity::ManufacturerData;
 
 use crate::coordinator::types::{
     ConnectFailureKind, ConnectionGeneration, ConnectionHandle, CoordinatorEffect,
@@ -433,6 +434,118 @@ impl AsyncTransport for UdpTransport {
             Poll::Pending
         })
         .await
+    }
+}
+
+/// Rodie private opcode low byte (`0x00A5`) for unicast UDP button/telemetry push.
+pub const CMD_TELEMETRY_PUSH: u8 = 0xA5;
+pub const TELEMETRY_PUSH_VERSION: u8 = 1;
+pub const TELEMETRY_PUSH_FRAME_LEN: usize = 26;
+pub const TELEMETRY_PUSH_ACK_LEN: usize = 4;
+pub const TELEMETRY_SUBSCRIBE_LEN: usize = 3;
+
+/// Decoded unicast UDP button/telemetry event received from a Thread SED (`0x00A5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedTelemetryEvent {
+    pub peer: SocketAddr,
+    pub seq: u16,
+    pub reason: u8,
+    pub mac: [u8; 6],
+    pub msd_raw: [u8; 14],
+    pub msd: Option<ManufacturerData>,
+    /// `true` when this `(mac, seq)` was already seen (retransmission after lost ACK);
+    /// the receiver still re-ACKs so the device stops retrying.
+    pub duplicate: bool,
+}
+
+/// Host-side UDPv4/UDPv6 receiver for reliable unicast button & telemetry pushes
+/// (`0x00A5`, `OD-137`). Automatically sends `[0x00, 0xA5, seq_lo, seq_hi]` ACKs
+/// and deduplicates retransmissions per device MAC.
+pub struct UdpTelemetryReceiver {
+    socket: UdpSocket,
+    last_seq_by_mac: HashMap<[u8; 6], u16>,
+}
+
+impl UdpTelemetryReceiver {
+    pub fn bind(addr: SocketAddr) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(addr)?;
+        Ok(Self {
+            socket,
+            last_seq_by_mac: HashMap::new(),
+        })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Sends a 3-byte subscribe (`true`) or unsubscribe (`false`) control datagram
+    /// to a Thread device's UDP endpoint (`[0x00, 0xA5, 1|0]`).
+    pub fn send_subscribe(&self, device_addr: SocketAddr, subscribe: bool) -> std::io::Result<()> {
+        let action = u8::from(subscribe);
+        let frame = [0x00, CMD_TELEMETRY_PUSH, action];
+        self.socket.send_to(&frame, device_addr)?;
+        Ok(())
+    }
+
+    /// Waits up to `timeout` for the next valid `0x00A5` telemetry push datagram,
+    /// immediately sends the 4-byte ACK back to the device, and returns the decoded event.
+    ///
+    /// Returns `Ok(None)` on read timeout; skips malformed or control-echo datagrams.
+    pub fn recv_event(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<Option<ReceivedTelemetryEvent>> {
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 128];
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            self.socket.set_read_timeout(Some(remaining))?;
+            let (n, peer) = match self.socket.recv_from(&mut buf) {
+                Ok(pair) => pair,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if n != TELEMETRY_PUSH_FRAME_LEN
+                || buf[0] != 0x00
+                || buf[1] != CMD_TELEMETRY_PUSH
+                || buf[2] != TELEMETRY_PUSH_VERSION
+            {
+                continue;
+            }
+            let seq = u16::from_le_bytes([buf[3], buf[4]]);
+            let reason = buf[5];
+            let mut mac = [0u8; 6];
+            let mut msd_raw = [0u8; 14];
+            mac.copy_from_slice(&buf[6..12]);
+            msd_raw.copy_from_slice(&buf[12..26]);
+
+            // Always ACK valid push datagrams (including duplicates from lost ACKs).
+            let ack = [0x00, CMD_TELEMETRY_PUSH, buf[3], buf[4]];
+            let _ = self.socket.send_to(&ack, peer);
+
+            let duplicate = self.last_seq_by_mac.insert(mac, seq) == Some(seq);
+            let msd = ManufacturerData::decode(od_proto::identity::MANUFACTURER_ID, &msd_raw).ok();
+            return Ok(Some(ReceivedTelemetryEvent {
+                peer,
+                seq,
+                reason,
+                mac,
+                msd_raw,
+                msd,
+                duplicate,
+            }));
+        }
     }
 }
 

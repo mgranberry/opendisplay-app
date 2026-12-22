@@ -37,6 +37,30 @@ static THREAD_MSD_CHANGED: embassy_sync::signal::Signal<
     (),
 > = embassy_sync::signal::Signal::new();
 
+#[cfg(feature = "thread")]
+static THREAD_TELEMETRY_EVENT: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    bool,
+> = embassy_sync::signal::Signal::new();
+
+#[cfg(feature = "thread")]
+static USB_THREAD_DATASET: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::RefCell<(
+        [u8; od_device_net::thread_config::MAX_THREAD_DATASET_LEN],
+        usize,
+    )>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new((
+    [0u8; od_device_net::thread_config::MAX_THREAD_DATASET_LEN],
+    0,
+)));
+
+#[cfg(feature = "thread")]
+static USB_THREAD_DATASET_SIG: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
 /// Notify all active discovery transports (BLE advertising + Thread SRP TXT)
 /// that MSD telemetry (battery, temperature, button state) changed.
 pub fn notify_msd_changed() {
@@ -46,9 +70,125 @@ pub fn notify_msd_changed() {
     THREAD_MSD_CHANGED.signal(());
 }
 
+/// Notify Thread unicast UDP telemetry push (`0x00A5`) of a button edge (`true`)
+/// or battery/temperature sample (`false`).
+pub fn notify_telemetry_event(button_edge: bool) {
+    #[cfg(feature = "thread")]
+    THREAD_TELEMETRY_EVENT.signal(button_edge);
+    #[cfg(not(feature = "thread"))]
+    let _ = button_edge;
+}
+
 #[cfg(feature = "thread")]
 pub async fn wait_msd_changed() {
     THREAD_MSD_CHANGED.wait().await;
+}
+
+#[cfg(feature = "thread")]
+pub async fn wait_telemetry_event() -> bool {
+    THREAD_TELEMETRY_EVENT.wait().await
+}
+
+/// Queue a USB-serial bring-up Thread Active Operational Dataset for persistence.
+#[cfg(feature = "thread")]
+pub fn request_usb_thread_dataset(dataset: &[u8]) -> bool {
+    if dataset.is_empty() || dataset.len() > od_device_net::thread_config::MAX_THREAD_DATASET_LEN {
+        return false;
+    }
+    USB_THREAD_DATASET.lock(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0[..dataset.len()].copy_from_slice(dataset);
+        guard.1 = dataset.len();
+    });
+    USB_THREAD_DATASET_SIG.signal(());
+    true
+}
+
+#[cfg(feature = "thread")]
+async fn wait_usb_thread_dataset_commit(
+    persistence_mutex: &embassy_sync::mutex::Mutex<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        NrfConfigPersistence<'_>,
+    >,
+    active_blob: &[u8],
+) -> ! {
+    use od_device_net::thread_config::{
+        upsert_thread_dataset_in_flex_config, ThreadDatasetTlv, ThreadTransportFlags,
+    };
+    struct UsbProvisionBuffers {
+        dataset: [u8; od_device_net::thread_config::MAX_THREAD_DATASET_LEN],
+        packets_scratch: [u8; MAX_PERSISTED_CONFIG_LEN],
+        new_blob: [u8; MAX_PERSISTED_CONFIG_LEN],
+    }
+    static PROVISION_BUFS: StaticCell<UsbProvisionBuffers> = StaticCell::new();
+    let bufs = {
+        let slot = PROVISION_BUFS.uninit();
+        // SAFETY: `UsbProvisionBuffers` contains only `[u8; N]` arrays, valid
+        // for all-zero bit patterns; zeroing in place keeps 8.25 KiB off stacks.
+        unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        }
+    };
+    loop {
+        USB_THREAD_DATASET_SIG.wait().await;
+        let len = USB_THREAD_DATASET.lock(|cell| {
+            let mut guard = cell.borrow_mut();
+            let n = guard.1;
+            if n > 0 {
+                bufs.dataset[..n].copy_from_slice(&guard.0[..n]);
+                guard.1 = 0;
+            }
+            n
+        });
+        if len == 0 {
+            continue;
+        }
+        let tlv = ThreadDatasetTlv {
+            flags: ThreadTransportFlags(
+                ThreadTransportFlags::ENABLE_THREAD
+                    | ThreadTransportFlags::ENABLE_BLE_WHILE_JOINED
+                    | ThreadTransportFlags::ENABLE_UDP_TELEMETRY,
+            ),
+            idle_poll_ms: 3_000,
+            active_poll_ms: 15,
+            dataset: &bufs.dataset[..len],
+        };
+        let new_len = match upsert_thread_dataset_in_flex_config(
+            active_blob,
+            &tlv,
+            &mut bufs.packets_scratch,
+            &mut bufs.new_blob,
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                crate::usb_println!("thread: usb dataset encode failed: {:?}", err);
+                continue;
+            }
+        };
+        let commit_res = {
+            let mut p = persistence_mutex.lock().await;
+            if !p.allow_write() {
+                Err(ConfigCommitError::Failed)
+            } else {
+                p.commit_config(&bufs.new_blob[..new_len]).await
+            }
+        };
+        match commit_res {
+            Ok(()) => {
+                crate::usb_println!(
+                    "thread: usb dataset provisioned ({}B -> {}B config), rebooting",
+                    len,
+                    new_len
+                );
+                embassy_time::Timer::after_millis(150).await;
+                od_nrf::power::reboot();
+            }
+            Err(err) => {
+                crate::usb_println!("thread: usb dataset commit failed: {:?}", err);
+            }
+        }
+    }
 }
 
 /// Returns the 14-byte Manufacturer Specific Data (MSD) telemetry payload for
@@ -962,8 +1102,9 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 tcfg.flags.udp_telemetry(),
                 tcfg.flags.ble_while_joined()
             );
-            embassy_futures::join::join(
+            embassy_futures::join::join3(
                 ble_fut,
+                wait_usb_thread_dataset_commit(&persistence_mutex, active_blob),
                 crate::thread::run_thread_server(
                     radio,
                     seed,
@@ -985,7 +1126,11 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             crate::usb_println!("radio: concurrent runner exited, rebooting");
             od_nrf::power::reboot();
         } else {
-            ble_fut.await;
+            embassy_futures::join::join(
+                ble_fut,
+                wait_usb_thread_dataset_commit(&persistence_mutex, active_blob),
+            )
+            .await;
             crate::usb_println!("ble: runner exited unexpectedly, rebooting");
             od_nrf::power::reboot();
         }
@@ -1139,7 +1284,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             embassy_time::Timer::after_secs(10).await;
         }
     };
-    let _ = embassy_futures::join::join(
+    let _ = embassy_futures::join::join3(
         crate::thread::run_thread_server(
             thread_radio.0,
             thread_radio.1,
@@ -1157,6 +1302,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             &mut ota_sink,
         ),
         confirm_trial_fut,
+        wait_usb_thread_dataset_commit(&persistence_mutex, active_blob),
     )
     .await;
 }

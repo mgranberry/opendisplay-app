@@ -20,4 +20,8 @@ pub use framing::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use tcp::{LoopbackLanServer, SystemAsyncClock, TcpTransport};
 #[cfg(not(target_arch = "wasm32"))]
-pub use udp::{UdpTransport, UDP_THREAD_MAX_PAYLOAD, UDP_THREAD_PACE_DELAY};
+pub use udp::{
+    ReceivedTelemetryEvent, UdpTelemetryReceiver, UdpTransport, CMD_TELEMETRY_PUSH,
+    TELEMETRY_PUSH_ACK_LEN, TELEMETRY_PUSH_FRAME_LEN, TELEMETRY_PUSH_VERSION,
+    TELEMETRY_SUBSCRIBE_LEN, UDP_THREAD_MAX_PAYLOAD, UDP_THREAD_PACE_DELAY,
+};

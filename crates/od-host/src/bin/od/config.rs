@@ -15,7 +15,9 @@ use od_host::coordinator::types::{
     TerminalOutcome,
 };
 use od_host::coordinator::{Coordinator, CoordinatorEvent, WakePlan};
-use od_host::lan::{SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
+use od_host::lan::{
+    SystemAsyncClock, TcpTransport, UdpTransport, LAN_MAX_PAYLOAD, UDP_THREAD_MAX_PAYLOAD,
+};
 use od_host::report::TransportBackend;
 use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport};
 use od_host::update::{AsyncClock, AsyncTransport};
@@ -40,7 +42,7 @@ pub(super) fn usage() -> &'static str {
     "  od config read  --device <ID> [--json] [--out <FILE>]\n  \
      od config set   --device <ID> [--yes] [--backup <FILE>] <packet[N].field=value>...\n  \
      od config write --device <ID> [--yes] [--backup <FILE>] <FILE.bin|FILE.json>\n  \
-     (config options: [--transport ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>])"
+     (config options: [--transport ble|tcp|udp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>])"
 }
 
 struct ConfigArgs {
@@ -503,8 +505,35 @@ fn run_job(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, String)> 
     match args.transport {
         TransportBackend::Ble => run_job_ble(args, spec),
         TransportBackend::Tcp => run_job_tcp(args, spec),
-        TransportBackend::Scripted => Err(usage_err("config needs --transport ble or tcp")),
+        TransportBackend::Udp => run_job_udp(args, spec),
+        TransportBackend::Scripted => Err(usage_err("config needs --transport ble, tcp, or udp")),
     }
+}
+
+fn run_job_udp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, String)> {
+    let (host, port) = parse_tcp_endpoint(&args.device).map_err(usage_err)?;
+    let ep = format!("{host}:{port}");
+    let max_payload = args
+        .mtu
+        .unwrap_or(UDP_THREAD_MAX_PAYLOAD)
+        .min(LAN_MAX_PAYLOAD);
+    let effective_payload = super::effective_cli_payload(
+        max_payload,
+        super::cli_protection_overhead(args.encryption_key.as_ref()),
+    )
+    .map_err(usage_err)?;
+    let mut coord = new_coordinator(args.timeout_ms);
+    let dev = ingest(
+        &mut coord,
+        RouteKind::Lan { host, port },
+        effective_payload,
+        args.encryption_key.is_some(),
+        &ep,
+    )?;
+    let mut clock = SystemAsyncClock::new();
+    let raw_transport = UdpTransport::new(ep, clock.clone());
+    let mut transport = Sec2AsyncTransport::new(raw_transport, args.encryption_key, max_payload);
+    block_on_single(drive_job(&mut coord, dev, &mut transport, &mut clock, spec)).map_err(runtime)
 }
 
 fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, String)> {

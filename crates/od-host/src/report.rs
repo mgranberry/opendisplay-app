@@ -33,6 +33,7 @@ pub enum TransportBackend {
     Scripted,
     Ble,
     Tcp,
+    Udp,
 }
 
 impl TransportBackend {
@@ -41,6 +42,7 @@ impl TransportBackend {
             Self::Scripted => "scripted",
             Self::Ble => "ble",
             Self::Tcp => "tcp",
+            Self::Udp => "udp",
         }
     }
 }

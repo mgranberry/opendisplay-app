@@ -15,6 +15,7 @@ pub mod discovery_state;
 pub mod framing;
 pub mod mdns;
 pub mod session;
+pub mod telemetry_push;
 pub mod thread_config;
 pub mod wifi_config;
 pub mod wifi_power;

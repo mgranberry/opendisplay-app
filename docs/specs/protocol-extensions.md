@@ -4,7 +4,7 @@ Single source of truth for **rodie-originated wire extensions** and **versioned 
 
 Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies are tracked separately in `OpenDisplay Protocol Issues.md` (Obsidian vault). This document tracks only **intentional extensions created in this repository**.
 
-> **Opcode space allocation**: Upstream `opendisplay_protocol.h` (v2.9) occupies `0x000F`, `0x0040..=0x0057`, and `0x0070..=0x0085`, and does not define a formal private/vendor opcode block (`0x00FE`/`0x00FF` are response/status prefixes). Rodie allocates custom opcodes in **`0x00A0..=0x00AF`** (currently `0x00A0..=0x00A4`), well clear of upstream's `0x008F` ceiling and response sentinels.
+> **Opcode space allocation**: Upstream `opendisplay_protocol.h` (v2.9) occupies `0x000F`, `0x0040..=0x0057`, and `0x0070..=0x0085`, and does not define a formal private/vendor opcode block (`0x00FE`/`0x00FF` are response/status prefixes). Rodie allocates custom opcodes in **`0x00A0..=0x00AF`** (currently `0x00A0..=0x00A5`), well clear of upstream's `0x008F` ceiling and response sentinels.
 
 ---
 
@@ -14,7 +14,8 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Unified Compressed OTA | `0x00A0..=0x00A3` | BLE `0x2446`, LAN TCP, Thread TCP/UDP | Always compiled in `od-ota`; board provides `OtaSink` | [od-ota/src/wire.rs](../../crates/od-ota/src/wire.rs) | Rodie extension (reserved outside `0x0001..=0x008F`) |
 | BLE Sleep-Trace Diagnostics | `0x00A4` (`CMD_SLEEP_TRACE`) | BLE `0x2446` (encrypted + bonded only) | `od-device-ble` feature `sleep-trace` (implies `bonding`) | [od-device-ble/src/lib.rs](../../crates/od-device-ble/src/lib.rs#L58) | Diagnostic-only, opt-in |
-| Thread UDPv6 Unframed Transport | `_opendisplay._udp` port `2446` | Thread IPv6 (6LoWPAN) | `devices/nrf52` `thread` feature; host `UdpTransport` | [od-device-net/src/udp.rs](../../crates/od-device-net/src/udp.rs), [od-host/src/lan/udp.rs](../../crates/od-host/src/lan/udp.rs) | Rodie extension (supplements SECTION 9 TCP) |
+| Thread UDPv6 Unframed Transport | `_opendisplay._udp` port `2446` | Thread IPv6 (6LoWPAN) | `devices/nrf52` `thread` feature; host `UdpTransport` | [od-device-net/src/session.rs](../../crates/od-device-net/src/session.rs), [od-host/src/lan/udp.rs](../../crates/od-host/src/lan/udp.rs) | Rodie extension (supplements SECTION 9 TCP) |
+| Thread Unicast UDP Telemetry Push | `0x00A5` (`CMD_TELEMETRY_PUSH`) | Thread UDPv6 port `2446` | `ENABLE_UDP_TELEMETRY` flag in FlexTLV `0xF0` | [od-device-net/src/telemetry_push.rs](../../crates/od-device-net/src/telemetry_push.rs), [od-host/src/lan/udp.rs](../../crates/od-host/src/lan/udp.rs) | Rodie extension (reliable button/telemetry push) |
 | IP Pipe Frame Ceiling | `PIPE_MAX_FRAME_IP = 600` (`0x0080`/`0x0081`) | LAN TCP, Thread TCP/UDP | Negotiated via `CMD_PIPE_WRITE_START` `client_max_frame` | [od-proto/src/pipe.rs](../../crates/od-proto/src/pipe.rs#L13) | Backward-compatible negotiation (`<= 244 B` on BLE) |
 | Drive-Mode (`0x0085`) Pipelined & Partial Semantics | `0x0085` + `DRIVE_WRITE_FLAG_PIPELINED`/`RECT`/`ETAG` | BLE, LAN TCP, Thread | Advertised via FlexTLV drive modes; Direct fallback on `OD_ERR_DRIVE_UNSUPPORTED` | [od-proto/src/image_upload.rs](../../crates/od-proto/src/image_upload.rs), [od-device/src/lib.rs](../../crates/od-device/src/lib.rs#L931-L1035) | Extends upstream FW 3.x `0x0085` |
 | Full-Frame Partial Policy | `PartialUpdateSupport::FullFrame (2)` on `0x0076`/`0x0080`/`0x0085` | BLE, LAN TCP, Thread | Declared in `DisplayConfig.partial_update_support` | [od-proto/src/upload_policy.rs](../../crates/od-proto/src/upload_policy.rs), [od-device/src/lib.rs](../../crates/od-device/src/lib.rs#L153-L162) | Clarifies upstream `FullFrame` enum value |
@@ -66,6 +67,10 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
   - **UDP (`_opendisplay._udp`, port `2446`)**: **Raw unprefixed** OpenDisplay frames (one protocol frame per UDP datagram; no `u16` length prefix).
   - **Payload Cap**: Host caps Thread UDP datagrams to `UDP_THREAD_MAX_PAYLOAD = 244 B` (`wire::PIPE_MAX_FRAME`) with `10 ms` inter-datagram pacing (`UDP_THREAD_PACE_DELAY`) to avoid 6LoWPAN multi-fragment reassembly loss; `PipeReceiver` supports up to `PIPE_MAX_FRAME_IP = 600 B` when negotiated.
   - **Session Arbitration**: Single active UDP peer at a time; competing TCP accepts are rejected while `UdpSession::is_busy()`, and idle UDP sessions expire after `UDP_PEER_TIMEOUT_MS`.
+- **Unicast Button & Telemetry Push (`0x00A5`)**:
+  - **Subscribe / Unsubscribe** (`Host <-> Device`, 3 bytes): `[0x00, 0xA5, action]` (`1 = subscribe`, `0 = unsubscribe`; device echoes 3-byte ACK).
+  - **Event Push** (`Device -> Subscriber`, 26 bytes): `[0x00, 0xA5, version=1, seq: u16 LE, reason: u8, mac: 6 B, msd: 14 B]` where `reason` bits are `0x01=BUTTON_EDGE`, `0x02=BATTERY_THRESHOLD`, `0x04=TEMP_THRESHOLD`, `0x08=PERIODIC`, and `msd` is the canonical 14-byte MSD telemetry payload.
+  - **Event ACK** (`Subscriber -> Device`, 4 bytes): `[0x00, 0xA5, seq: u16 LE]`. Device retries with exponential backoff up to `max_attempts = 3` and clears its timer on matching ACK or exhaustion to preserve SED deep sleep.
 - **DNS-SD / Thread SRP TXT Keys**:
   - Canonical hostname `od-<last6hex>.local`, instance `OD-<LAST6HEX>`, port `2446`.
   - TXT keys: `mac`, `tls`, `fw`, `pv`, `cm`, `msd` (14-byte hex MSD payload), `id`, `w`, `h`, `cs`, `pipe`, `batt`.

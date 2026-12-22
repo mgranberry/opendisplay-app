@@ -160,6 +160,8 @@ pub async fn run_usb_serial(
                         st.tx_done,
                     );
                 }
+                #[cfg(feature = "thread")]
+                feed_usb_thread_line(&buf[..n]);
             }
         }
     };
@@ -256,8 +258,76 @@ fn dump_diag() {
         let wd = nrf_802154::tx_watchdog_stats();
         crate::usb_println!(
             "diag: wdog={} ble_overlap={} cancel_busy={} rx_refused={}",
-            wd.aborted, wd.ble_overlap, wd.cancel_busy, wd.rx_refused,
+            wd.aborted,
+            wd.ble_overlap,
+            wd.cancel_busy,
+            wd.rx_refused,
         );
     }
     let _ = NVIC::is_enabled(interrupt::EGU0_SWI0);
+}
+
+/// Line-buffered USB-serial bring-up parser for `THREAD <HEX_DATASET>\n` (`OD-137`).
+/// Keeps the 544-byte line accumulator in static BSS rather than on the USB task stack.
+#[cfg(feature = "thread")]
+fn feed_usb_thread_line(chunk: &[u8]) {
+    const MAX_LINE: usize = 544;
+    struct LineAcc {
+        buf: [u8; MAX_LINE],
+        len: usize,
+        overflow: bool,
+    }
+    static LINE_ACC: embassy_sync::blocking_mutex::Mutex<
+        CriticalSectionRawMutex,
+        core::cell::RefCell<LineAcc>,
+    > = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(LineAcc {
+        buf: [0; MAX_LINE],
+        len: 0,
+        overflow: false,
+    }));
+
+    for &b in chunk {
+        if b == b'\r' || b == b'\n' {
+            let mut decoded = [0u8; od_device_net::thread_config::MAX_THREAD_DATASET_LEN];
+            let parsed_len = LINE_ACC.lock(|cell| {
+                let mut acc = cell.borrow_mut();
+                let res = if !acc.overflow && acc.len > 7 && &acc.buf[..7] == b"THREAD " {
+                    match od_device_net::thread_config::parse_thread_dataset_hex(
+                        &acc.buf[7..acc.len],
+                        &mut decoded,
+                    ) {
+                        Ok(n) => Some(Ok(n)),
+                        Err(e) => Some(Err(e)),
+                    }
+                } else {
+                    None
+                };
+                acc.len = 0;
+                acc.overflow = false;
+                res
+            });
+            match parsed_len {
+                Some(Ok(n)) => {
+                    if crate::app::request_usb_thread_dataset(&decoded[..n]) {
+                        crate::usb_println!("thread: queued {}B dataset from USB console", n);
+                    }
+                }
+                Some(Err(err)) => {
+                    crate::usb_println!("thread: invalid THREAD hex dataset: {:?}", err);
+                }
+                None => {}
+            }
+        } else {
+            LINE_ACC.lock(|cell| {
+                let mut acc = cell.borrow_mut();
+                if acc.len < MAX_LINE {
+                    let idx = acc.len;
+                    acc.buf[idx] = b;
+                    acc.len += 1;
+                } else {
+                    acc.overflow = true;
+                }
+            });
+        }
+    }
 }

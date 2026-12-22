@@ -5,7 +5,7 @@ use core::future::poll_fn;
 use core::net::Ipv6Addr;
 
 use embassy_futures::join::join4;
-use embassy_futures::select::{select3, Either3};
+use embassy_futures::select::{select, select3, select4, Either, Either3, Either4};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{
@@ -23,6 +23,10 @@ use od_device_net::discovery_state::{DiscoveryPolicy, DiscoveryPublisherState};
 use od_device_net::framing::StreamFrameError;
 use od_device_net::session::{
     serve_tcp_connection, UdpSession, UdpStep, DEFAULT_TCP_PIPE_LIMITS, UDP_PEER_TIMEOUT_MS,
+};
+use od_device_net::telemetry_push::{
+    decode_device_telemetry_control, encode_telemetry_subscribe, TelemetryDeviceControl,
+    TelemetryPushConfig, TelemetryPushState, TELEMETRY_PUSH_FRAME_LEN, TELEMETRY_SUBSCRIBE_LEN,
 };
 use od_device_net::thread_config::ThreadDatasetTlv;
 use od_proto::config::{decode_config, FlexFraming, TlvView};
@@ -622,6 +626,16 @@ pub async fn run_thread_server<
         let mut udp_session: UdpSession<IpEndpoint> =
             UdpSession::new(UDP_PEER_TIMEOUT_MS, THREAD_UDP_PIPE_LIMITS);
         let mut udp_deadline: Option<Instant> = None;
+        let mut telemetry_push: TelemetryPushState<IpEndpoint> =
+            TelemetryPushState::new(TelemetryPushConfig::default());
+        let device_mac = [
+            ble_addr[5],
+            ble_addr[4],
+            ble_addr[3],
+            ble_addr[2],
+            ble_addr[1],
+            ble_addr[0],
+        ];
         static UDP_CFG_WRITER: StaticCell<ConfigWriteReassembler> = StaticCell::new();
         let udp_cfg_writer = UDP_CFG_WRITER.init_with(ConfigWriteReassembler::new);
 
@@ -647,7 +661,7 @@ pub async fn run_thread_server<
                         crate::usb_println!("thread: tcp listen failed: {:?}; rebooting", err);
                         od_nrf::power::reboot();
                     }
-                    Either3::First(Err(err))
+                    Either4::First(Err(err))
                 } else {
                     if !ready_published && stack.config_v6().is_some() {
                         ready_published = true;
@@ -669,6 +683,19 @@ pub async fn run_thread_server<
                             None => core::future::pending().await,
                         }
                     };
+                    let telemetry_fut = async {
+                        if !udp_bound {
+                            core::future::pending::<Either<bool, ()>>().await
+                        } else {
+                            let retry_fut = async {
+                                match telemetry_push.next_deadline_ms() {
+                                    Some(due_ms) => Timer::at(Instant::from_millis(due_ms)).await,
+                                    None => core::future::pending().await,
+                                }
+                            };
+                            select(crate::app::wait_telemetry_event(), retry_fut).await
+                        }
+                    };
                     let accept_res_fut = async {
                         match immediate_accept {
                             Some(res) => res,
@@ -676,12 +703,12 @@ pub async fn run_thread_server<
                         }
                     };
 
-                    select3(accept_res_fut, udp_recv_fut, udp_timeout_fut).await
+                    select4(accept_res_fut, udp_recv_fut, udp_timeout_fut, telemetry_fut).await
                 }
             };
 
             match event {
-                Either3::First(Ok(())) => {
+                Either4::First(Ok(())) => {
                     let now = Instant::now().as_millis();
                     if udp_session
                         .poll_expire(now, device, sink, control, ota_sink, udp_cfg_writer)
@@ -723,14 +750,55 @@ pub async fn run_thread_server<
                     let _ = ot.set_link_mode(false, false, false);
                     let _ = ot.set_poll_period(u32::from(idle_ms));
                 }
-                Either3::First(Err(err)) => {
+                Either4::First(Err(err)) => {
                     defmt::warn!("thread: tcp accept err={:?}", err);
                     Timer::after_millis(200).await;
                 }
-                Either3::Second(Ok((len, meta))) => {
+                Either4::Second(Ok((len, meta))) => {
                     let now_inst = Instant::now();
                     let now = now_inst.as_millis();
                     let peer = meta.endpoint;
+                    match decode_device_telemetry_control(&bufs.rx_buf[..len]) {
+                        Ok(Some(TelemetryDeviceControl::Subscribe)) => {
+                            telemetry_push.set_subscriber(Some(peer));
+                            let mut ack = [0u8; TELEMETRY_SUBSCRIBE_LEN];
+                            if let Ok(n) = encode_telemetry_subscribe(true, &mut ack) {
+                                let _ = embassy_time::with_timeout(
+                                    UDP_SEND_TIMEOUT,
+                                    udp_sock.send_to(&ack[..n], peer),
+                                )
+                                .await;
+                            }
+                            continue;
+                        }
+                        Ok(Some(TelemetryDeviceControl::Unsubscribe)) => {
+                            telemetry_push.set_subscriber(None);
+                            let mut ack = [0u8; TELEMETRY_SUBSCRIBE_LEN];
+                            if let Ok(n) = encode_telemetry_subscribe(false, &mut ack) {
+                                let _ = embassy_time::with_timeout(
+                                    UDP_SEND_TIMEOUT,
+                                    udp_sock.send_to(&ack[..n], peer),
+                                )
+                                .await;
+                            }
+                            if !udp_session.is_busy() {
+                                let _ = ot.set_link_mode(false, false, false);
+                                let _ = ot.set_poll_period(u32::from(idle_ms));
+                            }
+                            continue;
+                        }
+                        Ok(Some(TelemetryDeviceControl::Ack { seq })) => {
+                            if telemetry_push.on_ack(peer, seq) && !udp_session.is_busy() {
+                                let _ = ot.set_link_mode(false, false, false);
+                                let _ = ot.set_poll_period(u32::from(idle_ms));
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            continue;
+                        }
+                        Ok(None) => {}
+                    }
                     let _ = ot.set_link_mode(true, false, false);
                     let _ = ot.set_poll_period(u32::from(active_ms));
                     let step = udp_session
@@ -776,10 +844,10 @@ pub async fn run_thread_server<
                         }
                     }
                 }
-                Either3::Second(Err(_)) => {
+                Either4::Second(Err(_)) => {
                     Timer::after_millis(50).await;
                 }
-                Either3::Third(()) => {
+                Either4::Third(()) => {
                     // Standalone UDP inactivity timeout (`T1`): abort any stranded
                     // upload, OTA, or partial config write and return to sleepy mode.
                     udp_session
@@ -796,6 +864,32 @@ pub async fn run_thread_server<
                     let _ = ot.set_link_mode(false, false, false);
                     let _ = ot.set_poll_period(u32::from(idle_ms));
                     defmt::warn!("thread: udp session expired, restored sleepy mode");
+                }
+                Either4::Fourth(ev) => {
+                    let now = Instant::now().as_millis();
+                    if let Either::First(button_edge) = ev {
+                        let snap = crate::app::TELEMETRY.snapshot();
+                        let msd = crate::app::current_msd_bytes().unwrap_or([0u8; 14]);
+                        let _ = telemetry_push.on_telemetry_sample(
+                            now,
+                            button_edge,
+                            snap.battery_mv,
+                            snap.temperature_half_c as i8,
+                            msd,
+                        );
+                    }
+                    let mut push_buf = [0u8; TELEMETRY_PUSH_FRAME_LEN];
+                    if let Some((dst, n)) = telemetry_push.poll_tx(now, device_mac, &mut push_buf) {
+                        let _ = ot.set_poll_period(u32::from(active_ms));
+                        let _ = embassy_time::with_timeout(
+                            UDP_SEND_TIMEOUT,
+                            udp_sock.send_to(&push_buf[..n], dst),
+                        )
+                        .await;
+                    } else if !telemetry_push.has_in_flight() && !udp_session.is_busy() {
+                        let _ = ot.set_link_mode(false, false, false);
+                        let _ = ot.set_poll_period(u32::from(idle_ms));
+                    }
                 }
             }
         }

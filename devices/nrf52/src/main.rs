@@ -301,7 +301,10 @@ async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
                     pin.wait_for_low().await;
                 }
             };
-            if matches!(select(wait_release, Timer::after_secs(3)).await, Either::Second(())) {
+            if matches!(
+                select(wait_release, Timer::after_secs(3)).await,
+                Either::Second(())
+            ) {
                 app::open_claim_window();
                 crate::usb_println!(
                     "sec2: claim mode opened ({}s) via button 0 hold",
@@ -327,6 +330,7 @@ async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
             }
             app::TELEMETRY.update_buttons(encode_msd_button_byte(id, count, pressed), pressed);
             app::notify_msd_changed();
+            app::notify_telemetry_event(true);
         }
     }
 }
@@ -363,8 +367,7 @@ async fn board_monitor_task(
             batt_inverted,
         )
         .await;
-        let prev_msd =
-            od_device::control::build_msd_payload_from(app::current_msd_telemetry());
+        let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
         if internal_vdd {
             app::TELEMETRY.update_power_direct_mv(measured_mv, usb_vbus);
         } else {
@@ -374,9 +377,9 @@ async fn board_monitor_task(
             app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
             last_temperature = Instant::now();
         }
-        if od_device::control::build_msd_payload_from(app::current_msd_telemetry()) != prev_msd
-        {
+        if od_device::control::build_msd_payload_from(app::current_msd_telemetry()) != prev_msd {
             app::notify_msd_changed();
+            app::notify_telemetry_event(false);
         }
 
         // Idle System OFF is disabled (no RTC timer wake on nRF52840), but explicit

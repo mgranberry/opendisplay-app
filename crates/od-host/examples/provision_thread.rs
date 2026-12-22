@@ -12,12 +12,11 @@ use std::time::Duration;
 use btleplug::api::{Central as _, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::Manager;
 use futures::StreamExt as _;
-use od_device_net::thread_config::{ThreadDatasetTlv, ThreadTransportFlags, THREAD_DATASET_TLV_ID};
-use od_host::ble::contract::{OPENDISPLAY_CHAR_UUID_16, OPENDISPLAY_SERVICE_UUID_16};
-use od_proto::config::{
-    decode_config, encode_config, ConfigWriter, FlexFraming, PacketReader, TlvFraming,
-    LENGTH_PREFIXED_PACKET_ID,
+use od_device_net::thread_config::{
+    upsert_thread_dataset_in_flex_config, ThreadDatasetTlv, ThreadTransportFlags,
 };
+use od_host::ble::contract::{OPENDISPLAY_CHAR_UUID_16, OPENDISPLAY_SERVICE_UUID_16};
+use od_proto::config::ConfigWriter;
 use od_proto::config_read::{ConfigReaderStorage, ReadProgress};
 use od_proto::generated::wire_constants as wire;
 
@@ -44,30 +43,11 @@ fn uuid_to_16(bytes: &[u8; 16]) -> Option<u16> {
 }
 
 fn upsert_thread_tlv(existing_config: &[u8], tlv: &ThreadDatasetTlv<'_>) -> Vec<u8> {
-    let existing_packets = decode_config(existing_config).expect("valid existing Flex config");
-    let mut rebuilt_packets = Vec::with_capacity(existing_packets.len() + 300);
-    let mut reader = PacketReader::new(existing_packets);
-    let mut seq: u8 = 0;
-
-    while let Some(pkt) = reader.next_packet().expect("valid packet") {
-        if pkt.id == THREAD_DATASET_TLV_ID {
-            continue;
-        }
-        rebuilt_packets.push(seq);
-        rebuilt_packets.push(pkt.id);
-        if pkt.id >= LENGTH_PREFIXED_PACKET_ID {
-            rebuilt_packets.extend_from_slice(&(pkt.body.len() as u16).to_le_bytes());
-        }
-        rebuilt_packets.extend_from_slice(pkt.body);
-        seq = seq.checked_add(1).expect("packet sequence overflow");
-    }
-
-    let mut tlv_wire = [0u8; 300];
-    let tlv_len = FlexFraming::write_record(&mut tlv_wire, seq, tlv).expect("encode 0xF0 TLV");
-    rebuilt_packets.extend_from_slice(&tlv_wire[..tlv_len]);
-
+    let mut packets_scratch = vec![0u8; 4096];
     let mut out = vec![0u8; 4096];
-    let total = encode_config(&rebuilt_packets, &mut out).expect("encode updated Flex config");
+    let total =
+        upsert_thread_dataset_in_flex_config(existing_config, tlv, &mut packets_scratch, &mut out)
+            .expect("upsert 0xF0 ThreadDatasetTlv");
     out.truncate(total);
     out
 }

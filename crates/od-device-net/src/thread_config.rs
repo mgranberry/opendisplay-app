@@ -9,7 +9,10 @@
 //! - `[5]`     `dataset_len: u8` (`0..=254`)
 //! - `[6..6+dataset_len]` raw Thread Active Operational Dataset TLVs
 
-use od_proto::config::{ConfigError, TlvDecode, TlvEncode};
+use od_proto::config::{
+    decode_config, encode_config, ConfigError, FlexFraming, PacketReader, TlvDecode, TlvEncode,
+    TlvFraming, LENGTH_PREFIXED_PACKET_ID,
+};
 use od_proto::wire::{WireReader, WireWriter};
 
 /// Private-use variable-length Flex TLV packet ID (`0xF0`, in the `0xF0..=0xFE`
@@ -139,6 +142,104 @@ impl TlvEncode<u8> for ThreadDatasetTlv<'_> {
             .map_err(|_| ConfigError::BufferTooShort)?;
         Ok(w.written().len())
     }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes an ASCII hex-encoded Thread Active Operational Dataset (ignoring
+/// surrounding ASCII whitespace) into `out` without heap allocation.
+///
+/// Rejects empty strings, odd hex digit counts, non-hex characters, or datasets
+/// exceeding [`MAX_THREAD_DATASET_LEN`] (`254` bytes).
+pub fn parse_thread_dataset_hex(hex: &[u8], out: &mut [u8]) -> Result<usize, ConfigError> {
+    let mut start = 0usize;
+    let mut end = hex.len();
+    while start < end && hex[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && hex[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let trimmed = &hex[start..end];
+    if trimmed.is_empty() || (trimmed.len() & 1) != 0 {
+        return Err(ConfigError::InvalidBody);
+    }
+    let byte_len = trimmed.len() / 2;
+    if byte_len > MAX_THREAD_DATASET_LEN {
+        return Err(ConfigError::InvalidBody);
+    }
+    if out.len() < byte_len {
+        return Err(ConfigError::BufferTooShort);
+    }
+    for i in 0..byte_len {
+        let hi = hex_nibble(trimmed[i * 2]).ok_or(ConfigError::InvalidBody)?;
+        let lo = hex_nibble(trimmed[i * 2 + 1]).ok_or(ConfigError::InvalidBody)?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(byte_len)
+}
+
+/// Rebuilds a validated FlexTLV configuration blob with `tlv` (`0xF0`) inserted
+/// or replaced in place while preserving every other packet verbatim and
+/// recomputing the outer Flex length + CRC.
+///
+/// Uses caller-provided `packets_scratch` (e.g. `[0u8; 4096]`) and `out`
+/// (e.g. `[0u8; 4096]`) so it works identically on `no_std` embedded boards
+/// (USB-serial bring-up provisioning) and host tools (`provision_thread`).
+pub fn upsert_thread_dataset_in_flex_config(
+    existing_config: &[u8],
+    tlv: &ThreadDatasetTlv<'_>,
+    packets_scratch: &mut [u8],
+    out: &mut [u8],
+) -> Result<usize, ConfigError> {
+    let existing_packets = decode_config(existing_config)?;
+    let mut reader = PacketReader::new(existing_packets);
+    let mut pos = 0usize;
+    let mut seq = 0u8;
+
+    while let Some(pkt) = reader.next_packet()? {
+        if pkt.id == THREAD_DATASET_TLV_ID {
+            continue;
+        }
+        let header_len: usize = if pkt.id >= LENGTH_PREFIXED_PACKET_ID {
+            4
+        } else {
+            2
+        };
+        let total = header_len
+            .checked_add(pkt.body.len())
+            .ok_or(ConfigError::BufferTooShort)?;
+        if pos
+            .checked_add(total)
+            .is_none_or(|end| end > packets_scratch.len())
+        {
+            return Err(ConfigError::BufferTooShort);
+        }
+        packets_scratch[pos] = seq;
+        packets_scratch[pos + 1] = pkt.id;
+        pos += 2;
+        if pkt.id >= LENGTH_PREFIXED_PACKET_ID {
+            let body_len = u16::try_from(pkt.body.len()).map_err(|_| ConfigError::InvalidBody)?;
+            packets_scratch[pos..pos + 2].copy_from_slice(&body_len.to_le_bytes());
+            pos += 2;
+        }
+        packets_scratch[pos..pos + pkt.body.len()].copy_from_slice(pkt.body);
+        pos += pkt.body.len();
+        seq = seq.checked_add(1).ok_or(ConfigError::InvalidBody)?;
+    }
+
+    let written_tlv = FlexFraming::write_record(&mut packets_scratch[pos..], seq, tlv)?;
+    pos = pos
+        .checked_add(written_tlv)
+        .ok_or(ConfigError::BufferTooShort)?;
+    encode_config(&packets_scratch[..pos], out)
 }
 
 #[cfg(kani)]
