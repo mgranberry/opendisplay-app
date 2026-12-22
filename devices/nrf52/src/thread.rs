@@ -77,20 +77,20 @@ const ENET_RX_BUFS: usize = 4;
 const ENET_TX_BUFS: usize = 4;
 const TCP_RX_BUF_LEN: usize = 4096;
 const TCP_TX_BUF_LEN: usize = 1024;
-const UDP_RX_BUF_LEN: usize = 2048;
+const UDP_RX_BUF_LEN: usize = 4096;
 const UDP_TX_BUF_LEN: usize = 512;
 const FRAME_RX_BUF_LEN: usize = wire::OD_LAN_MAX_PAYLOAD as usize;
-const CHUNK_BUF_LEN: usize = 256;
+const CHUNK_BUF_LEN: usize = 640;
 const RAM_SETTINGS_LEN: usize = 512;
 /// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
 const THREAD_TCP_PIPE_LIMITS: PipeLimits = DEFAULT_TCP_PIPE_LIMITS;
 
-/// Pipe negotiation ceilings tuned for Thread UDPv6 (`ENET_RX_BUFS = 4`, `udp_rx_meta = 8`):
-/// 241 B payload lands cleanly on 3 full 6LoWPAN fragments (~5.3 KiB/s, 0 retx).
+/// Pipe negotiation ceilings tuned for Thread UDPv6 (`UDP_RX_BUF_LEN = 4096`, `udp_rx_meta = 8`):
+/// allows sweeping up to 6 802.15.4 / 6LoWPAN fragments (~552–560 B) while keeping BLE at 244 B.
 const THREAD_UDP_PIPE_LIMITS: PipeLimits = PipeLimits {
     max_window: 6,
     max_ack_every: 3,
-    max_frame: wire::PIPE_MAX_FRAME as u16,
+    max_frame: od_proto::pipe::PIPE_MAX_FRAME_IP,
 };
 
 /// Extracts the private-use `0xF0` Thread dataset & radio mode TLV from a

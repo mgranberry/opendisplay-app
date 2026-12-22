@@ -293,7 +293,7 @@ impl ResponseEncoder {
         if !(PIPE_MIN_WINDOW..=wire::PIPE_ACK_MASK_BITS as u8).contains(&ack.max_window)
             || !(PIPE_MIN_WINDOW..=ack.max_window).contains(&ack.max_ack_every)
             || ack.max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
-            || ack.max_frame > wire::PIPE_MAX_FRAME as u16
+            || ack.max_frame > crate::pipe::PIPE_MAX_FRAME_IP
             || (ack.resp_flags & !PIPE_START_ACK_ALLOWED_FLAGS) != 0
         {
             return Err(EncodeError::InvalidParameter);

@@ -28,8 +28,8 @@ use crate::update::{AsyncClock, AsyncTransport};
 
 use super::tcp::SystemAsyncClock;
 
-/// Maximum raw OpenDisplay frame payload for Thread UDPv6 Pipe (`wire::PIPE_MAX_FRAME = 244`).
-pub const UDP_THREAD_MAX_PAYLOAD: usize = wire::PIPE_MAX_FRAME as usize;
+/// Maximum raw OpenDisplay frame payload for Thread UDPv6 Pipe (`od_proto::pipe::PIPE_MAX_FRAME_IP = 600`).
+pub const UDP_THREAD_MAX_PAYLOAD: usize = od_proto::pipe::PIPE_MAX_FRAME_IP as usize;
 
 /// Inter-datagram pacing delay between consecutive `CMD_PIPE_WRITE_DATA` sends.
 /// Measured on Bedroom Mono (48 KB random, `(6,3,244)`): 10 ms reached 6.18 KB/s with

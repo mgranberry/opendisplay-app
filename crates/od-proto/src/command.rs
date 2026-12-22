@@ -11,7 +11,7 @@ use crate::pipe::{PipePartial, PipeRefreshMode, PipeStartConfig, PipeStartNack, 
 use crate::wire::{BufferTooShort, WireReader};
 
 const PIPE_MAX_DATA_PAYLOAD: usize =
-    (wire::PIPE_MAX_FRAME as usize) - (wire::PIPE_FRAME_OVERHEAD as usize);
+    (crate::pipe::PIPE_MAX_FRAME_IP as usize) - (wire::PIPE_FRAME_OVERHEAD as usize);
 const DIRECT_MAX_DATA_PAYLOAD: usize = (wire::OD_LAN_MAX_PAYLOAD as usize) - size_of::<u16>();
 const CONFIG_WRITE_FIRST_HEADER_LEN: usize = size_of::<u16>();
 
@@ -395,7 +395,7 @@ fn decode_pipe_start(reader: &mut WireReader<'_>) -> Result<Command<'static>, Co
         || !(PIPE_MIN_WINDOW..=wire::PIPE_ACK_MASK_BITS as u8).contains(&req_window)
         || !(PIPE_MIN_WINDOW..=wire::PIPE_ACK_MASK_BITS as u8).contains(&req_ack_every)
         || client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
-        || client_max_frame > wire::PIPE_MAX_FRAME as u16
+        || client_max_frame > crate::pipe::PIPE_MAX_FRAME_IP
     {
         return Err(CommandDecodeError::InvalidConfig);
     }
@@ -480,7 +480,7 @@ mod kani_proofs {
         kani::assume((1..=wire::PIPE_ACK_MASK_BITS as u8).contains(&req_ack_every));
         kani::assume(
             client_max_frame > wire::PIPE_FRAME_OVERHEAD as u16
-                && client_max_frame <= wire::PIPE_MAX_FRAME as u16,
+                && client_max_frame <= crate::pipe::PIPE_MAX_FRAME_IP,
         );
         kani::assume(total_size > 0);
 

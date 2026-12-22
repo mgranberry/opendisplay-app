@@ -7,6 +7,10 @@ use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow,
 use crate::wire::{WireReader, WireWriter};
 
 pub(crate) const PIPE_MIN_WINDOW: u8 = 1;
+/// Extended negotiated `PIPE` frame ceiling for non-BLE transports (Thread UDPv6/TCPv6),
+/// covering up to six 802.15.4 / 6LoWPAN fragments (~552–560 B) while keeping BLE
+/// strictly bounded by [`wire::PIPE_MAX_FRAME`] (`244`) via transport `PipeLimits`.
+pub const PIPE_MAX_FRAME_IP: u16 = 600;
 /// Default Pipe window used for `CMD_DRIVE_WRITE_START` (`0x0085`) `DRIVE_WRITE_FLAG_PIPELINED`
 /// (`0x02`), which has no window/ACK-cadence negotiation fields in the wire spec.
 pub const DRIVE_PIPELINED_DEFAULT_WINDOW: u8 = 16;
@@ -393,7 +397,7 @@ impl PipeTransfer {
             || !(PIPE_MIN_WINDOW..=wire::PIPE_ACK_MASK_BITS as u8).contains(&config.req_window)
             || !(PIPE_MIN_WINDOW..=wire::PIPE_ACK_MASK_BITS as u8).contains(&config.req_ack_every)
             || config.client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
-            || config.client_max_frame > wire::PIPE_MAX_FRAME as u16
+            || config.client_max_frame > PIPE_MAX_FRAME_IP
         {
             return Err(PipeError::InvalidConfig);
         }
@@ -461,7 +465,7 @@ impl PipeTransfer {
             || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0
             || total_size == 0
             || client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
-            || client_max_frame > wire::PIPE_MAX_FRAME as u16
+            || client_max_frame > PIPE_MAX_FRAME_IP
         {
             return Err(PipeError::InvalidConfig);
         }
@@ -763,10 +767,8 @@ impl PipeTransfer {
                     .req_ack_every
                     .min(max_ack_every)
                     .clamp(PIPE_MIN_WINDOW, effective_window);
-                let effective_max_frame = req
-                    .client_max_frame
-                    .min(max_frame)
-                    .min(wire::PIPE_MAX_FRAME as u16);
+                let effective_max_frame =
+                    req.client_max_frame.min(max_frame).min(PIPE_MAX_FRAME_IP);
                 let effective_payload_cap = usize::from(
                     effective_max_frame.saturating_sub(wire::PIPE_FRAME_OVERHEAD as u16),
                 );

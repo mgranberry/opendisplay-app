@@ -29,7 +29,7 @@ impl PipeLimits {
             && self.max_ack_every >= PIPE_MIN_WINDOW
             && self.max_ack_every <= self.max_window
             && self.max_frame > wire::PIPE_FRAME_OVERHEAD as u16
-            && self.max_frame <= wire::PIPE_MAX_FRAME as u16
+            && self.max_frame <= crate::pipe::PIPE_MAX_FRAME_IP
     }
 }
 
@@ -658,7 +658,7 @@ impl PipeReceiver {
         let effective_max_frame = cfg
             .client_max_frame
             .min(self.max_frame)
-            .min(wire::PIPE_MAX_FRAME as u16);
+            .min(crate::pipe::PIPE_MAX_FRAME_IP);
         let payload_cap = effective_max_frame.saturating_sub(wire::PIPE_FRAME_OVERHEAD as u16);
         if payload_cap == 0 {
             return self.reject_start(PipeStartNack::BadHeader, out);

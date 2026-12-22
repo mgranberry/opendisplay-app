@@ -189,7 +189,7 @@ fn pipe_start_ack_partial_flags_and_negotiation_regression() {
         PipeStartAck {
             max_window: 8,
             max_ack_every: 4,
-            max_frame: 245,
+            max_frame: od_proto::pipe::PIPE_MAX_FRAME_IP + 1,
             resp_flags: 0,
         },
     ];
@@ -200,6 +200,21 @@ fn pipe_start_ack_partial_flags_and_negotiation_regression() {
         );
         assert_eq!(sentinel, [0xA5u8; 10]);
     }
+    // Extended IP Pipe frame size (e.g. 552 B = ~6 802.15.4 fragments) is allowed.
+    let mut ip_ack_buf = [0u8; 8];
+    assert_eq!(
+        ResponseEncoder::encode_pipe_start_ack(
+            PipeStartAck {
+                max_window: 6,
+                max_ack_every: 3,
+                max_frame: 552,
+                resp_flags: 0,
+            },
+            &mut ip_ack_buf,
+        ),
+        Ok(8)
+    );
+    assert_eq!(u16::from_le_bytes([ip_ack_buf[5], ip_ack_buf[6]]), 552);
 }
 
 #[test]
@@ -372,7 +387,7 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
         CommandDecoder::decode(&bad_size),
         Err(CommandDecodeError::InvalidConfig)
     );
-    for bad_frame in [3u16, 245u16] {
+    for bad_frame in [3u16, od_proto::pipe::PIPE_MAX_FRAME_IP + 1] {
         let mut frame = pinned_pipe_start;
         frame[6..8].copy_from_slice(&bad_frame.to_le_bytes());
         assert_eq!(
@@ -380,6 +395,13 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
             Err(CommandDecodeError::InvalidConfig)
         );
     }
+    // Extended IP Pipe frame size (552 B) decodes cleanly.
+    let mut ip_frame = pinned_pipe_start;
+    ip_frame[6..8].copy_from_slice(&552u16.to_le_bytes());
+    assert!(matches!(
+        CommandDecoder::decode(&ip_frame),
+        Ok(Command::PipeWriteStart(cfg)) if cfg.client_max_frame == 552
+    ));
 
     // Partial Pipe START (24B) pinned + cross-checked against PipeTransfer::start.
     let pinned_pipe_partial: [u8; 24] = [
@@ -450,7 +472,8 @@ fn command_decoder_pinned_vectors_and_negative_boundaries() {
         Err(CommandDecodeError::InvalidPayload)
     );
     let mut oversized_pipe_data = vec![0x00, 0x81, 0x00];
-    oversized_pipe_data.extend_from_slice(&[0xee; 242]); // max payload is 241
+    let max_ip_payload = (od_proto::pipe::PIPE_MAX_FRAME_IP as usize) - 3;
+    oversized_pipe_data.extend_from_slice(&vec![0xee; max_ip_payload + 1]);
     assert_eq!(
         CommandDecoder::decode(&oversized_pipe_data),
         Err(CommandDecodeError::InvalidPayload)
