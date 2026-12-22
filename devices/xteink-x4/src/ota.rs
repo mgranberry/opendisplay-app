@@ -93,6 +93,7 @@ pub struct EspOtaSink {
     next_erase_offset: u32,
     stage_len: usize,
     stage_base: u32,
+    hw_sha: Option<od_esp32::crypto::EspHwSha256Ref<'static, 'static>>,
 }
 
 impl EspOtaSink {
@@ -100,10 +101,13 @@ impl EspOtaSink {
     /// If no OTA partition table is present, `slot_size` is `0` (`Unsupported`).
     #[allow(dead_code)]
     pub fn probe() -> Self {
-        Self::probe_for_transport(1)
+        Self::probe_for_transport(1, None)
     }
 
-    pub fn probe_for_transport(transport_tag: u8) -> Self {
+    pub fn probe_for_transport(
+        transport_tag: u8,
+        hw_sha: Option<&'static od_esp32::crypto::EspHwSha256<'static>>,
+    ) -> Self {
         let mut slot_size = 0u32;
         let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
         if let Ok(mut flash) = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()) {
@@ -120,6 +124,7 @@ impl EspOtaSink {
             next_erase_offset: 0,
             stage_len: 0,
             stage_base: 0,
+            hw_sha: hw_sha.map(od_esp32::crypto::EspHwSha256::as_ota_hasher),
         }
     }
 
@@ -255,5 +260,11 @@ impl OtaSink for EspOtaSink {
         self.stage_len = 0;
         self.next_erase_offset = 0;
         self.active_lease = None;
+    }
+
+    fn ota_hasher(&mut self) -> Option<&mut dyn od_ota::sha256::OtaHasher> {
+        self.hw_sha
+            .as_mut()
+            .map(|h| h as &mut dyn od_ota::sha256::OtaHasher)
     }
 }

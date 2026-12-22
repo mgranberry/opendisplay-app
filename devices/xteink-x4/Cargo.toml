@@ -30,7 +30,7 @@ dynamic-cpu-clock = []
 od-device = { path = "../../crates/od-device", features = ["bounded-inflate", "sec2-ecdh"] }
 od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding", "sec2-ecdh"] }
 od-device-net = { path = "../../crates/od-device-net", features = ["sec2-ecdh"], optional = true }
-od-esp32 = { path = "../od-esp32", features = ["esp32c3"] }
+od-esp32 = { path = "../od-esp32", features = ["esp32c3", "hw-aes", "hw-sha"] }
 od-ota = { path = "../../crates/od-ota" }
 od-proto = { path = "../../crates/od-proto" }
 embassy-embedded-hal = "0.6"

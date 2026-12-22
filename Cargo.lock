@@ -1510,6 +1510,7 @@ name = "od-ota"
 version = "0.1.0"
 dependencies = [
  "od-proto",
+ "sha2",
 ]
 
 [[package]]

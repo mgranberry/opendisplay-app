@@ -388,6 +388,7 @@ pub async fn run(
     controller: X4Controller,
     #[cfg(feature = "wifi")] wifi_periph: esp_hal::peripherals::WIFI<'static>,
     hw_aes: &'static od_esp32::crypto::EspHwAes<'static>,
+    hw_sha: &'static od_esp32::crypto::EspHwSha256<'static>,
     spi: X4SpiDevice,
     dc: esp_hal::gpio::Output<'static>,
     rst: esp_hal::gpio::Output<'static>,
@@ -534,7 +535,7 @@ pub async fn run(
                             board: app_cfg.board,
                         },
                     },
-                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(2),
+                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(2, Some(hw_sha)),
                 };
                 match wifi_server_task(wifi_inputs) {
                     Ok(token) => spawner.spawn(token),
@@ -548,7 +549,7 @@ pub async fn run(
             device,
             sink: ble_sink,
             persistence: ble_persistence,
-            ota_sink: crate::ota::EspOtaSink::probe_for_transport(1),
+            ota_sink: crate::ota::EspOtaSink::probe_for_transport(1, Some(hw_sha)),
         }) {
             Ok(token) => spawner.spawn(token),
             Err(err) => {
@@ -564,7 +565,7 @@ pub async fn run(
         device,
         sink,
         persistence: &mut boot.persistence,
-        ota_sink: crate::ota::EspOtaSink::probe_for_transport(1),
+        ota_sink: crate::ota::EspOtaSink::probe_for_transport(1, Some(hw_sha)),
     }) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {

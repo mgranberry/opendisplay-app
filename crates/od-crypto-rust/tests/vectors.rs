@@ -492,3 +492,104 @@ fn ecdh_rejects_bad_points_and_ephemeral_keypair_agrees() {
     let z_ba = b.agree(&pub_a).unwrap();
     assert_eq!(z_ab, z_ba);
 }
+
+#[test]
+fn kdf_and_key_wrap_route_through_custom_block_cipher128() {
+    use core::cell::Cell;
+    use od_crypto_rust::{BlockCipher128, SoftwareAes128};
+
+    struct CountingAes {
+        blocks: Cell<usize>,
+    }
+
+    impl BlockCipher128 for CountingAes {
+        fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+            self.blocks.set(self.blocks.get() + 1);
+            SoftwareAes128.encrypt_block(key, block);
+        }
+    }
+
+    let engine = CountingAes {
+        blocks: Cell::new(0),
+    };
+    let dyn_engine: &dyn BlockCipher128 = &engine;
+
+    let key = [0x11u8; 16];
+    let uid = [0x22u8; 8];
+    let cn = [0x33u8; 16];
+    let sn = [0x44u8; 16];
+    let z = [0x55u8; 32];
+    let qc = [0x66u8; 64];
+    let qd = [0x77u8; 64];
+
+    // v1 KDF helpers
+    let sk_hw =
+        v1::derive_session_key_with_engine(dyn_engine, &key, &cn, &sn, &v1::V1_DEFAULT_DEVICE_ID);
+    assert_eq!(
+        sk_hw,
+        v1::derive_session_key(&key, &cn, &sn, &v1::V1_DEFAULT_DEVICE_ID)
+    );
+    assert_eq!(
+        v1::derive_session_id_with_engine(dyn_engine, &sk_hw, &cn, &sn),
+        v1::derive_session_id(&sk_hw, &cn, &sn)
+    );
+    assert_eq!(
+        v1::challenge_response_with_engine(dyn_engine, &key, &sn, &cn, &v1::V1_DEFAULT_DEVICE_ID),
+        v1::challenge_response(&key, &sn, &cn, &v1::V1_DEFAULT_DEVICE_ID)
+    );
+    assert_eq!(
+        v1::server_proof_with_engine(dyn_engine, &sk_hw, &sn, &cn, &v1::V1_DEFAULT_DEVICE_ID),
+        v1::server_proof(&sk_hw, &sn, &cn, &v1::V1_DEFAULT_DEVICE_ID)
+    );
+    let v1_blocks = engine.blocks.get();
+    assert!(v1_blocks > 0, "v1 helpers must invoke BlockCipher128");
+
+    // SEC2 KDF + commitment + code + key-wrap helpers
+    let prk = sec2::extract_with_engine(dyn_engine, Some(&key), &z);
+    assert_eq!(prk, sec2::extract(Some(&key), &z));
+
+    let tc = sec2::claim_transcript(0, &uid, &qc, &qd, &cn, &sn);
+    let kh_hw = sec2::key_hierarchy_with_engine(dyn_engine, &key, &uid);
+    let kh_sw = sec2::key_hierarchy(&key, &uid);
+    assert_eq!(kh_hw.k_ext, kh_sw.k_ext);
+    assert_eq!(kh_hw.k_conf, kh_sw.k_conf);
+    assert_eq!(kh_hw.k_lan, kh_sw.k_lan);
+    assert_eq!(kh_hw.k_v1_derived, kh_sw.k_v1_derived);
+    assert_eq!(
+        sec2::k_v1_at_rest_with_engine(dyn_engine, &key, &uid, false),
+        sec2::k_v1_at_rest(&key, &uid, false)
+    );
+
+    let sks_hw = sec2::session_keys_with_engine(dyn_engine, &prk, &tc).unwrap();
+    let sks_sw = sec2::session_keys(&prk, &tc).unwrap();
+    assert_eq!(sks_hw.k_h2d, sks_sw.k_h2d);
+    assert_eq!(sks_hw.k_d2h, sks_sw.k_d2h);
+    assert_eq!(sks_hw.sid, sks_sw.sid);
+
+    assert_eq!(
+        sec2::commitment_with_engine(dyn_engine, &sn, &uid, &qd, &qc),
+        sec2::commitment(&sn, &uid, &qd, &qc)
+    );
+    assert_eq!(
+        sec2::code_raw_with_engine(dyn_engine, &cn, &uid, &qc, &qd, &sn),
+        sec2::code_raw(&cn, &uid, &qc, &qd, &sn)
+    );
+
+    let k_new = [0x99u8; 16];
+    let wrapped = sec2::wrap_claim_key_with_engine(dyn_engine, &key, &uid, &k_new);
+    assert_eq!(wrapped, sec2::wrap_claim_key(&key, &uid, &k_new));
+    assert_eq!(
+        sec2::unwrap_claim_key_with_engine(dyn_engine, &key, &uid, &wrapped),
+        Some(k_new)
+    );
+    let mut tampered = wrapped;
+    tampered[0] ^= 0x01;
+    assert_eq!(
+        sec2::unwrap_claim_key_with_engine(dyn_engine, &key, &uid, &tampered),
+        None
+    );
+    assert!(
+        engine.blocks.get() > v1_blocks,
+        "SEC2 helpers must invoke BlockCipher128"
+    );
+}

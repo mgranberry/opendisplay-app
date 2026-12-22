@@ -7,6 +7,13 @@ publish = false
 [features]
 default = ["nrf52840"]
 crypto-ecdh = ["od-crypto-rust/ecdh"]
+# Fine-grained hardware crypto capability gates (OD-184):
+# - hw-aes-ecb: nRF52840 hardware AES-128-ECB via `nrf_mpsl::MultiprotocolServiceLayer::ecb_block_encrypt`
+# - hw-cc310: reserved for ARM TrustZone CryptoCell CC310 on nRF52840 (no off-the-shelf no_std Rust driver)
+# - hw-cracen: reserved for nRF54L / nRF54H CRACEN hardware crypto engine
+hw-aes-ecb = []
+hw-cc310 = []
+hw-cracen = []
 nrf52840 = [
     "embassy-nrf/nrf52840",
     "embassy-nrf/time-driver-rtc1",

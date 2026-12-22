@@ -6,7 +6,7 @@
 //! zero heap allocation, borrowing the caller's shared [`DirectInflater`] and
 //! flash staging scratch buffer while active.
 
-use od_ota::sha256::{Sha256, SHA256_LEN};
+use od_ota::sha256::{OtaHasher, Sha256, SHA256_LEN};
 use od_ota::wire::{
     decode_command, encode_abort_ok, encode_data_ack, encode_error_reply, encode_finish_ok,
     encode_ready_reply, OtaCommand, OtaDataAck, OtaErrorCode, OtaReadyReply, OtaTarget,
@@ -202,6 +202,13 @@ pub trait OtaSink {
 
     /// Abort an in-progress OTA session (best-effort cleanup).
     async fn abort(&mut self) {}
+
+    /// Optional hardware-accelerated SHA-256 engine for OTA image verification (`OD-184`).
+    ///
+    /// Defaults to `None` (uses [`OtaReceiver`]'s built-in pure-Rust [`Sha256`]).
+    fn ota_hasher(&mut self) -> Option<&mut dyn OtaHasher> {
+        None
+    }
 }
 
 /// Default no-op OTA sink for targets that have not wired flash-slot updates yet.
@@ -373,7 +380,11 @@ impl OtaReceiver {
                 self.total_len = req.total_len;
                 self.written_len = 0;
                 self.expected_sha256 = req.sha256;
-                self.sha256 = Sha256::new();
+                if let Some(hasher) = sink.ota_hasher() {
+                    hasher.reset();
+                } else {
+                    self.sha256 = Sha256::new();
+                }
                 self.next_seq = 0;
                 self.unacked = 0;
 
@@ -464,7 +475,11 @@ impl OtaReceiver {
                         reply_buf,
                     );
                 }
-                let digest = self.sha256.clone().finalize();
+                let digest = if let Some(hasher) = sink.ota_hasher() {
+                    hasher.finalize()
+                } else {
+                    self.sha256.clone().finalize()
+                };
                 if digest != self.expected_sha256 {
                     self.active = false;
                     inflater.reset();
@@ -516,7 +531,11 @@ impl OtaReceiver {
         if next_len > self.total_len {
             return Err(OtaErrorCode::LengthMismatch);
         }
-        self.sha256.update(data);
+        if let Some(hasher) = sink.ota_hasher() {
+            hasher.update(data);
+        } else {
+            self.sha256.update(data);
+        }
         sink.write_chunk(self.written_len, data, stage).await?;
         self.written_len = next_len;
         Ok(())
@@ -1104,6 +1123,171 @@ mod tests {
             panic!("expected abort reply");
         };
         assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::AbortOk);
+    }
+
+    #[test]
+    fn custom_ota_hasher_routes_verification_and_rejects_mismatch() {
+        struct CountingHasher {
+            inner: Sha256,
+            resets: usize,
+            bytes_hashed: usize,
+            finalizes: usize,
+        }
+        impl OtaHasher for CountingHasher {
+            fn reset(&mut self) {
+                self.resets += 1;
+                self.inner.reset();
+            }
+            fn update(&mut self, data: &[u8]) {
+                self.bytes_hashed += data.len();
+                self.inner.update(data);
+            }
+            fn finalize(&mut self) -> [u8; SHA256_LEN] {
+                self.finalizes += 1;
+                OtaHasher::finalize(&mut self.inner)
+            }
+        }
+        struct HasherSink {
+            inner: MemOtaSink,
+            hasher: CountingHasher,
+        }
+        impl OtaSink for HasherSink {
+            fn target(&self) -> Option<OtaTarget> {
+                self.inner.target()
+            }
+            fn slot_size(&self) -> u32 {
+                self.inner.slot_size()
+            }
+            async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {
+                self.inner.begin(total_len).await
+            }
+            async fn write_chunk(
+                &mut self,
+                offset: u32,
+                data: &[u8],
+                stage: &mut [u8],
+            ) -> Result<(), OtaErrorCode> {
+                self.inner.write_chunk(offset, data, stage).await
+            }
+            async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+                self.inner.finish(stage).await
+            }
+            async fn abort(&mut self) {
+                self.inner.abort().await;
+            }
+            fn ota_hasher(&mut self) -> Option<&mut dyn OtaHasher> {
+                Some(&mut self.hasher)
+            }
+        }
+
+        let image = b"hardware-sha256-ota-verification-payload";
+        let mut sink = HasherSink {
+            inner: MemOtaSink::new(OtaTarget::Esp32C3),
+            hasher: CountingHasher {
+                inner: Sha256::new(),
+                resets: 0,
+                bytes_hashed: 0,
+                finalizes: 0,
+            },
+        };
+        let mut rx = OtaReceiver::default();
+        let mut inflater = od_proto::inflate::BoundedZlibInflater::new();
+        let mut stage = [0u8; 64];
+        let mut cmd = [0u8; 256];
+        let mut reply = [0u8; 64];
+
+        // Positive path: valid digest succeeds and invokes custom OtaHasher.
+        let req = OtaStartRequest {
+            total_len: image.len() as u32,
+            sha256: sha256(image),
+            flags: 0,
+            target: OtaTarget::Esp32C3,
+        };
+        let n = encode_start(&req, &mut cmd).unwrap();
+        let OtaAction::Reply(rlen) = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected ready reply");
+        };
+        assert!(matches!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Ready(_)
+        ));
+        let n = encode_data(0, image, &mut cmd).unwrap();
+        let _ = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        ));
+        let n = encode_finish(&mut cmd).unwrap();
+        let OtaAction::RebootAfterReply(rlen) = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected reboot after valid finish");
+        };
+        assert_eq!(decode_reply(&reply[..rlen]).unwrap(), OtaReply::FinishOk);
+        assert_eq!(sink.hasher.resets, 1);
+        assert_eq!(sink.hasher.bytes_hashed, image.len());
+        assert_eq!(sink.hasher.finalizes, 1);
+
+        // Negative path: mismatched digest is rejected as HashMismatch.
+        let mut bad_hash = sha256(image);
+        bad_hash[0] ^= 0x01;
+        let bad_req = OtaStartRequest {
+            sha256: bad_hash,
+            ..req
+        };
+        let n = encode_start(&bad_req, &mut cmd).unwrap();
+        let _ = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        ));
+        let n = encode_data(0, image, &mut cmd).unwrap();
+        let _ = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        ));
+        let n = encode_finish(&mut cmd).unwrap();
+        let OtaAction::Reply(rlen) = block_on(rx.handle_frame(
+            &cmd[..n],
+            &mut sink,
+            &mut inflater,
+            &mut stage,
+            true,
+            &mut reply,
+        )) else {
+            panic!("expected error reply");
+        };
+        assert_eq!(
+            decode_reply(&reply[..rlen]).unwrap(),
+            OtaReply::Error {
+                op_lo: CMD_OTA_FINISH as u8,
+                code: OtaErrorCode::HashMismatch,
+            }
+        );
+        assert_eq!(sink.hasher.resets, 2);
+        assert_eq!(sink.hasher.finalizes, 2);
     }
 
     #[test]

@@ -21,7 +21,7 @@ Follow the [repository architecture rule](../../AGENTS.md#architecture-and-owner
 | LPCOMP analog wake trigger | [src/lib.rs](src/lib.rs#L634-L746): `lpcomp::LpcompWake`, `InterruptHandler`, `LPCOMP_WAKER` | `ain`, `refsel`, static `LPCOMP_WAKER: AtomicWaker` | `LpcompWake::{wait_for_trigger, arm_deep_sleep_wake, stop}`, `InterruptHandler::on_interrupt` (`COMP_LPCOMP` IRQ) | Implements `od_device::power::AnalogWakeTrigger` for ~0.5 µA downward-crossing wake in System ON/OFF. |
 | Die temperature reader (stateless) | [src/lib.rs](src/lib.rs#L748-L757): `temp::read_half_c` | Stateless | Callers (`board_monitor_task`, boot init) | Reads MPSL temperature (`0.25 °C` raw) and converts to clamped `0.5 °C` MSD units. |
 | BLE SoftDevice Controller setup & address (stateless) | [src/lib.rs](src/lib.rs#L759-L884): `ble::*` | Stateless (`SDC_MEM_SIZE = 24576`, FICR read, `nrf_sdc::Builder` configuration) | Board `main()` | Derives factory static random address from `FICR.DEVICEADDR`; builds 1-peripheral SDC with DLE, 2M PHY, 12 TX / 32 RX buffers, 15 ms event length, and clamped `-40..=8 dBm` TX power. |
-| Hardware-seeded CSPRNG & crypto backend | [src/crypto.rs](src/crypto.rs#L17-L81): `NrfDirectRng`, `NrfSeededRng`, `NrfCryptoBackend` | `NrfSeededRng` owns `ChaCha12Rng` seeded from 32 B hardware `RNG`; `NrfDirectRng` borrows `Rng` | `from_hw_rng`, `from_seed`, `fill_bytes`, `RandomSource::fill_random` | Supplies `od_crypto_rust::RustCryptoBackend` and board auth challenges after `nrf-sdc` takes exclusive ownership of hardware `RNG`. |
+| Hardware-seeded CSPRNG & hardware AES-128 ECB crypto adapters | [src/crypto.rs](src/crypto.rs): `NrfDirectRng`, `NrfSeededRng`, `NrfCryptoBackend`, `NrfHwAes` (`hw-aes-ecb`), `NrfHwCryptoBackend`, `verify_hw_aes_engine_matches_software` | `NrfSeededRng` owns `ChaCha12Rng` seeded from 32 B hardware `RNG`; `NrfHwAes` borrows `&'d MultiprotocolServiceLayer<'d>` | `from_hw_rng`, `from_seed`, `fill_bytes`, `RandomSource::fill_random`, `BlockCipher128::encrypt_block` via `mpsl.ecb_block_encrypt` | Supplies `od-crypto-rust` (`RustCryptoBackend`, CCM-12, CMAC, KDF/key-wrap) and board `BoardCrypto::aes_engine()` safely alongside `nrf-sdc` BLE and `nrf-802154` Thread. |
 
 ## Architecture Diagram
 
@@ -98,6 +98,13 @@ flowchart LR
 | `Some((Hfclk, n > 1))` | `HfclkLease::drop` | `Some((Hfclk, n - 1))` | Decrements count; HFXO stays running. |
 | `Some((Hfclk, 1))` | `HfclkLease::drop` | `None` | Drops `Hfclk` guard, releasing application HFXO request. |
 
+## Nordic nRF52 / nRF54 Hardware Crypto Capability Matrix & Peripheral Ownership (`OD-184`)
+
+| Target Family | TRNG | HW AES-128 | HW SHA-256 | HW ECC P-256 | Cargo Feature Gates & Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **nRF52840** (`nrf52`, `xiao-nrf52`) | `RNG` (boot-seeded into `NrfSeededRng` before `nrf-sdc` takes exclusive ownership) | **`ECB` via `nrf-mpsl`** (`hw-aes-ecb`, `NrfHwAes` -> `mpsl.ecb_block_encrypt`) | SW `sha2::Sha256` (`od-ota`) | SW `p256` (`od-crypto-rust/ecdh`) | Direct `ECB` register access is forbidden while `nrf-mpsl` is active (`nrf-mpsl` owns `ECB` and arbitrates it safely via `mpsl_ecb_block_encrypt_extended`). `CRYPTOCELL` (ARM TrustZone CC310) is reserved behind `hw-cc310`: `embassy-nrf 0.11` exposes only `cryptocell_rng` (TRNG) with no off-the-shelf `no_std` Rust CC310 AES/SHA/ECC driver (Nordic's `nrf_cc310` is a proprietary C static library requiring `nrfxlib` FFI and ~30–50 KiB flash), so per the repo no-custom-crypto rule SHA-256 and P-256 stay on off-the-shelf RustCrypto crates. |
+| **nRF54L / nRF54H** (planned) | `CRACEN` TRNG | `CRACEN` AES (`hw-cracen`) | `CRACEN` SHA-256 (`hw-cracen`) | `CRACEN` P-256 (`hw-cracen`) | Reserved behind `hw-cracen` so nRF54 targets slot into `od_nrf::crypto` without compiling nRF52840 `MPSL` ECB calls on nRF54 or vice versa. |
+
 ## Invariants & Verification Evidence
 
 | Invariant | Enforcement | Evidence / Gaps |
@@ -109,4 +116,5 @@ flowchart LR
 | `NrfFlashRegion` reserves 12 KiB config + 8 KiB A/B bond sectors within `reserved` and `FLASH_SIZE` | `NrfFlashRegion::new` checked arithmetic + 4 KiB alignment check ([src/lib.rs](src/lib.rs#L456-L485)) | Runtime `Result`; paired with linker `ASSERT` in `../nrf52/memory.x` and `../xiao-nrf52/memory.x`. |
 | Panel rail power-off cannot phantom-power EPD via SPI/BUSY | `NrfPanelPowerGate::power_off` disconnects `BUSY` and drives `CS`/`SCK`/`MOSI` LOW before cutting rail ([src/lib.rs](src/lib.rs#L345-L359)) | Sequential PAC writes; hardware-verified. |
 | `HfclkLease` cannot leak HFXO on early return or task drop | `#[must_use]` RAII `HfclkLease` with `Drop` ([src/hfclk.rs](src/hfclk.rs#L37-L50)) | Type system + lint. Gap: assumes single-thread executor (`NoopRawMutex` + `RefCell`). |
+| Hardware AES-128 (`NrfHwAes` via `nrf-mpsl` ECB) matches `SoftwareAes128` | Boot-time parity check `verify_hw_aes_engine_matches_software` ([src/crypto.rs](src/crypto.rs)) | Executed at `nrf52`/`xiao-nrf52` boot ([../nrf52/src/main.rs](../nrf52/src/main.rs)); falls back to `SoftwareAes128` if parity fails. |
 | BLE TX power clamped to nRF52840 range `-40..=8 dBm` and FICR static random address has top two bits `0b11` and non-zero random bits | `tx_power_dbm.clamp(-40, 8)` and `ficr_static_random_address()` ([src/lib.rs](src/lib.rs#L819-L850)) | Direct clamping/masking in production code. Gap: no host unit test in crate. |

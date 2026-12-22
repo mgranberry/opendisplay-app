@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 od-proto = { path = "../od-proto" }
+sha2 = { version = "0.10", default-features = false }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

@@ -1,30 +1,40 @@
-//! Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency SHA-256 (FIPS 180-4).
+//! `#![no_std]`, `#![forbid(unsafe_code)]` FIPS 180-4 SHA-256 backend and pluggable
+//! streaming [`OtaHasher`] trait for OTA verification (`OD-184`).
+//!
+//! Uses off-the-shelf RustCrypto [`sha2::Sha256`] as the portable software default while
+//! allowing embedded boards to plug in hardware SHA-256 accelerators (e.g. ESP32 `SHA`)
+//! via [`OtaHasher`] without pulling HAL crates into `od-ota`.
+
+use sha2::Digest as _;
 
 /// SHA-256 digest length in bytes.
 pub const SHA256_LEN: usize = 32;
 
-const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
+/// Object-safe streaming SHA-256 engine trait for pluggable software or hardware OTA hashing.
+///
+/// Implementations absorb arbitrary byte chunks via [`update`](Self::update) and produce
+/// the 32-byte FIPS 180-4 digest via [`finalize`](Self::finalize), resetting internal state
+/// so the engine is ready for the next OTA stream. Calling [`reset`](Self::reset) discards
+/// any in-progress hash state (for example after an aborted or rejected OTA attempt).
+pub trait OtaHasher {
+    /// Resets the hasher to the initial FIPS 180-4 state for a new stream.
+    fn reset(&mut self);
 
-const H0: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
+    /// Absorbs `data` into the running SHA-256 digest.
+    fn update(&mut self, data: &[u8]);
 
-/// Streaming SHA-256 hasher (112 bytes state, zero heap).
+    /// Completes the SHA-256 digest, returns the 32-byte output, and resets the engine
+    /// to its initial state for subsequent streams.
+    fn finalize(&mut self) -> [u8; SHA256_LEN];
+}
+
+/// Alias for [`OtaHasher`] emphasizing its role as a pluggable SHA-256 engine.
+pub use OtaHasher as Sha256Engine;
+
+/// Portable pure-Rust streaming SHA-256 hasher backed by [`sha2::Sha256`].
 #[derive(Clone, Debug)]
 pub struct Sha256 {
-    state: [u32; 8],
-    block: [u8; 64],
-    block_len: usize,
-    total_len: u64,
+    inner: sha2::Sha256,
 }
 
 impl Default for Sha256 {
@@ -34,113 +44,45 @@ impl Default for Sha256 {
 }
 
 impl Sha256 {
-    pub const fn new() -> Self {
+    /// Creates a new SHA-256 hasher initialized to the FIPS 180-4 IV.
+    pub fn new() -> Self {
         Self {
-            state: H0,
-            block: [0u8; 64],
-            block_len: 0,
-            total_len: 0,
+            inner: sha2::Sha256::new(),
         }
     }
 
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.block_len > 0 {
-            let take = data.len().min(64 - self.block_len);
-            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
-            self.block_len += take;
-            data = &data[take..];
-            if self.block_len == 64 {
-                let blk = self.block;
-                self.compress(&blk);
-                self.block_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut blk = [0u8; 64];
-            blk.copy_from_slice(&data[..64]);
-            self.compress(&blk);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.block[..data.len()].copy_from_slice(data);
-            self.block_len = data.len();
-        }
+    /// Resets this hasher to the initial FIPS 180-4 IV.
+    pub fn reset(&mut self) {
+        self.inner.reset();
     }
 
-    pub fn finalize(mut self) -> [u8; SHA256_LEN] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.block[self.block_len] = 0x80;
-        self.block_len += 1;
-        if self.block_len > 56 {
-            self.block[self.block_len..64].fill(0);
-            let blk = self.block;
-            self.compress(&blk);
-            self.block_len = 0;
-        }
-        self.block[self.block_len..56].fill(0);
-        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let blk = self.block;
-        self.compress(&blk);
-
-        let mut out = [0u8; SHA256_LEN];
-        for (i, &word) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
+    /// Absorbs `data` into the running digest.
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
     }
 
+    /// Consumes this hasher and returns the 32-byte FIPS 180-4 digest.
+    pub fn finalize(self) -> [u8; SHA256_LEN] {
+        self.inner.finalize().into()
+    }
+
+    /// Computes the one-shot SHA-256 digest of `data`.
     pub fn digest(data: &[u8]) -> [u8; SHA256_LEN] {
-        let mut h = Self::new();
-        h.update(data);
-        h.finalize()
+        sha2::Sha256::digest(data).into()
+    }
+}
+
+impl OtaHasher for Sha256 {
+    fn reset(&mut self) {
+        self.inner.reset();
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
+    fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+    fn finalize(&mut self) -> [u8; SHA256_LEN] {
+        self.inner.finalize_reset().into()
     }
 }
 
@@ -182,5 +124,21 @@ mod tests {
                 0x19, 0xdb, 0x06, 0xc1,
             ]
         );
+    }
+
+    #[test]
+    fn ota_hasher_trait_supports_reset_and_reuse() {
+        let mut sw = Sha256::new();
+        let hasher: &mut dyn OtaHasher = &mut sw;
+        hasher.update(b"aborted partial stream");
+        hasher.reset();
+        hasher.update(b"abc");
+        assert_eq!(hasher.finalize(), Sha256::digest(b"abc"));
+        // finalize() resets state for the next stream
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        for chunk in msg.chunks(5) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize(), Sha256::digest(msg));
     }
 }

@@ -1,16 +1,15 @@
 //! Pinned OpenDisplay SEC2 primitives and KDF (`SECURITY_V2.md` §2, §8, §9).
 //!
-//! All helpers are allocation-free and `no_std`.
+//! All helpers are allocation-free and `no_std`. Every KDF / CMAC / key-wrap helper has a
+//! `*_with_engine` variant accepting any [`BlockCipher128`] (e.g. hardware AES-128); the
+//! default functions delegate to [`SoftwareAes128`].
 
 use core::fmt;
 
-use aes::Aes128;
-use ccm::aead::{AeadInPlace, KeyInit};
-use ccm::consts::{U12, U13};
-use ccm::Ccm;
-use cmac::Mac;
 use od_proto::crypto::{CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN};
 use zeroize::Zeroize;
+
+use crate::{ccm_open_in_place, ccm_seal_in_place, cmac_parts, BlockCipher128, SoftwareAes128};
 
 /// SEC2 protocol version byte embedded in transcripts.
 pub const SEC2_VERSION: u8 = 0x02;
@@ -57,33 +56,35 @@ fn validate_label_and_ctx(label: &str, ctx_len: usize) -> Result<(), KdfError> {
     Ok(())
 }
 
-/// Computes AES-128-CMAC (RFC 4493) over `msg`.
+/// Computes AES-128-CMAC (RFC 4493) over `msg` using any [`BlockCipher128`].
+pub fn aes128_cmac_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
+    key: &[u8; CRYPTO_KEY_LEN],
+    msg: &[u8],
+) -> [u8; 16] {
+    cmac_parts(engine, key, &[msg])
+}
+
+/// Computes AES-128-CMAC (RFC 4493) over `msg` using [`SoftwareAes128`].
 pub fn aes128_cmac(key: &[u8; CRYPTO_KEY_LEN], msg: &[u8]) -> [u8; 16] {
-    let mut mac = <cmac::Cmac<Aes128> as Mac>::new_from_slice(key)
-        .expect("16-byte key is always valid for AES-128-CMAC");
-    mac.update(msg);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&mac.finalize().into_bytes());
-    out
+    aes128_cmac_with_engine(&SoftwareAes128, key, msg)
 }
 
-/// Computes AES-128-CMAC over a sequence of disjoint slices (zero-copy).
-fn aes128_cmac_parts(key: &[u8; CRYPTO_KEY_LEN], parts: &[&[u8]]) -> [u8; 16] {
-    let mut mac = <cmac::Cmac<Aes128> as Mac>::new_from_slice(key)
-        .expect("16-byte key is always valid for AES-128-CMAC");
-    for part in parts {
-        mac.update(part);
-    }
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&mac.finalize().into_bytes());
-    out
+/// SP 800-56C two-step extraction over any [`BlockCipher128`]: `PRK = CMAC(salt, Z)`.
+/// Passing `None` uses the 16-byte all-zero salt (claim flow).
+pub fn extract_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
+    salt: Option<&[u8; CRYPTO_KEY_LEN]>,
+    z: &[u8; 32],
+) -> [u8; 16] {
+    let zero = [0u8; CRYPTO_KEY_LEN];
+    aes128_cmac_with_engine(engine, salt.unwrap_or(&zero), z)
 }
 
-/// SP 800-56C two-step extraction: `PRK = CMAC(salt, Z)`.
+/// SP 800-56C two-step extraction using [`SoftwareAes128`]: `PRK = CMAC(salt, Z)`.
 /// Passing `None` uses the 16-byte all-zero salt (claim flow).
 pub fn extract(salt: Option<&[u8; CRYPTO_KEY_LEN]>, z: &[u8; 32]) -> [u8; 16] {
-    let zero = [0u8; CRYPTO_KEY_LEN];
-    aes128_cmac(salt.unwrap_or(&zero), z)
+    extract_with_engine(&SoftwareAes128, salt, z)
 }
 
 /// Encodes `0x01 || Label || 0x00 || Context || 0x00 0x80` into `out` and returns the written length.
@@ -105,17 +106,29 @@ pub fn kdf_input(label: &str, ctx: &[u8], out: &mut [u8; KDF_IN_MAX]) -> Result<
     Ok(n)
 }
 
-/// `KDF(K_in, Label, Context) = CMAC(K_in, 0x01 || Label || 0x00 || Context || 0x00 0x80)`.
-pub fn kdf(
+/// `KDF(K_in, Label, Context) = CMAC(K_in, 0x01 || Label || 0x00 || Context || 0x00 0x80)`
+/// over any [`BlockCipher128`].
+pub fn kdf_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
     k_in: &[u8; CRYPTO_KEY_LEN],
     label: &str,
     ctx: &[u8],
 ) -> Result<[u8; CRYPTO_KEY_LEN], KdfError> {
     let mut buf = [0u8; KDF_IN_MAX];
     let len = kdf_input(label, ctx, &mut buf)?;
-    let out = aes128_cmac(k_in, &buf[..len]);
+    let out = aes128_cmac_with_engine(engine, k_in, &buf[..len]);
     buf.zeroize();
     Ok(out)
+}
+
+/// `KDF(K_in, Label, Context) = CMAC(K_in, 0x01 || Label || 0x00 || Context || 0x00 0x80)`
+/// using [`SoftwareAes128`].
+pub fn kdf(
+    k_in: &[u8; CRYPTO_KEY_LEN],
+    label: &str,
+    ctx: &[u8],
+) -> Result<[u8; CRYPTO_KEY_LEN], KdfError> {
+    kdf_with_engine(&SoftwareAes128, k_in, label, ctx)
 }
 
 /// Keys derived from `K_dev` (`SECURITY_V2.md` §2.2). Redacted in `Debug`, zeroized on drop.
@@ -141,18 +154,31 @@ impl Drop for KeyHierarchy {
     }
 }
 
-/// Derives `K_ext`, `K_conf`, `K_lan`, and `K_v1_derived` from `K_dev` and `uid`.
-pub fn key_hierarchy(k_dev: &[u8; CRYPTO_KEY_LEN], uid: &[u8; UID_LEN]) -> KeyHierarchy {
+/// Derives `K_ext`, `K_conf`, `K_lan`, and `K_v1_derived` from `K_dev` and `uid`
+/// over any [`BlockCipher128`].
+pub fn key_hierarchy_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
+    k_dev: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+) -> KeyHierarchy {
     KeyHierarchy {
-        k_ext: kdf(k_dev, "OD2/k-ext", uid).expect("valid fixed label/uid"),
-        k_conf: kdf(k_dev, "OD2/k-conf", uid).expect("valid fixed label/uid"),
-        k_lan: kdf(k_dev, "OD2/k-lan", uid).expect("valid fixed label/uid"),
-        k_v1_derived: kdf(k_dev, "OD2/v1-compat", uid).expect("valid fixed label/uid"),
+        k_ext: kdf_with_engine(engine, k_dev, "OD2/k-ext", uid).expect("valid fixed label/uid"),
+        k_conf: kdf_with_engine(engine, k_dev, "OD2/k-conf", uid).expect("valid fixed label/uid"),
+        k_lan: kdf_with_engine(engine, k_dev, "OD2/k-lan", uid).expect("valid fixed label/uid"),
+        k_v1_derived: kdf_with_engine(engine, k_dev, "OD2/v1-compat", uid)
+            .expect("valid fixed label/uid"),
     }
 }
 
-/// `0x27` key at rest (`SECURITY_V2.md` §10.2).
-pub fn k_v1_at_rest(
+/// Derives `K_ext`, `K_conf`, `K_lan`, and `K_v1_derived` from `K_dev` and `uid`
+/// using [`SoftwareAes128`].
+pub fn key_hierarchy(k_dev: &[u8; CRYPTO_KEY_LEN], uid: &[u8; UID_LEN]) -> KeyHierarchy {
+    key_hierarchy_with_engine(&SoftwareAes128, k_dev, uid)
+}
+
+/// `0x27` key at rest (`SECURITY_V2.md` §10.2) over any [`BlockCipher128`].
+pub fn k_v1_at_rest_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
     k_dev: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
     legacy_unrotated: bool,
@@ -160,8 +186,17 @@ pub fn k_v1_at_rest(
     if legacy_unrotated {
         *k_dev
     } else {
-        kdf(k_dev, "OD2/v1-compat", uid).expect("valid fixed label/uid")
+        kdf_with_engine(engine, k_dev, "OD2/v1-compat", uid).expect("valid fixed label/uid")
     }
+}
+
+/// `0x27` key at rest (`SECURITY_V2.md` §10.2) using [`SoftwareAes128`].
+pub fn k_v1_at_rest(
+    k_dev: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+    legacy_unrotated: bool,
+) -> [u8; CRYPTO_KEY_LEN] {
+    k_v1_at_rest_with_engine(&SoftwareAes128, k_dev, uid, legacy_unrotated)
 }
 
 /// Directional record keys and session ID derived from a claim (`Tc`) or auth (`Ta`) transcript.
@@ -185,29 +220,67 @@ impl Drop for SessionKeys {
     }
 }
 
-/// Derives `k_h2d`, `k_d2h`, and `sid` from `prk` and a valid 178- or 179-byte transcript.
-pub fn session_keys(
+/// Derives `k_h2d`, `k_d2h`, and `sid` from `prk` and a valid 178- or 179-byte transcript
+/// over any [`BlockCipher128`].
+pub fn session_keys_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
     prk: &[u8; CRYPTO_KEY_LEN],
     transcript: &[u8],
 ) -> Result<SessionKeys, KdfError> {
     Ok(SessionKeys {
-        k_h2d: kdf(prk, "OD2/h2d", transcript)?,
-        k_d2h: kdf(prk, "OD2/d2h", transcript)?,
-        sid: kdf(prk, "OD2/sid", transcript)?,
+        k_h2d: kdf_with_engine(engine, prk, "OD2/h2d", transcript)?,
+        k_d2h: kdf_with_engine(engine, prk, "OD2/d2h", transcript)?,
+        sid: kdf_with_engine(engine, prk, "OD2/sid", transcript)?,
     })
 }
 
-/// `Cd = CMAC(Nd, "OD2/commit" || uid || Qd || Qc)` (`SECURITY_V2.md` §8.3).
+/// Derives `k_h2d`, `k_d2h`, and `sid` from `prk` and a valid 178- or 179-byte transcript
+/// using [`SoftwareAes128`].
+pub fn session_keys(
+    prk: &[u8; CRYPTO_KEY_LEN],
+    transcript: &[u8],
+) -> Result<SessionKeys, KdfError> {
+    session_keys_with_engine(&SoftwareAes128, prk, transcript)
+}
+
+/// `Cd = CMAC(Nd, "OD2/commit" || uid || Qd || Qc)` (`SECURITY_V2.md` §8.3)
+/// over any [`BlockCipher128`].
+pub fn commitment_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
+    nd: &[u8; 16],
+    uid: &[u8; UID_LEN],
+    qd: &[u8; POINT_LEN],
+    qc: &[u8; POINT_LEN],
+) -> [u8; 16] {
+    cmac_parts(engine, nd, &[b"OD2/commit", uid, qd, qc])
+}
+
+/// `Cd = CMAC(Nd, "OD2/commit" || uid || Qd || Qc)` (`SECURITY_V2.md` §8.3)
+/// using [`SoftwareAes128`].
 pub fn commitment(
     nd: &[u8; 16],
     uid: &[u8; UID_LEN],
     qd: &[u8; POINT_LEN],
     qc: &[u8; POINT_LEN],
 ) -> [u8; 16] {
-    aes128_cmac_parts(nd, &[b"OD2/commit", uid, qd, qc])
+    commitment_with_engine(&SoftwareAes128, nd, uid, qd, qc)
 }
 
-/// `CMAC(Nc, "OD2/code" || uid || Qc || Qd || Nd)` (`SECURITY_V2.md` §8.4).
+/// `CMAC(Nc, "OD2/code" || uid || Qc || Qd || Nd)` (`SECURITY_V2.md` §8.4)
+/// over any [`BlockCipher128`].
+pub fn code_raw_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
+    nc: &[u8; 16],
+    uid: &[u8; UID_LEN],
+    qc: &[u8; POINT_LEN],
+    qd: &[u8; POINT_LEN],
+    nd: &[u8; 16],
+) -> [u8; 16] {
+    cmac_parts(engine, nc, &[b"OD2/code", uid, qc, qd, nd])
+}
+
+/// `CMAC(Nc, "OD2/code" || uid || Qc || Qd || Nd)` (`SECURITY_V2.md` §8.4)
+/// using [`SoftwareAes128`].
 pub fn code_raw(
     nc: &[u8; 16],
     uid: &[u8; UID_LEN],
@@ -215,7 +288,7 @@ pub fn code_raw(
     qd: &[u8; POINT_LEN],
     nd: &[u8; 16],
 ) -> [u8; 16] {
-    aes128_cmac_parts(nc, &[b"OD2/code", uid, qc, qd, nd])
+    code_raw_with_engine(&SoftwareAes128, nc, uid, qc, qd, nd)
 }
 
 /// Numeric 6-digit verification code (`0..=999_999`): `u32_be(raw[12..16]) % 1_000_000`.
@@ -273,17 +346,18 @@ pub fn wrap_aad(uid: &[u8; UID_LEN]) -> [u8; 16] {
     out
 }
 
-/// Wraps a 16-byte `K_new` with `k_wrap`, returning `ciphertext(16) || tag(12)` (`W`).
-pub fn wrap_claim_key(
+/// Wraps a 16-byte `K_new` with `k_wrap` over any [`BlockCipher128`], returning
+/// `ciphertext(16) || tag(12)` (`W`).
+pub fn wrap_claim_key_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
     k_wrap: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
     k_new: &[u8; CRYPTO_KEY_LEN],
 ) -> [u8; CRYPTO_KEY_LEN + CRYPTO_TAG_LEN] {
-    let cipher = Ccm::<Aes128, U12, U13>::new(k_wrap.into());
     let aad = wrap_aad(uid);
     let mut ct = *k_new;
-    let tag = cipher
-        .encrypt_in_place_detached((&WRAP_NONCE).into(), &aad, &mut ct)
+    let mut tag = [0u8; CRYPTO_TAG_LEN];
+    ccm_seal_in_place(engine, k_wrap, &WRAP_NONCE, &aad, &mut ct, &mut tag)
         .expect("16-byte wrap payload fits AES-128-CCM");
     let mut out = [0u8; CRYPTO_KEY_LEN + CRYPTO_TAG_LEN];
     out[..CRYPTO_KEY_LEN].copy_from_slice(&ct);
@@ -292,28 +366,46 @@ pub fn wrap_claim_key(
     out
 }
 
-/// Unwraps `W` (`ciphertext(16) || tag(12)`) with `k_wrap`, returning `K_new` or `None` on bad tag.
-pub fn unwrap_claim_key(
+/// Wraps a 16-byte `K_new` with `k_wrap` using [`SoftwareAes128`], returning
+/// `ciphertext(16) || tag(12)` (`W`).
+pub fn wrap_claim_key(
+    k_wrap: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+    k_new: &[u8; CRYPTO_KEY_LEN],
+) -> [u8; CRYPTO_KEY_LEN + CRYPTO_TAG_LEN] {
+    wrap_claim_key_with_engine(&SoftwareAes128, k_wrap, uid, k_new)
+}
+
+/// Unwraps `W` (`ciphertext(16) || tag(12)`) with `k_wrap` over any [`BlockCipher128`],
+/// returning `K_new` or `None` on bad tag.
+pub fn unwrap_claim_key_with_engine<A: BlockCipher128 + ?Sized>(
+    engine: &A,
     k_wrap: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
     wrapped: &[u8; CRYPTO_KEY_LEN + CRYPTO_TAG_LEN],
 ) -> Option<[u8; CRYPTO_KEY_LEN]> {
-    let cipher = Ccm::<Aes128, U12, U13>::new(k_wrap.into());
     let aad = wrap_aad(uid);
     let mut plain = [0u8; CRYPTO_KEY_LEN];
     plain.copy_from_slice(&wrapped[..CRYPTO_KEY_LEN]);
     let tag: &[u8; CRYPTO_TAG_LEN] = wrapped[CRYPTO_KEY_LEN..]
         .try_into()
         .expect("exact tag slice");
-    if cipher
-        .decrypt_in_place_detached((&WRAP_NONCE).into(), &aad, &mut plain, tag.into())
-        .is_ok()
-    {
+    if ccm_open_in_place(engine, k_wrap, &WRAP_NONCE, &aad, &mut plain, tag).is_ok() {
         Some(plain)
     } else {
         plain.zeroize();
         None
     }
+}
+
+/// Unwraps `W` (`ciphertext(16) || tag(12)`) with `k_wrap` using [`SoftwareAes128`],
+/// returning `K_new` or `None` on bad tag.
+pub fn unwrap_claim_key(
+    k_wrap: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+    wrapped: &[u8; CRYPTO_KEY_LEN + CRYPTO_TAG_LEN],
+) -> Option<[u8; CRYPTO_KEY_LEN]> {
+    unwrap_claim_key_with_engine(&SoftwareAes128, k_wrap, uid, wrapped)
 }
 
 #[cfg(feature = "ecdh")]

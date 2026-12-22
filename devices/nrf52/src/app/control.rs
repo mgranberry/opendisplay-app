@@ -42,9 +42,10 @@ pub fn sec2_uid() -> [u8; 8] {
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
-/// Shared nRF52 board cryptography & SEC2 claim-window provider (`OD-29`).
+/// Shared nRF52 board cryptography & SEC2 claim-window provider (`OD-29`, `OD-184`).
 pub(super) struct NrfBoardCrypto {
     pub(super) auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
+    pub(super) hw_aes: Option<&'static od_nrf::crypto::NrfHwAes<'static>>,
 }
 
 impl BoardCrypto for NrfBoardCrypto {
@@ -54,6 +55,13 @@ impl BoardCrypto for NrfBoardCrypto {
         };
         rng.fill_bytes(dest);
         true
+    }
+
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        match self.hw_aes {
+            Some(hw) => hw,
+            None => &od_device::control::SoftwareAes128,
+        }
     }
 
     fn sec2_uid(&self) -> [u8; 8] {
@@ -241,7 +249,10 @@ impl<'d> NrfConfigPersistence<'d> {
             hooks: NrfBleHooks {
                 active_config,
                 has_wake_source: false,
-                crypto: NrfBoardCrypto { auth_rng: None },
+                crypto: NrfBoardCrypto {
+                    auth_rng: None,
+                    hw_aes: None,
+                },
             },
         }
     }
@@ -484,6 +495,10 @@ impl BootConfig<'_> {
         ble_seed[0] ^= 0xA5;
         self.persistence.hooks.crypto.auth_rng =
             Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
+    }
+
+    pub fn set_hw_aes(&mut self, hw_aes: &'static od_nrf::crypto::NrfHwAes<'static>) {
+        self.persistence.hooks.crypto.hw_aes = Some(hw_aes);
     }
 
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {

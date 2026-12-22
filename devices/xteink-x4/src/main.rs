@@ -566,6 +566,16 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         );
         hw
     };
+    let hw_sha: &'static od_esp32::crypto::EspHwSha256<'static> = {
+        static HW_SHA: StaticCell<od_esp32::crypto::EspHwSha256<'static>> = StaticCell::new();
+        let hw = HW_SHA.init(od_esp32::crypto::EspHwSha256::new(peripherals.SHA));
+        let ok = od_esp32::crypto::verify_hw_sha256_matches_software(hw);
+        esp_println::println!(
+            "crypto: esp32c3 hw-sha256 vs sw-sha256 parity {}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+        hw
+    };
     let (deep_sleep, cpu_pd) =
         od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
     let mut wdt = timer.wdt;
@@ -802,6 +812,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 #[cfg(feature = "wifi")]
                 peripherals.WIFI,
                 hw_aes,
+                hw_sha,
                 epd_spi,
                 epd_dc,
                 epd_rst,

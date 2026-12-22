@@ -439,6 +439,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             od_nrf::power::reboot();
         };
         let ble_auth_rng = persistence.hooks.crypto.auth_rng.take();
+        let hw_aes = persistence.hooks.crypto.hw_aes;
         let persistence_mutex = embassy_sync::mutex::Mutex::<
             embassy_sync::blocking_mutex::raw::NoopRawMutex,
             _,
@@ -451,6 +452,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 has_wake_source,
                 crypto: NrfBoardCrypto {
                     auth_rng: ble_auth_rng,
+                    hw_aes,
                 },
             },
         );
@@ -481,6 +483,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     has_wake_source,
                     crypto: NrfBoardCrypto {
                         auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
+                        hw_aes,
                     },
                 },
                 ident: od_device::control::DeviceIdentConfig {
@@ -637,6 +640,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     }
 
     let has_wake_source = persistence.hooks.has_wake_source;
+    let hw_aes = persistence.hooks.crypto.hw_aes;
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
     let persistence_mutex = embassy_sync::mutex::Mutex::<
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
@@ -651,6 +655,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             has_wake_source,
             crypto: NrfBoardCrypto {
                 auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
+                hw_aes,
             },
         },
         ident: od_device::control::DeviceIdentConfig {

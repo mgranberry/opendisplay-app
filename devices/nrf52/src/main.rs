@@ -837,6 +837,24 @@ async fn main(spawner: Spawner) {
         boot_cfg.set_auth_seed(auth_seed);
     }
 
+    // Bring up MPSL-arbitrated nRF52840 hardware AES-128 ECB and verify parity vs SW AES (`OD-184`).
+    {
+        static HW_AES: StaticCell<od_nrf::crypto::NrfHwAes<'static>> = StaticCell::new();
+        let hw_aes = HW_AES.init(od_nrf::crypto::NrfHwAes::new(mpsl));
+        let ok = od_nrf::crypto::verify_hw_aes_engine_matches_software(hw_aes);
+        defmt::info!(
+            "crypto: nrf52840 hw-aes (mpsl ecb) vs sw-aes parity {}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+        usb_println!(
+            "crypto: nrf52840 hw-aes (mpsl ecb) vs sw-aes parity {}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+        if ok {
+            boot_cfg.set_hw_aes(hw_aes);
+        }
+    }
+
     #[cfg(feature = "thread")]
     let thread_radio = {
         let mut ot_seed = [0u8; 32];

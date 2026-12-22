@@ -19,8 +19,10 @@ Shared `no_std` ESP32 / ESP32-C3 platform adapter crate for OpenDisplay firmware
 | Reserved NOR flash region (config + bond) | `storage::EspFlashRegion` ([src/lib.rs](src/lib.rs#L450-L580)) | `flash: Flash<'d, Blocking>`, `base_offset: u32` (4 sectors = 16 KiB) | `NorFlashRegion` (`0..3`) and `BondSector` (sector `3`) methods | `od_device::storage::PersistentConfigStore`, `od_device_ble::offline_erase::OfflineEraseFlash`; 4-byte-aligned DRAM reads/writes using `od_device::storage::WordProgram` |
 | ADC averaging & ladder sampling | `adc::read_averaged`, `read_averaged_async`, `read_ladder_async`, `read_averaged_with_enable` ([src/lib.rs](src/lib.rs#L584-L686)) | Stateless adapters (async path holds temporary `WakeLock` during conversion) | Board boot & monitor tasks | Reads calibrated battery mV or raw ladder counts; `read_ladder_async` fast-paths idle (`>= idle_threshold`) to 1 sample, otherwise averages `ADC_AVG_SAMPLES` (8) |
 | Internal temperature sampling | `tsens::read_half_c` ([src/lib.rs](src/lib.rs#L689-L704)) | Stateless adapter over `TemperatureSensor` | Board monitor task | Returns rounded 0.5 °C `i16` for OpenDisplay MSD |
-| Hardware TRNG adapter | `crypto::EspRngSource` ([src/crypto.rs](src/crypto.rs#L17-L44)) | Stateless wrapper around `esp_hal::rng::Rng` | Callers invoking `fill_bytes` / `RandomSource::fill_random` | `od-crypto-rust` (`RustCryptoBackend`) and board `BoardCrypto` implementations |
-| Hardware AES-128 block engine & self-test | `crypto::EspHwAes`, `EspCryptoBackend`, `EspHwCryptoBackend`, `verify_hw_aes_engine_matches_software`, `verify_hw_aes_matches_software` ([src/crypto.rs](src/crypto.rs#L47-L203)) | `aes: RefCell<Aes<'d>>` | `BlockCipher128::encrypt_block` (borrows `RefCell` mutably per block) | `od-crypto-rust` (`ccm::Ccm`, `cmac::Cmac`) via `BoardCrypto::aes_engine`; parity helpers compare HW vs `SoftwareAes128` on a pinned v1 vector |
+| Hardware TRNG adapter | `crypto::EspRngSource` ([src/crypto.rs](src/crypto.rs)) | Stateless wrapper around `esp_hal::rng::Rng` | Callers invoking `fill_bytes` / `RandomSource::fill_random` | `od-crypto-rust` (`RustCryptoBackend`) and board `BoardCrypto` implementations |
+| Hardware AES-128 block engine & self-test (`feature = "hw-aes"`) | `crypto::EspHwAes`, `EspHwCryptoBackend`, `new_hw_crypto_backend`, `verify_hw_aes_engine_matches_software`, `verify_hw_aes_matches_software` ([src/crypto.rs](src/crypto.rs)) | `aes: RefCell<Aes<'d>>` | `BlockCipher128::encrypt_block` (borrows `RefCell` mutably per block) | `od-crypto-rust` (`ccm::Ccm`, `cmac::Cmac`, `v1`/`sec2` KDFs) via `BoardCrypto::aes_engine`; parity helpers compare HW vs `SoftwareAes128` on a pinned v1 vector |
+| Hardware SHA-256 streaming engine & self-test (`feature = "hw-sha"`) | `crypto::EspHwSha256`, `EspHwSha256Ref`, `verify_hw_sha256_matches_software` ([src/crypto.rs](src/crypto.rs)) | `digest: RefCell<ShaDigest<'d, Sha256, Sha<'d>>>`, `dirty: Cell<bool>` | `OtaHasher::{reset, update, finalize}` | `od-ota::sha256::OtaHasher` wired through `EspOtaSink::ota_hasher` (BLE + Wi-Fi OTA on `xteink-x4`); parity helper checks empty, aborted-reset `"abc"`, and 56-byte chunked FIPS 180-4 vectors vs `od_ota::sha256::Sha256` |
+| Hardware ECC P-256 accelerator (`feature = "hw-ecc"`) | `crypto::EspHwEcc` ([src/crypto.rs](src/crypto.rs)) | `ecc: RefCell<Ecc<'d, Blocking>>` | `scalar_mult_p256` | Compiled ONLY on chips with HW ECC (`ESP32-C2`, `C5`, `C6`, `H2`); zero ECC code compiled on `ESP32-C3`/`S3` |
 | EPD driver re-export | `pub use od_device::epd;` ([src/lib.rs](src/lib.rs#L582)) | Delegated (none) | Delegated to `od-device` | Re-exports `od_device::epd` for ESP32 board crates |
 
 ## Architecture Diagram
@@ -70,13 +72,28 @@ flowchart LR
 | `EspPanelPowerGate` ([src/lib.rs](src/lib.rs#L226-L287)) | `new(rail, pins, initially_powered)` | `power_on()` (if `Some(rail)` and `!powered`): enables rail -> waits `PANEL_RAIL_WAKE_SETTLE_MS` -> restores `CS` HIGH, `SCK`/`MOSI` LOW -> `powered = true`. `power_off()`: drives `CS`/`SCK`/`MOSI` LOW -> waits 1 ms -> disables rail -> `powered = false` | When `rail` is `None`, all methods are no-ops; `switches_power_rail()` returns `false` |
 | `EspFlashRegion` ([src/lib.rs](src/lib.rs#L456-L580)) | `new(flash, base_offset)` validates 4 KiB alignment and `base_offset + 16 KiB <= capacity` | `read` / `write` / `erase_sector` bound-checked to sectors `0..STORE_SECTORS`; `*_bond` bound-checked to sector `3` (`BOND_SECTOR_INDEX`) | Out-of-bounds or unaligned requests return `Err(FlashError::OutOfBounds \| NotAligned)` without issuing ROM flash ops |
 
+## ESP32\* Hardware Crypto Capability Matrix (`OD-184`)
+
+Each board crate enables ONLY the Cargo features matching peripherals its silicon actually has and uses, so unsupported peripheral drivers are never compiled or linked:
+
+| Chip | TRNG (`esp_hal::rng`) | HW AES-128 (`hw-aes`) | HW SHA-256 (`hw-sha`) | HW ECC P-256 (`hw-ecc`) | Active Board Crate |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **ESP32** | Yes (always on) | Yes (`AES`) | Yes (`SHA`) | No (SW `p256`) | — |
+| **ESP32-S2** | Yes (always on) | Yes (`AES`) | Yes (`SHA`) | No (SW `p256`) | — |
+| **ESP32-S3** | Yes (always on) | Yes (`AES`) | Yes (`SHA`) | No (SW `p256`) | — |
+| **ESP32-C2** | Yes (always on) | **No** (SW `SoftwareAes128`) | Yes (`SHA`) | Yes (`ECC`) | — |
+| **ESP32-C3** | Yes (always on) | Yes (`AES`) | Yes (`SHA`) | **No** (SW `p256`, zero ECC compiled) | `devices/xteink-x4` (`esp32c3`, `hw-aes`, `hw-sha`) |
+| **ESP32-C5** | Yes (always on) | Yes (`AES`) | Yes (`SHA`) | Yes (`ECC`) | — |
+| **ESP32-C6** | Yes (always on) | Yes (`AES`) | Yes (`SHA`) | Yes (`ECC`) | — |
+| **ESP32-H2** | Yes (always on) | Yes (`AES`) | Yes (`SHA`) | Yes (`ECC`) | — |
+
 ## Invariants, Evidence, and Gaps
 
 | Invariant | Enforcement | Evidence / Gap |
 | --- | --- | --- |
 | Flash accesses stay within the 4 reserved sectors (`base_offset..base_offset + 16 KiB`) and are 4 KiB aligned at `new()` | Checked arithmetic in `EspFlashRegion::new`, `bond_addr`, `NorFlashRegion::{read, write, erase_sector}` ([src/lib.rs](src/lib.rs#L465-L579)) | Code inspection only; **gap**: no host unit tests or Kani proofs in `od-esp32` (target-only `no_std` crate) |
 | Flash ROM writes are 4-byte aligned, reside in internal DRAM, and never span a 64-byte boundary | `EspFlashRegion::program_at` stages through local `[u32; 16]` and `od_device::storage::WordProgram::first` ([src/lib.rs](src/lib.rs#L502-L523)) | `WordProgram` chunking is tested in `od-device` ([crates/od-device/src/storage.rs](../../crates/od-device/src/storage.rs)); **gap**: `unsafe { self.flash.write(...) }` and `erase` are verified on hardware only |
-| Hardware AES-128 produces bit-for-bit identical CCM-12 and CMAC output to `SoftwareAes128` | On-chip parity checks `verify_hw_aes_engine_matches_software` and `verify_hw_aes_matches_software` ([src/crypto.rs](src/crypto.rs#L87-L203)) | Executed at every `xteink-x4` boot ([../xteink-x4/src/main.rs](../xteink-x4/src/main.rs#L618-L625)); **gap**: parity failure is logged by callers rather than hard-halting unless callers enforce it |
+| Hardware AES-128 & SHA-256 produce bit-for-bit identical output to software references | On-chip parity checks `verify_hw_aes_engine_matches_software`, `verify_hw_aes_matches_software`, and `verify_hw_sha256_matches_software` ([src/crypto.rs](src/crypto.rs)) | Executed at every `xteink-x4` boot ([../xteink-x4/src/main.rs](../xteink-x4/src/main.rs)); parity failure is logged on console |
 | `EspHwAes` non-reentrant `RefCell` borrow safety | `RefCell<Aes<'d>>` panics on reentrant borrow ([src/crypto.rs](src/crypto.rs#L48-L65)) | Safe on single-core cooperative Embassy executors without ISR callers; **gap**: would panic if called from an interrupt or multi-core context |
 | Async ADC keeps SAR powered across light sleep | Local `WakeLock::new()` guard in `adc::sample_async` ([src/lib.rs](src/lib.rs#L646-L658)) | RAII drop guard; **gap**: verified on hardware only |
 | `enter_timed_deep_sleep` `LPWR::steal()` does not alias active `LowPower` users | Steal occurs immediately before `deep_sleep.deep_sleep()` (`-> !`) ([src/lib.rs](src/lib.rs#L368-L374)) | Audited by inspection; **gap**: no compile-time proof preventing a caller from holding a separate `LowPower` handle |
