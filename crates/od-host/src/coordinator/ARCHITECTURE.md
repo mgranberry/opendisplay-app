@@ -27,6 +27,7 @@ The multiplexer is split into two layers:
 | `discovery.rs` | `ingest_discovery_at`, provisional-to-canonical alias reconciliation, DHCP IP reassignment detachment, `MsdFlags::reboot_flag()` invalidation, and `clear_provisional_conflicts`. |
 | `routing.rs` | `validate_admission`, `route_permitted`, and `select_eligible_route` (`Automatic` ranking: verified LAN > verified BLE > unverified LAN > unverified BLE). |
 | `state.rs` | Per-device `DeviceState`, `ActiveJob`, `ActivePhase`, `LinkState`, `AuthSlot`, `InFlightWrite` (`WriteKind`), and `IdentityConflict`. |
+| `step_plan.rs` | Pure `select_upload_path` and `classify_completed_step_result` helpers extracted from `start_current_step` and `complete_driver_step`. |
 | `events.rs` | Transport & auth event handlers (`on_connected`, `on_connect_failed`, `on_write_completed`, `on_notification`, `on_disconnected`, `on_ordered_drain_completed`, `on_receive_path_retired`, `on_auth_completed`). |
 | `cache.rs` | Bounded FIFO `ResultCache` (count + TTL eviction, caller ownership) and `ProgressBroker` (coalescing latest-value subscriptions, `max_progress_subscriptions`). |
 | `invariants.rs` | `Coordinator::debug_check_invariants` runtime oracle checking job/byte conservation, registry bijections, `hw_confirmed_routes`, and `ActivePhase` ↔ `LinkState` consistency. |

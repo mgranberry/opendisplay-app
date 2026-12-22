@@ -32,6 +32,7 @@ mod invariants;
 pub mod ports;
 mod routing;
 mod state;
+mod step_plan;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -1743,18 +1744,13 @@ impl<S: Storage> Coordinator<S> {
                         Ok(plan) => {
                             spec.prefer_compression = plan.encoding
                                 == od_proto::upload_policy::UploadEncoding::Compressed;
-                            let path = if spec.drive_mode.is_some() {
-                                if transfer_caps.supports_pipe
-                                    && !spec.want_partial
-                                    && !drive_pipe_unsupported
-                                {
-                                    UploadPath::Pipe
-                                } else {
-                                    UploadPath::Direct
-                                }
-                            } else {
-                                plan.path
-                            };
+                            let path = step_plan::select_upload_path(
+                                spec.drive_mode.is_some(),
+                                spec.want_partial,
+                                transfer_caps.supports_pipe,
+                                drive_pipe_unsupported,
+                                plan.path,
+                            );
                             match path {
                                 UploadPath::Pipe => PipeUploadDriver::start(
                                     now_ms,
@@ -2419,39 +2415,21 @@ impl<S: Storage> Coordinator<S> {
                         ),
                     },
                 );
-                match prev_phase {
-                    ActivePhase::RunningDriver {
-                        kind: RunningStepKind::ReconnectIdentityVerify { .. },
-                        ..
-                    } => {
-                        if let Some(rid) = active.chosen_route {
-                            active
-                                .step_results
-                                .push(StepResult::Reconnected { route_id: rid });
+                let completed = match prev_phase {
+                    ActivePhase::RunningDriver { kind, .. } => {
+                        if matches!(kind, RunningStepKind::ReconnectIdentityVerify { .. }) {
+                            active.staged_route_id = None;
                         }
-                        active.staged_route_id = None;
+                        step_plan::classify_completed_step_result(
+                            &kind,
+                            active.chosen_route,
+                            step_res,
+                        )
                     }
-                    ActivePhase::RunningDriver {
-                        kind: RunningStepKind::VerifyOrRecover { label },
-                        ..
-                    } => {
-                        active.step_results.push(StepResult::Verified { label });
-                    }
-                    ActivePhase::RunningDriver {
-                        kind: RunningStepKind::Reconcile,
-                        ..
-                    } => {
-                        if let StepResult::ConfigRead { capabilities, .. } = step_res {
-                            active
-                                .step_results
-                                .push(StepResult::Reconciled { capabilities });
-                        } else {
-                            active.step_results.push(step_res);
-                        }
-                    }
-                    _ => {
-                        active.step_results.push(step_res);
-                    }
+                    _ => Some(step_res),
+                };
+                if let Some(res) = completed {
+                    active.step_results.push(res);
                 }
                 active.step_index += 1;
             }
