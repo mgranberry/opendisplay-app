@@ -1,9 +1,23 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/ble/ble_disconnect_recovery.dart';
 
 void main() {
+  test('OD-163: ble_disconnect_recovery imports only pure dart:async', () {
+    final source = File('lib/src/ble/ble_disconnect_recovery.dart').readAsStringSync();
+    final directives = RegExp(
+      r'''^\s*(?:import|export|part)\s+['"]([^'"]+)['"]''',
+      multiLine: true,
+    ).allMatches(source).map((m) => m.group(1)!).toList();
+    expect(
+      directives,
+      equals(['dart:async']),
+      reason: 'BLE recovery must stay isolated from UI, persistence, registry, and FFI bridge layers',
+    );
+  });
+
   test('BleCloseTracker enforces explicit connect/close sequence invariants', () {
     final t = BleCloseTracker();
     expect(t.needsClose, isFalse);

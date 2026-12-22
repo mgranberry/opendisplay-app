@@ -1,0 +1,6 @@
+# Scoped Deicide exceptions (currently empty — all promoted rules pass with zero exceptions).
+#
+# Format (one entry per line, pipe-separated, all 5 fields required):
+#   RULE_ID | relative/path/to/file.rs | owner | reason | removal_condition
+#
+# Stale exceptions (entries matching zero live violations) fail CI automatically.

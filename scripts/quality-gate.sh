@@ -18,11 +18,37 @@ run() {
     "$@"
 }
 
+run_deicide_pre_commit() {
+    # Check the exact staged snapshot when partial staging makes working-tree
+    # evidence ambiguous (OD-163 / Deicide Stage 4).
+    if git diff --quiet -- crates/od-device-ble/src tools/deicide/exceptions.txt; then
+        run cargo run --quiet --locked --manifest-path tools/deicide/Cargo.toml
+    else
+        local stage_dir
+        stage_dir="$(mktemp -d)"
+        trap 'rm -rf "$stage_dir"' RETURN
+        git checkout-index -f --prefix="$stage_dir/" -- crates/od-device-ble/src
+        if git ls-files --error-unmatch tools/deicide/exceptions.txt >/dev/null 2>&1; then
+            git checkout-index -f --prefix="$stage_dir/" -- tools/deicide/exceptions.txt
+        fi
+        run cargo run --quiet --locked --manifest-path tools/deicide/Cargo.toml -- "$stage_dir"
+    fi
+}
+
 run cargo fmt --all -- --check
 run cargo clippy --workspace --all-targets --locked -- -D warnings
 run cargo xtask sync-spec --check
 
+if [[ "$mode" == pre-commit ]]; then
+    run_deicide_pre_commit
+fi
+
 if [[ "$mode" == pre-push || "$mode" == ci ]]; then
+    run cargo test --locked --manifest-path tools/deicide/Cargo.toml
+    run cargo run --quiet --locked --manifest-path tools/deicide/Cargo.toml
+    if command -v flutter >/dev/null 2>&1; then
+        run bash -c 'cd app && flutter test test/ble_disconnect_recovery_test.dart'
+    fi
     run python3 tools/od-specgen/tests/check_drift.py
     run cargo test --workspace --locked
     run cargo check -p od-proto --target thumbv7em-none-eabihf --locked

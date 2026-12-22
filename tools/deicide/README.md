@@ -21,7 +21,14 @@ expansion, generated code and Rust name resolution are outside its coverage. Any
 unrelated use of the reserved names in scope also triggers the rule.
 
 The fixtures verify the source boundary. Behavioral proofs belong at the
-production transition owner. A notification admission proof should exercise
-the real capacity and subscription decision with injected observations.
-Transport tests should separately exercise deadline and cancellation behavior.
-Quality-gate rollout is tracked by OD-163.
+production transition owner. A notification admission proof exercises the real
+capacity and subscription decision with injected observations (see
+`crates/od-device-ble/src/gatt_reply.rs`). Transport tests separately exercise
+deadline and cancellation behavior.
+
+Scoped exceptions live in `tools/deicide/exceptions.txt` (`RULE | path | owner |
+reason | removal_condition`). Stale or malformed exceptions fail automatically.
+Pass `--advisory` for non-blocking advisory rollout of new rules. `scripts/quality-gate.sh`
+runs the fast staged-snapshot check in `pre-commit` and the full blocking suite
+(plus the Dart BLE recovery import-boundary test when `flutter` is installed)
+in `pre-push` and `ci` (`OD-163`).

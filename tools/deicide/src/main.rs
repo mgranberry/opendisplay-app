@@ -1,4 +1,8 @@
-use std::{fs, path::Path, process::ExitCode};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use syn::{
     visit::{self, Visit},
@@ -8,7 +12,64 @@ use syn::{
 const SOURCE: &str = "crates/od-device-ble/src";
 const OWNER: &str = "gatt_reply.rs";
 const OWNER_FN: &str = "try_notify_bounded";
+const EXCEPTIONS_FILE: &str = "tools/deicide/exceptions.txt";
 const RULE: &str = "OD159-GATT";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Finding {
+    rule: &'static str,
+    rel_path: String,
+    line: usize,
+    column: usize,
+    message: String,
+}
+
+impl Finding {
+    fn format(&self) -> String {
+        format!(
+            "{}:{}:{}: {}: {}",
+            self.rel_path, self.line, self.column, self.rule, self.message
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExceptionEntry {
+    line_no: usize,
+    rule: String,
+    rel_path: String,
+    owner: String,
+    reason: String,
+    removal_condition: String,
+    matched: bool,
+}
+
+fn parse_exceptions(content: &str, file_label: &str) -> Result<Vec<ExceptionEntry>, String> {
+    let mut entries = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        if parts.len() != 5 || parts.iter().any(|p| p.is_empty()) {
+            return Err(format!(
+                "{file_label}:{line_no}: malformed exception (expected `RULE | path | owner | reason | removal_condition`)"
+            ));
+        }
+        entries.push(ExceptionEntry {
+            line_no,
+            rule: parts[0].to_string(),
+            rel_path: parts[1].to_string(),
+            owner: parts[2].to_string(),
+            reason: parts[3].to_string(),
+            removal_condition: parts[4].to_string(),
+            matched: false,
+        });
+    }
+    Ok(entries)
+}
 
 #[derive(Default)]
 struct RawNotifyCalls(Vec<(usize, usize)>);
@@ -113,7 +174,7 @@ fn calls(source: &str) -> syn::Result<RawNotifyCalls> {
     Ok(visitor)
 }
 
-fn scan(dir: &Path, owner: &Path, findings: &mut Vec<String>) -> Result<(), String> {
+fn scan(root: &Path, dir: &Path, owner: &Path, findings: &mut Vec<Finding>) -> Result<(), String> {
     let mut entries = fs::read_dir(dir)
         .map_err(|err| format!("{}: {err}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -127,17 +188,27 @@ fn scan(dir: &Path, owner: &Path, findings: &mut Vec<String>) -> Result<(), Stri
                 entry.file_name().to_str(),
                 Some("generated" | "vendor" | "target" | "build")
             ) {
-                scan(&path, owner, findings)?;
+                scan(root, &path, owner, findings)?;
             }
         } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "rs") && path != owner {
             let source =
                 fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
             let raw = calls(&source).map_err(|err| format!("{}: {err}", path.display()))?;
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             for (line, column) in raw.0 {
-                findings.push(format!(
-                    "{}:{line}:{column}: {RULE}: raw GATT notification belongs in {SOURCE}/{OWNER}. Use gatt_reply::seal_and_notify_or_teardown, notify_or_teardown, or {OWNER_FN}.",
-                    path.display()
-                ));
+                findings.push(Finding {
+                    rule: RULE,
+                    rel_path: rel_path.clone(),
+                    line,
+                    column,
+                    message: format!(
+                        "raw GATT notification belongs in {SOURCE}/{OWNER}. Use gatt_reply::seal_and_notify_or_teardown, notify_or_teardown, or {OWNER_FN}."
+                    ),
+                });
             }
         }
     }
@@ -162,23 +233,68 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
             owner.display()
         ));
     }
-    let mut findings = Vec::new();
-    scan(&source, &owner, &mut findings)?;
-    Ok(findings)
+
+    let exceptions_path = root.join(EXCEPTIONS_FILE);
+    let mut exceptions = if exceptions_path.is_file() {
+        let text = fs::read_to_string(&exceptions_path)
+            .map_err(|err| format!("{}: {err}", exceptions_path.display()))?;
+        parse_exceptions(&text, EXCEPTIONS_FILE)?
+    } else {
+        Vec::new()
+    };
+
+    let mut raw_findings = Vec::new();
+    scan(root, &source, &owner, &mut raw_findings)?;
+
+    let mut diagnostics = Vec::new();
+    for finding in raw_findings {
+        let mut suppressed = false;
+        for exc in &mut exceptions {
+            if exc.rule == finding.rule && exc.rel_path == finding.rel_path {
+                exc.matched = true;
+                suppressed = true;
+            }
+        }
+        if !suppressed {
+            diagnostics.push(finding.format());
+        }
+    }
+    for exc in &exceptions {
+        if !exc.matched {
+            diagnostics.push(format!(
+                "{EXCEPTIONS_FILE}:{}: STALE-EXCEPTION: `{}` for `{}` (owner={}, removal={}) matched no live violations; remove it.",
+                exc.line_no, exc.rule, exc.rel_path, exc.owner, exc.removal_condition
+            ));
+        }
+    }
+    Ok(diagnostics)
 }
 
 fn main() -> ExitCode {
-    let root = std::env::args_os()
-        .nth(1)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let mut advisory = false;
+    let mut root: Option<PathBuf> = None;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--advisory" {
+            advisory = true;
+        } else if root.is_none() {
+            root = Some(PathBuf::from(arg));
+        } else {
+            eprintln!("usage: od-deicide [--advisory] [repo-root]");
+            return ExitCode::FAILURE;
+        }
+    }
+    let root = root.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     match check(&root) {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
         Ok(findings) => {
             for finding in findings {
                 eprintln!("{finding}");
             }
-            ExitCode::FAILURE
+            if advisory {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(err) => {
             eprintln!("{err}");
@@ -223,18 +339,24 @@ mod tests {
         assert_eq!(calls("use gatt::notify as renamed;").unwrap().0.len(), 1);
     }
 
-    struct TempDir(std::path::PathBuf);
+    struct TempDir(PathBuf);
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
+    fn temp_repo(tag: &str) -> TempDir {
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("od-deicide-{}-{tag}", std::process::id())));
+        fs::create_dir_all(dir.0.join(SOURCE)).unwrap();
+        dir
+    }
+
     #[test]
     fn owner_is_allowed_and_sibling_is_rejected() {
-        let root = TempDir(std::env::temp_dir().join(format!("od-deicide-{}", std::process::id())));
+        let root = temp_repo("owner");
         let source = root.0.join(SOURCE);
-        fs::create_dir_all(&source).unwrap();
         let owner = source.join(OWNER);
         let sibling = source.join("sibling.rs");
         fs::write(&owner, "fn try_notify_bounded() { gatt.notify_raw(); }").unwrap();
@@ -249,5 +371,42 @@ mod tests {
         assert!(check(&root.0).unwrap_err().contains("try_notify_bounded"));
         fs::rename(&owner, &sibling).unwrap();
         assert!(check(&root.0).unwrap_err().contains("missing owner"));
+    }
+
+    #[test]
+    fn exceptions_suppress_matching_violations_and_reject_stale_or_malformed_entries() {
+        let root = temp_repo("exceptions");
+        let source = root.0.join(SOURCE);
+        let exc_path = root.0.join(EXCEPTIONS_FILE);
+        fs::create_dir_all(exc_path.parent().unwrap()).unwrap();
+        fs::write(
+            source.join(OWNER),
+            "fn try_notify_bounded() { gatt.notify_raw(); }",
+        )
+        .unwrap();
+        let sibling = source.join("legacy.rs");
+        fs::write(&sibling, "fn old() { gatt.notify_raw(); }").unwrap();
+
+        // Valid exception suppresses matching violation.
+        fs::write(
+            &exc_path,
+            "# comment\nOD159-GATT | crates/od-device-ble/src/legacy.rs | @ble | migrating | remove in OD-162\n",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap().is_empty());
+
+        // Removing the violation turns the exception stale and fails CI.
+        fs::remove_file(&sibling).unwrap();
+        let stale = check(&root.0).unwrap();
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].contains("STALE-EXCEPTION"));
+
+        // Malformed exception (missing removal condition) fails loudly.
+        fs::write(
+            &exc_path,
+            "OD159-GATT | crates/od-device-ble/src/legacy.rs | @ble | migrating\n",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap_err().contains("malformed exception"));
     }
 }
