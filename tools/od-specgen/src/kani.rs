@@ -361,6 +361,10 @@ fn build_kani_command(
     } else {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(root).args(["kani", "-p", crate_name]);
+        // `od-ota`'s MCUmgr SMP proofs are gated behind the default-OFF `ota-smp` feature.
+        if crate_name == "od-ota" {
+            cmd.arg("--all-features");
+        }
         cmd
     };
     if let Some(h) = harness {
@@ -780,5 +784,51 @@ Complete - 1 successfully verified harnesses, 0 failures, 1 total.
         let err = check_budgets(&empty, 0.1).unwrap_err();
         assert_eq!(err.len(), 1);
         assert!(err[0].contains("0 Kani harnesses found"));
+    }
+
+    #[test]
+    fn build_kani_command_enables_all_features_for_od_ota() {
+        let root = Path::new(".");
+        let ota_cmd = build_kani_command(root, "od-ota", 10, None);
+        let ota_args: Vec<&str> = ota_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(
+            ota_args,
+            [
+                "kani",
+                "-p",
+                "od-ota",
+                "--all-features",
+                "--output-format",
+                "terse",
+                "-j",
+                "10"
+            ]
+        );
+
+        let proto_cmd = build_kani_command(root, "od-proto", 4, Some("proof_x"));
+        let proto_args: Vec<&str> = proto_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(
+            proto_args,
+            [
+                "kani",
+                "-p",
+                "od-proto",
+                "--harness",
+                "proof_x",
+                "--output-format",
+                "terse",
+                "-j",
+                "4"
+            ]
+        );
+
+        let bridge_cmd = build_kani_command(root, "od-bridge", 4, None);
+        assert_eq!(bridge_cmd.get_program().to_str(), Some("kani"));
     }
 }

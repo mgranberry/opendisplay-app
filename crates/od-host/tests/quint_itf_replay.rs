@@ -4,12 +4,22 @@
 //! - `od_proto::pipe_sender::PipeSender` + `od_proto::pipe_receiver::PipeReceiver`
 //! - `od_device::security::v1::DeviceAuthSession` + `od_crypto_rust::handshake::V1AuthClient`
 //!
-//! Generates (and caches by spec SHA-256 digest under `target/od23-itf/`) using pinned
-//! `@informalsystems/quint@0.35.0`:
+//! Generates (and caches by spec SHA-256 digest under `target/od23-itf/` or
+//! `OD23_ITF_CACHE_DIR`) using a local `quint` binary on `PATH` or pinned
+//! `@informalsystems/quint@0.35.0` via `npx`:
 //! 1. All 12 named observation witnesses (`Loss`, `Retry`, `Reordered`, `FutureAck`,
 //!    `StaleEtag`, `Expired`, `DeniedEnd`, `LockedCommit`, `Recovered`, `PipeEnd`,
 //!    `LegacyFF`, `Legacy70`).
 //! 2. 500 seeded simulation traces (`seed = 42`, `--max-steps=35`, `--n-traces=500`).
+//!
+//! Offline / CI behavior:
+//! - If valid pre-cached traces exist under `OD23_ITF_CACHE_DIR` (or `target/od23-itf/`),
+//!   they are replayed directly with zero external process calls.
+//! - Otherwise, a local `quint` binary is preferred over `npx` so offline environments with
+//!   Quint installed work without npm access.
+//! - If neither pre-cached traces nor a runnable Quint binary is available (e.g. offline CI
+//!   without Node), the tests skip cleanly with a diagnostic note unless `OD23_REQUIRE_QUINT=1`
+//!   is set.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -239,11 +249,76 @@ fn spec_digest(root: &Path) -> String {
     hex
 }
 
-fn ensure_quint_fixtures() -> &'static (PathBuf, PathBuf) {
-    static FIXTURES: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-    FIXTURES.get_or_init(|| {
+#[derive(Clone, Debug)]
+enum QuintRunner {
+    LocalBinary,
+    Npx,
+}
+
+impl QuintRunner {
+    fn command(&self, root: &Path) -> Command {
+        let mut cmd = match self {
+            Self::LocalBinary => Command::new("quint"),
+            Self::Npx => {
+                let mut c = Command::new("npx");
+                c.args(["--yes", "--package", QUINT_PKG, "quint"]);
+                c
+            }
+        };
+        cmd.current_dir(root);
+        cmd
+    }
+}
+
+enum FixtureState {
+    Ready(PathBuf, PathBuf),
+    Unavailable(String),
+}
+
+fn require_quint() -> bool {
+    matches!(
+        std::env::var("OD23_REQUIRE_QUINT").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+fn detect_quint_runner(root: &Path) -> Result<QuintRunner, String> {
+    if let Ok(out) = Command::new("quint")
+        .arg("--version")
+        .current_dir(root)
+        .output()
+    {
+        if out.status.success() {
+            return Ok(QuintRunner::LocalBinary);
+        }
+    }
+
+    match Command::new("npx")
+        .args(["--yes", "--package", QUINT_PKG, "quint", "--version"])
+        .current_dir(root)
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(QuintRunner::Npx),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first_line = stderr.lines().next().unwrap_or("unknown npx error").trim();
+            Err(format!(
+                "local `quint` not found and `npx {QUINT_PKG}` failed ({first_line})"
+            ))
+        }
+        Err(err) => Err(format!(
+            "neither local `quint` nor `npx` is available on PATH ({err})"
+        )),
+    }
+}
+
+fn ensure_quint_fixtures() -> Option<&'static (PathBuf, PathBuf)> {
+    static FIXTURES: OnceLock<FixtureState> = OnceLock::new();
+    let state = FIXTURES.get_or_init(|| {
         let root = workspace_root();
-        let base_dir = root.join("target/od23-itf");
+        let base_dir = std::env::var_os("OD23_ITF_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("target/od23-itf"));
         let witnesses_dir = base_dir.join("witnesses");
         let traces_dir = base_dir.join("traces");
         let stamp_path = base_dir.join("manifest.sha256");
@@ -259,8 +334,21 @@ fn ensure_quint_fixtures() -> &'static (PathBuf, PathBuf) {
                 .all(|i| traces_dir.join(format!("trace_{i}.itf.json")).exists());
 
         if cache_valid {
-            return (witnesses_dir, traces_dir);
+            return FixtureState::Ready(witnesses_dir, traces_dir);
         }
+
+        let runner = match detect_quint_runner(&root) {
+            Ok(r) => r,
+            Err(reason) => {
+                if require_quint() {
+                    panic!(
+                        "OD23_REQUIRE_QUINT is set, cache {} is missing/stale, and Quint is unavailable: {reason}",
+                        base_dir.display()
+                    );
+                }
+                return FixtureState::Unavailable(reason);
+            }
+        };
 
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&witnesses_dir).expect("create witnesses dir");
@@ -270,12 +358,9 @@ fn ensure_quint_fixtures() -> &'static (PathBuf, PathBuf) {
 
         for witness in OBSERVATIONS {
             let out_file = witnesses_dir.join(format!("{witness}.itf.json"));
-            let status = Command::new("npx")
+            let status = runner
+                .command(&root)
                 .args([
-                    "--yes",
-                    "--package",
-                    QUINT_PKG,
-                    "quint",
                     "run",
                     spec.to_str().expect("utf8 spec path"),
                     "--backend=typescript",
@@ -285,9 +370,8 @@ fn ensure_quint_fixtures() -> &'static (PathBuf, PathBuf) {
                     &format!("--observation={witness}"),
                     &format!("--out-itf={}", out_file.to_str().expect("utf8 out path")),
                 ])
-                .current_dir(&root)
                 .output()
-                .expect("invoke npx quint for observation witness");
+                .expect("invoke quint for observation witness");
             assert!(
                 status.status.success(),
                 "quint witness {witness} failed: {}",
@@ -301,12 +385,9 @@ fn ensure_quint_fixtures() -> &'static (PathBuf, PathBuf) {
         }
 
         let pattern = traces_dir.join("trace_{seq}.itf.json");
-        let output = Command::new("npx")
+        let output = runner
+            .command(&root)
             .args([
-                "--yes",
-                "--package",
-                QUINT_PKG,
-                "quint",
                 "run",
                 spec.to_str().expect("utf8 spec path"),
                 "--backend=typescript",
@@ -316,9 +397,8 @@ fn ensure_quint_fixtures() -> &'static (PathBuf, PathBuf) {
                 &format!("--n-traces={EXPECTED_TRACE_COUNT}"),
                 &format!("--out-itf={}", pattern.to_str().expect("utf8 pattern")),
             ])
-            .current_dir(&root)
             .output()
-            .expect("invoke npx quint for 500 traces");
+            .expect("invoke quint for 500 traces");
         assert!(
             output.status.success(),
             "quint 500-trace generation failed: {}",
@@ -336,8 +416,22 @@ fn ensure_quint_fixtures() -> &'static (PathBuf, PathBuf) {
         );
 
         fs::write(&stamp_path, expected_stamp).expect("write manifest stamp");
-        (witnesses_dir, traces_dir)
-    })
+        FixtureState::Ready(witnesses_dir, traces_dir)
+    });
+
+    match state {
+        FixtureState::Ready(w, t) => {
+            // SAFETY-free: return a static reference via a second OnceLock initialized on Ready.
+            static READY_PATHS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+            Some(READY_PATHS.get_or_init(|| (w.clone(), t.clone())))
+        }
+        FixtureState::Unavailable(reason) => {
+            eprintln!(
+                "note: skipping OD-23 Quint ITF replay ({reason}); install `quint`, pre-populate target/od23-itf, or set OD23_ITF_CACHE_DIR (set OD23_REQUIRE_QUINT=1 to fail hard)"
+            );
+            None
+        }
+    }
 }
 
 // ---- Production adapter helpers ----
@@ -1515,7 +1609,9 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
 
 #[test]
 fn od23_replay_all_12_quint_observation_witnesses() {
-    let (witnesses_dir, _) = ensure_quint_fixtures();
+    let Some((witnesses_dir, _)) = ensure_quint_fixtures() else {
+        return;
+    };
     for witness in OBSERVATIONS {
         let path = witnesses_dir.join(format!("{witness}.itf.json"));
         let states = parse_itf_trace(&path);
@@ -1526,7 +1622,9 @@ fn od23_replay_all_12_quint_observation_witnesses() {
 
 #[test]
 fn od23_replay_500_seeded_quint_itf_traces() {
-    let (_, traces_dir) = ensure_quint_fixtures();
+    let Some((_, traces_dir)) = ensure_quint_fixtures() else {
+        return;
+    };
     let mut replayed = 0usize;
     let mut total_steps = 0usize;
     for i in 0..EXPECTED_TRACE_COUNT {
@@ -1544,7 +1642,9 @@ fn od23_replay_500_seeded_quint_itf_traces() {
 
 #[test]
 fn od23_replay_sensitivity_detects_corrupted_witness() {
-    let (witnesses_dir, _) = ensure_quint_fixtures();
+    let Some((witnesses_dir, _)) = ensure_quint_fixtures() else {
+        return;
+    };
     let path = witnesses_dir.join("Legacy70.itf.json");
     let mut states = parse_itf_trace(&path);
     // Corrupt the expected raw byte in the final raw data step -> replay MUST fail with diagnostics.
