@@ -13,12 +13,25 @@ const RULE: &str = "OD159-GATT";
 #[derive(Default)]
 struct RawNotifyCalls(Vec<(usize, usize)>);
 
+fn cfg_meta_is_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|items| items.iter().any(cfg_meta_is_test)),
+        _ => false,
+    }
+}
+
 fn test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr
-                .parse_args::<syn::Ident>()
-                .is_ok_and(|ident| ident == "test")
+        attr.path().is_ident("test")
+            || (attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Meta>()
+                    .is_ok_and(|meta| cfg_meta_is_test(&meta)))
     })
 }
 
@@ -64,6 +77,12 @@ impl<'ast> Visit<'ast> for RawNotifyCalls {
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         if !test_only(&item.attrs) {
             visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_impl(self, item);
         }
     }
 
@@ -181,6 +200,10 @@ mod tests {
             mod tests { fn mock() { command.notify_raw(); command.notify(); } }
             #[cfg(test)]
             fn mock() { gatt::Command::notify_raw(); }
+            #[cfg(all(test, feature = "ble"))]
+            impl Mock { fn send() { command.notify_raw(); } }
+            #[test]
+            fn unit_test() { command.notify(); }
             fn renamed_caller() {
                 command
                     .notify_raw();
@@ -191,7 +214,7 @@ mod tests {
         "#;
         assert_eq!(
             calls(source).unwrap().0,
-            vec![(10, 22), (11, 38), (12, 25), (13, 25)]
+            vec![(14, 22), (15, 38), (16, 25), (17, 25)]
         );
         assert_eq!(
             calls("use gatt::notify_raw as renamed;").unwrap().0.len(),

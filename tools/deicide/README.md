@@ -15,10 +15,10 @@ callers use `gatt_reply::seal_and_notify_or_teardown`,
 enforce payload capacity, subscription, and a send deadline.
 
 OD159-GATT checks source syntax. It detects direct method calls, paths and
-explicit imports, including renamed imports. It skips literal `cfg(test)`
-modules and free functions. Macro expansion, generated code and Rust name
-resolution are outside its coverage. Any unrelated use of the reserved name
-in scope also triggers the rule.
+explicit imports, including renamed imports. It skips `#[test]`, `#[cfg(test)]`,
+and `#[cfg(all(test, ...))]` modules, free functions, and `impl` blocks. Macro
+expansion, generated code and Rust name resolution are outside its coverage. Any
+unrelated use of the reserved names in scope also triggers the rule.
 
 The fixtures verify the source boundary. Behavioral proofs belong at the
 production transition owner. A notification admission proof should exercise
