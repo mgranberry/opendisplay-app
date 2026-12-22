@@ -369,6 +369,44 @@ mod tests {
                 .is_none());
         }
     }
+
+    #[test]
+    fn od162_item11_unsubscribe_and_dynamic_mtu_changes_gate_notification_admission() {
+        use super::{att_payload_cap_for_mtu, notify_admitted};
+
+        // Initial high MTU (247 -> cap 244) with active CCCD subscription admits 244 B.
+        assert_eq!(att_payload_cap_for_mtu(247), 244);
+        assert!(notify_admitted(true, 247, 244));
+        assert!(!notify_admitted(true, 247, 245));
+
+        // Mid-session unsubscribe immediately rejects even a 1-byte notification.
+        assert!(!notify_admitted(false, 247, 1));
+        assert!(!notify_admitted(false, 247, 244));
+
+        // Dynamic MTU shrinkage: 185 -> cap 182; previously valid 200 B payload is now rejected.
+        assert_eq!(att_payload_cap_for_mtu(185), 182);
+        assert!(notify_admitted(true, 185, 182));
+        assert!(!notify_admitted(true, 185, 200));
+
+        // Default ATT_MTU (23 -> cap 20): a 21 B reply is rejected, 20 B is admitted.
+        assert_eq!(att_payload_cap_for_mtu(23), 20);
+        assert!(notify_admitted(true, 23, 20));
+        assert!(!notify_admitted(true, 23, 21));
+
+        // Dynamic MTU growth beyond CHARACTERISTIC_CAPACITY clamps to the ceiling.
+        let cap_high = att_payload_cap_for_mtu(517);
+        assert_eq!(cap_high, crate::CHARACTERISTIC_CAPACITY);
+        assert!(notify_admitted(true, 517, cap_high));
+        assert!(!notify_admitted(true, 517, cap_high + 1));
+
+        // V1 protection tracks the live shrunk cap when MTU drops mid-session.
+        let v1 = ReplyProtection::V1(0x0040);
+        let budget_247 = v1.plaintext_budget(att_payload_cap_for_mtu(247));
+        let budget_185 = v1.plaintext_budget(att_payload_cap_for_mtu(185));
+        assert!(v1.sealed_fits(budget_247, att_payload_cap_for_mtu(247)));
+        assert!(!v1.sealed_fits(budget_247, att_payload_cap_for_mtu(185)));
+        assert!(v1.sealed_fits(budget_185, att_payload_cap_for_mtu(185)));
+    }
 }
 
 #[cfg(kani)]

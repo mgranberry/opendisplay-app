@@ -10,6 +10,7 @@ import '../bridge/studio_bridge.dart';
 import '../mock/studio_mocks.dart';
 import '../rust/api.dart' as frb;
 import '../rust/frb_generated.dart';
+import 'mirror_legacy_adapter.dart';
 import 'mirror_store_document.dart';
 
 export 'mirror_store_document.dart';
@@ -1912,50 +1913,7 @@ class MirrorRuleStore extends ChangeNotifier
   /// from an older revision.
   @override
   Future<void> upsert(MirrorRule rule) => _mutate(
-    () {
-      final prev = _rules[rule.id];
-      final normalizedMax = (rule.maxIntervalSeconds != null &&
-              rule.maxIntervalSeconds! < rule.minIntervalSeconds)
-          ? rule.minIntervalSeconds
-          : rule.maxIntervalSeconds;
-      if (prev == null) {
-        _rules[rule.id] = rule.copyWith(
-          maxIntervalSeconds: normalizedMax,
-          clearMaxInterval: normalizedMax == null,
-          revision: rule.revision + 1,
-        );
-        return;
-      }
-      final validTargets = rule.targetDeviceKeys.toSet();
-      Map<String, T> keepValid<T>(Map<String, T> m) => {
-        for (final e in m.entries)
-          if (validTargets.contains(e.key)) e.key: e.value,
-      };
-      final staleEdit = rule.revision < prev.revision;
-      _rules[rule.id] = prev.copyWith(
-        label: rule.label,
-        targetDeviceKeys: rule.targetDeviceKeys,
-        enabled: staleEdit ? prev.enabled : rule.enabled,
-        minIntervalSeconds: rule.minIntervalSeconds,
-        maxIntervalSeconds: normalizedMax,
-        clearMaxInterval: normalizedMax == null,
-        watchRegion: rule.watchRegion,
-        clearWatchRegion: rule.watchRegion == null,
-        privacyFilter: rule.privacyFilter,
-        autoContrast: rule.autoContrast,
-        algorithm: rule.algorithm,
-        refreshMode: rule.refreshMode,
-        fullRefreshEvery: rule.fullRefreshEvery,
-        onlyOnUpdate: rule.onlyOnUpdate,
-        lastSentByTargetMs: keepValid(prev.lastSentByTargetMs),
-        lastContentKeyByTarget: keepValid(prev.lastContentKeyByTarget),
-        partialCountByTarget: keepValid(prev.partialCountByTarget),
-        lastFailedByTargetMs: keepValid(prev.lastFailedByTargetMs),
-        failureCountByTarget: keepValid(prev.failureCountByTarget),
-        pendingTargets: prev.pendingTargets.where(validTargets.contains).toSet(),
-        revision: prev.revision + 1,
-      );
-    },
+    () => LegacyMirrorJsonAdapter.applyUpsert(_rules, rule),
     nativeOp: {
       'op': 'upsert',
       'id': rule.id,
@@ -2003,14 +1961,7 @@ class MirrorRuleStore extends ChangeNotifier
     bool enabled, {
     int? expectedRevision,
   }) => _mutate(
-    () {
-      final existing = _rules[id];
-      if (existing == null) return;
-      _rules[id] = existing.copyWith(
-        enabled: enabled,
-        revision: existing.revision + 1,
-      );
-    },
+    () => LegacyMirrorJsonAdapter.applySetEnabled(_rules, id, enabled),
     nativeOp: {'op': 'setEnabled', 'id': id, 'enabled': enabled},
     rustOp: {
       'op': 'setRuleEnabled',
@@ -2032,50 +1983,17 @@ class MirrorRuleStore extends ChangeNotifier
     int? expectedRevision,
     int? expectedSourceSeq,
   }) => _mutate(
-    () {
-      final existing = _rules[id];
-      if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
-        return;
-      }
-      if (expectedRevision != null && existing.revision != expectedRevision) {
-        return;
-      }
-      final prevTs = existing.lastSentByTargetMs[targetKey];
-      if (prevTs != null && prevTs >= nowMs) {
-        return;
-      }
-      final nextMap = Map<String, int>.of(existing.lastSentByTargetMs)
-        ..[targetKey] = nowMs;
-      final nextContent = Map<String, String>.of(existing.lastContentKeyByTarget);
-      if (contentKey != null && contentKey.isNotEmpty) {
-        nextContent[targetKey] = contentKey;
-      }
-      final nextPartial = Map<String, int>.of(existing.partialCountByTarget);
-      if (usedFullRefresh) {
-        nextPartial[targetKey] = 0;
-      } else {
-        nextPartial[targetKey] = (nextPartial[targetKey] ?? 0) + 1;
-      }
-      final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
-        ..remove(targetKey);
-      final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
-        ..remove(targetKey);
-      final nextPending = Set<String>.of(existing.pendingTargets);
-      final demandAdvanced =
-          expectedSourceSeq != null &&
-          (_localDemandSeq[id] ?? 0) != expectedSourceSeq;
-      if (!demandAdvanced) {
-        nextPending.remove(targetKey);
-      }
-      _rules[id] = existing.copyWith(
-        lastSentByTargetMs: nextMap,
-        lastContentKeyByTarget: nextContent,
-        partialCountByTarget: nextPartial,
-        lastFailedByTargetMs: nextFailed,
-        failureCountByTarget: nextFailCount,
-        pendingTargets: nextPending,
-      );
-    },
+    () => LegacyMirrorJsonAdapter.applyRecordSent(
+      _rules,
+      _localDemandSeq,
+      id: id,
+      targetKey: targetKey,
+      nowMs: nowMs,
+      contentKey: contentKey,
+      usedFullRefresh: usedFullRefresh,
+      expectedRevision: expectedRevision,
+      expectedSourceSeq: expectedSourceSeq,
+    ),
     nativeOp: {
       'op': 'recordSent',
       'id': id,
@@ -2103,24 +2021,13 @@ class MirrorRuleStore extends ChangeNotifier
     int nowMs, {
     int? expectedRevision,
   }) => _mutate(
-    () {
-      final existing = _rules[id];
-      if (existing == null || !existing.targetDeviceKeys.contains(targetKey)) {
-        return;
-      }
-      if (expectedRevision != null && existing.revision != expectedRevision) {
-        return;
-      }
-      final nextFailed = Map<String, int>.of(existing.lastFailedByTargetMs)
-        ..[targetKey] = nowMs;
-      final nextFailCount = Map<String, int>.of(existing.failureCountByTarget)
-        ..[targetKey] = ((existing.failureCountByTarget[targetKey] ?? 0) + 1)
-            .clamp(1, 10);
-      _rules[id] = existing.copyWith(
-        lastFailedByTargetMs: nextFailed,
-        failureCountByTarget: nextFailCount,
-      );
-    },
+    () => LegacyMirrorJsonAdapter.applyRecordFailed(
+      _rules,
+      id: id,
+      targetKey: targetKey,
+      nowMs: nowMs,
+      expectedRevision: expectedRevision,
+    ),
     nativeOp: {
       'op': 'recordFailed',
       'id': id,
@@ -2138,18 +2045,12 @@ class MirrorRuleStore extends ChangeNotifier
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
   Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate(
-    () {
-      final existing = _rules[id];
-      if (existing == null || !existing.enabled) return;
-      final valid = targetKeys
-          .where(existing.targetDeviceKeys.contains)
-          .toList(growable: false);
-      if (valid.isEmpty) return;
-      _localDemandSeq[id] = (_localDemandSeq[id] ?? 0) + 1;
-      final nextPending = Set<String>.of(existing.pendingTargets)..addAll(valid);
-      if (nextPending.length == existing.pendingTargets.length) return;
-      _rules[id] = existing.copyWith(pendingTargets: nextPending);
-    },
+    () => LegacyMirrorJsonAdapter.applyMarkPending(
+      _rules,
+      _localDemandSeq,
+      id: id,
+      targetKeys: targetKeys,
+    ),
     nativeOp: {
       'op': 'markPending',
       'id': id,
@@ -2169,22 +2070,14 @@ class MirrorRuleStore extends ChangeNotifier
     int? expectedRevision,
     int? expectedSourceSeq,
   }) => _mutate(
-    () {
-      final existing = _rules[id];
-      if (existing == null || !existing.pendingTargets.contains(targetKey)) {
-        return;
-      }
-      if (expectedRevision != null && existing.revision != expectedRevision) {
-        return;
-      }
-      if (expectedSourceSeq != null &&
-          (_localDemandSeq[id] ?? 0) != expectedSourceSeq) {
-        return;
-      }
-      final nextPending = Set<String>.of(existing.pendingTargets)
-        ..remove(targetKey);
-      _rules[id] = existing.copyWith(pendingTargets: nextPending);
-    },
+    () => LegacyMirrorJsonAdapter.applyClearPending(
+      _rules,
+      _localDemandSeq,
+      id: id,
+      targetKey: targetKey,
+      expectedRevision: expectedRevision,
+      expectedSourceSeq: expectedSourceSeq,
+    ),
     nativeOp: {
       'op': 'clearPending',
       'id': id,
