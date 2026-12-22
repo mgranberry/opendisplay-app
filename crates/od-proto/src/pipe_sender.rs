@@ -198,6 +198,15 @@ impl<const N: usize> RetryQueue<N> {
         }
     }
 
+    fn clear(&mut self) {
+        let mut i = 0;
+        while i < self.len {
+            self.entries[i] = None;
+            i += 1;
+        }
+        self.len = 0;
+    }
+
     const fn len(&self) -> usize {
         self.len
     }
@@ -359,13 +368,19 @@ impl PipeSender {
         let timer = match ev {
             PipeEvent::Negotiated(_) => AckTimerEffect::Cancel,
             PipeEvent::Acked(update) => {
-                if !update.retransmit.is_empty() {
+                let has_retransmits = !update.retransmit.is_empty();
+                let made_progress = update.newly_acked > 0 || update.base_advanced > 0;
+                if has_retransmits {
                     self.retries_queue.push_plan(update.retransmit, new_base);
                 }
-                self.compute_timer_after_ack(prev_base, new_base)
+                self.compute_timer_after_ack(made_progress || has_retransmits)
             }
-            PipeEvent::EndAcked => AckTimerEffect::Unchanged,
+            PipeEvent::EndAcked => {
+                self.retries_queue.clear();
+                AckTimerEffect::Cancel
+            }
             PipeEvent::Complete { new_etag } => {
+                self.retries_queue.clear();
                 if self.transfer.data_writes_in_flight() > 0 {
                     self.deferred_complete = Some(new_etag);
                 }
@@ -424,6 +439,7 @@ impl PipeSender {
         let base = self.transfer.window_base();
         let base_logical = base.map(FrameIndex::logical);
         let plan = if tail_probe
+            && !self.transfer.accepts_automatic_end()
             && self.transfer.tail_probe_needed(self.input_finished)
             && self.tail_probed_base != base_logical
         {
@@ -558,15 +574,11 @@ impl PipeSender {
         Ok(())
     }
 
-    fn compute_timer_after_ack(
-        &self,
-        prev_base: Option<FrameIndex>,
-        new_base: Option<FrameIndex>,
-    ) -> AckTimerEffect {
+    fn compute_timer_after_ack(&self, made_progress_or_retransmit: bool) -> AckTimerEffect {
         if self.transfer.all_acked() {
             return AckTimerEffect::Cancel;
         }
-        if prev_base != new_base && self.transfer.is_base_retry_eligible() {
+        if made_progress_or_retransmit && self.transfer.is_base_retry_eligible() {
             return self.timer_for_live_window();
         }
         AckTimerEffect::Unchanged
