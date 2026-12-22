@@ -303,7 +303,7 @@ fn tcp_auth_missing_rng_fails_closed_with_error_status() {
 #[test]
 fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     use od_crypto_rust::handshake::V1AuthClient;
-    use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
+    use od_device::security::{ConnectionSecurity, DeviceSecurityConfig};
     use od_device_net::session::dispatch_frame;
 
     let key = [0x5Cu8; 16];
@@ -322,7 +322,7 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     let mut ota_sink = NoopOtaSink;
     let mut cfg_writer = ConfigWriteReassembler::new();
     let mut ota_rx = od_device::ota::OtaReceiver::default();
-    let mut auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
+    let mut auth = ConnectionSecurity::new(DeviceSecurityConfig::from_blob(config));
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut tracker =
         od_device_net::session::NetTransferTracker::new(od_device::control::TransferTransport::Tcp);

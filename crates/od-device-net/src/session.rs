@@ -4,15 +4,13 @@
 //! [`od_device::SharedDevice`].
 
 use embedded_io_async::{Read, Write};
+use od_device::command_dispatch::{finalize_ota_action, guard_busy_upload_frame, CommandOutcome};
 use od_device::control::{
-    dispatch_control_frame, ControlDispatchOutcome, DeviceControl, TransferTimings,
-    TransferTransport,
+    dispatch_control_frame, DeviceControl, TransferTimings, TransferTransport,
 };
 use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
 use od_device::security::{
-    seal_v1_reply_session, stream_encrypted_config_read, try_open_v1_command_session,
-    ConnectionIngress, ConnectionSecurity, DeviceAuthSession, EncryptedConfigReadError,
-    ReplyProtection, SealedReplyStaging, V1UnwrapOutcome,
+    ConnectionIngress, ConnectionSecurity, EncryptedConfigReadError, SealedReplyStaging,
 };
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DeviceError, DisplaySink, PipeLimits, SharedDevice};
@@ -27,7 +25,7 @@ pub const DEFAULT_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
 };
 
 use crate::cadence::RadioCadence;
-use crate::framing::{read_frame, write_frame, FrameError, StreamFrameError};
+use crate::framing::{read_frame, write_frame, StreamFrameError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerDecision {
@@ -215,7 +213,7 @@ pub async fn dispatch_frame<const CAPACITY: usize, D, C, O, IoErr, SendFn>(
     ota_sink: &mut O,
     config_writer: &mut ConfigWriteReassembler,
     ota_rx: &mut OtaReceiver,
-    auth: &mut DeviceAuthSession,
+    sec: &mut ConnectionSecurity,
     cadence: &mut RadioCadence,
     tracker: &mut NetTransferTracker,
     chunk_buf: &mut [u8],
@@ -229,123 +227,93 @@ where
     O: OtaSink,
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
 {
-    let mut auth_buf = [0u8; 23];
-    if let Some(n) = auth.dispatch_auth_frame(
-        frame,
-        t_rx,
-        |dest| od_device::control::BoardCrypto::fill_auth_random(control.board_crypto_mut(), dest),
-        &mut auth_buf,
-    ) {
-        send_reply(&auth_buf[..n])
-            .await
-            .map_err(TcpSessionError::Frame)?;
-        return Ok(FrameOutcome::Continue);
-    }
+    let busy = device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
     let mut enc_plain = [0u8; 256];
-    let mut enc_err = [0u8; 3];
-    let mut encrypted_opcode: Option<u16> = None;
-    let frame: &[u8] = match try_open_v1_command_session(
-        auth,
-        od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
-        frame,
-        t_rx,
-        &mut enc_plain,
-        &mut enc_err,
-    ) {
-        V1UnwrapOutcome::Plaintext => frame,
-        V1UnwrapOutcome::Decrypted { opcode, plain_len } => {
-            encrypted_opcode = Some(opcode);
-            &enc_plain[..plain_len]
-        }
-        V1UnwrapOutcome::Rejected { reply_len } => {
-            send_reply(&enc_err[..reply_len])
-                .await
-                .map_err(TcpSessionError::Frame)?;
+    let (frame, protection) = match sec
+        .handle_ingress(
+            frame,
+            t_rx,
+            busy,
+            control,
+            config_scratch,
+            &mut enc_plain,
+            &mut send_reply,
+        )
+        .await
+        .map_err(TcpSessionError::Frame)?
+    {
+        ConnectionIngress::Consumed => {
+            cadence.on_activity(t_rx, false);
             return Ok(FrameOutcome::Continue);
         }
+        ConnectionIngress::Teardown => return Ok(FrameOutcome::Close),
+        ConnectionIngress::Forward { slice, protection } => (slice, protection),
     };
 
-    if encrypted_opcode.is_none() {
-        let mut auth_reply = [0u8; 3];
-        if let Some(n) = auth.check_frame_plaintext(frame, t_rx, &mut auth_reply) {
-            send_reply(&auth_reply[..n])
-                .await
-                .map_err(TcpSessionError::Frame)?;
+    // Unified multi-chunk CMD_CONFIG_READ streaming across Plain, V1, and Sec2 (`OD-169`).
+    match sec
+        .try_stream_config_read(
+            protection,
+            usize::MAX,
+            frame,
+            t_rx,
+            control,
+            &mut send_reply,
+        )
+        .await
+    {
+        Ok(Some(_chunks)) => {
+            cadence.on_activity(t_rx, false);
             return Ok(FrameOutcome::Continue);
+        }
+        Ok(None) => {}
+        Err(EncryptedConfigReadError::CapacityOrSeal) => {
+            return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
+        }
+        Err(EncryptedConfigReadError::Send(io)) => {
+            return Err(TcpSessionError::Frame(io));
         }
     }
 
-    // Non-CONFIG_READ replies (ident/MSD/OTA/ACK/NACK) are <= 64 B; 64 + 31 B v1 overhead = 95 B <= 96 B.
-    let mut sealed_reply = [0u8; 96];
-    let mut deferred_plain = [0u8; 64];
-    let mut deferred_len: Option<usize> = None;
-    let flush_deferred = async |auth: &mut DeviceAuthSession,
-                                control: &C,
-                                deferred_len: &mut Option<usize>,
-                                deferred_plain: &[u8; 64],
-                                sealed_reply: &mut [u8; 96],
-                                send_reply: &mut SendFn|
+    let mut staged = SealedReplyStaging::new();
+    let flush_staged = async |sec: &mut ConnectionSecurity,
+                              control: &C,
+                              staged: &mut SealedReplyStaging,
+                              send_reply: &mut SendFn|
            -> Result<(), TcpSessionError<IoErr, D::Error>> {
-        if let (Some(op), Some(len)) = (encrypted_opcode, deferred_len.take()) {
-            let Some(n) = seal_v1_reply_session(
-                auth,
-                od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
-                op,
-                &deferred_plain[..len],
-                t_rx,
-                sealed_reply,
-            ) else {
-                // Never fall back to unprotected plaintext for a protected request (A8).
-                return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
-            };
-            return send_reply(&sealed_reply[..n])
-                .await
-                .map_err(TcpSessionError::Frame);
-        }
-        Ok(())
-    };
-    let stage_reply = async |reply: &[u8],
-                             deferred_len: &mut Option<usize>,
-                             deferred_plain: &mut [u8; 64],
-                             send_reply: &mut SendFn|
-           -> Result<(), TcpSessionError<IoErr, D::Error>> {
-        if encrypted_opcode.is_some() {
-            if reply.len() > deferred_plain.len() {
-                // Never fall back to unprotected plaintext on overflow (A8).
-                return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
-            }
-            deferred_plain[..reply.len()].copy_from_slice(reply);
-            *deferred_len = Some(reply.len());
-            return Ok(());
-        }
-        send_reply(reply).await.map_err(TcpSessionError::Frame)
-    };
-
-    // Stream encrypted multi-chunk CMD_CONFIG_READ replies chunk-by-chunk before
-    // clearing the reboot flag (A9), via the shared transport-neutral helper.
-    if let Some(op) = encrypted_opcode {
-        if frame.len() == 2 && frame[0] == 0 && u32::from(frame[1]) == wire::CMD_CONFIG_READ {
-            stream_encrypted_config_read(
-                auth,
-                od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
-                op,
-                control.current_config(),
-                usize::MAX,
-                t_rx,
-                &mut send_reply,
-            )
-            .await
-            .map_err(|err| match err {
+        if protection.is_protected() {
+            let res = staged
+                .flush_protected(
+                    sec,
+                    od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
+                    protection,
+                    t_rx,
+                    send_reply,
+                )
+                .await;
+            *staged = SealedReplyStaging::new();
+            res.map_err(|err| match err {
                 EncryptedConfigReadError::CapacityOrSeal => {
                     TcpSessionError::Device(DeviceError::FrameTooLarge)
                 }
                 EncryptedConfigReadError::Send(io) => TcpSessionError::Frame(io),
             })?;
-            control.clear_reboot_flag();
-            cadence.on_activity(t_rx, false);
-            return Ok(FrameOutcome::Continue);
         }
-    }
+        Ok(())
+    };
+    let stage_reply = async |reply: &[u8],
+                             staged: &mut SealedReplyStaging,
+                             send_reply: &mut SendFn|
+           -> Result<(), TcpSessionError<IoErr, D::Error>> {
+        if protection.is_protected() {
+            if !staged.push(reply) {
+                // Never fall back to unprotected plaintext on overflow (A8).
+                return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
+            }
+            return Ok(());
+        }
+        send_reply(reply).await.map_err(TcpSessionError::Frame)
+    };
 
     let mut ota_reply = [0u8; 32];
     if let Some(action) = od_device::ota::dispatch_ota_frame(
@@ -361,46 +329,23 @@ where
     .await
     {
         cadence.on_activity(t_rx, ota_rx.is_active());
-        return match action {
-            OtaAction::None => Ok(FrameOutcome::Continue),
-            OtaAction::Reply(n) => {
-                stage_reply(
-                    &ota_reply[..n],
-                    &mut deferred_len,
-                    &mut deferred_plain,
-                    &mut send_reply,
-                )
-                .await?;
-                flush_deferred(
-                    auth,
-                    control,
-                    &mut deferred_len,
-                    &deferred_plain,
-                    &mut sealed_reply,
-                    &mut send_reply,
-                )
-                .await?;
-                Ok(FrameOutcome::Continue)
+        let send_res = match action {
+            OtaAction::None => Ok(()),
+            OtaAction::Reply(n) | OtaAction::RebootAfterReply(n) => {
+                match stage_reply(&ota_reply[..n], &mut staged, &mut send_reply).await {
+                    Ok(()) => flush_staged(sec, control, &mut staged, &mut send_reply).await,
+                    Err(e) => Err(e),
+                }
             }
-            OtaAction::RebootAfterReply(n) => {
-                // Once staging succeeds and the DFU slot is marked updated, preserve
-                // the reboot decision even if delivering the final IP reply fails (`T14`).
-                let _ = stage_reply(
-                    &ota_reply[..n],
-                    &mut deferred_len,
-                    &mut deferred_plain,
-                    &mut send_reply,
-                )
-                .await;
-                let _ = flush_deferred(
-                    auth,
-                    control,
-                    &mut deferred_len,
-                    &deferred_plain,
-                    &mut sealed_reply,
-                    &mut send_reply,
-                )
-                .await;
+        };
+        return match finalize_ota_action(action, send_res)? {
+            CommandOutcome::Silence
+            | CommandOutcome::SingleReply { .. }
+            | CommandOutcome::StreamedConfigRead { .. }
+            | CommandOutcome::Unhandled => Ok(FrameOutcome::Continue),
+            CommandOutcome::Close => Ok(FrameOutcome::Close),
+            CommandOutcome::CommittedReboot(ob) => {
+                let _ = ob.into_reason();
                 Ok(FrameOutcome::Reboot)
             }
         };
@@ -463,56 +408,43 @@ where
             &mut validated_control,
             config_writer,
             config_scratch,
-            async |reply| {
-                stage_reply(
-                    reply,
-                    &mut deferred_len,
-                    &mut deferred_plain,
-                    &mut send_reply,
-                )
-                .await
-            },
+            async |reply| stage_reply(reply, &mut staged, &mut send_reply).await,
         )
         .await?
     };
-    flush_deferred(
-        auth,
-        control,
-        &mut deferred_len,
-        &deferred_plain,
-        &mut sealed_reply,
-        &mut send_reply,
-    )
-    .await?;
-
+    let flush_res = flush_staged(sec, control, &mut staged, &mut send_reply).await;
     match ctrl_outcome {
-        ControlDispatchOutcome::Handled => {
+        CommandOutcome::CommittedReboot(ob) => {
+            // Preserve committed reboot obligation even if flushing the final reply failed.
+            let _ = flush_res;
+            let _ = ob.into_reason();
+            return Ok(FrameOutcome::Reboot);
+        }
+        CommandOutcome::Silence
+        | CommandOutcome::SingleReply { .. }
+        | CommandOutcome::StreamedConfigRead { .. } => {
+            flush_res?;
             cadence.on_activity(t_rx, false);
             return Ok(FrameOutcome::Continue);
         }
-        ControlDispatchOutcome::Close => return Ok(FrameOutcome::Close),
-        ControlDispatchOutcome::Reboot => return Ok(FrameOutcome::Reboot),
-        ControlDispatchOutcome::Unhandled => {}
+        CommandOutcome::Close => {
+            flush_res?;
+            return Ok(FrameOutcome::Close);
+        }
+        CommandOutcome::Unhandled => {
+            flush_res?;
+        }
     }
 
-    if ota_rx.is_active() || (od_device::is_upload_start_frame(frame) && !control.allow_write()) {
-        let nack = [wire::RESP_NACK as u8, frame.get(1).copied().unwrap_or(0)];
-        stage_reply(
-            &nack,
-            &mut deferred_len,
-            &mut deferred_plain,
-            &mut send_reply,
-        )
-        .await?;
-        flush_deferred(
-            auth,
-            control,
-            &mut deferred_len,
-            &deferred_plain,
-            &mut sealed_reply,
-            &mut send_reply,
-        )
-        .await?;
+    let mut busy_nack = [0u8; 4];
+    if let Some(n) = guard_busy_upload_frame(
+        frame,
+        ota_rx.is_active(),
+        control.allow_write(),
+        &mut busy_nack,
+    ) {
+        stage_reply(&busy_nack[..n], &mut staged, &mut send_reply).await?;
+        flush_staged(sec, control, &mut staged, &mut send_reply).await?;
         return Ok(FrameOutcome::Continue);
     }
 
@@ -539,22 +471,8 @@ where
             tracker.on_start(t_rx, init_ms, frame.len());
         }
         if !outcome.reply.response().is_empty() {
-            stage_reply(
-                outcome.reply.response(),
-                &mut deferred_len,
-                &mut deferred_plain,
-                &mut send_reply,
-            )
-            .await?;
-            flush_deferred(
-                auth,
-                control,
-                &mut deferred_len,
-                &deferred_plain,
-                &mut sealed_reply,
-                &mut send_reply,
-            )
-            .await?;
+            stage_reply(outcome.reply.response(), &mut staged, &mut send_reply).await?;
+            flush_staged(sec, control, &mut staged, &mut send_reply).await?;
         }
         return Ok(FrameOutcome::Continue);
     }
@@ -583,22 +501,8 @@ where
     }
 
     if !reply.response().is_empty() {
-        stage_reply(
-            reply.response(),
-            &mut deferred_len,
-            &mut deferred_plain,
-            &mut send_reply,
-        )
-        .await?;
-        flush_deferred(
-            auth,
-            control,
-            &mut deferred_len,
-            &deferred_plain,
-            &mut sealed_reply,
-            &mut send_reply,
-        )
-        .await?;
+        stage_reply(reply.response(), &mut staged, &mut send_reply).await?;
+        flush_staged(sec, control, &mut staged, &mut send_reply).await?;
     }
 
     if reply.refresh_pending {
@@ -609,22 +513,8 @@ where
             .complete_refresh(generation, ok)
             .map_err(TcpSessionError::Device)?;
         if !done_reply.response().is_empty() {
-            stage_reply(
-                done_reply.response(),
-                &mut deferred_len,
-                &mut deferred_plain,
-                &mut send_reply,
-            )
-            .await?;
-            flush_deferred(
-                auth,
-                control,
-                &mut deferred_len,
-                &deferred_plain,
-                &mut sealed_reply,
-                &mut send_reply,
-            )
-            .await?;
+            stage_reply(done_reply.response(), &mut staged, &mut send_reply).await?;
+            flush_staged(sec, control, &mut staged, &mut send_reply).await?;
         }
         tracker.on_refresh(t_before_refresh, t_after_refresh, ok, control);
         cadence.on_transfer_done(t_after_refresh);
@@ -672,104 +562,25 @@ where
             };
 
             let t_rx = now_ms();
-            let busy = device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
-            let mut sec2_plain = [0u8; 256];
-            let (dispatch_slice, protection) = match sec
-                .handle_sec2_ingress(
-                    &rx_buf[..len],
-                    t_rx,
-                    busy,
-                    control,
-                    config_scratch,
-                    &mut sec2_plain,
-                    async |reply| write_frame(stream, reply).await,
-                )
-                .await
-                .map_err(TcpSessionError::Frame)?
-            {
-                ConnectionIngress::Consumed => {
-                    cadence.on_activity(t_rx, false);
-                    continue;
-                }
-                ConnectionIngress::Teardown => return Ok(()),
-                ConnectionIngress::Forward { slice, protection } => (slice, protection),
-            };
-            let sec2_sealed_mode = protection == ReplyProtection::Sec2;
-
-            match sec
-                .try_stream_sec2_config_read(protection, dispatch_slice, control, async |reply| {
-                    write_frame(stream, reply).await
-                })
-                .await
-            {
-                Ok(true) => {
-                    cadence.on_activity(t_rx, false);
-                    continue;
-                }
-                Ok(false) => {}
-                Err(EncryptedConfigReadError::CapacityOrSeal) => {
-                    return Err(TcpSessionError::Frame(StreamFrameError::Frame(
-                        FrameError::FrameTooLarge {
-                            declared: control.current_config().len(),
-                        },
-                    )));
-                }
-                Err(EncryptedConfigReadError::Send(err)) => {
-                    return Err(TcpSessionError::Frame(err));
-                }
-            }
-
-            let step = {
-                let mut sec2_replies = SealedReplyStaging::new();
-                let step = dispatch_frame(
-                    generation,
-                    dispatch_slice,
-                    t_rx,
-                    device,
-                    sink,
-                    control,
-                    ota_sink,
-                    &mut config_writer,
-                    &mut ota_rx,
-                    sec.auth_mut(),
-                    cadence,
-                    &mut tracker,
-                    chunk_buf,
-                    config_scratch,
-                    &mut now_ms,
-                    async |reply| {
-                        if sec2_sealed_mode {
-                            return if sec2_replies.push(reply) {
-                                Ok(())
-                            } else {
-                                Err(StreamFrameError::Frame(FrameError::FrameTooLarge {
-                                    declared: reply.len(),
-                                }))
-                            };
-                        }
-                        write_frame(stream, reply).await
-                    },
-                )
-                .await?;
-                if sec2_sealed_mode {
-                    if let Err(err) = sec2_replies
-                        .flush_sec2(
-                            &mut sec,
-                            od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
-                            async |reply| write_frame(stream, reply).await,
-                        )
-                        .await
-                    {
-                        return Err(TcpSessionError::Frame(match err {
-                            EncryptedConfigReadError::CapacityOrSeal => {
-                                StreamFrameError::Frame(FrameError::FrameTooLarge { declared: 0 })
-                            }
-                            EncryptedConfigReadError::Send(e) => e,
-                        }));
-                    }
-                }
-                step
-            };
+            let step = dispatch_frame(
+                generation,
+                &rx_buf[..len],
+                t_rx,
+                device,
+                sink,
+                control,
+                ota_sink,
+                &mut config_writer,
+                &mut ota_rx,
+                &mut sec,
+                cadence,
+                &mut tracker,
+                chunk_buf,
+                config_scratch,
+                &mut now_ms,
+                async |reply| write_frame(stream, reply).await,
+            )
+            .await?;
 
             match step {
                 FrameOutcome::Continue => {}
@@ -975,57 +786,9 @@ impl<P: Copy + Eq> UdpSession<P> {
         let sec = self
             .sec
             .get_or_insert_with(|| ConnectionSecurity::new_from_control(control, 100));
-        let busy = device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
-        let mut sec2_plain = [0u8; 256];
-        let (dispatch_slice, protection) = match sec
-            .handle_sec2_ingress(
-                frame,
-                t_rx,
-                busy,
-                control,
-                config_scratch,
-                &mut sec2_plain,
-                async |r| send_reply(r).await,
-            )
-            .await
-        {
-            Ok(ConnectionIngress::Consumed) => {
-                cadence.on_activity(t_rx, false);
-                return UdpStep::Active;
-            }
-            Ok(ConnectionIngress::Teardown) | Err(_) => {
-                self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
-                    .await;
-                self.owner.release(peer);
-                return UdpStep::Idle;
-            }
-            Ok(ConnectionIngress::Forward { slice, protection }) => (slice, protection),
-        };
-        let sec2_sealed_mode = protection == ReplyProtection::Sec2;
-
-        match sec
-            .try_stream_sec2_config_read(protection, dispatch_slice, control, async |r| {
-                send_reply(r).await
-            })
-            .await
-        {
-            Ok(true) => {
-                cadence.on_activity(t_rx, false);
-                return UdpStep::Active;
-            }
-            Ok(false) => {}
-            Err(_) => {
-                self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
-                    .await;
-                self.owner.release(peer);
-                return UdpStep::Idle;
-            }
-        }
-
-        let mut udp_sec2_replies = SealedReplyStaging::new();
         let step = dispatch_frame(
             gen_id,
-            dispatch_slice,
+            frame,
             t_rx,
             device,
             sink,
@@ -1033,48 +796,18 @@ impl<P: Copy + Eq> UdpSession<P> {
             ota_sink,
             cfg_writer,
             &mut self.ota_rx,
-            sec.auth_mut(),
+            sec,
             cadence,
             &mut self.tracker,
             chunk_buf,
             config_scratch,
             now_ms,
-            async |reply| {
-                if sec2_sealed_mode {
-                    return if udp_sec2_replies.push(reply) {
-                        Ok(())
-                    } else {
-                        Err(StreamFrameError::Frame(FrameError::FrameTooLarge {
-                            declared: reply.len(),
-                        }))
-                    };
-                }
-                send_reply(reply).await
-            },
+            async |reply| send_reply(reply).await,
         )
         .await;
-        if sec2_sealed_mode
-            && step.is_ok()
-            && udp_sec2_replies
-                .flush_sec2(
-                    sec,
-                    od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
-                    async |r| send_reply(r).await,
-                )
-                .await
-                .is_err()
-        {
-            self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
-                .await;
-            self.owner.release(peer);
-            return UdpStep::Idle;
-        }
         match step {
             Ok(FrameOutcome::Continue) => {
-                let sec_active = self
-                    .sec
-                    .as_mut()
-                    .is_some_and(|s| s.auth_mut().is_active(t_rx) || s.is_sec2_active());
+                let sec_active = self.sec.as_mut().is_some_and(|s| s.is_session_busy(t_rx));
                 let busy = device.is_upload_active()
                     || self.ota_rx.is_active()
                     || cfg_writer.is_active()

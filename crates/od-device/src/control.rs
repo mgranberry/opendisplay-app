@@ -113,6 +113,9 @@ impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
     }
 }
 
+use crate::command_dispatch::{
+    finalize_config_commit, CommandOutcome, ConfigReadCursor, RebootObligation, RebootReason,
+};
 use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use crate::DisplayConfiguration;
 
@@ -419,22 +422,13 @@ pub trait DeviceControl {
     fn reboot(&mut self) -> !;
 }
 
-/// Outcome of dispatching one control command frame via [`dispatch_control_frame`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlDispatchOutcome {
-    /// Not a control opcode; caller should dispatch to OTA/display handlers.
-    Unhandled,
-    /// Control command handled; keep the session open.
-    Handled,
-    /// Control command accepted `CMD_POWER_OFF`; caller should close the session.
-    Close,
-    /// Control command accepted `CMD_REBOOT` or committed config; caller should reboot.
-    Reboot,
-}
-
 /// Single-source-of-truth dispatcher for transport-neutral control opcodes:
 /// `CMD_READ_IDENT`, `CMD_FIRMWARE_VERSION`, `CMD_CONFIG_READ`, `CMD_CONFIG_WRITE`,
 /// `CMD_CONFIG_CHUNK`, `CMD_READ_MSD`, `CMD_POWER_OFF`, and `CMD_REBOOT`.
+///
+/// Returns an exhaustive [`CommandOutcome`], preserving [`RebootObligation`]
+/// across final-reply send errors once a durable config commit or `CMD_REBOOT`
+/// has succeeded (`OD-169`).
 pub async fn dispatch_control_frame<C, E, SendFn>(
     frame: &[u8],
     busy_for_config_write: bool,
@@ -442,13 +436,13 @@ pub async fn dispatch_control_frame<C, E, SendFn>(
     config_writer: &mut ConfigWriteReassembler,
     config_scratch: &mut [u8],
     mut send_reply: SendFn,
-) -> Result<ControlDispatchOutcome, E>
+) -> Result<CommandOutcome, E>
 where
     C: DeviceControl,
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
 {
     if frame.len() < 2 || frame[0] != 0x00 {
-        return Ok(ControlDispatchOutcome::Unhandled);
+        return Ok(CommandOutcome::Unhandled);
     }
     let cmd_lo = u32::from(frame[1]);
 
@@ -469,7 +463,7 @@ where
             }
         };
         send_reply(send).await?;
-        return Ok(ControlDispatchOutcome::Handled);
+        return Ok(CommandOutcome::SingleReply { len: send.len() });
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_FIRMWARE_VERSION {
         let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
@@ -481,7 +475,7 @@ where
             }
         };
         send_reply(send).await?;
-        return Ok(ControlDispatchOutcome::Handled);
+        return Ok(CommandOutcome::SingleReply { len: send.len() });
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_READ_MSD {
         let mut reply_buf = [0u8; 4 + MSD_PAYLOAD_LEN];
@@ -499,12 +493,12 @@ where
             }
         };
         send_reply(send).await?;
-        return Ok(ControlDispatchOutcome::Handled);
+        return Ok(CommandOutcome::SingleReply { len: send.len() });
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_CONFIG_READ {
         let blob = control.current_config();
-        let chunks = config_read_chunk_count(blob.len());
-        for idx in 0..chunks {
+        let mut cursor = ConfigReadCursor::new(config_read_chunk_count(blob.len()));
+        while let Some(idx) = cursor.next_chunk_index() {
             let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
             let send = match encode_config_chunk(blob, idx, &mut cbuf) {
                 Ok(n) => &cbuf[..n],
@@ -514,12 +508,17 @@ where
                 }
             };
             send_reply(send).await?;
+            cursor.on_chunk_accepted();
         }
-        control.clear_reboot_flag();
-        return Ok(ControlDispatchOutcome::Handled);
+        if cursor.should_clear_reboot_flag() {
+            control.clear_reboot_flag();
+        }
+        return Ok(CommandOutcome::StreamedConfigRead {
+            chunks_sent: cursor.chunks_sent(),
+        });
     }
     if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
-        let mut reboot = false;
+        let mut committed: Option<Result<(), ControlCommitError>> = None;
         let reply_len = if busy_for_config_write {
             ResponseEncoder::encode_nack(
                 op,
@@ -541,9 +540,10 @@ where
                         )
                         .unwrap_or(0)
                     } else {
-                        match control.commit_config(blob).await {
+                        let res = control.commit_config(blob).await;
+                        committed = Some(res);
+                        match res {
                             Ok(()) => {
-                                reboot = true;
                                 ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0)
                             }
                             Err(ControlCommitError::Busy) => ResponseEncoder::encode_nack(
@@ -566,12 +566,12 @@ where
                 }
             }
         };
-        send_reply(&status_buf[..reply_len]).await?;
-        return Ok(if reboot {
-            ControlDispatchOutcome::Reboot
-        } else {
-            ControlDispatchOutcome::Handled
-        });
+        let send_res = send_reply(&status_buf[..reply_len]).await;
+        if let Some(commit_res) = committed {
+            return finalize_config_commit(commit_res, reply_len, send_res);
+        }
+        send_res?;
+        return Ok(CommandOutcome::SingleReply { len: reply_len });
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
         let accepted = control.power_off();
@@ -582,18 +582,20 @@ where
         };
         send_reply(&status_buf[..n]).await?;
         return Ok(if accepted {
-            ControlDispatchOutcome::Close
+            CommandOutcome::Close
         } else {
-            ControlDispatchOutcome::Handled
+            CommandOutcome::SingleReply { len: n }
         });
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_REBOOT {
         let n = ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0);
-        send_reply(&status_buf[..n]).await?;
-        return Ok(ControlDispatchOutcome::Reboot);
+        let _ = send_reply(&status_buf[..n]).await;
+        return Ok(CommandOutcome::CommittedReboot(RebootObligation::new(
+            RebootReason::ExplicitCommand,
+        )));
     }
 
-    Ok(ControlDispatchOutcome::Unhandled)
+    Ok(CommandOutcome::Unhandled)
 }
 
 #[cfg(test)]

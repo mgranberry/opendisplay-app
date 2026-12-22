@@ -6,6 +6,7 @@ use od_proto::generated::wire_constants as wire;
 
 use super::sec2_dispatch::{seal_v1_reply_session, v1_sealed_fits};
 use super::v1::DeviceAuthSession;
+use crate::command_dispatch::ConfigReadCursor;
 #[cfg(feature = "sec2-ecdh")]
 use crate::control::BoardCrypto;
 use crate::control::{
@@ -27,12 +28,13 @@ pub enum EncryptedConfigReadError<E> {
 /// Runs `fits(plain_len)` for every chunk before sealing or sending any byte (`A10`),
 /// then seals each encoded chunk (or `[RESP_NACK, CMD_CONFIG_READ]` on encode error)
 /// into a single stack buffer and passes the sealed slice to `send_chunk`.
+#[inline(never)]
 pub async fn stream_sealed_config_read<E>(
     blob: &[u8],
     fits: impl Fn(usize) -> bool,
     mut seal_chunk: impl FnMut(&[u8], &mut [u8]) -> Option<usize>,
     mut send_chunk: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
-) -> Result<(), EncryptedConfigReadError<E>> {
+) -> Result<u16, EncryptedConfigReadError<E>> {
     let chunks = config_read_chunk_count(blob.len());
     let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
     for idx in 0..chunks {
@@ -41,8 +43,9 @@ pub async fn stream_sealed_config_read<E>(
             return Err(EncryptedConfigReadError::CapacityOrSeal);
         }
     }
+    let mut cursor = ConfigReadCursor::new(chunks);
     let mut sealed_buf = [0u8; 288];
-    for idx in 0..chunks {
+    while let Some(idx) = cursor.next_chunk_index() {
         let plain = match encode_config_chunk(blob, idx, &mut cbuf) {
             Ok(n) => &cbuf[..n],
             Err(_) => &[wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8],
@@ -53,8 +56,10 @@ pub async fn stream_sealed_config_read<E>(
         send_chunk(&sealed_buf[..n])
             .await
             .map_err(EncryptedConfigReadError::Send)?;
+        cursor.on_chunk_accepted();
     }
-    Ok(())
+    debug_assert!(cursor.should_clear_reboot_flag());
+    Ok(cursor.chunks_sent())
 }
 
 /// Streams an encrypted `CMD_CONFIG_READ` (`0x0040`) response chunk-by-chunk (`A9`),
@@ -69,7 +74,7 @@ pub async fn stream_encrypted_config_read<E>(
     wire_cap: usize,
     now_ms: u64,
     send_chunk: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
-) -> Result<(), EncryptedConfigReadError<E>> {
+) -> Result<u16, EncryptedConfigReadError<E>> {
     stream_sealed_config_read(
         blob,
         |plain_len| v1_sealed_fits(plain_len, wire_cap),
@@ -196,7 +201,7 @@ mod tests {
                 core::future::ready(Ok::<(), ()>(()))
             },
         ));
-        assert_eq!(res, Ok(()));
+        assert_eq!(res, Ok(expected_chunks as u16));
         assert_eq!(sent_count, expected_chunks);
         assert!(completed);
         assert_eq!(reader.completed(), Some(blob));
@@ -261,7 +266,7 @@ mod tests {
                 Ok::<(), ()>(())
             },
         ));
-        assert_eq!(ok_res, Ok(()));
+        assert_eq!(ok_res, Ok(3));
         assert_eq!(sealed_calls, 3);
         assert_eq!(sent_calls, 3);
 
@@ -427,7 +432,7 @@ mod kani_proofs {
         ));
 
         match res {
-            Ok(()) => {
+            Ok(_) => {
                 assert!(sealed_calls == expected_chunks);
                 assert!(sent_calls == expected_chunks);
                 assert!(fail_on_idx >= expected_chunks);

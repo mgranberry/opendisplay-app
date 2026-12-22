@@ -463,7 +463,7 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
     let mut ota_sink = od_device::ota::NoopOtaSink;
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
-    let mut auth = od_device::security::DeviceAuthSession::new(Default::default());
+    let mut auth = od_device::security::ConnectionSecurity::new(Default::default());
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
 
@@ -625,7 +625,7 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
     let mut ota_sink = od_device::ota::NoopOtaSink;
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
-    let mut auth = od_device::security::DeviceAuthSession::new(Default::default());
+    let mut auth = od_device::security::ConnectionSecurity::new(Default::default());
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
 
@@ -795,7 +795,7 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     let mut ota_rx = OtaReceiver::default();
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
-    let mut auth = od_device::security::DeviceAuthSession::new(Default::default());
+    let mut auth = od_device::security::ConnectionSecurity::new(Default::default());
     let mut chunk_buf = [0u8; 64];
     let mut scratch = [0u8; 256];
 

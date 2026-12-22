@@ -35,18 +35,18 @@ use od_proto::generated::wire_constants as wire;
 #[cfg(feature = "sec2-ecdh")]
 use od_proto::response::ResponseEncoder;
 
-#[cfg(feature = "sec2-ecdh")]
-use crate::control::BoardCrypto;
-use crate::control::{BlockCipher128, DeviceControl};
+use crate::command_dispatch::PreparedReply;
+use crate::control::{BlockCipher128, BoardCrypto, DeviceControl};
 
-use super::sec2_dispatch::{seal_v1_reply_session, v1_plaintext_budget, v1_sealed_fits};
+use super::sec2_dispatch::{
+    seal_v1_reply_session, try_open_v1_command_session, v1_plaintext_budget, v1_sealed_fits,
+    V1UnwrapOutcome,
+};
 #[cfg(feature = "sec2-ecdh")]
 use super::sec2_live::{is_sec2_frame, LiveSec2Outcome, LiveSec2Session, Sec2UnwrapOutcome};
 #[cfg(feature = "sec2-ecdh")]
 use super::transport::dispatch_sec2_transport_frame;
-#[cfg(feature = "sec2-ecdh")]
-use super::transport::stream_sealed_config_read;
-use super::transport::EncryptedConfigReadError;
+use super::transport::{stream_sealed_config_read, EncryptedConfigReadError};
 use super::v1::{CommandAuthGate, DeviceAuthSession, DeviceSecurityConfig};
 
 /// Outbound reply protection mode matching the inbound command's security wrapper.
@@ -184,6 +184,8 @@ pub struct ConnectionSecurity {
     sec2: LiveSec2Session,
     #[cfg(feature = "sec2-ecdh")]
     frag_max: usize,
+    #[cfg(feature = "sec2-ecdh")]
+    sec2_in_flight: bool,
 }
 
 impl ConnectionSecurity {
@@ -195,6 +197,8 @@ impl ConnectionSecurity {
             sec2: LiveSec2Session::new([0u8; 8], 0, 30, None, 100),
             #[cfg(feature = "sec2-ecdh")]
             frag_max: 100,
+            #[cfg(feature = "sec2-ecdh")]
+            sec2_in_flight: false,
         }
     }
 
@@ -210,6 +214,8 @@ impl ConnectionSecurity {
             sec2: LiveSec2Session::new_from_control(control, frag_max),
             #[cfg(feature = "sec2-ecdh")]
             frag_max,
+            #[cfg(feature = "sec2-ecdh")]
+            sec2_in_flight: false,
         }
     }
 
@@ -231,6 +237,7 @@ impl ConnectionSecurity {
             auth: DeviceAuthSession::new(cfg),
             sec2,
             frag_max,
+            sec2_in_flight: false,
         }
     }
 
@@ -266,13 +273,27 @@ impl ConnectionSecurity {
         self.auth.check_plaintext_command(opcode, now_ms) == CommandAuthGate::Allowed
     }
 
+    /// Returns `true` when v1 auth, SEC2 keys, or a multi-step SEC2 handshake
+    /// is currently active and must be kept alive across datagrams (e.g. UDP).
+    #[inline]
+    pub fn is_session_busy(&mut self, now_ms: u64) -> bool {
+        #[cfg(feature = "sec2-ecdh")]
+        let sec2_busy = self.sec2.is_active() || self.sec2_in_flight;
+        #[cfg(not(feature = "sec2-ecdh"))]
+        let sec2_busy = false;
+        self.auth.is_active(now_ms) || sec2_busy
+    }
+
     /// Unconditionally wipes v1 authorization, pending challenges, counters, and any
     /// active SEC2 keys or fragment reassembly buffers on transport disconnect.
     #[inline]
     pub fn on_disconnect(&mut self) {
         self.auth.on_disconnect();
         #[cfg(feature = "sec2-ecdh")]
-        self.sec2.on_disconnect();
+        {
+            self.sec2.on_disconnect();
+            self.sec2_in_flight = false;
+        }
     }
 
     /// Accesses the underlying v1 [`DeviceAuthSession`] for `0x0050` challenge/response
@@ -347,6 +368,111 @@ impl ConnectionSecurity {
         })
     }
 
+    /// Seals a [`PreparedReply`] into `out` according to `protection`, enforcing
+    /// the distinct prepared -> sealed reply boundary (`OD-169`).
+    #[inline]
+    pub fn seal_prepared_reply<'a>(
+        &mut self,
+        aes: &dyn BlockCipher128,
+        protection: ReplyProtection,
+        prepared: PreparedReply<'_>,
+        now_ms: u64,
+        out: &'a mut [u8],
+    ) -> Option<SealedReply<'a>> {
+        self.seal_reply(aes, protection, prepared.as_bytes(), now_ms, out)
+    }
+
+    /// Unified per-connection security ingress across BLE, TCP, and UDP (`OD-169` / `OD-172`):
+    /// handles SEC2 (`0x0054`–`0x0056` + SECTION 10), v1 auth (`0x0050`), v1 record
+    /// unwrapping, and locked-device plaintext allow-list gating in one path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_ingress<'a, C, E, SendFn>(
+        &mut self,
+        frame: &'a [u8],
+        t_rx: u64,
+        busy: bool,
+        control: &mut C,
+        config_scratch: &mut [u8],
+        plain_out: &'a mut [u8; 256],
+        mut send_reply: SendFn,
+    ) -> Result<ConnectionIngress<'a>, E>
+    where
+        C: DeviceControl,
+        SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+    {
+        let sec2_len: Option<usize> = match self
+            .handle_sec2_ingress(
+                frame,
+                t_rx,
+                busy,
+                control,
+                config_scratch,
+                plain_out,
+                &mut send_reply,
+            )
+            .await?
+        {
+            ConnectionIngress::Consumed => return Ok(ConnectionIngress::Consumed),
+            ConnectionIngress::Teardown => return Ok(ConnectionIngress::Teardown),
+            ConnectionIngress::Forward {
+                slice,
+                protection: ReplyProtection::Sec2,
+            } => Some(slice.len()),
+            ConnectionIngress::Forward { .. } => None,
+        };
+        if let Some(len) = sec2_len {
+            return Ok(ConnectionIngress::Forward {
+                slice: &plain_out[..len],
+                protection: ReplyProtection::Sec2,
+            });
+        }
+
+        // Plaintext / v1 auth path (`0x0050` handshake, v1 unwrap, plaintext gate).
+        let mut auth_buf = [0u8; 23];
+        if let Some(n) = self.auth.dispatch_auth_frame(
+            frame,
+            t_rx,
+            |dest| BoardCrypto::fill_auth_random(control.board_crypto_mut(), dest),
+            &mut auth_buf,
+        ) {
+            send_reply(&auth_buf[..n]).await?;
+            return Ok(ConnectionIngress::Consumed);
+        }
+
+        let mut enc_err = [0u8; 3];
+        match try_open_v1_command_session(
+            &mut self.auth,
+            BoardCrypto::aes_engine(control.board_crypto()),
+            frame,
+            t_rx,
+            plain_out,
+            &mut enc_err,
+        ) {
+            V1UnwrapOutcome::Plaintext => {
+                let mut auth_reply = [0u8; 3];
+                if let Some(n) = self
+                    .auth
+                    .check_frame_plaintext(frame, t_rx, &mut auth_reply)
+                {
+                    send_reply(&auth_reply[..n]).await?;
+                    return Ok(ConnectionIngress::Consumed);
+                }
+                Ok(ConnectionIngress::Forward {
+                    slice: frame,
+                    protection: ReplyProtection::Plain,
+                })
+            }
+            V1UnwrapOutcome::Decrypted { opcode, plain_len } => Ok(ConnectionIngress::Forward {
+                slice: &plain_out[..plain_len],
+                protection: ReplyProtection::V1(opcode),
+            }),
+            V1UnwrapOutcome::Rejected { reply_len } => {
+                send_reply(&enc_err[..reply_len]).await?;
+                Ok(ConnectionIngress::Consumed)
+            }
+        }
+    }
+
     /// Processes an incoming transport frame for SEC2 (`0x0054`–`0x0056` handshakes and
     /// SECTION 10 record opening), forwarding plaintext or decrypted application frames.
     #[allow(clippy::too_many_arguments)]
@@ -377,11 +503,17 @@ impl ConnectionSecurity {
                     send_reply,
                 )
                 .await?;
-                if matches!(
-                    outcome,
-                    LiveSec2Outcome::Claimed { .. } | LiveSec2Outcome::Authenticated { .. }
-                ) {
-                    self.auth.mark_sec2_authenticated(t_rx);
+                match outcome {
+                    LiveSec2Outcome::Claimed { .. } | LiveSec2Outcome::Authenticated { .. } => {
+                        self.sec2_in_flight = false;
+                        self.auth.mark_sec2_authenticated(t_rx);
+                    }
+                    LiveSec2Outcome::NeedMoreFragments | LiveSec2Outcome::Replied => {
+                        self.sec2_in_flight = true;
+                    }
+                    _ => {
+                        self.sec2_in_flight = false;
+                    }
                 }
                 return Ok(ConnectionIngress::Consumed);
             }
@@ -445,56 +577,52 @@ impl ConnectionSecurity {
         }
     }
 
-    /// Streams multi-chunk `CMD_CONFIG_READ` replies when `protection == ReplyProtection::Sec2`,
-    /// returning `Ok(true)` if handled or `Ok(false)` for all other commands.
-    pub async fn try_stream_sec2_config_read<C, E, SendFn>(
+    /// Streams multi-chunk `CMD_CONFIG_READ` (`0x0040`) replies across ALL
+    /// protection modes (`Plain`, `V1`, `Sec2`), preflighting `wire_cap` for every
+    /// chunk before sending any byte and clearing `reboot_flag` ONLY after every
+    /// chunk is accepted (`OD-169` / `A9` / `A10`).
+    ///
+    /// Returns `Ok(Some(chunks_sent))` if `frame` was `CMD_CONFIG_READ`, or
+    /// `Ok(None)` for all other commands.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_stream_config_read<C, E, SendFn>(
         &mut self,
         protection: ReplyProtection,
+        wire_cap: usize,
         frame: &[u8],
+        t_rx: u64,
         control: &mut C,
         send_reply: SendFn,
-    ) -> Result<bool, EncryptedConfigReadError<E>>
+    ) -> Result<Option<u16>, EncryptedConfigReadError<E>>
     where
         C: DeviceControl,
         SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
     {
-        #[cfg(feature = "sec2-ecdh")]
-        {
-            if protection != ReplyProtection::Sec2
-                || frame.len() != 2
-                || frame[0] != 0x00
-                || u32::from(frame[1]) != wire::CMD_CONFIG_READ
-            {
-                return Ok(false);
-            }
-            let blob = control.current_config();
-            let aes = BoardCrypto::aes_engine(control.board_crypto());
-            stream_sealed_config_read(
-                blob,
-                |_| true,
-                |plain, sealed_buf| self.sec2.seal_reply(aes, plain, sealed_buf),
-                send_reply,
-            )
-            .await?;
-            control.clear_reboot_flag();
-            Ok(true)
+        if frame.len() != 2 || frame[0] != 0x00 || u32::from(frame[1]) != wire::CMD_CONFIG_READ {
+            return Ok(None);
         }
-        #[cfg(not(feature = "sec2-ecdh"))]
-        {
-            let _ = (protection, frame, control, send_reply);
-            Ok(false)
-        }
+        let blob = control.current_config();
+        let aes = BoardCrypto::aes_engine(control.board_crypto());
+        let chunks_sent = stream_sealed_config_read(
+            blob,
+            |plain_len| protection.sealed_fits(plain_len, wire_cap),
+            |plain, sealed_buf| {
+                self.seal_reply(aes, protection, plain, t_rx, sealed_buf)
+                    .map(|s| s.len())
+            },
+            send_reply,
+        )
+        .await?;
+        control.clear_reboot_flag();
+        Ok(Some(chunks_sent))
     }
 }
 
 /// Bounded reply staging buffer used while a synchronous/borrowed dispatcher holds
-/// `&mut control` (<= 2 replies of <= 64 B each). Zero-sized when `sec2-ecdh` is disabled.
+/// `&mut control` (<= 2 replies of <= 64 B each) for protected (`V1` or `Sec2`) sessions.
 pub struct SealedReplyStaging {
-    #[cfg(feature = "sec2-ecdh")]
     slots: [[u8; 64]; 2],
-    #[cfg(feature = "sec2-ecdh")]
     lens: [usize; 2],
-    #[cfg(feature = "sec2-ecdh")]
     count: usize,
 }
 
@@ -507,72 +635,51 @@ impl Default for SealedReplyStaging {
 impl SealedReplyStaging {
     #[inline]
     pub const fn new() -> Self {
-        #[cfg(feature = "sec2-ecdh")]
-        {
-            Self {
-                slots: [[0u8; 64]; 2],
-                lens: [0; 2],
-                count: 0,
-            }
-        }
-        #[cfg(not(feature = "sec2-ecdh"))]
-        {
-            Self {}
+        Self {
+            slots: [[0u8; 64]; 2],
+            lens: [0; 2],
+            count: 0,
         }
     }
 
     /// Stages one plaintext reply (`<= 64 B`). Returns `false` if slots or length exceeded.
     #[inline]
     pub fn push(&mut self, reply: &[u8]) -> bool {
-        #[cfg(feature = "sec2-ecdh")]
-        {
-            if self.count >= self.slots.len() || reply.len() > self.slots[0].len() {
-                return false;
-            }
-            self.slots[self.count][..reply.len()].copy_from_slice(reply);
-            self.lens[self.count] = reply.len();
-            self.count += 1;
-            true
+        if self.count >= self.slots.len() || reply.len() > self.slots[0].len() {
+            return false;
         }
-        #[cfg(not(feature = "sec2-ecdh"))]
-        {
-            let _ = reply;
-            true
-        }
+        self.slots[self.count][..reply.len()].copy_from_slice(reply);
+        self.lens[self.count] = reply.len();
+        self.count += 1;
+        true
     }
 
-    /// Seals and sends every staged reply under `ReplyProtection::Sec2`.
-    pub async fn flush_sec2<E, SendFn>(
+    /// Seals and sends every staged reply under `protection` (`V1` or `Sec2`).
+    #[inline(never)]
+    pub async fn flush_protected<E, SendFn>(
         &self,
         sec: &mut ConnectionSecurity,
         aes: &dyn BlockCipher128,
+        protection: ReplyProtection,
+        now_ms: u64,
         mut send_reply: SendFn,
     ) -> Result<(), EncryptedConfigReadError<E>>
     where
         SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
     {
-        #[cfg(feature = "sec2-ecdh")]
-        {
-            // Staged replies are capped at 64 B; 64 + 17 B D2H SEC2 overhead = 81 B <= 96 B.
-            let mut sealed_buf = [0u8; 96];
-            for i in 0..self.count {
-                let plain = &self.slots[i][..self.lens[i]];
-                let Some(sealed) =
-                    sec.seal_reply(aes, ReplyProtection::Sec2, plain, 0, &mut sealed_buf)
-                else {
-                    return Err(EncryptedConfigReadError::CapacityOrSeal);
-                };
-                send_reply(sealed.as_bytes())
-                    .await
-                    .map_err(EncryptedConfigReadError::Send)?;
-            }
-            Ok(())
+        // Staged replies are capped at 64 B; 64 + 31 B max v1 overhead = 95 B <= 96 B.
+        let mut sealed_buf = [0u8; 96];
+        for i in 0..self.count {
+            let plain = &self.slots[i][..self.lens[i]];
+            let Some(sealed) = sec.seal_reply(aes, protection, plain, now_ms, &mut sealed_buf)
+            else {
+                return Err(EncryptedConfigReadError::CapacityOrSeal);
+            };
+            send_reply(sealed.as_bytes())
+                .await
+                .map_err(EncryptedConfigReadError::Send)?;
         }
-        #[cfg(not(feature = "sec2-ecdh"))]
-        {
-            let _ = (sec, aes, &mut send_reply);
-            Ok(())
-        }
+        Ok(())
     }
 }
 

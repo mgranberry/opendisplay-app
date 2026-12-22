@@ -118,16 +118,6 @@ fn advertising_params(fast: bool) -> AdvertisementParameters {
     }
 }
 
-fn is_upload_start_opcode(cmd_lo: u8) -> bool {
-    matches!(
-        cmd_lo,
-        x if x == wire::CMD_DIRECT_WRITE_START as u8
-            || x == wire::CMD_PIPE_WRITE_START as u8
-            || x == wire::CMD_PARTIAL_WRITE_START as u8
-            || x == wire::CMD_DRIVE_WRITE_START as u8
-    )
-}
-
 fn active_conn_params() -> RequestedConnParams {
     RequestedConnParams {
         min_connection_interval: Duration::from_micros(7500),
@@ -1856,7 +1846,7 @@ where
                                 sink,
                                 persistence,
                             };
-                            sec.handle_sec2_ingress(
+                            sec.handle_ingress(
                                 bytes,
                                 now_ms,
                                 busy,
@@ -1874,7 +1864,7 @@ where
                             )
                             .await
                         };
-                        let sec2_opened = match ingress_res {
+                        match ingress_res {
                             Ok(od_device::security::ConnectionIngress::Consumed) => {
                                 deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                                 continue;
@@ -1897,105 +1887,9 @@ where
                                 slice,
                                 protection,
                             }) => {
-                                if protection == ReplyProtection::Sec2 {
-                                    reply_protection = ReplyProtection::Sec2;
+                                reply_protection = protection;
+                                if protection.is_protected() {
                                     decrypted_plain_len = Some(slice.len());
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                        };
-                        if !sec2_opened {
-                            let mut auth_buf = [0u8; 23];
-                            if let Some(n) = sec.auth_mut().dispatch_auth_frame(
-                                bytes,
-                                now_ms,
-                                |dest| {
-                                    od_device::control::BoardCrypto::fill_auth_random(
-                                        persistence.board_crypto_mut(),
-                                        dest,
-                                    )
-                                },
-                                &mut auth_buf,
-                            ) {
-                                if !notify_or_teardown(
-                                    command,
-                                    connection,
-                                    &auth_buf[..n],
-                                    deadline,
-                                    &mut client,
-                                    sink,
-                                    persistence,
-                                    &mut timings,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                                continue;
-                            }
-                            let mut enc_err = [0u8; 3];
-                            match od_device::security::try_open_v1_command_session(
-                                sec.auth_mut(),
-                                od_device::control::BoardCrypto::aes_engine(
-                                    persistence.board_crypto(),
-                                ),
-                                bytes,
-                                now_ms,
-                                &mut enc_plain,
-                                &mut enc_err,
-                            ) {
-                                od_device::security::V1UnwrapOutcome::Plaintext => {
-                                    let mut auth_reply = [0u8; 3];
-                                    if let Some(n) = sec.auth_mut().check_frame_plaintext(
-                                        bytes,
-                                        now_ms,
-                                        &mut auth_reply,
-                                    ) {
-                                        if !notify_or_teardown(
-                                            command,
-                                            connection,
-                                            &auth_reply[..n],
-                                            deadline,
-                                            &mut client,
-                                            sink,
-                                            persistence,
-                                            &mut timings,
-                                        )
-                                        .await
-                                        {
-                                            break;
-                                        }
-                                        deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                                        continue;
-                                    }
-                                }
-                                od_device::security::V1UnwrapOutcome::Decrypted {
-                                    opcode,
-                                    plain_len,
-                                } => {
-                                    reply_protection = ReplyProtection::V1(opcode);
-                                    decrypted_plain_len = Some(plain_len);
-                                }
-                                od_device::security::V1UnwrapOutcome::Rejected { reply_len } => {
-                                    if !notify_or_teardown(
-                                        command,
-                                        connection,
-                                        &enc_err[..reply_len],
-                                        deadline,
-                                        &mut client,
-                                        sink,
-                                        persistence,
-                                        &mut timings,
-                                    )
-                                    .await
-                                    {
-                                        break;
-                                    }
-                                    deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                                    continue;
                                 }
                             }
                         }
@@ -2054,10 +1948,10 @@ where
                                 persistence,
                                 client.is_upload_active() || ota_rx.is_active(),
                             );
-                            match action {
-                                OtaAction::None => {}
+                            let send_res = match action {
+                                OtaAction::None => Ok(()),
                                 OtaAction::Reply(n) => {
-                                    if !seal_and_notify_or_teardown(
+                                    if seal_and_notify_or_teardown(
                                         command,
                                         connection,
                                         &mut sec,
@@ -2071,8 +1965,9 @@ where
                                     )
                                     .await
                                     {
-                                        ota_rx.abort_if_active(ota_sink).await;
-                                        break;
+                                        Ok(())
+                                    } else {
+                                        Err(())
                                     }
                                 }
                                 OtaAction::RebootAfterReply(n) => {
@@ -2099,8 +1994,24 @@ where
                                         )
                                         .await;
                                     }
+                                    Ok(())
+                                }
+                            };
+                            match od_device::command_dispatch::finalize_ota_action(action, send_res)
+                            {
+                                Ok(
+                                    od_device::command_dispatch::CommandOutcome::CommittedReboot(
+                                        ob,
+                                    ),
+                                ) => {
+                                    let _ = ob.into_reason();
                                     Timer::after(REBOOT_FLUSH_DELAY).await;
                                     persistence.reboot();
+                                }
+                                Ok(_) => {}
+                                Err(()) => {
+                                    ota_rx.abort_if_active(ota_sink).await;
+                                    break;
                                 }
                             }
                             deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
@@ -2190,7 +2101,7 @@ where
                         .await;
                         if reply_protection.is_protected() {
                             if let Some(len) = ctrl_plain_len.take() {
-                                if !seal_and_notify_or_teardown(
+                                let notified = seal_and_notify_or_teardown(
                                     command,
                                     connection,
                                     &mut sec,
@@ -2202,7 +2113,13 @@ where
                                     persistence,
                                     &mut timings,
                                 )
-                                .await
+                                .await;
+                                // Preserve CommittedReboot even if final reply delivery fails.
+                                if !notified
+                                    && !matches!(
+                                        outcome,
+                                        Ok(od_device::command_dispatch::CommandOutcome::CommittedReboot(_))
+                                    )
                                 {
                                     ota_rx.abort_if_active(ota_sink).await;
                                     break;
@@ -2210,11 +2127,17 @@ where
                             }
                         }
                         match outcome {
-                            Ok(od_device::control::ControlDispatchOutcome::Handled) => {
+                            Ok(
+                                od_device::command_dispatch::CommandOutcome::Silence
+                                | od_device::command_dispatch::CommandOutcome::SingleReply { .. }
+                                | od_device::command_dispatch::CommandOutcome::StreamedConfigRead {
+                                    ..
+                                },
+                            ) => {
                                 deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                                 continue;
                             }
-                            Ok(od_device::control::ControlDispatchOutcome::Close) => {
+                            Ok(od_device::command_dispatch::CommandOutcome::Close) => {
                                 Timer::after(REBOOT_FLUSH_DELAY).await;
                                 ota_rx.abort_if_active(ota_sink).await;
                                 teardown_session(
@@ -2228,7 +2151,10 @@ where
                                 .await;
                                 break;
                             }
-                            Ok(od_device::control::ControlDispatchOutcome::Reboot) => {
+                            Ok(od_device::command_dispatch::CommandOutcome::CommittedReboot(
+                                ob,
+                            )) => {
+                                let _ = ob.into_reason();
                                 Timer::after(REBOOT_FLUSH_DELAY).await;
                                 disconnect_and_confirm_before_reboot(
                                     connection,
@@ -2251,7 +2177,7 @@ where
                                 .await;
                                 break;
                             }
-                            Ok(od_device::control::ControlDispatchOutcome::Unhandled) => {}
+                            Ok(od_device::command_dispatch::CommandOutcome::Unhandled) => {}
                         }
                     }
                 }
@@ -2265,24 +2191,17 @@ where
                 let mut abort_pending = false;
                 if let Some(packet) = packet {
                     let pkt_bytes = packet.as_slice();
-                    let is_upload_start = pkt_bytes.len() >= 2
-                        && pkt_bytes[0] == 0x00
-                        && is_upload_start_opcode(pkt_bytes[1]);
-                    if ota_rx.is_active() || (is_upload_start && !persistence.allow_write()) {
+                    let mut busy_nack = [0u8; 4];
+                    if let Some(n) = od_device::command_dispatch::guard_busy_upload_frame(
+                        pkt_bytes,
+                        ota_rx.is_active(),
+                        persistence.allow_write(),
+                        &mut busy_nack,
+                    ) {
                         // While OTA is active it owns `session_scratch` for flash-page staging,
                         // so display packets must not run `client` or overwrite the buffer.
-                        if is_upload_start {
-                            response[0] = wire::RESP_NACK as u8;
-                            response[1] = pkt_bytes[1];
-                            if pkt_bytes[1] == wire::CMD_DRIVE_WRITE_START as u8 {
-                                response[2] = wire::OD_ERR_DRIVE_PANEL_BUSY as u8;
-                                response[3] = pkt_bytes.get(2).copied().unwrap_or(0);
-                                response_len = 4;
-                            } else {
-                                response[2] = wire::OD_ERR_PANEL_BUSY as u8;
-                                response_len = 3;
-                            }
-                        }
+                        response[..n].copy_from_slice(&busy_nack[..n]);
+                        response_len = n;
                     } else if pkt_bytes.len() >= 2
                         && pkt_bytes[0] == 0x00
                         && matches!(

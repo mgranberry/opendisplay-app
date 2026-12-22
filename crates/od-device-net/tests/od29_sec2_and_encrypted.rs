@@ -18,7 +18,7 @@ use od_device::security::{
     build_claimed_security_config, seal_v1_reply, try_open_v1_command, Sec2DispatchOutcome,
     Sec2SessionDispatcher, V1UnwrapOutcome,
 };
-use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
+use od_device::security::{ConnectionSecurity, DeviceSecurityConfig};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
@@ -146,7 +146,7 @@ fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and
     let mut ota_sink = NoopOtaSink;
     let mut cfg_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
-    let mut auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
+    let mut auth = ConnectionSecurity::new(DeviceSecurityConfig::from_blob(config));
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut chunk_buf = [0u8; 64];
@@ -157,7 +157,7 @@ fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and
     let mut send_plain = |frame: &[u8],
                           now_ms: u64,
                           device: &mut SharedDevice<64>,
-                          auth: &mut DeviceAuthSession|
+                          auth: &mut ConnectionSecurity|
      -> Vec<u8> {
         let mut out = Vec::new();
         futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(
@@ -221,7 +221,7 @@ fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and
     let mut plain_buf = [0u8; 64];
     let mut err_reply = [0u8; 3];
     match try_open_v1_command(
-        &mut auth,
+        auth.auth_mut(),
         &mut dev_backend,
         &session_key,
         &tampered,
@@ -247,7 +247,7 @@ fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and
 
     // Valid encrypted command decrypts, dispatches through dispatch_frame, and seals reply.
     let (opcode, plain_len) = match try_open_v1_command(
-        &mut auth,
+        auth.auth_mut(),
         &mut dev_backend,
         &session_key,
         &sealed_cmd[..sealed_len],
@@ -270,7 +270,7 @@ fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and
     // Seal response and verify client decrypts exact ACK payload.
     let mut sealed_resp = [0u8; 64];
     let rlen = seal_v1_reply(
-        &mut auth,
+        auth.auth_mut(),
         &mut dev_backend,
         &session_key,
         opcode,
@@ -288,7 +288,7 @@ fn v1_encrypted_command_roundtrips_through_dispatch_frame_and_rejects_tamper_and
 
     // Replaying the same encrypted frame MUST return OD_SEC_NACK_REPLAY (0xF2).
     match try_open_v1_command(
-        &mut auth,
+        auth.auth_mut(),
         &mut dev_backend,
         &session_key,
         &sealed_cmd[..sealed_len],
@@ -695,7 +695,7 @@ fn dispatch_frame_transparently_decrypts_v1_command_and_seals_reply() {
     let mut ota_sink = NoopOtaSink;
     let mut cfg_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
-    let mut auth = DeviceAuthSession::new(DeviceSecurityConfig::from_blob(config));
+    let mut auth = ConnectionSecurity::new(DeviceSecurityConfig::from_blob(config));
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut chunk_buf = [0u8; 64];
@@ -705,7 +705,7 @@ fn dispatch_frame_transparently_decrypts_v1_command_and_seals_reply() {
     let mut send = |frame: &[u8],
                     now_ms: u64,
                     device: &mut SharedDevice<64>,
-                    auth: &mut DeviceAuthSession|
+                    auth: &mut ConnectionSecurity|
      -> Vec<u8> {
         let mut out = Vec::new();
         futures::executor::block_on(dispatch_frame::<64, _, _, _, (), _>(

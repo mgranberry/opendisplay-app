@@ -226,7 +226,7 @@ pub(crate) async fn stream_protected_config_read<
         .await
     };
     match res {
-        Ok(()) => {
+        Ok(_chunks) => {
             persistence.clear_reboot_flag();
             true
         }
