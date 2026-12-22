@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod ble;
+pub(crate) mod cache;
 #[allow(
     clippy::all,
     clippy::pedantic,
