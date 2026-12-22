@@ -370,7 +370,14 @@ pub fn lan_probe_tag(
         cache
             .known_palettes
             .insert((device_key.clone(), probed_scheme as u8, None), palette);
-        cache.known_configs.insert(device_key, probed_cfg.clone());
+        cache
+            .known_configs
+            .insert(device_key.clone(), probed_cfg.clone());
+        if config_read_ok {
+            cache
+                .known_snapshots
+                .insert(device_key, snap.as_ref().clone());
+        }
     }
 
     Ok(probed_cfg)
@@ -419,12 +426,44 @@ pub fn lan_run_upload_session(
             .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
         let endpoint = format!("{}:{}", req.host, req.port);
         let transport = TcpTransport::new(&endpoint, clock.clone());
+        let cached_snap = {
+            let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .known_snapshots
+                .get(&req.device_key)
+                .or_else(|| {
+                    let stripped = req
+                        .device_key
+                        .strip_prefix("lan:")
+                        .or_else(|| req.device_key.strip_prefix("ble:"))
+                        .unwrap_or(&req.device_key);
+                    cache
+                        .known_snapshots
+                        .get(&stripped.to_ascii_lowercase())
+                        .or_else(|| cache.known_snapshots.get(&stripped.to_ascii_uppercase()))
+                        .or_else(|| {
+                            cache
+                                .known_snapshots
+                                .get(&format!("lan:{}", stripped.to_ascii_uppercase()))
+                        })
+                })
+                .cloned()
+        };
+        let probe_state = if let Some(snap) = cached_snap {
+            coord.seed_cached_snapshot(dev, &snap);
+            LanProbeState::Probed {
+                snap: Box::new(snap),
+                config_read_ok: true,
+            }
+        } else {
+            LanProbeState::FastPath { panel_w, panel_h }
+        };
         ConnectedLanSession {
             coord,
             dev,
             transport,
             clock,
-            probe_state: LanProbeState::FastPath { panel_w, panel_h },
+            probe_state,
         }
     } else {
         progress.emit("probing", 0.15, 0, 0, 0);
@@ -479,11 +518,15 @@ pub fn lan_run_upload_session(
             probed_scheme,
             snap,
         );
-        device_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache
             .known_configs
             .insert(req.device_key.clone(), probed_cfg);
+        if *config_read_ok {
+            cache
+                .known_snapshots
+                .insert(req.device_key.clone(), snap.as_ref().clone());
+        }
     }
 
     progress.panel_width = panel_w;
