@@ -31,8 +31,14 @@ use core::cell::RefCell;
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
 use embassy_time::Instant;
-use od_device::ota::{NoopOtaSink, OtaReceiver, OtaSink};
+#[cfg(feature = "ota-rodie")]
+use od_device::ota::OtaReceiver;
+use od_device::ota::{NoopOtaSink, OtaSink};
+#[cfg(feature = "ota-smp")]
+use od_device::smp_ota::SmpOtaReceiver;
 use od_device::{DeviceLogger, DisplayConfiguration, DisplaySink, LoggingSink, SharedDevice};
+#[cfg(feature = "ota-smp")]
+use od_ota::smp::{SmpReassembler, SMP_MAX_PACKET_LEN};
 #[cfg(test)]
 use od_proto::config_read::NEXT_DATA_LEN;
 use od_proto::identity::FirmwareTarget;
@@ -81,15 +87,35 @@ pub fn build_read_msd_reply(telemetry: MsdTelemetry) -> [u8; 4 + MSD_PAYLOAD_LEN
     reply
 }
 
+#[cfg(not(feature = "ota-smp"))]
 #[gatt_server]
 pub(crate) struct Server {
     display: DisplayService,
+}
+
+#[cfg(feature = "ota-smp")]
+#[gatt_server]
+pub(crate) struct Server {
+    display: DisplayService,
+    smp: SmpService,
 }
 
 #[gatt_service(uuid = "2446")]
 struct DisplayService {
     #[characteristic(uuid = "2446", write, write_without_response, notify)]
     command: heapless::Vec<u8, CHARACTERISTIC_CAPACITY>,
+}
+
+#[cfg(feature = "ota-smp")]
+#[gatt_service(uuid = "8d53dc1d-1db7-4cd3-868b-8a527460aa84")]
+struct SmpService {
+    #[characteristic(
+        uuid = "da2e7828-fbce-4e01-ae9e-261174997c48",
+        write,
+        write_without_response,
+        notify
+    )]
+    characteristic: heapless::Vec<u8, CHARACTERISTIC_CAPACITY>,
 }
 
 /// Device identity and display data injected by the platform application.
@@ -363,8 +389,20 @@ async fn run_with_sink_impl<
     let session_scratch = init_zeroed_array(&SESSION_SCRATCH_PLAIN);
     static WIRE_STAGE_PLAIN: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
     let wire_stage = init_zeroed_array(&WIRE_STAGE_PLAIN);
-    static OTA_RX_PLAIN: StaticCell<OtaReceiver> = StaticCell::new();
-    let ota_rx = OTA_RX_PLAIN.init_with(OtaReceiver::default);
+    #[cfg(feature = "ota-rodie")]
+    let ota_rx = {
+        static OTA_RX_PLAIN: StaticCell<OtaReceiver> = StaticCell::new();
+        OTA_RX_PLAIN.init_with(OtaReceiver::default)
+    };
+    #[cfg(feature = "ota-smp")]
+    let (smp_rx, smp_reassembler) = {
+        static SMP_RX_PLAIN: StaticCell<SmpOtaReceiver> = StaticCell::new();
+        static SMP_REASM_PLAIN: StaticCell<SmpReassembler<SMP_MAX_PACKET_LEN>> = StaticCell::new();
+        (
+            SMP_RX_PLAIN.init_with(SmpOtaReceiver::default),
+            SMP_REASM_PLAIN.init_with(SmpReassembler::new),
+        )
+    };
     let device = RefCell::new(shared_device);
     let _ = join(runner.run(), async {
         persistence.mark_healthy().await;
@@ -391,12 +429,19 @@ async fn run_with_sink_impl<
             let disconnect_state = serve_client::<_, _, _, FRAME>(
                 &connection,
                 &server.display.command,
+                #[cfg(feature = "ota-smp")]
+                &server.smp.characteristic,
                 config,
                 &device,
                 &mut sink,
                 &mut persistence,
                 &mut ota_sink,
+                #[cfg(feature = "ota-rodie")]
                 ota_rx,
+                #[cfg(feature = "ota-smp")]
+                smp_rx,
+                #[cfg(feature = "ota-smp")]
+                smp_reassembler,
                 &monitor,
                 &mut startup,
                 session_scratch,
@@ -531,8 +576,20 @@ async fn run_peripheral_loop<
     let session_scratch = init_zeroed_array(&SESSION_SCRATCH_TUNED);
     static WIRE_STAGE_TUNED: StaticCell<[u8; PRE_INIT_WIRE_STAGE_LEN]> = StaticCell::new();
     let wire_stage = init_zeroed_array(&WIRE_STAGE_TUNED);
-    static OTA_RX_TUNED: StaticCell<OtaReceiver> = StaticCell::new();
-    let ota_rx = OTA_RX_TUNED.init_with(OtaReceiver::default);
+    #[cfg(feature = "ota-rodie")]
+    let ota_rx = {
+        static OTA_RX_TUNED: StaticCell<OtaReceiver> = StaticCell::new();
+        OTA_RX_TUNED.init_with(OtaReceiver::default)
+    };
+    #[cfg(feature = "ota-smp")]
+    let (smp_rx, smp_reassembler) = {
+        static SMP_RX_TUNED: StaticCell<SmpOtaReceiver> = StaticCell::new();
+        static SMP_REASM_TUNED: StaticCell<SmpReassembler<SMP_MAX_PACKET_LEN>> = StaticCell::new();
+        (
+            SMP_RX_TUNED.init_with(SmpOtaReceiver::default),
+            SMP_REASM_TUNED.init_with(SmpReassembler::new),
+        )
+    };
 
     persistence.mark_healthy().await;
     persistence.on_ble_status(format_args!("mark_healthy done, starting adv"));
@@ -558,12 +615,19 @@ async fn run_peripheral_loop<
             serve_client::<_, _, _, FRAME>(
                 &connection,
                 &server.display.command,
+                #[cfg(feature = "ota-smp")]
+                &server.smp.characteristic,
                 config,
                 device,
                 &mut sink,
                 &mut persistence,
                 &mut ota_sink,
+                #[cfg(feature = "ota-rodie")]
                 ota_rx,
+                #[cfg(feature = "ota-smp")]
+                smp_rx,
+                #[cfg(feature = "ota-smp")]
+                smp_reassembler,
                 &monitor,
                 &mut startup,
                 session_scratch,

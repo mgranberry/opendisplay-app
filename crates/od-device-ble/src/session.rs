@@ -6,24 +6,36 @@ use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_time::{Duration, Instant, Timer};
 use od_device::command_dispatch::PreparedReply;
 use od_device::control::{build_msd_payload_from, TransferTimings};
-use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
+#[cfg(any(feature = "ota-rodie", feature = "ota-smp"))]
+use od_device::ota::OtaAction;
+#[cfg(feature = "ota-rodie")]
+use od_device::ota::OtaReceiver;
+use od_device::ota::OtaSink;
 use od_device::security::{
     ConnectionIngress, ConnectionSecurity, ReplyProtection, SealedReplyStaging,
 };
+#[cfg(feature = "ota-smp")]
+use od_device::smp_ota::SmpOtaReceiver;
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{
     DeviceError, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink, PartialRect,
     RefreshMode, SharedDevice, MAX_DEVICE_REPLY_LEN,
 };
+#[cfg(feature = "ota-smp")]
+use od_ota::smp::{SmpReassembler, SmpReassemblyStatus, SMP_MAX_PACKET_LEN};
 use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
 
 use crate::advertising::{
     disconnect_and_confirm_before_reboot, AdvStartupSupervisor, DisconnectState,
 };
+#[cfg(feature = "ota-rodie")]
+use crate::gatt_reply::seal_and_notify_best_effort;
+#[cfg(feature = "ota-smp")]
+use crate::gatt_reply::send_smp_response_chunked;
 use crate::gatt_reply::{
-    flush_staged_replies, handle_security_ingress, seal_and_notify, seal_and_notify_best_effort,
-    seal_and_notify_or_teardown, stream_config_read, teardown_session,
+    flush_staged_replies, handle_security_ingress, seal_and_notify, seal_and_notify_or_teardown,
+    stream_config_read, teardown_session,
 };
 use crate::link_tuning::{set_transfer_activity, LinkMonitor};
 use crate::persistence::{ConfigCommitError, ConfigPersistence};
@@ -181,7 +193,7 @@ fn record_dispatch_timings(
 ///
 /// Guarantees `sec.on_disconnect()`, `ota_rx.abort_if_active`, and upload/panel
 /// rail + timing teardown always run regardless of which branch exited.
-#[cfg(test)]
+#[cfg(all(test, feature = "ota-rodie"))]
 async fn run_session_cleanup_core<
     const FRAME: usize,
     S: DisplaySink,
@@ -212,12 +224,21 @@ async fn run_session_cleanup_core<
 pub(crate) async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    #[cfg(feature = "ota-smp")] smp_char: &'server Characteristic<
+        heapless::Vec<u8, CHARACTERISTIC_CAPACITY>,
+    >,
     config: ApplicationConfiguration<'_>,
     device: &RefCell<SharedDevice<FRAME>>,
     sink: &mut S,
     persistence: &mut P,
+    #[cfg_attr(
+        not(any(feature = "ota-rodie", feature = "ota-smp")),
+        allow(unused_variables)
+    )]
     ota_sink: &mut O,
-    ota_rx: &mut OtaReceiver,
+    #[cfg(feature = "ota-rodie")] ota_rx: &mut OtaReceiver,
+    #[cfg(feature = "ota-smp")] smp_rx: &mut SmpOtaReceiver,
+    #[cfg(feature = "ota-smp")] smp_reassembler: &mut SmpReassembler<SMP_MAX_PACKET_LEN>,
     monitor: &LinkMonitor,
     startup: &mut AdvStartupSupervisor,
     session_scratch: &mut [u8],
@@ -230,8 +251,16 @@ where
 {
     let display = config.display;
     let command_handle = command.handle;
+    #[cfg(feature = "ota-smp")]
+    let smp_handle = smp_char.handle;
     let Ok(mut client) = Client::connect(device) else {
+        #[cfg(feature = "ota-rodie")]
         ota_rx.abort_if_active(ota_sink).await;
+        #[cfg(feature = "ota-smp")]
+        {
+            smp_rx.abort_if_active(ota_sink).await;
+            smp_reassembler.reset();
+        }
         connection.raw().disconnect();
         return DisconnectState::Pending;
     };
@@ -263,7 +292,16 @@ where
     let mut deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
 
     let exit: SessionExit = 'session: loop {
-        persistence.on_ble_transfer_active(client.is_upload_active() || ota_rx.is_active());
+        #[cfg(feature = "ota-rodie")]
+        let rodie_ota_active = ota_rx.is_active();
+        #[cfg(not(feature = "ota-rodie"))]
+        let rodie_ota_active = false;
+        #[cfg(feature = "ota-smp")]
+        let smp_ota_active = smp_rx.is_active();
+        #[cfg(not(feature = "ota-smp"))]
+        let smp_ota_active = false;
+        let any_ota_active = rodie_ota_active || smp_ota_active;
+        persistence.on_ble_transfer_active(client.is_upload_active() || any_ota_active);
         if !client.is_upload_active() {
             upload_protection = ReplyProtection::Plain;
         }
@@ -373,6 +411,92 @@ where
                         }
                     }
                 }
+                #[cfg(feature = "ota-smp")]
+                GattConnectionEvent::Gatt {
+                    event: GattEvent::Write(event),
+                } if event.handle() == smp_handle => {
+                    let mut smp_status = SmpReassemblyStatus::Incomplete;
+                    event.with_data(|_, data| {
+                        smp_status = smp_reassembler.push_chunk(data);
+                    });
+                    if let Ok(reply) = event.accept_unprocessed() {
+                        if matches!(
+                            select(reply.send(), Timer::at(deadline)).await,
+                            Either::Second(())
+                        ) {
+                            break 'session SessionExit::local_disconnect();
+                        }
+                    }
+                    if let SmpReassemblyStatus::Complete(frame_len) = smp_status {
+                        let now_ms = Instant::now().as_millis();
+                        let authorized = !sec.is_locked()
+                            || sec.is_authenticated(now_ms)
+                            || sec.is_sec2_active();
+                        let mut smp_reply = [0u8; 320];
+                        set_transfer_activity(monitor, persistence, true);
+                        let action = od_device::smp_ota::dispatch_smp_frame(
+                            &smp_reassembler.as_slice()[..frame_len],
+                            client.is_upload_active(),
+                            smp_rx,
+                            ota_sink,
+                            &config_writer,
+                            rodie_ota_active,
+                            session_scratch,
+                            persistence.allow_write(),
+                            authorized,
+                            &mut smp_reply,
+                        )
+                        .await;
+                        smp_reassembler.reset();
+                        set_transfer_activity(
+                            monitor,
+                            persistence,
+                            client.is_upload_active() || rodie_ota_active || smp_rx.is_active(),
+                        );
+                        let send_res = match action {
+                            OtaAction::None => Ok(()),
+                            OtaAction::Reply(n) => {
+                                if send_smp_response_chunked(
+                                    smp_char,
+                                    connection,
+                                    &smp_reply[..n],
+                                    deadline,
+                                )
+                                .await
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(())
+                                }
+                            }
+                            OtaAction::RebootAfterReply(n) => {
+                                let _ = send_smp_response_chunked(
+                                    smp_char,
+                                    connection,
+                                    &smp_reply[..n],
+                                    deadline,
+                                )
+                                .await;
+                                Ok(())
+                            }
+                        };
+                        match od_device::command_dispatch::finalize_ota_action(action, send_res) {
+                            Ok(od_device::command_dispatch::CommandOutcome::CommittedReboot(
+                                ob,
+                            )) => {
+                                let _ = ob.into_reason();
+                                Timer::after(REBOOT_FLUSH_DELAY).await;
+                                persistence.reboot();
+                            }
+                            Ok(_) => {}
+                            Err(()) => {
+                                break 'session SessionExit::local_disconnect();
+                            }
+                        }
+                        deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                    }
+                    continue 'session;
+                }
                 GattConnectionEvent::Gatt { event } => {
                     if let Ok(reply) = event.accept() {
                         if matches!(
@@ -403,7 +527,7 @@ where
         set_transfer_activity(
             monitor,
             persistence,
-            client.is_upload_active() || ota_rx.is_active(),
+            client.is_upload_active() || any_ota_active,
         );
         let mut reply_protection = ReplyProtection::Plain;
         let mut enc_plain = [0u8; 256];
@@ -418,8 +542,7 @@ where
                         .min(CHARACTERISTIC_CAPACITY);
                     sec.set_frag_max(live_frag_max);
                 }
-                let busy =
-                    client.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
+                let busy = client.is_upload_active() || any_ota_active || config_writer.is_active();
                 let ingress_res = {
                     let mut sec2_ctrl = BleControlAdapter {
                         config: &config,
@@ -484,27 +607,39 @@ where
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     continue 'session;
                 }
+                #[cfg(feature = "ota-rodie")]
                 if od_ota::wire::is_ota_command_frame(bytes) {
                     let mut ota_reply = [0u8; 32];
                     // Publish transfer activity before awaiting flash/OTA setup so
                     // background RC calibration and CPU clock policy see it immediately.
                     set_transfer_activity(monitor, persistence, true);
-                    let action = client
-                        .dispatch_ota_frame(
-                            bytes,
-                            ota_rx,
-                            ota_sink,
-                            &mut config_writer,
-                            session_scratch,
-                            persistence.allow_write(),
+                    let action = if smp_ota_active {
+                        match od_ota::wire::encode_error_reply(
+                            bytes[1],
+                            od_ota::wire::OtaErrorCode::Busy,
                             &mut ota_reply,
-                        )
-                        .await
-                        .unwrap_or(OtaAction::None);
+                        ) {
+                            Ok(n) => OtaAction::Reply(n),
+                            Err(_) => OtaAction::None,
+                        }
+                    } else {
+                        client
+                            .dispatch_ota_frame(
+                                bytes,
+                                ota_rx,
+                                ota_sink,
+                                &mut config_writer,
+                                session_scratch,
+                                persistence.allow_write(),
+                                &mut ota_reply,
+                            )
+                            .await
+                            .unwrap_or(OtaAction::None)
+                    };
                     set_transfer_activity(
                         monitor,
                         persistence,
-                        client.is_upload_active() || ota_rx.is_active(),
+                        client.is_upload_active() || ota_rx.is_active() || smp_ota_active,
                     );
                     let send_res = match action {
                         OtaAction::None => Ok(()),
@@ -565,7 +700,7 @@ where
                     let budget = reply_protection.plaintext_budget(att_cap);
                     let limit = budget.min(reply.len());
                     let encrypted = raw.security_level().is_ok_and(|s| s.encrypted());
-                    let busy = client.is_upload_active() || ota_rx.is_active();
+                    let busy = client.is_upload_active() || any_ota_active;
                     if !encrypted && raw.is_bonded_peer() && !busy {
                         let _ = raw.request_security();
                     }
@@ -615,7 +750,7 @@ where
                     od_device::command_dispatch::TransferScratch::new(session_scratch);
                 let outcome = od_device::control::dispatch_control_frame(
                     bytes,
-                    client.is_upload_active() || ota_rx.is_active(),
+                    client.is_upload_active() || any_ota_active,
                     &mut adapter,
                     &mut config_writer,
                     &mut scratch,
@@ -686,7 +821,7 @@ where
             let mut busy_nack = [0u8; 4];
             if let Some(n) = od_device::command_dispatch::guard_busy_upload_frame(
                 pkt_bytes,
-                ota_rx.is_active(),
+                any_ota_active,
                 persistence.allow_write(),
                 &mut busy_nack,
             ) {
@@ -1153,7 +1288,13 @@ where
         }
     }
     sec.on_disconnect();
+    #[cfg(feature = "ota-rodie")]
     ota_rx.abort_if_active(ota_sink).await;
+    #[cfg(feature = "ota-smp")]
+    {
+        smp_rx.abort_if_active(ota_sink).await;
+        smp_reassembler.reset();
+    }
     teardown_session(
         &mut client,
         sink,
@@ -1285,6 +1426,7 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         (res, pkt_spi_us)
     }
 
+    #[cfg(feature = "ota-rodie")]
     #[allow(clippy::await_holding_refcell_ref, clippy::too_many_arguments)]
     async fn dispatch_ota_frame<O: OtaSink>(
         &self,
@@ -1840,6 +1982,7 @@ mod tests {
         assert_eq!(timings.dup_frames, 1);
     }
 
+    #[cfg(feature = "ota-rodie")]
     #[test]
     fn od178_session_cleanup_aborts_ota_upload_and_wipes_security_on_every_exit() {
         struct CountingSink {

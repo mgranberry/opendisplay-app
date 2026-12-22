@@ -3,6 +3,11 @@ name = "od-ota"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["ota-rodie"]
+ota-rodie = []
+ota-smp = []
+
 [dependencies]
 od-proto = { path = "../od-proto" }
 sha2 = { version = "0.10", default-features = false }

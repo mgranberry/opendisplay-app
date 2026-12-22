@@ -6,8 +6,8 @@ use embassy_boot::{AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig, State}
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use od_device::ota::{
-    confirm_ota_async_with_retries, OtaConfirmOutcome, OtaEraseRequest, OtaEraseResponse, OtaSink,
-    OtaSlotGuard, OtaSlotLease, OTA_CONFIRM_MAX_ATTEMPTS,
+    confirm_ota_async_with_retries, OtaBootState, OtaConfirmOutcome, OtaEraseRequest,
+    OtaEraseResponse, OtaSink, OtaSlotGuard, OtaSlotLease, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_nrf::storage::SharedFlash;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
@@ -87,6 +87,7 @@ pub struct NrfOtaSink<'a> {
     /// First DFU byte offset that has not been erased yet (always page aligned).
     next_erase: u32,
     erase_pending: bool,
+    staged_ready: bool,
 }
 
 impl<'a> NrfOtaSink<'a> {
@@ -105,6 +106,7 @@ impl<'a> NrfOtaSink<'a> {
             image_len: 0,
             next_erase: 0,
             erase_pending: false,
+            staged_ready: false,
         }
     }
 
@@ -207,6 +209,7 @@ impl OtaSink for NrfOtaSink<'_> {
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = total_len;
+        self.staged_ready = false;
         reset_log::progress(Phase::Receiving, 0);
         self.next_erase = 0;
         self.schedule_erase();
@@ -249,20 +252,68 @@ impl OtaSink for NrfOtaSink<'_> {
     }
 
     async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+        self.finish_staged(stage).await?;
+        self.mark_staged_pending().await
+    }
+
+    async fn finish_staged(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
         if self.image_len == 0 || self.stage_base + self.stage_len as u32 != self.image_len {
             return Err(OtaErrorCode::LengthMismatch);
         }
         self.flush_stage(stage).await?;
+        let _ = self.wait_for_erase().await;
+        self.image_len = 0;
+        self.staged_ready = true;
+        self.active_lease = None;
+        Ok(())
+    }
+
+    async fn mark_staged_pending(&mut self) -> Result<(), OtaErrorCode> {
+        if !self.staged_ready {
+            return Err(OtaErrorCode::BadState);
+        }
         let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
         let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
-        reset_log::progress(Phase::MarkingUpdated, self.image_len);
+        reset_log::progress(Phase::MarkingUpdated, self.stage_base);
         updater
             .mark_updated()
             .await
             .map_err(|_| OtaErrorCode::FlashError)?;
-        reset_log::progress(Phase::UpdateReady, self.image_len);
-        self.image_len = 0;
+        reset_log::progress(Phase::UpdateReady, self.stage_base);
+        Ok(())
+    }
+
+    async fn confirm_running_image(&mut self) -> Result<OtaConfirmOutcome, OtaErrorCode> {
+        Ok(mark_ota_booted(self.flash).await)
+    }
+
+    async fn image_boot_state(&mut self) -> Result<OtaBootState, OtaErrorCode> {
+        let config = FirmwareUpdaterConfig::from_linkerfile(self.flash, self.flash);
+        let mut aligned = AlignedBuffer([0u8; 4]);
+        let mut updater = FirmwareUpdater::new(config, &mut aligned.0);
+        match updater.get_state().await {
+            Ok(State::Boot) => Ok(OtaBootState {
+                active_confirmed: true,
+                active_pending_verify: false,
+                inactive_pending: false,
+            }),
+            Ok(State::Swap | State::DfuDetach) => Ok(OtaBootState {
+                active_confirmed: true,
+                active_pending_verify: false,
+                inactive_pending: true,
+            }),
+            Ok(State::Revert) => Ok(OtaBootState {
+                active_confirmed: false,
+                active_pending_verify: true,
+                inactive_pending: false,
+            }),
+            Err(_) => Err(OtaErrorCode::FlashError),
+        }
+    }
+
+    async fn erase_staged(&mut self) -> Result<(), OtaErrorCode> {
+        self.abort().await;
         Ok(())
     }
 
@@ -272,6 +323,7 @@ impl OtaSink for NrfOtaSink<'_> {
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = 0;
+        self.staged_ready = false;
         // Release `OTA_SLOT` only after draining any in-flight erase above.
         self.active_lease = None;
     }

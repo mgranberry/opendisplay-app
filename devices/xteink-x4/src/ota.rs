@@ -10,7 +10,7 @@ use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
 use od_device::lease::{LocalExclusiveOwner, LocalOwnerLease};
 use od_device::ota::{
-    confirm_partitioned_ota_with_retries, OtaConfirmOutcome, OtaPartitionLayout,
+    confirm_partitioned_ota_with_retries, OtaBootState, OtaConfirmOutcome, OtaPartitionLayout,
     OtaPartitionSummary, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_ota::wire::{OtaErrorCode, OtaTarget};
@@ -93,6 +93,7 @@ pub struct EspOtaSink {
     next_erase_offset: u32,
     stage_len: usize,
     stage_base: u32,
+    staged_ready: bool,
     hw_sha: Option<od_esp32::crypto::EspHwSha256Ref<'static, 'static>>,
 }
 
@@ -124,6 +125,7 @@ impl EspOtaSink {
             next_erase_offset: 0,
             stage_len: 0,
             stage_base: 0,
+            staged_ready: false,
             hw_sha: hw_sha.map(od_esp32::crypto::EspHwSha256::as_ota_hasher),
         }
     }
@@ -205,6 +207,7 @@ impl OtaSink for EspOtaSink {
         self.next_erase_offset = 0;
         self.stage_len = 0;
         self.stage_base = 0;
+        self.staged_ready = false;
         Ok(())
     }
 
@@ -233,32 +236,88 @@ impl OtaSink for EspOtaSink {
     }
 
     async fn finish(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+        self.finish_staged(stage).await?;
+        self.mark_staged_pending().await
+    }
+
+    async fn finish_staged(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
         if self.active_lease.is_none() {
             return Err(OtaErrorCode::BadState);
         }
-        let res = (|| -> Result<(), OtaErrorCode> {
-            self.flush_stage(stage)?;
-            let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-            let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
-                .map_err(|_| OtaErrorCode::FlashError)?;
-            let mut updater =
-                OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
-            updater
-                .activate_next_partition_with_state(OtaImageState::New)
-                .map_err(|_| OtaErrorCode::FlashError)?;
-            Ok(())
-        })();
-        if res.is_err() {
-            self.stage_len = 0;
-            self.next_erase_offset = 0;
-            self.active_lease = None;
+        let res = self.flush_stage(stage);
+        self.stage_len = 0;
+        self.next_erase_offset = 0;
+        self.active_lease = None;
+        res?;
+        self.staged_ready = true;
+        Ok(())
+    }
+
+    async fn mark_staged_pending(&mut self) -> Result<(), OtaErrorCode> {
+        if !self.staged_ready {
+            return Err(OtaErrorCode::BadState);
         }
-        res
+        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+        let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
+            .map_err(|_| OtaErrorCode::FlashError)?;
+        let mut updater =
+            OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
+        updater
+            .activate_next_partition_with_state(OtaImageState::New)
+            .map_err(|_| OtaErrorCode::FlashError)?;
+        Ok(())
+    }
+
+    async fn confirm_running_image(&mut self) -> Result<OtaConfirmOutcome, OtaErrorCode> {
+        Ok(mark_ota_valid())
+    }
+
+    async fn image_boot_state(&mut self) -> Result<OtaBootState, OtaErrorCode> {
+        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+        let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
+            .map_err(|_| OtaErrorCode::FlashError)?;
+        let mut updater =
+            OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
+        match updater.current_ota_state() {
+            Ok(OtaImageState::Valid | OtaImageState::Undefined)
+            | Err(esp_bootloader_esp_idf::partitions::Error::InvalidState) => Ok(OtaBootState {
+                active_confirmed: true,
+                active_pending_verify: false,
+                inactive_pending: false,
+            }),
+            Ok(OtaImageState::PendingVerify | OtaImageState::Invalid | OtaImageState::Aborted) => {
+                Ok(OtaBootState {
+                    active_confirmed: false,
+                    active_pending_verify: true,
+                    inactive_pending: false,
+                })
+            }
+            Ok(OtaImageState::New) => Ok(OtaBootState {
+                active_confirmed: true,
+                active_pending_verify: false,
+                inactive_pending: true,
+            }),
+            Ok(_) => Ok(OtaBootState {
+                active_confirmed: false,
+                active_pending_verify: true,
+                inactive_pending: false,
+            }),
+            Err(_) => Err(OtaErrorCode::FlashError),
+        }
+    }
+
+    async fn erase_staged(&mut self) -> Result<(), OtaErrorCode> {
+        self.stage_len = 0;
+        self.next_erase_offset = 0;
+        self.staged_ready = false;
+        self.active_lease = None;
+        Ok(())
     }
 
     async fn abort(&mut self) {
         self.stage_len = 0;
         self.next_erase_offset = 0;
+        self.staged_ready = false;
         self.active_lease = None;
     }
 

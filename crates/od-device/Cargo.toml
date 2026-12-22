@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
+default = ["ota-rodie"]
+ota-rodie = ["od-ota/ota-rodie"]
+ota-smp = ["od-ota/ota-smp"]
 zlib-rs = ["dep:zlib-rs"]
 bounded-inflate = []
 inflate-compact = ["bounded-inflate", "od-proto/inflate-compact"]
@@ -17,7 +19,7 @@ pipe-sr = []
 [dependencies]
 od-crypto-rust = { path = "../od-crypto-rust" }
 od-imaging = { path = "../od-imaging" }
-od-ota = { path = "../od-ota" }
+od-ota = { path = "../od-ota", default-features = false }
 od-proto = { path = "../od-proto" }
 qrcodegen-no-heap = { version = "1.8", default-features = false }
 zlib-rs = { version = "=0.6.9", default-features = false, features = ["rust-allocator"], optional = true }

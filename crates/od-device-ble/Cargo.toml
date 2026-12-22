@@ -5,15 +5,17 @@ edition.workspace = true
 publish = false
 
 [features]
-default = []
+default = ["ota-rodie"]
+ota-rodie = ["od-ota/ota-rodie", "od-device/ota-rodie"]
+ota-smp = ["od-ota/ota-smp", "od-device/ota-smp"]
 sleep-trace = ["bonding"]
 bonding = ["trouble-host/security"]
 sec2-ecdh = ["od-device/sec2-ecdh"]
 
 [dependencies]
 bt-hci = "0.10.1"
-od-device = { path = "../od-device" }
-od-ota = { path = "../od-ota" }
+od-device = { path = "../od-device", default-features = false }
+od-ota = { path = "../od-ota", default-features = false }
 od-proto = { path = "../od-proto" }
 embassy-futures = "0.1"
 embassy-sync = "0.8"

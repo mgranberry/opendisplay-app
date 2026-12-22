@@ -7,21 +7,40 @@
 //! flash staging scratch buffer while active.
 
 use od_ota::sha256::{OtaHasher, Sha256, SHA256_LEN};
+#[cfg(feature = "ota-rodie")]
 use od_ota::wire::{
     decode_command, encode_abort_ok, encode_data_ack, encode_error_reply, encode_finish_ok,
-    encode_ready_reply, OtaCommand, OtaDataAck, OtaErrorCode, OtaReadyReply, OtaTarget,
-    CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START, OTA_FLAG_ZLIB, OTA_WIRE_VERSION,
+    encode_ready_reply, OtaCommand, OtaDataAck, OtaReadyReply, CMD_OTA_DATA, CMD_OTA_FINISH,
+    CMD_OTA_START, OTA_FLAG_ZLIB, OTA_WIRE_VERSION,
 };
+use od_ota::wire::{OtaErrorCode, OtaTarget};
+#[cfg(feature = "ota-rodie")]
 use od_proto::direct_receiver::DirectInflater;
 
 /// Default sliding-window size advertised in `OtaReadyReply`.
+#[cfg(feature = "ota-rodie")]
 pub const OTA_DEFAULT_WINDOW: u8 = 8;
 /// Default SACK cadence (frames per ACK) advertised in `OtaReadyReply`.
+#[cfg(feature = "ota-rodie")]
 pub const OTA_DEFAULT_ACK_EVERY: u8 = 4;
 /// Default maximum `CMD_OTA_DATA` payload bytes per BLE write.
+#[cfg(feature = "ota-rodie")]
 pub const OTA_DEFAULT_MAX_FRAME: u16 = 240;
 /// Stack-allocated decompression chunk buffer size.
+#[cfg(feature = "ota-rodie")]
 const INFLATE_CHUNK_LEN: usize = 256;
+
+/// Bootloader slot state reported by a board [`OtaSink`] for MCUmgr SMP
+/// (`IMG_MGMT_ID_STATE`) and trial/confirm/rollback coordination (`OD-138`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OtaBootState {
+    /// Active (slot 0) image is confirmed (rollback cancelled).
+    pub active_confirmed: bool,
+    /// Active (slot 0) image is an unconfirmed trial boot (`PendingVerify` / `Revert`).
+    pub active_pending_verify: bool,
+    /// Inactive (slot 1) is currently marked pending for trial boot on next reset.
+    pub inactive_pending: bool,
+}
 
 /// Outcome of attempting to confirm a newly booted OTA image (canceling rollback).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +228,46 @@ pub trait OtaSink {
     fn ota_hasher(&mut self) -> Option<&mut dyn OtaHasher> {
         None
     }
+
+    /// Flush any staged bytes in `stage` to the inactive flash slot and verify
+    /// readback **without** marking the inactive slot pending for trial boot (`OD-138`).
+    ///
+    /// Used by MCUmgr SMP upload completion so trial selection (`test`) remains
+    /// a separate explicit operation via [`mark_staged_pending`](Self::mark_staged_pending).
+    async fn finish_staged(&mut self, _stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+
+    /// Mark a previously staged inactive slot pending for trial boot on the next reset (`OD-138`).
+    async fn mark_staged_pending(&mut self) -> Result<(), OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+
+    /// Confirm the currently running trial image (cancelling automatic rollback) (`OD-138`).
+    async fn confirm_running_image(&mut self) -> Result<OtaConfirmOutcome, OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+
+    /// Query the board bootloader's active/trial/pending slot state (`OD-138`).
+    async fn image_boot_state(&mut self) -> Result<OtaBootState, OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+
+    /// Clear or abort a staged secondary image (`IMG_MGMT_ID_ERASE`, `OD-138`).
+    async fn erase_staged(&mut self) -> Result<(), OtaErrorCode> {
+        Err(OtaErrorCode::Unsupported)
+    }
+
+    /// Deterministic 32-byte identity hash for the currently running image (slot 0).
+    fn running_image_hash(&self) -> [u8; SHA256_LEN] {
+        let mut h = Sha256::new();
+        h.update(b"rodie-active:");
+        let target_byte = self.target().map_or(0u8, |t| t as u8);
+        h.update(&[target_byte]);
+        h.update(b":");
+        h.update(env!("CARGO_PKG_VERSION").as_bytes());
+        h.finalize()
+    }
 }
 
 /// Default no-op OTA sink for targets that have not wired flash-slot updates yet.
@@ -254,6 +313,7 @@ pub enum OtaAction {
 }
 
 /// Stateful, allocation-free Unified Compressed BLE OTA receiver.
+#[cfg(feature = "ota-rodie")]
 pub struct OtaReceiver {
     active: bool,
     compressed: bool,
@@ -267,12 +327,14 @@ pub struct OtaReceiver {
     max_frame: u16,
 }
 
+#[cfg(feature = "ota-rodie")]
 impl Default for OtaReceiver {
     fn default() -> Self {
         Self::new(OTA_DEFAULT_MAX_FRAME)
     }
 }
 
+#[cfg(feature = "ota-rodie")]
 impl OtaReceiver {
     pub fn new(max_frame: u16) -> Self {
         Self {
@@ -808,6 +870,7 @@ impl OtaEraseResponse {
 /// Otherwise acquires `device.inflater_mut()` (or encodes `OtaErrorCode::Busy`
 /// if an image upload currently owns it), resets `config_writer`, and delegates
 /// to [`OtaReceiver::handle_frame`].
+#[cfg(feature = "ota-rodie")]
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_ota_frame<const CAPACITY: usize, O: OtaSink>(
     frame: &[u8],
@@ -844,7 +907,7 @@ pub async fn dispatch_ota_frame<const CAPACITY: usize, O: OtaSink>(
     )
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(loom), feature = "ota-rodie"))]
 mod tests {
     use super::*;
     use core::future::Future;

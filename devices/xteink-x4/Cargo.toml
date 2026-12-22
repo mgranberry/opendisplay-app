@@ -5,7 +5,9 @@ edition = "2021"
 publish = false
 
 [features]
-default = ["wifi"]
+default = ["wifi", "ota-rodie"]
+ota-rodie = ["od-ota/ota-rodie", "od-device/ota-rodie", "od-device-ble/ota-rodie"]
+ota-smp = ["od-ota/ota-smp", "od-device/ota-smp", "od-device-ble/ota-smp"]
 wifi = [
     "dep:od-device-net",
     "dep:embassy-net",
@@ -27,11 +29,11 @@ sleep-trial = ["calibrated-guard"]
 dynamic-cpu-clock = []
 
 [dependencies]
-od-device = { path = "../../crates/od-device", features = ["bounded-inflate", "sec2-ecdh"] }
-od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding", "sec2-ecdh"] }
+od-device = { path = "../../crates/od-device", default-features = false, features = ["bounded-inflate", "sec2-ecdh"] }
+od-device-ble = { path = "../../crates/od-device-ble", default-features = false, features = ["bonding", "sec2-ecdh"] }
 od-device-net = { path = "../../crates/od-device-net", features = ["sec2-ecdh"], optional = true }
 od-esp32 = { path = "../od-esp32", features = ["esp32c3", "hw-aes", "hw-sha"] }
-od-ota = { path = "../../crates/od-ota" }
+od-ota = { path = "../../crates/od-ota", default-features = false }
 od-proto = { path = "../../crates/od-proto" }
 embassy-embedded-hal = "0.6"
 embassy-executor = "0.10"

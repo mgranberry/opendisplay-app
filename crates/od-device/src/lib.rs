@@ -26,6 +26,8 @@ pub mod ota;
 pub mod power;
 pub mod rtc_margin;
 pub mod security;
+#[cfg(feature = "ota-smp")]
+pub mod smp_ota;
 pub mod storage;
 pub mod transfer_mux;
 pub mod wake_hooks;

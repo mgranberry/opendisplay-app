@@ -88,6 +88,32 @@ async fn try_notify_bounded(
     )
 }
 
+/// Sends an MCUmgr SMP response over the dedicated SMP characteristic in
+/// `att_payload_cap`-sized GATT notifications, enforcing CCCD subscription and
+/// `deadline` (`OD-138`).
+#[cfg(feature = "ota-smp")]
+#[inline(never)]
+pub(crate) async fn send_smp_response_chunked(
+    smp_char: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    payload: &[u8],
+    deadline: Instant,
+) -> bool {
+    let cap = att_payload_cap(connection);
+    if cap == 0 || payload.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let end = (offset + cap).min(payload.len());
+        if !try_notify_bounded(smp_char, connection, &payload[offset..end], deadline).await {
+            return false;
+        }
+        offset = end;
+    }
+    true
+}
+
 /// Central teardown helper guaranteeing no timeout, notify failure, or control
 /// command (`CMD_POWER_OFF`) can leave a switched panel rail energized or drop
 /// transfer telemetry.

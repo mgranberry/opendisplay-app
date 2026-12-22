@@ -9,8 +9,10 @@ name = "od-device-xiao-nrf52"
 path = "../nrf52/src/main.rs"
 
 [features]
-default = ["ble", "thread"]
+default = ["ble", "thread", "ota-rodie"]
 ble = []
+ota-rodie = ["od-ota/ota-rodie", "od-device/ota-rodie", "od-device-ble/ota-rodie"]
+ota-smp = ["od-ota/ota-smp", "od-device/ota-smp", "od-device-ble/ota-smp"]
 pipe-sr = ["od-device/pipe-sr"]
 thread = [
     "dep:od-device-net",
@@ -23,11 +25,11 @@ thread = [
 ]
 
 [dependencies]
-od-device = { path = "../../crates/od-device", features = ["bounded-inflate", "epd", "sec2-ecdh"] }
-od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding", "sec2-ecdh"] }
+od-device = { path = "../../crates/od-device", default-features = false, features = ["bounded-inflate", "epd", "sec2-ecdh"] }
+od-device-ble = { path = "../../crates/od-device-ble", default-features = false, features = ["bonding", "sec2-ecdh"] }
 od-device-net = { path = "../../crates/od-device-net", features = ["sec2-ecdh"], optional = true }
 od-nrf = { path = "../od-nrf", features = ["nrf52840", "hw-aes-ecb"] }
-od-ota = { path = "../../crates/od-ota" }
+od-ota = { path = "../../crates/od-ota", default-features = false }
 od-proto = { path = "../../crates/od-proto" }
 cortex-m = "0.7"
 # Install the linked vector table at reset, before Embassy enables interrupts.
