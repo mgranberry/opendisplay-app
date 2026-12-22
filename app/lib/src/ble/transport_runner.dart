@@ -9,8 +9,10 @@ import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
 import '../rust/lan.dart' as frb_lan;
-import 'ble_disconnect_recovery.dart';
 import 'universal_ble_adapter.dart';
+
+export 'ble_attempt_link.dart';
+export 'lan_transport_adapter.dart';
 
 /// Explicit route preference for probe/upload admission (`OD-149`).
 enum TransportRoutePreference {
@@ -32,44 +34,6 @@ enum TransportAttemptState {
   transferring,
   retiring,
   retired,
-}
-
-/// Abstract LAN transport adapter so tests can inject deterministic barriers
-/// and fakes without opening real TCP sockets.
-abstract class LanTransportAdapter {
-  Future<frb_ble.BleProbedTagConfig> probeTag({
-    required BigInt jobId,
-    required String host,
-    required int port,
-    required String deviceKey,
-  });
-
-  Future<frb_ble.BleSessionReport> runUploadSession({
-    required frb_lan.LanUploadRequest req,
-  });
-}
-
-/// Default production LAN adapter backed by Rust `od-bridge`.
-class RustLanTransportAdapter implements LanTransportAdapter {
-  const RustLanTransportAdapter();
-
-  @override
-  Future<frb_ble.BleProbedTagConfig> probeTag({
-    required BigInt jobId,
-    required String host,
-    required int port,
-    required String deviceKey,
-  }) => frb.lanProbeTag(
-    jobId: jobId,
-    host: host,
-    port: port,
-    deviceKey: deviceKey,
-  );
-
-  @override
-  Future<frb_ble.BleSessionReport> runUploadSession({
-    required frb_lan.LanUploadRequest req,
-  }) => frb.lanRunUploadSession(req: req);
 }
 
 /// Engine-independent platform owner registration channel (`OD-149`).
@@ -201,18 +165,6 @@ class TransportAttempt {
 
   TransportAttemptState state = TransportAttemptState.requested;
   bool cancelled = false;
-  bool hasWritten = false;
-  bool connectAttempted = false;
-  bool subscribed = false;
-  final BleCloseTracker closeTracker = BleCloseTracker();
-  bool get connectionObserved => closeTracker.connectionObserved;
-  bool get isConnected => closeTracker.isConnected;
-  bool get connectTerminal => closeTracker.connectTerminal;
-  bool get connectSucceeded => closeTracker.connectSucceeded;
-  bool get closeObserved => closeTracker.closeObserved;
-  int get connectSeq => closeTracker.connectSeq;
-  bool get needsClose => closeTracker.needsClose;
-  Future<void>? connectFuture;
 
   BigInt? jobId;
   BigInt connectionGeneration = BigInt.zero;
@@ -220,13 +172,7 @@ class TransportAttempt {
   bool leaseReleased = false;
   bool jobIdReleased = false;
 
-  frb.BleLink? link;
-  BleDiscoveredCharInfo? charInfo;
-  StreamSubscription<bool>? connSub;
-  StreamSubscription<Uint8List>? notifySub;
-  StreamSubscription<frb_ble.BleTxCommand>? txSub;
-  StreamSubscription<frb_ble.BleProgressEvent>? progressSub;
-  Future<void> writeChain = Future<void>.value();
+  BleAttemptLink? bleLink;
 
   Future<void>? _retirementFuture;
   String? retirementReason;
@@ -1132,194 +1078,58 @@ class TransportRunner {
     BigInt jobId,
     TransportTargetBinding binding,
     Future<T> Function(frb.BleLink link) run,
-  ) async {
-    final bleAddress = attempt.bleAddress!;
+  ) {
     final expectedGen = attempt.connectionGeneration;
-    var established = false;
-    var earlyDisconnected = false;
-
-    void checkAliveOrDisconnected() {
-      _checkAttemptAlive(attempt);
-      if (earlyDisconnected) {
-        throw StateError('platform_disconnected');
-      }
-    }
-
     attempt.state = TransportAttemptState.connecting;
-    attempt.connSub = _driver.connectionStream(bleAddress).listen((connected) {
-      if (attempt.connectionGeneration != expectedGen) {
-        return;
-      }
-      attempt.closeTracker.onConnectionEvent(connected);
-      if (_closing || attempt.isRetiringOrRetired) {
-        return;
-      }
-      if (connected) {
-        established = true;
-      } else if (established) {
-        final link = attempt.link;
-        if (link != null && !link.isDisposed) {
-          link.onDisconnected(reason: 'platform_disconnected');
-        } else {
-          earlyDisconnected = true;
-        }
-      }
-    });
-
-    attempt.connectAttempted = true;
-    attempt.closeTracker.onConnectStarted();
-    final connectFuture = _driver.connect(bleAddress);
-    attempt.connectFuture = connectFuture;
-    connectFuture.then(
-      (_) => attempt.closeTracker.onConnectSucceeded(),
-      onError: (_) => attempt.closeTracker.onConnectFailed(),
-    );
-    await connectFuture.timeout(_gattConnectTimeout);
-    established = true;
-    checkAliveOrDisconnected();
-
-    final charInfo = await _driver
-        .discoverOpenDisplayChar(bleAddress)
-        .timeout(_gattDiscoverTimeout);
-    attempt.charInfo = charInfo;
-    checkAliveOrDisconnected();
-
-    int? attMtu;
-    try {
-      attMtu = await _driver
-          .requestMtu(bleAddress, 512)
-          .timeout(_gattMtuTimeout);
-    } catch (_) {
-      attMtu = null;
-    }
-    checkAliveOrDisconnected();
-
-    final activeLink = frb.BleLink.create(
-      deviceKey: attempt.requestedKey,
-      write: charInfo.write,
-      writeWithoutResponse: charInfo.writeWithoutResponse,
-      notify: charInfo.notify,
-      attMtu: attMtu,
-    );
-    activeLink.bindOwnerJob(ownerId: _ownerId, jobId: jobId);
-    attempt.link = activeLink;
-
-    // Strictly register notification listener BEFORE enabling notifications.
-    attempt.notifySub = _driver
-        .notificationStream(bleAddress, charInfo.characteristicUuid)
-        .listen((data) {
-          if (_closing ||
-              attempt.isRetiringOrRetired ||
-              attempt.connectionGeneration != expectedGen ||
-              activeLink.isDisposed) {
-            return;
-          }
-          activeLink.onNotification(data: data);
-        });
-
-    await _driver
-        .subscribeNotifications(
-          bleAddress,
-          charInfo.serviceUuid,
-          charInfo.characteristicUuid,
-        )
-        .timeout(_gattSubscribeTimeout);
-    attempt.subscribed = true;
-    checkAliveOrDisconnected();
-
-    // Race-to-sleep (`OD-154`): request high-performance CI for transfer, then
-    // relax to low-power CI as soon as Rust signals `refreshing` (`end_ack`).
-    unawaited(
-      _driver
-          .requestConnectionPriority(
-            bleAddress,
-            BleConnectionPriorityHint.highPerformance,
-          )
-          .catchError((_) {}),
-    );
-    var ciRelaxedForRefresh = false;
-
-    attempt.txSub = activeLink.openTxStream().listen((tx) {
-      attempt.writeChain = attempt.writeChain.then((_) async {
-        if (_closing ||
-            attempt.cancelled ||
-            attempt.isRetiringOrRetired ||
-            attempt.connectionGeneration != expectedGen ||
-            activeLink.isDisposed ||
-            frb.isJobCancelled(jobId: jobId)) {
-          return;
-        }
-        attempt.hasWritten = true;
-        try {
-          await _driver
-              .write(
-                bleAddress,
-                charInfo.serviceUuid,
-                charInfo.characteristicUuid,
-                Uint8List.fromList(tx.data),
-                withResponse: tx.withResponse,
-              )
-              .timeout(_gattWriteTimeout);
-          if (!activeLink.isDisposed &&
-              !attempt.isRetiringOrRetired &&
-              attempt.connectionGeneration == expectedGen) {
-            activeLink.onWriteComplete(writeToken: tx.writeToken);
-          }
-        } catch (err) {
-          if (!activeLink.isDisposed &&
-              !attempt.isRetiringOrRetired &&
-              attempt.connectionGeneration == expectedGen) {
-            activeLink.onWriteComplete(
-              writeToken: tx.writeToken,
-              error: err.toString(),
+    final bleLink = BleAttemptLink(
+      driver: _driver,
+      bleAddress: attempt.bleAddress!,
+      requestedKey: attempt.requestedKey,
+      ownerId: _ownerId,
+      jobId: jobId,
+      timeouts: BleAttemptLinkTimeouts(
+        connect: _gattConnectTimeout,
+        discover: _gattDiscoverTimeout,
+        mtu: _gattMtuTimeout,
+        subscribe: _gattSubscribeTimeout,
+        write: _gattWriteTimeout,
+        disconnect: _gattDisconnectTimeout,
+        cmdQueueDrain: _cmdQueueDrainTimeout,
+      ),
+      isAttemptAlive: () =>
+          !_closing &&
+          !attempt.cancelled &&
+          !attempt.isRetiringOrRetired &&
+          attempt.connectionGeneration == expectedGen,
+      checkAttemptAlive: () => _checkAttemptAlive(attempt),
+      onTransferring: () {
+        attempt.state = TransportAttemptState.transferring;
+      },
+      onProgress: (ev) {
+        _progressByDevice[attempt.requestedKey] = ev;
+        _latestProgress = ev;
+        final shouldSyncConfig =
+            ev.stage != 'uploading' ||
+            _cachedConfigFor(attempt.requestedKey) == null;
+        if (shouldSyncConfig && ev.panelWidth > 0 && ev.panelHeight > 0) {
+          final rustCached = frb.bleGetCachedTagConfig(
+            deviceKey: attempt.requestedKey,
+          );
+          if (rustCached != null && rustCached.panelWidth > 0) {
+            _onProbeMetadata(
+              TransportProbeMetadataDelta(
+                deviceKey: attempt.requestedKey,
+                expectedMembershipGeneration: binding.membershipGeneration,
+                config: rustCached,
+              ),
             );
           }
         }
-      });
-    });
-
-    attempt.progressSub = activeLink.openProgressStream().listen((ev) {
-      if (_closing ||
-          attempt.isRetiringOrRetired ||
-          attempt.connectionGeneration != expectedGen ||
-          ev.jobId != jobId) {
-        return;
-      }
-      _progressByDevice[attempt.requestedKey] = ev;
-      _latestProgress = ev;
-      if (ev.stage == 'refreshing' && !ciRelaxedForRefresh) {
-        ciRelaxedForRefresh = true;
-        unawaited(
-          _driver
-              .requestConnectionPriority(
-                bleAddress,
-                BleConnectionPriorityHint.lowPower,
-              )
-              .catchError((_) {}),
-        );
-      }
-      final shouldSyncConfig =
-          ev.stage != 'uploading' ||
-          _cachedConfigFor(attempt.requestedKey) == null;
-      if (shouldSyncConfig && ev.panelWidth > 0 && ev.panelHeight > 0) {
-        final rustCached = frb.bleGetCachedTagConfig(
-          deviceKey: attempt.requestedKey,
-        );
-        if (rustCached != null && rustCached.panelWidth > 0) {
-          _onProbeMetadata(
-            TransportProbeMetadataDelta(
-              deviceKey: attempt.requestedKey,
-              expectedMembershipGeneration: binding.membershipGeneration,
-              config: rustCached,
-            ),
-          );
-        }
-      }
-      _onStateChanged();
-    });
-
-    attempt.state = TransportAttemptState.transferring;
-    return await run(activeLink);
+        _onStateChanged();
+      },
+    );
+    attempt.bleLink = bleLink;
+    return bleLink.execute(run);
   }
 
   /// Unified, idempotent, awaitable retirement path for an attempt (`OD-149`).
@@ -1355,12 +1165,7 @@ class TransportRunner {
         frb.cancelUpload(jobId: attempt.jobId!);
       } catch (_) {}
     }
-    final link = attempt.link;
-    if (link != null && !link.isDisposed) {
-      try {
-        link.onDisconnected(reason: reason);
-      } catch (_) {}
-    }
+    attempt.bleLink?.signalDisconnected(reason);
 
     final future = _executeRetirement(attempt);
     attempt._retirementFuture = future;
@@ -1368,122 +1173,28 @@ class TransportRunner {
   }
 
   Future<void> _executeRetirement(TransportAttempt attempt) async {
-    // 3) Dispose link & cancel all subscriptions independently so one throwing
-    // step never prevents the others from running.
-    try {
-      final link = attempt.link;
-      if (link != null && !link.isDisposed) {
-        link.dispose();
-      }
-    } catch (_) {}
-    attempt.link = null;
+    // 3) Close the per-attempt BLE link (if any). The link reports physical
+    // closure via a sealed outcome and never releases Rust leases itself.
+    final bleLink = attempt.bleLink;
+    attempt.bleLink = null;
+    if (bleLink == null) {
+      _finalizeLeaseAndJobRelease(attempt);
+      return;
+    }
 
-    try {
-      unawaited(attempt.txSub?.cancel().catchError((_) {}));
-    } catch (_) {}
-    attempt.txSub = null;
-
-    try {
-      unawaited(attempt.progressSub?.cancel().catchError((_) {}));
-    } catch (_) {}
-    attempt.progressSub = null;
-
-    try {
-      await attempt.notifySub?.cancel();
-    } catch (_) {}
-    attempt.notifySub = null;
-
-    try {
-      await attempt.writeChain.timeout(_cmdQueueDrainTimeout, onTimeout: () {});
-    } catch (_) {}
-
-    final bleAddress = attempt.bleAddress;
-
-    // 4) Disconnect ONLY if this attempt actually initiated a connection.
-    // Keep connSub alive through disconnect and retain the underlying connect
-    // future so a late connect winning during teardown cannot release a live
-    // lease (`B1`).
-    // Skip redundant GATT CCCD unsubscribe() before disconnect (`OD-154`) so
-    // the tag's radio drops straight to sleep without an extra GATT round-trip.
-    var deferredRelease = false;
-    if (attempt.connectAttempted && bleAddress != null) {
-      var lastDisconnectSeq = attempt.connectSeq;
-      // Use Future.sync so synchronous driver exceptions enter the same recovery
-      // path as async Future errors instead of stranding the native lease (B5).
-      var activeDisconnect = Future<void>.sync(
-        () => _driver.disconnect(bleAddress),
-      );
-      var disconnectSettled = false;
-      try {
-        await activeDisconnect.timeout(_gattDisconnectTimeout);
-        disconnectSettled = true;
-      } on TimeoutException {
-        disconnectSettled = false;
-        debugPrint(
-          'BLE disconnect timed out ($bleAddress, reason=${attempt.retirementReason}); '
-          'holding lease until disconnect is confirmed',
-        );
-      } catch (_) {
-        disconnectSettled = true;
-      }
-
-      // Allow any disconnect event emitted by the just-settled disconnect()
-      // call on an async broadcast stream to be delivered before checking
-      // whether a late connect still requires a follow-up disconnect (`B1`).
-      if (disconnectSettled) {
-        await Future<void>.delayed(Duration.zero);
-      }
-
-      // If a late connect won while the initial disconnect was in flight,
-      // issue one bounded follow-up disconnect inline before deciding whether
-      // deferred recovery is still required (`B1`).
-      if (disconnectSettled &&
-          attempt.connectTerminal &&
-          attempt.isConnected &&
-          attempt.connectSeq > lastDisconnectSeq) {
-        lastDisconnectSeq = attempt.connectSeq;
-        activeDisconnect = Future<void>.sync(
-          () => _driver.disconnect(bleAddress),
-        );
-        try {
-          await activeDisconnect.timeout(_gattDisconnectTimeout);
-          disconnectSettled = true;
-          await Future<void>.delayed(Duration.zero);
-        } on TimeoutException {
-          disconnectSettled = false;
-        } catch (_) {
-          disconnectSettled = true;
-        }
-      }
-
-      final pendingConnect = attempt.connectFuture;
-      final needsDeferred =
-          !attempt.connectTerminal || !disconnectSettled || attempt.needsClose;
-      if (needsDeferred) {
-        deferredRelease = true;
-        if (disconnectSettled && attempt.needsClose) {
-          debugPrint(
-            'BLE disconnect returned while still connected ($bleAddress, '
-            'reason=${attempt.retirementReason}); holding lease until disconnect event',
-          );
-        }
-        final recoveryToken = _completeBleTeardown(
-          attempt: attempt,
-          bleAddress: bleAddress,
-          pendingConnect: pendingConnect,
-          initialDisconnect: disconnectSettled ? null : activeDisconnect,
-          initialDisconnectSeq: lastDisconnectSeq,
-        );
-        _recoveringTargets[attempt.canonicalTargetId] = recoveryToken;
+    final closeOutcome = await bleLink.close(
+      attempt.retirementReason ?? 'retired',
+    );
+    switch (closeOutcome) {
+      case BleLinkClosed():
+        _finalizeLeaseAndJobRelease(attempt);
+      case BleLinkRecoveryPending(:final recoveryFuture):
+        _recoveringTargets[attempt.canonicalTargetId] = recoveryFuture;
         unawaited(
-          recoveryToken.whenComplete(() async {
-            try {
-              await attempt.connSub?.cancel();
-            } catch (_) {}
-            attempt.connSub = null;
+          recoveryFuture.whenComplete(() {
             if (identical(
               _recoveringTargets[attempt.canonicalTargetId],
-              recoveryToken,
+              recoveryFuture,
             )) {
               _recoveringTargets.remove(attempt.canonicalTargetId);
             }
@@ -1494,33 +1205,7 @@ class TransportRunner {
             _onStateChanged();
           }),
         );
-      }
     }
-
-    if (!deferredRelease) {
-      try {
-        await attempt.connSub?.cancel();
-      } catch (_) {}
-      attempt.connSub = null;
-      _finalizeLeaseAndJobRelease(attempt);
-    }
-  }
-
-  Future<void> _completeBleTeardown({
-    required TransportAttempt attempt,
-    required String bleAddress,
-    required Future<void>? pendingConnect,
-    required Future<void>? initialDisconnect,
-    required int initialDisconnectSeq,
-  }) {
-    return const BleDisconnectRetrier().drainUntilClosed(
-      tracker: attempt.closeTracker,
-      disconnect: () => _driver.disconnect(bleAddress),
-      timeout: _gattDisconnectTimeout,
-      pendingConnect: pendingConnect,
-      initialDisconnect: initialDisconnect,
-      initialDisconnectSeq: initialDisconnectSeq,
-    );
   }
 
   void _finalizeLeaseAndJobRelease(TransportAttempt attempt) {

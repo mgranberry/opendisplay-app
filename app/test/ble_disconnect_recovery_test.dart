@@ -86,4 +86,32 @@ void main() {
     await done;
     expect(t.needsClose, isFalse);
   });
+
+  test(
+    'OD-161 item 6: BleAttemptLink and LanTransportAdapter cannot release owner leases or mutate registry',
+    () {
+      for (final path in const [
+        'lib/src/ble/ble_attempt_link.dart',
+        'lib/src/ble/lan_transport_adapter.dart',
+      ]) {
+        final stripped = File(path)
+            .readAsStringSync()
+            .replaceAll(RegExp(r'/\*[\s\S]*?\*/'), '')
+            .replaceAll(RegExp(r'//.*'), '');
+        for (final forbidden in const [
+          'transportReleaseTargetLease',
+          'transportTryAcquireTargetLease',
+          'transportMarkLeaseRetiring',
+          'TransportOwnerFencingChannel',
+          'DeviceRegistry',
+        ]) {
+          expect(
+            RegExp('\\b$forbidden\\b').hasMatch(stripped),
+            isFalse,
+            reason: '$path must not directly reference $forbidden',
+          );
+        }
+      }
+    },
+  );
 }
