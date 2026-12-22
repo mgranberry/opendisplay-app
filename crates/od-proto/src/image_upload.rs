@@ -388,6 +388,10 @@ pub struct ImageUploadContext {
     pub capabilities: TransferCapabilities,
     pub supports_fast_refresh: bool,
     pub partial_requires_full_frame: bool,
+    /// Whether the selected FW 3.x `drive_mode` declares `AREA`/`FAST` + `WINDOW` rectangle
+    /// support. When `false`, full-frame `0x0085` partials omit `DRIVE_WRITE_FLAG_RECT` for
+    /// compatibility with upstream `Firmware_Unified` (`od_drive_rect.c`).
+    pub drive_mode_supports_rect: bool,
     pub max_payload: usize,
     pub security: DirectSecurity,
     pub require_auth: bool,
@@ -408,6 +412,7 @@ impl ImageUploadContext {
             capabilities,
             supports_fast_refresh,
             partial_requires_full_frame: false,
+            drive_mode_supports_rect: true,
             max_payload,
             security,
             require_auth: false,
@@ -619,7 +624,12 @@ impl ImageUpload {
                     if old_etag.is_some() {
                         flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
                     }
-                    if op.plan.partial_rect.is_some() {
+                    let wire_rect = if ctx.drive_mode_supports_rect {
+                        op.plan.partial_rect
+                    } else {
+                        None
+                    };
+                    if wire_rect.is_some() {
                         flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
                     }
                     let cfg = DriveStartConfig {
@@ -628,7 +638,7 @@ impl ImageUpload {
                         flags,
                         reserved: 0,
                         old_etag,
-                        rect: op.plan.partial_rect,
+                        rect: wire_rect,
                         uncompressed_size,
                     };
                     return Engine::Pipe(PipeSender::new_drive_pipelined(

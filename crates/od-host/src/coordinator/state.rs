@@ -629,24 +629,26 @@ impl DeviceState {
             .is_some_and(DriveModeCapabilities::partial_requires_full_frame)
     }
 
-    /// Resolves effective `(TransferCapabilities, partial_requires_full_frame)` for an upload,
-    /// overriding primary display `is_1bpp` / `supports_partial` with the selected FW 3.x
-    /// `drive_mode`'s own capabilities when `drive_mode` is `Some(mode_idx)` (e.g., 1-bpp
+    /// Resolves effective `(TransferCapabilities, partial_requires_full_frame, drive_mode_supports_rect)`
+    /// for an upload, overriding primary display `is_1bpp` / `supports_partial` with the selected
+    /// FW 3.x `drive_mode`'s own capabilities when `drive_mode` is `Some(mode_idx)` (e.g., 1-bpp
     /// mono partial mode on a BWRY/Spectra6 panel).
     pub(crate) fn effective_upload_capabilities(
         &self,
         drive_mode: Option<u8>,
-    ) -> (TransferCapabilities, bool) {
+    ) -> (TransferCapabilities, bool, bool) {
         let Some(mode_idx) = drive_mode else {
             return (
                 self.transfer_caps,
                 self.partial_requires_full_frame_effective(),
+                true,
             );
         };
         let Some(mode) = self.drive_modes.iter().find(|m| m.mode_index == mode_idx) else {
             return (
                 self.transfer_caps,
                 self.partial_requires_full_frame_effective(),
+                true,
             );
         };
         let mode_is_1bpp =
@@ -663,6 +665,7 @@ impl DeviceState {
                 is_1bpp: mode_is_1bpp,
             },
             mode_requires_full_frame,
+            mode.supports_rectangle,
         )
     }
 

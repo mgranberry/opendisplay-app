@@ -991,7 +991,9 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             // controller 0x26 OLD RAM; windowed or 2-plane callers send `2 * base_bytes`
             // (OLD + NEW). Accept both cleanly.
             let is_single_plane_full = config.uncompressed_size == u32::try_from(base_bytes).ok()
-                || (config.uncompressed_size.is_none() && config.rect.is_none());
+                || (config.uncompressed_size.is_none()
+                    && config.rect.is_none()
+                    && config.old_etag.is_none());
             if is_single_plane_full {
                 (base_bytes, true)
             } else {

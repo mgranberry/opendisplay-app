@@ -67,6 +67,7 @@ pub(super) struct DirectSender {
     encoding: UploadEncoding,
     refresh_mode: DirectRefreshMode,
     drive_mode: Option<u8>,
+    drive_mode_supports_rect: bool,
     partial_rect: Option<PartialRect>,
     old_etag: Option<u32>,
     proposed_etag: Option<u32>,
@@ -107,6 +108,7 @@ impl DirectSender {
             encoding: op.plan.encoding,
             refresh_mode,
             drive_mode: op.drive_mode,
+            drive_mode_supports_rect: ctx.drive_mode_supports_rect,
             partial_rect: op.plan.partial_rect,
             old_etag: op.plan.old_etag,
             proposed_etag,
@@ -218,7 +220,12 @@ impl DirectSender {
             if old_etag.is_some() {
                 flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
             }
-            if self.partial_rect.is_some() {
+            let wire_rect = if self.drive_mode_supports_rect {
+                self.partial_rect
+            } else {
+                None
+            };
+            if wire_rect.is_some() {
                 flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
             }
             let cfg = DriveStartConfig {
@@ -227,7 +234,7 @@ impl DirectSender {
                 flags,
                 reserved: 0,
                 old_etag,
-                rect: self.partial_rect,
+                rect: wire_rect,
                 uncompressed_size,
             };
             let required = DIRECT_OPCODE_WIRE_LEN.saturating_add(cfg.header_len());
@@ -561,6 +568,7 @@ impl DirectSender {
             encoding: UploadEncoding::Compressed,
             refresh_mode: DirectRefreshMode::Full,
             drive_mode: None,
+            drive_mode_supports_rect: true,
             partial_rect: None,
             old_etag: None,
             proposed_etag: None,
@@ -592,6 +600,7 @@ impl DirectSender {
             encoding: UploadEncoding::Uncompressed,
             refresh_mode: DirectRefreshMode::Full,
             drive_mode: None,
+            drive_mode_supports_rect: true,
             partial_rect: None,
             old_etag: None,
             proposed_etag: None,
@@ -620,6 +629,7 @@ impl DirectSender {
             encoding: UploadEncoding::Uncompressed,
             refresh_mode: DirectRefreshMode::Fast,
             drive_mode: None,
+            drive_mode_supports_rect: true,
             partial_rect: None,
             old_etag: None,
             proposed_etag: etag,

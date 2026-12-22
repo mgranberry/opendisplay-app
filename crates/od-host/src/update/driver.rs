@@ -1043,7 +1043,7 @@ where
         source: PreparedSource,
         options: UpdateOptions,
     ) -> Result<SubmitAck, UpdateError> {
-        let (caps, partial_requires_full_frame) = self
+        let (caps, partial_requires_full_frame, _) = self
             .coordinator
             .effective_upload_capabilities(self.device_id, options.drive_mode)
             .ok_or_else(|| UpdateError::Unsupported("unknown device".into()))?;

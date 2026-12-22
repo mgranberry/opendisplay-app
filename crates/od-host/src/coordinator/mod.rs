@@ -293,7 +293,7 @@ impl<S: Storage> Coordinator<S> {
         &self,
         device_id: DeviceId,
         drive_mode: Option<u8>,
-    ) -> Option<(TransferCapabilities, bool)> {
+    ) -> Option<(TransferCapabilities, bool, bool)> {
         self.devices
             .get(&device_id)
             .map(|dev| dev.effective_upload_capabilities(drive_mode))
@@ -1604,7 +1604,7 @@ impl<S: Storage> Coordinator<S> {
                     CompoundStep::UploadImage(spec) => spec.drive_mode,
                     _ => None,
                 });
-            let (transfer_caps, partial_requires_full_frame) =
+            let (transfer_caps, partial_requires_full_frame, drive_mode_supports_rect) =
                 dev.effective_upload_capabilities(active_drive_mode);
             let Some(active) = dev.active.as_mut() else {
                 break 'step Action::NotConnected;
@@ -1712,6 +1712,7 @@ impl<S: Storage> Coordinator<S> {
                         transfer_caps,
                         supports_fast_refresh,
                         partial_requires_full_frame,
+                        drive_mode_supports_rect,
                         drive_pipe_unsupported,
                         &partial_state,
                         spec,
@@ -1989,7 +1990,7 @@ impl<S: Storage> Coordinator<S> {
                             CompoundStep::UploadImage(spec) => spec.drive_mode,
                             _ => None,
                         });
-                    let (transfer_caps, partial_requires_full_frame) =
+                    let (transfer_caps, partial_requires_full_frame, drive_mode_supports_rect) =
                         dev.effective_upload_capabilities(active_drive_mode);
                     let active = dev.active.as_mut().ok_or_else(|| {
                         FailureReason::Protocol("missing active job for direct fallback".into())
@@ -2023,6 +2024,7 @@ impl<S: Storage> Coordinator<S> {
                         transfer_caps,
                         supports_fast_refresh,
                         partial_requires_full_frame,
+                        drive_mode_supports_rect,
                         true,
                         &partial_state,
                         &mut spec,

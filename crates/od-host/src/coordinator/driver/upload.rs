@@ -103,6 +103,7 @@ impl ImageUploadDriver {
         capabilities: TransferCapabilities,
         supports_fast_refresh: bool,
         partial_requires_full_frame: bool,
+        drive_mode_supports_rect: bool,
         drive_pipe_unsupported: bool,
         partial_state: &PartialState,
         spec: &mut UploadImageSpec,
@@ -145,6 +146,7 @@ impl ImageUploadDriver {
             max_in_flight_writes,
         );
         ctx.partial_requires_full_frame = partial_requires_full_frame;
+        ctx.drive_mode_supports_rect = drive_mode_supports_rect;
         ctx.require_auth = spec.require_auth;
         ctx.pipe_req_window = pipe_req_window.max(1);
         ctx.pipe_req_ack_every = pipe_req_ack_every.max(1);

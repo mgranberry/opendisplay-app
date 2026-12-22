@@ -4,6 +4,8 @@ Single source of truth for **rodie-originated wire extensions** and **versioned 
 
 Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies are tracked separately in `OpenDisplay Protocol Issues.md` (Obsidian vault). This document tracks only **intentional extensions created in this repository**.
 
+> **Opcode space allocation**: Upstream `opendisplay_protocol.h` (v2.9) occupies `0x000F`, `0x0040..=0x0057`, and `0x0070..=0x0085`, and does not define a formal private/vendor opcode block (`0x00FE`/`0x00FF` are response/status prefixes). Rodie allocates custom opcodes in **`0x00A0..=0x00AF`** (currently `0x00A0..=0x00A4`), well clear of upstream's `0x008F` ceiling and response sentinels.
+
 ---
 
 ## Summary Table
@@ -88,7 +90,7 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
 - **Source**: [crates/od-proto/src/pipe.rs](../../crates/od-proto/src/pipe.rs#L14-L18), [crates/od-proto/src/image_upload.rs](../../crates/od-proto/src/image_upload.rs#L565-L645), [crates/od-device/src/lib.rs](../../crates/od-device/src/lib.rs#L931-L1035).
 - **Extensions & Clarifications**:
   - **Pipelined `0x0085`**: When `DRIVE_WRITE_FLAG_PIPELINED (0x02)` is set, `PipeReceiver::begin_drive_pipelined` runs with fixed defaults `DRIVE_PIPELINED_DEFAULT_WINDOW = 16` and `DRIVE_PIPELINED_DEFAULT_ACK_EVERY = 4`, streams `CMD_PIPE_WRITE_DATA (0x0081)` + SACKs, and terminates with explicit `CMD_DIRECT_WRITE_END (0x0072)` (carrying refresh mode + optional 4-byte BE ETag). If a device rejects `DRIVE_WRITE_FLAG_PIPELINED` with `OD_ERR_DRIVE_UNSUPPORTED`, `ImageUploadDriver` automatically falls back to stop-and-wait Direct `0x0085` for the connection.
-  - **1-bpp Partial Modes on Non-1bpp Panels**: Both Pipe and Direct `0x0085` encode `DRIVE_WRITE_FLAG_ETAG` + `old_etag` alongside `DRIVE_WRITE_FLAG_RECT` + `rect`. On `od-device`, a full-frame `rect == (0, 0, w, h)` on a 2-plane differential drive mode (`requires_old_and_new_planes() == true`) is accepted even if `OD_DRIVE_MODE_FLAG_AREA` is unset, unambiguously distinguishing 2-plane OLD+NEW uploads from 1-plane opendisplay.org web-UI uploads (`rect == None && (uncompressed_size == Some(base_bytes) || uncompressed_size == None)`).
+  - **1-bpp Partial Modes on Non-1bpp Panels**: Both Pipe and Direct `0x0085` encode `DRIVE_WRITE_FLAG_ETAG` + `old_etag` alongside `DRIVE_WRITE_FLAG_RECT` + `rect` when the selected drive mode declares rectangle (`AREA`/`FAST` + `WINDOW`) support; when `!mode.supports_rectangle`, full-frame `0x0085` partials omit `DRIVE_WRITE_FLAG_RECT` while keeping `DRIVE_WRITE_FLAG_ETAG` + 2-plane OLD+NEW payload for full compatibility with upstream `Firmware_Unified` (`od_drive_rect.c`). On `od-device`, 1-plane opendisplay.org web-UI uploads (`rect == None && old_etag == None && (uncompressed_size == Some(base_bytes) || uncompressed_size == None)`) remain supported alongside 2-plane differential uploads.
   - **`PartialUpdateSupport::FullFrame (2)`**: Both host (`upload_policy::plan_upload`) and device (`od-device::DisplayProfile::from_envelope`) accept full-frame `(0, 0, w, h)` partial updates over `0x0076`, Pipe partial, and `0x0085`, while rejecting sub-rectangles on `FullFrame`-only panels.
 
 ---
@@ -104,3 +106,16 @@ Documented here so flash upgrades and recovery tools share one canonical referen
 | `ODBN` | 48-byte BLE bond record: `[magic: 4][ltk: 16][addr_kind: 1][addr: 6][has_irk: 1][irk: 16][sec_level: 1][is_bonded: 1][crc: 2]` | CRC-16 (`config_crc`) | Inside `ODB2` (Nordic) or `OfflineEraseFlash` (ESP32) | [od-device-ble/src/bond.rs](../../crates/od-device-ble/src/bond.rs#L26) |
 | `ODB2` | 2 × 4 KiB A/B copy-forward bond journal: `[magic: 4][gen: u32 LE][res: 2][crc: 2]["DONE": 4]` + `85 × 48 B` `ODBN` slots (`= 4,096 B` exact, max `8` live peers, LRU eviction) | CRC-16 + 2-phase `"DONE"` commit marker | Nordic `0xE7000..0xE9000` | [od-device-ble/src/bond.rs](../../crates/od-device-ble/src/bond.rs#L27-L28) |
 | `OTST` | 1 × 4 KiB OpenThread settings snapshot: `[magic: 4][len: u16 LE][crc: u16 LE][0..=512 B settings]` | CRC-16-CCITT-FALSE | XIAO QSPI NOR `0x1FF000..0x200000` | [xiao-nrf52/src/ota.rs](../../devices/xiao-nrf52/src/ota.rs#L63) |
+
+---
+
+## 7. Upstream `Firmware_Unified` Interoperability & Verified Differences
+
+Verified against `Firmware_Unified` (`shared/core/od_cmd_drive.c`, `od_drive_rect.c`, `od_epd.h`) and `upstream/opendisplay-protocol/src/opendisplay_protocol.h`:
+
+- **`DRIVE_WRITE_FLAG_PIPELINED (0x02)`**: Not in `DRIVE_WRITE_FLAG_RESERVED (0xE0)`. Upstream `Firmware_Unified` refuses it with `OD_ERR_DRIVE_UNSUPPORTED`, which our `ImageUploadDriver` handles by falling back to stop-and-wait Direct `0x0085` for the session.
+- **`DRIVE_WRITE_FLAG_RECT (0x10)` + `DRIVE_WRITE_FLAG_ETAG (0x08)`**: Upstream `od_cmd_drive.c` requires `DRIVE_WRITE_FLAG_ETAG` (`prior_claimed == true`) whenever `RECT` is set, and `od_drive_rect.c` + `od_epd.h` require `(mode_flags & (AREA | FAST)) != 0` plus a `WINDOW` step in the drive sequence (otherwise returning `OD_ERR_DRIVE_UNSUPPORTED`). To interoperate seamlessly with both stock `Firmware_Unified` and `od-device`, our host omits `DRIVE_WRITE_FLAG_RECT` on full-frame `0x0085` partials when `!mode.supports_rectangle`, sending `DRIVE_WRITE_FLAG_ETAG` + 2-plane OLD+NEW payload instead.
+- **1-plane vs. 2-plane full-frame `0x0085`**: `od-device` preserves opendisplay.org web-UI 1-plane full-frame `0x0085` (`rect == None && old_etag == None && (uncompressed_size == Some(base_bytes) || uncompressed_size == None)`) while treating `old_etag.is_some()` or `rect.is_some()` or `uncompressed_size == Some(2 * base_bytes)` as a 2-plane OLD+NEW differential write.
+- **HA / `py-opendisplay` discovery & transport**: Firmware advertises canonical SECTION 9 `_opendisplay._tcp` (port `2446`) with standard TXT keys refreshed every 4 min (inside HA's 10-min freshness window), and `PIPE_MAX_FRAME_IP = 600` is strictly negotiated down to `<= 244 B` for stock clients.
+- **Cross-flashing**: Local flash formats (`ODCF`, `ODB1`, `ODBN`, `ODB2`, `OTST`) are firmware-internal and never appear on the wire; cross-flashing between stock C firmware and rodie firmware ignores the other's magic and boots with defaults until reconfigured.
+
