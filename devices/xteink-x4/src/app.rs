@@ -1,10 +1,10 @@
 use embassy_time::Instant;
 use od_device::config::DevicePowerConfig;
-use od_device::control::{FW_VERSION_STR, MsdTelemetry};
-#[cfg(feature = "wifi")]
-use od_device::control::MSD_PAYLOAD_LEN;
 #[cfg(not(feature = "sleep-diagnostics"))]
 use od_device::control::MSD_EXTRA_DYNAMIC_LEN;
+#[cfg(feature = "wifi")]
+use od_device::control::MSD_PAYLOAD_LEN;
+use od_device::control::{MsdTelemetry, FW_VERSION_STR};
 use od_device::flex_epd::FlexDisplaySink;
 #[cfg(feature = "wifi")]
 use od_device::lease::{LeasedDisplaySink, SharedDisplayPool};
@@ -31,15 +31,15 @@ use od_device::generated::drive_presets::{DrivePreset, DrivePresetPacket, EP426_
 /// followed by the SSD1677 OTP fast-LUT activation tail (`0x1A 0x5A 0x00`,
 /// `0x22 0x91`, `0x20`, `Busy`, `0x22 0xC7`, `0x20`, `Busy`, `End`).
 const X4_FAST_MODE_BODY: &[u8] = &[
-    0x00, 0x03, 0x66, 0x61, 0x73, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x5e, 0x00, 0x01, 0x12, 0x00, 0x01, 0x02, 0x18, 0x80, 0x06,
-    0x0c, 0xae, 0xc7, 0xc3, 0xc0, 0x80, 0x04, 0x01, 0xdf, 0x01, 0x02, 0x02, 0x3c, 0x01, 0x02,
-    0x11, 0x02, 0x05, 0x44, 0x1f, 0x03, 0x00, 0x00, 0x03, 0x4e, 0x1f, 0x03, 0x05, 0x45, 0x00,
-    0x00, 0xdf, 0x01, 0x03, 0x4f, 0x00, 0x00, 0x00, 0x01, 0x02, 0x11, 0x02, 0x05, 0x44, 0x1f,
-    0x03, 0x00, 0x00, 0x05, 0x45, 0x00, 0x00, 0xdf, 0x01, 0x03, 0x4e, 0x1f, 0x03, 0x03, 0x4f,
-    0x00, 0x00, 0x01, 0x24, 0x00, 0x03, 0x03, 0x1a, 0x5a, 0x00, 0x02, 0x22, 0x91, 0x01, 0x20,
-    0x00, 0x01, 0x02, 0x22, 0xc7, 0x01, 0x20, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x03, 0x66, 0x61, 0x73, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x5e, 0x00, 0x01, 0x12, 0x00, 0x01, 0x02, 0x18, 0x80, 0x06, 0x0c, 0xae, 0xc7,
+    0xc3, 0xc0, 0x80, 0x04, 0x01, 0xdf, 0x01, 0x02, 0x02, 0x3c, 0x01, 0x02, 0x11, 0x02, 0x05, 0x44,
+    0x1f, 0x03, 0x00, 0x00, 0x03, 0x4e, 0x1f, 0x03, 0x05, 0x45, 0x00, 0x00, 0xdf, 0x01, 0x03, 0x4f,
+    0x00, 0x00, 0x00, 0x01, 0x02, 0x11, 0x02, 0x05, 0x44, 0x1f, 0x03, 0x00, 0x00, 0x05, 0x45, 0x00,
+    0x00, 0xdf, 0x01, 0x03, 0x4e, 0x1f, 0x03, 0x03, 0x4f, 0x00, 0x00, 0x01, 0x24, 0x00, 0x03, 0x03,
+    0x1a, 0x5a, 0x00, 0x02, 0x22, 0x91, 0x01, 0x20, 0x00, 0x01, 0x02, 0x22, 0xc7, 0x01, 0x20, 0x00,
+    0x01, 0x00, 0x00,
 ];
 
 const X4_PANEL_PACKETS: &[DrivePresetPacket] = &[
@@ -385,35 +385,38 @@ impl<'d> X4ConfigPersistence<'d> {
         self.ota_settled = false;
         self.committed_new_config = false;
         let len = match flash {
-            Some(mut region) => match self.store.boot_and_load(
-                &mut region,
-                default_blob,
-                config_buf,
-            ) {
-                Ok(outcome) => {
-                    self.boot_loaded = true;
-                    if !matches!(outcome.recovery, BootRecovery::None) {
-                        esp_println::println!(
-                            "config boot recovery={:?} gen={} unconfirmed={}",
-                            outcome.recovery,
-                            outcome.generation,
-                            outcome.unconfirmed_boots
-                        );
+            Some(mut region) => {
+                match self
+                    .store
+                    .boot_and_load(&mut region, default_blob, config_buf)
+                {
+                    Ok(outcome) => {
+                        self.boot_loaded = true;
+                        if !matches!(outcome.recovery, BootRecovery::None) {
+                            esp_println::println!(
+                                "config boot recovery={:?} gen={} unconfirmed={}",
+                                outcome.recovery,
+                                outcome.generation,
+                                outcome.unconfirmed_boots
+                            );
+                        }
+                        match OfflineEraseFlash::open(region, &self.store) {
+                            Ok(driver) => self.flash = Some(driver),
+                            Err(err) => {
+                                esp_println::println!("bond journal read failed: {:?}", err)
+                            }
+                        }
+                        outcome.len
                     }
-                    match OfflineEraseFlash::open(region, &self.store) {
-                        Ok(driver) => self.flash = Some(driver),
-                        Err(err) => esp_println::println!("bond journal read failed: {:?}", err),
+                    Err(err) => {
+                        esp_println::println!("config boot_and_load failed: {:?}", err);
+                        // No known active slot: never guess which sector is safe to erase.
+                        let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
+                        config_buf[..len].copy_from_slice(&default_blob[..len]);
+                        len
                     }
-                    outcome.len
                 }
-                Err(err) => {
-                    esp_println::println!("config boot_and_load failed: {:?}", err);
-                    // No known active slot: never guess which sector is safe to erase.
-                    let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
-                    config_buf[..len].copy_from_slice(&default_blob[..len]);
-                    len
-                }
-            },
+            }
             None => {
                 let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
                 config_buf[..len].copy_from_slice(&default_blob[..len]);
@@ -565,8 +568,10 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         }
     }
 
-    async fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
-        self.flash.as_ref()?.load_bond()
+    async fn load_bonds(&mut self) -> od_device_ble::bond::BondList {
+        self.flash
+            .as_mut()
+            .map_or_else(od_device_ble::bond::BondList::new, |f| f.load_bonds())
     }
 
     async fn save_bond(
@@ -742,10 +747,9 @@ impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
         partial_rect: Option<PartialRect>,
     ) -> Result<(), Self::Error> {
         let t0 = Instant::now();
-        self.inner
-            .set_temperature_c(od_device::temp_c_from_half_c(
-                TELEMETRY.snapshot().temperature_half_c,
-            ));
+        self.inner.set_temperature_c(od_device::temp_c_from_half_c(
+            TELEMETRY.snapshot().temperature_half_c,
+        ));
         let res = self.inner.begin_frame(display, partial_rect).await;
         self.init_us += t0.elapsed().as_micros();
         res

@@ -12,20 +12,39 @@ pub enum ConfigCommitError {
     Failed,
 }
 
-/// Async single-sector BLE bond storage backend (e.g. nRF52840 NVMC bond sector).
+/// Async 1- or 2-sector BLE bond storage backend (e.g. nRF52840 NVMC A/B bond sectors).
 #[allow(async_fn_in_trait)]
 pub trait AsyncBondSector {
     type Error;
 
-    async fn read_bond(&mut self, buf: &mut [u8]) -> Result<(), Self::Error>;
-    /// Erase and write `data` to the bond sector, rechecking `allow_write`
-    /// after any async flash-lock wait and immediately before erasing.
-    ///
-    /// Returns `Err(ConfigCommitError::Busy)` when `allow_write()` is `false`
-    /// before erase starts so the existing bond remains intact.
-    async fn write_bond(
+    /// Number of 4 KiB bond sectors available (`1` or `2`; default `2` for power-loss-atomic A/B copy-forward).
+    fn sector_count(&self) -> u8 {
+        2
+    }
+
+    /// Read bytes from `sector` (`0..sector_count()`) at `offset`.
+    async fn read_bond_at(
         &mut self,
+        sector: u8,
+        offset: usize,
+        buf: &mut [u8],
+    ) -> Result<(), Self::Error>;
+
+    /// Program 4-byte-aligned `data` into `sector` at `offset` WITHOUT erasing.
+    /// Rechecks `allow_write` after any async flash-lock wait and immediately before programming.
+    async fn program_bond_at(
+        &mut self,
+        sector: u8,
+        offset: usize,
         data: &[u8],
+        allow_write: impl Fn() -> bool,
+    ) -> Result<(), ConfigCommitError>;
+
+    /// Erase `sector` completely to `0xFF`, rechecking `allow_write` after any async
+    /// flash-lock wait and immediately before erasing.
+    async fn erase_bond_sector(
+        &mut self,
+        sector: u8,
         allow_write: impl Fn() -> bool,
     ) -> Result<(), ConfigCommitError>;
 }
@@ -93,12 +112,15 @@ pub trait ConfigPersistence: BleRuntimeHooks {
     /// before advertising resumes) for offline flash maintenance.
     async fn on_ble_offline(&mut self) {}
     #[cfg(feature = "bonding")]
-    async fn load_bond(&mut self) -> Option<trouble_host::BondInformation>;
+    async fn load_bonds(&mut self) -> crate::bond::BondList;
     #[cfg(feature = "bonding")]
     async fn save_bond(
         &mut self,
         bond: &trouble_host::BondInformation,
     ) -> Result<(), ConfigCommitError>;
+    /// Record that a bonded peer reconnected with an encrypted link (in-RAM LRU recency bump; no flash write).
+    #[cfg(feature = "bonding")]
+    async fn note_bond_used(&mut self, _identity: &trouble_host::Identity) {}
 }
 
 /// Async mutex-backed [`ConfigPersistence`] adapter for concurrent dual-radio
@@ -210,8 +232,8 @@ impl<M: RawMutex, P: ConfigPersistence, H: BleRuntimeHooks> ConfigPersistence
     }
 
     #[cfg(feature = "bonding")]
-    async fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
-        self.mutex.lock().await.load_bond().await
+    async fn load_bonds(&mut self) -> crate::bond::BondList {
+        self.mutex.lock().await.load_bonds().await
     }
 
     #[cfg(feature = "bonding")]
@@ -224,6 +246,11 @@ impl<M: RawMutex, P: ConfigPersistence, H: BleRuntimeHooks> ConfigPersistence
             return Err(ConfigCommitError::Busy);
         }
         inner.save_bond(bond).await
+    }
+
+    #[cfg(feature = "bonding")]
+    async fn note_bond_used(&mut self, identity: &trouble_host::Identity) {
+        self.mutex.lock().await.note_bond_used(identity).await;
     }
 }
 
@@ -310,8 +337,8 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
     }
 
     #[cfg(feature = "bonding")]
-    async fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
-        (**self).load_bond().await
+    async fn load_bonds(&mut self) -> crate::bond::BondList {
+        (**self).load_bonds().await
     }
 
     #[cfg(feature = "bonding")]
@@ -320,6 +347,11 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
         bond: &trouble_host::BondInformation,
     ) -> Result<(), ConfigCommitError> {
         (**self).save_bond(bond).await
+    }
+
+    #[cfg(feature = "bonding")]
+    async fn note_bond_used(&mut self, identity: &trouble_host::Identity) {
+        (**self).note_bond_used(identity).await;
     }
 }
 
@@ -374,8 +406,8 @@ impl ConfigPersistence for NoopConfigPersistence<'_> {
     async fn mark_healthy(&mut self) {}
 
     #[cfg(feature = "bonding")]
-    async fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
-        None
+    async fn load_bonds(&mut self) -> crate::bond::BondList {
+        crate::bond::BondList::new()
     }
 
     #[cfg(feature = "bonding")]

@@ -455,9 +455,11 @@ pub mod storage {
 
     impl<'d> NrfFlashRegion<'d> {
         const REGION_LEN: u32 = (SECTOR_SIZE as u32) * STORE_SECTORS;
+        const BOND_SECTORS: u32 = 2;
 
-        /// Create a 3-sector (`12 KiB`) flash region starting at `reserved.start`.
-        /// An adjacent 4 KiB bond sector is reserved at `reserved.start + 12 KiB`.
+        /// Create a 3-sector (`12 KiB`) config flash region starting at `reserved.start`.
+        /// Two adjacent 4 KiB bond sectors (`8 KiB`, A/B copy-forward) are reserved at
+        /// `reserved.start + 12 KiB .. reserved.start + 20 KiB`.
         /// Validates the entire reserved range before permitting an erase.
         pub fn new(
             flash: &'d SharedFlash,
@@ -466,9 +468,9 @@ pub mod storage {
             let base_offset = reserved.start;
             let required_end = base_offset
                 .checked_add(Self::REGION_LEN)
-                .and_then(|end| end.checked_add(SECTOR_SIZE as u32))
+                .and_then(|end| end.checked_add(Self::BOND_SECTORS * (SECTOR_SIZE as u32)))
                 .ok_or(NrfFlashError::OutOfBounds)?;
-            if base_offset % (SECTOR_SIZE as u32) != 0
+            if !base_offset.is_multiple_of(SECTOR_SIZE as u32)
                 || required_end > reserved.end
                 || reserved.end as usize > FLASH_SIZE
             {
@@ -477,22 +479,32 @@ pub mod storage {
             Ok(Self { flash, base_offset })
         }
 
-        fn bond_addr(&self) -> Result<u32, NrfFlashError> {
+        fn bond_sector_addr(&self, sector: u8) -> Result<u32, NrfFlashError> {
+            if u32::from(sector) >= Self::BOND_SECTORS {
+                return Err(NrfFlashError::OutOfBounds);
+            }
             self.base_offset
-                .checked_add(Self::REGION_LEN)
+                .checked_add(Self::REGION_LEN + u32::from(sector) * (SECTOR_SIZE as u32))
                 .ok_or(NrfFlashError::OutOfBounds)
         }
 
-        /// Read the persisted BLE bond record from the reserved 4 KiB bond sector.
-        ///
-        /// Awaits `SharedFlash` cooperatively instead of using `try_lock()` so a
-        /// concurrent config or OTA flash operation never disguises a persisted
-        /// bond as absent.
-        pub async fn read_bond(&mut self, buf: &mut [u8]) -> Result<(), NrfFlashError> {
-            if buf.len() > SECTOR_SIZE {
+        /// Read bytes from bond sector `sector` (`0` or `1`) at `offset`.
+        pub async fn read_bond_at(
+            &mut self,
+            sector: u8,
+            offset: usize,
+            buf: &mut [u8],
+        ) -> Result<(), NrfFlashError> {
+            if offset
+                .checked_add(buf.len())
+                .is_none_or(|end| end > SECTOR_SIZE)
+            {
                 return Err(NrfFlashError::OutOfBounds);
             }
-            let addr = self.bond_addr()?;
+            let addr = self
+                .bond_sector_addr(sector)?
+                .checked_add(offset as u32)
+                .ok_or(NrfFlashError::OutOfBounds)?;
             let mut flash = self.flash.lock().await;
             flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
         }
@@ -503,21 +515,43 @@ pub mod storage {
             flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
         }
 
-        /// Erase and write the BLE bond record in the reserved 4 KiB bond sector
-        /// inside MPSL radio timeslots.
-        ///
-        /// Rechecks `allow_write` after acquiring `SharedFlash` and immediately
-        /// before erasing flash so a power drop during a lock wait aborts with
-        /// `NrfFlashError::Busy` without disturbing the existing bond.
-        pub async fn write_bond(
+        /// Program 4-byte-aligned `data` into bond sector `sector` at `offset` WITHOUT erasing.
+        pub async fn program_bond_at(
             &mut self,
+            sector: u8,
+            offset: usize,
             data: &[u8],
             allow_write: impl Fn() -> bool,
         ) -> Result<(), NrfFlashError> {
-            if data.len() > SECTOR_SIZE || data.len() % 4 != 0 {
+            if !offset.is_multiple_of(4)
+                || !data.len().is_multiple_of(4)
+                || offset
+                    .checked_add(data.len())
+                    .is_none_or(|end| end > SECTOR_SIZE)
+            {
                 return Err(NrfFlashError::OutOfBounds);
             }
-            let addr = self.bond_addr()?;
+            let addr = self
+                .bond_sector_addr(sector)?
+                .checked_add(offset as u32)
+                .ok_or(NrfFlashError::OutOfBounds)?;
+            let mut flash = self.flash.lock().await;
+            if !allow_write() {
+                return Err(NrfFlashError::Busy);
+            }
+            flash
+                .write(addr, data)
+                .await
+                .map_err(|_| NrfFlashError::Flash)
+        }
+
+        /// Erase bond sector `sector` (`0` or `1`) completely to `0xFF` inside MPSL radio timeslots.
+        pub async fn erase_bond_sector(
+            &mut self,
+            sector: u8,
+            allow_write: impl Fn() -> bool,
+        ) -> Result<(), NrfFlashError> {
+            let addr = self.bond_sector_addr(sector)?;
             let end = addr
                 .checked_add(SECTOR_SIZE as u32)
                 .ok_or(NrfFlashError::OutOfBounds)?;
@@ -527,10 +561,6 @@ pub mod storage {
             }
             flash
                 .erase(addr, end)
-                .await
-                .map_err(|_| NrfFlashError::Flash)?;
-            flash
-                .write(addr, data)
                 .await
                 .map_err(|_| NrfFlashError::Flash)
         }
@@ -552,16 +582,42 @@ pub mod storage {
     impl od_device_ble::AsyncBondSector for NrfFlashRegion<'_> {
         type Error = NrfFlashError;
 
-        async fn read_bond(&mut self, buf: &mut [u8]) -> Result<(), Self::Error> {
-            NrfFlashRegion::read_bond(self, buf).await
+        fn sector_count(&self) -> u8 {
+            Self::BOND_SECTORS as u8
         }
 
-        async fn write_bond(
+        async fn read_bond_at(
             &mut self,
+            sector: u8,
+            offset: usize,
+            buf: &mut [u8],
+        ) -> Result<(), Self::Error> {
+            NrfFlashRegion::read_bond_at(self, sector, offset, buf).await
+        }
+
+        async fn program_bond_at(
+            &mut self,
+            sector: u8,
+            offset: usize,
             data: &[u8],
             allow_write: impl Fn() -> bool,
         ) -> Result<(), od_device_ble::ConfigCommitError> {
-            NrfFlashRegion::write_bond(self, data, allow_write)
+            NrfFlashRegion::program_bond_at(self, sector, offset, data, allow_write)
+                .await
+                .map_err(|err| match err {
+                    NrfFlashError::Busy => od_device_ble::ConfigCommitError::Busy,
+                    NrfFlashError::OutOfBounds | NrfFlashError::Flash => {
+                        od_device_ble::ConfigCommitError::Failed
+                    }
+                })
+        }
+
+        async fn erase_bond_sector(
+            &mut self,
+            sector: u8,
+            allow_write: impl Fn() -> bool,
+        ) -> Result<(), od_device_ble::ConfigCommitError> {
+            NrfFlashRegion::erase_bond_sector(self, sector, allow_write)
                 .await
                 .map_err(|err| match err {
                     NrfFlashError::Busy => od_device_ble::ConfigCommitError::Busy,

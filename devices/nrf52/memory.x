@@ -5,7 +5,8 @@
  *   0x0007_2000 .. 0x000E_2000 : DFU staging slot (448 KiB)
  *   0x000E_2000 .. 0x000E_4000 : BOOTLOADER_STATE (8 KiB)
  *   0x000E_4000 .. 0x000E_7000 : PersistentConfigStore (3 x 4 KiB = 12 KiB)
- *   0x000E_7000 .. 0x000E_8000 : Reserved / bond store (4 KiB)
+ *   0x000E_7000 .. 0x000E_9000 : A/B bond journal (2 x 4 KiB = 8 KiB)
+ *   0x000E_9000 .. 0x000E_A000 : Reserved spare (4 KiB)
  *   0x000E_A000 .. 0x0010_0000 : UF2 bootloader & settings (untouched)
  */
 MEMORY
@@ -26,4 +27,4 @@ __bootloader_dfu_end = ORIGIN(DFU) + LENGTH(DFU);
 _od_storage_start = 0x000E4000;
 _od_storage_end = 0x000EA000;
 ASSERT(_od_storage_start % 4096 == 0, "storage must be sector aligned");
-ASSERT(_od_storage_start + 16K <= _od_storage_end, "no space for config and bonds");
+ASSERT(_od_storage_start + 20K <= _od_storage_end, "no space for config and A/B bonds");

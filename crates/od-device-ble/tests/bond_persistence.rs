@@ -15,7 +15,10 @@ use od_device::storage::{
     AsyncNorFlashRegion, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN, SECTOR_SIZE,
     STORE_SECTORS,
 };
-use od_device_ble::bond::{load_bond_record, save_bond_record, BOND_RECORD_LEN};
+use od_device_ble::bond::{
+    encode_bond_record, load_bond_records, save_bond_record, BondList, BondRecency,
+    BOND_HEADER_LEN, BOND_RECORD_LEN, BOND_SLOTS_PER_SECTOR, MAX_PERSISTED_BONDS,
+};
 use od_device_ble::{
     persist_pairing_bond, restore_persisted_bond, AddrKind, Address, AsyncBondSector, BdAddr,
     BleHostResources, BleRuntimeHooks, BondInformation, ConfigCommitError, ConfigPersistence,
@@ -27,7 +30,8 @@ use od_proto::generated::tlv_schema::{DisplayConfig, SystemConfig};
 
 const CONFIG_REGION_LEN: usize = SECTOR_SIZE * STORE_SECTORS as usize;
 const BOND_OFFSET: usize = CONFIG_REGION_LEN;
-const SENTINEL_OFFSET: usize = BOND_OFFSET + SECTOR_SIZE;
+const BOND_SECTORS: usize = 2;
+const SENTINEL_OFFSET: usize = BOND_OFFSET + SECTOR_SIZE * BOND_SECTORS;
 const SENTINEL_LEN: usize = SECTOR_SIZE * 2;
 const TOTAL_FLASH_LEN: usize = SENTINEL_OFFSET + SENTINEL_LEN;
 
@@ -139,34 +143,67 @@ impl<'d> SharedSimFlashRegion<'d> {
 impl AsyncBondSector for SharedSimFlashRegion<'_> {
     type Error = SimFlashError;
 
-    async fn read_bond(&mut self, buf: &mut [u8]) -> Result<(), Self::Error> {
-        if buf.len() > SECTOR_SIZE {
-            return Err(SimFlashError::OutOfBounds);
-        }
-        let flash = self.flash.lock().await;
-        flash.read_abs(BOND_OFFSET, buf)
+    fn sector_count(&self) -> u8 {
+        BOND_SECTORS as u8
     }
 
-    async fn write_bond(
+    async fn read_bond_at(
         &mut self,
+        sector: u8,
+        offset: usize,
+        buf: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        if usize::from(sector) >= BOND_SECTORS || offset + buf.len() > SECTOR_SIZE {
+            return Err(SimFlashError::OutOfBounds);
+        }
+        let addr = BOND_OFFSET + usize::from(sector) * SECTOR_SIZE + offset;
+        let flash = self.flash.lock().await;
+        flash.read_abs(addr, buf)
+    }
+
+    async fn program_bond_at(
+        &mut self,
+        sector: u8,
+        offset: usize,
         data: &[u8],
         allow_write: impl Fn() -> bool,
     ) -> Result<(), ConfigCommitError> {
-        if data.len() > SECTOR_SIZE || !data.len().is_multiple_of(4) {
+        if usize::from(sector) >= BOND_SECTORS
+            || !offset.is_multiple_of(4)
+            || !data.len().is_multiple_of(4)
+            || offset + data.len() > SECTOR_SIZE
+        {
             return Err(ConfigCommitError::Failed);
         }
+        let addr = BOND_OFFSET + usize::from(sector) * SECTOR_SIZE + offset;
         let mut flash = self.flash.lock().await;
         if !allow_write() {
             return Err(ConfigCommitError::Busy);
         }
         flash
-            .erase_abs(BOND_OFFSET, SECTOR_SIZE)
-            .map_err(|_| ConfigCommitError::Failed)?;
-        flash.bond_erases += 1;
-        flash
-            .write_abs(BOND_OFFSET, data)
+            .write_abs(addr, data)
             .map_err(|_| ConfigCommitError::Failed)?;
         flash.bond_writes += 1;
+        Ok(())
+    }
+
+    async fn erase_bond_sector(
+        &mut self,
+        sector: u8,
+        allow_write: impl Fn() -> bool,
+    ) -> Result<(), ConfigCommitError> {
+        if usize::from(sector) >= BOND_SECTORS {
+            return Err(ConfigCommitError::Failed);
+        }
+        let addr = BOND_OFFSET + usize::from(sector) * SECTOR_SIZE;
+        let mut flash = self.flash.lock().await;
+        if !allow_write() {
+            return Err(ConfigCommitError::Busy);
+        }
+        flash
+            .erase_abs(addr, SECTOR_SIZE)
+            .map_err(|_| ConfigCommitError::Failed)?;
+        flash.bond_erases += 1;
         Ok(())
     }
 }
@@ -262,6 +299,7 @@ impl BleRuntimeHooks for TestHooks {
 struct InnerNrfStylePersistence<'d> {
     flash: Option<SharedSimFlashRegion<'d>>,
     store: PersistentConfigStore,
+    bond_recency: BondRecency,
     hooks: TestHooks,
 }
 
@@ -291,6 +329,7 @@ impl<'d> InnerNrfStylePersistence<'d> {
             Self {
                 flash,
                 store,
+                bond_recency: BondRecency::new(),
                 hooks,
             },
             loaded,
@@ -348,17 +387,27 @@ impl ConfigPersistence for InnerNrfStylePersistence<'_> {
 
     async fn mark_healthy(&mut self) {}
 
-    async fn load_bond(&mut self) -> Option<BondInformation> {
-        let flash = self.flash.as_mut()?;
-        load_bond_record(flash).await
+    async fn load_bonds(&mut self) -> BondList {
+        let Some(flash) = self.flash.as_mut() else {
+            return BondList::new();
+        };
+        let bonds = load_bond_records(flash).await;
+        self.bond_recency.seed_from(&bonds);
+        bonds
     }
 
     async fn save_bond(&mut self, bond: &BondInformation) -> Result<(), ConfigCommitError> {
         let hooks = &self.hooks;
+        let recency = &mut self.bond_recency;
+        recency.record_used(&bond.identity);
         let Some(flash) = self.flash.as_mut() else {
             return Err(ConfigCommitError::Failed);
         };
-        save_bond_record(flash, bond, || hooks.allow_write()).await
+        save_bond_record(flash, bond, Some(recency), || hooks.allow_write()).await
+    }
+
+    async fn note_bond_used(&mut self, identity: &Identity) {
+        self.bond_recency.record_used(identity);
     }
 }
 
@@ -470,7 +519,7 @@ fn shared_persistence_saves_reopens_replaces_and_preserves_other_regions() {
         let mutex = Mutex::<NoopRawMutex, _>::new(inner);
         let mut shared = SharedConfigPersistence::new(&mutex, hooks.clone());
 
-        assert!(block_on(shared.load_bond()).is_none());
+        assert!(block_on(shared.load_bonds()).is_empty());
         block_on(shared.commit_config(&updated_cfg)).expect("commit_config");
         block_on(persist_pairing_bond(&mut shared, &bond_a)).expect("save bond A");
         assert!(hooks.status_logs.borrow().is_empty());
@@ -489,20 +538,20 @@ fn shared_persistence_saves_reopens_replaces_and_preserves_other_regions() {
         let mutex = Mutex::<NoopRawMutex, _>::new(inner);
         let mut shared = SharedConfigPersistence::new(&mutex, hooks.clone());
 
-        let restored = block_on(shared.load_bond()).expect("bond A should survive reboot");
-        assert_eq!(restored, bond_a);
+        let restored = block_on(shared.load_bonds());
+        assert_eq!(restored.as_slice(), std::slice::from_ref(&bond_a));
 
         // Verify startup restore into a real TrouBLE Stack.
         let mut resources = BleHostResources::new();
         let stack = od_device_ble::init_ble_stack(dummy_controller(), &mut resources, None);
-        assert!(block_on(restore_persisted_bond(&stack, &mut shared)));
+        assert_eq!(block_on(restore_persisted_bond(&stack, &mut shared)), 1);
         assert!(hooks.status_logs.borrow().is_empty());
 
-        // Replace bond A with bond B.
-        block_on(persist_pairing_bond(&mut shared, &bond_b)).expect("replace with bond B");
+        // Add distinct peer bond B (appended without erasing bond A!).
+        block_on(persist_pairing_bond(&mut shared, &bond_b)).expect("append bond B");
     }
 
-    // Boot 3 (second reboot): verify bond B replaced bond A and config + sentinel regions remain intact.
+    // Boot 3 (second reboot): verify BOTH bond A and bond B survive and config + sentinel regions remain intact.
     {
         let hooks = TestHooks::new(default_cfg.clone());
         let (inner, loaded_cfg) = block_on(InnerNrfStylePersistence::boot(
@@ -515,18 +564,20 @@ fn shared_persistence_saves_reopens_replaces_and_preserves_other_regions() {
         let mutex = Mutex::<NoopRawMutex, _>::new(inner);
         let mut shared = SharedConfigPersistence::new(&mutex, hooks.clone());
 
-        let restored = block_on(shared.load_bond()).expect("bond B should replace bond A");
-        assert_eq!(restored, bond_b);
+        let restored = block_on(shared.load_bonds());
+        assert_eq!(restored.as_slice(), &[bond_a.clone(), bond_b.clone()]);
 
         let mut resources = BleHostResources::new();
         let stack = od_device_ble::init_ble_stack(dummy_controller(), &mut resources, None);
-        assert!(block_on(restore_persisted_bond(&stack, &mut shared)));
+        assert_eq!(block_on(restore_persisted_bond(&stack, &mut shared)), 2);
         assert!(hooks.status_logs.borrow().is_empty());
     }
 
     let flash_guard = block_on(shared_flash.lock());
-    assert_eq!(flash_guard.bond_erases, 2);
-    assert_eq!(flash_guard.bond_writes, 2);
+    assert_eq!(
+        flash_guard.bond_erases, 1,
+        "append of bond B must not erase sector"
+    );
     assert_eq!(flash_guard.sentinel_snapshot(), sentinel_before);
 }
 
@@ -558,36 +609,36 @@ fn contended_persistence_and_flash_mutexes_yield_instead_of_dropping_bond() {
     // 1. Hold `persistence_mutex` (simulating concurrent Thread `commit_config`).
     {
         let contender = block_on(mutex.lock());
-        let mut load_fut = pin!(shared.load_bond());
+        let mut load_fut = pin!(shared.load_bonds());
         assert_eq!(
             load_fut.as_mut().poll(&mut cx),
             Poll::Pending,
             "busy persistence_mutex must yield, never report absent bond"
         );
         drop(contender);
-        assert_eq!(
-            load_fut.as_mut().poll(&mut cx),
-            Poll::Ready(Some(bond_a.clone()))
-        );
+        let Poll::Ready(loaded) = load_fut.as_mut().poll(&mut cx) else {
+            panic!("expected Ready after releasing persistence_mutex");
+        };
+        assert_eq!(loaded.as_slice(), std::slice::from_ref(&bond_a));
     }
 
     // 2. Hold underlying `shared_flash` mutex (simulating concurrent OTA / config flash op).
     {
         let flash_contender = block_on(shared_flash.lock());
-        let mut load_fut = pin!(shared.load_bond());
+        let mut load_fut = pin!(shared.load_bonds());
         assert_eq!(
             load_fut.as_mut().poll(&mut cx),
             Poll::Pending,
             "busy SharedFlash must yield, never report absent bond"
         );
         drop(flash_contender);
-        assert_eq!(
-            load_fut.as_mut().poll(&mut cx),
-            Poll::Ready(Some(bond_a.clone()))
-        );
+        let Poll::Ready(loaded) = load_fut.as_mut().poll(&mut cx) else {
+            panic!("expected Ready after releasing SharedFlash");
+        };
+        assert_eq!(loaded.as_slice(), std::slice::from_ref(&bond_a));
     }
 
-    // 3. Hold `persistence_mutex` while saving replacement bond B.
+    // 3. Hold `persistence_mutex` while saving bond B.
     {
         let contender = block_on(mutex.lock());
         let mut save_fut = pin!(shared.save_bond(&bond_b));
@@ -596,7 +647,7 @@ fn contended_persistence_and_flash_mutexes_yield_instead_of_dropping_bond() {
         assert_eq!(save_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
     }
 
-    assert_eq!(block_on(shared.load_bond()), Some(bond_b));
+    assert_eq!(block_on(shared.load_bonds()).as_slice(), &[bond_a, bond_b]);
 }
 
 #[test]
@@ -621,8 +672,9 @@ fn power_drop_during_lock_wait_and_cancelled_save_preserve_bond_and_recover() {
     let mut shared = SharedConfigPersistence::new(&mutex, hooks.clone());
 
     block_on(persist_pairing_bond(&mut shared, &bond_a)).expect("seed bond A");
-    assert_eq!(block_on(shared_flash.lock()).bond_erases, 1);
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 1);
+    let erases_after_seed = block_on(shared_flash.lock()).bond_erases;
+    let writes_after_seed = block_on(shared_flash.lock()).bond_writes;
+    assert_eq!(erases_after_seed, 1);
 
     let mut cx = Context::from_waker(Waker::noop());
 
@@ -639,11 +691,14 @@ fn power_drop_during_lock_wait_and_cancelled_save_preserve_bond_and_recover() {
         );
     }
     *hooks.allow_write.borrow_mut() = true;
-    assert_eq!(block_on(shared_flash.lock()).bond_erases, 1);
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 1);
-    assert_eq!(block_on(shared.load_bond()), Some(bond_a.clone()));
+    assert_eq!(block_on(shared_flash.lock()).bond_erases, erases_after_seed);
+    assert_eq!(block_on(shared_flash.lock()).bond_writes, writes_after_seed);
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        std::slice::from_ref(&bond_a)
+    );
 
-    // 2. Power drops while waiting on lower `SharedFlash` lock: must recheck before erase,
+    // 2. Power drops while waiting on lower `SharedFlash` lock: must recheck before programming,
     //    return Busy, and keep bond A intact.
     {
         let flash_contender = block_on(shared_flash.lock());
@@ -657,9 +712,12 @@ fn power_drop_during_lock_wait_and_cancelled_save_preserve_bond_and_recover() {
         );
     }
     *hooks.allow_write.borrow_mut() = true;
-    assert_eq!(block_on(shared_flash.lock()).bond_erases, 1);
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 1);
-    assert_eq!(block_on(shared.load_bond()), Some(bond_a.clone()));
+    assert_eq!(block_on(shared_flash.lock()).bond_erases, erases_after_seed);
+    assert_eq!(block_on(shared_flash.lock()).bond_writes, writes_after_seed);
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        std::slice::from_ref(&bond_a)
+    );
 
     // 3. Cancel a save queued on `persistence_mutex`, then complete a subsequent save.
     {
@@ -669,13 +727,22 @@ fn power_drop_during_lock_wait_and_cancelled_save_preserve_bond_and_recover() {
         drop(save_fut);
         drop(contender);
     }
-    assert_eq!(block_on(shared_flash.lock()).bond_erases, 1);
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 1);
-    assert_eq!(block_on(shared.load_bond()), Some(bond_a.clone()));
+    assert_eq!(block_on(shared_flash.lock()).bond_erases, erases_after_seed);
+    assert_eq!(block_on(shared_flash.lock()).bond_writes, writes_after_seed);
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        std::slice::from_ref(&bond_a)
+    );
     block_on(persist_pairing_bond(&mut shared, &bond_b)).expect("save after mutex cancel");
-    assert_eq!(block_on(shared_flash.lock()).bond_erases, 2);
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 2);
-    assert_eq!(block_on(shared.load_bond()), Some(bond_b.clone()));
+    assert_eq!(block_on(shared_flash.lock()).bond_erases, erases_after_seed);
+    assert_eq!(
+        block_on(shared_flash.lock()).bond_writes,
+        writes_after_seed + 1
+    );
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        &[bond_a.clone(), bond_b.clone()]
+    );
 
     // 4. Cancel a save queued on `SharedFlash`, then complete a subsequent save.
     {
@@ -689,13 +756,16 @@ fn power_drop_during_lock_wait_and_cancelled_save_preserve_bond_and_recover() {
         );
         drop(flash_contender);
     }
-    assert_eq!(block_on(shared_flash.lock()).bond_erases, 2);
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 2);
-    assert_eq!(block_on(shared.load_bond()), Some(bond_b.clone()));
+    assert_eq!(
+        block_on(shared_flash.lock()).bond_writes,
+        writes_after_seed + 1
+    );
     block_on(persist_pairing_bond(&mut shared, &bond_a)).expect("save after flash cancel");
-    assert_eq!(block_on(shared_flash.lock()).bond_erases, 3);
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 3);
-    assert_eq!(block_on(shared.load_bond()), Some(bond_a));
+    assert_eq!(
+        block_on(shared_flash.lock()).bond_writes,
+        writes_after_seed + 2
+    );
+    assert_eq!(block_on(shared.load_bonds()).as_slice(), &[bond_b, bond_a]);
 }
 
 #[test]
@@ -726,6 +796,7 @@ fn storage_failures_disallowed_writes_and_corrupt_records_are_honest_and_leak_no
 
     // Seed valid bond A.
     block_on(persist_pairing_bond(&mut shared, &bond_a)).expect("seed bond A");
+    let writes_after_seed = block_on(shared_flash.lock()).bond_writes;
 
     // 1. Disallowed write (`allow_write() == false`): skips flash write and reports Busy.
     *hooks.allow_write.borrow_mut() = false;
@@ -733,51 +804,49 @@ fn storage_failures_disallowed_writes_and_corrupt_records_are_honest_and_leak_no
         block_on(persist_pairing_bond(&mut shared, &bond_b)),
         Err(ConfigCommitError::Busy)
     );
-    assert_eq!(block_on(shared_flash.lock()).bond_writes, 1);
-    assert_eq!(block_on(shared.load_bond()), Some(bond_a.clone()));
+    assert_eq!(block_on(shared_flash.lock()).bond_writes, writes_after_seed);
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        std::slice::from_ref(&bond_a)
+    );
     *hooks.allow_write.borrow_mut() = true;
 
-    // 2. Erase failure: returns Failed, preserves bond A, logs error without key material.
-    block_on(shared_flash.lock()).fault = FaultMode::FailErase;
-    assert_eq!(
-        block_on(persist_pairing_bond(&mut shared, &bond_b)),
-        Err(ConfigCommitError::Failed)
-    );
-    block_on(shared_flash.lock()).fault = FaultMode::None;
-    assert_eq!(block_on(shared.load_bond()), Some(bond_a.clone()));
-
-    // 3. Write failure: returns Failed, logs error without key material.
+    // 2. Write failure during append: returns Failed, preserves bond A, logs error without key material.
     block_on(shared_flash.lock()).fault = FaultMode::FailWrite;
     assert_eq!(
         block_on(persist_pairing_bond(&mut shared, &bond_b)),
         Err(ConfigCommitError::Failed)
     );
     block_on(shared_flash.lock()).fault = FaultMode::None;
-    // Erase succeeded before write failed, so sector is now blank -> load_bond safely returns None.
-    assert!(block_on(shared.load_bond()).is_none());
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        std::slice::from_ref(&bond_a)
+    );
 
-    // 4. Read failure: load_bond returns None safely.
-    block_on(shared.save_bond(&bond_a)).expect("re-seed bond A");
+    // 3. Read failure: load_bonds returns empty safely.
     block_on(shared_flash.lock()).fault = FaultMode::FailRead;
-    assert!(block_on(shared.load_bond()).is_none());
+    assert!(block_on(shared.load_bonds()).is_empty());
     block_on(shared_flash.lock()).fault = FaultMode::None;
-    assert_eq!(block_on(shared.load_bond()), Some(bond_a.clone()));
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        std::slice::from_ref(&bond_a)
+    );
 
-    // 5. Corrupt magic / CRC / zero IRK with flag=1: load_bond safely returns None.
+    // 4. Corrupt sector header magic / record CRC: load_bonds safely returns empty.
     {
         let mut flash = block_on(shared_flash.lock());
         flash.bytes[BOND_OFFSET] ^= 0xFF;
     }
-    assert!(block_on(shared.load_bond()).is_none());
+    assert!(block_on(shared.load_bonds()).is_empty());
 
     block_on(shared.save_bond(&bond_a)).expect("re-seed for CRC corruption");
     {
         let mut flash = block_on(shared_flash.lock());
-        flash.bytes[BOND_OFFSET + BOND_RECORD_LEN - 1] ^= 0x01;
+        flash.bytes[BOND_OFFSET + BOND_HEADER_LEN + BOND_RECORD_LEN - 1] ^= 0x01;
     }
-    assert!(block_on(shared.load_bond()).is_none());
+    assert!(block_on(shared.load_bonds()).is_empty());
 
-    // 6. Missing flash (`flash: None`) and `NoopConfigPersistence`: honest failures.
+    // 5. Missing flash (`flash: None`) and `NoopConfigPersistence`: honest failures.
     let hooks_no_flash = TestHooks::new(default_cfg.clone());
     let (inner_no_flash, _) = block_on(InnerNrfStylePersistence::boot(
         None,
@@ -786,22 +855,22 @@ fn storage_failures_disallowed_writes_and_corrupt_records_are_honest_and_leak_no
     ));
     let mutex_no_flash = Mutex::<NoopRawMutex, _>::new(inner_no_flash);
     let mut shared_no_flash = SharedConfigPersistence::new(&mutex_no_flash, hooks_no_flash);
-    assert!(block_on(shared_no_flash.load_bond()).is_none());
+    assert!(block_on(shared_no_flash.load_bonds()).is_empty());
     assert_eq!(
         block_on(shared_no_flash.save_bond(&bond_a)),
         Err(ConfigCommitError::Failed)
     );
 
     let mut noop = NoopConfigPersistence::new(&default_cfg);
-    assert!(block_on(noop.load_bond()).is_none());
+    assert!(block_on(noop.load_bonds()).is_empty());
     assert_eq!(
         block_on(noop.save_bond(&bond_a)),
         Err(ConfigCommitError::Failed)
     );
 
-    // 7. Verify status logs captured the failures and leaked zero key/address material.
+    // 6. Verify status logs captured the failures and leaked zero key/address material.
     let logs = hooks.status_logs.borrow();
-    assert_eq!(logs.len(), 3, "expected 3 failure logs, got {logs:?}");
+    assert_eq!(logs.len(), 2, "expected 2 failure logs, got {logs:?}");
     let forbidden = [
         "cafe", "babe", "dead", "beef", "7777", "8888", "9999", "fedc", "9988", "c3", "d4", "22",
         "33", "44", "55", "66",
@@ -815,4 +884,94 @@ fn storage_failures_disallowed_writes_and_corrupt_records_are_honest_and_leak_no
             );
         }
     }
+}
+
+#[test]
+fn ab_journal_fills_85_slots_copies_forward_with_lru_eviction_and_recovers_power_loss() {
+    let shared_flash = Mutex::<NoopRawMutex, _>::new(SimFlash::new());
+    let default_cfg = make_config(800);
+    let hooks = TestHooks::new(default_cfg.clone());
+    let (inner, _) = block_on(InnerNrfStylePersistence::boot(
+        Some(SharedSimFlashRegion::new(&shared_flash)),
+        &default_cfg,
+        hooks.clone(),
+    ));
+    let mutex = Mutex::<NoopRawMutex, _>::new(inner);
+    let mut shared = SharedConfigPersistence::new(&mutex, hooks);
+
+    // 1. Seed legacy single-record ODBN at offset 0 of sector 0 (simulating pre-upgrade XIAO).
+    let legacy_phone = make_bond(0x1001, 0x01, Some(0xAA01), true);
+    {
+        let mut flash = block_on(shared_flash.lock());
+        let rec = encode_bond_record(&legacy_phone);
+        flash.bytes[BOND_OFFSET..BOND_OFFSET + BOND_RECORD_LEN].copy_from_slice(&rec);
+    }
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        std::slice::from_ref(&legacy_phone)
+    );
+
+    // 2. Saving peer 2 upgrades seamlessly from legacy sector 0 -> ODB2 gen 1 in sector 1!
+    let peer2 = make_bond(0x1002, 0x02, None, true);
+    block_on(shared.save_bond(&peer2)).expect("upgrade legacy to ODB2");
+    assert_eq!(
+        block_on(shared.load_bonds()).as_slice(),
+        &[legacy_phone.clone(), peer2.clone()]
+    );
+
+    // 3. Fill remaining slots of sector 1 with peers 3..=8 + repeated re-pairings of peer 8
+    //    until all 85 slots are full, while bumping legacy_phone (peer 1) as recently used.
+    let mut peers = vec![legacy_phone.clone(), peer2.clone()];
+    for id in 3..=(MAX_PERSISTED_BONDS as u8) {
+        let b = make_bond(0x1000 + u128::from(id), id, None, true);
+        block_on(shared.save_bond(&b)).expect("append peer");
+        peers.push(b);
+    }
+    let erases_before_fill = block_on(shared_flash.lock()).bond_erases;
+    for seq in 0..(BOND_SLOTS_PER_SECTOR - MAX_PERSISTED_BONDS) {
+        let updated = make_bond(0x2000 + seq as u128, 8, None, true);
+        block_on(shared.save_bond(&updated)).expect("append without erase");
+    }
+    assert_eq!(
+        block_on(shared_flash.lock()).bond_erases,
+        erases_before_fill,
+        "filling all 85 slots must not trigger an erase"
+    );
+
+    // Mark daily-driver legacy_phone (peer 1) as recently used before triggering copy-forward!
+    block_on(shared.note_bond_used(&legacy_phone.identity));
+
+    // 4. Pairing peer 9 overflows slot 85 -> triggers A/B copy-forward to sector 0,
+    //    evicting LRU peer 2 while preserving daily-driver legacy_phone (peer 1)!
+    let peer9 = make_bond(0x1009, 0x09, Some(0xAA09), true);
+    block_on(shared.save_bond(&peer9)).expect("copy-forward compaction");
+    assert_eq!(
+        block_on(shared_flash.lock()).bond_erases,
+        erases_before_fill + 2,
+        "copy-forward erases standby target then old full sector"
+    );
+
+    let after = block_on(shared.load_bonds());
+    assert_eq!(after.len(), MAX_PERSISTED_BONDS);
+    assert!(
+        after.iter().any(|b| b.identity == legacy_phone.identity),
+        "daily-driver peer 1 must survive LRU eviction"
+    );
+    assert!(
+        !after.iter().any(|b| b.identity == peer2.identity),
+        "LRU peer 2 must be evicted"
+    );
+    assert!(after.iter().any(|b| b.identity == peer9.identity));
+
+    // 5. Simulate power loss mid-copy-forward: write an uncommitted ODB2 gen 99 header
+    //    (missing "DONE") into standby sector 1 -> load_bonds must still pick committed sector 0!
+    {
+        let mut flash = block_on(shared_flash.lock());
+        let standby = BOND_OFFSET + SECTOR_SIZE;
+        flash.bytes[standby..standby + 4].copy_from_slice(b"ODB2");
+        flash.bytes[standby + 4..standby + 8].copy_from_slice(&99u32.to_le_bytes());
+        // Leave [12..16] as 0xFF (no "DONE" commit marker).
+    }
+    let recovered = block_on(shared.load_bonds());
+    assert_eq!(recovered, after);
 }

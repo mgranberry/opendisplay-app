@@ -2,7 +2,7 @@
 //! Reclaim space only at the healthy startup milestone (between advertising windows,
 //! with no active BLE link). A config commit consumes one blank sector and the
 //! protocol then reboots.
-use crate::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
+use crate::bond::{decode_bond_record, encode_bond_record, merge_bond, BondList, BOND_RECORD_LEN};
 use crate::BondInformation;
 use embassy_futures::yield_now;
 use od_device::storage::{
@@ -99,6 +99,31 @@ impl<F: BondSector> OfflineEraseFlash<F> {
 
     pub fn load_bond(&self) -> Option<BondInformation> {
         self.latest.as_ref().and_then(decode_bond_record)
+    }
+
+    /// Load all deduplicated live bonds from the 85-slot bond journal (oldest -> newest).
+    pub fn load_bonds(&mut self) -> BondList {
+        let mut bonds = BondList::new();
+        for i in 0..RECORDS {
+            let mut record = [0; BOND_RECORD_LEN];
+            if self
+                .flash
+                .read_bond(i * BOND_RECORD_LEN, &mut record)
+                .is_err()
+            {
+                break;
+            }
+            if record == [0xff; BOND_RECORD_LEN] {
+                continue;
+            }
+            if let Some(bond) = decode_bond_record(&record) {
+                merge_bond(&mut bonds, bond);
+            }
+        }
+        if let Some(latest) = self.load_bond() {
+            merge_bond(&mut bonds, latest);
+        }
+        bonds
     }
 
     /// Whether an inactive config sector is currently pre-erased and ready for a live commit.

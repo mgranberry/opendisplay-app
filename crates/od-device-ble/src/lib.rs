@@ -513,25 +513,26 @@ pub fn init_ble_stack<'a, C: Controller>(
     build_ble_stack(controller, resources, random_address)
 }
 
-/// Restore any persisted BLE bond from `persistence` into `stack` at startup.
+/// Restore all persisted BLE bonds from `persistence` into `stack` at startup.
 ///
 /// Reports stack insertion failures through `on_ble_status` without logging any
-/// key material or peer address. Returns `true` when a bond was restored.
+/// key material or peer address. Returns the number of bonds restored.
 #[cfg(feature = "bonding")]
 pub async fn restore_persisted_bond<C: Controller, P: ConfigPersistence>(
     stack: &BleStack<'_, C>,
     persistence: &mut P,
-) -> bool {
-    let Some(bond) = persistence.load_bond().await else {
-        return false;
-    };
-    match stack.add_bond_information(bond) {
-        Ok(()) => true,
-        Err(err) => {
-            persistence.on_ble_status(format_args!("bond restore failed: {err:?}"));
-            false
+) -> usize {
+    let bonds = persistence.load_bonds().await;
+    let mut restored = 0usize;
+    for bond in bonds {
+        match stack.add_bond_information(bond) {
+            Ok(()) => restored += 1,
+            Err(err) => {
+                persistence.on_ble_status(format_args!("bond restore failed: {err:?}"));
+            }
         }
     }
+    restored
 }
 
 /// Persist a newly paired BLE bond if writes are currently permitted.
@@ -2834,9 +2835,22 @@ where
             GattConnectionEvent::PairingComplete {
                 bond: Some(bond), ..
             } => {
+                persistence.note_bond_used(&bond.identity).await;
                 let _ = persist_pairing_bond(persistence, &bond).await;
             }
             _ => {}
+        }
+    }
+    // Record LRU recency for bonded encrypted sessions on disconnect (in-RAM only, zero flash writes).
+    #[cfg(feature = "bonding")]
+    {
+        let raw = connection.raw();
+        if raw.is_bonded_peer() && raw.security_level().is_ok_and(|s| s.encrypted()) {
+            let identity = Identity {
+                addr: raw.peer_address(),
+                irk: None,
+            };
+            persistence.note_bond_used(&identity).await;
         }
     }
     // Safety net: even if a future branch exits via a bare `break`, always
@@ -3847,8 +3861,8 @@ mod tests {
             }
             async fn mark_healthy(&mut self) {}
             #[cfg(feature = "bonding")]
-            async fn load_bond(&mut self) -> Option<crate::BondInformation> {
-                None
+            async fn load_bonds(&mut self) -> crate::bond::BondList {
+                crate::bond::BondList::new()
             }
             #[cfg(feature = "bonding")]
             async fn save_bond(

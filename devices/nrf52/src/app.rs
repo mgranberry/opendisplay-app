@@ -3,16 +3,16 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 use od_device::config::DevicePowerConfig;
-use od_device::control::{FW_VERSION_STR, MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN};
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
+use od_device::control::{MsdTelemetry, FW_VERSION_STR, MSD_EXTRA_DYNAMIC_LEN};
 use od_device::flex_epd::FlexDisplaySink;
 #[cfg(all(feature = "ble", feature = "thread"))]
 use od_device::lease::SharedDisplayPool;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
-use od_device_ble::bond::{load_bond_record, save_bond_record};
+use od_device_ble::bond::{load_bond_records, save_bond_record, BondList, BondRecency};
 #[cfg(all(feature = "ble", feature = "thread"))]
 use od_device_ble::SharedConfigPersistence;
 use od_device_ble::{BleRuntimeHooks, ConfigCommitError, ConfigPersistence, TransferTimings};
@@ -143,6 +143,7 @@ struct NrfConfigPersistence<'d> {
     store: PersistentConfigStore,
     config_loaded: bool,
     ota_settled: bool,
+    bond_recency: BondRecency,
     hooks: NrfBleHooks,
 }
 
@@ -204,6 +205,7 @@ impl<'d> NrfConfigPersistence<'d> {
             store,
             config_loaded,
             ota_settled: false,
+            bond_recency: BondRecency::new(),
             hooks: NrfBleHooks {
                 active_config,
                 has_wake_source: false,
@@ -467,9 +469,13 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         settled && self.ota_settled
     }
 
-    async fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
-        let flash = self.flash.as_mut()?;
-        load_bond_record(flash).await
+    async fn load_bonds(&mut self) -> BondList {
+        let Some(flash) = self.flash.as_mut() else {
+            return BondList::new();
+        };
+        let bonds = load_bond_records(flash).await;
+        self.bond_recency.seed_from(&bonds);
+        bonds
     }
 
     async fn save_bond(
@@ -477,14 +483,20 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         bond: &od_device_ble::BondInformation,
     ) -> Result<(), ConfigCommitError> {
         let hooks = &self.hooks;
+        let recency = &mut self.bond_recency;
+        recency.record_used(&bond.identity);
         let Some(flash) = self.flash.as_mut() else {
             return Err(ConfigCommitError::Failed);
         };
-        let res = save_bond_record(flash, bond, || hooks.allow_write()).await;
+        let res = save_bond_record(flash, bond, Some(recency), || hooks.allow_write()).await;
         if res.is_err() {
             defmt::warn!("save_bond failed");
         }
         res
+    }
+
+    async fn note_bond_used(&mut self, identity: &od_device_ble::Identity) {
+        self.bond_recency.record_used(identity);
     }
 }
 
@@ -894,10 +906,10 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             od_nrf::power::reboot();
         };
         let ble_auth_rng = persistence.hooks.crypto.auth_rng.take();
-        let persistence_mutex =
-            embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
-                persistence,
-            );
+        let persistence_mutex = embassy_sync::mutex::Mutex::<
+            embassy_sync::blocking_mutex::raw::NoopRawMutex,
+            _,
+        >::new(persistence);
 
         let mut ble_persistence = SharedConfigPersistence::new(
             &persistence_mutex,
@@ -1086,10 +1098,10 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
 
     let has_wake_source = persistence.hooks.has_wake_source;
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
-    let persistence_mutex =
-        embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
-            persistence,
-        );
+    let persistence_mutex = embassy_sync::mutex::Mutex::<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        _,
+    >::new(persistence);
     let mut auth_seed = thread_radio.1;
     auth_seed[0] ^= 0x5A;
     let mut control = NrfThreadControl {
