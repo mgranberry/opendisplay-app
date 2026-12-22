@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod battery;
+pub mod battery_cal;
 pub mod budget;
 pub mod command;
 pub mod compress;
