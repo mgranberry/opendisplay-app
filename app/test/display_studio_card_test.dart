@@ -234,4 +234,55 @@ void main() {
       expect(find.text('Tap to prime'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'DisplayStudioCard formats sub-KB uploads in bytes instead of 0.0 / 0.0 KB',
+    (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          DisplayStudioCard(
+            tag: _tag(),
+            isSelected: true,
+            isClaimed: true,
+            isProbing: false,
+            isUploadingThis: true,
+            anyUploading: true,
+            config: _config(),
+            hasPrimedPhoto: true,
+            progress: frb_ble.TransferProgressEvent(
+              jobId: BigInt.from(2),
+              stage: 'uploading',
+              fraction: 0.55,
+              bytesSent: BigInt.from(30),
+              bytesAcked: BigInt.from(20),
+              totalBytes: BigInt.from(40),
+              elapsedMs: BigInt.from(120),
+              writes: BigInt.from(1),
+              panelWidth: 800,
+              panelHeight: 480,
+              colorSchemeWire: 4,
+            ),
+            onSelect: () {},
+            onClaim: () {},
+            onIgnore: () {},
+            onPickPhoto: () {},
+            onRotate: () {},
+            onToggleFitMode: () {},
+            onToggleAutoContrast: (_) {},
+            onAlgorithmChanged: (_) {},
+            onDriveModeChanged: (_) {},
+            onPrevPhoto: () {},
+            onNextPhoto: () {},
+            onSend: () {},
+            onCancelUpload: () {},
+            onDismissReport: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('20 / 40 B acked · 10 B pending'), findsOneWidget);
+      expect(find.textContaining('0.0 / 0.0 KB'), findsNothing);
+    },
+  );
 }

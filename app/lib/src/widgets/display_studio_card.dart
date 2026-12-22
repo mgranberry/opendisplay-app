@@ -771,8 +771,11 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
       totalBytes > 0 ? totalBytes : bytesSent,
     );
     final detail = totalBytes > 0
-        ? '${(bytesAcked / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB acked'
-              '${pendingBytes > 0 ? ' · ${(pendingBytes / 1024).toStringAsFixed(1)} KB pending' : ''}'
+        ? (totalBytes < 1024
+              ? '$bytesAcked / $totalBytes B acked'
+                    '${pendingBytes > 0 ? ' · $pendingBytes B pending' : ''}'
+              : '${(bytesAcked / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB acked'
+                    '${pendingBytes > 0 ? ' · ${(pendingBytes / 1024).toStringAsFixed(1)} KB pending' : ''}')
         : phaseLabel;
 
     return Padding(

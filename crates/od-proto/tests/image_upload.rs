@@ -1493,3 +1493,133 @@ fn od114_negative_validation_early_overflow_and_footprint_report() {
         "EarlyNotificationBuffer<4,20>={sz_early_4x20}B"
     );
 }
+
+#[test]
+fn pipe_progress_reports_bytes_across_negotiate_data_retry_ack_and_end() {
+    // 64 bytes of raw data -> zlib stored is 75 bytes; at max_payload = 19 (cap = 16 B/frame),
+    // that splits into 5 Pipe frames (4 x 16 B + 1 x 11 B = 75 B).
+    let raw = [0x5Au8; 64];
+    let comp = zlib_stored_cinfo1(&raw);
+    let comp_len = comp.len() as u32;
+    assert!(comp_len > 64, "stored zlib must exceed raw len");
+
+    let mut src = SliceUploadSource::prepared(&raw, &comp);
+    let mut ctx = ImageUploadContext::new(
+        TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: true,
+            supports_partial: false,
+            is_1bpp: true,
+        },
+        true,
+        19,
+        DirectSecurity::Plaintext,
+        4,
+    );
+    ctx.pipe_req_window = 4;
+    ctx.pipe_req_ack_every = 2;
+
+    let mut engine = ImageUpload::new(
+        ImageUploadRequest {
+            kind: UpdateKind::Full,
+            width: 8,
+            height: 64,
+            partial_rect: None,
+            baseline: UploadBaseline::None,
+            proposed_etag: Some(0xABCD_1234),
+            compression: CompressionPolicy::Auto,
+            uncompressed_size: raw.len() as u32,
+        },
+        ctx,
+    )
+    .unwrap();
+
+    let mut peer = DevicePeer::new(8, 64, 64, true, true, false, true, true, 19, None);
+    peer.drop_pipe_data_arrivals = vec![1]; // Drop second frame to verify retry does not double-count bytes.
+
+    let mut buf = [0u8; 64];
+    let mut snapshots = Vec::new();
+    let mut completed = None;
+
+    for _ in 0..128 {
+        match engine.poll_transmit(&mut src, &mut buf).unwrap() {
+            UploadPoll::Transmit {
+                token,
+                len,
+                progress,
+                ..
+            } => {
+                if let Some(p) = progress {
+                    snapshots.push(p);
+                }
+                let frame = buf[..len].to_vec();
+                let write_ev = engine.on_write_completed(token, &mut src);
+                if let Some(done) = write_ev.completed {
+                    completed = Some(done);
+                    break;
+                }
+                let replies = peer.receive_frame(&frame);
+                for reply in replies {
+                    let ev = engine.on_notification(&reply, &mut src).unwrap();
+                    if let Some(p) = ev.progress {
+                        snapshots.push(p);
+                    }
+                    if let Some(done) = ev.completed {
+                        completed = Some(done);
+                        break;
+                    }
+                }
+                if completed.is_some() {
+                    break;
+                }
+            }
+            UploadPoll::Wait(_) => {
+                engine.on_ack_timeout::<()>().unwrap();
+            }
+            UploadPoll::Complete(done) => {
+                completed = Some(done);
+                break;
+            }
+            UploadPoll::Done => break,
+        }
+    }
+
+    let done = completed.expect("pipe upload must complete");
+    assert!(done.retries >= 1, "expected at least one retransmission");
+    assert!(!snapshots.is_empty(), "expected progress snapshots");
+
+    let mut prev_sent = 0u32;
+    let mut prev_acked = 0u32;
+    for snap in &snapshots {
+        assert_eq!(
+            snap.units,
+            od_proto::image_upload::UploadProgressUnits::Bytes,
+            "pipe progress must report Bytes, got {snap:?}"
+        );
+        assert_eq!(
+            snap.total,
+            Some(comp_len),
+            "pipe progress total must be encoded byte length ({comp_len}), not frame count: {snap:?}"
+        );
+        assert!(
+            snap.sent >= prev_sent && snap.sent <= comp_len,
+            "sent must be monotonic and <= total (prev={prev_sent}, cur={}): {snap:?}",
+            snap.sent
+        );
+        assert!(
+            snap.acknowledged >= prev_acked && snap.acknowledged <= snap.sent,
+            "acknowledged must be monotonic and <= sent (prev={prev_acked}, cur={}): {snap:?}",
+            snap.acknowledged
+        );
+        prev_sent = snap.sent;
+        prev_acked = snap.acknowledged;
+    }
+
+    let last = snapshots.last().unwrap();
+    assert!(
+        last.awaiting_refresh,
+        "final progress should be awaiting_refresh"
+    );
+    assert_eq!(last.sent, comp_len);
+    assert_eq!(last.acknowledged, comp_len);
+}

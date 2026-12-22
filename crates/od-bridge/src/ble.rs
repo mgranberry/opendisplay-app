@@ -2073,6 +2073,37 @@ pub(crate) fn mode_requires_old_and_new_planes(
     })
 }
 
+fn drain_ble_upload_progress(link: &BleLinkHandle, display: &Display) {
+    let new_events = display.drain_events();
+    if new_events.is_empty() {
+        return;
+    }
+    let mut latest_progress: Option<(u64, u64, u64)> = None;
+    for ev in &new_events {
+        if let od_host::update::UpdateEventKind::Progress {
+            units: od_host::update::UpdateProgressUnits::Bytes,
+            sent,
+            completed,
+            total: Some(total_bytes),
+        } = ev.kind
+        {
+            if total_bytes > 0 {
+                latest_progress = Some((sent, completed, total_bytes));
+            }
+        }
+    }
+    if let Some((sent, completed, total_bytes)) = latest_progress {
+        let mut inner = link.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.expected_total_bytes = total_bytes;
+        if inner.metrics.end_ack_us.is_none() {
+            let (stage, frac, s, a, denom) = upload_progress_phase(sent, completed, total_bytes);
+            inner.last_sent_bytes = s;
+            inner.last_acked_bytes = a;
+            inner.emit_progress(stage, frac, s, a, denom);
+        }
+    }
+}
+
 async fn await_ble_upload_job(
     link: &BleLinkHandle,
     display: &Display,
@@ -2080,34 +2111,7 @@ async fn await_ble_upload_job(
     cancel_flag: &AtomicBool,
 ) -> Result<od_host::update::UpdateOutcome, UpdateError> {
     loop {
-        let new_events = display.drain_events();
-        if !new_events.is_empty() {
-            let mut latest_progress: Option<(u64, u64, u64)> = None;
-            for ev in &new_events {
-                if let od_host::update::UpdateEventKind::Progress {
-                    sent,
-                    completed,
-                    total: Some(total_bytes),
-                    ..
-                } = ev.kind
-                {
-                    if total_bytes > 0 {
-                        latest_progress = Some((sent, completed, total_bytes));
-                    }
-                }
-            }
-            if let Some((sent, completed, total_bytes)) = latest_progress {
-                let mut inner = link.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.expected_total_bytes = total_bytes;
-                if inner.metrics.end_ack_us.is_none() {
-                    let (stage, frac, s, a, denom) =
-                        upload_progress_phase(sent, completed, total_bytes);
-                    inner.last_sent_bytes = s;
-                    inner.last_acked_bytes = a;
-                    inner.emit_progress(stage, frac, s, a, denom);
-                }
-            }
-        }
+        drain_ble_upload_progress(link, display);
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = display.cancel(job).await;
             return Err(UpdateError::Cancelled);
@@ -2118,7 +2122,10 @@ async fn await_ble_upload_job(
         )
         .await
         {
-            Select2::First(out) => return out,
+            Select2::First(out) => {
+                drain_ble_upload_progress(link, display);
+                return out;
+            }
             Select2::Second(()) => {}
         }
     }
@@ -2450,12 +2457,17 @@ mod tests {
         }
     }
 
-    fn build_min_config(width: u16, height: u16, color_scheme: u8) -> Vec<u8> {
+    fn build_min_config_with_modes(
+        width: u16,
+        height: u16,
+        color_scheme: u8,
+        transmission_modes: u8,
+    ) -> Vec<u8> {
         let mut disp = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
         disp.set_pixel_width(width);
         disp.set_pixel_height(height);
         disp.set_color_scheme(color_scheme);
-        disp.set_transmission_modes(0);
+        disp.set_transmission_modes(transmission_modes);
         let mut body = vec![0u8, 0u8, 1u8, 0u8, 0x20u8];
         body.extend_from_slice(disp.as_bytes());
         let total_len = (body.len() + 2) as u16;
@@ -2479,11 +2491,25 @@ mod tests {
         color_scheme: u8,
         recorded_ops: Option<Arc<Mutex<Vec<u32>>>>,
     ) {
+        attach_sim_device_with_modes(link, width, height, color_scheme, 0, 6, 0, recorded_ops);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_sim_device_with_modes(
+        link: &BleLinkHandle,
+        width: u16,
+        height: u16,
+        color_scheme: u8,
+        transmission_modes: u8,
+        expected_frame_bytes: u32,
+        data_delay_ms: u64,
+        recorded_ops: Option<Arc<Mutex<Vec<u32>>>>,
+    ) {
         let rx = Arc::new(Mutex::new(
             DirectReceiver::new(DirectReceiverConfig {
                 panel_width: width,
                 panel_height: height,
-                expected_frame_bytes: 6,
+                expected_frame_bytes,
                 supports_compression: true,
                 supports_partial: false,
                 is_1bpp: color_scheme == 0,
@@ -2495,7 +2521,7 @@ mod tests {
             PipeReceiver::new(PipeReceiverConfig {
                 panel_width: width,
                 panel_height: height,
-                expected_frame_bytes: 6,
+                expected_frame_bytes,
                 max_window: 8,
                 max_ack_every: 1,
                 max_frame: 244,
@@ -2539,7 +2565,12 @@ mod tests {
                     return;
                 }
                 if op == wire::CMD_CONFIG_READ {
-                    let cfg = build_min_config(width, height, color_scheme);
+                    let cfg = build_min_config_with_modes(
+                        width,
+                        height,
+                        color_scheme,
+                        transmission_modes,
+                    );
                     let mut rsp = vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
                     rsp.extend_from_slice(&cfg);
                     assert!(link.on_notification(rsp));
@@ -2553,6 +2584,9 @@ mod tests {
                         | wire::CMD_PIPE_WRITE_DATA
                         | wire::CMD_PIPE_WRITE_END
                 ) {
+                    if op == wire::CMD_PIPE_WRITE_DATA && data_delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(data_delay_ms));
+                    }
                     let mut pipe_guard = pipe_rx.lock().unwrap();
                     let mut inflater = inflater_ref.lock().unwrap();
                     let mut reorder = reorder_buf.lock().unwrap();
@@ -3259,6 +3293,124 @@ mod tests {
             cache.invalidate_for_reboot(&key);
             assert!(cache.config_generation(&key) > gen_a);
             assert!(!cache.prepared_frames.contains_key(&601));
+        }
+    }
+
+    #[test]
+    fn ble_pipe_upload_emits_byte_progress_not_frame_counts() {
+        // 80x80 BWRY with pseudo-random RGBA produces >1 KB compressed payload across many
+        // Pipe frames at MTU 247, catching any regression where frame counts are emitted as bytes.
+        let width = 120u16;
+        let height = 120u16;
+        let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..(usize::from(width) * usize::from(height)) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            rgba.push((x & 0xFF) as u8);
+            rgba.push(((x >> 8) & 0xFF) as u8);
+            rgba.push(((x >> 16) & 0xFF) as u8);
+            rgba.push(255);
+        }
+
+        let link = BleLinkHandle::create(
+            "pipe-progress-bytes".to_owned(),
+            true,
+            true,
+            true,
+            Some(247),
+            None,
+            None,
+        )
+        .unwrap();
+        let progress = Arc::new(Mutex::new(Vec::<TransferProgressEvent>::new()));
+        let pe = Arc::clone(&progress);
+        link.set_test_progress_handler(move |ev| {
+            pe.lock().unwrap().push(ev);
+        });
+        let recorded_ops = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let modes = (wire::OD_TRANSMISSION_MODE_PIPE_WRITE | wire::OD_TRANSMISSION_MODE_ZIP) as u8;
+        let expected_frame_bytes = (u32::from(width) * u32::from(height)).div_ceil(4);
+        attach_sim_device_with_modes(
+            &link,
+            width,
+            height,
+            2,
+            modes,
+            expected_frame_bytes,
+            25,
+            Some(Arc::clone(&recorded_ops)),
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let report = futures::executor::block_on(link.run_upload(
+            BleUploadSessionRequest {
+                job_id: 701,
+                device_key: "pipe-progress-bytes".to_owned(),
+                simulated: true,
+                fixture_name: None,
+                width,
+                height,
+                color_scheme_wire: 2,
+                drive_mode: None,
+                rgba,
+                encoded_image: Vec::new(),
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.0,
+                auto_contrast: false,
+                algorithm: "ordered".to_owned(),
+                refresh_mode: "full".to_owned(),
+            },
+            cancel,
+        ))
+        .unwrap();
+        assert_eq!(report.outcome, "completed", "err={:?}", report.error);
+        let ops = recorded_ops.lock().unwrap();
+        assert!(
+            ops.contains(&wire::CMD_PIPE_WRITE_START) && ops.contains(&wire::CMD_PIPE_WRITE_DATA),
+            "expected Pipe transfer opcodes, got {ops:?}"
+        );
+        assert!(
+            report.writes >= 4,
+            "expected multi-frame Pipe upload, got {} writes",
+            report.writes
+        );
+
+        let events = progress.lock().unwrap();
+        let completed = events
+            .iter()
+            .rfind(|e| e.stage == "completed")
+            .expect("must emit completed progress event");
+        let refreshing = events
+            .iter()
+            .find(|e| e.stage == "refreshing")
+            .expect("must emit refreshing progress event");
+        // Byte total must be real payload bytes (>= 1024 B), strictly greater than frame/write count.
+        assert!(
+            completed.total_bytes >= 1024 && completed.total_bytes > report.writes * 10,
+            "expected byte total >= 1024 (not frame count {}), got completed={completed:?}",
+            report.writes
+        );
+        assert_eq!(completed.bytes_sent, completed.total_bytes);
+        assert_eq!(completed.bytes_acked, completed.total_bytes);
+        assert_eq!(refreshing.total_bytes, completed.total_bytes);
+        assert_eq!(refreshing.bytes_acked, refreshing.total_bytes);
+        let uploading_with_total: Vec<&TransferProgressEvent> = events
+            .iter()
+            .filter(|e| e.stage == "uploading" && e.total_bytes > 0)
+            .collect();
+        assert!(
+            !uploading_with_total.is_empty(),
+            "expected live uploading progress events with non-zero byte total during Pipe transfer, got {events:?}"
+        );
+        for ev in uploading_with_total {
+            assert_eq!(
+                ev.total_bytes, completed.total_bytes,
+                "uploading progress total_bytes must match byte total, not frame count: {ev:?}"
+            );
+            assert!(ev.bytes_acked <= ev.bytes_sent && ev.bytes_sent <= ev.total_bytes);
         }
     }
 }

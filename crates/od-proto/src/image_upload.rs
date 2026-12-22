@@ -28,6 +28,7 @@ use crate::pipe::{
 };
 use crate::pipe_sender::{
     AckTimerEffect, PipeSendStep, PipeSender, PipeSenderError, PipeWaitReason, TxId,
+    PIPE_DATA_HEADER_WIRE_LEN,
 };
 use crate::sack::{FrameIndex, MAX_SACK_WINDOW};
 use crate::upload_policy::{
@@ -489,7 +490,7 @@ pub struct ImageUpload {
     engine: Engine,
     source_configured: bool,
     active_encoding: UploadEncoding,
-    pipe_frames_sent: u32,
+    pipe_bytes_sent: u32,
     pipe_frames_acked: u32,
     control_epoch: u32,
     terminal: TerminalState,
@@ -556,7 +557,7 @@ impl ImageUpload {
             engine,
             source_configured: false,
             active_encoding: op.plan.encoding,
-            pipe_frames_sent: 0,
+            pipe_bytes_sent: 0,
             pipe_frames_acked: 0,
             control_epoch: 0,
             terminal: TerminalState::Active,
@@ -976,21 +977,36 @@ impl ImageUpload {
         awaiting_refresh: bool,
     ) -> UploadProgress {
         let total = if p.input_finished() {
-            Some(self.pipe_frames_sent)
+            Some(self.pipe_bytes_sent)
         } else {
-            source.declared_len(self.active_encoding).and_then(|bytes| {
-                p.negotiated().map(|neg| {
-                    let cap = u32::from(neg.effective_max_frame.saturating_sub(3).max(1));
-                    bytes.div_ceil(cap)
-                })
+            source.declared_len(self.active_encoding).or_else(|| {
+                if self.active_encoding == UploadEncoding::Uncompressed {
+                    self.plan_seq.current().map(|op| op.uncompressed_size)
+                } else {
+                    None
+                }
             })
         };
+        let acknowledged = if awaiting_refresh || (p.input_finished() && p.transfer().all_acked()) {
+            self.pipe_bytes_sent
+        } else if let Some(neg) = p.negotiated() {
+            let cap = u32::from(
+                neg.effective_max_frame
+                    .saturating_sub(wire::PIPE_FRAME_OVERHEAD as u16)
+                    .max(1),
+            );
+            self.pipe_frames_acked
+                .saturating_mul(cap)
+                .min(self.pipe_bytes_sent)
+        } else {
+            0
+        };
         UploadProgress {
-            sent: self.pipe_frames_sent,
-            acknowledged: self.pipe_frames_acked,
+            sent: self.pipe_bytes_sent,
+            acknowledged,
             retries: u16::try_from(p.retransmitted_frames()).unwrap_or(u16::MAX),
             total,
-            units: UploadProgressUnits::Frames,
+            units: UploadProgressUnits::Bytes,
             awaiting_refresh,
             compression_downgraded: false,
         }
@@ -1091,7 +1107,11 @@ impl ImageUpload {
                             ..
                         } => {
                             if !is_retry {
-                                self.pipe_frames_sent = self.pipe_frames_sent.saturating_add(1);
+                                let payload_len =
+                                    u32::try_from(len.saturating_sub(PIPE_DATA_HEADER_WIRE_LEN))
+                                        .unwrap_or(u32::MAX);
+                                self.pipe_bytes_sent =
+                                    self.pipe_bytes_sent.saturating_add(payload_len);
                                 if self.active_encoding == UploadEncoding::Uncompressed {
                                     if let Some(op) = self.plan_seq.current() {
                                         let actual = p.transfer().uncompressed_bytes_queued();
@@ -2108,7 +2128,7 @@ mod kani_proofs {
             )),
             source_configured: true,
             active_encoding: UploadEncoding::Uncompressed,
-            pipe_frames_sent: 0,
+            pipe_bytes_sent: 0,
             pipe_frames_acked: 0,
             control_epoch: 0,
             terminal: TerminalState::Active,
@@ -2159,7 +2179,7 @@ mod kani_proofs {
             )),
             source_configured: true,
             active_encoding: UploadEncoding::Compressed,
-            pipe_frames_sent: 1,
+            pipe_bytes_sent: 4,
             pipe_frames_acked: 1,
             control_epoch: 0,
             terminal: TerminalState::Active,

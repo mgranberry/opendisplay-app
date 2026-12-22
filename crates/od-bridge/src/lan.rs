@@ -776,10 +776,10 @@ pub fn lan_run_upload_session(
         || {
             for ev in display.drain_events() {
                 if let UpdateEventKind::Progress {
+                    units: od_host::update::UpdateProgressUnits::Bytes,
                     sent,
                     completed,
                     total,
-                    ..
                 } = ev.kind
                 {
                     let (stage, frac, s, a, denom) =
