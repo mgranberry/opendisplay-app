@@ -256,6 +256,106 @@ impl PipeTransfer {
         }
     }
 
+    #[cfg(kani)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kani_at_sending_rollover(
+        base: u32,
+        total_size: u32,
+        window: u8,
+        ack_every: u8,
+        payload_cap: u16,
+        retry_budget: u32,
+        old_etag: u32,
+    ) -> Self {
+        let max_frame = payload_cap + wire::PIPE_FRAME_OVERHEAD as u16;
+        let start_cfg = PipeStartConfig {
+            flags: wire::PIPE_FLAG_PARTIAL as u8,
+            req_window: window,
+            req_ack_every: ack_every,
+            client_max_frame: max_frame,
+            total_size,
+            partial: Some(PipePartial {
+                old_etag,
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 1,
+            }),
+        };
+        let neg = PipeNegotiated {
+            version: wire::PIPE_VERSION as u8,
+            max_window: window,
+            max_ack_every: ack_every,
+            max_frame,
+            resp_flags: wire::PIPE_RESP_FLAG_PARTIAL_ACCEPTED as u8,
+            effective_window: window,
+            effective_ack_every: ack_every,
+            effective_max_frame: max_frame,
+            effective_payload_cap: usize::from(payload_cap),
+        };
+        Self {
+            phase: Phase::Sending,
+            is_drive_pipelined: false,
+            requested: Some(start_cfg),
+            negotiated: Some(neg),
+            sack: Some(SackWindow::kani_at_base(window, retry_budget, base)),
+            in_flight: 0,
+            uncompressed_bytes_queued: base,
+            pending_etag: None,
+            committed_etag: None,
+        }
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_at_drive_phase(wait_start: bool, total_size: u32) -> Self {
+        let max_frame = 32u16;
+        let payload_cap = max_frame - wire::PIPE_FRAME_OVERHEAD as u16;
+        let start_cfg = PipeStartConfig {
+            flags: 0,
+            req_window: DRIVE_PIPELINED_DEFAULT_WINDOW,
+            req_ack_every: DRIVE_PIPELINED_DEFAULT_ACK_EVERY,
+            client_max_frame: max_frame,
+            total_size,
+            partial: None,
+        };
+        if wait_start {
+            Self {
+                phase: Phase::WaitStart,
+                is_drive_pipelined: true,
+                requested: Some(start_cfg),
+                negotiated: None,
+                sack: None,
+                in_flight: 0,
+                uncompressed_bytes_queued: 0,
+                pending_etag: None,
+                committed_etag: None,
+            }
+        } else {
+            let neg = PipeNegotiated {
+                version: wire::PIPE_VERSION as u8,
+                max_window: 2,
+                max_ack_every: 1,
+                max_frame,
+                resp_flags: 0,
+                effective_window: 2,
+                effective_ack_every: 1,
+                effective_max_frame: max_frame,
+                effective_payload_cap: usize::from(payload_cap),
+            };
+            Self {
+                phase: Phase::Sending,
+                is_drive_pipelined: true,
+                requested: Some(start_cfg),
+                negotiated: Some(neg),
+                sack: Some(SackWindow::kani_at_base(2, 4, 0)),
+                in_flight: 0,
+                uncompressed_bytes_queued: 0,
+                pending_etag: None,
+                committed_etag: None,
+            }
+        }
+    }
+
     pub const fn negotiated(&self) -> Option<PipeNegotiated> {
         self.negotiated
     }

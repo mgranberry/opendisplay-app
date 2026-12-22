@@ -60,6 +60,28 @@ const DEFAULT_PIPE_REQ_ACK_EVERY: u8 = 4;
 /// Opaque transport reservation token returned by [`ImageUpload::poll_transmit`].
 ///
 /// Niche-packed via [`core::num::NonZeroU32`] (`size_of::<Option<UploadWriteToken>>() == 4`).
+///
+/// Cannot be constructed or pattern-matched from raw integers outside `od-proto`:
+/// ```compile_fail
+/// use od_proto::image_upload::UploadWriteToken;
+/// let _ = UploadWriteToken(1);
+/// ```
+/// ```compile_fail
+/// use od_proto::image_upload::UploadWriteToken;
+/// fn forge(tok: UploadWriteToken) -> u32 {
+///     let UploadWriteToken(inner) = tok;
+///     inner.raw()
+/// }
+/// ```
+///
+/// Valid tokens obtained from [`ImageUpload::poll_transmit`] expose only their read-only `raw()` id:
+/// ```
+/// use od_proto::image_upload::UploadWriteToken;
+/// fn inspect(tok: UploadWriteToken) -> u32 {
+///     tok.raw()
+/// }
+/// assert_eq!(core::mem::size_of::<Option<UploadWriteToken>>(), 4);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UploadWriteToken(TxId);
 
@@ -483,6 +505,26 @@ enum TerminalState {
 }
 
 /// Unified, borrow-free, allocation-free sans-I/O image upload state machine (`OD-114`).
+///
+/// `ImageUpload` is `'static` (stores no input slice borrows across `poll_transmit` calls)
+/// and exposes no legacy `pause()` / `resume()` snapshot API:
+/// ```compile_fail
+/// use od_proto::image_upload::ImageUpload;
+/// fn check_no_pause(u: &mut ImageUpload) {
+///     let _ = u.pause();
+/// }
+/// ```
+/// ```compile_fail
+/// use od_proto::image_upload::ImageUpload;
+/// fn check_no_lifetime<'a>(_: ImageUpload<'a>) {}
+/// ```
+///
+/// Compiling twin: `ImageUpload` is `'static` and requires no lifetime parameter:
+/// ```
+/// use od_proto::image_upload::ImageUpload;
+/// fn assert_static<T: 'static>() {}
+/// assert_static::<ImageUpload>();
+/// ```
 #[derive(Debug)]
 pub struct ImageUpload {
     plan_seq: OperationSequence<1>,
@@ -2185,5 +2227,296 @@ mod kani_proofs {
             terminal: TerminalState::Active,
         };
         verify_drain_etag_and_late_failure_precedence(engine, target_etag);
+    }
+
+    /// Inductive proof 5 (on `ImageUpload` through `on_notification` + `poll_transmit`):
+    /// Direct compression refusal (`[0xFF, 0xFF]` legacy or `[0xFF, 0x70]`) rewinds a
+    /// non-zero source cursor to `0`, bumps `control_epoch`, and restarts bare `0x0070` START
+    /// when raw fallback exists; fails closed with `CompressionRefusedNoRawFallback`
+    /// (`!outcome_uncertain`, terminal) when raw fallback is absent.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_image_upload_compression_refusal_rewinds_cursor_and_fails_closed() {
+        let has_raw: bool = kani::any();
+        let legacy: bool = kani::any();
+
+        // Start with `done = true` (simulating a non-zero cursor advanced before refusal).
+        let mut src = CompactDualSource {
+            raw: if has_raw {
+                Some([0x11, 0x22, 0x33, 0x44])
+            } else {
+                None
+            },
+            comp: [0x78, 0x9c, 0x63, 0x00],
+            enc: UploadEncoding::Compressed,
+            done: true,
+        };
+        let op = PlannedOperation {
+            plan: UploadPlan {
+                path: UploadPath::Direct,
+                encoding: UploadEncoding::Compressed,
+                refresh_mode: UpdateKind::Full,
+                uses_automatic_end: false,
+                preserves_explicit_refresh: true,
+                can_commit_etag: false,
+                partial_rect: None,
+                old_etag: None,
+            },
+            uncompressed_size: 4,
+            proposed_etag: None,
+            drive_mode: None,
+        };
+        let ctx = ImageUploadContext::new(
+            TransferCapabilities {
+                supports_pipe: false,
+                supports_compression: true,
+                supports_partial: false,
+                is_1bpp: true,
+            },
+            true,
+            16,
+            DirectSecurity::Plaintext,
+            1,
+        );
+        let mut engine = ImageUpload {
+            plan_seq: OperationSequence::single(op),
+            context: ctx,
+            engine: Engine::Direct(DirectSender::kani_at_compressed_wait_start(&ctx)),
+            source_configured: true,
+            active_encoding: UploadEncoding::Compressed,
+            pipe_bytes_sent: 0,
+            pipe_frames_acked: 0,
+            control_epoch: 0,
+            terminal: TerminalState::Active,
+        };
+
+        let refusal: [u8; 2] = if legacy { [0xFF, 0xFF] } else { [0xFF, 0x70] };
+        let res = engine.on_notification(&refusal, &mut src);
+
+        if !has_raw {
+            let Err(fail) = res else {
+                panic!("missing raw fallback must fail closed");
+            };
+            assert!(fail.error == ImageUploadError::CompressionRefusedNoRawFallback);
+            assert!(!fail.outcome_uncertain);
+            assert!(engine.is_terminal());
+        } else {
+            assert!(res.is_ok());
+            assert!(!src.done);
+            assert!(src.enc == UploadEncoding::Uncompressed);
+            assert!(engine.active_encoding() == UploadEncoding::Uncompressed);
+            assert!(engine.control_epoch() == 1);
+
+            let mut out = [0u8; 16];
+            let Ok(UploadPoll::Transmit { len: start_len, .. }) =
+                engine.poll_transmit(&mut src, &mut out)
+            else {
+                panic!("expected bare START after refusal");
+            };
+            assert!(start_len == DIRECT_BARE_START_WIRE_LEN);
+            assert!(out[0] == 0x00 && out[1] == 0x70);
+        }
+
+        kani::cover!(!has_raw);
+        kani::cover!(has_raw && legacy);
+        kani::cover!(has_raw && !legacy);
+    }
+
+    /// Inductive proof 6a: FW 3.x `DrivePipe` pre-commit refusal (`OD_ERR_DRIVE_UNSUPPORTED`)
+    /// returns `DrivePipeUnsupported` with `!outcome_uncertain` and terminates the Pipe engine,
+    /// while post-START-ACK `DrivePipe` NEVER emits `DrivePipeUnsupported`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_image_upload_drive_pipe_refusal_only_pre_commit() {
+        let wait_start: bool = kani::any();
+        let op = PlannedOperation {
+            plan: UploadPlan {
+                path: UploadPath::Pipe,
+                encoding: UploadEncoding::Uncompressed,
+                refresh_mode: UpdateKind::Full,
+                uses_automatic_end: false,
+                preserves_explicit_refresh: true,
+                can_commit_etag: true,
+                partial_rect: None,
+                old_etag: None,
+            },
+            uncompressed_size: 4,
+            proposed_etag: Some(0xABCD_1234),
+            drive_mode: Some(1),
+        };
+        let ctx = ImageUploadContext::new(
+            TransferCapabilities {
+                supports_pipe: true,
+                supports_compression: false,
+                supports_partial: true,
+                is_1bpp: true,
+            },
+            true,
+            32,
+            DirectSecurity::Plaintext,
+            2,
+        );
+        let mut engine = ImageUpload {
+            plan_seq: OperationSequence::single(op),
+            context: ctx,
+            engine: Engine::Pipe(PipeSender::kani_at_drive_phase(
+                wait_start,
+                4,
+                Some(0xABCD_1234),
+            )),
+            source_configured: true,
+            active_encoding: UploadEncoding::Uncompressed,
+            pipe_bytes_sent: 0,
+            pipe_frames_acked: 0,
+            control_epoch: 0,
+            terminal: TerminalState::Active,
+        };
+        let mut src = CompactDualSource {
+            raw: Some([0x11, 0x22, 0x33, 0x44]),
+            comp: [0x78, 0x9c, 0x03, 0x00],
+            enc: UploadEncoding::Uncompressed,
+            done: false,
+        };
+        // Independent wire encoding of [RESP_NACK, CMD_DRIVE_WRITE_START, OD_ERR_DRIVE_UNSUPPORTED].
+        const EXPECTED_DRIVE_UNSUPPORTED_ERR: u8 = 0x05;
+        let nack_frame = [0xFFu8, 0x85, EXPECTED_DRIVE_UNSUPPORTED_ERR];
+        let Err(fail) = engine.on_notification(&nack_frame, &mut src) else {
+            panic!("0x0085 NACK must fail");
+        };
+        if wait_start {
+            assert!(fail.error == ImageUploadError::DrivePipeUnsupported);
+            assert!(!fail.outcome_uncertain);
+            assert!(engine.is_terminal());
+        } else {
+            assert!(fail.error != ImageUploadError::DrivePipeUnsupported);
+        }
+
+        kani::cover!(wait_start);
+        kani::cover!(!wait_start);
+    }
+
+    /// Inductive proof 6b: Constructing the single `DrivePipe -> Direct` fallback via
+    /// `new_with_drive_mode(..., drive_pipe_unsupported = true, ...)` routes to `Direct`
+    /// and preserves `proposed_etag`, `old_etag`, `partial_rect`, and `refresh_mode` identically.
+    #[kani::proof]
+    fn proof_image_upload_drive_fallback_preserves_etag_and_refresh_mode() {
+        let proposed_etag: u32 = kani::any();
+        kani::assume(proposed_etag != 0);
+        let old_etag: u32 = kani::any();
+        kani::assume(old_etag != 0);
+        let mode_sel: u8 = kani::any();
+        kani::assume(mode_sel < 3);
+
+        let (kind, partial_rect, baseline, uncompressed_size) = match mode_sel {
+            0 => (UpdateKind::Full, None, UploadBaseline::None, 4),
+            1 => (UpdateKind::Fast, None, UploadBaseline::None, 4),
+            _ => (
+                UpdateKind::Partial,
+                Some(PartialRect {
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 2,
+                }),
+                UploadBaseline::Verified { etag: old_etag },
+                4,
+            ),
+        };
+        let req = ImageUploadRequest {
+            kind,
+            width: 8,
+            height: 4,
+            partial_rect,
+            baseline,
+            proposed_etag: Some(proposed_etag),
+            compression: CompressionPolicy::ForceUncompressed,
+            uncompressed_size,
+        };
+        let ctx = ImageUploadContext::new(
+            TransferCapabilities {
+                supports_pipe: true,
+                supports_compression: false,
+                supports_partial: true,
+                is_1bpp: true,
+            },
+            true,
+            32,
+            DirectSecurity::Plaintext,
+            2,
+        );
+
+        let Ok(pipe_engine) = ImageUpload::new_with_drive_mode(req, 1, false, ctx) else {
+            panic!("drive pipe must initialize");
+        };
+        let Ok(direct_engine) = ImageUpload::new_with_drive_mode(req, 1, true, ctx) else {
+            panic!("drive direct fallback must initialize");
+        };
+        assert!(pipe_engine.diagnostic_route() == TransferRoute::Pipe);
+        assert!(direct_engine.diagnostic_route() != TransferRoute::Pipe);
+
+        let Some(p_op) = pipe_engine.plan_seq.current() else {
+            panic!("pipe op");
+        };
+        let Some(d_op) = direct_engine.plan_seq.current() else {
+            panic!("direct op");
+        };
+        assert!(p_op.proposed_etag == Some(proposed_etag));
+        assert!(d_op.proposed_etag == Some(proposed_etag));
+        assert!(p_op.plan.refresh_mode == kind && d_op.plan.refresh_mode == kind);
+        assert!(p_op.plan.partial_rect == partial_rect && d_op.plan.partial_rect == partial_rect);
+        assert!(p_op.plan.old_etag == d_op.plan.old_etag);
+        assert!(d_op.plan.old_etag == if mode_sel == 2 { Some(old_etag) } else { None });
+
+        kani::cover!(mode_sel == 0);
+        kani::cover!(mode_sel == 1);
+        kani::cover!(mode_sel == 2);
+    }
+
+    /// Inductive proof 7: `EarlyNotificationBuffer` preserves FIFO order, prunes stale
+    /// control epochs on `control_epoch` advance, and rejects overflow/oversize non-destructively.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_early_notification_buffer_epoch_pruning_and_overflow() {
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let bump_epoch: bool = kani::any();
+
+        let mut buf: EarlyNotificationBuffer<2, 4> = EarlyNotificationBuffer::new();
+        assert!(buf.push(0, &[0x00, b0]).is_ok());
+        assert!(buf.push(1, &[0xFF, b1]).is_ok());
+        assert!(buf.len() == 2);
+
+        // Overflow is rejected without mutating existing queued entries.
+        assert!(buf.push(1, &[0x00, 0x70]) == Err(EarlyBufferPushError::QueueFull));
+        assert!(buf.len() == 2);
+
+        let mut scratch = [0u8; 4];
+        if bump_epoch {
+            // Epoch 1 prunes stale epoch-0 entry and delivers epoch-1 entry first.
+            let Some(len) = buf.pop_into(1, &mut scratch) else {
+                panic!("epoch 1 entry must survive pruning");
+            };
+            assert!(len == 2 && scratch[0] == 0xFF && scratch[1] == b1);
+            assert!(buf.pop_into(1, &mut scratch).is_none());
+            assert!(buf.is_empty());
+        } else {
+            // Epoch 0 preserves strict FIFO order.
+            let Some(len0) = buf.pop_into(0, &mut scratch) else {
+                panic!("first FIFO entry must pop");
+            };
+            assert!(len0 == 2 && scratch[0] == 0x00 && scratch[1] == b0);
+            let Some(len1) = buf.pop_into(0, &mut scratch) else {
+                panic!("second FIFO entry must pop");
+            };
+            assert!(len1 == 2 && scratch[0] == 0xFF && scratch[1] == b1);
+            assert!(buf.is_empty());
+        }
+
+        // Oversize frame is rejected cleanly without mutating queue state.
+        assert!(buf.push(1, &[1, 2, 3, 4, 5]) == Err(EarlyBufferPushError::FrameTooLarge));
+        assert!(buf.is_empty());
+
+        kani::cover!(bump_epoch);
+        kani::cover!(!bump_epoch);
     }
 }

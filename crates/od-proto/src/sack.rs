@@ -239,20 +239,31 @@ impl Iterator for RetransmitIter {
     type Item = FrameIndex;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let plan_len = self.plan.end_exclusive - self.plan.start;
-        while self.next_offset < plan_len {
-            let offset = self.next_offset;
-            self.next_offset += 1;
-            if !self.plan.selective {
-                return Some(FrameIndex(self.plan.start + offset));
-            }
-            let word_index = offset as usize / ACK_BITMAP_WORD_BITS;
-            let bit_index = offset % ACK_BITMAP_WORD_BITS as u32;
-            if self.plan.selected[word_index] & (1u32 << bit_index) != 0 {
-                return Some(FrameIndex(self.plan.start + offset));
-            }
+        let plan_len = self
+            .plan
+            .end_exclusive
+            .saturating_sub(self.plan.start)
+            .min(MAX_SACK_WINDOW as u32);
+        if self.next_offset >= plan_len {
+            return None;
         }
-        None
+        if !self.plan.selective {
+            let offset = self.next_offset;
+            self.next_offset = offset + 1;
+            return Some(FrameIndex(self.plan.start + offset));
+        }
+        let remaining_bits = self.plan.selected[0] >> self.next_offset;
+        if remaining_bits == 0 {
+            self.next_offset = plan_len;
+            return None;
+        }
+        let offset = self.next_offset + remaining_bits.trailing_zeros();
+        if offset >= plan_len {
+            self.next_offset = plan_len;
+            return None;
+        }
+        self.next_offset = offset + 1;
+        Some(FrameIndex(self.plan.start + offset))
     }
 }
 
@@ -314,6 +325,19 @@ impl SackWindow {
             acked: [0; WINDOW_BITMAP_WORDS],
             retry_ack_counters: [INITIAL_RETRY_COUNTER_BYTE; RETRY_COUNTER_BYTES],
         })
+    }
+
+    #[cfg(kani)]
+    pub(crate) const fn kani_at_base(window_limit: u8, retry_budget: u32, base: u32) -> Self {
+        Self {
+            window_base: base,
+            next_to_send: base,
+            window_limit,
+            retry_budget,
+            retries_scheduled: 0,
+            acked: [0; WINDOW_BITMAP_WORDS],
+            retry_ack_counters: [INITIAL_RETRY_COUNTER_BYTE; RETRY_COUNTER_BYTES],
+        }
     }
 
     pub const fn window_base(&self) -> FrameIndex {
@@ -397,22 +421,37 @@ impl SackWindow {
         let mut holes_found = false;
         // The Python sender retains out-of-order ACKs across SACKs. Use the
         // highest accumulated ACK so reordered packets still age each hole.
-        let highest_valid_ack = if accepted_sack {
-            (self.window_base..self.next_to_send)
-                .rev()
-                .find(|&logical_index| self.is_acked(FrameIndex(logical_index)))
-        } else {
-            None
-        };
+        let in_flight = (self.next_to_send - self.window_base).min(u32::from(self.window_limit));
+        let mut highest_valid_ack = None;
+        if accepted_sack {
+            for rev in 0..self.window_limit {
+                let rev_u32 = u32::from(rev);
+                if rev_u32 >= in_flight {
+                    break;
+                }
+                let offset = in_flight - 1 - rev_u32;
+                let logical_index = self.window_base + offset;
+                if self.is_acked(FrameIndex(logical_index)) {
+                    highest_valid_ack = Some(logical_index);
+                    break;
+                }
+            }
+        }
         if let Some(highest_ack) = highest_valid_ack {
-            for logical_index in self.window_base..highest_ack {
+            let span = (highest_ack - self.window_base).min(u32::from(self.window_limit));
+            for off in 0..self.window_limit {
+                let off_u32 = u32::from(off);
+                if off_u32 >= span {
+                    break;
+                }
+                let logical_index = self.window_base + off_u32;
                 let index = FrameIndex(logical_index);
                 if self.is_acked(index) {
                     continue;
                 }
                 holes_found = true;
                 if selective_repeat && self.should_retransmit_hole(index) {
-                    let offset = (logical_index - self.window_base) as usize;
+                    let offset = usize::from(off);
                     selective_holes[offset / ACK_BITMAP_WORD_BITS] |=
                         1u32 << (offset % ACK_BITMAP_WORD_BITS);
                 }

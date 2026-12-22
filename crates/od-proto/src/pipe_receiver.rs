@@ -263,6 +263,60 @@ impl PipeReceiver {
         self.phase
     }
 
+    #[cfg(kani)]
+    pub(crate) const fn kani_at_receiving_rollover(
+        base: u32,
+        expected_bytes: u32,
+        window: u8,
+        ack_every: u8,
+        payload_cap: u16,
+        initial_etag: u32,
+    ) -> Self {
+        let max_frame = payload_cap + wire::PIPE_FRAME_OVERHEAD as u16;
+        Self {
+            panel_width: 64,
+            panel_height: 64,
+            expected_frame_bytes: expected_bytes,
+            max_window: window,
+            max_ack_every: ack_every,
+            max_frame,
+            supports_selective_repeat: true,
+            supports_compression: false,
+            supports_partial: true,
+            is_1bpp: true,
+            phase: PipeReceivePhase::Receiving,
+            effective_window: window,
+            effective_ack_every: ack_every,
+            payload_cap,
+            selective_repeat: true,
+            compressed: false,
+            is_partial: true,
+            drive_pipelined: false,
+            active_partial_rect: Some(PartialRect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 1,
+            }),
+            frames_since_ack: 0,
+            logical_base: base,
+            buffered_mask: 0,
+            slot_lens: [0; MAX_SACK_WINDOW],
+            expected_bytes,
+            written_bytes: base,
+            pending_etag: None,
+            committed_etag: Some(initial_etag),
+        }
+    }
+
+    /// Marks relative slot `delta = 1` (`logical_base + 1`) as buffered in the SR ring
+    /// (matching the exact post-state of `proof_coupled_pipe_w2_rollover_ooo_buffer_and_sack`).
+    #[cfg(kani)]
+    pub(crate) fn kani_set_ooo_slot1_buffered(&mut self, slot_idx: usize, byte_len: u16) {
+        self.buffered_mask = 1u32;
+        self.slot_lens[slot_idx] = byte_len;
+    }
+
     /// Updates transport negotiation ceilings while no Pipe transfer is active.
     /// Leaves existing limits untouched on error.
     pub fn set_limits(&mut self, limits: PipeLimits) -> Result<(), PipeReceiveError> {
@@ -393,7 +447,10 @@ impl PipeReceiver {
                 if let Some(outcome) = self.advance_logical_base(None, out)? {
                     return Ok(outcome);
                 }
-                while let Some((slot, offset, len)) = self.next_buffered_slot() {
+                for _ in 0..self.effective_window {
+                    let Some((slot, offset, len)) = self.next_buffered_slot() else {
+                        break;
+                    };
                     let buffered_slice = &reorder[offset..offset + len];
                     if let Err(reject) =
                         self.deliver_payload_sync(buffered_slice, inflater, &mut on_data)

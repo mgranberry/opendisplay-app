@@ -795,8 +795,11 @@ impl<const N: usize> RetryQueue<N> {
     }
 
     fn contains(&self, idx: FrameIndex) -> bool {
+        let count = (self.len as usize).min(N);
+        if count == 0 {
+            return false;
+        }
         let target = idx.logical();
-        let count = self.len as usize;
         let mut i = 0;
         while i < count {
             if self.entries[self.slot_index(i)] == target {
@@ -844,8 +847,11 @@ impl<const N: usize> RetryQueue<N> {
     }
 
     fn prune_below(&mut self, base: FrameIndex) {
+        let count = (self.len as usize).min(N);
+        if count == 0 {
+            return;
+        }
         let base_val = base.logical();
-        let count = self.len as usize;
         let mut compacted = [0u32; N];
         let mut write = 0usize;
         let mut i = 0usize;
@@ -862,8 +868,16 @@ impl<const N: usize> RetryQueue<N> {
         self.len = write as u8;
     }
 
-    fn push_plan(&mut self, plan: RetransmitPlan, min_live: Option<FrameIndex>) {
-        for idx in plan.iter() {
+    fn push_plan(&mut self, plan: RetransmitPlan, min_live: Option<FrameIndex>, limit: u8) {
+        if plan.is_empty() {
+            return;
+        }
+        let max_iters = usize::from(limit).min(N);
+        let mut iter = plan.iter();
+        for _ in 0..max_iters {
+            let Some(idx) = iter.next() else {
+                break;
+            };
             self.push_unique(idx, min_live);
         }
     }
@@ -916,6 +930,9 @@ impl<const N: usize> PendingTxTable<N> {
     }
 
     fn remove(&mut self, tx_id: TxId) -> Option<FrameIndex> {
+        if self.count == 0 {
+            return None;
+        }
         let mut i = 0;
         while i < N {
             if let Some(entry) = self.slots[i] {
@@ -1368,11 +1385,8 @@ impl PipeSender {
                 if span >= MAX_SACK_WINDOW as u32 {
                     self.eligible_mask = 0;
                 } else {
-                    let mut l = old_logical;
-                    while l < base.logical() {
-                        self.clear_slot_eligible(FrameIndex::from_logical(l));
-                        l += 1;
-                    }
+                    let clear_mask = ((1u32 << span) - 1).rotate_left(old_logical & 31);
+                    self.eligible_mask &= !clear_mask;
                 }
                 self.retries_queue.prune_below(base);
                 self.flush_release_to_source(source);
@@ -1385,7 +1399,11 @@ impl PipeSender {
                 let has_retransmits = !update.retransmit.is_empty();
                 let made_progress = update.newly_acked > 0 || update.base_advanced > 0;
                 if has_retransmits {
-                    self.retries_queue.push_plan(update.retransmit, new_base);
+                    self.retries_queue.push_plan(
+                        update.retransmit,
+                        new_base,
+                        self.replay_window_cap,
+                    );
                 }
                 if self.transfer.all_acked() || !self.is_base_slot_eligible() {
                     AckTimerEffect::Cancel
@@ -1565,10 +1583,16 @@ impl PipeSender {
             }
         };
 
-        for idx in plan.iter() {
+        let max_iters = usize::from(self.replay_window_cap).min(MAX_SACK_WINDOW);
+        let mut iter = plan.iter();
+        for _ in 0..max_iters {
+            let Some(idx) = iter.next() else {
+                break;
+            };
             self.clear_slot_eligible(idx);
         }
-        self.retries_queue.push_plan(plan, base);
+        self.retries_queue
+            .push_plan(plan, base, self.replay_window_cap);
         Ok(if self.is_base_slot_eligible() {
             AckTimerEffect::Unchanged
         } else {
@@ -1908,6 +1932,58 @@ impl PipeSender {
         } else {
             s.lifecycle = SenderLifecycle::Completed { etag };
         }
+        s
+    }
+
+    #[cfg(kani)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kani_at_rollover(
+        base: u32,
+        total_size: u32,
+        window: u8,
+        ack_every: u8,
+        payload_cap: u16,
+        retry_budget: u32,
+        old_etag: u32,
+        new_etag: u32,
+    ) -> Self {
+        let mut s = Self::base_new(
+            None,
+            PipeRefreshMode::Partial,
+            Some(new_etag),
+            window,
+            SenderLifecycle::Active,
+        );
+        s.transfer = PipeTransfer::kani_at_sending_rollover(
+            base,
+            total_size,
+            window,
+            ack_every,
+            payload_cap,
+            retry_budget,
+            old_etag,
+        );
+        s.reported_release_below = base;
+        s.source_released_below = base;
+        s.replay_window_cap = window;
+        s
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_at_drive_phase(
+        wait_start: bool,
+        total_size: u32,
+        new_etag: Option<u32>,
+    ) -> Self {
+        let mut s = Self::base_new(
+            None,
+            PipeRefreshMode::Full,
+            new_etag,
+            2,
+            SenderLifecycle::Active,
+        );
+        s.transfer = PipeTransfer::kani_at_drive_phase(wait_start, total_size);
+        s.replay_window_cap = 2;
         s
     }
 }
