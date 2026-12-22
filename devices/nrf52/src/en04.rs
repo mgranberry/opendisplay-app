@@ -42,7 +42,7 @@ pub fn build_en04_config(out: &mut [u8]) -> Result<usize, ConfigError> {
     pwr.set_tx_power(8);
     pwr.set_battery_sense_pin(PIN_BATTERY_ADC);
     pwr.set_battery_sense_enable_pin(PIN_BATTERY_EN);
-    pwr.set_capacity_estimator(wire::CapacityEstimator::LiIon as u8);
+    pwr.set_capacity_estimator(wire::CapacityEstimator::SeeedLiIon as u8);
     pwr.set_voltage_scaling_factor(706);
     pwr.set_deep_sleep_current_ua(160);
     pwr.set_charge_enable_pin(PIN_CHARGE_HICHG);

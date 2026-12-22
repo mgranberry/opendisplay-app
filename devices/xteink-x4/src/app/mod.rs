@@ -164,7 +164,7 @@ pub(super) fn build_x4_config(out: &mut [u8]) -> Result<usize, ConfigError> {
     pwr.set_tx_power(8);
     pwr.set_battery_sense_pin(PIN_BATTERY_ADC);
     pwr.set_battery_sense_enable_pin(PIN_NONE);
-    pwr.set_capacity_estimator(wire::CapacityEstimator::LiIon as u8);
+    pwr.set_capacity_estimator(wire::CapacityEstimator::SeeedLiIon as u8);
     pwr.set_voltage_scaling_factor(2000);
     pwr.set_charge_enable_pin(PIN_NONE);
     pwr.set_charge_state_pin(PIN_USB_DETECT);
