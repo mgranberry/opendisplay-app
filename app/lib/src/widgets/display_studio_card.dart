@@ -56,6 +56,7 @@ class DisplayStudioCard extends StatefulWidget {
     required this.onIgnore,
     required this.onPickPhoto,
     this.onPickMultiple,
+    this.onOpenLoupe,
     required this.onRotate,
     required this.onToggleFitMode,
     required this.onToggleAutoContrast,
@@ -102,6 +103,7 @@ class DisplayStudioCard extends StatefulWidget {
   final VoidCallback onIgnore;
   final VoidCallback onPickPhoto;
   final VoidCallback? onPickMultiple;
+  final VoidCallback? onOpenLoupe;
   final VoidCallback onRotate;
   final VoidCallback onToggleFitMode;
   final ValueChanged<bool> onToggleAutoContrast;
@@ -787,10 +789,23 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                 Positioned(
                   right: 8,
                   bottom: 8,
-                  child: _FloatingFramePill(
-                    icon: Icons.photo_library_outlined,
-                    label: widget.hasPrimedPhoto ? 'Change' : 'Choose photo',
-                    onTap: widget.onPickPhoto,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (widget.hasPrimedPhoto && widget.onOpenLoupe != null) ...[
+                        _FloatingFramePill(
+                          icon: Icons.compare_rounded,
+                          label: 'Loupe',
+                          onTap: widget.onOpenLoupe!,
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      _FloatingFramePill(
+                        icon: Icons.photo_library_outlined,
+                        label: widget.hasPrimedPhoto ? 'Change' : 'Choose photo',
+                        onTap: widget.onPickPhoto,
+                      ),
+                    ],
                   ),
                 ),
             ],
@@ -1244,6 +1259,12 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                   onPressed: widget.onPickMultiple,
                 ),
               if (widget.hasPrimedPhoto) ...[
+                if (widget.onOpenLoupe != null)
+                  ActionChip(
+                    avatar: const Icon(Icons.compare_rounded, size: 16),
+                    label: const Text('Split Loupe'),
+                    onPressed: widget.onOpenLoupe,
+                  ),
                 ActionChip(
                   avatar: const Icon(Icons.rotate_right, size: 16),
                   label: Text('${widget.rotationDeg}°'),

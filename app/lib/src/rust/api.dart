@@ -10,7 +10,7 @@ import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`, `resolve_render_settings`
+// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `JobGuard`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
@@ -386,6 +386,10 @@ class EncodedPreviewRequest {
   final double saturation;
   final bool autoContrast;
 
+  /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
+  /// When `None`, uses the per-scheme default.
+  final double? toneMapKnee;
+
   const EncodedPreviewRequest({
     required this.generation,
     required this.width,
@@ -400,6 +404,7 @@ class EncodedPreviewRequest {
     required this.exposure,
     required this.saturation,
     required this.autoContrast,
+    this.toneMapKnee,
   });
 
   @override
@@ -416,7 +421,8 @@ class EncodedPreviewRequest {
       contrast.hashCode ^
       exposure.hashCode ^
       saturation.hashCode ^
-      autoContrast.hashCode;
+      autoContrast.hashCode ^
+      toneMapKnee.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -435,7 +441,8 @@ class EncodedPreviewRequest {
           contrast == other.contrast &&
           exposure == other.exposure &&
           saturation == other.saturation &&
-          autoContrast == other.autoContrast;
+          autoContrast == other.autoContrast &&
+          toneMapKnee == other.toneMapKnee;
 }
 
 /// Request to render a live e-paper preview from an RGBA8888 buffer decoded by Flutter.
@@ -453,6 +460,10 @@ class PreviewRequest {
   final double saturation;
   final bool autoContrast;
 
+  /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
+  /// When `None`, uses the per-scheme default.
+  final double? toneMapKnee;
+
   const PreviewRequest({
     required this.generation,
     required this.width,
@@ -465,6 +476,7 @@ class PreviewRequest {
     required this.exposure,
     required this.saturation,
     required this.autoContrast,
+    this.toneMapKnee,
   });
 
   @override
@@ -479,7 +491,8 @@ class PreviewRequest {
       contrast.hashCode ^
       exposure.hashCode ^
       saturation.hashCode ^
-      autoContrast.hashCode;
+      autoContrast.hashCode ^
+      toneMapKnee.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -496,10 +509,12 @@ class PreviewRequest {
           contrast == other.contrast &&
           exposure == other.exposure &&
           saturation == other.saturation &&
-          autoContrast == other.autoContrast;
+          autoContrast == other.autoContrast &&
+          toneMapKnee == other.toneMapKnee;
 }
 
-/// Preview and canonical pixel result returned by [`render_preview_rgba`].
+/// Preview and canonical pixel result returned by [`render_preview_rgba`] and
+/// [`render_preview_encoded`].
 class PreviewResponse {
   final BigInt generation;
   final int width;
@@ -510,6 +525,11 @@ class PreviewResponse {
   final Uint8List canonicalPixels;
   final String fingerprintHex;
 
+  /// Optional normalized, rotated, and fitted RGBA8888 source frame matching
+  /// `preview_rgba` pixel-for-pixel (populated by [`render_preview_encoded`]
+  /// for synchronized split-curtain comparison).
+  final Uint8List? sourceRgba;
+
   const PreviewResponse({
     required this.generation,
     required this.width,
@@ -519,6 +539,7 @@ class PreviewResponse {
     required this.previewRgba,
     required this.canonicalPixels,
     required this.fingerprintHex,
+    this.sourceRgba,
   });
 
   @override
@@ -530,7 +551,8 @@ class PreviewResponse {
       paletteId.hashCode ^
       previewRgba.hashCode ^
       canonicalPixels.hashCode ^
-      fingerprintHex.hashCode;
+      fingerprintHex.hashCode ^
+      sourceRgba.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -544,7 +566,8 @@ class PreviewResponse {
           paletteId == other.paletteId &&
           previewRgba == other.previewRgba &&
           canonicalPixels == other.canonicalPixels &&
-          fingerprintHex == other.fingerprintHex;
+          fingerprintHex == other.fingerprintHex &&
+          sourceRgba == other.sourceRgba;
 }
 
 /// Request to execute an upload against a scripted Rust device (`OD-42` A1 shell).

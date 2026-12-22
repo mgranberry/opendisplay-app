@@ -262,6 +262,10 @@ class ImageIntakeController extends ChangeNotifier {
   String _algorithm = 'dizzy';
   static const double _autoContrastBoost = 1.28;
   bool _autoContrast = true;
+  double _exposure = 1.0;
+  double? _contrastOverride;
+  double _saturation = 1.0;
+  double _toneMapKnee = 0.0;
   int _targetWidth = 800;
   int _targetHeight = 480;
   int _targetColorSchemeWire = 0;
@@ -285,8 +289,15 @@ class ImageIntakeController extends ChangeNotifier {
   int get rotationDeg => _rotationDeg;
   String get fitMode => _fitMode;
   String get algorithm => _algorithm;
-  double get contrast => _autoContrast ? _autoContrastBoost : 1.0;
+  double get exposure => _exposure;
+  double get contrast =>
+      _contrastOverride ?? (_autoContrast ? _autoContrastBoost : 1.0);
+  double get saturation => _saturation;
+  double get toneMapKnee => _toneMapKnee;
   bool get autoContrast => _autoContrast;
+  int get targetWidth => _targetWidth;
+  int get targetHeight => _targetHeight;
+  int get targetColorSchemeWire => _targetColorSchemeWire;
   bool get previewBusy => _previewBusy;
   frb.PreviewResponse? get preview => _preview;
   String? get previewError => _previewError;
@@ -390,6 +401,44 @@ class ImageIntakeController extends ChangeNotifier {
   Future<void> setAutoContrast(bool enabled) async {
     if (_autoContrast == enabled) return;
     _autoContrast = enabled;
+    _contrastOverride = null;
+    await _refreshPreview();
+  }
+
+  Future<void> setToneAdjustments({
+    double? exposure,
+    double? contrast,
+    double? saturation,
+    double? toneMapKnee,
+    String? algorithm,
+    bool? autoContrast,
+  }) async {
+    var changed = false;
+    if (exposure != null && exposure != _exposure) {
+      _exposure = exposure;
+      changed = true;
+    }
+    if (contrast != null && contrast != this.contrast) {
+      _contrastOverride = contrast;
+      changed = true;
+    }
+    if (saturation != null && saturation != _saturation) {
+      _saturation = saturation;
+      changed = true;
+    }
+    if (toneMapKnee != null && toneMapKnee != _toneMapKnee) {
+      _toneMapKnee = toneMapKnee;
+      changed = true;
+    }
+    if (algorithm != null && algorithm != _algorithm) {
+      _algorithm = algorithm;
+      changed = true;
+    }
+    if (autoContrast != null && autoContrast != _autoContrast) {
+      _autoContrast = autoContrast;
+      changed = true;
+    }
+    if (!changed) return;
     await _refreshPreview();
   }
 
@@ -508,9 +557,10 @@ class ImageIntakeController extends ChangeNotifier {
           rotationDeg: _rotationDeg,
           fitMode: _fitMode,
           contrast: contrast,
-          exposure: 1.0,
-          saturation: 1.0,
+          exposure: _exposure,
+          saturation: _saturation,
           autoContrast: _autoContrast,
+          toneMapKnee: _toneMapKnee,
         ),
       );
       if (_disposed || res.generation != _previewGeneration) return;

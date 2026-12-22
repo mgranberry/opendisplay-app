@@ -44,6 +44,7 @@ class DisplayCardViewCallbacks {
     required this.onDriveModeChanged,
     required this.onSendToSelectedTag,
     required this.onDismissReport,
+    this.onOpenLoupe,
     this.allowGalleryInput = true,
   });
 
@@ -58,6 +59,7 @@ class DisplayCardViewCallbacks {
   final ValueChanged<int?> onDriveModeChanged;
   final VoidCallback onSendToSelectedTag;
   final ValueChanged<frb_ble.TransferSessionReport> onDismissReport;
+  final VoidCallback? onOpenLoupe;
 
   Widget buildCard(frb_ble.DiscoveredDisplay tag) {
     final selected = ble.selectedTag;
@@ -129,6 +131,9 @@ class DisplayCardViewCallbacks {
         }
         unawaited(intake.pickMultiple());
       },
+      onOpenLoupe: isSelected && intake.selectedBytes != null
+          ? onOpenLoupe
+          : null,
       onRotate: () => unawaited(intake.rotateClockwise()),
       onToggleFitMode: () => unawaited(
         intake.setFitMode(intake.fitMode == 'cover' ? 'contain' : 'cover'),

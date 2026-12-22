@@ -30,6 +30,8 @@ import 'src/screens/tags_screen.dart';
 import 'src/shell/preview_image_cache.dart';
 import 'src/shell/studio_shell.dart';
 import 'src/theme/studio_theme.dart';
+import 'src/widgets/dither_loupe_controller.dart';
+import 'src/widgets/split_curtain_dither_loupe.dart';
 
 /// Top-level headless entrypoint invoked by Android's `MirrorBackgroundService`.
 @pragma('vm:entry-point')
@@ -479,6 +481,81 @@ class _StudioShellPageState extends State<StudioShellPage>
     setState(() => _dismissedReportJobIds.add(report.jobId));
   }
 
+  Future<void> _openDitherLoupeModal() async {
+    final bytes = _intake.selectedBytes;
+    if (!mounted || bytes == null) return;
+    final target = _resolvedBleTarget();
+    final width = target?.width ?? _intake.targetWidth;
+    final height = target?.height ?? _intake.targetHeight;
+    final schemeWire = _colorModeWire == 0xFF
+        ? (target?.colorSchemeWire ?? _intake.targetColorSchemeWire)
+        : _colorModeWire;
+
+    final loupeController = DitherLoupeController(
+      panelWidth: width,
+      panelHeight: height,
+      colorSchemeWire: schemeWire,
+      debounce: const Duration(milliseconds: 16),
+      initialParams: DitherLoupeParams(
+        exposure: _intake.exposure,
+        contrast: _intake.contrast,
+        saturation: _intake.saturation,
+        toneMapKnee: _intake.toneMapKnee,
+        algorithm: _intake.algorithm,
+        autoContrast: _intake.autoContrast,
+        rotationDeg: _intake.rotationDeg,
+        fitMode: _intake.fitMode,
+      ),
+    );
+    unawaited(loupeController.setEncodedSource(bytes));
+
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) {
+          return Dialog.fullscreen(
+            backgroundColor: StudioColors.canvas,
+            child: Scaffold(
+              backgroundColor: StudioColors.canvas,
+              appBar: AppBar(
+                title: const Text('Dither Loupe'),
+                leading: IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () {
+                      final p = loupeController.params;
+                      unawaited(
+                        _intake.setToneAdjustments(
+                          exposure: p.exposure,
+                          contrast: p.contrast,
+                          saturation: p.saturation,
+                          toneMapKnee: p.toneMapKnee,
+                          algorithm: p.algorithm,
+                          autoContrast: p.autoContrast,
+                        ),
+                      );
+                      Navigator.of(dialogContext).pop();
+                    },
+                    child: const Text('Apply'),
+                  ),
+                ],
+              ),
+              body: SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: SplitCurtainDitherLoupe(controller: loupeController),
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      loupeController.dispose();
+    }
+  }
+
   Future<bool> _sendPreparedRequest(
     PreparedStudioSendRequest request, {
     ui.Image? capturedImage,
@@ -651,6 +728,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       onDriveModeChanged: _onDriveModeChanged,
       onSendToSelectedTag: () => unawaited(_sendToSelectedTag()),
       onDismissReport: _onDismissReport,
+      onOpenLoupe: () => unawaited(_openDitherLoupeModal()),
     );
 
     return StudioShell(

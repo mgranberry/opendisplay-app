@@ -88,7 +88,10 @@ class StudioUploadController extends ChangeNotifier {
   BigInt _previewGeneration = BigInt.zero;
   bool _previewBusy = false;
   String _algorithm = 'burkes';
+  double _exposure = 1.0;
   double _contrast = 1.0;
+  double _saturation = 1.0;
+  double _toneMapKnee = 0.0;
   bool _autoContrast = false;
   frb.PreviewResponse? _latestPreview;
   Uint8List? _previewRgba;
@@ -111,7 +114,10 @@ class StudioUploadController extends ChangeNotifier {
   BigInt get previewGeneration => _previewGeneration;
   bool get previewBusy => _previewBusy;
   String get algorithm => _algorithm;
+  double get exposure => _exposure;
   double get contrast => _contrast;
+  double get saturation => _saturation;
+  double get toneMapKnee => _toneMapKnee;
   bool get autoContrast => _autoContrast;
   frb.PreviewResponse? get latestPreview => _latestPreview;
   Uint8List? get previewRgba => _previewRgba;
@@ -160,6 +166,24 @@ class StudioUploadController extends ChangeNotifier {
     await refreshPreview();
   }
 
+  Future<void> setExposure(double exposure) async {
+    if (_disposed) return;
+    _exposure = exposure;
+    await refreshPreview();
+  }
+
+  Future<void> setSaturation(double saturation) async {
+    if (_disposed) return;
+    _saturation = saturation;
+    await refreshPreview();
+  }
+
+  Future<void> setToneMapKnee(double toneMapKnee) async {
+    if (_disposed) return;
+    _toneMapKnee = toneMapKnee;
+    await refreshPreview();
+  }
+
   /// Releases large RGBA and canonical pixel buffers immediately.
   void clearPreview() {
     _previewRgba = null;
@@ -193,9 +217,10 @@ class StudioUploadController extends ChangeNotifier {
           paletteName: null,
           algorithm: _algorithm,
           contrast: _contrast,
-          exposure: 1.0,
-          saturation: 1.0,
+          exposure: _exposure,
+          saturation: _saturation,
           autoContrast: _autoContrast,
+          toneMapKnee: _toneMapKnee,
         ),
       );
       if (_disposed || response.generation != _previewGeneration) {

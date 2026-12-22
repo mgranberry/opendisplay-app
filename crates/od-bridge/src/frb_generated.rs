@@ -1944,6 +1944,7 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
         let mut var_exposure = <f64>::sse_decode(deserializer);
         let mut var_saturation = <f64>::sse_decode(deserializer);
         let mut var_autoContrast = <bool>::sse_decode(deserializer);
+        let mut var_toneMapKnee = <Option<f64>>::sse_decode(deserializer);
         return crate::api::EncodedPreviewRequest {
             generation: var_generation,
             width: var_width,
@@ -1958,6 +1959,7 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
             exposure: var_exposure,
             saturation: var_saturation,
             auto_contrast: var_autoContrast,
+            tone_map_knee: var_toneMapKnee,
         };
     }
 }
@@ -2166,6 +2168,17 @@ impl SseDecode for Option<crate::ble::DiscoveredDisplay> {
     }
 }
 
+impl SseDecode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<f64>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<i16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2268,6 +2281,7 @@ impl SseDecode for crate::api::PreviewRequest {
         let mut var_exposure = <f64>::sse_decode(deserializer);
         let mut var_saturation = <f64>::sse_decode(deserializer);
         let mut var_autoContrast = <bool>::sse_decode(deserializer);
+        let mut var_toneMapKnee = <Option<f64>>::sse_decode(deserializer);
         return crate::api::PreviewRequest {
             generation: var_generation,
             width: var_width,
@@ -2280,6 +2294,7 @@ impl SseDecode for crate::api::PreviewRequest {
             exposure: var_exposure,
             saturation: var_saturation,
             auto_contrast: var_autoContrast,
+            tone_map_knee: var_toneMapKnee,
         };
     }
 }
@@ -2295,6 +2310,7 @@ impl SseDecode for crate::api::PreviewResponse {
         let mut var_previewRgba = <Vec<u8>>::sse_decode(deserializer);
         let mut var_canonicalPixels = <Vec<u8>>::sse_decode(deserializer);
         let mut var_fingerprintHex = <String>::sse_decode(deserializer);
+        let mut var_sourceRgba = <Option<Vec<u8>>>::sse_decode(deserializer);
         return crate::api::PreviewResponse {
             generation: var_generation,
             width: var_width,
@@ -2304,6 +2320,7 @@ impl SseDecode for crate::api::PreviewResponse {
             preview_rgba: var_previewRgba,
             canonical_pixels: var_canonicalPixels,
             fingerprint_hex: var_fingerprintHex,
+            source_rgba: var_sourceRgba,
         };
     }
 }
@@ -2880,6 +2897,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::EncodedPreviewRequest {
             self.exposure.into_into_dart().into_dart(),
             self.saturation.into_into_dart().into_dart(),
             self.auto_contrast.into_into_dart().into_dart(),
+            self.tone_map_knee.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2969,6 +2987,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::PreviewRequest {
             self.exposure.into_into_dart().into_dart(),
             self.saturation.into_into_dart().into_dart(),
             self.auto_contrast.into_into_dart().into_dart(),
+            self.tone_map_knee.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2991,6 +3010,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::PreviewResponse {
             self.preview_rgba.into_into_dart().into_dart(),
             self.canonical_pixels.into_into_dart().into_dart(),
             self.fingerprint_hex.into_into_dart().into_dart(),
+            self.source_rgba.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3425,6 +3445,7 @@ impl SseEncode for crate::api::EncodedPreviewRequest {
         <f64>::sse_encode(self.exposure, serializer);
         <f64>::sse_encode(self.saturation, serializer);
         <bool>::sse_encode(self.auto_contrast, serializer);
+        <Option<f64>>::sse_encode(self.tone_map_knee, serializer);
     }
 }
 
@@ -3585,6 +3606,16 @@ impl SseEncode for Option<crate::ble::DiscoveredDisplay> {
     }
 }
 
+impl SseEncode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <f64>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<i16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3679,6 +3710,7 @@ impl SseEncode for crate::api::PreviewRequest {
         <f64>::sse_encode(self.exposure, serializer);
         <f64>::sse_encode(self.saturation, serializer);
         <bool>::sse_encode(self.auto_contrast, serializer);
+        <Option<f64>>::sse_encode(self.tone_map_knee, serializer);
     }
 }
 
@@ -3693,6 +3725,7 @@ impl SseEncode for crate::api::PreviewResponse {
         <Vec<u8>>::sse_encode(self.preview_rgba, serializer);
         <Vec<u8>>::sse_encode(self.canonical_pixels, serializer);
         <String>::sse_encode(self.fingerprint_hex, serializer);
+        <Option<Vec<u8>>>::sse_encode(self.source_rgba, serializer);
     }
 }
 

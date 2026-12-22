@@ -53,6 +53,9 @@ pub struct PreviewRequest {
     pub exposure: f64,
     pub saturation: f64,
     pub auto_contrast: bool,
+    /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
+    /// When `None`, uses the per-scheme default.
+    pub tone_map_knee: Option<f64>,
 }
 
 /// Request to decode and dither encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`)
@@ -72,9 +75,13 @@ pub struct EncodedPreviewRequest {
     pub exposure: f64,
     pub saturation: f64,
     pub auto_contrast: bool,
+    /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
+    /// When `None`, uses the per-scheme default.
+    pub tone_map_knee: Option<f64>,
 }
 
-/// Preview and canonical pixel result returned by [`render_preview_rgba`].
+/// Preview and canonical pixel result returned by [`render_preview_rgba`] and
+/// [`render_preview_encoded`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreviewResponse {
     pub generation: u64,
@@ -85,6 +92,10 @@ pub struct PreviewResponse {
     pub preview_rgba: Vec<u8>,
     pub canonical_pixels: Vec<u8>,
     pub fingerprint_hex: String,
+    /// Optional normalized, rotated, and fitted RGBA8888 source frame matching
+    /// `preview_rgba` pixel-for-pixel (populated by [`render_preview_encoded`]
+    /// for synchronized split-curtain comparison).
+    pub source_rgba: Option<Vec<u8>>,
 }
 
 /// Request to execute an upload against a scripted Rust device (`OD-42` A1 shell).
@@ -374,6 +385,40 @@ pub(crate) fn resolve_render_settings(
     }
 }
 
+fn resolve_preview_render_settings(
+    scheme: ColorScheme,
+    algorithm: DitherAlgorithm,
+    contrast: f64,
+    exposure: f64,
+    saturation: f64,
+    tone_map_knee: Option<f64>,
+    auto_contrast: bool,
+) -> RenderSettings {
+    let mut settings = resolve_render_settings(
+        scheme,
+        algorithm,
+        contrast,
+        exposure,
+        saturation,
+        auto_contrast,
+    );
+    if let Some(tone) = tone_map_knee {
+        settings.tone = tone;
+    }
+    if (contrast - 1.0).abs() > f64::EPSILON {
+        settings.contrast = contrast;
+    }
+    settings
+}
+
+fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
+    for px in rgb.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    rgba
+}
+
 /// Dither an RGBA8888 buffer in Rust (`od-photo`) and return both the preview RGBA
 /// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
 pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, String> {
@@ -387,12 +432,13 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
         None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
     };
-    let settings = resolve_render_settings(
+    let settings = resolve_preview_render_settings(
         scheme,
         algorithm,
         req.contrast,
         req.exposure,
         req.saturation,
+        req.tone_map_knee,
         req.auto_contrast,
     );
     let rendered = dither_rgba(req.width, req.height, &req.rgba, &palette, &settings)
@@ -409,6 +455,7 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         preview_rgba,
         canonical_pixels: rendered.canonical_pixels,
         fingerprint_hex,
+        source_rgba: None,
     })
 }
 
@@ -445,15 +492,16 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         fit,
         background_rgb: [255, 255, 255],
     };
-    let settings = resolve_render_settings(
+    let settings = resolve_preview_render_settings(
         scheme,
         algorithm,
         req.contrast,
         req.exposure,
         req.saturation,
+        req.tone_map_knee,
         req.auto_contrast,
     );
-    let (_norm, rendered) = dither_image_bytes(
+    let (norm, rendered) = dither_image_bytes(
         &req.bytes,
         req.width,
         req.height,
@@ -464,6 +512,7 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
     )
     .map_err(|e| format!("{e:?}"))?;
     let preview_rgba = rendered.preview_rgba();
+    let source_rgba = Some(rgb_to_rgba(&norm.rgb));
     let fingerprint_hex = hex_encode(&rendered.fingerprint);
 
     Ok(PreviewResponse {
@@ -475,6 +524,7 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         preview_rgba,
         canonical_pixels: rendered.canonical_pixels,
         fingerprint_hex,
+        source_rgba,
     })
 }
 
@@ -873,6 +923,7 @@ mod tests {
             exposure: 1.0,
             saturation: 1.0,
             auto_contrast: false,
+            tone_map_knee: None,
         })
         .unwrap();
         assert_eq!(prev.generation, 42);
@@ -966,6 +1017,91 @@ mod tests {
         assert_eq!(mono.tone, 0.0);
         assert_eq!(mono.gamut, 0.0);
         assert!(!mono.refine_dithering);
+    }
+
+    #[test]
+    fn preview_render_binds_exposure_contrast_saturation_tone_knee_and_algorithm() {
+        let width = 16u16;
+        let height = 16u16;
+        let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x as u32 * 255) / (width as u32 - 1)) as u8;
+                let g = ((y as u32 * 255) / (height as u32 - 1)) as u8;
+                let b = (((x + y) as u32 * 127) / (width as u32)) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let base = render_preview_rgba(PreviewRequest {
+            generation: 1,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 1, // BWR
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: Some(0.0),
+        })
+        .unwrap();
+        assert_eq!(base.generation, 1);
+        assert!(base.source_rgba.is_none());
+
+        let with_knee = render_preview_rgba(PreviewRequest {
+            generation: 2,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 1,
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.25,
+            exposure: 1.15,
+            saturation: 1.35,
+            auto_contrast: false,
+            tone_map_knee: Some(0.6),
+        })
+        .unwrap();
+        assert_eq!(with_knee.generation, 2);
+        assert_ne!(base.fingerprint_hex, with_knee.fingerprint_hex);
+
+        let with_atkinson = render_preview_rgba(PreviewRequest {
+            generation: 3,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 1,
+            palette_name: None,
+            algorithm: "atkinson".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: Some(0.0),
+        })
+        .unwrap();
+        assert_ne!(base.fingerprint_hex, with_atkinson.fingerprint_hex);
+
+        // Negative tone_map_knee is rejected by od-photo validation.
+        let invalid = render_preview_rgba(PreviewRequest {
+            generation: 4,
+            width,
+            height,
+            rgba,
+            color_scheme_wire: 1,
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: Some(-0.25),
+        });
+        assert!(invalid.is_err());
     }
 
     #[test]
