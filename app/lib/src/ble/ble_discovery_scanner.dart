@@ -230,7 +230,11 @@ class BleDiscoveryScanner {
       if (_isDisposed()) return;
       var anyRecorded = false;
       for (final item in found) {
-        final endpoint = LanEndpoint.tryParse(item.host, item.port);
+        final endpoint = LanEndpoint.tryParse(
+          item.host,
+          item.port,
+          supportsUdp: item.supportsUdp,
+        );
         if (endpoint == null) continue;
         final hardwareId = normalizeHardwareMac(item.mac);
         final recorded = _registry.recordLanObservation(

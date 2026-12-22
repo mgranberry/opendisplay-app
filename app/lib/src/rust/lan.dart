@@ -17,6 +17,7 @@ class LanDiscoveredTag {
   final bool hasMsd;
   final int? batteryMv;
   final int? temperatureC;
+  final bool supportsUdp;
 
   const LanDiscoveredTag({
     required this.deviceKey,
@@ -28,6 +29,7 @@ class LanDiscoveredTag {
     required this.hasMsd,
     this.batteryMv,
     this.temperatureC,
+    required this.supportsUdp,
   });
 
   @override
@@ -40,7 +42,8 @@ class LanDiscoveredTag {
       tls.hashCode ^
       hasMsd.hashCode ^
       batteryMv.hashCode ^
-      temperatureC.hashCode;
+      temperatureC.hashCode ^
+      supportsUdp.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -55,7 +58,8 @@ class LanDiscoveredTag {
           tls == other.tls &&
           hasMsd == other.hasMsd &&
           batteryMv == other.batteryMv &&
-          temperatureC == other.temperatureC;
+          temperatureC == other.temperatureC &&
+          supportsUdp == other.supportsUdp;
 }
 
 class LanUploadRequest {
@@ -74,6 +78,7 @@ class LanUploadRequest {
   final bool autoContrast;
   final String algorithm;
   final String refreshMode;
+  final bool useUdp;
 
   const LanUploadRequest({
     required this.jobId,
@@ -91,6 +96,7 @@ class LanUploadRequest {
     required this.autoContrast,
     required this.algorithm,
     required this.refreshMode,
+    required this.useUdp,
   });
 
   @override
@@ -109,7 +115,8 @@ class LanUploadRequest {
       contrast.hashCode ^
       autoContrast.hashCode ^
       algorithm.hashCode ^
-      refreshMode.hashCode;
+      refreshMode.hashCode ^
+      useUdp.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -130,5 +137,6 @@ class LanUploadRequest {
           contrast == other.contrast &&
           autoContrast == other.autoContrast &&
           algorithm == other.algorithm &&
-          refreshMode == other.refreshMode;
+          refreshMode == other.refreshMode &&
+          useUdp == other.useUdp;
 }

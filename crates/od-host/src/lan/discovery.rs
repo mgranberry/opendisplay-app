@@ -9,6 +9,8 @@ use crate::coordinator::types::{RouteCapabilities, RouteKind};
 use super::framing::LAN_MAX_PAYLOAD;
 
 pub const MDNS_SERVICE_FQDN: &str = "_opendisplay._tcp.local.";
+pub const OD_LAN_UDP_SERVICE: &str = "_opendisplay._udp";
+pub const MDNS_UDP_SERVICE_FQDN: &str = "_opendisplay._udp.local.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LanDiscoveryError {
@@ -38,6 +40,7 @@ pub struct LanServiceRecord {
     pub tls: bool,
     pub msd_hex: Option<String>,
     pub msd: Option<ManufacturerData>,
+    pub supports_udp: bool,
 }
 
 impl LanServiceRecord {
@@ -136,6 +139,7 @@ pub fn parse_lan_service_record(
         tls,
         msd_hex,
         msd,
+        supports_udp: false,
     })
 }
 
@@ -171,6 +175,21 @@ fn parse_mac(s: &str) -> Result<[u8; 6], LanDiscoveryError> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_mdns_once(timeout_ms: u64) -> Result<Vec<LanServiceRecord>, String> {
+    discover_mdns_service_once(MDNS_SERVICE_FQDN, OD_LAN_MDNS_SERVICE, timeout_ms, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn discover_mdns_udp_once(timeout_ms: u64) -> Result<Vec<LanServiceRecord>, String> {
+    discover_mdns_service_once(MDNS_UDP_SERVICE_FQDN, OD_LAN_UDP_SERVICE, timeout_ms, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn discover_mdns_service_once(
+    service_fqdn: &str,
+    service_label: &str,
+    timeout_ms: u64,
+    supports_udp: bool,
+) -> Result<Vec<LanServiceRecord>, String> {
     use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
     use std::time::{Duration, Instant};
@@ -181,7 +200,7 @@ pub fn discover_mdns_once(timeout_ms: u64) -> Result<Vec<LanServiceRecord>, Stri
     sock.set_read_timeout(Some(Duration::from_millis(timeout_ms.clamp(25, 250))))
         .map_err(|e| format!("set read timeout: {e}"))?;
 
-    let query = build_mdns_ptr_query(MDNS_SERVICE_FQDN);
+    let query = build_mdns_ptr_query(service_fqdn);
     let _ = sock.send_to(&query, mdns_addr);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
@@ -193,7 +212,13 @@ pub fn discover_mdns_once(timeout_ms: u64) -> Result<Vec<LanServiceRecord>, Stri
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
-                parse_dns_response(&buf[..n], &mut srv_map, &mut txt_map, &mut a_map);
+                parse_dns_response(
+                    &buf[..n],
+                    service_label,
+                    &mut srv_map,
+                    &mut txt_map,
+                    &mut a_map,
+                );
             }
             Err(e)
                 if matches!(
@@ -215,7 +240,8 @@ pub fn discover_mdns_once(timeout_ms: u64) -> Result<Vec<LanServiceRecord>, Stri
             .unwrap_or(target_host);
         let txts = txt_map.get(&instance).cloned().unwrap_or_default();
         let pairs: Vec<(&str, &str)> = txts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        if let Ok(rec) = parse_lan_service_record(instance, host_ip, Some(port), &pairs) {
+        if let Ok(mut rec) = parse_lan_service_record(instance, host_ip, Some(port), &pairs) {
+            rec.supports_udp = supports_udp;
             out.push(rec);
         }
     }
@@ -246,6 +272,7 @@ fn build_mdns_ptr_query(name: &str) -> Vec<u8> {
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_dns_response(
     pkt: &[u8],
+    service_label: &str,
     srv_map: &mut std::collections::HashMap<String, (String, u16)>,
     txt_map: &mut std::collections::HashMap<String, Vec<(String, String)>>,
     a_map: &mut std::collections::HashMap<String, std::net::Ipv4Addr>,
@@ -281,14 +308,14 @@ fn parse_dns_response(
         }
         let rdata = &pkt[rdata_start..rdata_end];
         match rtype {
-            33 if rdlen >= 6 && name.contains(OD_LAN_MDNS_SERVICE) => {
+            33 if rdlen >= 6 && name.contains(service_label) => {
                 // SRV
                 let port = u16::from_be_bytes([rdata[4], rdata[5]]);
                 if let Some((target, _)) = read_dns_name(pkt, rdata_start + 6) {
                     srv_map.insert(name, (target, port));
                 }
             }
-            16 if name.contains(OD_LAN_MDNS_SERVICE) => {
+            16 if name.contains(service_label) => {
                 // TXT
                 let mut pos = 0usize;
                 let mut entries = Vec::new();

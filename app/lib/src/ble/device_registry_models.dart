@@ -6,27 +6,35 @@ import '../rust/ble.dart' as frb_ble;
 class LanEndpoint {
   final String host;
   final int port;
+  final bool supportsUdp;
 
-  const LanEndpoint._(this.host, this.port);
+  const LanEndpoint._(this.host, this.port, {this.supportsUdp = false});
 
-  static LanEndpoint? tryParse(String rawHost, int port) {
+  static LanEndpoint? tryParse(
+    String rawHost,
+    int port, {
+    bool supportsUdp = false,
+  }) {
     final trimmed = rawHost.trim();
     if (trimmed.isEmpty || port < 1 || port > 65535) {
       return null;
     }
-    return LanEndpoint._(trimmed, port);
+    return LanEndpoint._(trimmed, port, supportsUdp: supportsUdp);
   }
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is LanEndpoint && host == other.host && port == other.port;
+      other is LanEndpoint &&
+          host == other.host &&
+          port == other.port &&
+          supportsUdp == other.supportsUdp;
 
   @override
-  int get hashCode => Object.hash(host, port);
+  int get hashCode => Object.hash(host, port, supportsUdp);
 
   @override
-  String toString() => '$host:$port';
+  String toString() => supportsUdp ? '$host:$port (udp)' : '$host:$port';
 }
 
 /// Durable storage status distinguished explicitly by [DeviceRegistry].

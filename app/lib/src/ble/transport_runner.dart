@@ -857,6 +857,7 @@ class TransportRunner {
             autoContrast: autoContrast,
             algorithm: algorithm,
             refreshMode: refreshMode,
+            useUdp: binding.lanEndpoint!.supportsUdp,
           ),
         );
       } else {

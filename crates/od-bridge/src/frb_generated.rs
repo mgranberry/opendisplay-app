@@ -1934,6 +1934,7 @@ impl SseDecode for crate::lan::LanDiscoveredTag {
         let mut var_hasMsd = <bool>::sse_decode(deserializer);
         let mut var_batteryMv = <Option<u16>>::sse_decode(deserializer);
         let mut var_temperatureC = <Option<i8>>::sse_decode(deserializer);
+        let mut var_supportsUdp = <bool>::sse_decode(deserializer);
         return crate::lan::LanDiscoveredTag {
             device_key: var_deviceKey,
             instance_name: var_instanceName,
@@ -1944,6 +1945,7 @@ impl SseDecode for crate::lan::LanDiscoveredTag {
             has_msd: var_hasMsd,
             battery_mv: var_batteryMv,
             temperature_c: var_temperatureC,
+            supports_udp: var_supportsUdp,
         };
     }
 }
@@ -1966,6 +1968,7 @@ impl SseDecode for crate::lan::LanUploadRequest {
         let mut var_autoContrast = <bool>::sse_decode(deserializer);
         let mut var_algorithm = <String>::sse_decode(deserializer);
         let mut var_refreshMode = <String>::sse_decode(deserializer);
+        let mut var_useUdp = <bool>::sse_decode(deserializer);
         return crate::lan::LanUploadRequest {
             job_id: var_jobId,
             host: var_host,
@@ -1982,6 +1985,7 @@ impl SseDecode for crate::lan::LanUploadRequest {
             auto_contrast: var_autoContrast,
             algorithm: var_algorithm,
             refresh_mode: var_refreshMode,
+            use_udp: var_useUdp,
         };
     }
 }
@@ -2296,7 +2300,7 @@ impl SseDecode for crate::api::ScriptedUploadRequest {
     }
 }
 
-impl SseDecode for crate::ble::TargetLeaseGrant {
+impl SseDecode for crate::lease::TargetLeaseGrant {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_acquired = <bool>::sse_decode(deserializer);
@@ -2307,7 +2311,7 @@ impl SseDecode for crate::ble::TargetLeaseGrant {
         let mut var_holderOwnerId = <Option<u64>>::sse_decode(deserializer);
         let mut var_holderRoute = <Option<String>>::sse_decode(deserializer);
         let mut var_holderRetiring = <bool>::sse_decode(deserializer);
-        return crate::ble::TargetLeaseGrant {
+        return crate::lease::TargetLeaseGrant {
             acquired: var_acquired,
             canonical_target_id: var_canonicalTargetId,
             owner_id: var_ownerId,
@@ -2832,6 +2836,7 @@ impl flutter_rust_bridge::IntoDart for crate::lan::LanDiscoveredTag {
             self.has_msd.into_into_dart().into_dart(),
             self.battery_mv.into_into_dart().into_dart(),
             self.temperature_c.into_into_dart().into_dart(),
+            self.supports_udp.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2863,6 +2868,7 @@ impl flutter_rust_bridge::IntoDart for crate::lan::LanUploadRequest {
             self.auto_contrast.into_into_dart().into_dart(),
             self.algorithm.into_into_dart().into_dart(),
             self.refresh_mode.into_into_dart().into_dart(),
+            self.use_udp.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2988,7 +2994,7 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::ScriptedUploadRequest>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::ble::TargetLeaseGrant {
+impl flutter_rust_bridge::IntoDart for crate::lease::TargetLeaseGrant {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.acquired.into_into_dart().into_dart(),
@@ -3003,11 +3009,14 @@ impl flutter_rust_bridge::IntoDart for crate::ble::TargetLeaseGrant {
         .into_dart()
     }
 }
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::ble::TargetLeaseGrant {}
-impl flutter_rust_bridge::IntoIntoDart<crate::ble::TargetLeaseGrant>
-    for crate::ble::TargetLeaseGrant
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::lease::TargetLeaseGrant
 {
-    fn into_into_dart(self) -> crate::ble::TargetLeaseGrant {
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::lease::TargetLeaseGrant>
+    for crate::lease::TargetLeaseGrant
+{
+    fn into_into_dart(self) -> crate::lease::TargetLeaseGrant {
         self
     }
 }
@@ -3386,6 +3395,7 @@ impl SseEncode for crate::lan::LanDiscoveredTag {
         <bool>::sse_encode(self.has_msd, serializer);
         <Option<u16>>::sse_encode(self.battery_mv, serializer);
         <Option<i8>>::sse_encode(self.temperature_c, serializer);
+        <bool>::sse_encode(self.supports_udp, serializer);
     }
 }
 
@@ -3407,6 +3417,7 @@ impl SseEncode for crate::lan::LanUploadRequest {
         <bool>::sse_encode(self.auto_contrast, serializer);
         <String>::sse_encode(self.algorithm, serializer);
         <String>::sse_encode(self.refresh_mode, serializer);
+        <bool>::sse_encode(self.use_udp, serializer);
     }
 }
 
@@ -3646,7 +3657,7 @@ impl SseEncode for crate::api::ScriptedUploadRequest {
     }
 }
 
-impl SseEncode for crate::ble::TargetLeaseGrant {
+impl SseEncode for crate::lease::TargetLeaseGrant {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <bool>::sse_encode(self.acquired, serializer);

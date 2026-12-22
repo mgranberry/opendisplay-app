@@ -6,6 +6,7 @@
 import 'ble.dart';
 import 'frb_generated.dart';
 import 'lan.dart';
+import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 

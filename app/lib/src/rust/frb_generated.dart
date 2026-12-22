@@ -13,6 +13,7 @@ import 'frb_generated.dart';
 import 'frb_generated.io.dart'
     if (dart.library.js_interop) 'frb_generated.web.dart';
 import 'lan.dart';
+import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
@@ -1972,8 +1973,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   LanDiscoveredTag dco_decode_lan_discovered_tag(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 9)
-      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return LanDiscoveredTag(
       deviceKey: dco_decode_String(arr[0]),
       instanceName: dco_decode_String(arr[1]),
@@ -1984,6 +1985,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       hasMsd: dco_decode_bool(arr[6]),
       batteryMv: dco_decode_opt_box_autoadd_u_16(arr[7]),
       temperatureC: dco_decode_opt_box_autoadd_i_8(arr[8]),
+      supportsUdp: dco_decode_bool(arr[9]),
     );
   }
 
@@ -1991,8 +1993,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   LanUploadRequest dco_decode_lan_upload_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 15)
-      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
+    if (arr.length != 16)
+      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
     return LanUploadRequest(
       jobId: dco_decode_u_64(arr[0]),
       host: dco_decode_String(arr[1]),
@@ -2009,6 +2011,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       autoContrast: dco_decode_bool(arr[12]),
       algorithm: dco_decode_String(arr[13]),
       refreshMode: dco_decode_String(arr[14]),
+      useUdp: dco_decode_bool(arr[15]),
     );
   }
 
@@ -2786,6 +2789,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_hasMsd = sse_decode_bool(deserializer);
     var var_batteryMv = sse_decode_opt_box_autoadd_u_16(deserializer);
     var var_temperatureC = sse_decode_opt_box_autoadd_i_8(deserializer);
+    var var_supportsUdp = sse_decode_bool(deserializer);
     return LanDiscoveredTag(
       deviceKey: var_deviceKey,
       instanceName: var_instanceName,
@@ -2796,6 +2800,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       hasMsd: var_hasMsd,
       batteryMv: var_batteryMv,
       temperatureC: var_temperatureC,
+      supportsUdp: var_supportsUdp,
     );
   }
 
@@ -2817,6 +2822,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_autoContrast = sse_decode_bool(deserializer);
     var var_algorithm = sse_decode_String(deserializer);
     var var_refreshMode = sse_decode_String(deserializer);
+    var var_useUdp = sse_decode_bool(deserializer);
     return LanUploadRequest(
       jobId: var_jobId,
       host: var_host,
@@ -2833,6 +2839,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       autoContrast: var_autoContrast,
       algorithm: var_algorithm,
       refreshMode: var_refreshMode,
+      useUdp: var_useUdp,
     );
   }
 
@@ -3767,6 +3774,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.hasMsd, serializer);
     sse_encode_opt_box_autoadd_u_16(self.batteryMv, serializer);
     sse_encode_opt_box_autoadd_i_8(self.temperatureC, serializer);
+    sse_encode_bool(self.supportsUdp, serializer);
   }
 
   @protected
@@ -3790,6 +3798,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.autoContrast, serializer);
     sse_encode_String(self.algorithm, serializer);
     sse_encode_String(self.refreshMode, serializer);
+    sse_encode_bool(self.useUdp, serializer);
   }
 
   @protected
