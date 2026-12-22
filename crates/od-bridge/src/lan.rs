@@ -659,23 +659,27 @@ pub fn lan_run_upload_session(
         || {
             for ev in display.drain_events() {
                 if let UpdateEventKind::Progress {
-                    completed, total, ..
+                    sent,
+                    completed,
+                    total,
+                    ..
                 } = ev.kind
                 {
                     let denom = total.unwrap_or(raw_bytes).max(1);
                     let ratio = (completed as f64 / denom as f64).clamp(0.0, 1.0);
+                    let sent_clamped = sent.max(completed).min(denom);
                     if completed >= denom && !refreshed_emitted {
                         refreshed_emitted = true;
                         progress.emit(
                             "refreshing",
                             UPLOAD_PROGRESS_END,
-                            completed,
+                            sent_clamped,
                             completed,
                             denom,
                         );
                     } else if !refreshed_emitted {
                         let frac = UPLOAD_PROGRESS_START + ratio * UPLOAD_PROGRESS_SPAN;
-                        progress.emit("uploading", frac, completed, completed, denom);
+                        progress.emit("uploading", frac, sent_clamped, completed, denom);
                     }
                 }
             }

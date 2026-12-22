@@ -88,6 +88,7 @@ pub enum UpdateEventKind {
     Submitted,
     Progress {
         units: UpdateProgressUnits,
+        sent: u64,
         completed: u64,
         total: Option<u64>,
     },

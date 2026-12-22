@@ -223,6 +223,7 @@ impl ConfigWriteDriver {
                     }
                 }
                 DriverProgress::AcceptedProgress {
+                    sent: usize_to_u64(self.bytes_acked()),
                     acknowledged: usize_to_u64(self.bytes_acked()),
                     total: Some(usize_to_u64(self.config.len())),
                     units: ProgressUnits::Bytes,

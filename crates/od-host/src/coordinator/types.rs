@@ -469,6 +469,7 @@ pub enum ProgressUnits {
 pub struct JobProgress {
     pub job_id: JobId,
     pub stage: JobStage,
+    pub sent: u64,
     pub acknowledged: u64,
     pub total: Option<u64>,
     pub units: ProgressUnits,

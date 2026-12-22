@@ -126,6 +126,7 @@ impl DirectCore {
                     core.renew_inactivity(direct, now_ms);
                     (
                         DriverProgress::AcceptedProgress {
+                            sent: 0,
                             acknowledged: 0,
                             total: Some(usize_to_u64(core.active_bytes().len())),
                             units: ProgressUnits::Bytes,
@@ -144,6 +145,7 @@ impl DirectCore {
                     core.renew_inactivity(direct, now_ms);
                     (
                         DriverProgress::AcceptedProgress {
+                            sent: usize_to_u64(core.offset),
                             acknowledged: usize_to_u64(core.offset),
                             total: Some(usize_to_u64(core.active_bytes().len())),
                             units: ProgressUnits::Bytes,
@@ -161,6 +163,7 @@ impl DirectCore {
                     let total = usize_to_u64(core.active_bytes().len());
                     (
                         DriverProgress::AcceptedProgress {
+                            sent: total,
                             acknowledged: total,
                             total: Some(total),
                             units: ProgressUnits::Bytes,

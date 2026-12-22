@@ -390,6 +390,7 @@ impl<S: Storage> Coordinator<S> {
         self.progress.publish(JobProgress {
             job_id,
             stage,
+            sent: 0,
             acknowledged: 0,
             total: None,
             units: ProgressUnits::Bytes,
@@ -2103,6 +2104,7 @@ impl<S: Storage> Coordinator<S> {
                 }
             }
             DriverProgress::AcceptedProgress {
+                sent,
                 acknowledged,
                 total,
                 units,
@@ -2133,6 +2135,7 @@ impl<S: Storage> Coordinator<S> {
                     self.progress.publish(JobProgress {
                         job_id,
                         stage,
+                        sent,
                         acknowledged,
                         total,
                         units,

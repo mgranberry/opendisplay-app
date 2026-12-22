@@ -958,7 +958,7 @@ class TransportRunner {
       }
       _lastError = report.error;
       debugPrint(
-        'BLE upload ${report.outcome} ($deviceKey): '
+        '${routeKind.toUpperCase()} upload ${report.outcome} ($deviceKey): '
         'writes=${report.writes} retx=${report.retransmissions} '
         'transfer=${report.transferUs ~/ BigInt.from(1000)}ms '
         'refresh=${report.refreshUs ~/ BigInt.from(1000)}ms '

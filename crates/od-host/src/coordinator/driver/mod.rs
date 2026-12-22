@@ -177,6 +177,7 @@ pub(crate) enum DriverProgress {
     /// `OD_ERR_DRIVE_UNSUPPORTED`; coordinator should re-run the step over Direct `0x0085`.
     FallbackToDirect,
     AcceptedProgress {
+        sent: u64,
         acknowledged: u64,
         total: Option<u64>,
         units: ProgressUnits,

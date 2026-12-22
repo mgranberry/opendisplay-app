@@ -322,6 +322,7 @@ impl PipeUploadDriver {
                 self.payload_cap = neg.effective_payload_cap.max(1);
                 self.deadlines.renew_inactivity(now_ms);
                 DriverProgress::AcceptedProgress {
+                    sent: usize_to_u64(self.offset),
                     acknowledged: 0,
                     total: Some(usize_to_u64(self.compressed.len())),
                     units: ProgressUnits::Bytes,
@@ -347,6 +348,7 @@ impl PipeUploadDriver {
                 if made_progress {
                     self.deadlines.renew_inactivity(now_ms);
                     DriverProgress::AcceptedProgress {
+                        sent: usize_to_u64(self.offset),
                         acknowledged: self.acknowledged_bytes(),
                         total: Some(usize_to_u64(self.compressed.len())),
                         units: ProgressUnits::Bytes,
@@ -367,6 +369,7 @@ impl PipeUploadDriver {
                 self.ack_retry_deadline_ms = None;
                 self.deadlines.enter_refresh(now_ms);
                 DriverProgress::AcceptedProgress {
+                    sent: usize_to_u64(self.compressed.len()),
                     acknowledged: usize_to_u64(self.compressed.len()),
                     total: Some(usize_to_u64(self.compressed.len())),
                     units: ProgressUnits::Bytes,

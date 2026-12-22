@@ -143,6 +143,7 @@ impl ConfigReadCore {
                             session_deadline(now_ms, self.timeout_ms),
                         );
                         DriverProgress::AcceptedProgress {
+                            sent: self.chunks_received,
                             acknowledged: self.chunks_received,
                             total: None,
                             units: ProgressUnits::Chunks,

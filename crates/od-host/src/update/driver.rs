@@ -1184,6 +1184,7 @@ where
                     let start_ms = meta.start_ms;
                     if let Some(JobProgress {
                         units,
+                        sent,
                         acknowledged,
                         total,
                         ..
@@ -1195,6 +1196,7 @@ where
                             fixture_id,
                             kind: UpdateEventKind::Progress {
                                 units: units.into(),
+                                sent,
                                 completed: acknowledged,
                                 total,
                             },
