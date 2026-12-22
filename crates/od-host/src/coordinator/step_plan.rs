@@ -70,9 +70,11 @@ use super::driver::{
     ConfigReadDriver, DriverDeadlineKind, DriverStep, ImageUploadDriver, UploadDeadlines,
     UploadPreparedPayload,
 };
+use super::routing::{route_permitted, AdmissionRequirements};
 use super::state::RunningStepKind;
 use super::types::{
-    CoordinatorConfig, FailureReason, RouteId, StepResult, UploadImageSpec, UploadRefreshMode,
+    CallerPermissions, CoordinatorConfig, DeviceId, FailureReason, RouteCapabilities, RouteId,
+    RouteKind, RouteSnapshot, StepResult, UploadImageSpec, UploadRefreshMode,
 };
 
 /// Proof token witnessing that [`PartialState`] holds a verified displayed baseline ETag.
@@ -666,6 +668,102 @@ pub fn plan_fallback_upload(
     Ok(plan)
 }
 
+/// Route staging decision produced by [`plan_reconnect_step`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconnectRouteDecision {
+    /// Reconnect on the current chosen route without staging a new endpoint.
+    KeepCurrent,
+    /// Switch to an already-known route owned by this device.
+    UseExisting(RouteId),
+    /// Stage a brand-new, unverified candidate route (`verified == false`) pending
+    /// post-reboot `READ_IDENT` and independent hardware-key confirmation.
+    StageNew(RouteSnapshot),
+}
+
+/// Resolved plan for a `PlannedReconnect` step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedReconnectPlan {
+    pub route_decision: ReconnectRouteDecision,
+    pub reboot_deadline_ms: u64,
+    pub verify_identity: bool,
+}
+
+/// Pure prerequisite rejection for [`plan_reconnect_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconnectPlanError {
+    /// Requested `new_route` is already owned by a different device.
+    OwnedByAnotherDevice,
+    /// Caller permissions do not allow connecting over the requested route.
+    PermissionDenied,
+}
+
+impl ReconnectPlanError {
+    pub(crate) fn into_failure_reason(self) -> FailureReason {
+        match self {
+            Self::OwnedByAnotherDevice => FailureReason::Protocol(
+                "planned reconnect new_route belongs to another device".into(),
+            ),
+            Self::PermissionDenied => FailureReason::PermissionDenied(
+                "planned reconnect route is not permitted for caller".into(),
+            ),
+        }
+    }
+}
+
+/// Plans a `PlannedReconnect` step: validates route ownership and caller transport
+/// permissions, ensures any newly staged route starts unverified (`verified == false`),
+/// and computes the absolute `reboot_deadline_ms`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_reconnect_step(
+    device_id: DeviceId,
+    new_route: Option<RouteKind>,
+    route_owner: Option<DeviceId>,
+    existing_route: Option<RouteSnapshot>,
+    permissions: CallerPermissions,
+    requires_encryption: bool,
+    verify_identity: bool,
+    now_ms: u64,
+    reboot_timeout_ms: u64,
+) -> Result<PlannedReconnectPlan, ReconnectPlanError> {
+    let route_decision = match new_route {
+        None => ReconnectRouteDecision::KeepCurrent,
+        Some(kind) => {
+            if let Some(owner) = route_owner {
+                if owner != device_id {
+                    return Err(ReconnectPlanError::OwnedByAnotherDevice);
+                }
+            }
+            let preview = existing_route.clone().unwrap_or_else(|| RouteSnapshot {
+                route_id: RouteId(0),
+                kind,
+                capabilities: RouteCapabilities::default(),
+                // Never pre-verify a newly staged route before post-reboot
+                // READ_IDENT + independent hardware-key confirmation.
+                verified: false,
+            });
+            // During reconnect we connect to run READ_IDENT first; check transport
+            // permissions (BLE/LAN/encryption) without requiring pre-verification.
+            let connect_req = AdmissionRequirements {
+                is_mutating: false,
+                is_partial_mutation: false,
+                requires_encryption,
+            };
+            if !route_permitted(&preview, permissions, connect_req) {
+                return Err(ReconnectPlanError::PermissionDenied);
+            }
+            match existing_route {
+                Some(existing) => ReconnectRouteDecision::UseExisting(existing.route_id),
+                None => ReconnectRouteDecision::StageNew(preview),
+            }
+        }
+    };
+    Ok(PlannedReconnectPlan {
+        route_decision,
+        reboot_deadline_ms: now_ms.saturating_add(reboot_timeout_ms),
+        verify_identity,
+    })
+}
+
 /// Shared preparation path for `CMD_CONFIG_READ` (normal, reconcile, and verification).
 pub(super) fn prepare_config_read(
     plan: &ConfigReadPlan,
@@ -1178,6 +1276,103 @@ mod kani_proofs {
                 assert!(plan.deadline_kind == DriverDeadlineKind::Recovery);
                 assert!(plan.abort_uncertain);
             }
+        }
+    }
+
+    /// Proves that `plan_reconnect_step` enforces device ownership, caller permissions,
+    /// `verified == false` on newly staged routes, and exact `reboot_deadline_ms`.
+    #[kani::proof]
+    fn proof_reconnect_plan_enforces_owner_permission_and_deadline() {
+        let dev = DeviceId(1);
+        let has_new_route: bool = kani::any();
+        let owned_by_other: bool = kani::any();
+        let has_existing: bool = kani::any();
+        let allow_lan: bool = kani::any();
+        let verify_identity: bool = kani::any();
+        let now_ms: u64 = kani::any();
+        let reboot_timeout_ms: u64 = kani::any();
+
+        let new_route = if has_new_route {
+            Some(RouteKind::Lan {
+                host: String::new(),
+                port: 2446,
+            })
+        } else {
+            None
+        };
+        let route_owner = if has_new_route && owned_by_other {
+            Some(DeviceId(2))
+        } else if has_new_route {
+            Some(dev)
+        } else {
+            None
+        };
+        let existing_route = if has_new_route && has_existing && !owned_by_other {
+            Some(RouteSnapshot {
+                route_id: RouteId(9),
+                kind: RouteKind::Lan {
+                    host: String::new(),
+                    port: 2446,
+                },
+                capabilities: RouteCapabilities::default(),
+                verified: true,
+            })
+        } else {
+            None
+        };
+        let perms = CallerPermissions {
+            allow_ble: true,
+            allow_lan,
+            allow_mutate: true,
+            require_auth: false,
+        };
+
+        let res = plan_reconnect_step(
+            dev,
+            new_route,
+            route_owner,
+            existing_route,
+            perms,
+            false,
+            verify_identity,
+            now_ms,
+            reboot_timeout_ms,
+        );
+
+        if !has_new_route {
+            kani::cover!(true, "reconnect_keep_current");
+            let Ok(plan) = res else {
+                panic!("keep-current reconnect must succeed");
+            };
+            assert!(plan.route_decision == ReconnectRouteDecision::KeepCurrent);
+            assert!(plan.reboot_deadline_ms == now_ms.saturating_add(reboot_timeout_ms));
+            assert!(plan.verify_identity == verify_identity);
+            return;
+        }
+        if owned_by_other {
+            kani::cover!(true, "reconnect_owner_conflict");
+            assert!(res == Err(ReconnectPlanError::OwnedByAnotherDevice));
+            return;
+        }
+        if !allow_lan {
+            kani::cover!(true, "reconnect_permission_denied");
+            assert!(res == Err(ReconnectPlanError::PermissionDenied));
+            return;
+        }
+        let Ok(plan) = res else {
+            panic!("permitted reconnect must succeed");
+        };
+        assert!(plan.reboot_deadline_ms == now_ms.saturating_add(reboot_timeout_ms));
+        assert!(plan.verify_identity == verify_identity);
+        if has_existing {
+            kani::cover!(true, "reconnect_use_existing");
+            assert!(plan.route_decision == ReconnectRouteDecision::UseExisting(RouteId(9)));
+        } else {
+            kani::cover!(true, "reconnect_stage_new_unverified");
+            let ReconnectRouteDecision::StageNew(staged) = plan.route_decision else {
+                panic!("new route must produce StageNew");
+            };
+            assert!(!staged.verified);
         }
     }
 }

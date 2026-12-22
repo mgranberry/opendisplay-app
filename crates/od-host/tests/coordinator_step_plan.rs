@@ -930,6 +930,343 @@ fn od168_stale_partial_baseline_rejects_and_post_end_disconnect_never_falls_back
     ));
 }
 
+/// 6. Explicit fast refresh: even when `supports_pipe == true`, an uncompressed `Fast`
+///    upload must NOT silently downgrade onto auto-END Pipe; it routes via Direct, emits
+///    explicit `Fast` refresh byte (`0x01`) in `CMD_DIRECT_WRITE_END`, arms `refresh_timeout_ms`,
+///    and completes cleanly on `0x0073`.
+#[test]
+fn od168_explicit_fast_refresh_preserves_wire_mode_and_refresh_deadline() {
+    let cfg = CoordinatorConfig {
+        upload_inactivity_timeout_ms: 800,
+        refresh_timeout_ms: 3_500,
+        write_timeout_ms: 2_000,
+        ..Default::default()
+    };
+    let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let (dev, route) = make_ble_device(
+        &mut coord,
+        [0xF1, 0x01, 0x02, 0x03, 0x04, 0x06],
+        TransferCapabilities {
+            supports_compression: false,
+            supports_pipe: true,
+            supports_partial: false,
+            is_1bpp: true,
+        },
+        DriveModeCapabilities::from_parts(true, false, false, false, false, false, 0, 8, 8, false),
+    );
+    let caller = CallerId::new("od168-fast");
+
+    let j_fast = coord
+        .submit_job(
+            100,
+            caller.clone(),
+            full_perms(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::UploadImage(UploadImageSpec {
+                frame_bytes: vec![0x3C; 8],
+                width: 8,
+                height: 8,
+                want_partial: false,
+                partial_rect: None,
+                new_etag: None,
+                refresh_mode: UploadRefreshMode::Fast,
+                prefer_compression: false,
+                require_auth: false,
+                security: DirectSecurity::Plaintext,
+                drive_mode: None,
+            }),
+        )
+        .expect("submit explicit Fast upload");
+    let gen0 = find_connect_gen(&step_effects(coord.step_turn(100, None, &mut auth).effects));
+    let handle = ConnectionHandle(11);
+
+    let t_conn = coord.step_turn(
+        100,
+        Some(CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: route,
+            handle,
+            generation: gen0,
+        }),
+        &mut auth,
+    );
+    let start_txs = collect_transmits(&step_effects(t_conn.effects));
+    assert_eq!(start_txs.len(), 1);
+    assert_eq!(
+        start_txs[0].1[1],
+        wire::CMD_DIRECT_WRITE_START as u8,
+        "uncompressed explicit Fast refresh must route via Direct, not auto-END Pipe"
+    );
+    assert_eq!(coord.next_deadline(), Some(100 + 800));
+
+    let _ = coord.step_turn(
+        110,
+        Some(CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle,
+            generation: gen0,
+            write_id: start_txs[0].0,
+        }),
+        &mut auth,
+    );
+    let t_data = coord.step_turn(
+        120,
+        Some(CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen0,
+            frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+        }),
+        &mut auth,
+    );
+    let data_txs = collect_transmits(&step_effects(t_data.effects));
+    assert_eq!(data_txs.len(), 1);
+    assert_eq!(data_txs[0].1[1], wire::CMD_DIRECT_WRITE_DATA as u8);
+
+    let _ = coord.step_turn(
+        130,
+        Some(CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle,
+            generation: gen0,
+            write_id: data_txs[0].0,
+        }),
+        &mut auth,
+    );
+    let t_end = coord.step_turn(
+        140,
+        Some(CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen0,
+            frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
+        }),
+        &mut auth,
+    );
+    let end_txs = collect_transmits(&step_effects(t_end.effects));
+    assert_eq!(end_txs.len(), 1);
+    assert_eq!(
+        end_txs[0].1,
+        vec![0x00, wire::CMD_DIRECT_WRITE_END as u8, 0x01],
+        "Direct END must carry explicit Fast refresh mode byte 0x01"
+    );
+    let _ = coord.step_turn(
+        150,
+        Some(CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle,
+            generation: gen0,
+            write_id: end_txs[0].0,
+        }),
+        &mut auth,
+    );
+    let _ = coord.step_turn(
+        160,
+        Some(CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen0,
+            frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
+        }),
+        &mut auth,
+    );
+    assert_eq!(
+        coord.next_deadline(),
+        Some(160 + 3_500),
+        "entering Refreshing after END ACK must arm refresh_timeout_ms"
+    );
+    let _ = coord.step_turn(
+        200,
+        Some(CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen0,
+            frame: vec![wire::RESP_ACK as u8, 0x73], // 0x0073 RefreshSuccess
+        }),
+        &mut auth,
+    );
+    assert!(matches!(
+        coord.lookup_result(200, &caller, j_fast),
+        ResultLookup::Completed(TerminalOutcome::Completed(ref res))
+            if matches!(
+                res.steps.as_slice(),
+                [StepResult::ImageUploaded { route: TransferRoute::DirectUncompressed, .. }]
+            )
+    ));
+}
+
+/// 7. `PlannedReconnect` trace: routes through `step_plan::plan_reconnect_step`, emits
+///    `Disconnect` on the pre-reboot link with `reboot_timeout_ms` deadline, keeps a newly
+///    staged candidate route unverified (`verified == false`), connects and runs plaintext
+///    `CMD_READ_IDENT` with `recovery_timeout_ms`, and emits `StepResult::Reconnected` once
+///    target & panel match.
+#[test]
+fn od168_planned_reconnect_preserves_reboot_deadline_and_verifies_ident() {
+    let cfg = CoordinatorConfig {
+        reboot_timeout_ms: 4_000,
+        recovery_timeout_ms: 900,
+        ..Default::default()
+    };
+    let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let (dev, ble_route) = make_ble_device(
+        &mut coord,
+        [0xF2, 0x01, 0x02, 0x03, 0x04, 0x07],
+        TransferCapabilities {
+            supports_compression: false,
+            supports_pipe: false,
+            supports_partial: false,
+            is_1bpp: true,
+        },
+        mono_drive_caps(false),
+    );
+    let caller = CallerId::new("od168-reconnect");
+    let staged_lan = RouteKind::Lan {
+        host: "192.168.88.77".into(),
+        port: 2446,
+    };
+
+    let j = coord
+        .submit_job(
+            100,
+            caller.clone(),
+            full_perms(),
+            dev,
+            RouteSelection::Automatic,
+            JobSpec::Compound {
+                steps: vec![CompoundStep::PlannedReconnect {
+                    new_route: Some(staged_lan.clone()),
+                    verify_identity: true,
+                }],
+            },
+        )
+        .expect("submit PlannedReconnect");
+    let gen0 = find_connect_gen(&step_effects(coord.step_turn(100, None, &mut auth).effects));
+    let h0 = ConnectionHandle(12);
+
+    // Connecting on pre-reboot BLE link triggers PlannedReconnect -> Disconnect + reboot_deadline.
+    let t_disc = coord.step_turn(
+        150,
+        Some(CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: ble_route,
+            handle: h0,
+            generation: gen0,
+        }),
+        &mut auth,
+    );
+    assert!(
+        step_effects(t_disc.effects).iter().any(|e| matches!(
+            e,
+            CoordinatorEffect::Disconnect {
+                device_id,
+                handle,
+                generation
+            } if *device_id == dev && *handle == h0 && *generation == gen0
+        )),
+        "PlannedReconnect must disconnect pre-reboot link"
+    );
+    assert_eq!(
+        coord.next_deadline(),
+        Some(150 + 4_000),
+        "PlannedReconnect must arm reboot_timeout_ms deadline"
+    );
+
+    // Newly staged route must be present in snapshot with verified == false.
+    let staged_route = coord
+        .snapshot()
+        .devices
+        .into_iter()
+        .find(|d| d.device_id == dev)
+        .expect("device")
+        .routes
+        .into_iter()
+        .find(|r| r.kind == staged_lan)
+        .expect("staged LAN route");
+    assert!(
+        !staged_route.verified,
+        "newly staged reconnect route must start unverified"
+    );
+
+    // Pre-reboot link disconnects -> coordinator connects to staged LAN route.
+    let t_reconn = coord.step_turn(
+        200,
+        Some(CoordinatorEvent::Disconnected {
+            device_id: dev,
+            handle: h0,
+            generation: gen0,
+        }),
+        &mut auth,
+    );
+    let gen1 = find_connect_gen(&step_effects(t_reconn.effects));
+    let h1 = ConnectionHandle(13);
+
+    // Connected on staged LAN route -> sends plaintext CMD_READ_IDENT with recovery_timeout_ms.
+    let t_ident = coord.step_turn(
+        250,
+        Some(CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: staged_route.route_id,
+            handle: h1,
+            generation: gen1,
+        }),
+        &mut auth,
+    );
+    let ident_txs = collect_transmits(&step_effects(t_ident.effects));
+    assert_eq!(ident_txs.len(), 1);
+    assert_eq!(ident_txs[0].1, vec![0x00, wire::CMD_READ_IDENT as u8]);
+    assert_eq!(
+        coord.next_deadline(),
+        Some(250 + 900),
+        "post-reconnect READ_IDENT must arm recovery_timeout_ms"
+    );
+
+    let _ = coord.step_turn(
+        260,
+        Some(CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: h1,
+            generation: gen1,
+            write_id: ident_txs[0].0,
+        }),
+        &mut auth,
+    );
+    // Reply matching panel=(8, 8) (0x0008 LE, 0x0008 LE), target=5 (Nrf52840).
+    let _ = coord.step_turn(
+        270,
+        Some(CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: h1,
+            generation: gen1,
+            frame: vec![
+                wire::RESP_ACK as u8,
+                wire::CMD_READ_IDENT as u8,
+                9,
+                5,
+                1,
+                0x27,
+                0x00,
+                8,
+                0,
+                8,
+                0,
+                0,
+            ],
+        }),
+        &mut auth,
+    );
+    assert!(matches!(
+        coord.lookup_result(270, &caller, j),
+        ResultLookup::Completed(TerminalOutcome::Completed(ref res))
+            if matches!(
+                res.steps.as_slice(),
+                [StepResult::Reconnected { route_id }] if *route_id == staged_route.route_id
+            )
+    ));
+}
+
 /// 5. Smoke-check CoordTraceHarness integration for trace ordering.
 #[test]
 fn od168_trace_harness_records_ordered_connect_and_transmit() {

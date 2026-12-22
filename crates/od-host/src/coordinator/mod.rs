@@ -49,7 +49,7 @@ use identity::IdentityRegistry;
 use od_proto::direct::TransferCapabilities;
 use od_proto::drive_modes::InvalidationReason;
 use ports::{AuthOutcome, Authenticator, RecoveryObligation, RecoveryRecord, Storage};
-use routing::{route_permitted, select_eligible_route, validate_admission, AdmissionRequirements};
+use routing::{select_eligible_route, validate_admission, AdmissionRequirements};
 use state::{
     ActiveJob, ActivePhase, AuthSlot, CleanupOutcome, DeviceState, IdentityConflict, InFlightWrite,
     LinkState, QueuedJob, RunningStepKind,
@@ -1774,47 +1774,35 @@ impl<S: Storage> Coordinator<S> {
                     new_route,
                     verify_identity,
                 } => {
-                    let verify = *verify_identity;
+                    let route_owner = new_route
+                        .as_ref()
+                        .and_then(|kind| self.registry.lookup_by_route(kind));
+                    let existing_route = new_route
+                        .as_ref()
+                        .and_then(|kind| dev.routes.iter().find(|r| &r.kind == kind).cloned());
+                    let plan = match step_plan::plan_reconnect_step(
+                        device_id,
+                        new_route.clone(),
+                        route_owner,
+                        existing_route,
+                        active.permissions,
+                        remaining_req.requires_encryption,
+                        *verify_identity,
+                        now_ms,
+                        self.config.reboot_timeout_ms,
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            break 'step Action::Fail(err.into_failure_reason(), uncertain_so_far);
+                        }
+                    };
                     let mut staged_route_id = None;
-                    if let Some(kind) = new_route.clone() {
-                        if let Some(owner) = self.registry.lookup_by_route(&kind) {
-                            if owner != device_id {
-                                break 'step Action::Fail(
-                                    FailureReason::Protocol(
-                                        "planned reconnect new_route belongs to another device"
-                                            .into(),
-                                    ),
-                                    uncertain_so_far,
-                                );
-                            }
+                    match plan.route_decision {
+                        step_plan::ReconnectRouteDecision::KeepCurrent => {}
+                        step_plan::ReconnectRouteDecision::UseExisting(route_id) => {
+                            active.chosen_route = Some(route_id);
                         }
-                        let existing_route = dev.routes.iter().find(|r| r.kind == kind).cloned();
-                        let preview = existing_route.clone().unwrap_or_else(|| RouteSnapshot {
-                            route_id: RouteId(0),
-                            kind: kind.clone(),
-                            capabilities: types::RouteCapabilities::default(),
-                            // Never pre-verify a newly staged route before post-reboot
-                            // READ_IDENT + independent hardware-key confirmation.
-                            verified: false,
-                        });
-                        // During reconnect we connect to run READ_IDENT first; check transport
-                        // permissions (BLE/LAN/encryption) without requiring pre-verification.
-                        let connect_req = AdmissionRequirements {
-                            is_mutating: false,
-                            is_partial_mutation: false,
-                            requires_encryption: remaining_req.requires_encryption,
-                        };
-                        if !route_permitted(&preview, active.permissions, connect_req) {
-                            break 'step Action::Fail(
-                                FailureReason::PermissionDenied(
-                                    "planned reconnect route is not permitted for caller".into(),
-                                ),
-                                uncertain_so_far,
-                            );
-                        }
-                        let route_id = if let Some(existing) = existing_route {
-                            existing.route_id
-                        } else {
+                        step_plan::ReconnectRouteDecision::StageNew(preview) => {
                             let Some(new_id) = self.registry.alloc_route_id() else {
                                 break 'step Action::Fail(
                                     FailureReason::Protocol("route id counter exhausted".into()),
@@ -1829,16 +1817,13 @@ impl<S: Storage> Coordinator<S> {
                             dev.routes.push(entry);
                             route_added = true;
                             staged_route_id = Some(new_id);
-                            new_id
-                        };
-                        active.chosen_route = Some(route_id);
-                        if staged_route_id.is_some() {
-                            active.staged_route_id = staged_route_id;
+                            active.chosen_route = Some(new_id);
+                            active.staged_route_id = Some(new_id);
                         }
                     }
                     active.phase = ActivePhase::ReconnectDisconnecting {
-                        reboot_deadline: now_ms.saturating_add(self.config.reboot_timeout_ms),
-                        verify_identity: verify,
+                        reboot_deadline: plan.reboot_deadline_ms,
+                        verify_identity: plan.verify_identity,
                         staged_route_id,
                     };
                     Action::DisconnectForReconnect(handle, generation)
@@ -2286,12 +2271,51 @@ impl<S: Storage> Coordinator<S> {
         config_transfer_caps: Option<TransferCapabilities>,
         effects: &mut Vec<CoordinatorEffect>,
     ) -> bool {
+        match self.apply_completed_step_state(
+            device_id,
+            &step_res,
+            config_panel,
+            config_transfer_caps,
+        ) {
+            Ok(true) => {
+                self.advance_completed_step(device_id, now_ms, step_res);
+                true
+            }
+            Ok(false) => false,
+            Err(reason) => {
+                let _ = self.retire_link_and_finish(
+                    device_id,
+                    now_ms,
+                    TerminalOutcome::Failed {
+                        reason,
+                        outcome_uncertain: true,
+                        chosen_route: None,
+                        attempted_routes: Vec::new(),
+                    },
+                    effects,
+                );
+                false
+            }
+        }
+    }
+
+    /// Applies device-level state updates (capabilities, identity verification, alias
+    /// persistence, partial ETag commits, recovery obligations) for a completed driver step.
+    /// Returns `Ok(true)` when the step may advance, `Ok(false)` if the device disappeared,
+    /// or `Err(FailureReason)` when post-reconnect identity verification failed.
+    fn apply_completed_step_state(
+        &mut self,
+        device_id: DeviceId,
+        step_res: &StepResult,
+        config_panel: Option<(u16, u16)>,
+        config_transfer_caps: Option<TransferCapabilities>,
+    ) -> Result<bool, FailureReason> {
         let storage_key = self.storage_key_for(device_id);
         let mut reconnect_mismatch = false;
         let mut verified_alias_to_save: Option<(RouteId, RouteKind)> = None;
         {
             let Some(dev) = self.devices.get_mut(&device_id) else {
-                return false;
+                return Ok(false);
             };
             let step_kind = dev.active.as_ref().and_then(|a| match &a.phase {
                 ActivePhase::RunningDriver { kind, .. } => Some(kind.clone()),
@@ -2304,7 +2328,7 @@ impl<S: Storage> Coordinator<S> {
                 _ => None,
             };
             let is_reconcile_step = matches!(step_kind, Some(RunningStepKind::Reconcile));
-            match &step_res {
+            match step_res {
                 StepResult::ConfigRead {
                     raw_config,
                     capabilities,
@@ -2435,20 +2459,14 @@ impl<S: Storage> Coordinator<S> {
             self.storage.save_verified_alias(&storage_key, rid, kind);
         }
         if reconnect_mismatch {
-            let _ = self.retire_link_and_finish(
-                device_id,
-                now_ms,
-                TerminalOutcome::Failed {
-                    reason: FailureReason::IdentityMismatch,
-                    outcome_uncertain: true,
-                    chosen_route: None,
-                    attempted_routes: Vec::new(),
-                },
-                effects,
-            );
-            return false;
+            return Err(FailureReason::IdentityMismatch);
         }
+        Ok(true)
+    }
 
+    /// Publishes the classified step result and advances the active compound pipeline
+    /// back to [`ActivePhase::Ready`] for the next step.
+    fn advance_completed_step(&mut self, device_id: DeviceId, now_ms: u64, step_res: StepResult) {
         if let Some(dev) = self.devices.get_mut(&device_id) {
             if let Some(active) = dev.active.as_mut() {
                 let prev_phase = core::mem::replace(
@@ -2479,7 +2497,6 @@ impl<S: Storage> Coordinator<S> {
             }
         }
         self.bump_revision();
-        true
     }
 
     /// Retires the active link (if connected) before publishing `outcome`, or finishes
