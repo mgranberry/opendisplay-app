@@ -2,7 +2,10 @@ import 'dart:async';
 
 import '../rust/ble.dart' as frb_ble;
 import 'device_registry_models.dart';
+import 'discovery_observation_table.dart';
 import 'remembered_device_store.dart';
+
+export 'discovery_observation_table.dart';
 
 /// Single source of truth for remembered tag membership, user preferences,
 /// verified aliases, cached display profiles, and bounded transient discovery
@@ -32,7 +35,13 @@ class DeviceRegistry {
        _clock = clock ?? DateTime.now,
        _status = store.isSessionOnly
            ? DeviceStoreStatus.sessionOnly
-           : DeviceStoreStatus.absent;
+           : DeviceStoreStatus.absent {
+    _observationTable = DiscoveryObservationTable(
+      clock: _clock,
+      observationTtl: observationTtl,
+      maxTransientObservations: maxTransientObservations,
+    );
+  }
 
   static const int _maxCasRetries = 8;
 
@@ -57,12 +66,10 @@ class DeviceRegistry {
   Future<void> _mutationChain = Future<void>.value();
   int _localMutationEpoch = 0;
 
-  // Ephemeral observations separated from remembered membership.
-  final Map<String, DiscoveryObservation> _observations = {};
-  BigInt? _activeBleScanGen;
-  final Set<String> _heardInCurrentBleScan = {};
-  int _activeLanDiscoveryGen = 0;
-  final Set<String> _heardInLanDiscovery = {};
+  // Ephemeral observations owned by the isolated observation table.
+  late final DiscoveryObservationTable _observationTable;
+
+  DiscoveryObservationReadView get observations => _observationTable;
 
   DeviceRegistrySnapshot get snapshot => _snapshot;
   int get revision => _snapshot.revision;
@@ -213,16 +220,12 @@ class DeviceRegistry {
   // ---------------------------------------------------------------------------
 
   void beginBleScan(BigInt scanGeneration) {
-    _activeBleScanGen = scanGeneration;
-    _heardInCurrentBleScan.clear();
-    pruneExpiredObservations();
+    _observationTable.beginBleScan(scanGeneration);
     onChanged?.call();
   }
 
   void endBleScan([BigInt? scanGeneration]) {
-    if (scanGeneration == null || _activeBleScanGen == scanGeneration) {
-      _activeBleScanGen = null;
-    }
+    _observationTable.endBleScan(scanGeneration);
   }
 
   /// Records a BLE advertisement observation if [scanGeneration] matches the
@@ -237,41 +240,25 @@ class DeviceRegistry {
     int? temperatureC,
     String? hardwareId,
   }) {
-    if (_activeBleScanGen == null || _activeBleScanGen != scanGeneration) {
-      return false;
-    }
-    final now = _clock();
-    pruneExpiredObservations(now: now);
-    final prev = _observations[deviceKey];
-    _observations[deviceKey] = DiscoveryObservation(
-      deviceKey: deviceKey,
-      source: RegistryRouteKind.ble,
-      observedAt: now,
-      expiresAt: now.add(observationTtl),
+    final recorded = _observationTable.recordBleObservation(
       scanGeneration: scanGeneration,
-      localName: (localName != null && localName.isNotEmpty)
-          ? localName
-          : prev?.localName,
-      rssi: rssi ?? prev?.rssi,
-      hasMsd: hasMsd || (prev?.hasMsd ?? false),
-      batteryMv: batteryMv ?? prev?.batteryMv,
-      temperatureC: temperatureC ?? prev?.temperatureC,
-      lanEndpoint: prev?.lanEndpoint,
-      hardwareId: hardwareId ?? prev?.hardwareId,
+      deviceKey: deviceKey,
+      isRemembered: isRemembered,
+      localName: localName,
+      rssi: rssi,
+      hasMsd: hasMsd,
+      batteryMv: batteryMv,
+      temperatureC: temperatureC,
+      hardwareId: hardwareId,
     );
-    _heardInCurrentBleScan.add(deviceKey);
-    _enforceObservationCapacity();
-    onChanged?.call();
-    return true;
+    if (recorded) {
+      onChanged?.call();
+    }
+    return recorded;
   }
 
   /// Starts a new LAN discovery pass and returns its generation token.
-  int beginLanDiscovery() {
-    _activeLanDiscoveryGen += 1;
-    _heardInLanDiscovery.clear();
-    pruneExpiredObservations();
-    return _activeLanDiscoveryGen;
-  }
+  int beginLanDiscovery() => _observationTable.beginLanDiscovery();
 
   /// Records a LAN mDNS discovery observation if [lanGeneration] is current.
   /// Returns `false` if dropped as stale. Never writes to storage.
@@ -282,74 +269,26 @@ class DeviceRegistry {
     String? localName,
     String? hardwareId,
   }) {
-    if (lanGeneration != _activeLanDiscoveryGen) {
-      return false;
-    }
-    final now = _clock();
-    pruneExpiredObservations(now: now);
-    final prev = _observations[deviceKey];
-    _observations[deviceKey] = DiscoveryObservation(
+    final recorded = _observationTable.recordLanObservation(
+      lanGeneration: lanGeneration,
       deviceKey: deviceKey,
-      source: RegistryRouteKind.lan,
-      observedAt: now,
-      expiresAt: now.add(observationTtl),
-      localName: (localName != null && localName.isNotEmpty)
-          ? localName
-          : (prev?.localName ?? '${endpoint.host}:${endpoint.port}'),
-      lanEndpoint: endpoint,
-      hardwareId: hardwareId ?? prev?.hardwareId,
+      endpoint: endpoint,
+      isRemembered: isRemembered,
+      localName: localName,
+      hardwareId: hardwareId,
     );
-    _heardInLanDiscovery.add(deviceKey);
-    _enforceObservationCapacity();
-    onChanged?.call();
-    return true;
+    if (recorded) {
+      onChanged?.call();
+    }
+    return recorded;
   }
 
   /// Removes expired observations according to [_clock].
-  int pruneExpiredObservations({DateTime? now}) {
-    final ts = now ?? _clock();
-    final expired = <String>[];
-    _observations.forEach((key, obs) {
-      if (obs.isExpiredAt(ts)) {
-        expired.add(key);
-      }
-    });
-    for (final key in expired) {
-      _observations.remove(key);
-      _heardInCurrentBleScan.remove(key);
-      _heardInLanDiscovery.remove(key);
-    }
-    return expired.length;
-  }
+  int pruneExpiredObservations({DateTime? now}) =>
+      _observationTable.pruneExpired(now: now);
 
-  void _enforceObservationCapacity() {
-    if (_observations.length <= maxTransientObservations) return;
-    // Evict oldest transient (non-remembered) observations first.
-    final candidates = _observations.values
-        .where((o) => findRememberedTarget(o.deviceKey) == null)
-        .toList()
-      ..sort((a, b) => a.observedAt.compareTo(b.observedAt));
-    var toDrop = _observations.length - maxTransientObservations;
-    for (final obs in candidates) {
-      if (toDrop <= 0) break;
-      _observations.remove(obs.deviceKey);
-      _heardInCurrentBleScan.remove(obs.deviceKey);
-      _heardInLanDiscovery.remove(obs.deviceKey);
-      toDrop -= 1;
-    }
-  }
-
-  DiscoveryObservation? activeObservationFor(String key) {
-    final obs = _observations[key];
-    if (obs == null) return null;
-    if (obs.isExpiredAt(_clock())) {
-      _observations.remove(key);
-      _heardInCurrentBleScan.remove(key);
-      _heardInLanDiscovery.remove(key);
-      return null;
-    }
-    return obs;
-  }
+  DiscoveryObservation? activeObservationFor(String key) =>
+      _observationTable.observationAt(key, _clock());
 
   // ---------------------------------------------------------------------------
   // Read-only Views & Projections
@@ -383,22 +322,17 @@ class DeviceRegistry {
 
   bool isHeard(String key) {
     final now = _clock();
-    bool keyHeard(String k) {
-      final obs = _observations[k];
-      if (obs == null || obs.isExpiredAt(now)) return false;
-      return _heardInCurrentBleScan.contains(k) ||
-          _heardInLanDiscovery.contains(k);
-    }
-
-    if (keyHeard(key)) return true;
+    if (_observationTable.isKeyHeardAt(key, now)) return true;
     final target = findRememberedTarget(key);
     if (target == null) return false;
-    if (keyHeard(target.legacyDeviceKey)) return true;
+    if (_observationTable.isKeyHeardAt(target.legacyDeviceKey, now)) {
+      return true;
+    }
     for (final alias in target.verifiedAliases) {
-      if (keyHeard(alias)) return true;
+      if (_observationTable.isKeyHeardAt(alias, now)) return true;
     }
     for (final route in target.verifiedRoutes) {
-      if (keyHeard(route.address)) return true;
+      if (_observationTable.isKeyHeardAt(route.address, now)) return true;
     }
     return false;
   }
@@ -429,7 +363,6 @@ class DeviceRegistry {
   /// read-only list of [frb_ble.BleDiscoveredTag]s assembled by stable identity.
   List<frb_ble.BleDiscoveredTag> get projectedTags {
     final now = _clock();
-    pruneExpiredObservations(now: now);
 
     final out = <frb_ble.BleDiscoveredTag>[];
     final coveredObsKeys = <String>{};
@@ -438,8 +371,8 @@ class DeviceRegistry {
       DiscoveryObservation? bestObs;
       void consider(String k) {
         coveredObsKeys.add(k);
-        final obs = _observations[k];
-        if (obs != null && !obs.isExpiredAt(now)) {
+        final obs = _observationTable.observationAt(k, now);
+        if (obs != null) {
           if (bestObs == null || obs.observedAt.isAfter(bestObs!.observedAt)) {
             bestObs = obs;
           }
@@ -469,9 +402,8 @@ class DeviceRegistry {
       );
     }
 
-    for (final obs in _observations.values) {
+    for (final obs in _observationTable.activeObservationsAt(now)) {
       if (coveredObsKeys.contains(obs.deviceKey)) continue;
-      if (obs.isExpiredAt(now)) continue;
       out.add(obs.toDiscoveredTag());
     }
 
@@ -509,133 +441,16 @@ class DeviceRegistry {
   /// Exports stable canonical identity, membership/profile revisions, and
   /// route candidates for OD-149 transport admission and saved mirror rules.
   ///
-  /// Never falls back to an unrelated device on missing, ambiguous, or
-  /// conflicted identity.
-  TargetResolution resolveTarget(String keyOrTargetId) {
-    final now = _clock();
-    pruneExpiredObservations(now: now);
-
-    final matches = _findRememberedMatches(_snapshot.targets, keyOrTargetId);
-    if (matches.length > 1) {
-      return TargetResolution(
-        status: TargetResolutionStatus.ambiguous,
-        requestedKey: keyOrTargetId,
-        conflictReason: 'Multiple remembered targets match "$keyOrTargetId"',
+  /// Pure read-only decision over [_snapshot] and [_observationTable]: mutates
+  /// neither membership nor observations, and never falls back to an unrelated
+  /// device on missing, ambiguous, or conflicted identity.
+  TargetResolution resolveTarget(String keyOrTargetId) =>
+      resolveTargetFromSnapshot(
+        snapshot: _snapshot,
+        observations: _observationTable,
+        keyOrTargetId: keyOrTargetId,
+        now: _clock(),
       );
-    }
-    if (matches.length == 1) {
-      final t = matches.first;
-      if (t.identityConflict) {
-        return TargetResolution(
-          status: TargetResolutionStatus.conflicted,
-          requestedKey: keyOrTargetId,
-          targetId: t.targetId,
-          membershipGeneration: t.membershipGeneration,
-          profileRevision: t.profileRevision,
-          bindingRevision: t.bindingRevision,
-          hardwareId: t.hardwareId,
-          cachedConfig: t.cachedConfig,
-          conflictReason:
-              t.conflictReason ?? 'Unresolved identity/preference conflict',
-        );
-      }
-
-      final routes = <RouteCandidate>[];
-      final seenAddresses = <String>{};
-
-      for (final vr in t.verifiedRoutes) {
-        final obs = _observations[vr.address];
-        final active = obs != null && !obs.isExpiredAt(now);
-        seenAddresses.add('${vr.kind.name}:${vr.address}');
-        routes.add(
-          RouteCandidate(
-            kind: vr.kind,
-            address: vr.address,
-            verified: true,
-            reachable: active,
-            lanEndpoint: vr.lanEndpoint ?? obs?.lanEndpoint,
-            lastSeenAt: active ? obs.observedAt : null,
-          ),
-        );
-      }
-
-      void addObservedIfPresent(String k) {
-        final obs = _observations[k];
-        if (obs == null || obs.isExpiredAt(now)) return;
-        final sig = '${obs.source.name}:${obs.deviceKey}';
-        if (seenAddresses.contains(sig)) return;
-        seenAddresses.add(sig);
-        routes.add(
-          RouteCandidate(
-            kind: obs.source,
-            address: obs.deviceKey,
-            verified: t.hardwareId != null && obs.hardwareId == t.hardwareId,
-            reachable: true,
-            lanEndpoint: obs.lanEndpoint,
-            lastSeenAt: obs.observedAt,
-          ),
-        );
-      }
-
-      addObservedIfPresent(t.legacyDeviceKey);
-      for (final alias in t.verifiedAliases) {
-        addObservedIfPresent(alias);
-      }
-
-      if (t.manualLanEndpoint != null) {
-        final manualAddr = 'lan:${t.manualLanEndpoint!.host}:${t.manualLanEndpoint!.port}';
-        final sig = '${RegistryRouteKind.manualLan.name}:$manualAddr';
-        if (!seenAddresses.contains(sig)) {
-          seenAddresses.add(sig);
-          routes.add(
-            RouteCandidate(
-              kind: RegistryRouteKind.manualLan,
-              address: manualAddr,
-              verified: false,
-              reachable: false,
-              lanEndpoint: t.manualLanEndpoint,
-            ),
-          );
-        }
-      }
-
-      return TargetResolution(
-        status: TargetResolutionStatus.resolved,
-        requestedKey: keyOrTargetId,
-        targetId: t.targetId,
-        membershipGeneration: t.membershipGeneration,
-        profileRevision: t.profileRevision,
-        bindingRevision: t.bindingRevision,
-        hardwareId: t.hardwareId,
-        routes: List.unmodifiable(routes),
-        cachedConfig: t.cachedConfig,
-      );
-    }
-
-    final obs = activeObservationFor(keyOrTargetId);
-    if (obs != null) {
-      return TargetResolution(
-        status: TargetResolutionStatus.transientOnly,
-        requestedKey: keyOrTargetId,
-        targetId: obs.deviceKey,
-        routes: List.unmodifiable([
-          RouteCandidate(
-            kind: obs.source,
-            address: obs.deviceKey,
-            verified: false,
-            reachable: true,
-            lanEndpoint: obs.lanEndpoint,
-            lastSeenAt: obs.observedAt,
-          ),
-        ]),
-      );
-    }
-
-    return TargetResolution(
-      status: TargetResolutionStatus.missing,
-      requestedKey: keyOrTargetId,
-    );
-  }
 
   // ---------------------------------------------------------------------------
   // Serialized Command Execution with CAS Retry
