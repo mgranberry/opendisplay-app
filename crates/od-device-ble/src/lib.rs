@@ -1809,7 +1809,7 @@ where
                                 &mut enc_err,
                             ) {
                                 od_device::security::V1UnwrapOutcome::Plaintext => {
-                                    let mut auth_reply = [0u8; 2];
+                                    let mut auth_reply = [0u8; 3];
                                     if let Some(n) =
                                         auth.check_frame_plaintext(bytes, now_ms, &mut auth_reply)
                                     {

@@ -925,7 +925,78 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         (step, replies)
     };
 
-    // 1. Unauthenticated CMD_DIRECT_WRITE_START is rejected with 0xFE AuthRequired.
+    // 1. Unauthenticated CMD_DIRECT_WRITE_START is rejected with 0xFE AuthRequired,
+    //    while CMD_READ_IDENT advertises SEC_V2 | CLAIMED and CMD_SEC_STATUS returns
+    //    exact 19-byte CLAIMED status (and NACKs malformed length).
+    let (_step, ident_replies) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_READ_IDENT as u8],
+        90,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    let parsed_ident = od_proto::identity::DeviceIdentity::decode(&ident_replies[0])
+        .expect("valid READ_IDENT reply");
+    let ident_tail = parsed_ident.tail.expect("identity tail present");
+    assert_ne!(ident_tail.flags & (wire::OD_IDENT_FLAG_SEC_V2 as u8), 0);
+    assert_ne!(ident_tail.flags & (wire::OD_IDENT_FLAG_CLAIMED as u8), 0);
+    assert_eq!(ident_tail.flags & (wire::OD_IDENT_FLAG_CLAIM_MODE as u8), 0);
+
+    let (_step, status_replies) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_SEC_STATUS as u8],
+        95,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(status_replies.len(), 1);
+    let st0 = &status_replies[0];
+    assert_eq!(st0.len(), wire::OD_SEC2_STATUS_LEN as usize);
+    assert_eq!(st0[0], wire::RESP_ACK as u8);
+    assert_eq!(st0[1], wire::CMD_SEC_STATUS as u8);
+    assert_eq!(st0[2], wire::OD_SEC2_VERSION as u8);
+    assert_eq!(st0[3], wire::OD_SEC2_STATE_CLAIMED as u8);
+    assert_eq!(st0[4], wire::OD_SEC2_SFLAG_CONFIG_LOCKED as u8);
+    assert_eq!(&st0[5..7], &0u16.to_le_bytes());
+    assert_eq!(&st0[7..15], &uid);
+    assert_eq!(&st0[15..17], &60u16.to_le_bytes());
+    assert_eq!(st0[17], control.sec2_dflags());
+    assert_eq!(st0[18], 0);
+
+    let (_step, bad_status) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_SEC_STATUS as u8, 0x01],
+        98,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(
+        bad_status,
+        vec![vec![
+            wire::RESP_NACK as u8,
+            wire::CMD_SEC_STATUS as u8,
+            wire::OD_SEC_ERR_MALFORMED as u8,
+        ]]
+    );
+
     let (_step, replies) = send_udp(
         &mut udp,
         &[0x00, wire::CMD_DIRECT_WRITE_START as u8],
@@ -942,8 +1013,9 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
     assert_eq!(
         replies,
         vec![vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ]]
     );
     assert!(!device.is_upload_active());
@@ -1028,6 +1100,30 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         }
     }
     let cli_auth = auth_cli.handle_finish_reply::<()>(&finish_body).unwrap();
+
+    // Post-auth CMD_SEC_STATUS sets OD_SEC2_SFLAG_SESSION_ACTIVE.
+    let (_step, st_active_replies) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_SEC_STATUS as u8],
+        350,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(st_active_replies.len(), 1);
+    assert_eq!(
+        st_active_replies[0].len(),
+        wire::OD_SEC2_STATUS_LEN as usize
+    );
+    assert_eq!(
+        st_active_replies[0][4],
+        (wire::OD_SEC2_SFLAG_CONFIG_LOCKED | wire::OD_SEC2_SFLAG_SESSION_ACTIVE) as u8
+    );
 
     let seal_h2d = |cmd_lo: u8, ctr: u32| -> Vec<u8> {
         let mut frame = Vec::new();
@@ -1185,8 +1281,9 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
     assert_eq!(
         post_expire,
         vec![vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ]]
     );
 }
@@ -1367,8 +1464,9 @@ fn a4_live_tcp_locked_board_validation() {
     assert_eq!(
         unauth,
         vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ],
         "locked board must reject unauthenticated mutation with 0xFE"
     );
@@ -1461,8 +1559,9 @@ fn a4_live_tcp_locked_board_validation() {
     assert_eq!(
         after_reconn,
         vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ],
         "reconnect must start locked (OD-102)"
     );

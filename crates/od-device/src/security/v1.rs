@@ -310,14 +310,15 @@ impl DeviceAuthSession {
 
     /// Gates an incoming plaintext command frame (`[cmd_hi, cmd_lo, ...]`).
     ///
-    /// Returns `None` if the command is allowed to proceed, or `Some(2)` after writing
-    /// `[RESP_AUTH_REQUIRED (0xFE), cmd_lo]` into `reply_out` (decoded by
+    /// Returns `None` if the command is allowed to proceed, or `Some(3)` after writing
+    /// `[RESP_ACK (0x00), cmd_lo, RESP_AUTH_REQUIRED (0xFE)]` into `reply_out` (matching
+    /// upstream OpenDisplay / `py-opendisplay` and `specs/opendisplay.qnt`, decoded by
     /// `od_proto::response::ResponseDecoder` as `Response::AuthRequired`).
     pub fn check_frame_plaintext(
         &mut self,
         frame: &[u8],
         now_ms: u64,
-        reply_out: &mut [u8; 2],
+        reply_out: &mut [u8; 3],
     ) -> Option<usize> {
         if !self.config.is_locked() || frame.len() < 2 {
             return None;
@@ -326,9 +327,10 @@ impl DeviceAuthSession {
         match self.check_plaintext_command(opcode, now_ms) {
             CommandAuthGate::Allowed => None,
             CommandAuthGate::AuthRequired => {
-                reply_out[0] = wire::RESP_AUTH_REQUIRED as u8;
+                reply_out[0] = wire::RESP_ACK as u8;
                 reply_out[1] = frame[1];
-                Some(2)
+                reply_out[2] = wire::RESP_AUTH_REQUIRED as u8;
+                Some(3)
             }
         }
     }
@@ -826,12 +828,20 @@ mod tests {
         let mut dev_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(0x30));
         let mut cli_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(0x80));
 
-        // 1. Locked tag rejects unauthenticated pipe start with 0xFE AuthRequired.
+        // 1. Locked tag rejects unauthenticated pipe start with [0x00, cmd_lo, 0xFE] AuthRequired.
         let pipe_start = [0x00, wire::CMD_PIPE_WRITE_START as u8, 0, 0];
-        let mut gate_reply = [0u8; 2];
+        let mut gate_reply = [0u8; 3];
         let n = dev_session
             .check_frame_plaintext(&pipe_start, 1_000, &mut gate_reply)
             .expect("locked tag must reject unauthenticated pipe start");
+        assert_eq!(
+            &gate_reply[..n],
+            &[
+                wire::RESP_ACK as u8,
+                wire::CMD_PIPE_WRITE_START as u8,
+                wire::RESP_AUTH_REQUIRED as u8
+            ]
+        );
         assert_eq!(
             ResponseDecoder::decode(
                 CommandOpcode(wire::CMD_PIPE_WRITE_START as u16),

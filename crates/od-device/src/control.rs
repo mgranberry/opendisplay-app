@@ -106,9 +106,12 @@ pub struct DeviceIdentConfig {
     pub board: Option<&'static str>,
 }
 
-/// Encode `CMD_READ_IDENT` (`0x0046`) reply for the configured device.
-pub fn encode_ident_reply(
+/// Encode `CMD_READ_IDENT` (`0x0046`) reply for the configured device with extra
+/// dynamic identity tail flags (`OD_IDENT_FLAG_SEC_V2`, `OD_IDENT_FLAG_CLAIMED`,
+/// `OD_IDENT_FLAG_CLAIM_MODE`).
+pub fn encode_ident_reply_with_flags(
     config: &DeviceIdentConfig,
+    extra_flags: u8,
     out: &mut [u8],
 ) -> Result<usize, EncodeError> {
     let displays = [DisplayIdentity {
@@ -122,7 +125,7 @@ pub fn encode_ident_reply(
         config.target,
         &displays,
         Some(IdentityTail {
-            flags: wire::OD_IDENT_FLAG_CONFIG_DRIVEN as u8,
+            flags: (wire::OD_IDENT_FLAG_CONFIG_DRIVEN as u8) | extra_flags,
             max_config: 4096,
             max_seq_steps: 255,
             escapes: (wire::OD_IDENT_ESC_WINDOW | wire::OD_IDENT_ESC_FILL) as u8,
@@ -132,6 +135,30 @@ pub fn encode_ident_reply(
     )
     .map_err(|_| EncodeError::InvalidParameter)?;
     ResponseEncoder::encode_read_ident(&ident, out)
+}
+
+/// Encode `CMD_READ_IDENT` (`0x0046`) reply for the configured device.
+pub fn encode_ident_reply(
+    config: &DeviceIdentConfig,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    encode_ident_reply_with_flags(config, 0, out)
+}
+
+/// Computes dynamic security flags for `CMD_READ_IDENT` (`0x0046`) from `control`.
+pub fn ident_security_flags<C: DeviceControl>(control: &C) -> u8 {
+    let mut flags = 0u8;
+    if cfg!(feature = "sec2-ecdh") {
+        flags |= wire::OD_IDENT_FLAG_SEC_V2 as u8;
+    }
+    let sec_cfg = crate::security::DeviceSecurityConfig::from_blob(control.current_config());
+    if sec_cfg.is_locked() {
+        flags |= wire::OD_IDENT_FLAG_CLAIMED as u8;
+    }
+    if control.sec2_claim_mode() {
+        flags |= wire::OD_IDENT_FLAG_CLAIM_MODE as u8;
+    }
+    flags
 }
 
 /// Encode `CMD_READ_MSD` (`0x0044`) reply (`[0x00, 0x44, mfr_le[2], msd[14]]`, 18 bytes).
@@ -370,7 +397,11 @@ where
 
     if frame.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
         let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
-        let send = match encode_ident_reply(&control.ident(), &mut reply_buf) {
+        let send = match encode_ident_reply_with_flags(
+            &control.ident(),
+            ident_security_flags(control),
+            &mut reply_buf,
+        ) {
             Ok(n) => &reply_buf[..n],
             Err(_) => &[wire::RESP_NACK as u8, frame[1]],
         };

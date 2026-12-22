@@ -271,7 +271,11 @@ fn a4_live_ble_locked_board_validation() {
 
         link.send(&[0x00, wire::CMD_DIRECT_WRITE_START as u8]).await;
         let unauth = link.recv().await;
-        assert_eq!(unauth, vec![wire::RESP_AUTH_REQUIRED as u8, wire::CMD_DIRECT_WRITE_START as u8]);
+        assert_eq!(unauth, vec![
+                wire::RESP_ACK as u8,
+                wire::CMD_DIRECT_WRITE_START as u8,
+                wire::RESP_AUTH_REQUIRED as u8,
+            ]);
         eprintln!("A4-BLE [3a/3b] 0x0043 bypass + 0xFE AuthRequired verified!");
 
         link.send(&[0x00, wire::CMD_AUTHENTICATE as u8]).await;
@@ -332,7 +336,11 @@ fn a4_live_ble_locked_board_validation() {
         let mut link = BleLink::connect(&adapter, &mac, Duration::from_secs(30)).await;
         link.send(&[0x00, wire::CMD_DIRECT_WRITE_START as u8]).await;
         let after_reconn = link.recv().await;
-        assert_eq!(after_reconn, vec![wire::RESP_AUTH_REQUIRED as u8, wire::CMD_DIRECT_WRITE_START as u8]);
+        assert_eq!(after_reconn, vec![
+                wire::RESP_ACK as u8,
+                wire::CMD_DIRECT_WRITE_START as u8,
+                wire::RESP_AUTH_REQUIRED as u8,
+            ]);
         eprintln!("A4-BLE [3e] reconnect isolation (OD-102) verified!");
 
         // 4. Live P-256 SEC2 0x0056 mutual auth + SECTION 10 sealed multi-chunk CMD_CONFIG_READ!

@@ -266,7 +266,7 @@ where
     };
 
     if encrypted_opcode.is_none() {
-        let mut auth_reply = [0u8; 2];
+        let mut auth_reply = [0u8; 3];
         if let Some(n) = auth.check_frame_plaintext(frame, t_rx, &mut auth_reply) {
             send_reply(&auth_reply[..n])
                 .await

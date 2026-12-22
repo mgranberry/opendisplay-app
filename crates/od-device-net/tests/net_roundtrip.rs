@@ -1111,8 +1111,9 @@ fn a1_locked_tcp_completes_v1_auth_and_isolates_reconnect() {
     assert_eq!(
         denied,
         vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_PIPE_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_PIPE_WRITE_START as u8
         ]
     );
 

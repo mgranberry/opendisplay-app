@@ -345,8 +345,9 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     assert_eq!(
         send(&direct_start, 1_000),
         vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
 
@@ -370,8 +371,9 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     assert_eq!(
         send(&direct_start, 1_201),
         vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
 
@@ -399,8 +401,9 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     assert_eq!(
         send(&direct_start, 2_100 + 60_000),
         vec![
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
     assert!(device.is_upload_active());
@@ -433,8 +436,9 @@ fn tcp_full_v1_handshake_post_auth_expiry_and_reconnect_isolation() {
     assert_eq!(
         &reconnect_stream.tx[LAN_HEADER_LEN..LAN_HEADER_LEN + rlen],
         &[
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
 }
@@ -573,8 +577,9 @@ fn tcp_two_stream_eof_cleans_up_first_upload_and_rejects_second_stream() {
     assert_eq!(
         &s2.tx[LAN_HEADER_LEN..LAN_HEADER_LEN + r2_len],
         &[
+            wire::RESP_ACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
             wire::RESP_AUTH_REQUIRED as u8,
-            wire::CMD_DIRECT_WRITE_START as u8
         ]
     );
 }

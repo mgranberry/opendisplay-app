@@ -23,8 +23,8 @@ pub use sec2_dispatch::{
 };
 #[cfg(feature = "sec2-ecdh")]
 pub use sec2_live::{
-    is_sec2_frame, FnRandomSource, LiveSec2Outcome, LiveSec2Session, Sec2LogicalReply,
-    Sec2UnwrapOutcome,
+    encode_sec_status_reply, is_sec2_frame, FnRandomSource, LiveSec2Outcome, LiveSec2Session,
+    Sec2LogicalReply, Sec2UnwrapOutcome,
 };
 #[cfg(feature = "sec2-ecdh")]
 pub use transport::dispatch_sec2_transport_frame;

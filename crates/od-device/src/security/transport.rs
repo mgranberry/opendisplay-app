@@ -71,6 +71,27 @@ pub async fn dispatch_sec2_transport_frame<C: crate::control::DeviceControl, E>(
     mut send_reply: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
 ) -> Result<super::sec2_live::LiveSec2Outcome, E> {
     sec2.set_claim_mode(control.sec2_claim_mode());
+    if frame.len() >= 2 && frame[0] == 0x00 && u32::from(frame[1]) == wire::CMD_SEC_STATUS {
+        if frame.len() == 2 {
+            let mut status_buf = [0u8; wire::OD_SEC2_STATUS_LEN as usize];
+            let len = super::sec2_live::encode_sec_status_reply(
+                control,
+                sec2.is_active(),
+                &mut status_buf,
+            );
+            send_reply(&status_buf[..len]).await?;
+            return Ok(super::sec2_live::LiveSec2Outcome::Replied);
+        }
+        let nack = [
+            wire::RESP_NACK as u8,
+            wire::CMD_SEC_STATUS as u8,
+            wire::OD_SEC_ERR_MALFORMED as u8,
+        ];
+        send_reply(&nack).await?;
+        return Ok(super::sec2_live::LiveSec2Outcome::Error(
+            wire::OD_SEC_ERR_MALFORMED as u8,
+        ));
+    }
     let (outcome, reply) = sec2
         .step_fragment(frame, busy_for_commit, control, config_scratch)
         .await;

@@ -22,16 +22,63 @@ use crate::control::{BlockCipher128, DeviceControl};
 
 const SINGLE_REPLY_CAP: usize = SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN;
 
-/// Returns `true` when `frame` is a SEC2 `0x0055` (`CMD_SEC_CLAIM`) or `0x0056`
-/// (`CMD_SEC_AUTH`) wire fragment.
+/// Returns `true` when `frame` is a SEC2 control/handshake command:
+/// `0x0054` (`CMD_SEC_STATUS`), `0x0055` (`CMD_SEC_CLAIM`), or `0x0056` (`CMD_SEC_AUTH`).
 #[inline]
 pub fn is_sec2_frame(frame: &[u8]) -> bool {
     frame.len() >= 2
         && frame[0] == 0x00
         && matches!(
             u32::from(frame[1]),
+            wire::CMD_SEC_STATUS | wire::CMD_SEC_CLAIM | wire::CMD_SEC_AUTH
+        )
+}
+
+#[inline]
+fn is_sec2_handshake_frame(frame: &[u8]) -> bool {
+    frame.len() >= 2
+        && frame[0] == 0x00
+        && matches!(
+            u32::from(frame[1]),
             wire::CMD_SEC_CLAIM | wire::CMD_SEC_AUTH
         )
+}
+
+/// Encodes a 19-byte `CMD_SEC_STATUS` (`0x0054`) reply (`SECURITY_V2.md § 5.1`):
+/// `[0x00, 0x54, sec_ver, state, flags, window_s:2 LE, uid:8, timeout_s:2 LE, dflags, renders_left]`.
+pub fn encode_sec_status_reply<C: DeviceControl>(
+    control: &C,
+    session_active: bool,
+    out: &mut [u8; wire::OD_SEC2_STATUS_LEN as usize],
+) -> usize {
+    let sec_cfg = DeviceSecurityConfig::from_blob(control.current_config());
+    let state = if sec_cfg.is_locked() {
+        wire::OD_SEC2_STATE_CLAIMED as u8
+    } else {
+        wire::OD_SEC2_STATE_UNCLAIMED as u8
+    };
+    let mut flags = 0u8;
+    if control.sec2_claim_mode() {
+        flags |= wire::OD_SEC2_SFLAG_CLAIM_MODE as u8;
+    }
+    if session_active {
+        flags |= wire::OD_SEC2_SFLAG_SESSION_ACTIVE as u8;
+    }
+    if sec_cfg.is_locked() && !sec_cfg.rewrite_allowed() {
+        flags |= wire::OD_SEC2_SFLAG_CONFIG_LOCKED as u8;
+    }
+    let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
+    out[0] = wire::RESP_ACK as u8;
+    out[1] = wire::CMD_SEC_STATUS as u8;
+    out[2] = wire::OD_SEC2_VERSION as u8;
+    out[3] = state;
+    out[4] = flags;
+    out[5..7].copy_from_slice(&0u16.to_le_bytes());
+    out[7..15].copy_from_slice(&control.sec2_uid());
+    out[15..17].copy_from_slice(&timeout_s.to_le_bytes());
+    out[17] = control.sec2_dflags();
+    out[18] = 0;
+    wire::OD_SEC2_STATUS_LEN as usize
 }
 
 /// Adapter exposing a `FnMut(&mut [u8]) -> bool` board TRNG callback as a [`RandomSource`].
@@ -384,7 +431,7 @@ impl LiveSec2Session {
         control: &mut C,
         config_scratch: &mut [u8],
     ) -> (LiveSec2Outcome, Option<Sec2LogicalReply>) {
-        if !is_sec2_frame(frame) {
+        if !is_sec2_handshake_frame(frame) {
             return (LiveSec2Outcome::Unhandled, None);
         }
         if busy_for_commit && u32::from(frame[1]) == wire::CMD_SEC_CLAIM {
