@@ -4,7 +4,7 @@
 //! Used by the `od` CLI (`info`, `upload`, `config`, `ota`) when
 //! `--encryption-key <HEX32>` or `OD_ENCRYPTION_KEY` is provided.
 
-mod fence;
+pub(crate) mod fence;
 mod transport;
 
 #[cfg(test)]

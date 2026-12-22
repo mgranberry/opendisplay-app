@@ -9,8 +9,9 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use od_host::auth::{VaultAuthTransport, VaultAuthenticator};
 use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
-use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+use od_host::coordinator::ports::MemoryStorage;
 use od_host::coordinator::types::{
     CallerId, CallerPermissions, DeviceId, DeviceSnapshot, FailureReason, JobSpec, ResultLookup,
     RouteCapabilities, RouteKind, RouteSelection, TerminalOutcome, TimeoutPhase,
@@ -260,7 +261,8 @@ enum LanProbeState {
 struct ConnectedLanSession {
     coord: Coordinator<MemoryStorage>,
     dev: DeviceId,
-    transport: LanTransport,
+    auth: VaultAuthenticator,
+    transport: VaultAuthTransport<LanTransport>,
     clock: SystemAsyncClock,
     probe_state: LanProbeState,
 }
@@ -331,13 +333,17 @@ async fn run_lan_probe_phase(
         )
         .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
 
-    let mut auth = FakeAuthenticator::always_succeed(None);
+    let mut auth = crate::cache::build_bridge_authenticator(dev, device_key);
+    let permissions = CallerPermissions {
+        require_auth: auth.device_requires_auth(dev),
+        ..CallerPermissions::default()
+    };
     let caller = CallerId::new("od-bridge-lan");
     let ident_job = coord
         .submit_job(
             clock.now_ms(),
             caller.clone(),
-            CallerPermissions::default(),
+            permissions,
             dev,
             RouteSelection::Automatic,
             JobSpec::ReadIdent,
@@ -347,21 +353,23 @@ async fn run_lan_probe_phase(
         .submit_job(
             clock.now_ms(),
             caller.clone(),
-            CallerPermissions::default(),
+            permissions,
             dev,
             RouteSelection::Automatic,
             JobSpec::ReadConfig,
         )
         .map_err(|e| format!("ReadConfig submit failed: {e:?}"))?;
 
-    let mut transport = LanTransport::new(&endpoint, clock.clone(), use_udp);
+    let raw_transport = LanTransport::new(&endpoint, clock.clone(), use_udp);
+    let max_payload = effective_lan_max_payload(host, use_udp);
+    let mut transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
     let mut ident_done: Option<TerminalOutcome> = None;
     let mut cfg_done: Option<TerminalOutcome> = None;
 
     let mut pending_event: Option<od_host::coordinator::CoordinatorEvent> = None;
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
-            transport.cancel_pending_connect();
+            transport.inner().cancel_pending_connect();
             return Err("cancelled".to_owned());
         }
         let now_ms = clock.now_ms();
@@ -421,6 +429,7 @@ async fn run_lan_probe_phase(
     Ok(ConnectedLanSession {
         coord,
         dev,
+        auth,
         transport,
         clock,
         probe_state: LanProbeState::Probed {
@@ -495,7 +504,10 @@ pub fn lan_run_upload_session(
             )
             .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
         let endpoint = format!("{}:{}", req.host, req.port);
-        let transport = LanTransport::new(&endpoint, clock.clone(), req.use_udp);
+        let auth = crate::cache::build_bridge_authenticator(dev, &req.device_key);
+        let max_payload = effective_lan_max_payload(&req.host, req.use_udp);
+        let raw_transport = LanTransport::new(&endpoint, clock.clone(), req.use_udp);
+        let transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
         let route_alias = RouteAlias::new(&req.device_key);
         let target_id = PhysicalTargetId::canonicalize(&route_alias);
         let cached_snap = device_cache()
@@ -514,6 +526,7 @@ pub fn lan_run_upload_session(
         ConnectedLanSession {
             coord,
             dev,
+            auth,
             transport,
             clock,
             probe_state,
@@ -634,17 +647,19 @@ pub fn lan_run_upload_session(
     }
 
     let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
-    let connected_observed = session.transport.connected_flag();
-    let transport_cancel = session.transport.clone();
+    let connected_observed = session.transport.inner().connected_flag();
+    let transport_cancel = session.transport.inner().clone();
+    let require_auth = session.auth.device_requires_auth(session.dev);
 
     let (display, mut driver) = Display::new(
         session.dev,
         caller,
         session.coord,
-        FakeAuthenticator::always_succeed(None),
+        session.auth,
         session.transport,
         session.clock,
     );
+    driver.set_require_auth(require_auth);
     if let BridgeUploadPlan::PartialWithFallback {
         etag, ref before, ..
     } = *upload_plan
@@ -760,6 +775,12 @@ pub fn lan_run_upload_session(
         Ok(Ok(out)) => out,
         Ok(Err(e)) => {
             transport_cancel.cancel_pending_connect();
+            if crate::cache::should_invalidate_cache_for_upload_error(&e) {
+                device_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate_for_reboot(send_req.target_id());
+            }
             let stage = if matches!(e, UpdateError::Cancelled) {
                 "cancelled"
             } else {

@@ -7,8 +7,9 @@
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use od_host::auth::{VaultAuthTransport, VaultAuthenticator};
 use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
-use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+use od_host::coordinator::ports::MemoryStorage;
 use od_host::coordinator::types::{
     CallerId, CallerPermissions, CoordinatorConfig, CoordinatorEffect, DeviceId, JobResult,
     JobSpec, ResultLookup, RouteCapabilities, RouteKind, RouteSelection, StepResult,
@@ -19,7 +20,7 @@ use od_host::lan::{
     SystemAsyncClock, TcpTransport, UdpTransport, LAN_MAX_PAYLOAD, UDP_THREAD_MAX_PAYLOAD,
 };
 use od_host::report::TransportBackend;
-use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport};
+use od_host::sec2_client::parse_encryption_key_hex;
 use od_host::update::{AsyncClock, AsyncTransport};
 use od_proto::config::{config_crc, ConfigWriter, FlexEnvelope, PacketReader};
 use od_proto::generated::tlv_schema::{ConfigField, CONFIG_FIELDS};
@@ -246,6 +247,9 @@ fn commit_write(args: &ConfigArgs, current: &[u8], new: Vec<u8>) -> CmdResult {
         .any(|s| matches!(s, StepResult::ConfigWritten { .. }));
     if !written {
         return Err(runtime("device did not acknowledge the config write"));
+    }
+    if let Some(vault) = super::open_cli_vault() {
+        let _ = vault.with_vault(|v| v.mark_config_write_requires_reboot(&args.device));
     }
     eprintln!("wrote {len} bytes; the device resets to apply the new config");
     Ok(())
@@ -531,9 +535,18 @@ fn run_job_udp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         &ep,
     )?;
     let mut clock = SystemAsyncClock::new();
+    let mut auth = super::build_cli_authenticator(dev, &ep, args.encryption_key);
     let raw_transport = UdpTransport::new(ep, clock.clone());
-    let mut transport = Sec2AsyncTransport::new(raw_transport, args.encryption_key, max_payload);
-    block_on_single(drive_job(&mut coord, dev, &mut transport, &mut clock, spec)).map_err(runtime)
+    let mut transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
+    block_on_single(drive_job(
+        &mut coord,
+        dev,
+        &mut transport,
+        &mut clock,
+        &mut auth,
+        spec,
+    ))
+    .map_err(runtime)
 }
 
 fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, String)> {
@@ -554,10 +567,19 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         &ep,
     )?;
     let mut clock = SystemAsyncClock::new();
+    let mut auth = super::build_cli_authenticator(dev, &ep, args.encryption_key);
     let raw_transport = TcpTransport::new(ep, clock.clone())
         .with_connect_timeout(std::time::Duration::from_millis(args.timeout_ms));
-    let mut transport = Sec2AsyncTransport::new(raw_transport, args.encryption_key, max_payload);
-    block_on_single(drive_job(&mut coord, dev, &mut transport, &mut clock, spec)).map_err(runtime)
+    let mut transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
+    block_on_single(drive_job(
+        &mut coord,
+        dev,
+        &mut transport,
+        &mut clock,
+        &mut auth,
+        spec,
+    ))
+    .map_err(runtime)
 }
 
 #[cfg(feature = "ble-btleplug")]
@@ -579,8 +601,6 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         super::cli_protection_overhead(args.encryption_key.as_ref()),
     )
     .map_err(usage_err)?;
-    let mut transport =
-        Sec2AsyncTransport::new(raw_transport.clone(), args.encryption_key, raw_payload);
     let mut coord = new_coordinator(args.timeout_ms);
     let dev = ingest(
         &mut coord,
@@ -592,7 +612,17 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         true,
         &args.device,
     )?;
-    let out = block_on_single(drive_job(&mut coord, dev, &mut transport, &mut clock, spec));
+    let mut auth = super::build_cli_authenticator(dev, &args.device, args.encryption_key);
+    let mut transport =
+        VaultAuthTransport::new(raw_transport.clone(), auth.auth_handle(), raw_payload);
+    let out = block_on_single(drive_job(
+        &mut coord,
+        dev,
+        &mut transport,
+        &mut clock,
+        &mut auth,
+        spec,
+    ));
     raw_transport.disconnect_blocking();
     out.map_err(runtime)
 }
@@ -646,15 +676,19 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
     dev: DeviceId,
     transport: &mut T,
     clock: &mut C,
+    auth: &mut VaultAuthenticator,
     spec: JobSpec,
 ) -> Result<JobResult, String> {
-    let mut auth = FakeAuthenticator::always_succeed(None);
     let caller = CallerId::new("od-cli-config");
+    let permissions = CallerPermissions {
+        require_auth: auth.device_requires_auth(dev),
+        ..CallerPermissions::default()
+    };
     let job = coord
         .submit_job(
             clock.now_ms(),
             caller.clone(),
-            CallerPermissions::default(),
+            permissions,
             dev,
             RouteSelection::Automatic,
             spec,
@@ -663,7 +697,7 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
     let mut pending_event: Option<CoordinatorEvent> = None;
     loop {
         let now_ms = clock.now_ms();
-        let turn = coord.step_turn(now_ms, pending_event.take(), &mut auth);
+        let turn = coord.step_turn(now_ms, pending_event.take(), auth);
         let effects: Vec<CoordinatorEffect> = turn.effects.into_vec();
         if !effects.is_empty() {
             transport.dispatch(effects, now_ms).await;

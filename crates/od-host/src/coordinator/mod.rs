@@ -345,6 +345,29 @@ impl<S: Storage> Coordinator<S> {
         self.check_invariants_if_debug();
     }
 
+    /// Returns the active authenticated session tag for `device_id`, if any.
+    pub fn active_auth_session_tag(&self, device_id: DeviceId) -> Option<u64> {
+        match self.devices.get(&device_id)?.link {
+            LinkState::Connected {
+                auth: AuthSlot::Authenticated { session_tag, .. },
+                ..
+            } => Some(session_tag),
+            _ => None,
+        }
+    }
+
+    /// Returns the active authenticated session expiry timestamp (`expires_at`),
+    /// if the device is currently authenticated with a bounded TTL.
+    pub fn active_auth_expires_at(&self, device_id: DeviceId) -> Option<u64> {
+        match self.devices.get(&device_id)?.link {
+            LinkState::Connected {
+                auth: AuthSlot::Authenticated { expires_at, .. },
+                ..
+            } => expires_at,
+            _ => None,
+        }
+    }
+
     pub fn max_route_payload(&self, device_id: DeviceId) -> Option<usize> {
         self.selected_route_payload(device_id)
     }
@@ -859,6 +882,7 @@ impl<S: Storage> Coordinator<S> {
                 auth:
                     AuthSlot::Authenticated {
                         expires_at: Some(exp),
+                        ..
                     },
                 ..
             } = dev.link
@@ -976,6 +1000,7 @@ impl<S: Storage> Coordinator<S> {
                     auth:
                         AuthSlot::Authenticated {
                             expires_at: Some(exp),
+                            ..
                         },
                     ..
                 } = dev.link
@@ -1446,13 +1471,19 @@ impl<S: Storage> Coordinator<S> {
             .is_some_and(|a| a.phase.requires_reconciliation_on_abort());
 
         let fail_reason = match outcome {
-            AuthOutcome::Authenticated { expires_at, .. } => {
+            AuthOutcome::Authenticated {
+                expires_at,
+                session_tag,
+            } => {
                 if expires_at.is_some_and(|exp| exp <= now_ms) {
                     Some("auth already expired".to_string())
                 } else {
                     if let Some(dev) = self.devices.get_mut(&device_id) {
                         if let LinkState::Connected { auth: slot, .. } = &mut dev.link {
-                            *slot = AuthSlot::Authenticated { expires_at };
+                            *slot = AuthSlot::Authenticated {
+                                expires_at,
+                                session_tag,
+                            };
                         }
                         if let Some(active) = dev.active.as_mut() {
                             if matches!(active.phase, ActivePhase::Authenticating { .. }) {

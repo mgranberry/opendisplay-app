@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use od_host::auth::VaultAuthTransport;
 use od_host::ble::contract::{
     discover_opendisplay_characteristic, BleAdapterSession, BleAdvertisementInput,
     BleCharacteristicCandidate, BleCharacteristicProps, BleConnectionId, BleDeviceKey,
@@ -20,7 +21,7 @@ use od_host::ble::contract::{
     OPENDISPLAY_SERVICE_UUID_16,
 };
 use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
-use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+use od_host::coordinator::ports::MemoryStorage;
 use od_host::coordinator::types::{
     CalibrationSummary, CallerId, CallerPermissions, ConnectionGeneration, ConnectionHandle,
     CoordinatorConfig, CoordinatorEffect, CoordinatorEvent, DeviceId, FailureReason, JobSpec,
@@ -1047,14 +1048,12 @@ impl BleLinkHandle {
             inner.emit_progress("uploading", 0.25, 0, 0, 0);
         }
 
-        let (display, mut driver) = Display::new(
-            dev,
-            caller,
-            coord,
-            FakeAuthenticator::always_succeed(None),
-            transport.clone(),
-            clock,
-        );
+        let auth = crate::cache::build_bridge_authenticator(dev, &req.device_key);
+        let require_auth = auth.device_requires_auth(dev);
+        let auth_transport =
+            VaultAuthTransport::new(transport.clone(), auth.auth_handle(), live_ble_payload);
+        let (display, mut driver) = Display::new(dev, caller, coord, auth, auth_transport, clock);
+        driver.set_require_auth(require_auth);
         if let BridgeUploadPlan::PartialWithFallback {
             etag, ref before, ..
         } = *upload_plan
@@ -1210,6 +1209,12 @@ impl BleLinkHandle {
                 ))
             }
             Err(err) => {
+                if crate::cache::should_invalidate_cache_for_upload_error(&err) {
+                    device_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate_for_reboot(send_req.target_id());
+                }
                 self.inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1801,12 +1806,17 @@ async fn run_probe_phase(
     let mut clock = WallAsyncClock::new();
     let (mut coord, dev, caller) = init_ble_coordinator(device_key, panel_hint, &clock)?;
 
-    let mut auth = FakeAuthenticator::always_succeed(None);
+    let mut auth = crate::cache::build_bridge_authenticator(dev, device_key);
+    let permissions = CallerPermissions {
+        require_auth: auth.device_requires_auth(dev),
+        ..CallerPermissions::default()
+    };
+    let mut auth_transport = VaultAuthTransport::new(transport.clone(), auth.auth_handle(), 244);
     let ident_job = coord
         .submit_job(
             clock.now_ms(),
             caller.clone(),
-            CallerPermissions::default(),
+            permissions,
             dev,
             RouteSelection::Automatic,
             JobSpec::ReadIdent,
@@ -1816,7 +1826,7 @@ async fn run_probe_phase(
         .submit_job(
             clock.now_ms(),
             caller.clone(),
-            CallerPermissions::default(),
+            permissions,
             dev,
             RouteSelection::Automatic,
             JobSpec::ReadConfig,
@@ -1837,7 +1847,7 @@ async fn run_probe_phase(
         let turn = coord.step_turn(now_ms, pending_event.take(), &mut auth);
         let eff = turn.effects.into_vec();
         if !eff.is_empty() {
-            transport.dispatch(eff, now_ms).await;
+            auth_transport.dispatch(eff, now_ms).await;
         }
         if ident_done.is_none() {
             if let od_host::coordinator::types::ResultLookup::Completed(out) =
@@ -1875,7 +1885,7 @@ async fn run_probe_phase(
             od_host::coordinator::WakePlan::WaitUntil(d) => Some(clock.sleep_until(d)),
             od_host::coordinator::WakePlan::Parked => None,
         };
-        match select2(transport.next_event(), sleep_fut).await {
+        match select2(auth_transport.next_event(), sleep_fut).await {
             Select2::First(Some(ev)) => {
                 pending_event = Some(ev);
             }

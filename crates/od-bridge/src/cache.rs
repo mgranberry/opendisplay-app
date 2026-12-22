@@ -126,8 +126,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
+use od_host::auth::VaultAuthenticator;
 use od_host::coordinator::types::{CachedTagSnapshot, DeviceId, DeviceSnapshot};
-use od_host::update::IndexedFrame;
+use od_host::update::{IndexedFrame, UpdateError};
+#[cfg(not(target_arch = "wasm32"))]
+use od_host::vault::{CachedDeviceConfig, SharedDeviceVault};
 use od_imaging::ColorScheme;
 use od_photo::DisplayPalette;
 
@@ -405,10 +408,33 @@ pub(crate) struct DeviceCache {
     >,
     device_generations: HashMap<PhysicalTargetId, u64>,
     cache_file_path: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    vault: Option<SharedDeviceVault>,
 }
 
 impl DeviceCache {
     pub(crate) fn persist_snapshots_best_effort(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(vault) = self.vault.as_ref() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            for (key, snap) in &self.known_snapshots {
+                if let Some(cached) = CachedTagSnapshot::from_device_snapshot(snap) {
+                    let rev = self.config_revision(key);
+                    let _ = vault.with_vault(|v| {
+                        v.save_config_cache(&CachedDeviceConfig {
+                            hardware_key: key.as_str().to_owned(),
+                            snapshot: cached,
+                            raw_config: None,
+                            config_revision: rev,
+                            validated_at_ms: now_ms,
+                            needs_reboot_after_write: false,
+                        })
+                    });
+                }
+            }
+        }
         let Some(path) = self.cache_file_path.as_ref() else {
             return;
         };
@@ -431,6 +457,19 @@ impl DeviceCache {
     }
 
     pub(crate) fn load_snapshots_from_disk(&mut self) {
+        // 1. Prefer durable SQLite vault config cache when available (`OD-33`).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(vault) = self.vault.as_ref() {
+            if let Ok(entries) = vault.with_vault(|v| v.list_config_caches()) {
+                for entry in entries {
+                    if entry.needs_reboot_after_write {
+                        continue;
+                    }
+                    self.ingest_loaded_cached_snapshot(entry.hardware_key, entry.snapshot);
+                }
+            }
+        }
+        // 2. Fallback/migration from legacy JSON snapshot file if present.
         let Some(path) = self.cache_file_path.as_ref() else {
             return;
         };
@@ -441,28 +480,32 @@ impl DeviceCache {
             return;
         };
         for (raw_key, cached) in map {
-            let target = PhysicalTargetId::from_raw_key(&raw_key);
-            let snap = cached.into_device_snapshot(DeviceId(0));
-            let Some((panel_w, panel_h)) = snap.panel else {
-                continue;
-            };
-            let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
-            let probed_cfg = build_probed_tag_config(
-                target.as_str(),
-                true,
-                panel_w,
-                panel_h,
-                probed_scheme,
-                &snap,
-            );
-            self.known_panels
-                .entry(target.clone())
-                .or_insert((panel_w, panel_h, probed_scheme));
-            self.known_configs
-                .entry(target.clone())
-                .or_insert(probed_cfg);
-            self.known_snapshots.entry(target).or_insert(snap);
+            self.ingest_loaded_cached_snapshot(raw_key, cached);
         }
+    }
+
+    fn ingest_loaded_cached_snapshot(&mut self, raw_key: String, cached: CachedTagSnapshot) {
+        let target = PhysicalTargetId::from_raw_key(&raw_key);
+        let snap = cached.into_device_snapshot(DeviceId(0));
+        let Some((panel_w, panel_h)) = snap.panel else {
+            return;
+        };
+        let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
+        let probed_cfg = build_probed_tag_config(
+            target.as_str(),
+            true,
+            panel_w,
+            panel_h,
+            probed_scheme,
+            &snap,
+        );
+        self.known_panels
+            .entry(target.clone())
+            .or_insert((panel_w, panel_h, probed_scheme));
+        self.known_configs
+            .entry(target.clone())
+            .or_insert(probed_cfg);
+        self.known_snapshots.entry(target).or_insert(snap);
     }
 
     // ── Narrow lookup API ────────────────────────────────────────────────
@@ -668,6 +711,10 @@ impl DeviceCache {
         self.known_panels.remove(target);
         self.known_configs.remove(target);
         self.known_palettes.retain(|(k, _, _), _| k != target);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(vault) = self.vault.as_ref() {
+            let _ = vault.with_vault(|v| v.invalidate_config_cache(target.as_str()));
+        }
         if removed_snap {
             self.persist_snapshots_best_effort();
         }
@@ -745,21 +792,66 @@ pub(crate) fn device_cache() -> &'static Mutex<DeviceCache> {
     CACHE.get_or_init(|| Mutex::new(DeviceCache::default()))
 }
 
-/// Initializes persistent tag snapshot caching in the same directory as the
-/// mirror state store (shared across foreground Flutter and Android headless
-/// background engines, `OD-154`).
-pub(crate) fn init_tag_cache_from_store_path(store_path: &str) {
+/// Initializes persistent tag snapshot caching and the SQLite device/key vault
+/// in the same directory as the mirror state store (shared across foreground
+/// Flutter and Android headless background engines, `OD-33` / `OD-154`).
+pub fn init_tag_cache_from_store_path(store_path: &str) {
     let p = std::path::Path::new(store_path);
-    let cache_path = p
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join("tag_config_cache_v1.json"))
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
+    let cache_path = dir
+        .map(|d| d.join("tag_config_cache_v1.json"))
         .unwrap_or_else(|| PathBuf::from("tag_config_cache_v1.json"));
+    #[cfg(not(target_arch = "wasm32"))]
+    let vault_path = dir
+        .map(|d| d.join("device_vault.sqlite3"))
+        .unwrap_or_else(|| PathBuf::from("device_vault.sqlite3"));
+
     let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.cache_file_path.as_ref() != Some(&cache_path) {
+    let path_changed = cache.cache_file_path.as_ref() != Some(&cache_path);
+    #[cfg(not(target_arch = "wasm32"))]
+    if path_changed || cache.vault.is_none() {
+        cache.vault = SharedDeviceVault::open(&vault_path).ok();
+    }
+    if path_changed {
         cache.cache_file_path = Some(cache_path);
         cache.load_snapshots_from_disk();
     }
+}
+
+/// Returns the active bridge [`SharedDeviceVault`] if initialized via
+/// [`init_tag_cache_from_store_path`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn active_bridge_vault() -> Option<SharedDeviceVault> {
+    device_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .vault
+        .clone()
+}
+
+/// Builds a real vault-backed [`VaultAuthenticator`] for a bridge session,
+/// binding `dev` to the canonical physical target identity of `device_key`.
+pub(crate) fn build_bridge_authenticator(dev: DeviceId, device_key: &str) -> VaultAuthenticator {
+    let target = PhysicalTargetId::canonicalize(&RouteAlias::new(device_key));
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut auth = match active_bridge_vault() {
+        Some(vault) => VaultAuthenticator::with_vault(vault),
+        None => VaultAuthenticator::unclaimed_only(),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut auth = VaultAuthenticator::unclaimed_only();
+    auth.bind_device(dev, target.as_str());
+    auth
+}
+
+/// Returns `true` when an upload error indicates a stale cached device config
+/// (e.g., `START` `SizeMismatch`, `CompressionUnsupported`, or `RawSizeMismatch`)
+/// that requires invalidating the cached config and forcing a fresh `CONFIG_READ`.
+pub(crate) fn should_invalidate_cache_for_upload_error(err: &UpdateError) -> bool {
+    let text = format!("{err:?}");
+    text.contains("SizeMismatch")
+        || text.contains("CompressionUnsupported")
+        || text.contains("RawSizeMismatch")
 }
 
 /// Discards any pre-dithered frame associated with `job_id` when the job is

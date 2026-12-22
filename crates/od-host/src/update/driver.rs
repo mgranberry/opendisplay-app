@@ -811,6 +811,12 @@ where
         self.etag_counter = etag.wrapping_add(1).max(1);
     }
 
+    /// Configures whether jobs submitted by this driver require session
+    /// authentication through [`Coordinator`]'s [`Authenticator`] port.
+    pub fn set_require_auth(&mut self, require_auth: bool) {
+        self.permissions.require_auth = require_auth;
+    }
+
     /// Runs the coordinator/transport/timer loop until all [`Display`] handles are dropped
     /// and in-flight jobs finish, or the transport closes.
     pub async fn run(mut self) {

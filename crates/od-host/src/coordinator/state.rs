@@ -38,8 +38,13 @@ pub(crate) struct IdentityConflict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AuthSlot {
     Unauthenticated,
-    Authenticating { request_id: AuthRequestId },
-    Authenticated { expires_at: Option<u64> },
+    Authenticating {
+        request_id: AuthRequestId,
+    },
+    Authenticated {
+        expires_at: Option<u64>,
+        session_tag: u64,
+    },
 }
 
 #[derive(Debug)]

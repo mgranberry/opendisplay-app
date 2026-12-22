@@ -56,8 +56,12 @@ impl Sec2ConnectionFence {
         self.active == Some(conn)
     }
 
+    /// Returns `true` when an active connection has been recorded.
+    pub(crate) fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+
     /// Returns `true` when an event for `conn` belongs to the retired connection.
-    #[cfg(kani)]
     pub(crate) fn is_retired(&self, conn: ConnId) -> bool {
         self.retired == Some(conn)
     }

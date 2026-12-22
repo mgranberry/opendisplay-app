@@ -16,8 +16,9 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
+use od_host::auth::{VaultAuthTransport, VaultAuthenticator};
 use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
-use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+use od_host::coordinator::ports::MemoryStorage;
 use od_host::coordinator::types::{
     CallerId, CallerPermissions, ConnectionStateSnapshot, CoordinatorConfig, CoordinatorEffect,
     DeviceId, DeviceSnapshot, FailureReason, JobSpec, ResultLookup, RouteCapabilities, RouteKind,
@@ -36,11 +37,12 @@ use od_host::scripted::{
     build_scripted_display, drive_with_clock, find_scripted_device, load_named_fixture,
     scripted_devices, ScriptedDeviceProfile,
 };
-use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport};
+use od_host::sec2_client::parse_encryption_key_hex;
 use od_host::update::{
     AsyncClock, AsyncTransport, CompressionPolicy, Diff, Display, IndexedFrame, PartialRect,
     Region, Regions, UpdateError, UpdateKind, UpdateOptions, UpdateOutcome,
 };
+use od_host::vault::{AuthProtocol, KeyMaterial, SharedDeviceVault};
 use od_imaging::{ColorScheme, FrameLayout};
 
 const EXIT_OK: u8 = 0;
@@ -474,11 +476,11 @@ fn run_info(args: &[String]) -> u8 {
                     )
                     .expect("lan discovery");
                 let mut clock = SystemAsyncClock::new();
-                let mut auth = FakeAuthenticator::always_succeed(None);
+                let mut auth = build_cli_authenticator(dev, &ep, encryption_key);
                 let probe_res = if is_udp {
                     let raw_transport = UdpTransport::new(ep.clone(), clock.clone());
                     let mut sec_transport =
-                        Sec2AsyncTransport::new(raw_transport, encryption_key, max_payload);
+                        VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
                     block_on_single(probe_device(
                         &mut coord,
                         dev,
@@ -491,7 +493,7 @@ fn run_info(args: &[String]) -> u8 {
                     let raw_transport = TcpTransport::new(ep.clone(), clock.clone())
                         .with_connect_timeout(std::time::Duration::from_millis(probe_ms));
                     let mut sec_transport =
-                        Sec2AsyncTransport::new(raw_transport, encryption_key, max_payload);
+                        VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
                     block_on_single(probe_device(
                         &mut coord,
                         dev,
@@ -1179,14 +1181,11 @@ fn run_upload(args: &[String]) -> u8 {
                 )
                 .expect("lan discovery");
             let mut clock = SystemAsyncClock::new();
-            let mut auth = FakeAuthenticator::always_succeed(None);
+            let mut auth = build_cli_authenticator(dev, &ep, opts.encryption_key);
             if is_udp {
                 let raw_transport = UdpTransport::new(ep, clock.clone());
-                let mut transport = Sec2AsyncTransport::new(
-                    raw_transport.clone(),
-                    opts.encryption_key,
-                    max_payload,
-                );
+                let mut transport =
+                    VaultAuthTransport::new(raw_transport.clone(), auth.auth_handle(), max_payload);
                 let snap = match block_on_single(probe_device(
                     &mut coord,
                     dev,
@@ -1235,14 +1234,10 @@ fn run_upload(args: &[String]) -> u8 {
                             return EXIT_RUNTIME;
                         }
                     };
-                let (display, driver) = Display::new(
-                    dev,
-                    CallerId::new("od-cli"),
-                    coord,
-                    FakeAuthenticator::always_succeed(None),
-                    transport,
-                    clock,
-                );
+                let require_auth = auth.device_requires_auth(dev);
+                let (display, mut driver) =
+                    Display::new(dev, CallerId::new("od-cli"), coord, auth, transport, clock);
+                driver.set_require_auth(require_auth);
                 return block_on_pair(driver.run(), async {
                     run_upload_session(
                         &display,
@@ -1263,7 +1258,7 @@ fn run_upload(args: &[String]) -> u8 {
             let raw_transport = TcpTransport::new(ep, clock.clone())
                 .with_connect_timeout(std::time::Duration::from_millis(upload_timeout_ms));
             let mut transport =
-                Sec2AsyncTransport::new(raw_transport.clone(), opts.encryption_key, max_payload);
+                VaultAuthTransport::new(raw_transport.clone(), auth.auth_handle(), max_payload);
             let snap = match block_on_single(probe_device(
                 &mut coord,
                 dev,
@@ -1312,14 +1307,10 @@ fn run_upload(args: &[String]) -> u8 {
                         return EXIT_RUNTIME;
                     }
                 };
-            let (display, driver) = Display::new(
-                dev,
-                CallerId::new("od-cli"),
-                coord,
-                FakeAuthenticator::always_succeed(None),
-                transport,
-                clock,
-            );
+            let require_auth = auth.device_requires_auth(dev);
+            let (display, mut driver) =
+                Display::new(dev, CallerId::new("od-cli"), coord, auth, transport, clock);
+            driver.set_require_auth(require_auth);
             block_on_pair(driver.run(), async {
                 run_upload_session(
                     &display,
@@ -1634,21 +1625,56 @@ async fn select2<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(
     .await
 }
 
+pub(crate) fn open_cli_vault() -> Option<SharedDeviceVault> {
+    if let Ok(path) = env::var("OD_VAULT_PATH") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return SharedDeviceVault::open(trimmed).ok();
+        }
+    }
+    let home = env::var_os("HOME")?;
+    let path = std::path::PathBuf::from(home)
+        .join(".config")
+        .join("opendisplay")
+        .join("device_vault.sqlite3");
+    SharedDeviceVault::open(path).ok()
+}
+
+pub(crate) fn build_cli_authenticator(
+    dev: DeviceId,
+    device_key: &str,
+    encryption_key: Option<[u8; 16]>,
+) -> VaultAuthenticator {
+    let mut auth = match open_cli_vault() {
+        Some(vault) => VaultAuthenticator::with_vault(vault),
+        None => VaultAuthenticator::unclaimed_only(),
+    };
+    auth.bind_device(dev, device_key);
+    if let Some(key) = encryption_key {
+        auth = auth.with_override_key(AuthProtocol::Sec2Ecdh, KeyMaterial::from_bytes(key), None);
+    }
+    auth
+}
+
 async fn probe_device<T: AsyncTransport, C: AsyncClock>(
     coord: &mut Coordinator<MemoryStorage>,
     dev: DeviceId,
     transport: &mut T,
     clock: &mut C,
-    auth: &mut FakeAuthenticator,
+    auth: &mut VaultAuthenticator,
     disconnect_after: bool,
 ) -> Result<DeviceSnapshot, String> {
     let caller = CallerId::new("od-cli-probe");
     let now = clock.now_ms();
+    let permissions = CallerPermissions {
+        require_auth: auth.device_requires_auth(dev),
+        ..CallerPermissions::default()
+    };
     let ident_job = coord
         .submit_job(
             now,
             caller.clone(),
-            CallerPermissions::default(),
+            permissions,
             dev,
             RouteSelection::Automatic,
             JobSpec::ReadIdent,
@@ -1658,7 +1684,7 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
         .submit_job(
             now,
             caller.clone(),
-            CallerPermissions::default(),
+            permissions,
             dev,
             RouteSelection::Automatic,
             JobSpec::ReadConfig,
@@ -2287,7 +2313,6 @@ fn run_info_ble(
             return EXIT_USAGE;
         }
     };
-    let mut transport = Sec2AsyncTransport::new(raw_transport.clone(), encryption_key, raw_payload);
     let cfg = CoordinatorConfig {
         connect_timeout_ms: timeout_ms,
         write_timeout_ms: timeout_ms.min(10_000),
@@ -2315,7 +2340,9 @@ fn run_info_ble(
             },
         )
         .expect("ble discovery");
-    let mut auth = FakeAuthenticator::always_succeed(None);
+    let mut auth = build_cli_authenticator(dev, device_id, encryption_key);
+    let mut transport =
+        VaultAuthTransport::new(raw_transport.clone(), auth.auth_handle(), raw_payload);
     match block_on_single(probe_device(
         &mut coord,
         dev,
@@ -2407,8 +2434,6 @@ fn run_upload_ble(
             return EXIT_USAGE;
         }
     };
-    let mut transport =
-        Sec2AsyncTransport::new(raw_transport.clone(), opts.encryption_key, raw_payload);
     let cfg = CoordinatorConfig {
         connect_timeout_ms: timeout_ms,
         refresh_timeout_ms: timeout_ms,
@@ -2441,7 +2466,9 @@ fn run_upload_ble(
         )
         .expect("ble discovery");
 
-    let mut auth = FakeAuthenticator::always_succeed(None);
+    let mut auth = build_cli_authenticator(dev, device_id, opts.encryption_key);
+    let mut transport =
+        VaultAuthTransport::new(raw_transport.clone(), auth.auth_handle(), raw_payload);
     let snap = match block_on_single(probe_device(
         &mut coord,
         dev,
@@ -2494,14 +2521,10 @@ fn run_upload_ble(
         };
 
     raw_transport.reset_attempt_metrics();
-    let (display, driver) = Display::new(
-        dev,
-        CallerId::new("od-cli"),
-        coord,
-        FakeAuthenticator::always_succeed(None),
-        transport,
-        clock,
-    );
+    let require_auth = auth.device_requires_auth(dev);
+    let (display, mut driver) =
+        Display::new(dev, CallerId::new("od-cli"), coord, auth, transport, clock);
+    driver.set_require_auth(require_auth);
     let code = block_on_pair(driver.run(), async {
         run_upload_session(
             &display,
