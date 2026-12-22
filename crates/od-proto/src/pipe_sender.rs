@@ -99,6 +99,12 @@ pub struct TxCompletionResult {
 /// (including selectively acknowledged frames needed for GBN rewind recovery) until
 /// [`Self::release_below`] permits reclaiming them.
 pub trait ReplayStore {
+    /// Preflight check: returns `false` if the replay store cannot accept a new frame
+    /// of `payload_len` bytes. Checked before mutating `PipeTransfer` window state.
+    fn can_store(&self, _payload_len: usize) -> bool {
+        true
+    }
+
     /// Record the encoded payload bytes for newly assigned `idx`.
     /// On error, the sender leaves its state unchanged.
     fn store(&mut self, idx: FrameIndex, payload: &[u8]) -> Result<(), PipeSenderError>;
@@ -513,6 +519,9 @@ impl PipeSender {
             }
             if !self.can_reserve_write() {
                 return Ok(PipeSendStep::Wait(PipeWaitReason::WriteCreditsFull));
+            }
+            if !replay.can_store(payload.len()) {
+                return Err(PipeSenderError::ReplayFull);
             }
             let tx_id = self.peek_next_tx_id()?;
             let (idx, len) = self.transfer.next_data_frame(payload, out)?;
