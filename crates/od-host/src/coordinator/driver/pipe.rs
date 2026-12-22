@@ -135,8 +135,10 @@ impl PipeUploadDriver {
         let total_size = u32::try_from(raw_len)
             .map_err(|_| FailureReason::Protocol("image exceeds u32".into()))?;
 
-        // Pipe frames are bounded by PIPE_MAX_FRAME_IP even on higher-MTU routes (e.g. LAN).
-        let pipe_max_frame = max_payload.min(od_proto::pipe::PIPE_MAX_FRAME_IP as usize);
+        // Pipe frames default to wire::PIPE_MAX_FRAME (244) because older firmware rejects
+        // client_max_frame > 244 and pipelined CMD_DRIVE_WRITE_START (0x0085) has no
+        // max_frame negotiation field in its ACK (receiver caps at its transport PipeLimits).
+        let pipe_max_frame = max_payload.min(wire::PIPE_MAX_FRAME as usize);
         let max_proto_window = u8::try_from(wire::PIPE_ACK_MASK_BITS).unwrap_or(32);
         let clamped_window = req_window.clamp(1, max_proto_window);
         let clamped_ack_every = req_ack_every.clamp(1, clamped_window);

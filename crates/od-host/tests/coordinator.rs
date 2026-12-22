@@ -6712,7 +6712,8 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
     let mut auth = FakeAuthenticator::default();
     let caller = CallerId::new("r2");
 
-    // 1. Mid-MTU route (max_payload = 512 <= PIPE_MAX_FRAME_IP) selects Pipe and negotiates 512.
+    // 1. Mid-MTU route (PIPE_MAX_FRAME < max_payload < DIRECT_PREFERRED_MIN_PAYLOAD) still selects
+    //    Pipe and clamps client_max_frame to PIPE_MAX_FRAME (244) for compatibility.
     {
         let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
         let dev = coord
@@ -6764,7 +6765,7 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
             })
             .expect("Pipe START must succeed on mid-MTU route above PIPE_MAX_FRAME");
         let client_max_frame = u16::from_le_bytes([start_frame[6], start_frame[7]]);
-        assert_eq!(client_max_frame, 512);
+        assert_eq!(client_max_frame, wire::PIPE_MAX_FRAME as u16);
         assert_eq!(coord.lookup_result(1, &caller, job), ResultLookup::Pending);
     }
 
