@@ -452,6 +452,9 @@ where
     }
     let cmd_lo = u32::from(frame[1]);
 
+    let op = wire::CommandOpcode(u16::from(frame[1]));
+    let mut status_buf = [0u8; 3];
+
     if frame.len() == 2 && cmd_lo == wire::CMD_READ_IDENT {
         let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
         let send = match encode_ident_reply_with_flags(
@@ -460,7 +463,10 @@ where
             &mut reply_buf,
         ) {
             Ok(n) => &reply_buf[..n],
-            Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+            Err(_) => {
+                let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+                &status_buf[..n]
+            }
         };
         send_reply(send).await?;
         return Ok(ControlDispatchOutcome::Handled);
@@ -469,7 +475,10 @@ where
         let mut reply_buf = [0u8; MAX_PROBE_REPLY_LEN];
         let send = match encode_fw_version_reply(&mut reply_buf) {
             Ok(n) => &reply_buf[..n],
-            Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+            Err(_) => {
+                let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+                &status_buf[..n]
+            }
         };
         send_reply(send).await?;
         return Ok(ControlDispatchOutcome::Handled);
@@ -479,9 +488,15 @@ where
         let send = match control.msd_payload() {
             Some(msd) => match encode_msd_reply(&msd, &mut reply_buf) {
                 Ok(n) => &reply_buf[..n],
-                Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+                Err(_) => {
+                    let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+                    &status_buf[..n]
+                }
             },
-            None => &[wire::RESP_NACK as u8, frame[1]],
+            None => {
+                let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+                &status_buf[..n]
+            }
         };
         send_reply(send).await?;
         return Ok(ControlDispatchOutcome::Handled);
@@ -493,7 +508,10 @@ where
             let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
             let send = match encode_config_chunk(blob, idx, &mut cbuf) {
                 Ok(n) => &cbuf[..n],
-                Err(_) => &[wire::RESP_NACK as u8, frame[1]],
+                Err(_) => {
+                    let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+                    &status_buf[..n]
+                }
             };
             send_reply(send).await?;
         }
@@ -501,42 +519,54 @@ where
         return Ok(ControlDispatchOutcome::Handled);
     }
     if cmd_lo == wire::CMD_CONFIG_WRITE || cmd_lo == wire::CMD_CONFIG_CHUNK {
-        let mut nack_buf = [wire::RESP_NACK as u8, frame[1], 0];
         let mut reboot = false;
-        let send: &[u8] = if busy_for_config_write {
-            nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
-            &nack_buf
+        let reply_len = if busy_for_config_write {
+            ResponseEncoder::encode_nack(
+                op,
+                &[wire::OD_ERR_CONFIG_WRITE_BUSY as u8],
+                &mut status_buf,
+            )
+            .unwrap_or(0)
         } else {
             match config_writer.push(frame, config_scratch) {
-                ConfigWriteStep::PendingAck => &[wire::RESP_ACK as u8, frame[1]],
+                ConfigWriteStep::PendingAck => {
+                    ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0)
+                }
                 ConfigWriteStep::Complete(blob) => {
                     if !control.allow_write() {
-                        nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
-                        &nack_buf
+                        ResponseEncoder::encode_nack(
+                            op,
+                            &[wire::OD_ERR_CONFIG_WRITE_FAILED as u8],
+                            &mut status_buf,
+                        )
+                        .unwrap_or(0)
                     } else {
                         match control.commit_config(blob).await {
                             Ok(()) => {
                                 reboot = true;
-                                &[wire::RESP_ACK as u8, frame[1]]
+                                ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0)
                             }
-                            Err(ControlCommitError::Busy) => {
-                                nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_BUSY as u8;
-                                &nack_buf
-                            }
-                            Err(ControlCommitError::Failed) => {
-                                nack_buf[2] = wire::OD_ERR_CONFIG_WRITE_FAILED as u8;
-                                &nack_buf
-                            }
+                            Err(ControlCommitError::Busy) => ResponseEncoder::encode_nack(
+                                op,
+                                &[wire::OD_ERR_CONFIG_WRITE_BUSY as u8],
+                                &mut status_buf,
+                            )
+                            .unwrap_or(0),
+                            Err(ControlCommitError::Failed) => ResponseEncoder::encode_nack(
+                                op,
+                                &[wire::OD_ERR_CONFIG_WRITE_FAILED as u8],
+                                &mut status_buf,
+                            )
+                            .unwrap_or(0),
                         }
                     }
                 }
                 ConfigWriteStep::Nack(code) => {
-                    nack_buf[2] = code;
-                    &nack_buf
+                    ResponseEncoder::encode_nack(op, &[code], &mut status_buf).unwrap_or(0)
                 }
             }
         };
-        send_reply(send).await?;
+        send_reply(&status_buf[..reply_len]).await?;
         return Ok(if reboot {
             ControlDispatchOutcome::Reboot
         } else {
@@ -545,12 +575,12 @@ where
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
         let accepted = control.power_off();
-        let reply = if accepted {
-            [wire::RESP_ACK as u8, frame[1]]
+        let n = if accepted {
+            ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0)
         } else {
-            [wire::RESP_NACK as u8, frame[1]]
+            ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0)
         };
-        send_reply(&reply).await?;
+        send_reply(&status_buf[..n]).await?;
         return Ok(if accepted {
             ControlDispatchOutcome::Close
         } else {
@@ -558,8 +588,8 @@ where
         });
     }
     if frame.len() == 2 && cmd_lo == wire::CMD_REBOOT {
-        let ack = [wire::RESP_ACK as u8, frame[1]];
-        send_reply(&ack).await?;
+        let n = ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
         return Ok(ControlDispatchOutcome::Reboot);
     }
 

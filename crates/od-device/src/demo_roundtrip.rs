@@ -105,13 +105,16 @@ fn send(packed: &[u8; EXPECTED.len()]) -> [u8; EXPECTED.len()] {
     };
     assert_eq!(&scratch[..len], &[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
     upload.on_write_completed(token, &mut source_state.bind_slices(Some(packed), None));
-    let start_ack = [
-        wire::RESP_ACK as u8,
-        wire::RESP_DIRECT_WRITE_START_ACK as u8,
-    ];
+    let mut ack_buf = [0u8; 2];
+    let n = od_proto::response::ResponseEncoder::encode_ack(
+        wire::CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16),
+        &[],
+        &mut ack_buf,
+    )
+    .unwrap();
     upload
         .on_notification(
-            core::hint::black_box(&start_ack),
+            core::hint::black_box(&ack_buf[..n]),
             &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();
@@ -128,9 +131,15 @@ fn send(packed: &[u8; EXPECTED.len()]) -> [u8; EXPECTED.len()] {
     let mut delivered = [0; EXPECTED.len()];
     delivered.copy_from_slice(&scratch[2..len]);
     upload.on_write_completed(token, &mut source_state.bind_slices(Some(packed), None));
+    let n = od_proto::response::ResponseEncoder::encode_ack(
+        wire::CommandOpcode(wire::CMD_DIRECT_WRITE_DATA as u16),
+        &[],
+        &mut ack_buf,
+    )
+    .unwrap();
     upload
         .on_notification(
-            &[wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_DATA_ACK as u8],
+            &ack_buf[..n],
             &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();
@@ -147,18 +156,22 @@ fn send(packed: &[u8; EXPECTED.len()]) -> [u8; EXPECTED.len()] {
     assert_eq!(&scratch[..2], &[0x00, wire::CMD_DIRECT_WRITE_END as u8]);
     assert!(len >= 2);
     upload.on_write_completed(token, &mut source_state.bind_slices(Some(packed), None));
+    let n = od_proto::response::ResponseEncoder::encode_ack(
+        wire::CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16),
+        &[],
+        &mut ack_buf,
+    )
+    .unwrap();
     upload
         .on_notification(
-            &[wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_END_ACK as u8],
+            &ack_buf[..n],
             &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();
+    let n = od_proto::response::ResponseEncoder::encode_refresh_success(&mut ack_buf).unwrap();
     let done = upload
         .on_notification(
-            &[
-                wire::RESP_ACK as u8,
-                wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-            ],
+            &ack_buf[..n],
             &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();

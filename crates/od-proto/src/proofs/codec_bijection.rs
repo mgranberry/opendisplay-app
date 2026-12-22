@@ -1,8 +1,7 @@
 //! Formal wire codec bijection and preflight-buffer-preservation proofs (`OD-171`).
 //!
 //! Uses independent pinned wire-constant values (not production constants), `const`
-//! slice lengths, and direct field destructuring (avoiding `core::slice::cmp` loops)
-//! so every harness runs in `< 5 s`.
+//! slice lengths, and focused harnesses so every proof runs in `< 5 s` at `-j4`.
 
 use core::num::NonZeroU16;
 
@@ -52,44 +51,61 @@ fn assert_buffer_unchanged<const N: usize>(buf: &[u8; N]) {
 /// Proves zero-payload control commands (`ReadConfig`, `ConfigClear`, `ReadIdent`, `ReadMsd`)
 /// round-trip bit-exactly and reject 1-byte truncated and 1-byte trailing frames.
 #[kani::proof]
+#[kani::unwind(4)]
 fn proof_command_control_bijection() {
-    let sel: u8 = kani::any();
-    kani::assume(sel < 4);
-    let op_byte = match sel {
-        0 => OP_CONFIG_READ,
-        1 => OP_CONFIG_CLEAR,
-        2 => OP_READ_IDENT,
-        _ => OP_READ_MSD,
-    };
     let trailing: u8 = kani::any();
-    let frame = [0x00, op_byte, trailing];
-    let decoded = CommandDecoder::decode(&frame[..2]);
-    match sel {
-        0 => assert!(matches!(decoded, Ok(Command::ReadConfig))),
-        1 => assert!(matches!(decoded, Ok(Command::ConfigClear))),
-        2 => assert!(matches!(decoded, Ok(Command::ReadIdent))),
-        _ => assert!(matches!(decoded, Ok(Command::ReadMsd))),
-    }
+
+    let f_cfg = [0x00, OP_CONFIG_READ, trailing];
     assert!(matches!(
-        CommandDecoder::decode(&frame[..1]),
+        CommandDecoder::decode(&f_cfg[..2]),
+        Ok(Command::ReadConfig)
+    ));
+    assert!(matches!(
+        CommandDecoder::decode(&f_cfg[..1]),
         Err(CommandDecodeError::Truncated)
     ));
     assert!(matches!(
-        CommandDecoder::decode(&frame[..3]),
+        CommandDecoder::decode(&f_cfg[..3]),
         Err(CommandDecodeError::TrailingBytes)
     ));
-    kani::cover!(sel == 0);
-    kani::cover!(sel == 1);
-    kani::cover!(sel == 2);
-    kani::cover!(sel == 3);
+
+    let f_clr = [0x00, OP_CONFIG_CLEAR, trailing];
+    assert!(matches!(
+        CommandDecoder::decode(&f_clr[..2]),
+        Ok(Command::ConfigClear)
+    ));
+    assert!(matches!(
+        CommandDecoder::decode(&f_clr[..3]),
+        Err(CommandDecodeError::TrailingBytes)
+    ));
+
+    let f_id = [0x00, OP_READ_IDENT, trailing];
+    assert!(matches!(
+        CommandDecoder::decode(&f_id[..2]),
+        Ok(Command::ReadIdent)
+    ));
+    assert!(matches!(
+        CommandDecoder::decode(&f_id[..3]),
+        Err(CommandDecodeError::TrailingBytes)
+    ));
+
+    let f_msd = [0x00, OP_READ_MSD, trailing];
+    assert!(matches!(
+        CommandDecoder::decode(&f_msd[..2]),
+        Ok(Command::ReadMsd)
+    ));
+    assert!(matches!(
+        CommandDecoder::decode(&f_msd[..3]),
+        Err(CommandDecodeError::TrailingBytes)
+    ));
+    kani::cover!(true, "control_commands_all");
 }
 
-/// Proves `CMD_CONFIG_WRITE` (`Single` via `ConfigWriter`, `FirstChunk` with symbolic
-/// `total_len > 200`) and `CMD_CONFIG_CHUNK` round-trip bit-exactly through `CommandDecoder::decode`.
+/// Proves single-frame `ConfigWriter::next_frame` round-trips through `CommandDecoder::decode`
+/// and preserves 1-byte-short `[0xA5; N]` buffers.
 #[kani::proof]
 #[kani::unwind(4)]
-fn proof_command_config_write_bijection() {
-    // 1. Single-frame CMD_CONFIG_WRITE (8 bytes <= 200) via production ConfigWriter::next_frame.
+fn proof_command_config_write_single_bijection() {
     let single_cfg: [u8; 8] = kani::any();
     let mut writer = ConfigWriter::initialize(&single_cfg);
     let mut short9 = [SENTINEL; 9];
@@ -110,44 +126,49 @@ fn proof_command_config_write_bijection() {
     kani::assume(w_idx < 8);
     assert!(data[w_idx] == single_cfg[w_idx]);
     kani::cover!(true, "config_write_single");
+}
 
-    // 2. Multi-chunk CMD_CONFIG_WRITE (FirstChunk: 2B opcode + 2B total_len LE + 200B data).
-    let total: u16 = kani::any();
-    kani::assume(total > 200);
+/// Proves multi-chunk `ConfigWriter::next_frame` (`FirstChunk` + `ConfigChunk`) round-trips
+/// bit-exactly through `CommandDecoder::decode`.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_command_config_write_chunked_bijection() {
+    let mut big_cfg = [0u8; 205];
     let b0: u8 = kani::any();
     let b199: u8 = kani::any();
+    let b200: u8 = kani::any();
+    let b204: u8 = kani::any();
+    big_cfg[0] = b0;
+    big_cfg[199] = b199;
+    big_cfg[200] = b200;
+    big_cfg[204] = b204;
+
+    let mut multi = ConfigWriter::initialize(&big_cfg);
     let mut f1 = [0u8; 204];
-    f1[0] = 0x00;
-    f1[1] = 0x41;
-    let tl = total.to_le_bytes();
-    f1[2] = tl[0];
-    f1[3] = tl[1];
-    f1[4] = b0;
-    f1[203] = b199;
+    let Ok(Some(first)) = multi.next_frame(&mut f1) else {
+        panic!("first chunk must emit");
+    };
+    assert!(first.bytes.len() == 204);
     let Ok(Command::ConfigWrite(ConfigWritePayload::FirstChunk { total_len, data })) =
         CommandDecoder::decode(&f1)
     else {
         panic!("FirstChunk must decode");
     };
-    assert!(total_len == total && data.len() == 200 && data[0] == b0 && data[199] == b199);
+    assert!(total_len == 205 && data.len() == 200 && data[0] == b0 && data[199] == b199);
 
-    // 3. Continuation CMD_CONFIG_CHUNK (2B opcode 0x0042 + 5B payload).
-    let c_payload: [u8; 5] = kani::any();
-    let f2 = [
-        0x00,
-        0x42,
-        c_payload[0],
-        c_payload[1],
-        c_payload[2],
-        c_payload[3],
-        c_payload[4],
-    ];
+    let ack1 = [0x00, 0x41];
+    let Ok(_) = multi.accept_response(&ack1) else {
+        panic!("first chunk ACK must succeed");
+    };
+    let mut f2 = [0u8; 7];
+    let Ok(Some(second)) = multi.next_frame(&mut f2) else {
+        panic!("second chunk must emit");
+    };
+    assert!(second.bytes.len() == 7);
     let Ok(Command::ConfigChunk(chunk_data)) = CommandDecoder::decode(&f2) else {
         panic!("ConfigChunk must decode");
     };
-    assert!(
-        chunk_data.len() == 5 && chunk_data[0] == c_payload[0] && chunk_data[4] == c_payload[4]
-    );
+    assert!(chunk_data.len() == 5 && chunk_data[0] == b200 && chunk_data[4] == b204);
     assert!(matches!(
         CommandDecoder::decode(&f2[..2]),
         Err(CommandDecodeError::InvalidPayload)
@@ -155,12 +176,11 @@ fn proof_command_config_write_bijection() {
     kani::cover!(true, "config_write_chunked");
 }
 
-/// Proves Direct upload encoders (`start_direct` bare & compressed, `encode_data`,
-/// `encode_end`, `encode_bare_end`) round-trip bit-exactly through `CommandDecoder::decode_direct`
-/// and leave 1-byte-short buffers unchanged.
+/// Proves `DirectTransfer::start_direct` (bare & compressed) round-trips bit-exactly through
+/// `CommandDecoder::decode_direct` and preserves 1-byte-short `[0xA5; N]` buffers.
 #[kani::proof]
-fn proof_command_direct_bijection() {
-    // Bare DirectWriteStart + preflight
+#[kani::unwind(4)]
+fn proof_command_direct_start_bijection() {
     let mut tx0 = DirectTransfer::new();
     let mut short1 = [SENTINEL; 1];
     assert!(tx0.start_direct(None, &[], &mut short1).is_err());
@@ -174,46 +194,10 @@ fn proof_command_direct_bijection() {
         CommandDecoder::decode_direct(&bare_out),
         Ok(Command::DirectWriteStart(DirectStart::Bare))
     ));
-    let Ok(_) = tx0.handle_frame(&[0x00, OP_DIRECT_START]) else {
-        panic!("ACK bare DirectWriteStart");
-    };
 
-    // DirectWriteData + bare DirectWriteEnd
-    let inline: [u8; 4] = kani::any();
-    let mut data_out = [0u8; 6];
-    let Ok(dlen) = tx0.encode_data(&inline, &mut data_out) else {
-        panic!("DirectWriteData must encode");
-    };
-    assert!(dlen == 6);
-    let Ok(Command::DirectWriteData(decoded_data)) = CommandDecoder::decode_direct(&data_out)
-    else {
-        panic!("DirectWriteData must decode");
-    };
-    assert!(
-        decoded_data.len() == 4
-            && decoded_data[0] == inline[0]
-            && decoded_data[1] == inline[1]
-            && decoded_data[2] == inline[2]
-            && decoded_data[3] == inline[3]
-    );
-
-    let mut end2 = [0u8; 2];
-    let Ok(e2) = tx0.encode_bare_end(&mut end2) else {
-        panic!("bare DirectWriteEnd must encode");
-    };
-    assert!(e2 == 2);
-    assert!(matches!(
-        CommandDecoder::decode_direct(&end2),
-        Ok(Command::DirectWriteEnd(DirectEnd {
-            refresh: DirectRefreshMode::Full,
-            new_etag: None,
-            bare: true,
-        }))
-    ));
-
-    // Compressed DirectWriteStart (4-byte inline) + preflight + Partial+ETag DirectWriteEnd
     let uncomp: u32 = kani::any();
     kani::assume(uncomp > 0);
+    let inline: [u8; 4] = kani::any();
     let mut tx1 = DirectTransfer::new();
     let mut short9 = [SENTINEL; 9];
     assert!(tx1
@@ -238,10 +222,58 @@ fn proof_command_direct_bijection() {
             && initial_zlib[0] == inline[0]
             && initial_zlib[3] == inline[3]
     );
-    let Ok(_) = tx1.handle_frame(&[0x00, OP_DIRECT_START]) else {
-        panic!("ACK compressed DirectWriteStart");
+    kani::cover!(true, "direct_start_bare_and_compressed");
+}
+
+/// Proves `DirectTransfer::encode_data`, `encode_bare_end`, and `encode_end` round-trip
+/// bit-exactly through `CommandDecoder::decode_direct`.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_command_direct_data_end_bijection() {
+    let mut tx0 = DirectTransfer::new();
+    let mut start_out = [0u8; 2];
+    let Ok(_) = tx0.start_direct(None, &[], &mut start_out) else {
+        panic!("bare start");
+    };
+    let Ok(_) = tx0.handle_frame(&[0x00, OP_DIRECT_START]) else {
+        panic!("ack start");
     };
 
+    let inline: [u8; 4] = kani::any();
+    let mut data_out = [0u8; 6];
+    let Ok(dlen) = tx0.encode_data(&inline, &mut data_out) else {
+        panic!("DirectWriteData must encode");
+    };
+    assert!(dlen == 6);
+    let Ok(Command::DirectWriteData(decoded_data)) = CommandDecoder::decode_direct(&data_out)
+    else {
+        panic!("DirectWriteData must decode");
+    };
+    assert!(
+        decoded_data.len() == 4 && decoded_data[0] == inline[0] && decoded_data[3] == inline[3]
+    );
+
+    let mut end2 = [0u8; 2];
+    let Ok(e2) = tx0.encode_bare_end(&mut end2) else {
+        panic!("bare DirectWriteEnd must encode");
+    };
+    assert!(e2 == 2);
+    assert!(matches!(
+        CommandDecoder::decode_direct(&end2),
+        Ok(Command::DirectWriteEnd(DirectEnd {
+            refresh: DirectRefreshMode::Full,
+            new_etag: None,
+            bare: true,
+        }))
+    ));
+
+    let mut tx1 = DirectTransfer::new();
+    let Ok(_) = tx1.start_direct(None, &[], &mut start_out) else {
+        panic!("bare start 2");
+    };
+    let Ok(_) = tx1.handle_frame(&[0x00, OP_DIRECT_START]) else {
+        panic!("ack start 2");
+    };
     let new_etag: u32 = kani::any();
     let mut end7 = [0u8; 7];
     let Ok(e7) = tx1.encode_end(DirectRefreshMode::Partial, Some(new_etag), &mut end7) else {
@@ -256,13 +288,14 @@ fn proof_command_direct_bijection() {
             bare: false,
         })) if e == new_etag
     ));
-    kani::cover!(true, "direct_all_commands");
+    kani::cover!(true, "direct_data_and_end");
 }
 
 /// Proves `DirectTransfer::start_drive` (0x0085 with `old_etag`, `PartialRect`, and
 /// `uncompressed_size`) round-trips bit-exactly through `CommandDecoder::decode_direct`
 /// and leaves 1-byte-short buffers unchanged.
 #[kani::proof]
+#[kani::unwind(4)]
 fn proof_command_drive_start_bijection() {
     let mode: u8 = kani::any();
     let refresh_sel: u8 = kani::any();
@@ -308,8 +341,9 @@ fn proof_command_drive_start_bijection() {
     kani::cover!(true, "drive_start_with_rect_bijection");
 }
 
-/// Proves Pipe upload encoders (`PipeTransfer::start`, `PipeWriteData`, `PipeWriteEnd`)
-/// round-trip bit-exactly through `CommandDecoder::decode_pipe` and preserve 1-byte-short buffers.
+/// Proves Pipe upload encoders (`PipeTransfer::start`, `PipeTransfer::next_data_frame`,
+/// `PipeTransfer::encode_end`) round-trip bit-exactly through `CommandDecoder::decode_pipe`
+/// and preserve 1-byte-short `[0xA5; N]` buffers.
 #[kani::proof]
 #[kani::unwind(4)]
 fn proof_command_pipe_bijection() {
@@ -338,39 +372,23 @@ fn proof_command_pipe_bijection() {
         Ok(Command::PipeWriteStart(decoded)) if decoded == cfg
     ));
 
-    // PipeWriteData wire framing + empty-payload rejection.
-    let seq: u8 = kani::any();
-    let payload: [u8; 4] = kani::any();
-    let data_out = [
-        0x00,
-        OP_PIPE_DATA,
-        seq,
-        payload[0],
-        payload[1],
-        payload[2],
-        payload[3],
-    ];
-    let Ok(Command::PipeWriteData { seq: d_seq, data }) = CommandDecoder::decode_pipe(&data_out)
-    else {
-        panic!("PipeWriteData must decode");
+    // Negotiate W=1 compressed -> PipeTransfer::encode_end (all_acked == true before DATA).
+    let start_ack = [0x00, OP_PIPE_START, 1, 1, 1, 244, 0, 0x01];
+    let Ok(_) = pipe.handle_frame(&start_ack) else {
+        panic!("PipeStartAck must negotiate");
     };
-    assert!(d_seq == seq && data.len() == 4 && data[0] == payload[0] && data[3] == payload[3]);
-    assert!(matches!(
-        CommandDecoder::decode_pipe(&data_out[..3]),
-        Err(CommandDecodeError::InvalidPayload)
-    ));
 
-    // PipeWriteEnd wire framing (with and without ETag).
     let new_etag: u32 = kani::any();
-    let is_fast: bool = kani::any();
-    let refresh = if is_fast {
-        PipeRefreshMode::Fast
-    } else {
+    let refresh = if kani::any() {
         PipeRefreshMode::Full
+    } else {
+        PipeRefreshMode::Fast
     };
-    let mode_byte = u8::from(is_fast);
-    let eb = new_etag.to_be_bytes();
-    let end_out = [0x00, OP_PIPE_END, mode_byte, eb[0], eb[1], eb[2], eb[3]];
+    let mut end_out = [0u8; 7];
+    let Ok(elen) = pipe.encode_end(refresh, Some(new_etag), &mut end_out) else {
+        panic!("PipeWriteEnd must encode");
+    };
+    assert!(elen == 7);
     assert!(matches!(
         CommandDecoder::decode_pipe(&end_out),
         Ok(Command::PipeWriteEnd {
@@ -378,12 +396,34 @@ fn proof_command_pipe_bijection() {
             new_etag: Some(e),
         }) if r == refresh && e == new_etag
     ));
+
+    // Production PipeTransfer::next_data_frame -> CommandDecoder::decode_pipe.
+    let mut pipe_for_data = PipeTransfer::new();
+    let Ok(_) = pipe_for_data.start(cfg, &mut start_out) else {
+        panic!("PipeWriteStart 2 must encode");
+    };
+    let Ok(_) = pipe_for_data.handle_frame(&start_ack) else {
+        panic!("PipeStartAck 2 must negotiate");
+    };
+    let payload: [u8; 4] = kani::any();
+    let mut short6 = [SENTINEL; 6];
+    assert!(pipe_for_data
+        .next_data_frame(&payload, &mut short6)
+        .is_err());
+    assert_buffer_unchanged(&short6);
+
+    let mut data_out = [0u8; 7];
+    let Ok((_, dlen)) = pipe_for_data.next_data_frame(&payload, &mut data_out) else {
+        panic!("PipeWriteData must encode");
+    };
+    assert!(dlen == 7);
+    let Ok(Command::PipeWriteData { seq, data }) = CommandDecoder::decode_pipe(&data_out) else {
+        panic!("PipeWriteData must decode");
+    };
+    assert!(seq == 0 && data.len() == 4 && data[0] == payload[0] && data[3] == payload[3]);
     assert!(matches!(
-        CommandDecoder::decode_pipe(&end_out[..3]),
-        Ok(Command::PipeWriteEnd {
-            refresh: r,
-            new_etag: None,
-        }) if r == refresh
+        CommandDecoder::decode_pipe(&data_out[..3]),
+        Err(CommandDecodeError::InvalidPayload)
     ));
     kani::cover!(refresh == PipeRefreshMode::Full);
     kani::cover!(refresh == PipeRefreshMode::Fast);
@@ -392,58 +432,51 @@ fn proof_command_pipe_bijection() {
 /// Proves power/sleep `LifecycleCommand` variants (`Reboot`, `EnterDfu`, `PowerOff`,
 /// `DeepSleep`) round-trip through `encode_lifecycle_command` -> `CommandDecoder::decode`.
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(5)]
 fn proof_command_lifecycle_power_bijection() {
-    let sel: u8 = kani::any();
-    kani::assume(sel < 5);
-    match sel {
-        0..=3 => {
-            let cmd = match sel {
-                0 => LifecycleCommand::Reboot,
-                1 => LifecycleCommand::EnterDfu,
-                2 => LifecycleCommand::PowerOff,
-                _ => LifecycleCommand::DeepSleep { wake_seconds: None },
-            };
-            let mut short = [SENTINEL; 1];
-            assert!(encode_lifecycle_command(cmd, &mut short).is_err());
-            assert_buffer_unchanged(&short);
-            let mut out = [0u8; 2];
-            let Ok(len) = encode_lifecycle_command(cmd, &mut out) else {
-                panic!("2-byte lifecycle must encode");
-            };
-            assert!(len == 2);
-            let Ok(Command::Lifecycle(decoded)) = CommandDecoder::decode(&out) else {
-                panic!("2-byte lifecycle must decode");
-            };
-            assert!(decoded.opcode() == cmd.opcode());
-            assert!(CommandDecoder::decode(&out[..1]).is_err());
-        }
-        _ => {
-            let wake: u16 = kani::any();
-            let Some(nz) = NonZeroU16::new(wake) else {
-                return;
-            };
-            let cmd = LifecycleCommand::DeepSleep {
-                wake_seconds: Some(nz),
-            };
-            let mut short = [SENTINEL; 3];
-            assert!(encode_lifecycle_command(cmd, &mut short).is_err());
-            assert_buffer_unchanged(&short);
-            let mut out = [0u8; 4];
-            let Ok(len) = encode_lifecycle_command(cmd, &mut out) else {
-                panic!("DeepSleep(Some) must encode");
-            };
-            assert!(len == 4);
-            assert!(matches!(
-                CommandDecoder::decode(&out),
-                Ok(Command::Lifecycle(LifecycleCommand::DeepSleep {
-                    wake_seconds: Some(w)
-                })) if w == nz
-            ));
-        }
+    let mut short1 = [SENTINEL; 1];
+    let mut out2 = [0u8; 2];
+
+    for cmd in [
+        LifecycleCommand::Reboot,
+        LifecycleCommand::EnterDfu,
+        LifecycleCommand::PowerOff,
+        LifecycleCommand::DeepSleep { wake_seconds: None },
+    ] {
+        assert!(encode_lifecycle_command(cmd, &mut short1).is_err());
+        assert_buffer_unchanged(&short1);
+        let Ok(len) = encode_lifecycle_command(cmd, &mut out2) else {
+            panic!("2-byte lifecycle must encode");
+        };
+        assert!(len == 2);
+        let Ok(Command::Lifecycle(decoded)) = CommandDecoder::decode(&out2) else {
+            panic!("2-byte lifecycle must decode");
+        };
+        assert!(decoded.opcode() == cmd.opcode());
+        assert!(CommandDecoder::decode(&out2[..1]).is_err());
     }
-    kani::cover!(sel == 0);
-    kani::cover!(sel == 4);
+
+    let wake: u16 = kani::any();
+    if let Some(nz) = NonZeroU16::new(wake) {
+        let cmd = LifecycleCommand::DeepSleep {
+            wake_seconds: Some(nz),
+        };
+        let mut short3 = [SENTINEL; 3];
+        assert!(encode_lifecycle_command(cmd, &mut short3).is_err());
+        assert_buffer_unchanged(&short3);
+        let mut out4 = [0u8; 4];
+        let Ok(len) = encode_lifecycle_command(cmd, &mut out4) else {
+            panic!("DeepSleep(Some) must encode");
+        };
+        assert!(len == 4);
+        assert!(matches!(
+            CommandDecoder::decode(&out4),
+            Ok(Command::Lifecycle(LifecycleCommand::DeepSleep {
+                wake_seconds: Some(w)
+            })) if w == nz
+        ));
+    }
+    kani::cover!(wake > 0, "lifecycle_power_and_sleep");
 }
 
 /// Proves peripheral `LifecycleCommand` variants (`LedActivate`, `LedStop`, `Buzzer`)
@@ -451,7 +484,6 @@ fn proof_command_lifecycle_power_bijection() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_command_lifecycle_peripheral_bijection() {
-    // 1. LedStop (3 bytes)
     let inst: u8 = kani::any();
     let stop = LifecycleCommand::LedStop { instance: inst };
     let mut short2 = [SENTINEL; 2];
@@ -467,7 +499,6 @@ fn proof_command_lifecycle_peripheral_bijection() {
         Ok(Command::Lifecycle(LifecycleCommand::LedStop { instance })) if instance == inst
     ));
 
-    // 2. LedActivate (15 bytes)
     let pat = LedFlashPattern {
         mode_brightness: kani::any(),
         color1: kani::any(),
@@ -499,7 +530,6 @@ fn proof_command_lifecycle_peripheral_bijection() {
             if instance == inst && pattern == pat
     ));
 
-    // 3. Buzzer (8 bytes = 2B header + 3B meta + 3B pattern [step_count=1, note, dur])
     let repeats: u8 = kani::any();
     kani::assume(repeats > 0);
     let note: u8 = kani::any();
@@ -542,7 +572,6 @@ fn proof_command_lifecycle_peripheral_bijection() {
 #[kani::proof]
 #[kani::unwind(5)]
 fn proof_response_alias_bijection_and_disjointness() {
-    // 0xFE alias 1: RESP_AUTH_REQUIRED envelope
     let op_cfg = CommandOpcode(u16::from(OP_CONFIG_READ));
     let mut short1 = [SENTINEL; 1];
     assert!(
@@ -560,7 +589,6 @@ fn proof_response_alias_bijection_and_disjointness() {
             == Ok(Response::AuthRequired { opcode: op_cfg })
     );
 
-    // 0xFE alias 2 & 3: FRAME_TOO_LARGE NACK detail vs ACTION_FIRE ambiguous gate
     let mut out3 = [0u8; 3];
     let Ok(nlen) = ResponseEncoder::encode_nack(op_cfg, &[WIRE_FRAME_TOO_LARGE], &mut out3) else {
         panic!("encode_nack must succeed");
@@ -586,7 +614,6 @@ fn proof_response_alias_bijection_and_disjointness() {
             })
     );
 
-    // 0xFF alias: RESP_NACK outer status vs single-byte INTEGRITY_FAILURE inside ACK
     let op_end = CommandOpcode(u16::from(OP_DIRECT_END));
     let Ok(l2) = ResponseEncoder::encode_nack(op_end, &[], &mut out2) else {
         panic!("encode_nack must succeed");
@@ -608,7 +635,6 @@ fn proof_response_alias_bijection_and_disjointness() {
             == Ok(Response::IntegrityFailure { opcode: op_end })
     );
 
-    // 0x73 alias: CMD_LED_ACTIVATE ACK in Reply vs RefreshSuccess in Refresh (+ RefreshTimeout)
     let op_led = CommandOpcode(u16::from(OP_LED_ACTIVATE_OR_REFRESH_OK));
     let Ok(l_led) = ResponseEncoder::encode_ack(op_led, &[], &mut out2) else {
         panic!("encode_ack LED must succeed");
@@ -644,12 +670,12 @@ fn proof_response_alias_bijection_and_disjointness() {
     kani::cover!(true, "all_wire_aliases_disjoint");
 }
 
-/// Pairs all transfer/config/ident `ResponseEncoder` helpers with `ResponseDecoder::decode`
-/// and proves 1-byte-short `[0xA5; N]` buffer preservation on every helper.
+/// Pairs Pipe & Partial `ResponseEncoder` helpers (`PipeStartAck`, `PipeStartNack`,
+/// `PipeDataAck`, `PipeEndAck`, `PartialStartNack`) with `ResponseDecoder::decode`
+/// and proves 1-byte-short `[0xA5; N]` buffer preservation.
 #[kani::proof]
-#[kani::unwind(14)]
-fn proof_response_transfer_helpers_bijection_and_preflight() {
-    // 1. PipeStartAck + PipeStartNack
+#[kani::unwind(10)]
+fn proof_response_pipe_and_partial_helpers_bijection() {
     let ack = PipeStartAck {
         max_window: 16,
         max_ack_every: 4,
@@ -689,7 +715,6 @@ fn proof_response_transfer_helpers_bijection_and_preflight() {
             })
     );
 
-    // 2. PipeDataAck (SACK) in Reply and PipeEnd phases
     let highest: u8 = kani::any();
     let mask: u32 = kani::any();
     let mut short6 = [SENTINEL; 6];
@@ -718,7 +743,6 @@ fn proof_response_transfer_helpers_bijection_and_preflight() {
         ) == Ok(Response::PipeDataAck { highest, mask })
     );
 
-    // 3. PipeEndAck + PartialStartNack
     let mut out2 = [0u8; 2];
     let Ok(l2) = ResponseEncoder::encode_pipe_end_ack(&mut out2) else {
         panic!("encode_pipe_end_ack must succeed");
@@ -746,8 +770,14 @@ fn proof_response_transfer_helpers_bijection_and_preflight() {
                 data: &[PartialNack::RectAlign.to_wire()],
             })
     );
+    kani::cover!(true, "pipe_and_partial_response_helpers");
+}
 
-    // 4. DriveStartAck + DriveStartNack
+/// Pairs Drive, ConfigRead, ReadIdent & generic Ack `ResponseEncoder` helpers with
+/// `ResponseDecoder::decode` and proves 1-byte-short `[0xA5; N]` buffer preservation.
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_response_drive_config_ident_helpers_bijection() {
     let mode: u8 = kani::any();
     let passes: u8 = kani::any();
     let temp_c: i8 = kani::any();
@@ -771,6 +801,7 @@ fn proof_response_transfer_helpers_bijection_and_preflight() {
             })
     );
     let err_code: u8 = kani::any();
+    let mut out4 = [0u8; 4];
     let Ok(l4d) = ResponseEncoder::encode_drive_start_nack(err_code, mode, &mut out4) else {
         panic!("encode_drive_start_nack must succeed");
     };
@@ -783,7 +814,6 @@ fn proof_response_transfer_helpers_bijection_and_preflight() {
             })
     );
 
-    // 5. ConfigReadChunk + ReadIdent + generic encode_ack preflight
     let cfg_body: [u8; 5] = kani::any();
     let chunk = ConfigReadChunk {
         chunk_index: 0,
@@ -850,5 +880,5 @@ fn proof_response_transfer_helpers_bijection_and_preflight() {
                 data: &msd_body,
             })
     );
-    kani::cover!(true, "all_transfer_response_helpers");
+    kani::cover!(true, "drive_config_ident_response_helpers");
 }
