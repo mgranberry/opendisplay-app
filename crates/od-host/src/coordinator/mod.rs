@@ -33,6 +33,7 @@ pub mod ports;
 mod routing;
 mod state;
 mod step_plan;
+mod turn;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -56,6 +57,10 @@ use routing::{route_permitted, select_eligible_route, validate_admission, Admiss
 use state::{
     ActiveJob, ActivePhase, AuthSlot, CleanupOutcome, DeviceState, IdentityConflict, InFlightWrite,
     LinkState, QueuedJob, RunningStepKind,
+};
+pub use turn::{
+    classify_wake_plan, min_live_deadline, resolve_deadline_tie, DeadlineTieOutcome, EffectBatch,
+    TurnOutput, WakePlan,
 };
 use types::{
     AccessError, AuthRequestId, CallerId, CallerPermissions, CancelError, CompoundStep,

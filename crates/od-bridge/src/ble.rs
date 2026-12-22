@@ -1936,6 +1936,7 @@ async fn run_probe_phase(
 
     let mut ident_done: Option<TerminalOutcome> = None;
     let mut cfg_done: Option<TerminalOutcome> = None;
+    let mut pending_event: Option<od_host::coordinator::CoordinatorEvent> = None;
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = transport
@@ -1944,7 +1945,8 @@ async fn run_probe_phase(
             return Ok(ProbeResult::Cancelled);
         }
         let now_ms = clock.now_ms();
-        let eff = coord.poll(now_ms, &mut auth);
+        let turn = coord.step_turn(now_ms, pending_event.take(), &mut auth);
+        let eff = turn.effects.into_vec();
         if !eff.is_empty() {
             transport.dispatch(eff, now_ms).await;
         }
@@ -1979,19 +1981,14 @@ async fn run_probe_phase(
         if let (Some(_), Some(_)) = (&ident_done, &cfg_done) {
             break;
         }
-        let deadline = coord.next_deadline();
-        match select2(
-            transport.next_event(),
-            deadline.map(|d| clock.sleep_until(d)),
-        )
-        .await
-        {
+        let sleep_fut = match turn.next_wake {
+            od_host::coordinator::WakePlan::Ready => continue,
+            od_host::coordinator::WakePlan::WaitUntil(d) => Some(clock.sleep_until(d)),
+            od_host::coordinator::WakePlan::Parked => None,
+        };
+        match select2(transport.next_event(), sleep_fut).await {
             Select2::First(Some(ev)) => {
-                let ev_ms = clock.now_ms();
-                let more = coord.handle_event(ev_ms, ev, &mut auth);
-                if !more.is_empty() {
-                    transport.dispatch(more, ev_ms).await;
-                }
+                pending_event = Some(ev);
             }
             Select2::First(None) => return Err("BLE transport closed during probe".to_owned()),
             Select2::Second(()) => {}
