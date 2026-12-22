@@ -455,6 +455,18 @@ where
         fn sec2_claim_window_s(&self) -> u16 {
             self.control.sec2_claim_window_s()
         }
+        fn sec2_claim_generation(&self) -> Option<u32> {
+            self.control.sec2_claim_generation()
+        }
+        fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+            self.control.try_reserve_sec2_claim(generation)
+        }
+        fn release_sec2_claim_reservation(&mut self, token: u32) {
+            self.control.release_sec2_claim_reservation(token);
+        }
+        fn consume_sec2_claim_reservation(&mut self, token: u32) {
+            self.control.consume_sec2_claim_reservation(token);
+        }
         fn consume_sec2_claim_mode(&mut self) {
             self.control.consume_sec2_claim_mode();
         }

@@ -41,6 +41,21 @@ pub trait BoardCrypto {
     fn sec2_claim_window_s(&self) -> u16 {
         0
     }
+    /// Active physical claim window generation (`None` when closed/expired, `A14`).
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        self.sec2_claim_mode().then_some(1)
+    }
+    /// Reserves `generation` exclusively before starting durable claim persistence,
+    /// returning a unique nonzero attempt token on success.
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        (self.sec2_claim_generation() == Some(generation)).then_some(generation)
+    }
+    /// Releases `token` reservation on failed claim persistence.
+    fn release_sec2_claim_reservation(&mut self, _token: u32) {}
+    /// Consumes `token` reservation after durable claim commit succeeds.
+    fn consume_sec2_claim_reservation(&mut self, _token: u32) {
+        self.consume_sec2_claim_mode();
+    }
     /// Consumes/closes the active physical claim window after durable claim commit.
     fn consume_sec2_claim_mode(&mut self) {}
 }
@@ -361,6 +376,21 @@ pub trait DeviceControl {
     /// Remaining seconds in the active physical claim window (`0` when closed).
     fn sec2_claim_window_s(&self) -> u16 {
         0
+    }
+    /// Active physical claim window generation (`None` when closed/expired, `A14`).
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        self.sec2_claim_mode().then_some(1)
+    }
+    /// Reserves `generation` exclusively before starting durable claim persistence,
+    /// returning a unique nonzero attempt token on success.
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        (self.sec2_claim_generation() == Some(generation)).then_some(generation)
+    }
+    /// Releases `token` reservation on failed claim persistence.
+    fn release_sec2_claim_reservation(&mut self, _token: u32) {}
+    /// Consumes `token` reservation after durable claim commit succeeds.
+    fn consume_sec2_claim_reservation(&mut self, _token: u32) {
+        self.consume_sec2_claim_mode();
     }
     /// Consumes/closes the active physical claim window after durable claim commit.
     fn consume_sec2_claim_mode(&mut self) {}

@@ -178,8 +178,10 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     supports_partial: true,
 };
 
-pub static CLAIM_WINDOW: od_device::security::ClaimWindow =
-    od_device::security::ClaimWindow::new();
+pub static CLAIM_WINDOW: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    od_device::security::ClaimWindow,
+> = embassy_sync::blocking_mutex::Mutex::new(od_device::security::ClaimWindow::new());
 
 /// Stable, non-zero 8-byte SEC2 device UID derived from factory Bluetooth eFuse MAC (`A15`).
 pub fn sec2_uid() -> [u8; 8] {
@@ -191,18 +193,38 @@ pub fn sec2_uid() -> [u8; 8] {
 /// Opens the bounded physical SEC2 claim window (`DEFAULT_CLAIM_WINDOW_SECS`, `A14`).
 pub fn open_claim_window() {
     let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.open(now_secs, od_device::security::DEFAULT_CLAIM_WINDOW_SECS);
+    CLAIM_WINDOW.lock(|w| {
+        w.open(now_secs, od_device::security::DEFAULT_CLAIM_WINDOW_SECS);
+    });
 }
 
 /// Remaining seconds in the active physical claim window (`0` when closed/expired).
 pub fn claim_window_remaining_s() -> u16 {
     let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.remaining_seconds(now_secs)
+    CLAIM_WINDOW.lock(|w| w.remaining_seconds(now_secs))
 }
 
-/// Consumes/closes the physical claim window after durable claim commit.
-pub fn consume_claim_window() {
-    CLAIM_WINDOW.consume();
+/// Active physical claim window generation (`None` when closed/expired).
+pub fn claim_window_generation() -> Option<u32> {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.lock(|w| w.active_generation(now_secs))
+}
+
+/// Reserves `generation` exclusively before starting durable claim persistence,
+/// returning a unique nonzero attempt token on success.
+pub fn try_reserve_claim_window(generation: u32) -> Option<u32> {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.lock(|w| w.try_reserve(now_secs, generation))
+}
+
+/// Releases `token` reservation on failed claim persistence.
+pub fn release_claim_window_reservation(token: u32) {
+    CLAIM_WINDOW.lock(|w| w.release_reservation(token));
+}
+
+/// Consumes `token` reservation after durable claim commit succeeds.
+pub fn consume_claim_window_reservation(token: u32) {
+    CLAIM_WINDOW.lock(|w| w.consume_reservation(token));
 }
 
 /// Single board-level crypto adapter shared across X4 BLE-only, concurrent BLE,
@@ -233,8 +255,20 @@ impl od_device::control::BoardCrypto for X4BoardCrypto {
         claim_window_remaining_s()
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        consume_claim_window();
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        claim_window_generation()
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        try_reserve_claim_window(generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        release_claim_window_reservation(token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        consume_claim_window_reservation(token);
     }
 }
 
@@ -318,8 +352,20 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        od_device::control::BoardCrypto::consume_sec2_claim_mode(&mut self.crypto);
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn current_config(&self) -> &[u8] {
@@ -793,8 +839,20 @@ impl ConfigPersistence for SharedBlePersistence {
         od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        od_device::control::BoardCrypto::consume_sec2_claim_mode(&mut self.crypto);
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn current_config(&self) -> &[u8] {
@@ -959,8 +1017,20 @@ impl od_device::control::DeviceControl for SharedWifiControl {
         od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        od_device::control::BoardCrypto::consume_sec2_claim_mode(&mut self.crypto);
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn power_off(&mut self) -> bool {

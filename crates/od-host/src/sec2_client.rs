@@ -23,24 +23,40 @@ use crate::update::AsyncTransport;
 pub const SEC2_H2D_OVERHEAD: usize = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
 
 /// Parses a 32-hex-character (16-byte) encryption key, allowing optional `0x` prefix.
+///
+/// Validates ASCII hex bytes without slicing on UTF-8 boundaries (`A18`) and
+/// never echoes supplied key material in error messages.
 pub fn parse_encryption_key_hex(input: &str) -> Result<[u8; CRYPTO_KEY_LEN], String> {
     let trimmed = input.trim();
     let hex = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
-    if hex.len() != CRYPTO_KEY_LEN * 2 {
+    let bytes = hex.as_bytes();
+    if let Some(pos) = bytes.iter().position(|b| !b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid non-hex character at byte offset {pos} in encryption key"
+        ));
+    }
+    if bytes.len() != CRYPTO_KEY_LEN * 2 {
         return Err(format!(
             "encryption key must be {} hex characters (16 bytes), got {}",
             CRYPTO_KEY_LEN * 2,
-            hex.len()
+            bytes.len()
         ));
     }
+    let hex_val = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => unreachable!("validated ascii hexdigit"),
+        }
+    };
     let mut key = [0u8; CRYPTO_KEY_LEN];
-    for (i, slot) in key.iter_mut().enumerate() {
-        let byte_str = &hex[i * 2..i * 2 + 2];
-        *slot = u8::from_str_radix(byte_str, 16)
-            .map_err(|_| format!("invalid hex byte '{byte_str}' in encryption key"))?;
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (slot, pair) in key.iter_mut().zip(pairs) {
+        *slot = (hex_val(pair[0]) << 4) | hex_val(pair[1]);
     }
     Ok(key)
 }
@@ -139,33 +155,71 @@ impl Sec2ClientSession {
         Ok(out)
     }
 
-    /// Opens an incoming D->H frame: decrypts `0xE5`-prefixed sealed records
-    /// with strict monotonic counter validation and passes plaintext frames through.
+    /// Returns `true` when an unsealed D->H frame is explicitly permitted inside
+    /// an active SEC2 session (`SECURITY_V2.md § 9.5`, `A17`):
+    /// - 3-byte session-gone `[0x00, cmd_lo, 0xFE]`
+    /// - plaintext ACK/NACK for an always-plaintext opcode (`0x0043/44/46/50/54/55/56`)
+    fn allows_unsealed_d2h(frame: &[u8]) -> bool {
+        if frame.len() < 2 {
+            return false;
+        }
+        if frame.len() == 3
+            && frame[0] == wire::RESP_ACK as u8
+            && frame[2] == wire::RESP_AUTH_REQUIRED as u8
+        {
+            return true;
+        }
+        (frame[0] == wire::RESP_ACK as u8 || frame[0] == wire::RESP_NACK as u8)
+            && is_always_plaintext_opcode(u16::from(frame[1]))
+    }
+
+    /// Opens an incoming D->H frame inside an active SEC2 session (`A17`):
+    /// - `0xE5`-prefixed frames MUST be complete sealed records (`>= 17 B`) with
+    ///   strictly increasing counter and valid AES-CCM tag; truncated `0xE5`
+    ///   envelopes are rejected.
+    /// - Unsealed frames are accepted ONLY if [`Self::allows_unsealed_d2h`] holds;
+    ///   unexpected plaintext application replies are rejected.
     pub fn open_d2h(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
+        if frame.is_empty() {
+            return Err("empty D->H frame inside active SEC2 session".into());
+        }
         let overhead = wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize;
-        if frame.len() < overhead || frame[0] != wire::OD_SEC2_SEALED_STATUS as u8 {
+        if frame[0] == wire::OD_SEC2_SEALED_STATUS as u8 {
+            if frame.len() < overhead {
+                return Err(format!(
+                    "truncated SEC2 sealed frame ({} B < {overhead} B)",
+                    frame.len()
+                ));
+            }
+            let ctr = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
+            if ctr == 0 || ctr == u32::MAX || ctr <= self.rx_counter {
+                return Err(format!(
+                    "SEC2 replay/invalid counter {ctr} (last={})",
+                    self.rx_counter
+                ));
+            }
+            let mut plain = frame[5..frame.len() - CRYPTO_TAG_LEN].to_vec();
+            let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
+                .try_into()
+                .expect("12-byte tag");
+            let nonce = sec2_nonce(true, ctr);
+            let aad = [
+                wire::OD_SEC2_VERSION as u8,
+                wire::OD_SEC2_SEALED_STATUS as u8,
+            ];
+            ccm_open_in_place(&SoftwareAes128, &self.k_d2h, &nonce, &aad, &mut plain, &tag)
+                .map_err(|_| "SEC2 D->H integrity verification failed".to_string())?;
+            self.rx_counter = ctr;
+            return Ok(plain);
+        }
+        if Self::allows_unsealed_d2h(frame) {
             return Ok(frame.to_vec());
         }
-        let ctr = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
-        if ctr == 0 || ctr == u32::MAX || ctr <= self.rx_counter {
-            return Err(format!(
-                "SEC2 replay/invalid counter {ctr} (last={})",
-                self.rx_counter
-            ));
-        }
-        let mut plain = frame[5..frame.len() - CRYPTO_TAG_LEN].to_vec();
-        let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
-            .try_into()
-            .expect("12-byte tag");
-        let nonce = sec2_nonce(true, ctr);
-        let aad = [
-            wire::OD_SEC2_VERSION as u8,
-            wire::OD_SEC2_SEALED_STATUS as u8,
-        ];
-        ccm_open_in_place(&SoftwareAes128, &self.k_d2h, &nonce, &aad, &mut plain, &tag)
-            .map_err(|_| "SEC2 D->H integrity verification failed".to_string())?;
-        self.rx_counter = ctr;
-        Ok(plain)
+        Err(format!(
+            "unexpected unsealed D->H frame ({} B, prefix 0x{:02x}) inside active SEC2 session",
+            frame.len(),
+            frame[0]
+        ))
     }
 }
 
@@ -328,17 +382,68 @@ impl<T> Sec2AsyncTransport<T> {
 }
 
 impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
-    async fn dispatch(&mut self, mut effects: Vec<CoordinatorEffect>, now_ms: u64) {
-        if let Some(sess) = self.session.as_mut() {
-            for effect in &mut effects {
-                if let CoordinatorEffect::Transmit { frame, .. } = effect {
-                    if let Ok(sealed) = sess.seal_h2d(frame) {
-                        *frame = sealed;
+    async fn dispatch(&mut self, effects: Vec<CoordinatorEffect>, now_ms: u64) {
+        if self.session.is_none() {
+            self.inner.dispatch(effects, now_ms).await;
+            return;
+        }
+        let mut sealed_effects = Vec::with_capacity(effects.len());
+        for effect in effects {
+            match effect {
+                CoordinatorEffect::Transmit {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                    frame,
+                } => {
+                    let Some(sess) = self.session.as_mut() else {
+                        return;
+                    };
+                    match sess.seal_h2d(&frame) {
+                        Ok(sealed) => sealed_effects.push(CoordinatorEffect::Transmit {
+                            device_id,
+                            handle,
+                            generation,
+                            write_id,
+                            frame: sealed,
+                        }),
+                        Err(reason) => {
+                            // Fail closed (A16): never transmit unsealed plaintext or any
+                            // remaining unsent batch frames; retire session and disconnect.
+                            self.session = None;
+                            self.pending_events
+                                .push_back(CoordinatorEvent::WriteFailed {
+                                    device_id,
+                                    handle,
+                                    generation,
+                                    write_id,
+                                    reason,
+                                });
+                            self.pending_events
+                                .push_back(CoordinatorEvent::Disconnected {
+                                    device_id,
+                                    handle,
+                                    generation,
+                                });
+                            self.inner
+                                .dispatch(
+                                    vec![CoordinatorEffect::Disconnect {
+                                        device_id,
+                                        handle,
+                                        generation,
+                                    }],
+                                    now_ms,
+                                )
+                                .await;
+                            return;
+                        }
                     }
                 }
+                other => sealed_effects.push(other),
             }
         }
-        self.inner.dispatch(effects, now_ms).await;
+        self.inner.dispatch(sealed_effects, now_ms).await;
     }
 
     async fn next_event(&mut self) -> Option<CoordinatorEvent> {
@@ -526,3 +631,6 @@ impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod regression;

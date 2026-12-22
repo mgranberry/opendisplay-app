@@ -192,8 +192,10 @@ fn log_transfer_timings(t: &TransferTimings) {
     );
 }
 
-pub static CLAIM_WINDOW: od_device::security::ClaimWindow =
-    od_device::security::ClaimWindow::new();
+pub static CLAIM_WINDOW: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    od_device::security::ClaimWindow,
+> = embassy_sync::blocking_mutex::Mutex::new(od_device::security::ClaimWindow::new());
 
 /// Stable, non-zero 8-byte SEC2 device UID derived from factory `FICR.DEVICEID` (`A15`).
 pub fn sec2_uid() -> [u8; 8] {
@@ -206,18 +208,38 @@ pub fn sec2_uid() -> [u8; 8] {
 /// Opens the bounded physical SEC2 claim window (`DEFAULT_CLAIM_WINDOW_SECS`, `A14`).
 pub fn open_claim_window() {
     let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.open(now_secs, od_device::security::DEFAULT_CLAIM_WINDOW_SECS);
+    CLAIM_WINDOW.lock(|w| {
+        w.open(now_secs, od_device::security::DEFAULT_CLAIM_WINDOW_SECS);
+    });
 }
 
 /// Remaining seconds in the active physical claim window (`0` when closed/expired).
 pub fn claim_window_remaining_s() -> u16 {
     let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.remaining_seconds(now_secs)
+    CLAIM_WINDOW.lock(|w| w.remaining_seconds(now_secs))
 }
 
-/// Consumes/closes the physical claim window after durable claim commit.
-pub fn consume_claim_window() {
-    CLAIM_WINDOW.consume();
+/// Active physical claim window generation (`None` when closed/expired).
+pub fn claim_window_generation() -> Option<u32> {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.lock(|w| w.active_generation(now_secs))
+}
+
+/// Reserves `generation` exclusively before starting durable claim persistence,
+/// returning a unique nonzero attempt token on success.
+pub fn try_reserve_claim_window(generation: u32) -> Option<u32> {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.lock(|w| w.try_reserve(now_secs, generation))
+}
+
+/// Releases `token` reservation on failed claim persistence.
+pub fn release_claim_window_reservation(token: u32) {
+    CLAIM_WINDOW.lock(|w| w.release_reservation(token));
+}
+
+/// Consumes `token` reservation after durable claim commit succeeds.
+pub fn consume_claim_window_reservation(token: u32) {
+    CLAIM_WINDOW.lock(|w| w.consume_reservation(token));
 }
 
 impl ConfigPersistence for NrfConfigPersistence<'_> {
@@ -237,8 +259,20 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         claim_window_remaining_s()
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        consume_claim_window();
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        claim_window_generation()
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        try_reserve_claim_window(generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        release_claim_window_reservation(token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        consume_claim_window_reservation(token);
     }
 
     fn current_config(&self) -> &[u8] {
@@ -400,8 +434,20 @@ impl ConfigPersistence for SharedBlePersistence<'_, '_> {
         claim_window_remaining_s()
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        consume_claim_window();
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        claim_window_generation()
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        try_reserve_claim_window(generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        release_claim_window_reservation(token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        consume_claim_window_reservation(token);
     }
 
     fn current_config(&self) -> &[u8] {
@@ -531,8 +577,20 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
         claim_window_remaining_s()
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        consume_claim_window();
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        claim_window_generation()
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        try_reserve_claim_window(generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        release_claim_window_reservation(token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        consume_claim_window_reservation(token);
     }
 
     fn temperature_c(&self) -> i8 {
@@ -621,8 +679,20 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
         claim_window_remaining_s()
     }
 
-    fn consume_sec2_claim_mode(&mut self) {
-        consume_claim_window();
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        claim_window_generation()
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        try_reserve_claim_window(generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        release_claim_window_reservation(token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        consume_claim_window_reservation(token);
     }
 
     fn temperature_c(&self) -> i8 {

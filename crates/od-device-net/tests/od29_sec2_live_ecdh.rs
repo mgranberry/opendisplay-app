@@ -1337,8 +1337,17 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
         fn sec2_claim_window_s(&self) -> u16 {
             self.window.remaining_seconds(self.now_secs.get())
         }
-        fn consume_sec2_claim_mode(&mut self) {
-            self.window.consume();
+        fn sec2_claim_generation(&self) -> Option<u32> {
+            self.window.active_generation(self.now_secs.get())
+        }
+        fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+            self.window.try_reserve(self.now_secs.get(), generation)
+        }
+        fn release_sec2_claim_reservation(&mut self, token: u32) {
+            self.window.release_reservation(token);
+        }
+        fn consume_sec2_claim_reservation(&mut self, token: u32) {
+            self.window.consume_reservation(token);
         }
         fn reboot(&mut self) -> ! {
             unreachable!()
@@ -1550,6 +1559,89 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
     );
     assert_eq!(st_exp[0][4] & (wire::OD_SEC2_SFLAG_CLAIM_MODE as u8), 0);
     assert_eq!(u16::from_le_bytes([st_exp[0][5], st_exp[0][6]]), 0);
+
+    // 3b. Expiry DURING a pending claim (after BEGIN, before NONCE) invalidates the pending claim!
+    control.now_secs.set(400);
+    control.window.open(400, DEFAULT_CLAIM_WINDOW_SECS);
+    let mut exp_rng = DeterministicRng(0x71);
+    let exp_kp = EphemeralKeyPair::generate(&mut exp_rng).unwrap();
+    let mut exp_nc = [0u8; 16];
+    exp_rng.fill_random(&mut exp_nc).unwrap();
+    let mut exp_cli = Sec2ClaimClient::new(uid, exp_kp.public_xy(), exp_nc);
+    let mut exp_body = [0u8; 128];
+    let exp_begin_len = exp_cli.encode_begin_body(100, &mut exp_body).unwrap();
+    let mut exp_begin_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        &exp_body[..exp_begin_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                62,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            exp_begin_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut exp_reasm = Sec2Reassembler::new();
+    let mut exp_begin_body = Vec::new();
+    for f in &exp_begin_replies {
+        if let Ok(Some(m)) = exp_reasm.push(f) {
+            exp_begin_body = m.body.to_vec();
+        }
+    }
+    let exp_nonce_len = exp_cli
+        .handle_begin_reply(&exp_begin_body, |p| exp_kp.agree(p), &mut exp_body)
+        .unwrap();
+    // Advance clock past deadline while claim is pending -> NONCE must be rejected!
+    control
+        .now_secs
+        .set(400 + u32::from(DEFAULT_CLAIM_WINDOW_SECS));
+    let mut exp_nonce_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_NONCE as u8,
+        &exp_body[..exp_nonce_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                65,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            exp_nonce_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        exp_nonce_replies,
+        vec![vec![
+            wire::RESP_NACK as u8,
+            wire::CMD_SEC_CLAIM as u8,
+            wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8,
+        ]]
+    );
 
     // 4. Reopen window, complete live 0x0055 claim, verify durable commit consumes window,
     //    then simulate reboot and verify 0x0056 mutual auth with UID read from CMD_SEC_STATUS!

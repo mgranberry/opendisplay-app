@@ -300,6 +300,12 @@ impl Sec2SessionDispatcher {
         self.frag_max = frag_max;
     }
 
+    /// Resets any pending claim state and partial fragments (e.g. on window expiry/replacement).
+    pub fn abort_pending_claim(&mut self) {
+        self.reassembler.reset();
+        self.claim.abort();
+    }
+
     /// Clears all in-flight fragment and handshake state on transport disconnect.
     pub fn on_disconnect(&mut self) {
         self.reassembler.reset();

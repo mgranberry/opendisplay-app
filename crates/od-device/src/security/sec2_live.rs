@@ -215,6 +215,7 @@ pub struct LiveSec2Session {
     rx_counter: u32,
     tx_counter: u32,
     bad_tags: u8,
+    pending_claim_gen: Option<u32>,
 }
 
 impl Drop for LiveSec2Session {
@@ -246,6 +247,7 @@ impl LiveSec2Session {
             rx_counter: 0,
             tx_counter: 0,
             bad_tags: 0,
+            pending_claim_gen: None,
         }
     }
 
@@ -283,6 +285,7 @@ impl LiveSec2Session {
     /// Clears all in-flight fragments, claim state, and session keys on disconnect.
     pub fn on_disconnect(&mut self) {
         self.dispatcher.on_disconnect();
+        self.pending_claim_gen = None;
         self.clear_session_keys();
     }
 
@@ -439,11 +442,43 @@ impl LiveSec2Session {
         if !is_sec2_handshake_frame(frame) {
             return (LiveSec2Outcome::Unhandled, None);
         }
-        if busy_for_commit && u32::from(frame[1]) == wire::CMD_SEC_CLAIM {
-            return (
-                LiveSec2Outcome::Error(wire::OD_SEC_ERR_BAD_STATE as u8),
-                None,
-            );
+        let is_claim = u32::from(frame[1]) == wire::CMD_SEC_CLAIM;
+        if is_claim {
+            if busy_for_commit {
+                return (
+                    LiveSec2Outcome::Error(wire::OD_SEC_ERR_BAD_STATE as u8),
+                    None,
+                );
+            }
+            let sub_op = frame.get(2).copied().map(u32::from);
+            match sub_op {
+                Some(wire::OD_SEC2_CLAIM_ABORT | wire::OD_SEC2_CLAIM_EXIT) => {
+                    self.pending_claim_gen = None;
+                }
+                Some(wire::OD_SEC2_CLAIM_BEGIN) => {
+                    let Some(live_gen) = control.sec2_claim_generation() else {
+                        self.pending_claim_gen = None;
+                        self.dispatcher.abort_pending_claim();
+                        return (
+                            LiveSec2Outcome::Error(wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8),
+                            None,
+                        );
+                    };
+                    self.pending_claim_gen = Some(live_gen);
+                }
+                Some(wire::OD_SEC2_CLAIM_NONCE | wire::OD_SEC2_CLAIM_CONFIRM) => {
+                    let live_gen = control.sec2_claim_generation();
+                    if live_gen.is_none() || self.pending_claim_gen != live_gen {
+                        self.pending_claim_gen = None;
+                        self.dispatcher.abort_pending_claim();
+                        return (
+                            LiveSec2Outcome::Error(wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8),
+                            None,
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
         let mut rng = FnRandomSource(|dest: &mut [u8]| control.fill_auth_random(dest));
         let Ok(keypair) = EphemeralKeyPair::generate(&mut rng) else {
@@ -500,6 +535,23 @@ impl LiveSec2Session {
                 session_timeout_s,
                 ..
             }) => {
+                let Some(claim_gen) = self.pending_claim_gen else {
+                    self.dispatcher.abort_pending_claim();
+                    return (
+                        LiveSec2Outcome::Error(wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8),
+                        None,
+                    );
+                };
+                let Some(claim_token) = control.try_reserve_sec2_claim(claim_gen) else {
+                    let err_code = if control.sec2_claim_generation() == Some(claim_gen) {
+                        wire::OD_SEC_ERR_BUSY as u8
+                    } else {
+                        wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8
+                    };
+                    self.pending_claim_gen = None;
+                    self.dispatcher.abort_pending_claim();
+                    return (LiveSec2Outcome::Error(err_code), None);
+                };
                 if let Err(err) = commit_claimed_security_config(
                     control,
                     &claimed_key,
@@ -508,10 +560,15 @@ impl LiveSec2Session {
                 )
                 .await
                 {
-                    // Discard confirmation reply so client cannot accept an unpersisted claim.
+                    // Release reservation on failure only if still current, and discard
+                    // confirmation reply so client cannot accept an unpersisted claim.
+                    control.release_sec2_claim_reservation(claim_token);
+                    self.pending_claim_gen = None;
+                    self.dispatcher.abort_pending_claim();
                     return (LiveSec2Outcome::CommitFailed(err), None);
                 }
-                control.consume_sec2_claim_mode();
+                control.consume_sec2_claim_reservation(claim_token);
+                self.pending_claim_gen = None;
                 self.dispatcher.set_claim_mode(false);
                 self.install_keys(session_keys.k_h2d, session_keys.k_d2h);
                 (

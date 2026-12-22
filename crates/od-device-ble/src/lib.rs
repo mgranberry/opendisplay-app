@@ -1660,6 +1660,21 @@ where
                                 fn sec2_claim_window_s(&self) -> u16 {
                                     self.0.sec2_claim_window_s()
                                 }
+                                fn sec2_claim_generation(&self) -> Option<u32> {
+                                    self.0.sec2_claim_generation()
+                                }
+                                fn try_reserve_sec2_claim(
+                                    &mut self,
+                                    generation: u32,
+                                ) -> Option<u32> {
+                                    self.0.try_reserve_sec2_claim(generation)
+                                }
+                                fn release_sec2_claim_reservation(&mut self, token: u32) {
+                                    self.0.release_sec2_claim_reservation(token);
+                                }
+                                fn consume_sec2_claim_reservation(&mut self, token: u32) {
+                                    self.0.consume_sec2_claim_reservation(token);
+                                }
                                 fn consume_sec2_claim_mode(&mut self) {
                                     self.0.consume_sec2_claim_mode();
                                 }
@@ -2093,6 +2108,18 @@ where
                             }
                             fn sec2_claim_window_s(&self) -> u16 {
                                 self.persistence.sec2_claim_window_s()
+                            }
+                            fn sec2_claim_generation(&self) -> Option<u32> {
+                                self.persistence.sec2_claim_generation()
+                            }
+                            fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+                                self.persistence.try_reserve_sec2_claim(generation)
+                            }
+                            fn release_sec2_claim_reservation(&mut self, token: u32) {
+                                self.persistence.release_sec2_claim_reservation(token);
+                            }
+                            fn consume_sec2_claim_reservation(&mut self, token: u32) {
+                                self.persistence.consume_sec2_claim_reservation(token);
                             }
                             fn consume_sec2_claim_mode(&mut self) {
                                 self.persistence.consume_sec2_claim_mode();
