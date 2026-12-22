@@ -7,7 +7,7 @@ use embedded_hal_async::spi::SpiDevice;
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
 use od_device::control::{MsdTelemetry, FW_VERSION_STR, MSD_EXTRA_DYNAMIC_LEN};
-use od_device::flex_epd::FlexDisplaySink;
+use od_device::flex_epd::{FlexDisplaySink, OptionalSecondSpi};
 #[cfg(all(feature = "ble", feature = "thread"))]
 use od_device::lease::SharedDisplayPool;
 use od_device::power::BoardTelemetry;
@@ -238,10 +238,12 @@ async fn run_timed_boot_screen<S: DisplaySink>(
     crate::usb_println!("{report}");
 }
 
-/// EN04 panel bus, control pins, switched rail, and SPI staging buffer, handed to [`run`] as one
-/// unit and turned into a [`FlexDisplaySink`] once the active config is known.
+/// Panel bus (primary + optional dual-CS secondary SPI device), control pins,
+/// switched rail, and SPI staging buffer, handed to [`run`] as one unit and
+/// turned into a [`FlexDisplaySink`] once the active config is known.
 pub struct PanelIo<'s, SPI, DC, RST, BUSY, PWR> {
     pub spi: SPI,
+    pub spi2: Option<SPI>,
     pub dc: DC,
     pub rst: RST,
     pub busy: BUSY,
@@ -260,7 +262,7 @@ where
     fn into_sink(
         self,
         config: &'static [u8],
-    ) -> FlexDisplaySink<'static, SPI, DC, RST, BUSY, PWR> {
+    ) -> FlexDisplaySink<'static, SPI, DC, RST, BUSY, PWR, OptionalSecondSpi<SPI>> {
         // Borrowed static inflater for compressed Flex drive modes/LUTs (`OD-179`).
         static FLEX_INFLATER: ConstStaticCell<BoundedZlibInflater> =
             ConstStaticCell::new(BoundedZlibInflater::new());
@@ -273,6 +275,7 @@ where
             self.stage,
             config,
         )
+        .with_optional_secondary_spi(self.spi2)
         .with_inflater(FLEX_INFLATER.take())
     }
 }

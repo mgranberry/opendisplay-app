@@ -3,7 +3,7 @@
 mod en04;
 
 use od_device::board_config::BoardConfig;
-use od_device::config::DevicePowerConfig;
+use od_device::config::{DevicePowerConfig, ResolvedDisplayBus};
 use od_device::generated::drive_presets::{
     DrivePreset, DrivePresetPacket, ALL_PRESETS, EP426_800X480,
 };
@@ -56,6 +56,18 @@ fn en04_matches_board_and_gen2_drive_contract() {
         ],
         [15, 29, 31, 44, 47, 45]
     );
+    let resolved =
+        ResolvedDisplayBus::try_from_blob(blob, &[0, 1, 9, 10, 18], 47, 8_000_000).unwrap();
+    assert!(resolved.from_config);
+    assert_eq!(resolved.sck, en04::DEFAULT_DISPLAY_BUS.sck);
+    assert_eq!(resolved.mosi, en04::DEFAULT_DISPLAY_BUS.mosi);
+    assert_eq!(resolved.miso, en04::DEFAULT_DISPLAY_BUS.miso);
+    assert_eq!(resolved.cs, en04::DEFAULT_DISPLAY_BUS.cs);
+    assert_eq!(resolved.cs2, en04::DEFAULT_DISPLAY_BUS.cs2);
+    assert_eq!(resolved.dc, en04::DEFAULT_DISPLAY_BUS.dc);
+    assert_eq!(resolved.rst, en04::DEFAULT_DISPLAY_BUS.rst);
+    assert_eq!(resolved.busy, en04::DEFAULT_DISPLAY_BUS.busy);
+    assert_eq!(resolved.speed_hz, en04::DEFAULT_DISPLAY_BUS.speed_hz);
     let mut exact = vec![0; len];
     assert_eq!(en04::build_en04_config(&mut exact), Ok(len));
     assert_eq!(exact, blob);

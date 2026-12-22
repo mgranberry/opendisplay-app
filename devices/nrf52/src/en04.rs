@@ -20,6 +20,21 @@ const PIN_EPD_CS: u8 = 44; // P1.12
 const PIN_SPI_CLK: u8 = 45; // P1.13
 const PIN_SPI_MOSI: u8 = 47; // P1.15
 
+/// Fallback SPI + EPD pinout for Seeed EN04 when the active FlexTLV config
+/// does not declare a valid `DisplayConfig` (`0x20`).
+pub const DEFAULT_DISPLAY_BUS: od_device::config::DisplayBusDefaults =
+    od_device::config::DisplayBusDefaults {
+        sck: PIN_SPI_CLK,
+        mosi: PIN_SPI_MOSI,
+        miso: None,
+        cs: PIN_EPD_CS,
+        cs2: None,
+        dc: PIN_EPD_DC,
+        rst: PIN_EPD_RST,
+        busy: PIN_EPD_BUSY,
+        speed_hz: 8_000_000,
+    };
+
 /// Build the default Seeed EN04 (XIAO nRF52840) + `EP75_800x480_GEN2` Flex TLV config.
 pub fn build_en04_config(out: &mut [u8]) -> Result<usize, ConfigError> {
     let mut sys = SystemConfig::zeroed();

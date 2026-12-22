@@ -508,10 +508,6 @@ impl BootConfig<'_> {
     pub fn set_hw_aes(&mut self, hw_aes: &'static od_nrf::crypto::NrfHwAes<'static>) {
         self.persistence.hooks.crypto.hw_aes = Some(hw_aes);
     }
-
-    pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
-        od_device::config::spi_speed_hz_from_blob(self.current_config(), default_hz)
-    }
 }
 
 pub async fn boot_config_async<'d>(

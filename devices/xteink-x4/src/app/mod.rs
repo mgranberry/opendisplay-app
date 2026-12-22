@@ -6,7 +6,7 @@ use od_device::control::MSD_EXTRA_DYNAMIC_LEN;
 #[cfg(feature = "wifi")]
 use od_device::control::MSD_PAYLOAD_LEN;
 use od_device::control::{MsdTelemetry, FW_VERSION_STR};
-use od_device::flex_epd::FlexDisplaySink;
+use od_device::flex_epd::{FlexDisplaySink, OptionalSecondSpi};
 use od_device::generated::drive_presets::{DrivePreset, DrivePresetPacket, EP426_800X480};
 #[cfg(feature = "wifi")]
 use od_device::lease::{LeasedDisplaySink, SharedDisplayPool};
@@ -82,6 +82,23 @@ const PIN_SPI_MOSI: u8 = 10;
 const PIN_PWR_LATCH: u8 = 13;
 const PIN_USB_DETECT: u8 = 20;
 const PIN_EPD_CS: u8 = 21;
+const PIN_SPI_MISO: u8 = 7;
+
+/// Fallback SPI + EPD pinout for Xteink X4 when the active FlexTLV config does
+/// not declare a valid `DisplayConfig` (`0x20`).
+pub const fn default_display_bus(default_speed_hz: u32) -> od_device::config::DisplayBusDefaults {
+    od_device::config::DisplayBusDefaults {
+        sck: PIN_SPI_CLK,
+        mosi: PIN_SPI_MOSI,
+        miso: Some(PIN_SPI_MISO),
+        cs: PIN_EPD_CS,
+        cs2: None,
+        dc: PIN_EPD_DC,
+        rst: PIN_EPD_RST,
+        busy: PIN_EPD_BUSY,
+        speed_hz: default_speed_hz,
+    }
+}
 
 pub static TELEMETRY: BoardTelemetry = BoardTelemetry::new();
 
@@ -279,6 +296,8 @@ pub type X4DisplaySink = FlexDisplaySink<
     esp_hal::gpio::Output<'static>,
     esp_hal::gpio::Output<'static>,
     esp_hal::gpio::Input<'static>,
+    od_esp32::power::EspPanelPowerGate,
+    OptionalSecondSpi<X4SpiDevice>,
 >;
 
 #[embassy_executor::task]
@@ -392,9 +411,11 @@ pub async fn run(
     hw_aes: &'static od_esp32::crypto::EspHwAes<'static>,
     hw_sha: &'static od_esp32::crypto::EspHwSha256<'static>,
     spi: X4SpiDevice,
+    spi2: Option<X4SpiDevice>,
     dc: esp_hal::gpio::Output<'static>,
     rst: esp_hal::gpio::Output<'static>,
     busy: esp_hal::gpio::Input<'static>,
+    power_gate: od_esp32::power::EspPanelPowerGate,
     stage: &'static mut [u8],
     boot: &'static mut BootConfig<'static>,
 ) {
@@ -472,12 +493,15 @@ pub async fn run(
     // Borrowed static inflater for compressed Flex drive modes/LUTs (`OD-179`).
     static FLEX_INFLATER: ConstStaticCell<BoundedZlibInflater> =
         ConstStaticCell::new(BoundedZlibInflater::new());
-    let mut sink = FlexDisplaySink::new(spi, dc, rst, busy, stage, active_slice)
-        .with_inflater(FLEX_INFLATER.take());
+    let mut sink =
+        FlexDisplaySink::with_power_gate(spi, dc, rst, busy, power_gate, stage, active_slice)
+            .with_optional_secondary_spi(spi2)
+            .with_inflater(FLEX_INFLATER.take());
     let boot_display = app_cfg
         .display
         .for_boot_screen(sink.has_color_scheme(wire::ColorScheme::Gray4 as u8));
     run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
+    sink.power_off_idle().await;
     let Some(device) = init_shared_device(app_cfg.display) else {
         esp_println::println!("ble: shared device init failed, rebooting");
         od_esp32::power::reboot();

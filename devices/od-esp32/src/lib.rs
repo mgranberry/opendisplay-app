@@ -235,6 +235,7 @@ pub mod power {
     pub struct EspPanelPowerGate {
         rail: Option<PowerRailConfig>,
         cs_pin: u8,
+        cs2_pin: Option<u8>,
         sck_pin: u8,
         mosi_pin: u8,
         busy_pin: u8,
@@ -253,11 +254,19 @@ pub mod power {
             Self {
                 rail,
                 cs_pin,
+                cs2_pin: None,
                 sck_pin,
                 mosi_pin,
                 busy_pin,
                 powered: initially_powered,
             }
+        }
+
+        /// Also park/restore a secondary chip-select pin (`DisplayConfig.cs_pin_2`)
+        /// across switched rail power-off/on transitions to prevent phantom powering.
+        pub const fn with_cs2(mut self, cs2_pin: Option<u8>) -> Self {
+            self.cs2_pin = cs2_pin;
+            self
         }
     }
 
@@ -277,6 +286,9 @@ pub mod power {
             drive_pin_level(rail.pin, !rail.active_low);
             EmbassyTimer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
             drive_pin_level(self.cs_pin, true);
+            if let Some(cs2) = self.cs2_pin {
+                drive_pin_level(cs2, true);
+            }
             drive_pin_level(self.sck_pin, false);
             drive_pin_level(self.mosi_pin, false);
             self.powered = true;
@@ -287,6 +299,9 @@ pub mod power {
                 return;
             };
             drive_pin_level(self.cs_pin, false);
+            if let Some(cs2) = self.cs2_pin {
+                drive_pin_level(cs2, false);
+            }
             drive_pin_level(self.sck_pin, false);
             drive_pin_level(self.mosi_pin, false);
             EmbassyTimer::after_millis(1).await;
@@ -322,8 +337,8 @@ pub mod power {
     /// any board `extra_hold_pins`, and enter deep sleep armed for active-LOW wake on
     /// `wake_btn` (`pwr_pin_3`, USB fallback).
     pub fn power_off_latch<'d>(
-        mut latch: Output<'d>,
-        mut wake_btn: Input<'d>,
+        mut latch: Option<Output<'d>>,
+        mut wake_btn: Option<Input<'d>>,
         plan: &SleepPinPlan,
         extra_hold_pins: &[u8],
         mut deep_sleep: DeepSleep,
@@ -337,15 +352,20 @@ pub mod power {
             set_pin_pad_hold(pin, true);
         }
 
-        latch.set_pad_hold(false);
-        latch.set_low();
-        latch.set_pad_hold(true);
+        if let Some(latch) = latch.as_mut() {
+            latch.set_pad_hold(false);
+            latch.set_low();
+            latch.set_pad_hold(true);
+        }
         if matches!(plan.power_latch, PowerLatchMode::Dff { .. }) {
             release_power_latch(plan.power_latch);
         }
 
-        wake_btn.listen(Event::LowLevel);
-        let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
+        if let Some(wake_btn) = wake_btn.as_mut() {
+            wake_btn.listen(Event::LowLevel);
+            let _ =
+                wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
+        }
 
         deep_sleep.deep_sleep();
     }
@@ -354,9 +374,9 @@ pub mod power {
     /// deep sleep, arm `wake_btn` (`pwr_pin_3`) active-LOW wakeup (plus optional RTC timer
     /// wakeup when `sleep_secs > 0`), and enter ESP32 deep sleep.
     pub fn enter_timed_deep_sleep<'d>(
-        mut latch: Output<'d>,
-        mut sd_cs: Output<'d>,
-        mut wake_btn: Input<'d>,
+        mut latch: Option<Output<'d>>,
+        mut sd_cs: Option<Output<'d>>,
+        mut wake_btn: Option<Input<'d>>,
         plan: &SleepPinPlan,
         extra_hold_pins: &[u8],
         mut deep_sleep: DeepSleep,
@@ -367,16 +387,23 @@ pub mod power {
             set_pin_pad_hold(rail.pin, true);
         }
         apply_sleep_hold_pins(&plan.sleep_holds[..plan.sleep_hold_count]);
-        latch.set_high();
-        latch.set_pad_hold(true);
-        sd_cs.set_high();
-        sd_cs.set_pad_hold(true);
+        if let Some(latch) = latch.as_mut() {
+            latch.set_high();
+            latch.set_pad_hold(true);
+        }
+        if let Some(sd_cs) = sd_cs.as_mut() {
+            sd_cs.set_high();
+            sd_cs.set_pad_hold(true);
+        }
         for &pin in extra_hold_pins {
             set_pin_pad_hold(pin, true);
         }
 
-        wake_btn.listen(Event::LowLevel);
-        let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
+        if let Some(wake_btn) = wake_btn.as_mut() {
+            wake_btn.listen(Event::LowLevel);
+            let _ =
+                wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
+        }
 
         if sleep_secs > 0 {
             let deadline = Instant::now() + Duration::from_secs(u64::from(sleep_secs));
@@ -651,6 +678,37 @@ pub mod adc {
         CS: AdcCalScheme<esp_hal::peripherals::ADC1<'d>>,
     {
         sample_async(adc, pin, None).await
+    }
+
+    /// Enable an optional switched battery divider (`battery_sense_enable_pin`),
+    /// wait 2 ms for settling, take an averaged async ADC reading, and disable the divider.
+    pub async fn read_averaged_with_optional_enable_async<'d, PIN, CS>(
+        adc: &mut Adc<'d, esp_hal::peripherals::ADC1<'d>, esp_hal::Async>,
+        pin: &mut AdcPin<PIN, esp_hal::peripherals::ADC1<'d>, CS>,
+        enable: Option<&mut esp_hal::gpio::Output<'d>>,
+        enable_inverted: bool,
+    ) -> Option<u16>
+    where
+        PIN: AdcChannel,
+        CS: AdcCalScheme<esp_hal::peripherals::ADC1<'d>>,
+    {
+        if let Some(en) = enable {
+            if enable_inverted {
+                en.set_low();
+            } else {
+                en.set_high();
+            }
+            embassy_time::Timer::after_millis(2).await;
+            let mv = read_averaged_async(adc, pin).await;
+            if enable_inverted {
+                en.set_high();
+            } else {
+                en.set_low();
+            }
+            mv
+        } else {
+            read_averaged_async(adc, pin).await
+        }
     }
 
     /// Sample an idle ladder once. Average additional readings when it may be pressed.

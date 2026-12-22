@@ -32,6 +32,7 @@ use nrf_sdc as sdc;
 use nrf_sdc::mpsl;
 use od_device::config::{
     BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
+    ResolvedDisplayBus,
 };
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
@@ -108,7 +109,6 @@ extern "C" {
     static _od_storage_start: u8;
     static _od_storage_end: u8;
 }
-const DEFAULT_SPI_SPEED_HZ: u32 = 8_000_000;
 
 /// Latest USB VBUS state, published from the shared `CLOCK_POWER` IRQ on `USBDETECTED`/`USBREMOVED`
 /// so the board monitor and USB console never poll VBUS.
@@ -344,6 +344,7 @@ async fn board_monitor_task(
     internal_vdd: bool,
     charger_cfg: ChargerConfig,
     sleep_plan: SleepPinPlan,
+    preserve_xiao_qspi_csn: bool,
 ) {
     let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
     let mut last_temperature = Instant::now();
@@ -407,7 +408,8 @@ async fn board_monitor_task(
         // Idle System OFF is disabled (no RTC timer wake on nRF52840), but explicit
         // CMD_POWER_OFF is still honored when off USB and a button/analog wake exists.
         if app::TELEMETRY.take_power_off_requested() {
-            od_nrf::power::enter_system_off_with_plan(&sleep_plan, &[25]);
+            let extra: &[u8] = if preserve_xiao_qspi_csn { &[25] } else { &[] };
+            od_nrf::power::enter_system_off_with_plan(&sleep_plan, extra);
         }
     }
 }
@@ -469,13 +471,8 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "thread")]
     interrupt::RTC2.set_priority(Priority::P4);
 
-    #[cfg(not(od_board_qspi_dfu))]
-    // Put the XIAO nRF52840 Plus onboard QSPI NOR flash (P25Q16H: SCK=P0.21, CSN=P0.25,
-    // IO0=P0.20, IO1=P0.24, IO2=P0.22, IO3=P0.23) into <1 uA Deep Power-Down at boot.
-    od_nrf::power::qspi_flash_deep_power_down(21, 25, 20, 24, 22, 23);
-
     #[cfg(od_board_qspi_dfu)]
-    let (jedec, qspi_dfu) = {
+    let (jedec, qspi_present, qspi_dfu) = {
         // Initialize XIAO nRF52840 Plus onboard 2 MiB P25Q16H QSPI NOR flash for DFU staging
         // with hardware Deep Power-Down (<1 uA idle).
         let mut qspi_cfg = QspiConfig::default();
@@ -498,7 +495,8 @@ async fn main(spawner: Spawner) {
         cortex_m::asm::delay(3200); // >30 us tRES1 at 64 MHz
         let mut jedec = [0u8; 3];
         let _ = ext_qspi.blocking_custom_instruction(0x9F, &[], &mut jedec);
-        (jedec, ota::init_qspi_dfu(ext_qspi))
+        let qspi_present = jedec != [0x00, 0x00, 0x00] && jedec != [0xFF, 0xFF, 0xFF];
+        (jedec, qspi_present, ota::init_qspi_dfu(ext_qspi))
     };
 
     // XIAO nRF52840 Plus RGB LEDs (active-low: Red=P0.26, Green=P0.30, Blue=P0.06).
@@ -579,7 +577,8 @@ async fn main(spawner: Spawner) {
     usb_println!("stage 3: flash");
     #[cfg(od_board_qspi_dfu)]
     usb_println!(
-        "stage 3: flash (QSPI DFU 896K jedec={:02x}{:02x}{:02x})",
+        "stage 3: flash (QSPI DFU 896K present={} jedec={:02x}{:02x}{:02x})",
+        qspi_present,
         jedec[0],
         jedec[1],
         jedec[2]
@@ -613,33 +612,65 @@ async fn main(spawner: Spawner) {
     let mut boot_cfg = app::boot_config_async(flash_region, epd_stage).await;
     usb_println!("stage 4: gpio+rail");
     Timer::after_millis(20).await;
-    let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
 
-    // Fixed EN04 EPD/SPI pins and non-GPIO hardware pins (XL1=0, XL2=1, NFC=9/10, nRESET=18)
-    // that cannot be reassigned to battery sense, charger, sleep-hold, or user inputs.
-    // P1.12 (CS=44), P0.31 (DC), P0.15 (RST), P0.29 (BUSY), P1.13 (SCK=45), P1.15 (MOSI=47).
-    // Under `qspi-dfu`, XIAO QSPI pins (P0.20..P0.25) are also reserved.
+    // Non-GPIO hardware pins (XL1=0, XL2=1, NFC=9/10, nRESET=18) that cannot be assigned
+    // to EPD/SPI, battery sense, charger, sleep-hold, or user inputs.
+    // Under `od_board_qspi_dfu`, XIAO QSPI NOR pins (P0.20..P0.25) are also hardware-fixed.
     #[cfg(not(od_board_qspi_dfu))]
-    let mut reserved_pins = [
-        0u8, 1, 9, 10, 18, 44, 31, 15, 29, 45, 47, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    ];
-    #[cfg(not(od_board_qspi_dfu))]
-    let mut reserved_len = 11usize;
+    const HW_RESERVED_PINS: &[u8] = &[0, 1, 9, 10, 18];
     #[cfg(od_board_qspi_dfu)]
-    let mut reserved_pins = [
-        0u8, 1, 9, 10, 18, 20, 21, 22, 23, 24, 25, 44, 31, 15, 29, 45, 47, 0xFF, 0xFF, 0xFF, 0xFF,
-        0xFF, 0xFF, 0xFF,
-    ];
-    #[cfg(od_board_qspi_dfu)]
-    let mut reserved_len = 17usize;
+    const HW_RESERVED_PINS: &[u8] = &[0, 1, 9, 10, 18, 20, 21, 22, 23, 24, 25];
+
+    // Resolve SPI (SCK/MOSI/MISO/speed) and EPD (CS/CS2/DC/RST/BUSY) dynamically from FlexTLV
+    // (`DisplayConfig` 0x20 + `DataBus` 0x24), falling back to EN04 defaults when unconfigured.
+    let display_bus = ResolvedDisplayBus::from_blob_or_default(
+        boot_cfg.current_config(),
+        HW_RESERVED_PINS,
+        NRF52840_MAX_PIN,
+        en04::DEFAULT_DISPLAY_BUS,
+    );
+    let spi_speed_hz = display_bus.speed_hz;
+
+    let mut reserved_pins = [0xFFu8; 32];
+    let mut reserved_len = 0usize;
     let push_reserved = |list: &mut [u8], len: &mut usize, pin: u8| {
         if *len < list.len() && !list[..*len].contains(&pin) {
             list[*len] = pin;
             *len += 1;
         }
     };
+    for &pin in HW_RESERVED_PINS {
+        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+    }
+    let (bus_pins, bus_pin_len) = display_bus.used_pins();
+    for &pin in &bus_pins[..bus_pin_len] {
+        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+    }
+
+    // On generic internal-NVMC builds, only put the XIAO onboard QSPI NOR flash (P0.20..P0.25)
+    // into Deep Power-Down when `OD_DEVICE_FLAG_XIAO_INIT` is set and none of those pins are
+    // claimed by the configured display/SPI bus.
+    #[cfg(not(od_board_qspi_dfu))]
+    let preserve_xiao_qspi_csn = {
+        const XIAO_QSPI_PINS: [u8; 6] = [20, 21, 22, 23, 24, 25];
+        if power_cfg.has_xiao_init()
+            && !XIAO_QSPI_PINS
+                .iter()
+                .any(|p| reserved_pins[..reserved_len].contains(p))
+        {
+            od_nrf::power::qspi_flash_deep_power_down(21, 25, 20, 24, 22, 23);
+            for pin in XIAO_QSPI_PINS {
+                push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(od_board_qspi_dfu)]
+    let preserve_xiao_qspi_csn = qspi_present;
 
     // Reserve configured power rail, charger, and power latch pins before resolving battery/inputs.
     let rail_cfg = power_cfg.power_rail(NRF52840_MAX_PIN);
@@ -678,7 +709,8 @@ async fn main(spawner: Spawner) {
         }
     }
 
-    // Resolve battery sense source: external AIN pin (with optional enable pin) or internal VDD.
+    // Resolve battery sense source: any unreserved nRF52840 AIN0..AIN7 pin (with optional enable)
+    // or internal VDD fallback.
     let batt_source =
         power_cfg.battery_sense_source(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
     let mut p0_02 = Some(p.P0_02);
@@ -686,7 +718,9 @@ async fn main(spawner: Spawner) {
     let mut p0_04 = Some(p.P0_04);
     let mut p0_05 = Some(p.P0_05);
     let mut p0_28 = Some(p.P0_28);
+    let mut p0_29 = Some(p.P0_29);
     let mut p0_30 = Some(p.P0_30);
+    let mut p0_31 = Some(p.P0_31);
 
     let (saadc_input, batt_en_pin_num, batt_inverted, internal_vdd): (
         AnyInput<'static>,
@@ -705,7 +739,9 @@ async fn main(spawner: Spawner) {
                 4 => p0_04.take().map(SaadcInput::degrade_saadc),
                 5 => p0_05.take().map(SaadcInput::degrade_saadc),
                 28 => p0_28.take().map(SaadcInput::degrade_saadc),
+                29 => p0_29.take().map(SaadcInput::degrade_saadc),
                 30 => p0_30.take().map(SaadcInput::degrade_saadc),
+                31 => p0_31.take().map(SaadcInput::degrade_saadc),
                 _ => None,
             };
             if let Some(input) = ext {
@@ -721,8 +757,8 @@ async fn main(spawner: Spawner) {
         BatterySenseSource::InternalVdd => (VddInput.degrade_saadc(), None, false, true),
     };
 
-    // Build dynamic AnyPin pool from all remaining free GPIOs for configurable inputs,
-    // battery divider enable pin, and board outputs.
+    // Build dynamic AnyPin pool from all remaining GPIOs for SPI/EPD, battery divider enable,
+    // and configurable digital inputs.
     let mut pin_pool: [Option<Peri<'static, AnyPin>>; (NRF52840_MAX_PIN as usize) + 1] =
         [const { None }; (NRF52840_MAX_PIN as usize) + 1];
     pin_pool[2] = p0_02.map(Peri::into);
@@ -734,7 +770,9 @@ async fn main(spawner: Spawner) {
     pin_pool[8] = Some(p.P0_08.into());
     pin_pool[11] = Some(p.P0_11.into());
     pin_pool[12] = Some(p.P0_12.into());
+    pin_pool[13] = Some(p.P0_13.into());
     pin_pool[14] = Some(p.P0_14.into());
+    pin_pool[15] = Some(p.P0_15.into());
     pin_pool[16] = Some(p.P0_16.into());
     pin_pool[17] = Some(p.P0_17.into());
     pin_pool[19] = Some(p.P0_19.into());
@@ -750,7 +788,9 @@ async fn main(spawner: Spawner) {
     pin_pool[26] = Some(p.P0_26.into());
     pin_pool[27] = Some(p.P0_27.into());
     pin_pool[28] = p0_28.map(Peri::into);
+    pin_pool[29] = p0_29.map(Peri::into);
     pin_pool[30] = p0_30.map(Peri::into);
+    pin_pool[31] = p0_31.map(Peri::into);
     pin_pool[32] = Some(p.P1_00.into());
     pin_pool[33] = Some(p.P1_01.into());
     pin_pool[34] = Some(p.P1_02.into());
@@ -763,7 +803,10 @@ async fn main(spawner: Spawner) {
     pin_pool[41] = Some(p.P1_09.into());
     pin_pool[42] = Some(p.P1_10.into());
     pin_pool[43] = Some(p.P1_11.into());
+    pin_pool[44] = Some(p.P1_12.into());
+    pin_pool[45] = Some(p.P1_13.into());
     pin_pool[46] = Some(p.P1_14.into());
+    pin_pool[47] = Some(p.P1_15.into());
 
     // Resolve all 8 logical digital inputs with conflict/duplicate avoidance.
     let (resolved_inputs, input_count) =
@@ -781,7 +824,7 @@ async fn main(spawner: Spawner) {
         }
     }
 
-    // Idle System OFF deep sleep is disabled on nRF52840 EN04 (no RTC timer wake in System OFF),
+    // Idle System OFF deep sleep is disabled on nRF52840 (no RTC timer wake in System OFF),
     // while explicit CMD_POWER_OFF remains armed when a wake source is present.
     let sleep_plan = SleepPinPlan::from_config(
         &power_cfg,
@@ -791,22 +834,58 @@ async fn main(spawner: Spawner) {
     );
     boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
 
-    // Config-driven switched display power rail (starts OFF; FlexDisplaySink powers it ON
-    // for each refresh and parks CS/DC/RST/SCK/MOSI LOW + disconnects BUSY before cutting the rail).
-    let power_gate =
-        od_nrf::power::NrfPanelPowerGate::new(rail_cfg, 44, 45, 47, 29, false).with_hfclk(clock);
-    let epd_cs = od_nrf::power::park_pin_low(p.P1_12);
-    let epd_dc = od_nrf::power::park_pin_low(p.P0_31);
-    let epd_rst = od_nrf::power::park_pin_low(p.P0_15);
-    let epd_busy = Input::new(p.P0_29, Pull::None);
+    // Config-driven switched display power rail (starts OFF when configured; FlexDisplaySink
+    // powers it ON for each refresh and parks CS/CS2/DC/RST/SCK/MOSI LOW + disconnects BUSY
+    // before cutting the rail).
+    let power_gate = od_nrf::power::NrfPanelPowerGate::new(
+        rail_cfg,
+        display_bus.cs,
+        display_bus.sck,
+        display_bus.mosi,
+        display_bus.busy,
+        false,
+    )
+    .with_cs2(display_bus.cs2)
+    .with_hfclk(clock);
 
-    // EasyDMA TX-only SPIM2 for EN04 EPD (SCK=P1.13, MOSI=P1.15).
+    // Park EPD control pins safely: LOW when a switched rail starts OFF (no phantom powering),
+    // or standard idle levels (CS/CS2/RST HIGH, DC LOW) when the panel rail is always on.
+    let park_epd_cs_or_rst = |pin: Peri<'static, AnyPin>| {
+        if rail_cfg.is_some() {
+            od_nrf::power::park_pin_low(pin)
+        } else {
+            od_nrf::power::park_pin_high(pin)
+        }
+    };
+    let epd_cs = park_epd_cs_or_rst(pin_pool[display_bus.cs as usize].take().unwrap());
+    let epd_cs2 = display_bus
+        .cs2
+        .and_then(|pin| pin_pool[pin as usize].take())
+        .map(park_epd_cs_or_rst);
+    let epd_dc = od_nrf::power::park_pin_low(pin_pool[display_bus.dc as usize].take().unwrap());
+    let epd_rst = park_epd_cs_or_rst(pin_pool[display_bus.rst as usize].take().unwrap());
+    let epd_busy = Input::new(
+        pin_pool[display_bus.busy as usize].take().unwrap(),
+        Pull::None,
+    );
+    let spi_sck = pin_pool[display_bus.sck as usize].take().unwrap();
+    let spi_mosi = pin_pool[display_bus.mosi as usize].take().unwrap();
+    let spi_miso = display_bus
+        .miso
+        .and_then(|pin| pin_pool[pin as usize].take());
+
+    // EasyDMA SPIM2 for EPD (TX-only unless `DataBus` configures MISO).
     // Uses SPIM2 (8 MHz max) rather than SPIM3 to avoid nRF52840 Errata 195 (leakage) & 198 (TX corruption).
     let mut spim_cfg = spim::Config::default();
     spim_cfg.frequency = select_spim_frequency(spi_speed_hz);
-    let spim = Spim::new_txonly(p.SPI2, Irqs, p.P1_13, p.P1_15, spim_cfg);
+    let spim = if let Some(miso) = spi_miso {
+        Spim::new(p.SPI2, Irqs, spi_sck, miso, spi_mosi, spim_cfg)
+    } else {
+        Spim::new_txonly(p.SPI2, Irqs, spi_sck, spi_mosi, spim_cfg)
+    };
     let spi_bus = Mutex::<NoopRawMutex, _>::new(spim);
     let epd_spi = SpiDevice::new(&spi_bus, epd_cs);
+    let epd_spi2 = epd_cs2.map(|cs2| SpiDevice::new(&spi_bus, cs2));
 
     // SAADC battery measurement (external divider or internal VDD fallback).
     // Take the first battery and temperature reading before starting BLE so
@@ -916,11 +995,15 @@ async fn main(spawner: Spawner) {
         spawner.spawn(watchdog_task(wdt_handle).unwrap());
     }
 
-    if boot_usb {
-        od_nrf::power::drive_pin_level(6, true); // Blue off
-        od_nrf::power::drive_pin_level(30, false); // Brief Green blink: BLE started
-        Timer::after_millis(100).await;
-        od_nrf::power::drive_pin_level(30, true); // All LEDs off for minimal idle draw
+    if boot_usb && power_cfg.has_xiao_init() {
+        if !reserved_pins[..reserved_len].contains(&6) {
+            od_nrf::power::drive_pin_level(6, true); // Blue off
+        }
+        if !reserved_pins[..reserved_len].contains(&30) {
+            od_nrf::power::drive_pin_level(30, false); // Brief Green blink: BLE started
+            Timer::after_millis(100).await;
+            od_nrf::power::drive_pin_level(30, true); // All LEDs off for minimal idle draw
+        }
     }
 
     spawner.spawn(
@@ -932,14 +1015,24 @@ async fn main(spawner: Spawner) {
             internal_vdd,
             charger_cfg,
             sleep_plan,
+            preserve_xiao_qspi_csn,
         )
         .unwrap(),
     );
 
     let snap = app::TELEMETRY.snapshot();
-    defmt::info!("OD-nRF52 EN04 boot ok spi_hz={}", spi_speed_hz);
+    defmt::info!("OD-nRF52 boot ok spi_hz={}", spi_speed_hz);
     usb_println!(
-        "OD-nRF52 EN04 boot ok spi_hz={} batt={}mV temp_half_c={} usb={} chg={} rail={:?} inputs={} tx_dbm={}",
+        "OD-nRF52 boot ok cfg_pins={} sck={} mosi={} miso={:?} cs={} cs2={:?} dc={} rst={} busy={} spi_hz={} batt={}mV temp_half_c={} usb={} chg={} rail={:?} inputs={} tx_dbm={}",
+        display_bus.from_config,
+        display_bus.sck,
+        display_bus.mosi,
+        display_bus.miso,
+        display_bus.cs,
+        display_bus.cs2,
+        display_bus.dc,
+        display_bus.rst,
+        display_bus.busy,
         spi_speed_hz,
         snap.battery_mv,
         snap.temperature_half_c,
@@ -951,6 +1044,7 @@ async fn main(spawner: Spawner) {
     );
     let panel = app::PanelIo {
         spi: epd_spi,
+        spi2: epd_spi2,
         dc: epd_dc,
         rst: epd_rst,
         busy: epd_busy,

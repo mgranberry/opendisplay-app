@@ -15,8 +15,8 @@ mod sleep_diagnostics;
 mod wifi;
 use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
-use esp_hal::gpio::{Input, InputConfig, Output, Pull};
-use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2, TIMG0, TSENS};
+use esp_hal::gpio::{AnyPin, Input, InputConfig, Level, Output, OutputConfig, Pin, Pull};
+use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, TIMG0, TSENS};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::{Duration as HalDuration, Rate};
@@ -24,10 +24,15 @@ use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
 use esp_hal::tsens::{Config as TsensConfig, TemperatureSensor};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer};
 use esp_rtos::sleep::DeepSleep;
+use od_device::config::{
+    BatterySenseSource, DevicePowerConfig, InputPull, PowerLatchMode, ResolvedDisplayBus,
+    MAX_DIGITAL_INPUTS,
+};
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{
-    AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer, BatterySamplerPolicy, BoardInputPoller,
-    IdleSleepTracker, PowerButtonAction, PowerLatchButton, SleepPinPlan,
+    encode_msd_button_byte, AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer,
+    BatterySamplerPolicy, BoardInputPoller, IdleSleepTracker, PowerButtonAction, PowerLatchButton,
+    SleepPinPlan, MSD_BUTTON_PRESS_COUNT_MASK,
 };
 use od_device::wake_hooks::{HookOutcome, HookSpec, WakePhase, WakeQueue, WakeScheduler};
 use od_esp32::power::ESP32C3_MAX_PIN;
@@ -94,11 +99,91 @@ const LADDER_HYSTERESIS: u16 = 100;
 const LADDER_DEBOUNCE_SAMPLES: u8 = 2;
 /// Above highest button band (`3750`) + hysteresis (`100`) so idle polls take 1 ADC sample.
 const LADDER_IDLE_FAST_THRESHOLD: u16 = 3900;
-/// EPD DC (LOW), EPD RST (HIGH), and EPD CS (HIGH) held across deep sleep (`GPIO 12` SD CS and `GPIO 13` latch held via handles).
-const SLEEP_HOLD_PINS: &[u8] = &[4, 5, 21];
-/// Fixed X4 ADC, power-button, SPI bus, USB-Serial/JTAG, and USB-sense pins that
-/// `SystemConfig.sleep_hold_pins` must never drive as arbitrary outputs.
-const X4_SLEEP_HOLD_RESERVED_PINS: &[u8] = &[0, 1, 2, 3, 6, 7, 8, 10, 18, 19, 20];
+/// Non-assignable ESP32-C3 hardware pins (USB-Serial/JTAG D-/D+).
+const ESP32C3_HW_RESERVED_PINS: &[u8] = &[18, 19];
+
+fn to_esp_pull(pull: InputPull) -> Pull {
+    match pull {
+        InputPull::None => Pull::None,
+        InputPull::Up => Pull::Up,
+        InputPull::Down => Pull::Down,
+    }
+}
+
+/// Calibrated ESP32-C3 `ADC1` battery-sense pin resolved dynamically from `PowerOption.battery_sense_pin`
+/// (any of `GPIO0..=GPIO4`), falling back to X4's `GPIO0` when unconfigured.
+enum Esp32c3BattAdcPin {
+    Gpio0(AdcPin<GPIO0<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>),
+    Gpio1(AdcPin<GPIO1<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>),
+    Gpio2(AdcPin<GPIO2<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>),
+    Gpio3(AdcPin<GPIO3<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>),
+    Gpio4(AdcPin<GPIO4<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>),
+}
+
+impl Esp32c3BattAdcPin {
+    async fn read_mv(
+        &mut self,
+        adc: &mut Adc<'static, ADC1<'static>, esp_hal::Async>,
+        enable: Option<&mut Output<'static>>,
+        enable_inverted: bool,
+    ) -> Option<u16> {
+        match self {
+            Self::Gpio0(pin) => {
+                od_esp32::adc::read_averaged_with_optional_enable_async(
+                    adc,
+                    pin,
+                    enable,
+                    enable_inverted,
+                )
+                .await
+            }
+            Self::Gpio1(pin) => {
+                od_esp32::adc::read_averaged_with_optional_enable_async(
+                    adc,
+                    pin,
+                    enable,
+                    enable_inverted,
+                )
+                .await
+            }
+            Self::Gpio2(pin) => {
+                od_esp32::adc::read_averaged_with_optional_enable_async(
+                    adc,
+                    pin,
+                    enable,
+                    enable_inverted,
+                )
+                .await
+            }
+            Self::Gpio3(pin) => {
+                od_esp32::adc::read_averaged_with_optional_enable_async(
+                    adc,
+                    pin,
+                    enable,
+                    enable_inverted,
+                )
+                .await
+            }
+            Self::Gpio4(pin) => {
+                od_esp32::adc::read_averaged_with_optional_enable_async(
+                    adc,
+                    pin,
+                    enable,
+                    enable_inverted,
+                )
+                .await
+            }
+        }
+    }
+}
+
+struct ExtraDigitalButton {
+    id: u8,
+    pin: Input<'static>,
+    inverted: bool,
+    pressed: bool,
+    count: u8,
+}
 
 const BTN_RIGHT: u8 = 1;
 const BTN_LEFT: u8 = 2;
@@ -169,15 +254,21 @@ fn sample_temperature(tsens: TSENS<'_>) {
 }
 
 struct BoardMonitorInputs {
-    adc1: Adc<'static, ADC1<'static>, esp_hal::Async>,
-    batt_pin: AdcPin<GPIO0<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
-    l1_pin: AdcPin<GPIO1<'static>, ADC1<'static>>,
-    l2_pin: AdcPin<GPIO2<'static>, ADC1<'static>>,
-    usb_sense: Input<'static>,
+    adc1: Option<Adc<'static, ADC1<'static>, esp_hal::Async>>,
+    batt_pin: Option<Esp32c3BattAdcPin>,
+    batt_en: Option<Output<'static>>,
+    batt_inverted: bool,
+    l1_pin: Option<AdcPin<GPIO1<'static>, ADC1<'static>>>,
+    l2_pin: Option<AdcPin<GPIO2<'static>, ADC1<'static>>>,
+    usb_sense: Option<Input<'static>>,
     usb_wake_lock: od_esp32::power::UsbWakeLock,
-    pwr_btn: Input<'static>,
-    pwr_latch: Output<'static>,
-    sd_cs: Output<'static>,
+    pwr_btn: Option<Input<'static>>,
+    pwr_latch: Option<Output<'static>>,
+    sd_cs: Option<Output<'static>>,
+    epd_sleep_hold_pins: [u8; 4],
+    epd_sleep_hold_len: usize,
+    extra_buttons: [Option<ExtraDigitalButton>; MAX_DIGITAL_INPUTS],
+    extra_button_count: usize,
     sleep_plan: SleepPinPlan,
     deep_sleep: DeepSleep,
     tsens: TSENS<'static>,
@@ -189,6 +280,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     let BoardMonitorInputs {
         mut adc1,
         mut batt_pin,
+        mut batt_en,
+        batt_inverted,
         mut l1_pin,
         mut l2_pin,
         usb_sense,
@@ -196,17 +289,24 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         mut pwr_btn,
         pwr_latch,
         sd_cs,
+        epd_sleep_hold_pins,
+        epd_sleep_hold_len,
+        mut extra_buttons,
+        extra_button_count,
         sleep_plan,
         deep_sleep,
         mut tsens,
         mut wdt,
     } = inputs;
+    let epd_hold_slice = &epd_sleep_hold_pins[..epd_sleep_hold_len];
     let pwr_inverted_boot = app::TELEMETRY.input_inverted(0);
-    let pwr_pressed_at_boot = if pwr_inverted_boot {
-        pwr_btn.is_low()
-    } else {
-        pwr_btn.is_high()
-    };
+    let pwr_pressed_at_boot = pwr_btn.as_ref().is_some_and(|btn| {
+        if pwr_inverted_boot {
+            btn.is_low()
+        } else {
+            btn.is_high()
+        }
+    });
     let mut poller = BoardInputPoller::new(
         PowerLatchButton::with_initial_pressed(
             od_device::power::PWR_LATCH_DEBOUNCE_MS,
@@ -225,7 +325,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     if initial_batt_mv > 0 {
         battery_policy.seed_idle_sample(initial_batt_mv, app::TELEMETRY.heavy_load_seq());
     }
-    let mut prev_usb = usb_sense.is_high();
+    let mut prev_usb = usb_sense.as_ref().is_some_and(Input::is_high);
     let mut cadence =
         AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
     #[cfg_attr(not(feature = "sleep-diagnostics"), allow(unused_assignments))]
@@ -273,7 +373,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     #[cfg(feature = "sleep-diagnostics")]
     let mut sleep_reporter = sleep_diagnostics::Reporter::new();
     #[cfg(feature = "margin-shadow")]
-    let mut previous_usb = usb_sense.is_high();
+    let mut previous_usb = usb_sense.as_ref().is_some_and(Input::is_high);
     let mut first_poll = true;
     let mut last_tick = Instant::now();
     let mut next_poll_at = last_tick;
@@ -288,13 +388,15 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             // already-awake signal (BLE disconnect / EPD refresh), or at the
             // absolute `next_poll_at` deadline (preserved across opportunistic
             // wakes so repeated signals cannot starve button sampling).
+            let btn_edge = async {
+                if let Some(btn) = pwr_btn.as_mut() {
+                    btn.wait_for_any_edge().await;
+                } else {
+                    core::future::pending::<()>().await;
+                }
+            };
             matches!(
-                select3(
-                    Timer::at(next_poll_at),
-                    pwr_btn.wait_for_any_edge(),
-                    WAKE_OPPORTUNITY.wait(),
-                )
-                .await,
+                select3(Timer::at(next_poll_at), btn_edge, WAKE_OPPORTUNITY.wait()).await,
                 Either3::Third(())
             )
         };
@@ -302,7 +404,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         let now_ms = Instant::now().as_millis() as u32;
         #[cfg(feature = "calibrated-guard")]
         {
-            let cal_busy = usb_sense.is_high() || app::TELEMETRY.is_any_transfer_active();
+            let cal_busy = usb_sense.as_ref().is_some_and(Input::is_high)
+                || app::TELEMETRY.is_any_transfer_active();
             if !opportunistic && !cal_busy && sleep_reporter.measurement_due() {
                 let _ = hooks.enqueue(HOOK_RC_CAL);
             } else {
@@ -322,7 +425,12 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         };
 
         let (usb_high, button_stay_awake, button_pending, dt_ms) = if opportunistic {
-            (usb_sense.is_high(), false, false, 0)
+            (
+                usb_sense.as_ref().is_some_and(Input::is_high),
+                false,
+                false,
+                0,
+            )
         } else {
             let dt_ms = {
                 let now = Instant::now();
@@ -336,7 +444,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             let probe_start = Instant::now();
             #[cfg(feature = "calibrated-guard")]
             let rc_cal = if plan.overlap.contains(HOOK_RC_CAL)
-                && !(usb_sense.is_high() || app::TELEMETRY.is_any_transfer_active())
+                && !(usb_sense.as_ref().is_some_and(Input::is_high)
+                    || app::TELEMETRY.is_any_transfer_active())
             {
                 let start = Instant::now();
                 sleep_reporter
@@ -345,20 +454,22 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             } else {
                 None
             };
-            let l1_raw = od_esp32::adc::read_ladder_async(
-                &mut adc1,
-                &mut l1_pin,
-                LADDER_IDLE_FAST_THRESHOLD,
-            )
-            .await
-            .unwrap_or(4095);
-            let l2_raw = od_esp32::adc::read_ladder_async(
-                &mut adc1,
-                &mut l2_pin,
-                LADDER_IDLE_FAST_THRESHOLD,
-            )
-            .await
-            .unwrap_or(4095);
+            let l1_raw = match (adc1.as_mut(), l1_pin.as_mut()) {
+                (Some(adc), Some(pin)) => {
+                    od_esp32::adc::read_ladder_async(adc, pin, LADDER_IDLE_FAST_THRESHOLD)
+                        .await
+                        .unwrap_or(4095)
+                }
+                _ => 4095,
+            };
+            let l2_raw = match (adc1.as_mut(), l2_pin.as_mut()) {
+                (Some(adc), Some(pin)) => {
+                    od_esp32::adc::read_ladder_async(adc, pin, LADDER_IDLE_FAST_THRESHOLD)
+                        .await
+                        .unwrap_or(4095)
+                }
+                _ => 4095,
+            };
             #[cfg(feature = "calibrated-guard")]
             if let Some((conversion, start)) = rc_cal {
                 sleep_reporter.finish_measurement(conversion);
@@ -368,7 +479,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 hooks.record_completion(HOOK_RC_CAL, now_ms, 0, HookOutcome::Deferred);
             }
             let pwr_inverted = app::TELEMETRY.input_inverted(0);
-            let usb_high = usb_sense.is_high();
+            let usb_high = usb_sense.as_ref().is_some_and(Input::is_high);
             usb_wake_lock.sync(usb_high);
             #[cfg(feature = "margin-shadow")]
             {
@@ -378,8 +489,11 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 previous_usb = usb_high;
             }
             let usb_aux = if usb_high { 0x80 } else { 0 };
+            let pwr_level_high = pwr_btn
+                .as_ref()
+                .map_or(pwr_inverted, |btn| btn.is_high());
             let outcome = poller.poll(
-                pwr_btn.is_high(),
+                pwr_level_high,
                 pwr_inverted,
                 [l1_raw, l2_raw],
                 usb_aux,
@@ -393,19 +507,21 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 PowerButtonAction::ShortPress => esp_println::println!("btn=Power(short)"),
                 PowerButtonAction::LongPressShutdown if app::TELEMETRY.has_pwr_latch() => {
                     esp_println::println!("btn=Power(3s shutdown)");
-                    while if app::TELEMETRY.input_inverted(0) {
-                        pwr_btn.is_low()
-                    } else {
-                        pwr_btn.is_high()
-                    } {
-                        wdt.feed();
-                        Timer::after(BUTTON_POLL_INTERVAL).await;
+                    if let Some(btn) = pwr_btn.as_ref() {
+                        while if app::TELEMETRY.input_inverted(0) {
+                            btn.is_low()
+                        } else {
+                            btn.is_high()
+                        } {
+                            wdt.feed();
+                            Timer::after(BUTTON_POLL_INTERVAL).await;
+                        }
                     }
                     od_esp32::power::power_off_latch(
                         pwr_latch,
                         pwr_btn,
                         &sleep_plan,
-                        SLEEP_HOLD_PINS,
+                        epd_hold_slice,
                         deep_sleep,
                     );
                 }
@@ -415,7 +531,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                         pwr_latch,
                         pwr_btn,
                         &sleep_plan,
-                        SLEEP_HOLD_PINS,
+                        epd_hold_slice,
                         deep_sleep,
                     );
                 }
@@ -436,10 +552,32 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 esp_println::println!("btn={} raw={}", ladder_btn_name(id), l2_raw);
             }
 
-            app::TELEMETRY.update_buttons(outcome.msd_button_byte, outcome.pressed_edge);
+            let mut msd_btn_byte = outcome.msd_button_byte;
+            let mut extra_pressed = false;
+            for btn in extra_buttons[..extra_button_count].iter_mut().flatten() {
+                let active = btn.pin.is_high() ^ btn.inverted;
+                if active != btn.pressed {
+                    btn.pressed = active;
+                    if active {
+                        btn.count = btn.count.wrapping_add(1u8) & MSD_BUTTON_PRESS_COUNT_MASK;
+                        if btn.id == 0 {
+                            app::CLAIM_WINDOW.open();
+                        }
+                    }
+                    msd_btn_byte = encode_msd_button_byte(btn.id, btn.count, active) | usb_aux;
+                }
+                extra_pressed |= btn.pressed;
+            }
+
+            app::TELEMETRY.update_buttons(msd_btn_byte, outcome.pressed_edge || extra_pressed);
             #[cfg(feature = "sleep-diagnostics")]
             sleep_reporter.update(poll_ms == BUTTON_FAST_POLL_MS);
-            (usb_high, outcome.pressed_edge, outcome.pending_activity, dt_ms)
+            (
+                usb_high,
+                outcome.pressed_edge || extra_pressed,
+                outcome.pending_activity || extra_pressed,
+                dt_ms,
+            )
         };
 
         for &hook_id in plan.post_wake.as_slice() {
@@ -466,9 +604,10 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                     if !battery_policy.can_sample_now(sample_now_ms, load_active, load_seq) {
                         app::TELEMETRY.update_usb_powered(usb_high);
                         HookOutcome::Completed
-                    } else {
-                        let res =
-                            od_esp32::adc::read_averaged_async(&mut adc1, &mut batt_pin).await;
+                    } else if let (Some(adc), Some(pin)) = (adc1.as_mut(), batt_pin.as_mut()) {
+                        let res = pin
+                            .read_mv(adc, batt_en.as_mut(), batt_inverted)
+                            .await;
                         if let Some(adc_mv) = res {
                             let scaled_mv = app::TELEMETRY.scale_adc_mv(adc_mv);
                             let settled_mv = battery_policy.observe(
@@ -490,6 +629,9 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                         } else {
                             HookOutcome::Error
                         }
+                    } else {
+                        app::TELEMETRY.update_usb_powered(usb_high);
+                        HookOutcome::Completed
                     }
                 }
                 HOOK_TEMP => {
@@ -543,7 +685,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 sd_cs,
                 pwr_btn,
                 &sleep_plan,
-                SLEEP_HOLD_PINS,
+                epd_hold_slice,
                 deep_sleep,
                 app::TELEMETRY.deep_sleep_time_seconds(),
             );
@@ -552,7 +694,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         #[cfg(feature = "calibrated-guard")]
         let delay_ms = sleep_reporter.idle_delay(
             poll_ms,
-            usb_sense.is_high() || app::TELEMETRY.is_any_transfer_active(),
+            usb_sense.as_ref().is_some_and(Input::is_high)
+                || app::TELEMETRY.is_any_transfer_active(),
         );
         #[cfg(not(feature = "calibrated-guard"))]
         let delay_ms = poll_ms;
@@ -565,15 +708,13 @@ esp_bootloader_esp_idf::esp_app_desc!();
 #[esp_rtos::main]
 async fn main(spawner: embassy_executor::Spawner) -> ! {
     let peripherals = od_esp32::power::init_low_power();
-    // Hold battery power latch HIGH immediately on boot and park microSD CS HIGH.
-    let pwr_latch = od_esp32::power::hold_power_latch(peripherals.GPIO13);
-    let sd_cs = od_esp32::power::park_pin_high(peripherals.GPIO12);
-    let usb_sense = Input::new(
-        peripherals.GPIO20,
-        InputConfig::default().with_pull(Pull::None),
-    );
-    let mut usb_wake_lock = od_esp32::power::UsbWakeLock::new();
-    usb_wake_lock.sync(usb_sense.is_high());
+    // Hold X4 battery power latch (GPIO13) and SD CS (GPIO12) HIGH immediately via PAC
+    // so battery-powered X4 units stay latched during flash boot without prematurely
+    // consuming GPIO12/13 from the dynamic pin pool for non-X4 FlexTLV configs.
+    od_esp32::power::set_pin_pad_hold(13, false);
+    od_esp32::power::drive_pin_level(13, true);
+    od_esp32::power::set_pin_pad_hold(12, false);
+    od_esp32::power::drive_pin_level(12, true);
 
     let mut timer = TimerGroup::new(peripherals.TIMG0);
     timer
@@ -680,32 +821,247 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     };
     // Reuse `epd_stage` as boot-only scratch to encode the default X4 config before panel init.
     let boot_cfg = app::boot_config(flash_region, epd_stage);
-    let spi_speed_hz = boot_cfg.spi_speed_hz(DEFAULT_SPI_SPEED_HZ);
+    let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
+    app::TELEMETRY.apply_config(&power_cfg);
 
-    // with_miso applies the default input config. A frozen signal preserves
-    // the test pull without disconnecting SPI or driving the card's output.
-    #[cfg(feature = "leak-miso")]
-    let miso = Input::new(
-        peripherals.GPIO7,
-        InputConfig::default().with_pull(Pull::Up),
-    )
-    .peripheral_input();
-    #[cfg(not(feature = "leak-miso"))]
-    let miso = peripherals.GPIO7;
+    // Resolve SPI (SCK/MOSI/MISO/speed) and EPD (CS/CS2/DC/RST/BUSY) dynamically from FlexTLV
+    // (`DisplayConfig` 0x20 + `DataBus` 0x24), falling back to X4 defaults on factory boot.
+    let display_bus = ResolvedDisplayBus::from_blob_or_default(
+        boot_cfg.current_config(),
+        ESP32C3_HW_RESERVED_PINS,
+        ESP32C3_MAX_PIN,
+        app::default_display_bus(DEFAULT_SPI_SPEED_HZ),
+    );
+    let spi_speed_hz = display_bus.speed_hz;
 
-    let spi = match Spi::new(
+    let mut reserved_pins = [0xFFu8; 22];
+    let mut reserved_len = 0usize;
+    let push_reserved = |list: &mut [u8], len: &mut usize, pin: u8| {
+        if *len < list.len() && !list[..*len].contains(&pin) {
+            list[*len] = pin;
+            *len += 1;
+        }
+    };
+    for &pin in ESP32C3_HW_RESERVED_PINS {
+        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+    }
+    let (bus_pins, bus_pin_len) = display_bus.used_pins();
+    for &pin in &bus_pins[..bus_pin_len] {
+        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+    }
+
+    // Reserve configured power rail, charger, and power latch pins before resolving ADC/inputs.
+    let rail_cfg = power_cfg.power_rail(ESP32C3_MAX_PIN);
+    if let Some(rail) = rail_cfg {
+        push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);
+    }
+    let charger_cfg = power_cfg.charger_config(&reserved_pins[..reserved_len], ESP32C3_MAX_PIN);
+    if let Some(en) = charger_cfg.enable {
+        push_reserved(&mut reserved_pins, &mut reserved_len, en.pin);
+    }
+    if let Some(st) = charger_cfg.state {
+        push_reserved(&mut reserved_pins, &mut reserved_len, st.pin);
+    }
+    od_esp32::power::apply_charger_enable(charger_cfg);
+
+    let latch_mode = power_cfg.power_latch_mode(ESP32C3_MAX_PIN);
+    let (pwr_latch_pin_num, pwr_btn_pin_num) = match latch_mode {
+        PowerLatchMode::HoldPin {
+            enable_pin,
+            button_pin,
+        } => {
+            let latch = (!reserved_pins[..reserved_len].contains(&enable_pin)).then_some(enable_pin);
+            if let Some(p) = latch {
+                push_reserved(&mut reserved_pins, &mut reserved_len, p);
+            }
+            let btn = button_pin.filter(|p| !reserved_pins[..reserved_len].contains(p));
+            if let Some(p) = btn {
+                push_reserved(&mut reserved_pins, &mut reserved_len, p);
+            }
+            (latch, btn)
+        }
+        PowerLatchMode::Dff {
+            data_pin,
+            clock_pin,
+        } => {
+            if !reserved_pins[..reserved_len].contains(&data_pin) {
+                od_esp32::power::drive_pin_level(data_pin, true);
+                push_reserved(&mut reserved_pins, &mut reserved_len, data_pin);
+            }
+            if !reserved_pins[..reserved_len].contains(&clock_pin) {
+                od_esp32::power::drive_pin_level(clock_pin, false);
+                push_reserved(&mut reserved_pins, &mut reserved_len, clock_pin);
+            }
+            (None, None)
+        }
+        PowerLatchMode::None => (None, None),
+    };
+
+    // Resolve ADC1 battery sense pin (`GPIO0..=GPIO4`, falling back to X4 `GPIO0`) and optional
+    // X4 analog resistor ladders (`GPIO1`/`GPIO2` when not claimed by another peripheral).
+    let mut gpio0 = Some(peripherals.GPIO0);
+    let mut gpio1 = Some(peripherals.GPIO1);
+    let mut gpio2 = Some(peripherals.GPIO2);
+    let mut gpio3 = Some(peripherals.GPIO3);
+    let mut gpio4 = Some(peripherals.GPIO4);
+
+    let mut adc1_cfg = AdcConfig::new();
+    let batt_source =
+        power_cfg.battery_sense_source(&reserved_pins[..reserved_len], ESP32C3_MAX_PIN);
+    let (batt_pin_num, batt_en_pin_num, batt_inverted) = match batt_source {
+        BatterySenseSource::ExternalPin {
+            pin,
+            enable_pin,
+            enable_inverted,
+        } => (Some(pin), enable_pin, enable_inverted),
+        BatterySenseSource::InternalVdd => (
+            (!reserved_pins[..reserved_len].contains(&0)).then_some(0),
+            None,
+            false,
+        ),
+    };
+
+    let mut batt_pin: Option<Esp32c3BattAdcPin> = match batt_pin_num {
+        Some(0) => gpio0
+            .take()
+            .and_then(|p| {
+                adc1_cfg
+                    .enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(p, Attenuation::_11dB)
+                    .ok()
+            })
+            .map(Esp32c3BattAdcPin::Gpio0),
+        Some(1) => gpio1
+            .take()
+            .and_then(|p| {
+                adc1_cfg
+                    .enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(p, Attenuation::_11dB)
+                    .ok()
+            })
+            .map(Esp32c3BattAdcPin::Gpio1),
+        Some(2) => gpio2
+            .take()
+            .and_then(|p| {
+                adc1_cfg
+                    .enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(p, Attenuation::_11dB)
+                    .ok()
+            })
+            .map(Esp32c3BattAdcPin::Gpio2),
+        Some(3) => gpio3
+            .take()
+            .and_then(|p| {
+                adc1_cfg
+                    .enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(p, Attenuation::_11dB)
+                    .ok()
+            })
+            .map(Esp32c3BattAdcPin::Gpio3),
+        Some(4) => gpio4
+            .take()
+            .and_then(|p| {
+                adc1_cfg
+                    .enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(p, Attenuation::_11dB)
+                    .ok()
+            })
+            .map(Esp32c3BattAdcPin::Gpio4),
+        _ => None,
+    };
+    if let (Some(_), Some(pin)) = (batt_pin.as_ref(), batt_pin_num) {
+        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+        if let Some(en) = batt_en_pin_num {
+            push_reserved(&mut reserved_pins, &mut reserved_len, en);
+        }
+    }
+    let mut l1_pin = if !reserved_pins[..reserved_len].contains(&1) {
+        if let Some(p) = gpio1.take() {
+            push_reserved(&mut reserved_pins, &mut reserved_len, 1);
+            Some(adc1_cfg.enable_pin(p, Attenuation::_11dB))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut l2_pin = if !reserved_pins[..reserved_len].contains(&2) {
+        if let Some(p) = gpio2.take() {
+            push_reserved(&mut reserved_pins, &mut reserved_len, 2);
+            Some(adc1_cfg.enable_pin(p, Attenuation::_11dB))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Build dynamic AnyPin pool from all remaining ESP32-C3 GPIOs (`0..=21` minus USB 18/19).
+    let mut pin_pool: [Option<AnyPin<'static>>; (ESP32C3_MAX_PIN as usize) + 1] =
+        [const { None }; (ESP32C3_MAX_PIN as usize) + 1];
+    pin_pool[0] = gpio0.map(Pin::degrade);
+    pin_pool[1] = gpio1.map(Pin::degrade);
+    pin_pool[2] = gpio2.map(Pin::degrade);
+    pin_pool[3] = gpio3.map(Pin::degrade);
+    pin_pool[4] = gpio4.map(Pin::degrade);
+    pin_pool[5] = Some(peripherals.GPIO5.degrade());
+    pin_pool[6] = Some(peripherals.GPIO6.degrade());
+    pin_pool[7] = Some(peripherals.GPIO7.degrade());
+    pin_pool[8] = Some(peripherals.GPIO8.degrade());
+    pin_pool[9] = Some(peripherals.GPIO9.degrade());
+    pin_pool[10] = Some(peripherals.GPIO10.degrade());
+    pin_pool[11] = Some(peripherals.GPIO11.degrade());
+    pin_pool[12] = Some(peripherals.GPIO12.degrade());
+    pin_pool[13] = Some(peripherals.GPIO13.degrade());
+    pin_pool[14] = Some(peripherals.GPIO14.degrade());
+    pin_pool[15] = Some(peripherals.GPIO15.degrade());
+    pin_pool[16] = Some(peripherals.GPIO16.degrade());
+    pin_pool[17] = Some(peripherals.GPIO17.degrade());
+    pin_pool[20] = Some(peripherals.GPIO20.degrade());
+    pin_pool[21] = Some(peripherals.GPIO21.degrade());
+
+    let pwr_latch = pwr_latch_pin_num
+        .and_then(|p| pin_pool[p as usize].take())
+        .map(od_esp32::power::hold_power_latch);
+    let sd_cs = if !reserved_pins[..reserved_len].contains(&12) {
+        pin_pool[12].take().map(od_esp32::power::park_pin_high)
+    } else {
+        None
+    };
+    let usb_sense_pin_num = charger_cfg
+        .state
+        .map(|s| s.pin)
+        .or_else(|| (!reserved_pins[..reserved_len].contains(&20)).then_some(20));
+    let usb_sense = usb_sense_pin_num
+        .and_then(|p| pin_pool[p as usize].take())
+        .map(|p| Input::new(p, InputConfig::default().with_pull(Pull::None)));
+    let mut usb_wake_lock = od_esp32::power::UsbWakeLock::new();
+    usb_wake_lock.sync(usb_sense.as_ref().is_some_and(Input::is_high));
+
+    let pwr_btn = pwr_btn_pin_num
+        .and_then(|p| pin_pool[p as usize].take())
+        .map(|p| Input::new(p, InputConfig::default().with_pull(Pull::Up)));
+
+    let mut batt_en = batt_en_pin_num
+        .and_then(|p| pin_pool[p as usize].take())
+        .map(|p| {
+            let idle = if batt_inverted {
+                Level::High
+            } else {
+                Level::Low
+            };
+            Output::new(p, idle, OutputConfig::default())
+        });
+
+    // Resolve SPI2 + EPD control pins dynamically from `pin_pool`.
+    let sck_pin = pin_pool[display_bus.sck as usize].take().unwrap();
+    let mosi_pin = pin_pool[display_bus.mosi as usize].take().unwrap();
+    let miso_pin = display_bus
+        .miso
+        .and_then(|p| pin_pool[p as usize].take());
+
+    let spi_base = match Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
             .with_frequency(Rate::from_hz(spi_speed_hz))
             .with_mode(SpiMode::_0),
     ) {
-        Ok(spi) => spi
-            .with_sck(peripherals.GPIO8)
-            .with_mosi(peripherals.GPIO10)
-            .with_miso(miso)
-            .with_dma(peripherals.DMA_CH0)
-            .with_buffers(dma_rx_buf, dma_tx_buf)
-            .into_async(),
+        Ok(spi) => spi.with_sck(sck_pin).with_mosi(mosi_pin),
         Err(err) => {
             esp_println::println!("SPI2 init failed: {:?}", err);
             loop {
@@ -713,14 +1069,43 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
         }
     };
+    let spi = if let Some(miso) = miso_pin {
+        // with_miso applies the default input config. A frozen signal preserves
+        // the test pull without disconnecting SPI or driving the card's output.
+        #[cfg(feature = "leak-miso")]
+        let miso = Input::new(miso, InputConfig::default().with_pull(Pull::Up)).peripheral_input();
+        spi_base
+            .with_miso(miso)
+            .with_dma(peripherals.DMA_CH0)
+            .with_buffers(dma_rx_buf, dma_tx_buf)
+            .into_async()
+    } else {
+        spi_base
+            .with_dma(peripherals.DMA_CH0)
+            .with_buffers(dma_rx_buf, dma_tx_buf)
+            .into_async()
+    };
     static SPI_BUS: StaticCell<
         Mutex<NoopRawMutex, esp_hal::spi::master::SpiDma<'static, esp_hal::Async>>,
     > = StaticCell::new();
     let spi_bus = SPI_BUS.init(Mutex::<NoopRawMutex, _>::new(spi));
-    let epd_cs = od_esp32::power::park_pin_high(peripherals.GPIO21);
+
+    let park_epd_cs_or_rst = |pin: AnyPin<'static>| {
+        if rail_cfg.is_some() {
+            od_esp32::power::park_pin_low(pin)
+        } else {
+            od_esp32::power::park_pin_high(pin)
+        }
+    };
+    let epd_cs = park_epd_cs_or_rst(pin_pool[display_bus.cs as usize].take().unwrap());
     let epd_spi = SpiDevice::new(spi_bus, epd_cs);
-    let epd_dc = od_esp32::power::park_pin_low(peripherals.GPIO4);
-    let epd_rst = od_esp32::power::park_pin_high(peripherals.GPIO5);
+    let epd_spi2 = display_bus
+        .cs2
+        .and_then(|p| pin_pool[p as usize].take())
+        .map(park_epd_cs_or_rst)
+        .map(|cs2| SpiDevice::new(spi_bus, cs2));
+    let epd_dc = od_esp32::power::park_pin_low(pin_pool[display_bus.dc as usize].take().unwrap());
+    let epd_rst = park_epd_cs_or_rst(pin_pool[display_bus.rst as usize].take().unwrap());
     // OD-139 tests only the X4 EP426 preset, whose BUSY idle level is low.
     let busy_pull = if cfg!(feature = "leak-busy") {
         Pull::Down
@@ -728,60 +1113,93 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         Pull::None
     };
     let epd_busy = Input::new(
-        peripherals.GPIO6,
+        pin_pool[display_bus.busy as usize].take().unwrap(),
         InputConfig::default().with_pull(busy_pull),
     );
+    let power_gate = od_esp32::power::EspPanelPowerGate::new(
+        rail_cfg,
+        display_bus.cs,
+        display_bus.sck,
+        display_bus.mosi,
+        display_bus.busy,
+        false,
+    )
+    .with_cs2(display_bus.cs2);
 
-    let pwr_btn = Input::new(
-        peripherals.GPIO3,
-        InputConfig::default().with_pull(Pull::Up),
-    );
-    let mut adc1_cfg = AdcConfig::new();
-    let batt_pin = adc1_cfg.enable_pin_with_cal::<_, AdcCalCurve<ADC1<'static>>>(
-        peripherals.GPIO0,
-        Attenuation::_11dB,
-    );
-    let mut l1_pin = adc1_cfg.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
-    let mut l2_pin = adc1_cfg.enable_pin(peripherals.GPIO2, Attenuation::_11dB);
-    let power_cfg = od_device::config::DevicePowerConfig::from_blob(boot_cfg.current_config());
-    app::TELEMETRY.apply_config(&power_cfg);
-    let charger_cfg = power_cfg.charger_config(X4_SLEEP_HOLD_RESERVED_PINS, ESP32C3_MAX_PIN);
-    od_esp32::power::apply_charger_enable(charger_cfg);
+    // Resolve any additional FlexTLV `BinaryInputs` digital buttons from remaining free pins.
+    let (resolved_inputs, resolved_input_count) =
+        power_cfg.resolve_digital_inputs(&reserved_pins[..reserved_len], ESP32C3_MAX_PIN);
+    let mut extra_buttons: [Option<ExtraDigitalButton>; MAX_DIGITAL_INPUTS] =
+        [const { None }; MAX_DIGITAL_INPUTS];
+    let mut extra_button_count = 0usize;
+    for input in resolved_inputs[..resolved_input_count].iter().flatten() {
+        if let Some(pin) = pin_pool[input.pin as usize].take() {
+            push_reserved(&mut reserved_pins, &mut reserved_len, input.pin);
+            extra_buttons[extra_button_count] = Some(ExtraDigitalButton {
+                id: input.id,
+                pin: Input::new(pin, InputConfig::default().with_pull(to_esp_pull(input.pull))),
+                inverted: input.inverted,
+                pressed: false,
+                count: 0,
+            });
+            extra_button_count += 1;
+        }
+    }
+
+    let mut epd_sleep_hold_pins = [0xFFu8; 4];
+    epd_sleep_hold_pins[0] = display_bus.dc;
+    epd_sleep_hold_pins[1] = display_bus.rst;
+    epd_sleep_hold_pins[2] = display_bus.cs;
+    let mut epd_sleep_hold_len = 3usize;
+    if let Some(cs2) = display_bus.cs2 {
+        epd_sleep_hold_pins[epd_sleep_hold_len] = cs2;
+        epd_sleep_hold_len += 1;
+    }
+
     let sleep_plan = SleepPinPlan::from_config(
         &power_cfg,
-        X4_SLEEP_HOLD_RESERVED_PINS,
+        &reserved_pins[..reserved_len],
         ESP32C3_MAX_PIN,
         false,
     );
     od_esp32::power::release_sleep_hold_pins(
         &sleep_plan.sleep_holds[..sleep_plan.sleep_hold_count],
     );
-    let (mut adc1_opt, mut batt_pin, initial_batt_mv, l1_idle, l2_idle) =
-        match (Adc::new(peripherals.ADC1, adc1_cfg), batt_pin) {
-            (Ok(adc1), Ok(mut pin)) => {
-                let mut adc1 = adc1.into_async();
-                let adc_mv = od_esp32::adc::read_averaged_async(&mut adc1, &mut pin)
+    let initial_usb = usb_sense.as_ref().is_some_and(Input::is_high);
+    let (adc1_opt, initial_batt_mv, l1_idle, l2_idle) = match Adc::new(peripherals.ADC1, adc1_cfg) {
+        Ok(adc1) => {
+            let mut adc1 = adc1.into_async();
+            let mv = if let Some(pin) = batt_pin.as_mut() {
+                let adc_mv = pin
+                    .read_mv(&mut adc1, batt_en.as_mut(), batt_inverted)
                     .await
                     .unwrap_or(0);
-                let mv = app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_sense.is_high());
-                let l1 = od_esp32::adc::read_averaged_async(&mut adc1, &mut l1_pin)
+                app::TELEMETRY.update_power_from_adc_mv(adc_mv, initial_usb)
+            } else {
+                app::TELEMETRY.update_usb_powered(initial_usb);
+                0
+            };
+            let l1 = if let Some(pin) = l1_pin.as_mut() {
+                od_esp32::adc::read_averaged_async(&mut adc1, pin)
                     .await
-                    .unwrap_or(4095);
-                let l2 = od_esp32::adc::read_averaged_async(&mut adc1, &mut l2_pin)
+                    .unwrap_or(4095)
+            } else {
+                4095
+            };
+            let l2 = if let Some(pin) = l2_pin.as_mut() {
+                od_esp32::adc::read_averaged_async(&mut adc1, pin)
                     .await
-                    .unwrap_or(4095);
-                (Some(adc1), Some(pin), mv, l1, l2)
-            }
-            (Err(err), _) => {
-                esp_println::println!("ADC1 init failed: {:?}", err);
-                (None, None, 0, 4095, 4095)
-            }
-            (_, Err(err)) => {
-                esp_println::println!("ADC1 calibration init failed: {:?}", err);
-                (None, None, 0, 4095, 4095)
-            }
-        };
-    let initial_usb = usb_sense.is_high();
+                    .unwrap_or(4095)
+            } else {
+                4095
+            };
+            (Some(adc1), mv, l1, l2)
+        }
+        Err(err) => {
+            esp_println::println!("ADC1 init failed: {:?}", err);
+            (None, 0, 4095, 4095)
+        }
+    };
     if let Some(charging) = od_esp32::power::read_charge_state(charger_cfg, initial_usb) {
         app::TELEMETRY.update_charging(charging);
     }
@@ -794,7 +1212,16 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     {
         Ok(controller) => {
             esp_println::println!(
-                "OD-X4 boot ok cpu_pd={} modem_sleep=true spi_hz={} heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={}",
+                "OD-X4 boot ok cfg_pins={} sck={} mosi={} miso={:?} cs={} cs2={:?} dc={} rst={} busy={} cpu_pd={} modem_sleep=true spi_hz={} heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={} extra_btns={}",
+                display_bus.from_config,
+                display_bus.sck,
+                display_bus.mosi,
+                display_bus.miso,
+                display_bus.cs,
+                display_bus.cs2,
+                display_bus.dc,
+                display_bus.rst,
+                display_bus.busy,
                 cpu_pd,
                 spi_speed_hz,
                 esp_alloc::HEAP.free(),
@@ -802,33 +1229,34 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 initial_temp_half_c,
                 initial_usb,
                 l1_idle,
-                l2_idle
+                l2_idle,
+                extra_button_count
             );
-            if let (Some(adc1), Some(pin)) = (adc1_opt.take(), batt_pin.take()) {
-                match board_monitor_task(BoardMonitorInputs {
-                    adc1,
-                    batt_pin: pin,
-                    l1_pin,
-                    l2_pin,
-                    usb_sense,
-                    usb_wake_lock,
-                    pwr_btn,
-                    pwr_latch,
-                    sd_cs,
-                    sleep_plan,
-                    deep_sleep,
-                    tsens,
-                    wdt,
-                }) {
-                    Ok(token) => spawner.spawn(token),
-                    Err(err) => {
-                        esp_println::println!("board_monitor_task spawn failed: {:?}", err)
-                    }
+            match board_monitor_task(BoardMonitorInputs {
+                adc1: adc1_opt,
+                batt_pin,
+                batt_en,
+                batt_inverted,
+                l1_pin,
+                l2_pin,
+                usb_sense,
+                usb_wake_lock,
+                pwr_btn,
+                pwr_latch,
+                sd_cs,
+                epd_sleep_hold_pins,
+                epd_sleep_hold_len,
+                extra_buttons,
+                extra_button_count,
+                sleep_plan,
+                deep_sleep,
+                tsens,
+                wdt,
+            }) {
+                Ok(token) => spawner.spawn(token),
+                Err(err) => {
+                    esp_println::println!("board_monitor_task spawn failed: {:?}", err)
                 }
-            } else {
-                // ADC1 failed to initialize so board_monitor_task did not spawn;
-                // disarm the WDT rather than looping on 120 s watchdog resets.
-                wdt.disable();
             }
             app::run(
                 spawner,
@@ -838,9 +1266,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 hw_aes,
                 hw_sha,
                 epd_spi,
+                epd_spi2,
                 epd_dc,
                 epd_rst,
                 epd_busy,
+                power_gate,
                 epd_stage,
                 boot_cfg,
             )

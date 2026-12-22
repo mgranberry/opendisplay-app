@@ -66,7 +66,7 @@ flowchart TD
 
 | Flow / State | Transition | Notes / Stale & Cancellation Handling |
 | --- | --- | --- |
-| QSPI boot handoff | Stage-2 drops QSPI (DPD) -> `main` initializes `Qspi` (`P0.20..P0.25`), sends `0xAB` + >30 µs delay, reads JEDEC `0x9F`, calls `init_qspi_dfu` | Pins `P0.20..P0.25` are added to `reserved_pins` and excluded from `pin_pool` under `od_board_qspi_dfu`. |
+| QSPI boot handoff | Stage-2 drops QSPI (DPD) -> `main` initializes `Qspi` (`P0.20..P0.25`), sends `0xAB` + >30 µs delay, reads JEDEC `0x9F` (`qspi_present` checks non-`000000`/non-`FFFFFF`), calls `init_qspi_dfu` | Pins `P0.20..P0.25` are added to `HW_RESERVED_PINS` and excluded from `pin_pool` under `od_board_qspi_dfu`. Missing external QSPI NOR logs `present=false` without hanging and skips `CSN` System OFF retention. |
 | OTA `begin(total_len)` | Validates `0 < total_len <= 892 KiB`, acquires RAII `OtaSlotLease`, checks `embassy-boot` `State::Boot`, schedules first 4 KiB QSPI erase | Early `?` or cancellation drops `OtaSlotLease` and frees `OTA_SLOT`. Rejects while an unconfirmed trial image still needs DFU rollback. |
 | OTA `write_chunk` / `flush_stage` | Buffers 4 KiB in shared scratch, waits for generation + offset matched `OtaEraseResponse` (discarding stale responses), writes to QSPI, verifies in 256 B aligned chunks, schedules next erase | `AlignedReadback` ensures 4-byte EasyDMA alignment required by nRF52840 QSPI. |
 | OTA `finish` / `abort` | `finish` flushes tail and calls `updater.mark_updated()` on internal NVMC `BOOTLOADER_STATE`. `abort` drains any in-flight erase before dropping `active_lease` | Prevents a stale erase from colliding with a subsequent OTA session. |

@@ -294,6 +294,7 @@ pub mod power {
     pub struct NrfPanelPowerGate {
         rail: Option<PowerRailConfig>,
         cs_pin: u8,
+        cs2_pin: Option<u8>,
         sck_pin: u8,
         mosi_pin: u8,
         busy_pin: u8,
@@ -314,6 +315,7 @@ pub mod power {
             Self {
                 rail,
                 cs_pin,
+                cs2_pin: None,
                 sck_pin,
                 mosi_pin,
                 busy_pin,
@@ -321,6 +323,13 @@ pub mod power {
                 clock: None,
                 hfclk: None,
             }
+        }
+
+        /// Also park/restore a secondary chip-select pin (`DisplayConfig.cs_pin_2`)
+        /// across switched rail power-off/on transitions to prevent phantom powering.
+        pub const fn with_cs2(mut self, cs2_pin: Option<u8>) -> Self {
+            self.cs2_pin = cs2_pin;
+            self
         }
 
         /// Request `HFXO` via MPSL while the panel is awake and release it on `power_off()`.
@@ -351,6 +360,9 @@ pub mod power {
             Timer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
             connect_pin_input(self.busy_pin);
             drive_pin_level(self.cs_pin, true);
+            if let Some(cs2) = self.cs2_pin {
+                drive_pin_level(cs2, true);
+            }
             drive_pin_level(self.sck_pin, false);
             drive_pin_level(self.mosi_pin, false);
             self.powered = true;
@@ -360,6 +372,9 @@ pub mod power {
             if let Some(rail) = self.rail {
                 disconnect_pin_input(self.busy_pin);
                 drive_pin_level(self.cs_pin, false);
+                if let Some(cs2) = self.cs2_pin {
+                    drive_pin_level(cs2, false);
+                }
                 drive_pin_level(self.sck_pin, false);
                 drive_pin_level(self.mosi_pin, false);
                 Timer::after_millis(1).await;

@@ -1,7 +1,9 @@
 //! Config-driven power, pin-latch, and input settings parsed from OpenDisplay TLVs.
 
-use od_proto::config::FlexEnvelope;
-use od_proto::generated::tlv_schema::{BinaryInputs, DataBus, PowerOption, SystemConfig};
+use od_proto::config::{decode_config, FlexEnvelope, PacketReader};
+use od_proto::generated::tlv_schema::{
+    BinaryInputs, DataBus, DataBusRef, DisplayConfig, PowerOption, SystemConfig,
+};
 use od_proto::generated::wire_constants as wire;
 
 /// Sentinel pin number indicating an unused GPIO in OpenDisplay config TLVs.
@@ -23,22 +25,277 @@ pub const MIN_SPI_SPEED_HZ: u32 = 1_000_000;
 /// Maximum allowed SPI bus frequency (Hz) when reading `DataBus` config.
 pub const MAX_SPI_SPEED_HZ: u32 = 40_000_000;
 
-/// Extracts the SPI bus frequency in Hz from a Flex `DataBus` (`0x21`) TLV,
-/// falling back to `default_hz` when missing or zero, clamped to
-/// `[MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ]`.
+struct SpiDataBuses {
+    spi: Option<DataBus<[u8; 30]>>,
+    legacy: Option<DataBus<[u8; 30]>>,
+}
+
+/// Find the SPI `DataBus` (`0x24`, `bus_type == OD_BUS_TYPE_SPI`) and optional
+/// legacy unspecified (`bus_type == 0`) `DataBus` in a validated FlexTLV blob.
+/// Never treats an I2C `DataBus` (`bus_type == OD_BUS_TYPE_I2C`) as SPI.
+fn find_spi_data_buses(blob: &[u8]) -> SpiDataBuses {
+    let mut found = SpiDataBuses {
+        spi: None,
+        legacy: None,
+    };
+    let Ok(payload) = decode_config(blob) else {
+        return found;
+    };
+    let mut reader = PacketReader::new(payload);
+    while let Ok(Some(pkt)) = reader.next_packet() {
+        if pkt.id != DataBus::<()>::ID {
+            continue;
+        }
+        let Ok(bus) = DataBusRef::decode_ref(pkt.body) else {
+            continue;
+        };
+        let btype = bus.bus_type();
+        if btype == wire::OD_BUS_TYPE_SPI as u8 {
+            if found.spi.is_none() {
+                found.spi = Some(bus.to_owned_packet());
+            }
+        } else if btype == 0 && found.legacy.is_none() {
+            found.legacy = Some(bus.to_owned_packet());
+        }
+    }
+    found
+}
+
+/// Extracts the SPI bus frequency in Hz from a Flex `DataBus` (`0x24`) TLV,
+/// preferring `bus_type == OD_BUS_TYPE_SPI` over unspecified (`0`) and ignoring
+/// I2C buses (`OD_BUS_TYPE_I2C`). Falls back to `default_hz` when missing or
+/// zero, clamped to `[MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ]`.
 pub fn spi_speed_hz_from_blob(blob: &[u8], default_hz: u32) -> u32 {
     let fallback = default_hz.clamp(MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ);
-    let Ok(env) = FlexEnvelope::parse(blob) else {
-        return fallback;
-    };
-    let Ok(Some(bus)) = env.tlvs().get::<DataBus>() else {
-        return fallback;
-    };
-    let hz = bus.bus_speed_hz();
+    let buses = find_spi_data_buses(blob);
+    let hz = buses
+        .spi
+        .map(|b| b.bus_speed_hz())
+        .filter(|&v| v != 0)
+        .or_else(|| buses.legacy.map(|b| b.bus_speed_hz()).filter(|&v| v != 0))
+        .unwrap_or(0);
     if hz == 0 {
         fallback
     } else {
         hz.clamp(MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ)
+    }
+}
+
+/// Board-default fallback SPI and EPD control pinout used only when the active
+/// FlexTLV blob omits `DisplayConfig` or declares invalid/conflicting pins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayBusDefaults {
+    pub sck: u8,
+    pub mosi: u8,
+    pub miso: Option<u8>,
+    pub cs: u8,
+    pub cs2: Option<u8>,
+    pub dc: u8,
+    pub rst: u8,
+    pub busy: u8,
+    pub speed_hz: u32,
+}
+
+/// Reason a FlexTLV `DisplayConfig` (`0x20`) + `DataBus` (`0x24`) pinout was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayBusError {
+    /// FlexTLV envelope is invalid or contains no `DisplayConfig` (`0x20`).
+    MissingDisplayConfig,
+    /// One or more required pins (`sck`, `mosi`, `cs`, `dc`, `rst`, `busy`) is `PIN_UNUSED`.
+    MissingRequiredPin,
+    /// A configured pin exceeds the target chip's `max_pin`.
+    PinOutOfRange(u8),
+    /// A configured pin collides with a non-assignable hardware-reserved pin.
+    PinReserved(u8),
+    /// Two active SPI/EPD signals were assigned the same GPIO number.
+    DuplicatePin(u8),
+}
+
+/// Validated, conflict-free SPI and EPD control pinout resolved from FlexTLV
+/// (`DisplayConfig` `0x20` + `DataBus` `0x24`), or board defaults on fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedDisplayBus {
+    pub sck: u8,
+    pub mosi: u8,
+    pub miso: Option<u8>,
+    pub cs: u8,
+    pub cs2: Option<u8>,
+    pub dc: u8,
+    pub rst: u8,
+    pub busy: u8,
+    pub speed_hz: u32,
+    /// `true` when pins were resolved from the active FlexTLV blob rather than board defaults.
+    pub from_config: bool,
+}
+
+impl ResolvedDisplayBus {
+    /// Resolve and strictly validate SPI (`sck`, `mosi`, optional `miso`, `speed_hz`)
+    /// and EPD control (`cs`, optional `cs2`, `dc`, `rst`, `busy`) pins from a FlexTLV
+    /// config blob (`DisplayConfig` `0x20` + optional `DataBus` `0x24`).
+    ///
+    /// - `cs_pin_2 == PIN_UNUSED` or `cs_pin_2 == cs_pin` is treated as single-CS (`cs2 = None`),
+    ///   matching upstream `Firmware_Unified`.
+    /// - A `DataBus` with `bus_type == OD_BUS_TYPE_SPI` may supply `bus_speed_hz`, optional
+    ///   `miso` (`pin_3`), and fallback `sck`/`mosi` (`pin_1`/`pin_2`) when `DisplayConfig`
+    ///   leaves `clk_pin`/`data_pin` as `PIN_UNUSED`. A speed-only SPI `DataBus` whose
+    ///   `pin_1..=pin_3` are all `0` leaves pins unset so GPIO 0 is not falsely claimed.
+    pub fn try_from_blob(
+        blob: &[u8],
+        reserved_pins: &[u8],
+        max_pin: u8,
+        default_speed_hz: u32,
+    ) -> Result<Self, DisplayBusError> {
+        let env = FlexEnvelope::parse(blob).map_err(|_| DisplayBusError::MissingDisplayConfig)?;
+        let disp = env
+            .tlvs()
+            .get::<DisplayConfig<&[u8; 46]>>()
+            .ok()
+            .flatten()
+            .ok_or(DisplayBusError::MissingDisplayConfig)?;
+
+        let buses = find_spi_data_buses(blob);
+        let spi_pins_present = buses
+            .spi
+            .filter(|b| !(b.pin_1() == 0 && b.pin_2() == 0 && b.pin_3() == 0));
+
+        let sck = if disp.clk_pin() != PIN_UNUSED {
+            disp.clk_pin()
+        } else {
+            spi_pins_present.map_or(PIN_UNUSED, |b| b.pin_1())
+        };
+        let mosi = if disp.data_pin() != PIN_UNUSED {
+            disp.data_pin()
+        } else {
+            spi_pins_present.map_or(PIN_UNUSED, |b| b.pin_2())
+        };
+        let miso = spi_pins_present
+            .map(|b| b.pin_3())
+            .filter(|&p| p != PIN_UNUSED);
+
+        let cs = disp.cs_pin();
+        let cs2 = {
+            let raw = disp.cs_pin_2();
+            if raw != PIN_UNUSED && raw != cs {
+                Some(raw)
+            } else {
+                None
+            }
+        };
+        let dc = disp.dc_pin();
+        let rst = disp.reset_pin();
+        let busy = disp.busy_pin();
+
+        let required = [sck, mosi, cs, dc, rst, busy];
+        for pin in required {
+            if pin == PIN_UNUSED {
+                return Err(DisplayBusError::MissingRequiredPin);
+            }
+            if pin > max_pin {
+                return Err(DisplayBusError::PinOutOfRange(pin));
+            }
+            if reserved_pins.contains(&pin) {
+                return Err(DisplayBusError::PinReserved(pin));
+            }
+        }
+        for pin in [cs2, miso].into_iter().flatten() {
+            if pin > max_pin {
+                return Err(DisplayBusError::PinOutOfRange(pin));
+            }
+            if reserved_pins.contains(&pin) {
+                return Err(DisplayBusError::PinReserved(pin));
+            }
+        }
+
+        // Reject any duplicate GPIO assignment across all active SPI/EPD pins.
+        let mut active = [0u8; 8];
+        let mut count = 0usize;
+        for pin in required {
+            if active[..count].contains(&pin) {
+                return Err(DisplayBusError::DuplicatePin(pin));
+            }
+            active[count] = pin;
+            count += 1;
+        }
+        for pin in [cs2, miso].into_iter().flatten() {
+            if active[..count].contains(&pin) {
+                return Err(DisplayBusError::DuplicatePin(pin));
+            }
+            active[count] = pin;
+            count += 1;
+        }
+
+        let fallback = default_speed_hz.clamp(MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ);
+        let raw_hz = buses
+            .spi
+            .map(|b| b.bus_speed_hz())
+            .filter(|&v| v != 0)
+            .or_else(|| buses.legacy.map(|b| b.bus_speed_hz()).filter(|&v| v != 0))
+            .unwrap_or(0);
+        let speed_hz = if raw_hz == 0 {
+            fallback
+        } else {
+            raw_hz.clamp(MIN_SPI_SPEED_HZ, MAX_SPI_SPEED_HZ)
+        };
+
+        Ok(Self {
+            sck,
+            mosi,
+            miso,
+            cs,
+            cs2,
+            dc,
+            rst,
+            busy,
+            speed_hz,
+            from_config: true,
+        })
+    }
+
+    /// Resolve SPI and EPD control pins from `blob`, falling back to `defaults`
+    /// when `DisplayConfig` is absent or contains invalid/conflicting pins.
+    pub fn from_blob_or_default(
+        blob: &[u8],
+        reserved_pins: &[u8],
+        max_pin: u8,
+        defaults: DisplayBusDefaults,
+    ) -> Self {
+        match Self::try_from_blob(blob, reserved_pins, max_pin, defaults.speed_hz) {
+            Ok(resolved) => resolved,
+            Err(_) => Self {
+                sck: defaults.sck,
+                mosi: defaults.mosi,
+                miso: defaults.miso,
+                cs: defaults.cs,
+                cs2: defaults.cs2,
+                dc: defaults.dc,
+                rst: defaults.rst,
+                busy: defaults.busy,
+                speed_hz: spi_speed_hz_from_blob(blob, defaults.speed_hz),
+                from_config: false,
+            },
+        }
+    }
+
+    /// Return all active SPI and EPD GPIO numbers (`6..=8` entries) so callers
+    /// can add them to `reserved_pins` before resolving battery, charger, or button pins.
+    pub fn used_pins(&self) -> ([u8; 8], usize) {
+        let mut pins = [PIN_UNUSED; 8];
+        pins[0] = self.sck;
+        pins[1] = self.mosi;
+        pins[2] = self.cs;
+        pins[3] = self.dc;
+        pins[4] = self.rst;
+        pins[5] = self.busy;
+        let mut len = 6usize;
+        if let Some(cs2) = self.cs2 {
+            pins[len] = cs2;
+            len += 1;
+        }
+        if let Some(miso) = self.miso {
+            pins[len] = miso;
+            len += 1;
+        }
+        (pins, len)
     }
 }
 
@@ -963,5 +1220,243 @@ mod tests {
                 state: None,
             }
         );
+    }
+
+    fn encode_packets_for_test(packets: &[(u8, &[u8])]) -> ([u8; 256], usize) {
+        use od_proto::config::encode_config;
+        let mut raw = [0u8; 224];
+        let mut pos = 0usize;
+        for (idx, (id, body)) in packets.iter().enumerate() {
+            raw[pos] = idx as u8;
+            raw[pos + 1] = *id;
+            raw[pos + 2..pos + 2 + body.len()].copy_from_slice(body);
+            pos += 2 + body.len();
+        }
+        let mut out = [0u8; 256];
+        let len = encode_config(&raw[..pos], &mut out).unwrap();
+        (out, len)
+    }
+
+    #[test]
+    fn resolves_display_bus_single_and_dual_cs_and_spi_data_bus() {
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_clk_pin(45);
+        disp.set_data_pin(47);
+        disp.set_cs_pin(44);
+        disp.set_cs_pin_2(PIN_UNUSED);
+        disp.set_dc_pin(31);
+        disp.set_reset_pin(15);
+        disp.set_busy_pin(29);
+
+        let (blob, len) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, disp.as_bytes())]);
+        let res =
+            ResolvedDisplayBus::try_from_blob(&blob[..len], &[0, 1, 9, 10, 18], 47, 8_000_000)
+                .unwrap();
+        assert_eq!(
+            res,
+            ResolvedDisplayBus {
+                sck: 45,
+                mosi: 47,
+                miso: None,
+                cs: 44,
+                cs2: None,
+                dc: 31,
+                rst: 15,
+                busy: 29,
+                speed_hz: 8_000_000,
+                from_config: true,
+            }
+        );
+        let (used, used_len) = res.used_pins();
+        assert_eq!(used_len, 6);
+        assert_eq!(&used[..used_len], &[45, 47, 44, 31, 15, 29]);
+
+        // Dual-CS (13.3" EL133UF1 Spectra 6) + I2C bus (must be ignored) + SPI DataBus with MISO & 12 MHz.
+        disp.set_cs_pin_2(46);
+        let mut i2c = DataBus::zeroed();
+        i2c.set_bus_type(wire::OD_BUS_TYPE_I2C as u8);
+        i2c.set_pin_1(4);
+        i2c.set_pin_2(5);
+        i2c.set_bus_speed_hz(100_000);
+
+        let mut spi = DataBus::zeroed();
+        spi.set_bus_type(wire::OD_BUS_TYPE_SPI as u8);
+        spi.set_pin_1(45);
+        spi.set_pin_2(47);
+        spi.set_pin_3(42); // optional MISO
+        spi.set_bus_speed_hz(12_000_000);
+
+        let (blob2, len2) = encode_packets_for_test(&[
+            (DisplayConfig::<()>::ID, disp.as_bytes()),
+            (DataBus::<()>::ID, i2c.as_bytes()),
+            (DataBus::<()>::ID, spi.as_bytes()),
+        ]);
+        let res2 =
+            ResolvedDisplayBus::try_from_blob(&blob2[..len2], &[0, 1, 9, 10, 18], 47, 8_000_000)
+                .unwrap();
+        assert_eq!(res2.cs2, Some(46));
+        assert_eq!(res2.miso, Some(42));
+        assert_eq!(res2.speed_hz, 12_000_000);
+        let (used2, used2_len) = res2.used_pins();
+        assert_eq!(used2_len, 8);
+        assert_eq!(&used2[..used2_len], &[45, 47, 44, 31, 15, 29, 46, 42]);
+
+        // `cs_pin_2 == cs_pin` is treated as single-CS (`None`), matching upstream Firmware_Unified.
+        disp.set_cs_pin_2(44);
+        let (blob3, len3) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, disp.as_bytes())]);
+        let res3 =
+            ResolvedDisplayBus::try_from_blob(&blob3[..len3], &[0, 1, 9, 10, 18], 47, 8_000_000)
+                .unwrap();
+        assert_eq!(res3.cs2, None);
+
+        // Speed-only SPI DataBus (pin_1..=pin_3 all 0) must not claim GPIO 0 as MISO.
+        let mut speed_only_spi = DataBus::zeroed();
+        speed_only_spi.set_bus_type(wire::OD_BUS_TYPE_SPI as u8);
+        speed_only_spi.set_bus_speed_hz(16_000_000);
+        let (blob4, len4) = encode_packets_for_test(&[
+            (DisplayConfig::<()>::ID, disp.as_bytes()),
+            (DataBus::<()>::ID, speed_only_spi.as_bytes()),
+        ]);
+        let res4 =
+            ResolvedDisplayBus::try_from_blob(&blob4[..len4], &[0, 1, 9, 10, 18], 47, 8_000_000)
+                .unwrap();
+        assert_eq!(res4.miso, None);
+        assert_eq!(res4.speed_hz, 16_000_000);
+
+        // Fallback SCK/MOSI from SPI DataBus when DisplayConfig leaves clk_pin/data_pin as 0xFF.
+        disp.set_clk_pin(PIN_UNUSED);
+        disp.set_data_pin(PIN_UNUSED);
+        let (blob5, len5) = encode_packets_for_test(&[
+            (DisplayConfig::<()>::ID, disp.as_bytes()),
+            (DataBus::<()>::ID, spi.as_bytes()),
+        ]);
+        let res5 =
+            ResolvedDisplayBus::try_from_blob(&blob5[..len5], &[0, 1, 9, 10, 18], 47, 8_000_000)
+                .unwrap();
+        assert_eq!(res5.sck, 45);
+        assert_eq!(res5.mosi, 47);
+        assert_eq!(res5.miso, Some(42));
+    }
+
+    #[test]
+    fn display_bus_rejects_invalid_reserved_and_conflicting_pins() {
+        let defaults = DisplayBusDefaults {
+            sck: 8,
+            mosi: 10,
+            miso: Some(7),
+            cs: 21,
+            cs2: None,
+            dc: 4,
+            rst: 5,
+            busy: 6,
+            speed_hz: 20_000_000,
+        };
+        let reserved = &[18u8, 19];
+
+        // Empty/corrupt blob -> MissingDisplayConfig; from_blob_or_default falls back.
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&[], reserved, 21, 20_000_000),
+            Err(DisplayBusError::MissingDisplayConfig)
+        );
+        let fb = ResolvedDisplayBus::from_blob_or_default(&[], reserved, 21, defaults);
+        assert!(!fb.from_config);
+        assert_eq!(fb.sck, 8);
+        assert_eq!(fb.cs, 21);
+
+        let mut disp = DisplayConfig::zeroed();
+        disp.set_clk_pin(8);
+        disp.set_data_pin(10);
+        disp.set_cs_pin(21);
+        disp.set_cs_pin_2(PIN_UNUSED);
+        disp.set_dc_pin(4);
+        disp.set_reset_pin(5);
+        disp.set_busy_pin(6);
+
+        // Missing required pin (DC = 0xFF).
+        let mut missing_dc = disp;
+        missing_dc.set_dc_pin(PIN_UNUSED);
+        let (b, l) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, missing_dc.as_bytes())]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::MissingRequiredPin)
+        );
+
+        // Out-of-range required pin (CS = 22 > max_pin 21).
+        let mut oor = disp;
+        oor.set_cs_pin(22);
+        let (b, l) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, oor.as_bytes())]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::PinOutOfRange(22))
+        );
+
+        // Out-of-range optional CS2 (25 > max_pin 21).
+        let mut oor_cs2 = disp;
+        oor_cs2.set_cs_pin_2(25);
+        let (b, l) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, oor_cs2.as_bytes())]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::PinOutOfRange(25))
+        );
+
+        // Reserved pin (USB D- GPIO18).
+        let mut res_pin = disp;
+        res_pin.set_busy_pin(18);
+        let (b, l) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, res_pin.as_bytes())]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::PinReserved(18))
+        );
+
+        // Reserved CS2 (GPIO19).
+        let mut res_cs2 = disp;
+        res_cs2.set_cs_pin_2(19);
+        let (b, l) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, res_cs2.as_bytes())]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::PinReserved(19))
+        );
+
+        // Duplicate required pin (DC == RST == 5).
+        let mut dup_req = disp;
+        dup_req.set_dc_pin(5);
+        let (b, l) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, dup_req.as_bytes())]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::DuplicatePin(5))
+        );
+
+        // Duplicate CS2 colliding with SCK (8).
+        let mut dup_cs2 = disp;
+        dup_cs2.set_cs_pin_2(8);
+        let (b, l) = encode_packets_for_test(&[(DisplayConfig::<()>::ID, dup_cs2.as_bytes())]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::DuplicatePin(8))
+        );
+
+        // Duplicate MISO colliding with CS2 (9).
+        let mut dup_miso_disp = disp;
+        dup_miso_disp.set_cs_pin_2(9);
+        let mut spi = DataBus::zeroed();
+        spi.set_bus_type(wire::OD_BUS_TYPE_SPI as u8);
+        spi.set_pin_1(8);
+        spi.set_pin_2(10);
+        spi.set_pin_3(9);
+        let (b, l) = encode_packets_for_test(&[
+            (DisplayConfig::<()>::ID, dup_miso_disp.as_bytes()),
+            (DataBus::<()>::ID, spi.as_bytes()),
+        ]);
+        assert_eq!(
+            ResolvedDisplayBus::try_from_blob(&b[..l], reserved, 21, 20_000_000),
+            Err(DisplayBusError::DuplicatePin(9))
+        );
+
+        // I2C DataBus speed (100 kHz) must not override default SPI speed.
+        let mut i2c = DataBus::zeroed();
+        i2c.set_bus_type(wire::OD_BUS_TYPE_I2C as u8);
+        i2c.set_bus_speed_hz(100_000);
+        let (b, l) = encode_packets_for_test(&[(DataBus::<()>::ID, i2c.as_bytes())]);
+        assert_eq!(spi_speed_hz_from_blob(&b[..l], 20_000_000), 20_000_000);
     }
 }

@@ -221,6 +221,33 @@ impl<S: SpiDevice> SecondarySpi<S::Error> for SecondSpi<S> {
     }
 }
 
+/// Runtime-optional secondary SPI CS bus (`cs_pin_2`) for boards that resolve
+/// single-CS vs dual-CS panels from FlexTLV at boot without duplicating
+/// [`FlexDisplaySink`] monomorphizations.
+pub struct OptionalSecondSpi<S>(pub Option<S>);
+
+impl<S: SpiDevice> SecondarySpi<S::Error> for OptionalSecondSpi<S> {
+    fn is_present(&self) -> bool {
+        self.0.is_some()
+    }
+
+    async fn write_secondary(&mut self, data: &[u8]) -> Result<(), S::Error> {
+        if let Some(spi) = self.0.as_mut() {
+            spi.write(data).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn read_secondary(&mut self, data: &mut [u8]) -> Result<(), S::Error> {
+        if let Some(spi) = self.0.as_mut() {
+            spi.read(data).await
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum PanelPowerState {
     #[default]
@@ -367,9 +394,25 @@ where
         self,
         spi2: S2,
     ) -> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR, SecondSpi<S2>> {
+        self.map_secondary_spi(SecondSpi(spi2))
+    }
+
+    /// Attach a runtime-optional secondary SPI CS device (`cs_pin_2`) so boards
+    /// can support both single-CS and dual-CS panels with one monomorphization.
+    pub fn with_optional_secondary_spi<S2: SpiDevice<Error = SPI::Error>>(
+        self,
+        spi2: Option<S2>,
+    ) -> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR, OptionalSecondSpi<S2>> {
+        self.map_secondary_spi(OptionalSecondSpi(spi2))
+    }
+
+    fn map_secondary_spi<SPI2: SecondarySpi<SPI::Error>>(
+        self,
+        spi2: SPI2,
+    ) -> FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR, SPI2> {
         FlexDisplaySink {
             spi: self.spi,
-            spi2: SecondSpi(spi2),
+            spi2,
             active_cs: self.active_cs,
             dc: self.dc,
             rst: self.rst,

@@ -493,10 +493,6 @@ impl BootConfig<'_> {
     pub fn current_config(&self) -> &'static [u8] {
         self.persistence.hooks.active_config
     }
-
-    pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
-        od_device::config::spi_speed_hz_from_blob(self.current_config(), default_hz)
-    }
 }
 
 #[inline(never)]
