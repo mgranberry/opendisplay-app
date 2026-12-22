@@ -35,8 +35,14 @@ pub trait BoardCrypto {
     }
     /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
     fn sec2_claim_mode(&self) -> bool {
-        false
+        self.sec2_claim_window_s() > 0
     }
+    /// Remaining seconds in the active physical claim window (`0` when closed).
+    fn sec2_claim_window_s(&self) -> u16 {
+        0
+    }
+    /// Consumes/closes the active physical claim window after durable claim commit.
+    fn consume_sec2_claim_mode(&mut self) {}
 }
 
 use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
@@ -350,8 +356,14 @@ pub trait DeviceControl {
     }
     /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
     fn sec2_claim_mode(&self) -> bool {
-        false
+        self.sec2_claim_window_s() > 0
     }
+    /// Remaining seconds in the active physical claim window (`0` when closed).
+    fn sec2_claim_window_s(&self) -> u16 {
+        0
+    }
+    /// Consumes/closes the active physical claim window after durable claim commit.
+    fn consume_sec2_claim_mode(&mut self) {}
     fn temperature_c(&self) -> i8 {
         0x7f
     }

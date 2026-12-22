@@ -288,11 +288,32 @@ async fn mpsl_task(mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>) -> !
 
 #[embassy_executor::task(pool_size = 8)]
 async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
+    use embassy_futures::select::{select, Either};
     use od_device::power::{encode_msd_button_byte, MSD_BUTTON_PRESS_COUNT_MASK};
     let mut pressed = false;
     let mut count = 0u8;
     loop {
-        if pressed == inverted {
+        if pressed && id == 0 {
+            let wait_release = async {
+                if inverted {
+                    pin.wait_for_high().await;
+                } else {
+                    pin.wait_for_low().await;
+                }
+            };
+            if matches!(select(wait_release, Timer::after_secs(3)).await, Either::Second(())) {
+                app::open_claim_window();
+                crate::usb_println!(
+                    "sec2: claim mode opened ({}s) via button 0 hold",
+                    app::claim_window_remaining_s()
+                );
+                if inverted {
+                    pin.wait_for_high().await;
+                } else {
+                    pin.wait_for_low().await;
+                }
+            }
+        } else if pressed == inverted {
             pin.wait_for_high().await;
         } else {
             pin.wait_for_low().await;

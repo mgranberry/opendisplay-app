@@ -67,13 +67,18 @@ pub fn encode_sec_status_reply<C: DeviceControl>(
     if sec_cfg.is_locked() && !sec_cfg.rewrite_allowed() {
         flags |= wire::OD_SEC2_SFLAG_CONFIG_LOCKED as u8;
     }
+    let window_s = if control.sec2_claim_mode() {
+        control.sec2_claim_window_s()
+    } else {
+        0
+    };
     let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
     out[0] = wire::RESP_ACK as u8;
     out[1] = wire::CMD_SEC_STATUS as u8;
     out[2] = wire::OD_SEC2_VERSION as u8;
     out[3] = state;
     out[4] = flags;
-    out[5..7].copy_from_slice(&0u16.to_le_bytes());
+    out[5..7].copy_from_slice(&window_s.to_le_bytes());
     out[7..15].copy_from_slice(&control.sec2_uid());
     out[15..17].copy_from_slice(&timeout_s.to_le_bytes());
     out[17] = control.sec2_dflags();
@@ -506,6 +511,8 @@ impl LiveSec2Session {
                     // Discard confirmation reply so client cannot accept an unpersisted claim.
                     return (LiveSec2Outcome::CommitFailed(err), None);
                 }
+                control.consume_sec2_claim_mode();
+                self.dispatcher.set_claim_mode(false);
                 self.install_keys(session_keys.k_h2d, session_keys.k_d2h);
                 (
                     LiveSec2Outcome::Claimed {

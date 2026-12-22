@@ -443,6 +443,21 @@ where
         fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
             self.control.aes_engine()
         }
+        fn sec2_uid(&self) -> [u8; 8] {
+            self.control.sec2_uid()
+        }
+        fn sec2_dflags(&self) -> u8 {
+            self.control.sec2_dflags()
+        }
+        fn sec2_claim_mode(&self) -> bool {
+            self.control.sec2_claim_mode()
+        }
+        fn sec2_claim_window_s(&self) -> u16 {
+            self.control.sec2_claim_window_s()
+        }
+        fn consume_sec2_claim_mode(&mut self) {
+            self.control.consume_sec2_claim_mode();
+        }
         fn power_off(&mut self) -> bool {
             self.control.power_off()
         }

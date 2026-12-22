@@ -343,12 +343,22 @@ fn a4_live_ble_locked_board_validation() {
             ]);
         eprintln!("A4-BLE [3e] reconnect isolation (OD-102) verified!");
 
-        // 4. Live P-256 SEC2 0x0056 mutual auth + SECTION 10 sealed multi-chunk CMD_CONFIG_READ!
+        // 4. Read live non-zero device UID from CMD_SEC_STATUS (0x0054, A15), then run
+        //    live P-256 SEC2 0x0056 mutual auth + SECTION 10 sealed multi-chunk CMD_CONFIG_READ!
+        link.send(&[0x00, wire::CMD_SEC_STATUS as u8]).await;
+        let status_reply = link.recv().await;
+        assert_eq!(status_reply.len(), wire::OD_SEC2_STATUS_LEN as usize);
+        assert_eq!(status_reply[0], wire::RESP_ACK as u8);
+        assert_eq!(status_reply[1], wire::CMD_SEC_STATUS as u8);
+        assert_eq!(status_reply[3], wire::OD_SEC2_STATE_CLAIMED as u8);
+        let live_uid: [u8; 8] = status_reply[7..15].try_into().unwrap();
+        assert_ne!(live_uid, [0u8; 8], "A15: board UID must be non-zero");
+
         let mut cli_rng = DeterministicRng(0x77);
         let auth_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
         let mut nc = [0u8; 16];
         cli_rng.fill_random(&mut nc).unwrap();
-        let mut auth_cli = Sec2AuthClient::new([0u8; 8], &test_key, auth_kp.public_xy(), nc);
+        let mut auth_cli = Sec2AuthClient::new(live_uid, &test_key, auth_kp.public_xy(), nc);
         let mut body_buf = [0u8; 96];
         let hello_len = auth_cli.encode_hello_body(100, &mut body_buf).unwrap();
         let mut frags = Vec::new();

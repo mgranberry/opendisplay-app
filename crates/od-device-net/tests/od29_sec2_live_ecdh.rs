@@ -1289,6 +1289,608 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
 }
 
 #[test]
+fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
+    use od_device::ota::NoopOtaSink;
+    use od_device::security::{ClaimWindow, DEFAULT_CLAIM_WINDOW_SECS};
+    use od_device::storage::ConfigWriteReassembler;
+    use od_device::{DisplaySink, PartialRect, RefreshMode, SharedDevice, PIPE_BLE_LIMITS};
+    use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
+    use od_device_net::session::{UdpSession, UdpStep, UDP_PEER_TIMEOUT_MS};
+    use od_proto::config::FlexBuilder;
+    use od_proto::identity::DeviceIdentity;
+
+    struct ClaimWindowControl {
+        display: DisplayConfiguration,
+        stored: Vec<u8>,
+        uid: [u8; 8],
+        window: ClaimWindow,
+        now_secs: std::cell::Cell<u32>,
+        fail_commit: bool,
+        rng: DeterministicRng,
+    }
+
+    impl DeviceControl for ClaimWindowControl {
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 1,
+                board: Some("a14-test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &self.stored
+        }
+        async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
+            if self.fail_commit {
+                return Err(ControlCommitError::Failed);
+            }
+            self.stored = blob.to_vec();
+            Ok(())
+        }
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            self.rng.fill_random(dest).is_ok()
+        }
+        fn sec2_uid(&self) -> [u8; 8] {
+            self.uid
+        }
+        fn sec2_claim_window_s(&self) -> u16 {
+            self.window.remaining_seconds(self.now_secs.get())
+        }
+        fn consume_sec2_claim_mode(&mut self) {
+            self.window.consume();
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!()
+        }
+    }
+
+    struct NoopSink;
+    impl DisplaySink for NoopSink {
+        type Error = ();
+        async fn begin_frame(
+            &mut self,
+            _config: DisplayConfiguration,
+            _region: Option<PartialRect>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn write_chunk(&mut self, _offset: usize, _packed: &[u8]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn abort(&mut self) {}
+    }
+
+    let display = DisplayConfiguration {
+        width: 32,
+        height: 16,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let mut base_blob = [0u8; 128];
+    let mut b = FlexBuilder::new(&mut base_blob).unwrap();
+    b.push_raw(0xF0, &[0x11; 16]).unwrap();
+    let base_bytes = b.finish().unwrap().to_vec();
+
+    let uid = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+    let mut control = ClaimWindowControl {
+        display,
+        stored: base_bytes,
+        uid,
+        window: ClaimWindow::new(),
+        now_secs: std::cell::Cell::new(100),
+        fail_commit: false,
+        rng: DeterministicRng(0x42),
+    };
+    let mut device: SharedDevice<4096> = SharedDevice::new(display).unwrap();
+    let mut sink = NoopSink;
+    let mut ota_sink = NoopOtaSink;
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut chunk_buf = [0u8; 512];
+    let mut scratch = [0u8; 512];
+    let mut udp: UdpSession<u32> = UdpSession::new(UDP_PEER_TIMEOUT_MS, PIPE_BLE_LIMITS);
+
+    let send_udp = |udp: &mut UdpSession<u32>,
+                    frame: &[u8],
+                    t_ms: u64,
+                    device: &mut SharedDevice<4096>,
+                    sink: &mut NoopSink,
+                    control: &mut ClaimWindowControl,
+                    ota_sink: &mut NoopOtaSink,
+                    cfg_writer: &mut ConfigWriteReassembler,
+                    cadence: &mut RadioCadence,
+                    chunk_buf: &mut [u8],
+                    scratch: &mut [u8]|
+     -> (UdpStep, Vec<Vec<u8>>) {
+        let mut replies = Vec::new();
+        let step = futures::executor::block_on(udp.handle_datagram(
+            1,
+            frame,
+            t_ms,
+            device,
+            sink,
+            control,
+            ota_sink,
+            cfg_writer,
+            cadence,
+            chunk_buf,
+            scratch,
+            || t_ms,
+            async |r| -> Result<(), od_device_net::framing::StreamFrameError<()>> {
+                replies.push(r.to_vec());
+                Ok(())
+            },
+        ));
+        (step, replies)
+    };
+
+    // 1. Default closed: READ_IDENT and CMD_SEC_STATUS both report CLAIM_MODE=0, window_s=0;
+    //    CLAIM_BEGIN (0x0055) is rejected with OD_SEC_ERR_NOT_IN_CLAIM_MODE.
+    let (_, ident0) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_READ_IDENT as u8],
+        10,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    let tail0 = DeviceIdentity::decode(&ident0[0]).unwrap().tail.unwrap();
+    assert_eq!(tail0.flags & (wire::OD_IDENT_FLAG_CLAIM_MODE as u8), 0);
+    assert_eq!(tail0.flags & (wire::OD_IDENT_FLAG_CLAIMED as u8), 0);
+
+    let (_, st0) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_SEC_STATUS as u8],
+        20,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(st0[0][3], wire::OD_SEC2_STATE_UNCLAIMED as u8);
+    assert_eq!(st0[0][4] & (wire::OD_SEC2_SFLAG_CLAIM_MODE as u8), 0);
+    assert_eq!(u16::from_le_bytes([st0[0][5], st0[0][6]]), 0);
+    assert_eq!(&st0[0][7..15], &uid);
+
+    let claim_begin_closed = [
+        0x00,
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        wire::OD_SEC2_FRAG_LAST as u8,
+        100,
+    ];
+    let (_, reject_closed) = send_udp(
+        &mut udp,
+        &claim_begin_closed,
+        30,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(
+        reject_closed,
+        vec![vec![
+            wire::RESP_NACK as u8,
+            wire::CMD_SEC_CLAIM as u8,
+            wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8,
+        ]]
+    );
+
+    // 2. Physically open bounded claim window: READ_IDENT and CMD_SEC_STATUS agree, window_s=120.
+    control.window.open(100, DEFAULT_CLAIM_WINDOW_SECS);
+    let (_, ident1) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_READ_IDENT as u8],
+        40,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    let tail1 = DeviceIdentity::decode(&ident1[0]).unwrap().tail.unwrap();
+    assert_ne!(tail1.flags & (wire::OD_IDENT_FLAG_CLAIM_MODE as u8), 0);
+
+    let (_, st1) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_SEC_STATUS as u8],
+        50,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_ne!(st1[0][4] & (wire::OD_SEC2_SFLAG_CLAIM_MODE as u8), 0);
+    assert_eq!(
+        u16::from_le_bytes([st1[0][5], st1[0][6]]),
+        DEFAULT_CLAIM_WINDOW_SECS
+    );
+
+    // 3. Advance time past deadline: window expires automatically, IDENT & STATUS agree.
+    control
+        .now_secs
+        .set(100 + u32::from(DEFAULT_CLAIM_WINDOW_SECS));
+    let (_, st_exp) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_SEC_STATUS as u8],
+        60,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(st_exp[0][4] & (wire::OD_SEC2_SFLAG_CLAIM_MODE as u8), 0);
+    assert_eq!(u16::from_le_bytes([st_exp[0][5], st_exp[0][6]]), 0);
+
+    // 4. Reopen window, complete live 0x0055 claim, verify durable commit consumes window,
+    //    then simulate reboot and verify 0x0056 mutual auth with UID read from CMD_SEC_STATUS!
+    control.now_secs.set(500);
+    control.window.open(500, DEFAULT_CLAIM_WINDOW_SECS);
+    let mut cli_rng = DeterministicRng(0x88);
+    let claim_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut claim_nc = [0u8; 16];
+    cli_rng.fill_random(&mut claim_nc).unwrap();
+    let mut claim_cli = Sec2ClaimClient::new(uid, claim_kp.public_xy(), claim_nc);
+    let mut body_buf = [0u8; 128];
+
+    // BEGIN
+    let begin_len = claim_cli.encode_begin_body(100, &mut body_buf).unwrap();
+    let mut begin_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        &body_buf[..begin_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                70,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            begin_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut reasm = Sec2Reassembler::new();
+    let mut begin_body = Vec::new();
+    for f in &begin_replies {
+        if let Ok(Some(m)) = reasm.push(f) {
+            begin_body = m.body.to_vec();
+        }
+    }
+    let nonces_len = claim_cli
+        .handle_begin_reply(&begin_body, |p| claim_kp.agree(p), &mut body_buf)
+        .unwrap();
+
+    // NONCES
+    let mut nonces_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_NONCE as u8,
+        &body_buf[..nonces_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                80,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            nonces_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut reasm2 = Sec2Reassembler::new();
+    let mut nonces_body = Vec::new();
+    for f in &nonces_replies {
+        if let Ok(Some(m)) = reasm2.push(f) {
+            nonces_body = m.body.to_vec();
+        }
+    }
+    let (confirm_len, _sas_code) = claim_cli
+        .handle_nonce_reply::<()>(&nonces_body, &mut body_buf)
+        .unwrap();
+
+    // First verify that a failed durable commit emits an error NACK and leaves ClaimWindow open.
+    control.fail_commit = true;
+    let mut fail_confirm_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_CONFIRM as u8,
+        &body_buf[..confirm_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                85,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            fail_confirm_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fail_confirm_replies,
+        vec![vec![
+            wire::RESP_NACK as u8,
+            wire::CMD_SEC_CLAIM as u8,
+            wire::OD_SEC_ERR_CRYPTO_ERROR as u8,
+        ]]
+    );
+    assert!(
+        control.window.remaining_seconds(500) > 0,
+        "failed durable commit must NOT consume ClaimWindow"
+    );
+
+    // Retry claim with commit enabled -> commits new SecurityConfig & consumes ClaimWindow!
+    control.fail_commit = false;
+    let claim_kp2 = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut claim_cli2 = Sec2ClaimClient::new(uid, claim_kp2.public_xy(), claim_nc);
+    let begin_len2 = claim_cli2.encode_begin_body(100, &mut body_buf).unwrap();
+    let mut begin_replies2 = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        &body_buf[..begin_len2],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                86,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            begin_replies2.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut reasm_b2 = Sec2Reassembler::new();
+    let mut begin_body2 = Vec::new();
+    for f in &begin_replies2 {
+        if let Ok(Some(m)) = reasm_b2.push(f) {
+            begin_body2 = m.body.to_vec();
+        }
+    }
+    let nonces_len2 = claim_cli2
+        .handle_begin_reply(&begin_body2, |p| claim_kp2.agree(p), &mut body_buf)
+        .unwrap();
+    let mut nonces_replies2 = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_NONCE as u8,
+        &body_buf[..nonces_len2],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                88,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            nonces_replies2.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut reasm_n2 = Sec2Reassembler::new();
+    let mut nonces_body2 = Vec::new();
+    for f in &nonces_replies2 {
+        if let Ok(Some(m)) = reasm_n2.push(f) {
+            nonces_body2 = m.body.to_vec();
+        }
+    }
+    let (confirm_len, _sas2) = claim_cli2
+        .handle_nonce_reply::<()>(&nonces_body2, &mut body_buf)
+        .unwrap();
+    let mut claim_cli = claim_cli2;
+
+    // CONFIRM -> commits new SecurityConfig & consumes ClaimWindow!
+    let mut confirm_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_CLAIM as u8,
+        wire::OD_SEC2_CLAIM_CONFIRM as u8,
+        &body_buf[..confirm_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut udp,
+                frag,
+                90,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            confirm_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut reasm3 = Sec2Reassembler::new();
+    let mut confirm_body = Vec::new();
+    for f in &confirm_replies {
+        if let Ok(Some(m)) = reasm3.push(f) {
+            confirm_body = m.body.to_vec();
+        }
+    }
+    let claimed = claim_cli.handle_confirm_reply::<()>(&confirm_body).unwrap();
+    assert_eq!(
+        control.window.remaining_seconds(500),
+        0,
+        "durable claim must consume physical claim window"
+    );
+
+    // 5. Simulate reboot (fresh UdpSession): CMD_SEC_STATUS reports CLAIMED + live UID,
+    //    and 0x0056 mutual auth succeeds with the newly claimed key!
+    let mut post_boot_udp: UdpSession<u32> = UdpSession::new(UDP_PEER_TIMEOUT_MS, PIPE_BLE_LIMITS);
+    let (_, st_post) = send_udp(
+        &mut post_boot_udp,
+        &[0x00, wire::CMD_SEC_STATUS as u8],
+        1000,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(st_post[0][3], wire::OD_SEC2_STATE_CLAIMED as u8);
+    assert_eq!(st_post[0][4] & (wire::OD_SEC2_SFLAG_CLAIM_MODE as u8), 0);
+    let live_uid: [u8; 8] = st_post[0][7..15].try_into().unwrap();
+    assert_eq!(live_uid, uid);
+
+    let auth_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut auth_nc = [0u8; 16];
+    cli_rng.fill_random(&mut auth_nc).unwrap();
+    let mut auth_cli = Sec2AuthClient::new(live_uid, &claimed.k_new, auth_kp.public_xy(), auth_nc);
+    let h_len = auth_cli.encode_hello_body(100, &mut body_buf).unwrap();
+    let mut h_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &body_buf[..h_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut post_boot_udp,
+                frag,
+                1010,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            h_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut h_reasm = Sec2Reassembler::new();
+    let mut h_body = Vec::new();
+    for f in &h_replies {
+        if let Ok(Some(m)) = h_reasm.push(f) {
+            h_body = m.body.to_vec();
+        }
+    }
+    let f_len = auth_cli
+        .handle_hello_reply(&h_body, |p| auth_kp.agree(p), &mut body_buf)
+        .unwrap();
+    let mut f_replies = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &body_buf[..f_len],
+        100,
+        |frag| {
+            let (_, r) = send_udp(
+                &mut post_boot_udp,
+                frag,
+                1020,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            f_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut f_reasm = Sec2Reassembler::new();
+    let mut f_body = Vec::new();
+    for f in &f_replies {
+        if let Ok(Some(m)) = f_reasm.push(f) {
+            f_body = m.body.to_vec();
+        }
+    }
+    auth_cli.handle_finish_reply::<()>(&f_body).unwrap();
+}
+
+#[test]
 #[ignore = "live hardware A4 validation; run with OD_LIVE_TCP_HOST=[addr]:2446"]
 fn a4_live_tcp_locked_board_validation() {
     use std::io::{Read as _, Write as _};
@@ -1567,12 +2169,22 @@ fn a4_live_tcp_locked_board_validation() {
     );
     eprintln!("A4 [3e] reconnect isolation (OD-102) verified!");
 
-    // 4. Live P-256 SEC2 0x0056 mutual auth + SECTION 10 sealed multi-chunk CMD_CONFIG_READ!
+    // 4. Read live non-zero device UID from CMD_SEC_STATUS (0x0054, A15), then run
+    //    live P-256 SEC2 0x0056 mutual auth + SECTION 10 sealed multi-chunk CMD_CONFIG_READ!
+    send_f(&mut s, &[0x00, wire::CMD_SEC_STATUS as u8]);
+    let status_reply = recv_f(&mut s);
+    assert_eq!(status_reply.len(), wire::OD_SEC2_STATUS_LEN as usize);
+    assert_eq!(status_reply[0], wire::RESP_ACK as u8);
+    assert_eq!(status_reply[1], wire::CMD_SEC_STATUS as u8);
+    assert_eq!(status_reply[3], wire::OD_SEC2_STATE_CLAIMED as u8);
+    let live_uid: [u8; 8] = status_reply[7..15].try_into().unwrap();
+    assert_ne!(live_uid, [0u8; 8], "A15: board UID must be non-zero");
+
     let mut cli_rng = DeterministicRng(0x99);
     let auth_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
     let mut nc = [0u8; 16];
     cli_rng.fill_random(&mut nc).unwrap();
-    let mut auth_cli = Sec2AuthClient::new([0u8; 8], &test_key, auth_kp.public_xy(), nc);
+    let mut auth_cli = Sec2AuthClient::new(live_uid, &test_key, auth_kp.public_xy(), nc);
     let mut body_buf = [0u8; 96];
     let hello_len = auth_cli.encode_hello_body(100, &mut body_buf).unwrap();
     encode_sec2_fragments(

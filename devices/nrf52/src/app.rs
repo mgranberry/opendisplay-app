@@ -192,6 +192,34 @@ fn log_transfer_timings(t: &TransferTimings) {
     );
 }
 
+pub static CLAIM_WINDOW: od_device::security::ClaimWindow =
+    od_device::security::ClaimWindow::new();
+
+/// Stable, non-zero 8-byte SEC2 device UID derived from factory `FICR.DEVICEID` (`A15`).
+pub fn sec2_uid() -> [u8; 8] {
+    let ficr = embassy_nrf::pac::FICR;
+    let lo = ficr.deviceid(0).read().to_le_bytes();
+    let hi = ficr.deviceid(1).read().to_le_bytes();
+    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+}
+
+/// Opens the bounded physical SEC2 claim window (`DEFAULT_CLAIM_WINDOW_SECS`, `A14`).
+pub fn open_claim_window() {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.open(now_secs, od_device::security::DEFAULT_CLAIM_WINDOW_SECS);
+}
+
+/// Remaining seconds in the active physical claim window (`0` when closed/expired).
+pub fn claim_window_remaining_s() -> u16 {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.remaining_seconds(now_secs)
+}
+
+/// Consumes/closes the physical claim window after durable claim commit.
+pub fn consume_claim_window() {
+    CLAIM_WINDOW.consume();
+}
+
 impl ConfigPersistence for NrfConfigPersistence<'_> {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         let Some(rng) = self.auth_rng.as_mut() else {
@@ -199,6 +227,18 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         };
         rng.fill_bytes(dest);
         true
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        sec2_uid()
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        claim_window_remaining_s()
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        consume_claim_window();
     }
 
     fn current_config(&self) -> &[u8] {
@@ -352,6 +392,18 @@ impl ConfigPersistence for SharedBlePersistence<'_, '_> {
         true
     }
 
+    fn sec2_uid(&self) -> [u8; 8] {
+        sec2_uid()
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        claim_window_remaining_s()
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        consume_claim_window();
+    }
+
     fn current_config(&self) -> &[u8] {
         self.active_blob
     }
@@ -471,6 +523,18 @@ impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
         true
     }
 
+    fn sec2_uid(&self) -> [u8; 8] {
+        sec2_uid()
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        claim_window_remaining_s()
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        consume_claim_window();
+    }
+
     fn temperature_c(&self) -> i8 {
         od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
     }
@@ -547,6 +611,18 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         self.auth_rng.fill_bytes(dest);
         true
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        sec2_uid()
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        claim_window_remaining_s()
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        consume_claim_window();
     }
 
     fn temperature_c(&self) -> i8 {

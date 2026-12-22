@@ -79,8 +79,14 @@ pub trait ConfigPersistence {
     }
     /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
     fn sec2_claim_mode(&self) -> bool {
-        false
+        self.sec2_claim_window_s() > 0
     }
+    /// Remaining seconds in the active physical claim window (`0` when closed).
+    fn sec2_claim_window_s(&self) -> u16 {
+        0
+    }
+    /// Consumes/closes the active physical claim window after durable claim commit.
+    fn consume_sec2_claim_mode(&mut self) {}
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
         None
@@ -182,6 +188,14 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
 
     fn sec2_claim_mode(&self) -> bool {
         (**self).sec2_claim_mode()
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        (**self).sec2_claim_window_s()
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        (**self).consume_sec2_claim_mode();
     }
 
     #[cfg(feature = "bonding")]

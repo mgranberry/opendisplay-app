@@ -1657,6 +1657,12 @@ where
                                 fn sec2_claim_mode(&self) -> bool {
                                     self.0.sec2_claim_mode()
                                 }
+                                fn sec2_claim_window_s(&self) -> u16 {
+                                    self.0.sec2_claim_window_s()
+                                }
+                                fn consume_sec2_claim_mode(&mut self) {
+                                    self.0.consume_sec2_claim_mode();
+                                }
                                 fn reboot(&mut self) -> ! {
                                     self.0.reboot()
                                 }
@@ -2075,6 +2081,21 @@ where
                             }
                             fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
                                 self.persistence.aes_engine()
+                            }
+                            fn sec2_uid(&self) -> [u8; 8] {
+                                self.persistence.sec2_uid()
+                            }
+                            fn sec2_dflags(&self) -> u8 {
+                                self.persistence.sec2_dflags()
+                            }
+                            fn sec2_claim_mode(&self) -> bool {
+                                self.persistence.sec2_claim_mode()
+                            }
+                            fn sec2_claim_window_s(&self) -> u16 {
+                                self.persistence.sec2_claim_window_s()
+                            }
+                            fn consume_sec2_claim_mode(&mut self) {
+                                self.persistence.consume_sec2_claim_mode();
                             }
                             fn power_off(&mut self) -> bool {
                                 self.persistence.power_off()

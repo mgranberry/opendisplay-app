@@ -9,12 +9,14 @@
 //! - [`transport`]: transport-neutral encrypted `CMD_CONFIG_READ` streaming and
 //!   live SEC2 fragment dispatch shared by IP and BLE.
 
+pub mod claim_window;
 pub mod sec2_dispatch;
 #[cfg(feature = "sec2-ecdh")]
 pub mod sec2_live;
 pub mod transport;
 pub mod v1;
 
+pub use claim_window::{ClaimWindow, DEFAULT_CLAIM_WINDOW_SECS};
 pub use sec2_dispatch::{
     build_claimed_security_config, commit_claimed_security_config, seal_v1_reply,
     seal_v1_reply_session, try_open_v1_command, try_open_v1_command_session, v1_plaintext_budget,

@@ -178,6 +178,33 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     supports_partial: true,
 };
 
+pub static CLAIM_WINDOW: od_device::security::ClaimWindow =
+    od_device::security::ClaimWindow::new();
+
+/// Stable, non-zero 8-byte SEC2 device UID derived from factory Bluetooth eFuse MAC (`A15`).
+pub fn sec2_uid() -> [u8; 8] {
+    let mac = esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Bluetooth);
+    let b = mac.as_bytes();
+    [b[0], b[1], b[2], 0xFF, 0xFE, b[3], b[4], b[5]]
+}
+
+/// Opens the bounded physical SEC2 claim window (`DEFAULT_CLAIM_WINDOW_SECS`, `A14`).
+pub fn open_claim_window() {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.open(now_secs, od_device::security::DEFAULT_CLAIM_WINDOW_SECS);
+}
+
+/// Remaining seconds in the active physical claim window (`0` when closed/expired).
+pub fn claim_window_remaining_s() -> u16 {
+    let now_secs = embassy_time::Instant::now().as_secs() as u32;
+    CLAIM_WINDOW.remaining_seconds(now_secs)
+}
+
+/// Consumes/closes the physical claim window after durable claim commit.
+pub fn consume_claim_window() {
+    CLAIM_WINDOW.consume();
+}
+
 /// Single board-level crypto adapter shared across X4 BLE-only, concurrent BLE,
 /// and concurrent Wi-Fi persistence/control structs.
 #[derive(Clone, Copy)]
@@ -196,6 +223,18 @@ impl od_device::control::BoardCrypto for X4BoardCrypto {
             Some(hw) => hw,
             None => &od_device::control::SoftwareAes128,
         }
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        sec2_uid()
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        claim_window_remaining_s()
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        consume_claim_window();
     }
 }
 
@@ -271,6 +310,18 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         od_device::control::BoardCrypto::aes_engine(&self.crypto)
     }
 
+    fn sec2_uid(&self) -> [u8; 8] {
+        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        od_device::control::BoardCrypto::consume_sec2_claim_mode(&mut self.crypto);
+    }
+
     fn current_config(&self) -> &[u8] {
         self.active_config
     }
@@ -321,7 +372,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         TELEMETRY.set_ble_connected(connected);
 
         #[cfg(feature = "sleep-diagnostics")]
-        crate::sleep_diagnostics::ble_connection_changed(connected);
+        crate::sleep_diagnostics::on_ble_link_change(connected);
         if !connected {
             crate::notify_wake_opportunity();
         }
@@ -734,6 +785,18 @@ impl ConfigPersistence for SharedBlePersistence {
         od_device::control::BoardCrypto::aes_engine(&self.crypto)
     }
 
+    fn sec2_uid(&self) -> [u8; 8] {
+        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        od_device::control::BoardCrypto::consume_sec2_claim_mode(&mut self.crypto);
+    }
+
     fn current_config(&self) -> &[u8] {
         self.active_blob
     }
@@ -886,6 +949,18 @@ impl od_device::control::DeviceControl for SharedWifiControl {
 
     fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
         od_device::control::BoardCrypto::aes_engine(&self.crypto)
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        od_device::control::BoardCrypto::consume_sec2_claim_mode(&mut self.crypto);
     }
 
     fn power_off(&mut self) -> bool {
