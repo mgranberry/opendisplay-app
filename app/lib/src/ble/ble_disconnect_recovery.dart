@@ -11,7 +11,6 @@ class BleCloseTracker {
   bool isConnected = false;
   bool closeObserved = false;
   int connectSeq = 0;
-  Completer<void>? disconnectConfirmed;
   Completer<void>? teardownWake;
 
   /// True while a live connection or a successful `connect()` has not yet been
@@ -26,18 +25,10 @@ class BleCloseTracker {
       isConnected = true;
       closeObserved = false;
       connectSeq += 1;
-      final waiter = disconnectConfirmed;
-      if (waiter == null || waiter.isCompleted) {
-        disconnectConfirmed = Completer<void>();
-      }
     } else {
       isConnected = false;
       if (connectionObserved || connectSucceeded) {
         closeObserved = true;
-      }
-      final waiter = disconnectConfirmed;
-      if (waiter != null && !waiter.isCompleted) {
-        waiter.complete();
       }
     }
     final wake = teardownWake;
