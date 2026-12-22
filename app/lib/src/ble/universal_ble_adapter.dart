@@ -6,13 +6,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:universal_ble/universal_ble.dart' as uble;
 
-import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import 'ble_discovery_scanner.dart';
 import 'device_registry.dart';
 import 'device_registry_models.dart';
 import 'remembered_device_store.dart';
 import 'transport_runner.dart';
 
+export 'ble_discovery_scanner.dart';
 export 'device_registry.dart';
 export 'device_registry_models.dart';
 export 'transport_runner.dart';
@@ -338,9 +339,41 @@ class BleBridgeController extends ChangeNotifier {
       ownerFencingChannel: ownerFencingChannel,
       disconnectTimeoutOverride: disconnectTimeoutOverride,
     );
+    _scanner = BleDiscoveryScanner(
+      driver: _driver,
+      registry: _registry,
+      clock: _clock,
+      deviceStoreChannel: _deviceStoreChannel,
+      ensureBound: bind,
+      loadRememberedDevices: loadRememberedDevices,
+      isDisposed: () => _disposed,
+      isUploading: () => isUploading,
+      isEffectivelyIgnored: _isEffectivelyIgnored,
+      hasCachedConfig: (key) => cachedConfigFor(key) != null,
+      visibleTagKeys: () =>
+          visibleTags.map((t) => t.deviceKey).toList(growable: false),
+      probeTagByKey: (key) => probeTagByKey(key),
+      onStatusChanged: (next, {error}) {
+        _status = next;
+        if (error != null || next == BleAdapterStatus.scanning) {
+          _lastError = error;
+        }
+        _safeNotify();
+      },
+      onObservationsChanged: () {
+        if (_selectedTargetId == null) {
+          final visible = visibleTags;
+          if (visible.isNotEmpty) {
+            _selectedTargetId = visible.first.deviceKey;
+            _selectedFallbackTag = visible.first;
+          }
+        }
+        _safeNotify();
+      },
+    );
   }
 
-  static const int maxScansPer30s = 5;
+  static const int maxScansPer30s = BleDiscoveryScanner.maxScansPer30s;
 
   final BlePlatformDriver _driver;
   final bool simulated;
@@ -348,12 +381,11 @@ class BleBridgeController extends ChangeNotifier {
   final DateTime Function() _clock;
   late final DeviceRegistry _registry;
   late final TransportRunner _runner;
+  late final BleDiscoveryScanner _scanner;
 
   bool _disposed = false;
   bool _bound = false;
   BleAdapterStatus _status = BleAdapterStatus.ready;
-  BigInt? _scanGeneration;
-  final List<DateTime> _recentScanStarts = [];
   String? _selectedTargetId;
   frb_ble.BleDiscoveredTag? _selectedFallbackTag;
   static const MethodChannel _deviceStoreChannel = MethodChannel(
@@ -372,7 +404,6 @@ class BleBridgeController extends ChangeNotifier {
   String? _lastError;
 
   StreamSubscription<BleAdapterStatus>? _availSub;
-  StreamSubscription<BlePlatformAdv>? _scanSub;
 
   DeviceRegistry get registry => _registry;
   TransportRunner get transportRunner => _runner;
@@ -508,123 +539,16 @@ class BleBridgeController extends ChangeNotifier {
         unawaited(retireAll('adapter_${next.name}', newStatus: next));
       } else {
         _status = next;
+        _scanner.syncStatus(next);
         _safeNotify();
       }
     });
   }
 
-  Future<BleAdapterStatus> startScan({bool requestPermissions = true}) async {
-    await bind();
-    if (_disposed) return BleAdapterStatus.error;
+  Future<BleAdapterStatus> startScan({bool requestPermissions = true}) =>
+      _scanner.startScan(requestPermissions: requestPermissions);
 
-    final ready = await _driver.ensureReady(
-      requestPermissions: requestPermissions,
-    );
-    if (_disposed) return BleAdapterStatus.error;
-    if (ready != BleAdapterStatus.ready) {
-      _status = ready;
-      _lastError = 'BLE unavailable: ${ready.name}';
-      _safeNotify();
-      return ready;
-    }
-
-    await stopScan();
-    if (_disposed) return BleAdapterStatus.error;
-
-    await loadRememberedDevices();
-    if (_disposed) return BleAdapterStatus.error;
-
-    final now = _clock();
-    _recentScanStarts.removeWhere(
-      (t) => now.difference(t) >= const Duration(seconds: 30),
-    );
-    if (_recentScanStarts.length >= maxScansPer30s) {
-      final oldest = _recentScanStarts.first;
-      final waitSec =
-          (30 - now.difference(oldest).inSeconds).clamp(1, 30);
-      _lastError =
-          'BLE scan paused briefly to respect Android OS discovery limits (try again in ${waitSec}s)';
-      _safeNotify();
-      return _status;
-    }
-    _recentScanStarts.add(now);
-
-    final scanGen = frb.bleScanStart();
-    _scanGeneration = scanGen;
-    _registry.beginBleScan(scanGen);
-    _status = BleAdapterStatus.scanning;
-    _lastError = null;
-    _safeNotify();
-
-    // Capture scanGen when binding the callback so late results after stopScan are dropped.
-    _scanSub = _driver.scanStream.listen((adv) {
-      if (_disposed || _scanGeneration != scanGen) return;
-      final res = frb.bleIngestAdvertisement(
-        input: frb_ble.BleAdvInput(
-          scanGeneration: scanGen,
-          deviceKey: adv.deviceKey,
-          localName: adv.localName,
-          serviceUuids16: Uint16List.fromList(adv.serviceUuids16),
-          manufacturerEntries: adv.manufacturerEntries,
-          rssi: adv.rssi,
-        ),
-      );
-      if (res.accepted) {
-        final liveTags = frb.bleListDiscoveredTags();
-        for (final tag in liveTags) {
-          if (tag.deviceKey != adv.deviceKey &&
-              tag.scanGeneration != scanGen) {
-            continue;
-          }
-          _registry.recordBleObservation(
-            scanGeneration: scanGen,
-            deviceKey: tag.deviceKey,
-            localName: tag.localName,
-            rssi: tag.rssi,
-            hasMsd: tag.hasMsd,
-            batteryMv: tag.batteryMv,
-            temperatureC: tag.temperatureC,
-          );
-        }
-        if (_selectedTargetId == null) {
-          final visible = visibleTags;
-          if (visible.isNotEmpty) {
-            _selectedTargetId = visible.first.deviceKey;
-            _selectedFallbackTag = visible.first;
-          }
-        }
-        _safeNotify();
-      }
-    });
-
-    try {
-      await _driver.startScan();
-    } catch (err) {
-      await stopScan();
-      _status = BleAdapterStatus.error;
-      _lastError = err.toString();
-      _safeNotify();
-    }
-    return _status;
-  }
-
-  Future<void> stopScan() async {
-    final gen = _scanGeneration;
-    _scanGeneration = null;
-    _registry.endBleScan(gen);
-    if (gen != null && _bound) {
-      frb.bleScanStop(scanGen: gen);
-    }
-    await _scanSub?.cancel();
-    _scanSub = null;
-    try {
-      await _driver.stopScan();
-    } catch (_) {}
-    if (_status == BleAdapterStatus.scanning) {
-      _status = BleAdapterStatus.ready;
-      _safeNotify();
-    }
-  }
+  Future<void> stopScan() => _scanner.stopScan();
 
   void selectTag(frb_ble.BleDiscoveredTag tag, {bool autoProbe = true}) {
     if (_disposed) return;
@@ -726,6 +650,42 @@ class BleBridgeController extends ChangeNotifier {
     _safeNotify();
   }
 
+  void _runOptimisticRegistryCommand({
+    required void Function() applyOverlay,
+    required Future<RegistryMutationResult> Function() run,
+    required void Function() clearOverlay,
+  }) {
+    applyOverlay();
+    _safeNotify();
+    _enqueueRegistryOp(() async {
+      try {
+        await run();
+      } finally {
+        clearOverlay();
+        _safeNotify();
+      }
+    });
+  }
+
+  void _selectIfUnset(String deviceKey) {
+    if (_selectedTargetId != null) return;
+    final found = _registry.findProjectedTag(deviceKey);
+    if (found != null) {
+      _selectedTargetId = found.deviceKey;
+      _selectedFallbackTag = found;
+    }
+  }
+
+  void _deselectAndCancelIfSelected(String deviceKey) {
+    if (_selectedTargetId != deviceKey) return;
+    final visible = visibleTags;
+    _selectedTargetId = visible.isNotEmpty ? visible.first.deviceKey : null;
+    _selectedFallbackTag = visible.isNotEmpty ? visible.first : null;
+    if (isProbing && probingDeviceKey == deviceKey) {
+      unawaited(_runner.cancelInFlightProbe());
+    }
+  }
+
   Future<RegistryMutationResult> claimTagAsync(String deviceKey) async {
     if (_disposed) {
       return RegistryMutationResult(
@@ -747,13 +707,7 @@ class BleBridgeController extends ChangeNotifier {
           ),
         );
       }
-      if (_selectedTargetId == null) {
-        final found = _registry.findProjectedTag(deviceKey);
-        if (found != null) {
-          _selectedTargetId = found.deviceKey;
-          _selectedFallbackTag = found;
-        }
-      }
+      _selectIfUnset(deviceKey);
       if (!isUploading && cachedConfigFor(deviceKey) == null) {
         unawaited(probeTagByKey(deviceKey));
       }
@@ -766,25 +720,16 @@ class BleBridgeController extends ChangeNotifier {
 
   void claimTag(String deviceKey) {
     if (_disposed) return;
-    _pendingIgnoredKeys.remove(deviceKey);
-    _pendingRestoredKeys.remove(deviceKey);
-    _pendingClaimedKeys.add(deviceKey);
-    if (_selectedTargetId == null) {
-      final found = _registry.findProjectedTag(deviceKey);
-      if (found != null) {
-        _selectedTargetId = found.deviceKey;
-        _selectedFallbackTag = found;
-      }
-    }
-    _safeNotify();
-    _enqueueRegistryOp(() async {
-      try {
-        await claimTagAsync(deviceKey);
-      } finally {
-        _pendingClaimedKeys.remove(deviceKey);
-        _safeNotify();
-      }
-    });
+    _runOptimisticRegistryCommand(
+      applyOverlay: () {
+        _pendingIgnoredKeys.remove(deviceKey);
+        _pendingRestoredKeys.remove(deviceKey);
+        _pendingClaimedKeys.add(deviceKey);
+        _selectIfUnset(deviceKey);
+      },
+      run: () => claimTagAsync(deviceKey),
+      clearOverlay: () => _pendingClaimedKeys.remove(deviceKey),
+    );
   }
 
   Future<RegistryMutationResult> ignoreTagAsync(String deviceKey) async {
@@ -798,14 +743,7 @@ class BleBridgeController extends ChangeNotifier {
     final res = await _registry.execute(IgnoreTargetCommand(deviceKey: deviceKey));
     if (_disposed) return res;
     if (res.committed) {
-      if (_selectedTargetId == deviceKey) {
-        final visible = visibleTags;
-        _selectedTargetId = visible.isNotEmpty ? visible.first.deviceKey : null;
-        _selectedFallbackTag = visible.isNotEmpty ? visible.first : null;
-        if (isProbing && probingDeviceKey == deviceKey) {
-          unawaited(_runner.cancelInFlightProbe());
-        }
-      }
+      _deselectAndCancelIfSelected(deviceKey);
     } else if (res.error != null) {
       _lastError = res.error!.message;
     }
@@ -815,26 +753,16 @@ class BleBridgeController extends ChangeNotifier {
 
   void ignoreTag(String deviceKey) {
     if (_disposed) return;
-    _pendingClaimedKeys.remove(deviceKey);
-    _pendingRestoredKeys.remove(deviceKey);
-    _pendingIgnoredKeys.add(deviceKey);
-    if (_selectedTargetId == deviceKey) {
-      final visible = visibleTags;
-      _selectedTargetId = visible.isNotEmpty ? visible.first.deviceKey : null;
-      _selectedFallbackTag = visible.isNotEmpty ? visible.first : null;
-      if (isProbing && probingDeviceKey == deviceKey) {
-        unawaited(_runner.cancelInFlightProbe());
-      }
-    }
-    _safeNotify();
-    _enqueueRegistryOp(() async {
-      try {
-        await ignoreTagAsync(deviceKey);
-      } finally {
-        _pendingIgnoredKeys.remove(deviceKey);
-        _safeNotify();
-      }
-    });
+    _runOptimisticRegistryCommand(
+      applyOverlay: () {
+        _pendingClaimedKeys.remove(deviceKey);
+        _pendingRestoredKeys.remove(deviceKey);
+        _pendingIgnoredKeys.add(deviceKey);
+        _deselectAndCancelIfSelected(deviceKey);
+      },
+      run: () => ignoreTagAsync(deviceKey),
+      clearOverlay: () => _pendingIgnoredKeys.remove(deviceKey),
+    );
   }
 
   Future<RegistryMutationResult> restoreIgnoredTagAsync(
@@ -851,12 +779,8 @@ class BleBridgeController extends ChangeNotifier {
       RestoreIgnoredTargetCommand(deviceKey: deviceKey),
     );
     if (_disposed) return res;
-    if (res.committed && _selectedTargetId == null) {
-      final found = _registry.findProjectedTag(deviceKey);
-      if (found != null) {
-        _selectedTargetId = found.deviceKey;
-        _selectedFallbackTag = found;
-      }
+    if (res.committed) {
+      _selectIfUnset(deviceKey);
     } else if (res.error != null) {
       _lastError = res.error!.message;
     }
@@ -865,26 +789,16 @@ class BleBridgeController extends ChangeNotifier {
   }
 
   void restoreIgnoredTag(String deviceKey) {
-    if (_disposed) return;
-    if (!_isEffectivelyIgnored(deviceKey)) return;
-    _pendingIgnoredKeys.remove(deviceKey);
-    _pendingRestoredKeys.add(deviceKey);
-    if (_selectedTargetId == null) {
-      final found = _registry.findProjectedTag(deviceKey);
-      if (found != null) {
-        _selectedTargetId = found.deviceKey;
-        _selectedFallbackTag = found;
-      }
-    }
-    _safeNotify();
-    _enqueueRegistryOp(() async {
-      try {
-        await restoreIgnoredTagAsync(deviceKey);
-      } finally {
-        _pendingRestoredKeys.remove(deviceKey);
-        _safeNotify();
-      }
-    });
+    if (_disposed || !_isEffectivelyIgnored(deviceKey)) return;
+    _runOptimisticRegistryCommand(
+      applyOverlay: () {
+        _pendingIgnoredKeys.remove(deviceKey);
+        _pendingRestoredKeys.add(deviceKey);
+        _selectIfUnset(deviceKey);
+      },
+      run: () => restoreIgnoredTagAsync(deviceKey),
+      clearOverlay: () => _pendingRestoredKeys.remove(deviceKey),
+    );
   }
 
   /// Explicitly forgets a remembered target (distinct from hiding/ignoring).
@@ -966,57 +880,8 @@ class BleBridgeController extends ChangeNotifier {
     );
   }
 
-  Future<void> discoverLanTags({int timeoutMs = 1500}) async {
-    if (_disposed) return;
-    await loadRememberedDevices();
-    if (_disposed) return;
-    final lanGen = _registry.beginLanDiscovery();
-    var lockAcquired = false;
-    try {
-      try {
-        lockAcquired =
-            await _deviceStoreChannel.invokeMethod<bool>(
-              'acquireMulticastLock',
-            ) ??
-            false;
-      } catch (_) {}
-      await bind();
-      final found = await frb.lanDiscoverTags(timeoutMs: BigInt.from(timeoutMs));
-      if (_disposed) return;
-      var anyRecorded = false;
-      for (final item in found) {
-        final endpoint = LanEndpoint.tryParse(item.host, item.port);
-        if (endpoint == null) continue;
-        final recorded = _registry.recordLanObservation(
-          lanGeneration: lanGen,
-          deviceKey: item.deviceKey,
-          endpoint: endpoint,
-          localName: item.instanceName.isNotEmpty
-              ? item.instanceName
-              : '${item.host}:${item.port}',
-        );
-        if (recorded) anyRecorded = true;
-      }
-      if (anyRecorded) {
-        if (_selectedTargetId == null) {
-          final visible = visibleTags;
-          if (visible.isNotEmpty) {
-            _selectedTargetId = visible.first.deviceKey;
-            _selectedFallbackTag = visible.first;
-          }
-        }
-        _safeNotify();
-      }
-    } catch (_) {
-      // mDNS discovery is best-effort alongside BLE.
-    } finally {
-      if (lockAcquired) {
-        try {
-          await _deviceStoreChannel.invokeMethod<void>('releaseMulticastLock');
-        } catch (_) {}
-      }
-    }
-  }
+  Future<void> discoverLanTags({int timeoutMs = 1500}) =>
+      _scanner.discoverLanTags(timeoutMs: timeoutMs);
 
   /// Adds or updates a manual LAN endpoint preference (does not mark it online).
   Future<RegistryMutationResult> addLanEndpointAsync({
@@ -1071,62 +936,39 @@ class BleBridgeController extends ChangeNotifier {
     final endpoint = LanEndpoint.tryParse(host, port);
     if (endpoint == null) return false;
     final key = 'lan:${endpoint.host}:${endpoint.port}';
-    _pendingLanEndpoints[key] = endpoint;
-    _pendingIgnoredKeys.remove(key);
-    _pendingClaimedKeys.add(key);
-    _selectedTargetId = key;
-    _selectedFallbackTag = frb_ble.BleDiscoveredTag(
-      deviceKey: key,
-      scanGeneration: BigInt.zero,
-      localName: (name != null && name.trim().isNotEmpty)
-          ? name.trim()
-          : '${endpoint.host}:${endpoint.port}',
-      rssi: null,
-      hasMsd: false,
-    );
-    _lastError = null;
-    _safeNotify();
-    _enqueueRegistryOp(() async {
-      try {
-        await addLanEndpointAsync(host: host, port: port, name: name);
-      } finally {
+    _runOptimisticRegistryCommand(
+      applyOverlay: () {
+        _pendingLanEndpoints[key] = endpoint;
+        _pendingIgnoredKeys.remove(key);
+        _pendingClaimedKeys.add(key);
+        _selectedTargetId = key;
+        _selectedFallbackTag = frb_ble.BleDiscoveredTag(
+          deviceKey: key,
+          scanGeneration: BigInt.zero,
+          localName: (name != null && name.trim().isNotEmpty)
+              ? name.trim()
+              : '${endpoint.host}:${endpoint.port}',
+          rssi: null,
+          hasMsd: false,
+        );
+        _lastError = null;
+      },
+      run: () => addLanEndpointAsync(host: host, port: port, name: name),
+      clearOverlay: () {
         _pendingLanEndpoints.remove(key);
         _pendingClaimedKeys.remove(key);
-        _safeNotify();
-      }
-    });
+      },
+    );
     return true;
   }
 
   Future<void> discoverAndPrefetchConfigs({
     Duration scanDuration = const Duration(seconds: 15),
     bool requestPermissions = false,
-  }) async {
-    if (_disposed || isUploading) return;
-    await loadRememberedDevices();
-    if (_disposed || isUploading) return;
-    final lanFuture = discoverLanTags();
-    await startScan(requestPermissions: requestPermissions);
-    if (_disposed) return;
-    final myScanGen = _scanGeneration;
-
-    if (_status == BleAdapterStatus.scanning) {
-      await Future<void>.delayed(scanDuration);
-      if (_disposed || _scanGeneration != myScanGen) return;
-      await stopScan();
-    }
-    await lanFuture;
-    if (_disposed || _scanGeneration != myScanGen) return;
-
-    final keys = visibleTags.map((t) => t.deviceKey).toList(growable: false);
-    for (final key in keys) {
-      if (_disposed || isUploading || _scanGeneration != myScanGen) break;
-      if (_isEffectivelyIgnored(key)) continue;
-      if (!isHeard(key)) continue;
-      if (cachedConfigFor(key) != null) continue;
-      await probeTagByKey(key);
-    }
-  }
+  }) => _scanner.discoverAndPrefetchConfigs(
+    scanDuration: scanDuration,
+    requestPermissions: requestPermissions,
+  );
 
   /// Waits for a remote peer rendezvous without holding a physical target lease,
   /// then re-validates the OD-148 target binding on contact before uploading.

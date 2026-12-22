@@ -1,0 +1,269 @@
+// ignore_for_file: prefer_initializing_formals
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+
+import '../rust/api.dart' as frb;
+import '../rust/ble.dart' as frb_ble;
+import 'universal_ble_adapter.dart';
+
+/// Owns BLE scan subscription lifetime, Android OS scan rate limiting,
+/// mDNS LAN discovery multicast locking, and `discoverAndPrefetchConfigs`
+/// orchestration (`OD-161` Item 8).
+///
+/// Deliberately holds **no** tag selection state, **no** remembered-device
+/// mutation authority, and **no** transport lease ownership: discovery events
+/// record ephemeral observations only and report status/observation callbacks
+/// to `BleBridgeController`.
+class BleDiscoveryScanner {
+  BleDiscoveryScanner({
+    required BlePlatformDriver driver,
+    required DeviceRegistry registry,
+    required DateTime Function() clock,
+    required MethodChannel deviceStoreChannel,
+    required Future<void> Function() ensureBound,
+    required Future<void> Function() loadRememberedDevices,
+    required bool Function() isDisposed,
+    required bool Function() isUploading,
+    required bool Function(String deviceKey) isEffectivelyIgnored,
+    required bool Function(String deviceKey) hasCachedConfig,
+    required List<String> Function() visibleTagKeys,
+    required Future<frb_ble.BleProbedTagConfig?> Function(String deviceKey)
+    probeTagByKey,
+    required void Function(BleAdapterStatus status, {String? error})
+    onStatusChanged,
+    required void Function() onObservationsChanged,
+  }) : _driver = driver,
+       _registry = registry,
+       _clock = clock,
+       _deviceStoreChannel = deviceStoreChannel,
+       _ensureBound = ensureBound,
+       _loadRememberedDevices = loadRememberedDevices,
+       _isDisposed = isDisposed,
+       _isUploading = isUploading,
+       _isEffectivelyIgnored = isEffectivelyIgnored,
+       _hasCachedConfig = hasCachedConfig,
+       _visibleTagKeys = visibleTagKeys,
+       _probeTagByKey = probeTagByKey,
+       _onStatusChanged = onStatusChanged,
+       _onObservationsChanged = onObservationsChanged;
+
+  static const int maxScansPer30s = 5;
+
+  final BlePlatformDriver _driver;
+  final DeviceRegistry _registry;
+  final DateTime Function() _clock;
+  final MethodChannel _deviceStoreChannel;
+  final Future<void> Function() _ensureBound;
+  final Future<void> Function() _loadRememberedDevices;
+  final bool Function() _isDisposed;
+  final bool Function() _isUploading;
+  final bool Function(String deviceKey) _isEffectivelyIgnored;
+  final bool Function(String deviceKey) _hasCachedConfig;
+  final List<String> Function() _visibleTagKeys;
+  final Future<frb_ble.BleProbedTagConfig?> Function(String deviceKey)
+  _probeTagByKey;
+  final void Function(BleAdapterStatus status, {String? error})
+  _onStatusChanged;
+  final void Function() _onObservationsChanged;
+
+  BigInt? _scanGeneration;
+  final List<DateTime> _recentScanStarts = [];
+  StreamSubscription<BlePlatformAdv>? _scanSub;
+  bool _bound = false;
+  BleAdapterStatus _status = BleAdapterStatus.ready;
+
+  BigInt? get scanGeneration => _scanGeneration;
+  BleAdapterStatus get status => _status;
+
+  void syncStatus(BleAdapterStatus next) {
+    _status = next;
+  }
+
+  Future<BleAdapterStatus> startScan({bool requestPermissions = true}) async {
+    await _ensureBound();
+    _bound = true;
+    if (_isDisposed()) return BleAdapterStatus.error;
+
+    final ready = await _driver.ensureReady(
+      requestPermissions: requestPermissions,
+    );
+    if (_isDisposed()) return BleAdapterStatus.error;
+    if (ready != BleAdapterStatus.ready) {
+      _status = ready;
+      _onStatusChanged(ready, error: 'BLE unavailable: ${ready.name}');
+      return ready;
+    }
+
+    await stopScan();
+    if (_isDisposed()) return BleAdapterStatus.error;
+
+    await _loadRememberedDevices();
+    if (_isDisposed()) return BleAdapterStatus.error;
+
+    final now = _clock();
+    _recentScanStarts.removeWhere(
+      (t) => now.difference(t) >= const Duration(seconds: 30),
+    );
+    if (_recentScanStarts.length >= maxScansPer30s) {
+      final oldest = _recentScanStarts.first;
+      final waitSec = (30 - now.difference(oldest).inSeconds).clamp(1, 30);
+      _onStatusChanged(
+        _status,
+        error:
+            'BLE scan paused briefly to respect Android OS discovery limits (try again in ${waitSec}s)',
+      );
+      return _status;
+    }
+    _recentScanStarts.add(now);
+
+    final scanGen = frb.bleScanStart();
+    _scanGeneration = scanGen;
+    _registry.beginBleScan(scanGen);
+    _status = BleAdapterStatus.scanning;
+    _onStatusChanged(_status, error: null);
+
+    // Capture scanGen when binding the callback so late results after stopScan are dropped.
+    _scanSub = _driver.scanStream.listen((adv) {
+      if (_isDisposed() || _scanGeneration != scanGen) return;
+      final res = frb.bleIngestAdvertisement(
+        input: frb_ble.BleAdvInput(
+          scanGeneration: scanGen,
+          deviceKey: adv.deviceKey,
+          localName: adv.localName,
+          serviceUuids16: Uint16List.fromList(adv.serviceUuids16),
+          manufacturerEntries: adv.manufacturerEntries,
+          rssi: adv.rssi,
+        ),
+      );
+      if (res.accepted) {
+        final liveTags = frb.bleListDiscoveredTags();
+        for (final tag in liveTags) {
+          if (tag.deviceKey != adv.deviceKey && tag.scanGeneration != scanGen) {
+            continue;
+          }
+          _registry.recordBleObservation(
+            scanGeneration: scanGen,
+            deviceKey: tag.deviceKey,
+            localName: tag.localName,
+            rssi: tag.rssi,
+            hasMsd: tag.hasMsd,
+            batteryMv: tag.batteryMv,
+            temperatureC: tag.temperatureC,
+          );
+        }
+        _onObservationsChanged();
+      }
+    });
+
+    try {
+      await _driver.startScan();
+    } catch (err) {
+      await stopScan();
+      _status = BleAdapterStatus.error;
+      _onStatusChanged(_status, error: err.toString());
+    }
+    return _status;
+  }
+
+  Future<void> stopScan() async {
+    final gen = _scanGeneration;
+    _scanGeneration = null;
+    _registry.endBleScan(gen);
+    if (gen != null && _bound) {
+      frb.bleScanStop(scanGen: gen);
+    }
+    await _scanSub?.cancel();
+    _scanSub = null;
+    try {
+      await _driver.stopScan();
+    } catch (_) {}
+    if (_status == BleAdapterStatus.scanning) {
+      _status = BleAdapterStatus.ready;
+      _onStatusChanged(_status);
+    }
+  }
+
+  Future<void> discoverLanTags({int timeoutMs = 1500}) async {
+    if (_isDisposed()) return;
+    await _loadRememberedDevices();
+    if (_isDisposed()) return;
+    final lanGen = _registry.beginLanDiscovery();
+    var lockAcquired = false;
+    try {
+      try {
+        lockAcquired =
+            await _deviceStoreChannel.invokeMethod<bool>(
+              'acquireMulticastLock',
+            ) ??
+            false;
+      } catch (_) {}
+      await _ensureBound();
+      _bound = true;
+      final found = await frb.lanDiscoverTags(timeoutMs: BigInt.from(timeoutMs));
+      if (_isDisposed()) return;
+      var anyRecorded = false;
+      for (final item in found) {
+        final endpoint = LanEndpoint.tryParse(item.host, item.port);
+        if (endpoint == null) continue;
+        final recorded = _registry.recordLanObservation(
+          lanGeneration: lanGen,
+          deviceKey: item.deviceKey,
+          endpoint: endpoint,
+          localName: item.instanceName.isNotEmpty
+              ? item.instanceName
+              : '${item.host}:${item.port}',
+        );
+        if (recorded) anyRecorded = true;
+      }
+      if (anyRecorded) {
+        _onObservationsChanged();
+      }
+    } catch (_) {
+      // mDNS discovery is best-effort alongside BLE.
+    } finally {
+      if (lockAcquired) {
+        try {
+          await _deviceStoreChannel.invokeMethod<void>('releaseMulticastLock');
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> discoverAndPrefetchConfigs({
+    Duration scanDuration = const Duration(seconds: 15),
+    bool requestPermissions = false,
+  }) async {
+    if (_isDisposed() || _isUploading()) return;
+    await _loadRememberedDevices();
+    if (_isDisposed() || _isUploading()) return;
+    final lanFuture = discoverLanTags();
+    await startScan(requestPermissions: requestPermissions);
+    if (_isDisposed()) return;
+    final myScanGen = _scanGeneration;
+
+    if (_status == BleAdapterStatus.scanning) {
+      await Future<void>.delayed(scanDuration);
+      if (_isDisposed() || _scanGeneration != myScanGen) return;
+      await stopScan();
+    }
+    await lanFuture;
+    if (_isDisposed() || _scanGeneration != myScanGen) return;
+
+    final keys = _visibleTagKeys();
+    for (final key in keys) {
+      if (_isDisposed() || _isUploading() || _scanGeneration != myScanGen) {
+        break;
+      }
+      if (_isEffectivelyIgnored(key)) continue;
+      if (!_registry.isHeard(key)) continue;
+      if (_hasCachedConfig(key)) continue;
+      await _probeTagByKey(key);
+    }
+  }
+
+  Future<void> dispose() async {
+    await stopScan();
+  }
+}
