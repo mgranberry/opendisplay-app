@@ -179,25 +179,35 @@ impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
                                         device_id,
                                         handle,
                                         generation,
-                                    }) if self
+                                    }) if !self
                                         .fence
-                                        .is_retired((device_id, handle, generation)) =>
+                                        .is_active((device_id, handle, generation)) =>
                                     {
-                                        let _ = self
-                                            .fence
+                                        self.fence
                                             .on_backend_disconnect((device_id, handle, generation));
                                         continue;
                                     }
-                                    Some(CoordinatorEvent::Notification {
-                                        device_id,
-                                        handle,
-                                        generation,
-                                        ..
-                                    }) if self
-                                        .fence
-                                        .is_retired((device_id, handle, generation)) =>
-                                    {
-                                        continue;
+                                    Some(
+                                        CoordinatorEvent::Notification {
+                                            device_id,
+                                            handle,
+                                            generation,
+                                            ..
+                                        }
+                                        | CoordinatorEvent::WriteCompleted {
+                                            device_id,
+                                            handle,
+                                            generation,
+                                            ..
+                                        }
+                                        | CoordinatorEvent::WriteFailed {
+                                            device_id,
+                                            handle,
+                                            generation,
+                                            ..
+                                        },
+                                    ) if !self.fence.is_active((device_id, handle, generation)) => {
+                                        continue
                                     }
                                     Some(CoordinatorEvent::Notification { frame, .. }) => {
                                         return Ok(frame);
@@ -281,7 +291,7 @@ impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
                     generation,
                     frame,
                 } => {
-                    if self.fence.is_retired((device_id, handle, generation)) {
+                    if !self.fence.is_active((device_id, handle, generation)) {
                         continue;
                     }
                     if let Some(sess) = self.session.as_mut() {
@@ -334,7 +344,7 @@ impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
                     handle,
                     generation,
                     ..
-                } if self.fence.is_retired((device_id, handle, generation)) => {
+                } if !self.fence.is_active((device_id, handle, generation)) => {
                     continue;
                 }
                 CoordinatorEvent::Disconnected {

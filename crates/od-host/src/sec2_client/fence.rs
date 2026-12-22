@@ -51,7 +51,13 @@ impl Sec2ConnectionFence {
         self.retired = Some(conn);
     }
 
+    /// A close echo can retire the tombstone before the last queued callback.
+    pub(crate) fn is_active(&self, conn: ConnId) -> bool {
+        self.active == Some(conn)
+    }
+
     /// Returns `true` when an event for `conn` belongs to the retired connection.
+    #[cfg(kani)]
     pub(crate) fn is_retired(&self, conn: ConnId) -> bool {
         self.retired == Some(conn)
     }
@@ -135,5 +141,24 @@ mod kani_proofs {
                     clear_session: true
                 }
         );
+    }
+
+    #[kani::proof]
+    fn proof_od29_a20_only_current_identity_after_close() {
+        let mut fence = Sec2ConnectionFence::new();
+        let old = any_conn();
+        let current = any_conn();
+        let event = any_conn();
+        kani::assume(old != current);
+        fence.on_connected(old);
+        fence.retire_terminal(old);
+        assert!(!fence.is_active(old));
+        fence.on_connected(current);
+        if kani::any() {
+            fence.on_backend_disconnect(old);
+        }
+        assert!(fence.is_active(event) == (event == current));
+        kani::cover!(event == old, "late callback");
+        kani::cover!(event == current, "current callback");
     }
 }

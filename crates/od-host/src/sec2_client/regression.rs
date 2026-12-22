@@ -302,3 +302,88 @@ fn od29_a19_delayed_echo_after_reconnect_and_receive_error_echo_suppressed() {
         );
     });
 }
+
+struct Queue(VecDeque<CoordinatorEvent>);
+impl AsyncTransport for Queue {
+    async fn dispatch(&mut self, _: Vec<CoordinatorEffect>, _: u64) {}
+    async fn next_event(&mut self) -> Option<CoordinatorEvent> {
+        self.0.pop_front()
+    }
+}
+#[test]
+fn astra_old_notification_after_close_echo() {
+    let device_id = DeviceId(1);
+    let handle = ConnectionHandle(1);
+    let generation = ConnectionGeneration(1);
+    let mut t = Sec2AsyncTransport::new(
+        Queue(VecDeque::from([
+            CoordinatorEvent::Disconnected {
+                device_id,
+                handle,
+                generation,
+            },
+            CoordinatorEvent::Notification {
+                device_id,
+                handle,
+                generation,
+                frame: vec![0, 0x40, 0],
+            },
+        ])),
+        Some([0; 16]),
+        100,
+    );
+    t.fence.retire_terminal((device_id, handle, generation));
+    t.fence
+        .on_connected((device_id, ConnectionHandle(2), ConnectionGeneration(2)));
+    t.session = Some(Sec2ClientSession::new([0; 16], [0; 16]));
+    let event = futures::executor::block_on(t.next_event());
+    assert!(t.session.is_some(), "old notification cleared new session");
+    assert!(event.is_none());
+}
+
+#[test]
+fn od29_a20_handshake_ignores_old_callbacks_on_reused_handle() {
+    use crate::coordinator::types::RouteId;
+    let device_id = DeviceId(1);
+    let handle = ConnectionHandle(1);
+    let generation = ConnectionGeneration(3);
+    let mut status = vec![0; 19];
+    status[..3].copy_from_slice(&[0, 0x54, 2]);
+    let q = Queue(VecDeque::from([
+        CoordinatorEvent::Connected {
+            device_id,
+            route_id: RouteId(1),
+            handle,
+            generation,
+        },
+        CoordinatorEvent::Disconnected {
+            device_id,
+            handle,
+            generation: ConnectionGeneration(2),
+        },
+        CoordinatorEvent::Notification {
+            device_id,
+            handle,
+            generation: ConnectionGeneration(1),
+            frame: vec![0],
+        },
+        CoordinatorEvent::Notification {
+            device_id,
+            handle,
+            generation,
+            frame: status,
+        },
+    ]));
+    let mut t = Sec2AsyncTransport::new(q, Some([0; 16]), 100);
+    for old in [1, 2] {
+        t.fence
+            .retire_terminal((device_id, handle, ConnectionGeneration(old)));
+    }
+    assert!(matches!(
+        futures::executor::block_on(t.next_event()),
+        Some(CoordinatorEvent::Connected {
+            generation: ConnectionGeneration(3),
+            ..
+        })
+    ));
+}
