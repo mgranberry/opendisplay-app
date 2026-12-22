@@ -27,9 +27,9 @@ pub use stream::{
     CompressedStreamProgress, NoZlibEncoder, ScanlineUploadGenerator,
 };
 pub use update::{
-    diff_scanline_sources, ClippedStripeTarget, ComposedPatchSource, DiffResult, DisplayRect,
-    PatchOriginSource, PatchedScanlineSource, RegionScope, ReplayDrawTargetSource, SceneBaseline,
-    UpdatePlanError, UpdateSourceError,
+    diff_scanline_sources, pack_two_plane_partial, ClippedStripeTarget, ComposedPatchSource,
+    DiffResult, DisplayRect, PartialPackError, PatchOriginSource, PatchedScanlineSource,
+    RegionScope, ReplayDrawTargetSource, SceneBaseline, UpdatePlanError, UpdateSourceError,
 };
 
 #[cfg(test)]
@@ -364,5 +364,137 @@ mod tests {
         )
         .is_err());
         assert_eq!(untouched, [0x33; 2]);
+    }
+
+    #[test]
+    fn pack_row_plane_pads_trailing_cells_and_matches_all_schemes() {
+        let mut out = [0u8; 4];
+        // Odd width 5 on Mono1Bpp with white pad index 1 -> trailing 3 bits are 1.
+        let n = ColorScheme::Mono1Bpp.pack_row_plane(0, &[1, 0, 1, 0, 0], 1, &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0], 0b1010_0111);
+
+        // Odd width 3 on Spectra6Nibble with white pad index 1 -> indices [4, 5, 0] -> panel codes [5, 6, 0], pad 1.
+        let n = ColorScheme::Spectra6Nibble.pack_row_plane(0, &[4, 5, 0], 1, &mut out);
+        assert_eq!(n, 2);
+        assert_eq!(&out[..2], &[0x56, 0x01]);
+
+        // Out-of-range plane returns 0 without mutating output.
+        let mut guard = [0xAA; 2];
+        assert_eq!(
+            ColorScheme::Mono1Bpp.pack_row_plane(1, &[0, 1], 1, &mut guard),
+            0
+        );
+        assert_eq!(guard, [0xAA; 2]);
+    }
+
+    #[test]
+    fn display_rect_checked_aligned_enclosing_and_two_plane_partial() {
+        assert_eq!(
+            DisplayRect::checked_aligned(0, 0, 8, 2, 0, 16, 4),
+            Err(UpdatePlanError::InvalidAlignment)
+        );
+        assert_eq!(
+            DisplayRect::checked_aligned(1, 0, 8, 2, 8, 16, 4),
+            Err(UpdatePlanError::UnalignedRect)
+        );
+        assert_eq!(
+            DisplayRect::checked_aligned(0, 0, 6, 2, 8, 16, 4),
+            Err(UpdatePlanError::UnalignedRect)
+        );
+        assert_eq!(
+            DisplayRect::checked_aligned(8, 0, 16, 2, 8, 16, 4),
+            Err(UpdatePlanError::OutOfBounds)
+        );
+        assert_eq!(
+            DisplayRect::checked_aligned(0, 0, 0, 2, 8, 16, 4),
+            Err(UpdatePlanError::EmptyRect)
+        );
+
+        let rects = [
+            DisplayRect {
+                x: 3,
+                y: 1,
+                w: 4,
+                h: 2,
+            },
+            DisplayRect {
+                x: 10,
+                y: 2,
+                w: 3,
+                h: 2,
+            },
+        ];
+        let enclosing = DisplayRect::enclosing_aligned(&rects, 8, 16, 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            enclosing,
+            DisplayRect {
+                x: 0,
+                y: 1,
+                w: 16,
+                h: 3,
+            }
+        );
+        assert_eq!(enclosing.plane_bytes(ColorScheme::Mono1Bpp), Some(6));
+
+        struct ConstSource(u8);
+        impl ScanlineSource for ConstSource {
+            type Error = core::convert::Infallible;
+            fn render_block(
+                &mut self,
+                _plan: &ScanlinePlan,
+                request: ScanlineRequest,
+                pixels: &mut [u8],
+            ) -> Result<(), Self::Error> {
+                pixels[..request.pixel_count()].fill(self.0);
+                Ok(())
+            }
+        }
+        let rect = DisplayRect {
+            x: 8,
+            y: 0,
+            w: 8,
+            h: 2,
+        };
+        let mut scratch = [0u8; 8];
+        // Short output leaves buffer untouched.
+        let mut short = [0x5A; 3];
+        assert!(matches!(
+            pack_two_plane_partial(
+                rect,
+                16,
+                4,
+                ColorScheme::Mono1Bpp,
+                FrameLayout::default(),
+                &mut ConstSource(0),
+                &mut ConstSource(1),
+                &mut scratch,
+                &mut short,
+            ),
+            Err(PartialPackError::BufferTooSmall {
+                required: 4,
+                available: 3,
+            })
+        ));
+        assert_eq!(short, [0x5A; 3]);
+
+        // Exact output packs old plane (0x00) then new plane (0xFF).
+        let mut out = [0u8; 4];
+        let written = pack_two_plane_partial(
+            rect,
+            16,
+            4,
+            ColorScheme::Mono1Bpp,
+            FrameLayout::default(),
+            &mut ConstSource(0),
+            &mut ConstSource(1),
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(out, [0x00, 0x00, 0xFF, 0xFF]);
     }
 }

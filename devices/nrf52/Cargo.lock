@@ -839,6 +839,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "embedded-graphics-core"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95743bef3ff70fcba3930246c4e6872882bbea0dcc6da2ca860112e0cd4bd09f"
+dependencies = [
+ "az",
+ "byteorder",
+]
+
+[[package]]
 name = "embedded-hal"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1488,6 +1498,7 @@ dependencies = [
  "embedded-hal 1.0.0",
  "embedded-hal-async",
  "od-crypto-rust",
+ "od-imaging",
  "od-ota",
  "od-proto",
  "qrcodegen-no-heap",
@@ -1553,6 +1564,14 @@ dependencies = [
  "openthread-driver-nrf",
  "rand_chacha 0.10.1",
  "static_cell",
+]
+
+[[package]]
+name = "od-imaging"
+version = "0.1.0"
+dependencies = [
+ "embedded-graphics-core",
+ "od-proto",
 ]
 
 [[package]]

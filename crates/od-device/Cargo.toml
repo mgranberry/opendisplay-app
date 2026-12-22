@@ -16,6 +16,7 @@ pipe-sr = []
 
 [dependencies]
 od-crypto-rust = { path = "../od-crypto-rust" }
+od-imaging = { path = "../od-imaging" }
 od-ota = { path = "../od-ota" }
 od-proto = { path = "../od-proto" }
 qrcodegen-no-heap = { version = "1.8", default-features = false }

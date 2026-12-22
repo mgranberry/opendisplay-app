@@ -4,7 +4,7 @@
 
 Shared, allocation-free `#![no_std]` device application core for OpenDisplay embedded targets (`nRF52`, `ESP32-C3`, `ESP32-C6`, host tests). Owns single-writer display upload arbitration (`SharedDevice`/`DeviceCore`), RAII cross-transport resource leases, unified BLE/IP control and security (v1 + SEC2) state machines, atomic 3-sector NOR config persistence with boot-loop recovery, Unified OTA reception, Flex-bytecode & SSD1677 async EPD drivers, boot-screen rendering, and power/telemetry/wake scheduling.
 
-Follows the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Depends on [`od-proto`](../od-proto/ARCHITECTURE.md), `od-crypto-rust`, and `od-ota`. Consumed by [`od-device-ble`](../od-device-ble/ARCHITECTURE.md), [`od-device-net`](../od-device-net/ARCHITECTURE.md), and board firmware crates.
+Follows the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Depends on [`od-proto`](../od-proto/ARCHITECTURE.md), [`od-imaging`](../od-imaging/ARCHITECTURE.md), `od-crypto-rust`, and `od-ota`. Consumed by [`od-device-ble`](../od-device-ble/ARCHITECTURE.md), [`od-device-net`](../od-device-net/ARCHITECTURE.md), and board firmware crates.
 
 ## Ownership & Responsibility Registry
 
@@ -27,7 +27,7 @@ Follows the [repository architecture rule](../../AGENTS.md#architecture-and-owne
 | Lock-free board telemetry, buttons & RAII sleep lock | [`src/power.rs`](src/power.rs) (`BoardTelemetry`, `SleepLock`, `PowerLatchButton`, `AdcLadderDebouncer`, `encode_msd_button_byte`) | Atomic load/store telemetry fields (`riscv32imc`-safe); debouncer/button state; sleep-lock refcount + waker | Board sensor/button tasks, BLE/IP connection hooks | BLE MSD advertising, `CMD_READ_MSD`, low-battery guard (`3300 mV`), sleep-entry gating |
 | Quiet-wake piggyback hook scheduler | [`src/wake_hooks.rs`](src/wake_hooks.rs) (`WakeScheduler`, `WakeQueue`, `HookSpec`, `HookStats`) | 32-bit pending mask, per-hook timing/overrun/suspension stats | Board wake loop (`plan_overlap`, `plan_post_wake`, `record_completion`) | Power-optimized board wake loops (e.g. `devices/xteink-x4`) |
 | Shadow RTC calibration drift margin estimator | [`src/rtc_margin.rs`](src/rtc_margin.rs) (`Estimator`, `Policy`, `Estimate`) | Two-epoch histogram bins, `FastEnvelope`, quiet counter, previous period/timestamp | Board RTC calibration hook (`observe_at`, `reset`) | Experimental sleep-clock margin policy (shadow telemetry) |
-| Allocation-free boot screen & QR renderer | [`src/boot_screen.rs`](src/boot_screen.rs) (`format_boot_qr_url`, `format_setup_qr_url`, `format_default_ble_name`, boot screen renderer) | Stack-local row buffer + packed QR bit-matrix (`<= Version 6`) | Board startup / pairing screen call | Any `DisplaySink` (`Mono`, `Bwr`, `Bwy`, `Bwry`, `Bwgbry`, `SevenColor`, `Gray4`, `Gray16`) |
+| Allocation-free boot screen & QR renderer | [`src/boot_screen.rs`](src/boot_screen.rs) (`format_boot_qr_url`, `format_setup_qr_url`, `format_default_ble_name`, `render_boot_screen`, `render_boot_screen_with_scratch`) | Stack-local row buffer + packed QR bit-matrix (`<= Version 6`); delegates 8-scheme bit-packing and plane layout to `od_imaging::ColorScheme` | Board startup / pairing screen call | Any `DisplaySink` (`Mono`, `Bwr`, `Bwy`, `Bwry`, `Bwgbry`, `SevenColor`, `Gray4`, `Gray16`); golden-verified byte-for-byte across all 8 schemes |
 
 ### Shared Policy vs. Platform Mechanics
 

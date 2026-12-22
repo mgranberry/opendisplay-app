@@ -45,6 +45,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "az"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b7e4c2464d97fe331d41de9d5db0def0a96f4d823b8b32a2efd503578988973"
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -703,6 +709,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9d2e857f87ac832df68fa498d18ddc679175cf3d2e4aa893988e5601baf9438"
 dependencies = [
  "nb 1.1.0",
+]
+
+[[package]]
+name = "embedded-graphics-core"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95743bef3ff70fcba3930246c4e6872882bbea0dcc6da2ca860112e0cd4bd09f"
+dependencies = [
+ "az",
+ "byteorder",
 ]
 
 [[package]]
@@ -1732,6 +1748,7 @@ dependencies = [
  "embedded-hal 1.0.0",
  "embedded-hal-async",
  "od-crypto-rust",
+ "od-imaging",
  "od-ota",
  "od-proto",
  "qrcodegen-no-heap",
@@ -1806,6 +1823,14 @@ dependencies = [
  "od-crypto-rust",
  "od-device",
  "od-device-ble",
+ "od-proto",
+]
+
+[[package]]
+name = "od-imaging"
+version = "0.1.0"
+dependencies = [
+ "embedded-graphics-core",
  "od-proto",
 ]
 

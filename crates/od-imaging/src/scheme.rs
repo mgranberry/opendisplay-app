@@ -40,7 +40,8 @@ impl ColorScheme {
         }
     }
 
-    pub(crate) const fn planes(self) -> usize {
+    /// Number of sequential wire planes emitted for this color scheme (`1` or `2`).
+    pub const fn planes(self) -> usize {
         match self {
             Self::BwrDualPlane | Self::BwyDualPlane | Self::Gray4Bpp2 => 2,
             _ => 1,
@@ -56,6 +57,11 @@ impl ColorScheme {
             Self::Gray16Bpp4 => 16,
             Self::SevenColor => 7,
         }
+    }
+
+    /// Bits per pixel packed into each plane (`1`, `2`, or `4`).
+    pub const fn bits_per_pixel(self) -> usize {
+        self.bits()
     }
 
     pub(crate) const fn bits(self) -> usize {
@@ -74,11 +80,75 @@ impl ColorScheme {
         }
     }
 
-    pub(crate) fn row_bytes(self, width: usize) -> Option<usize> {
-        width
-            .checked_mul(self.bits())?
-            .checked_add(7)
-            .map(|bits| bits / 8)
+    /// Number of packed bytes required for one row of `width` pixels in a single plane.
+    pub const fn row_bytes(self, width: usize) -> Option<usize> {
+        let Some(bits) = width.checked_mul(self.bits()) else {
+            return None;
+        };
+        let Some(padded) = bits.checked_add(7) else {
+            return None;
+        };
+        Some(padded / 8)
+    }
+
+    /// Map a canonical palette `index` to its packed code for `plane`.
+    pub const fn plane_code(self, index: u8, plane: usize) -> Option<u8> {
+        palette_plane_code(self, index, plane)
+    }
+
+    /// Packs one row of `width` canonical palette indices for `plane` into `out`
+    /// (MSB-first, padding any trailing sub-byte slots with `pad_index`'s plane code).
+    ///
+    /// Returns the number of packed bytes written (`row_bytes(width).min(out.len())`).
+    /// Out-of-range palette indices fall back to `pad_index`'s plane code (or `0`).
+    pub fn pack_row_plane_by(
+        self,
+        plane: usize,
+        width: usize,
+        pad_index: u8,
+        out: &mut [u8],
+        mut index_at: impl FnMut(usize) -> u8,
+    ) -> usize {
+        if plane >= self.planes() {
+            return 0;
+        }
+        let Some(row_bytes) = self.row_bytes(width) else {
+            return 0;
+        };
+        let bytes = row_bytes.min(out.len());
+        let bits = self.bits();
+        let cells_per_byte = 8 / bits;
+        let pad_code = palette_plane_code(self, pad_index, plane).unwrap_or_default();
+        for (byte_idx, dst) in out[..bytes].iter_mut().enumerate() {
+            let base_x = byte_idx * cells_per_byte;
+            let mut byte = 0u8;
+            let mut slot = 0usize;
+            while slot < cells_per_byte {
+                let x = base_x + slot;
+                let code = if x < width {
+                    palette_plane_code(self, index_at(x), plane).unwrap_or(pad_code)
+                } else {
+                    pad_code
+                };
+                let shift = (cells_per_byte - 1 - slot) * bits;
+                byte |= code << shift;
+                slot += 1;
+            }
+            *dst = byte;
+        }
+        bytes
+    }
+
+    /// Packs one row slice of canonical palette `indices` for `plane` into `out`
+    /// (MSB-first, padding any trailing sub-byte slots with `pad_index`'s plane code).
+    pub fn pack_row_plane(
+        self,
+        plane: usize,
+        indices: &[u8],
+        pad_index: u8,
+        out: &mut [u8],
+    ) -> usize {
+        self.pack_row_plane_by(plane, indices.len(), pad_index, out, |x| indices[x])
     }
 
     pub fn required_len(self, width: u16, height: u16) -> Result<usize, super::FramebufferError> {
@@ -104,23 +174,50 @@ pub(crate) fn validate_index(
     }
 }
 
-pub(crate) fn palette_plane_code(scheme: ColorScheme, index: u8, plane: usize) -> Option<u8> {
-    if plane >= scheme.planes() || validate_index(scheme, index).is_err() {
+pub(crate) const fn palette_plane_code(scheme: ColorScheme, index: u8, plane: usize) -> Option<u8> {
+    if plane >= scheme.planes() || index >= scheme.palette_len() {
         return None;
     }
     Some(match scheme {
         ColorScheme::Mono1Bpp => index,
         ColorScheme::BwrDualPlane => match plane {
-            0 => u8::from(index == 1 || index == 2),
-            _ => u8::from(index == 2),
+            0 => {
+                if index == 1 || index == 2 {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => {
+                if index == 2 {
+                    1
+                } else {
+                    0
+                }
+            }
         },
         ColorScheme::BwyDualPlane => match plane {
-            0 => u8::from(index == 1),
-            _ => u8::from(index == 2),
+            0 => {
+                if index == 1 {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => {
+                if index == 2 {
+                    1
+                } else {
+                    0
+                }
+            }
         },
-        ColorScheme::Gray4Bpp2 => (GRAY4_DEFAULT_CODE_MAP[usize::from(index)] >> plane) & 1,
+        ColorScheme::Gray4Bpp2 => (GRAY4_DEFAULT_CODE_MAP[index as usize] >> plane) & 1,
         ColorScheme::Bwry2Bpp | ColorScheme::Gray16Bpp4 | ColorScheme::SevenColor => index,
-        ColorScheme::Spectra6Nibble => spectra6_panel_code(index)?,
+        ColorScheme::Spectra6Nibble => match spectra6_panel_code(index) {
+            Some(code) => code,
+            None => return None,
+        },
     })
 }
 

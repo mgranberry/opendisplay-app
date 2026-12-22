@@ -14,7 +14,12 @@ use embedded_graphics_core::{
     Pixel,
 };
 
-use crate::scanline::{ScanlinePlan, ScanlineRequest, ScanlineShape, ScanlineSource};
+use crate::layout::{FrameLayout, FrameLayoutError};
+use crate::scanline::{
+    ScanlineError, ScanlinePacker, ScanlinePlan, ScanlineRequest, ScanlineShape, ScanlineSource,
+};
+use crate::scheme::ColorScheme;
+use od_proto::drive_modes::PartialRect;
 
 /// An axis-aligned rectangle in logical display coordinates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +65,78 @@ impl DisplayRect {
         px >= u32::from(self.x) && px < self.x_end() && py >= u32::from(self.y) && py < self.y_end()
     }
 
+    /// Returns `true` when every pixel of `other` lies inside `self`.
+    pub const fn contains_rect(self, other: Self) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.x_end() <= self.x_end()
+            && other.y_end() <= self.y_end()
+    }
+
+    /// Returns `true` when `alignment != 0` and both `x` and `w` are multiples of `alignment`.
+    #[allow(clippy::manual_is_multiple_of)]
+    pub const fn is_horizontally_aligned(self, alignment: u16) -> bool {
+        alignment != 0 && (self.x % alignment) == 0 && (self.w % alignment) == 0
+    }
+
+    /// Validates that `(x, y, w, h)` is non-empty, within `display_width × display_height`,
+    /// and horizontally aligned to `alignment` pixels.
+    pub fn checked_aligned(
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        alignment: u16,
+        display_width: u16,
+        display_height: u16,
+    ) -> Result<Self, UpdatePlanError> {
+        if alignment == 0 {
+            return Err(UpdatePlanError::InvalidAlignment);
+        }
+        let rect = Self::checked_new(x, y, w, h, display_width, display_height)?;
+        if !rect.is_horizontally_aligned(alignment) {
+            return Err(UpdatePlanError::UnalignedRect);
+        }
+        Ok(rect)
+    }
+
+    /// Computes one `alignment`-aligned enclosing rectangle covering every validated rect
+    /// in `rects`, or `Ok(None)` when `rects` is empty.
+    pub fn enclosing_aligned(
+        rects: &[Self],
+        alignment: u16,
+        display_width: u16,
+        display_height: u16,
+    ) -> Result<Option<Self>, UpdatePlanError> {
+        if alignment == 0 {
+            return Err(UpdatePlanError::InvalidAlignment);
+        }
+        if rects.is_empty() {
+            return Ok(None);
+        }
+        let mut union: Option<Self> = None;
+        for &r in rects {
+            let valid = Self::checked_new(r.x, r.y, r.w, r.h, display_width, display_height)?;
+            union = Some(match union {
+                Some(acc) => acc.bounding_union(valid),
+                None => valid,
+            });
+        }
+        match union {
+            Some(bounds) => bounds.align_horizontal(alignment, display_width).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Number of packed bytes for one plane of this rectangle under `scheme`,
+    /// or `None` on arithmetic overflow.
+    pub const fn plane_bytes(self, scheme: ColorScheme) -> Option<usize> {
+        let Some(row) = scheme.row_bytes(self.w as usize) else {
+            return None;
+        };
+        row.checked_mul(self.h as usize)
+    }
+
     pub fn intersects(self, other: Self) -> bool {
         u32::from(self.x) < other.x_end()
             && u32::from(other.x) < self.x_end()
@@ -93,6 +170,9 @@ impl DisplayRect {
         if alignment == 0 {
             return Err(UpdatePlanError::InvalidAlignment);
         }
+        if self.w == 0 || self.h == 0 {
+            return Err(UpdatePlanError::EmptyRect);
+        }
         let x0 = (self.x / alignment) * alignment;
         let rem = self.x_end() % u32::from(alignment);
         let x1 = if rem == 0 {
@@ -112,13 +192,109 @@ impl DisplayRect {
     }
 }
 
+impl From<PartialRect> for DisplayRect {
+    fn from(rect: PartialRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+        }
+    }
+}
+
+impl From<DisplayRect> for PartialRect {
+    fn from(rect: DisplayRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdatePlanError {
     EmptyRect,
     OutOfBounds,
     InvalidAlignment,
+    UnalignedRect,
     ScratchFull,
     MismatchedDimensions,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartialPackError<OldErr, NewErr = OldErr> {
+    Plan(UpdatePlanError),
+    Layout(FrameLayoutError),
+    BufferTooSmall { required: usize, available: usize },
+    Old(ScanlineError<OldErr>),
+    New(ScanlineError<NewErr>),
+}
+
+/// Validates an 8-pixel-aligned partial `rect` against `(panel_width, panel_height)` and packs
+/// the two sequential partial planes (`old` followed by `new`) into `out` via [`ScanlinePacker`].
+///
+/// Both `old` and `new` are sampled in `rect`-local coordinates (`0..rect.w`, `0..rect.h`).
+/// Preflight validation checks rect alignment, bounds, layout, and `out.len()` before writing.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_two_plane_partial<O, N>(
+    rect: DisplayRect,
+    panel_width: u16,
+    panel_height: u16,
+    scheme: ColorScheme,
+    layout: FrameLayout,
+    old: &mut O,
+    new: &mut N,
+    pixel_scratch: &mut [u8],
+    out: &mut [u8],
+) -> Result<usize, PartialPackError<O::Error, N::Error>>
+where
+    O: ScanlineSource,
+    N: ScanlineSource,
+{
+    let rect =
+        DisplayRect::checked_aligned(rect.x, rect.y, rect.w, rect.h, 8, panel_width, panel_height)
+            .map_err(PartialPackError::Plan)?;
+    let mut old_packer =
+        ScanlinePacker::new(rect.w, rect.h, scheme, layout).map_err(PartialPackError::Layout)?;
+    let mut new_packer =
+        ScanlinePacker::new(rect.w, rect.h, scheme, layout).map_err(PartialPackError::Layout)?;
+    let plane_len = old_packer.total_bytes();
+    let total_len = plane_len
+        .checked_mul(2)
+        .ok_or(PartialPackError::Layout(FrameLayoutError::SizeOverflow))?;
+    if out.len() < total_len {
+        return Err(PartialPackError::BufferTooSmall {
+            required: total_len,
+            available: out.len(),
+        });
+    }
+    let shape = ScanlineShape {
+        byte_columns: 1,
+        rows: 1,
+    };
+    let mut written = 0usize;
+    while !old_packer.is_complete() {
+        let count = old_packer
+            .write_next(old, shape, pixel_scratch, &mut out[written..plane_len])
+            .map_err(|e| PartialPackError::Old(e.error))?;
+        if count == 0 {
+            return Err(PartialPackError::Layout(FrameLayoutError::InvalidGeometry));
+        }
+        written += count;
+    }
+    while !new_packer.is_complete() {
+        let count = new_packer
+            .write_next(new, shape, pixel_scratch, &mut out[written..total_len])
+            .map_err(|e| PartialPackError::New(e.error))?;
+        if count == 0 {
+            return Err(PartialPackError::Layout(FrameLayoutError::InvalidGeometry));
+        }
+        written += count;
+    }
+    Ok(written)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1012,5 +1188,126 @@ where
             ClippedStripeTarget::new(plan, request, &mut pixels[..count], &self.color_to_index);
         self.replay_count += 1;
         (self.draw)(&mut target).map_err(UpdateSourceError::New)
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn scheme_from_index(idx: u8) -> ColorScheme {
+        match idx {
+            0 => ColorScheme::Mono1Bpp,
+            1 => ColorScheme::BwrDualPlane,
+            2 => ColorScheme::BwyDualPlane,
+            3 => ColorScheme::Bwry2Bpp,
+            4 => ColorScheme::Spectra6Nibble,
+            5 => ColorScheme::Gray4Bpp2,
+            6 => ColorScheme::Gray16Bpp4,
+            _ => ColorScheme::SevenColor,
+        }
+    }
+
+    #[kani::proof]
+    fn proof_display_rect_align_horizontal_invariants() {
+        let panel_width: u16 = kani::any();
+        let panel_height: u16 = kani::any();
+        kani::assume(panel_width > 0 && panel_height > 0);
+
+        let raw_x: u16 = kani::any();
+        let raw_y: u16 = kani::any();
+        let raw_w: u16 = kani::any();
+        let raw_h: u16 = kani::any();
+
+        // Zero alignment is always rejected.
+        let raw_any = DisplayRect {
+            x: raw_x,
+            y: raw_y,
+            w: raw_w,
+            h: raw_h,
+        };
+        assert!(raw_any.align_horizontal(0, panel_width) == Err(UpdatePlanError::InvalidAlignment));
+
+        let Ok(raw) =
+            DisplayRect::checked_new(raw_x, raw_y, raw_w, raw_h, panel_width, panel_height)
+        else {
+            kani::cover!(true, "invalid raw rect rejected by checked_new");
+            return;
+        };
+
+        let res = raw.align_horizontal(8, panel_width);
+        match res {
+            Ok(aligned) => {
+                // 1. Coverage: aligned contains raw and every pixel in raw.
+                assert!(aligned.contains_rect(raw));
+                let px: u16 = kani::any();
+                let py: u16 = kani::any();
+                if raw.contains(px, py) {
+                    assert!(aligned.contains(px, py));
+                }
+
+                // 2. Panel bounds & non-empty.
+                assert!(aligned.w > 0 && aligned.h > 0);
+                assert!(aligned.y == raw.y && aligned.h == raw.h);
+                assert!(aligned.x_end() <= u32::from(panel_width));
+                assert!(aligned.y_end() <= u32::from(panel_height));
+
+                // 3. 8-pixel horizontal alignment & tight rounding (< 8 px expansion per side).
+                assert!(aligned.is_horizontally_aligned(8));
+                assert!(aligned.x % 8 == 0 && aligned.w % 8 == 0);
+                assert!(raw.x - aligned.x < 8);
+                assert!(aligned.x_end() - raw.x_end() < 8);
+
+                // 4. checked_aligned agrees with align_horizontal output.
+                let Ok(rechecked) = DisplayRect::checked_aligned(
+                    aligned.x,
+                    aligned.y,
+                    aligned.w,
+                    aligned.h,
+                    8,
+                    panel_width,
+                    panel_height,
+                ) else {
+                    panic!("aligned rect must pass checked_aligned");
+                };
+                assert!(rechecked == aligned);
+
+                // 5. Overflow-free plane_bytes & required_len across all 8 ColorSchemes
+                //    (including 32-bit embedded usize headroom).
+                let scheme_idx: u8 = kani::any();
+                kani::assume(scheme_idx < 8);
+                let scheme = scheme_from_index(scheme_idx);
+                let Some(plane_bytes) = aligned.plane_bytes(scheme) else {
+                    panic!("plane_bytes must never overflow for valid aligned DisplayRect");
+                };
+                assert!(plane_bytes > 0);
+                assert!(plane_bytes <= u32::MAX as usize);
+                let Ok(req_len) = scheme.required_len(aligned.w, aligned.h) else {
+                    panic!("required_len must never overflow for valid aligned DisplayRect");
+                };
+                assert!(req_len == plane_bytes * scheme.planes());
+                assert!(req_len <= u32::MAX as usize);
+
+                kani::cover!(
+                    aligned.x != raw.x || aligned.w != raw.w,
+                    "alignment expanded rect"
+                );
+                kani::cover!(aligned == raw, "already aligned rect preserved");
+            }
+            Err(UpdatePlanError::OutOfBounds) => {
+                // Rejection occurs only when rounding raw.x_end() up to a multiple of 8 exceeds panel_width.
+                let rem = raw.x_end() % 8;
+                let rounded_end = if rem == 0 {
+                    raw.x_end()
+                } else {
+                    raw.x_end() + (8 - rem)
+                };
+                assert!(rounded_end > u32::from(panel_width));
+                kani::cover!(true, "rounded end exceeding panel_width rejected");
+            }
+            Err(_) => {
+                panic!("unexpected error variant from align_horizontal on valid rect");
+            }
+        }
     }
 }

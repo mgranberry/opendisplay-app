@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 od-proto = { path = "../od-proto" }
 embedded-graphics-core = "=0.4.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

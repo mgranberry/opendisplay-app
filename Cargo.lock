@@ -1435,6 +1435,7 @@ dependencies = [
  "embedded-hal-async",
  "loom",
  "od-crypto-rust",
+ "od-imaging",
  "od-ota",
  "od-proto",
  "qrcodegen-no-heap",

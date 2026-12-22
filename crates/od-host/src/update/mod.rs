@@ -33,8 +33,9 @@ pub mod driver;
 pub use driver::{AsyncClock, AsyncTransport, Display, DisplayDriver};
 
 use od_imaging::{
-    ColorScheme, FrameLayout, ScanlinePacker, ScanlinePlan, ScanlineRequest, ScanlineShape,
-    ScanlineSource,
+    diff_scanline_sources, pack_two_plane_partial as pack_two_plane_partial_into, ColorScheme,
+    DisplayRect, FrameLayout, PartialPackError, ScanlinePacker, ScanlinePlan, ScanlineRequest,
+    ScanlineShape, ScanlineSource, UpdatePlanError,
 };
 pub use od_proto::direct::DirectSecurity;
 pub use od_proto::drive_modes::PartialRect;
@@ -218,7 +219,8 @@ impl IndexedFrame {
     /// Packs a byte-aligned sub-rectangle for 1bpp partial updates.
     pub fn pack_partial_1bpp(&self, rect: PartialRect) -> Result<Vec<u8>, UpdateError> {
         self.validate()?;
-        validate_rect_against_panel(rect, self.width, self.height)?;
+        DisplayRect::checked_aligned(rect.x, rect.y, rect.w, rect.h, 8, self.width, self.height)
+            .map_err(map_plan_error)?;
         self.pack_region_bytes(rect.x, rect.y, rect.w, rect.h)
     }
 
@@ -310,71 +312,82 @@ pub(crate) fn patch_frame_rect(
     Ok(())
 }
 
+fn map_plan_error(err: UpdatePlanError) -> UpdateError {
+    match err {
+        UpdatePlanError::EmptyRect => {
+            UpdateError::InvalidRect("partial rectangle width and height must be nonzero".into())
+        }
+        UpdatePlanError::UnalignedRect => {
+            UpdateError::InvalidRect("partial rectangle x and width must be 8-pixel aligned".into())
+        }
+        UpdatePlanError::OutOfBounds => {
+            UpdateError::InvalidRect("partial rectangle exceeds panel bounds".into())
+        }
+        UpdatePlanError::InvalidAlignment => {
+            UpdateError::InvalidRect("partial rectangle alignment must be nonzero".into())
+        }
+        UpdatePlanError::ScratchFull => {
+            UpdateError::InvalidRect("partial rectangle scratch full".into())
+        }
+        UpdatePlanError::MismatchedDimensions => {
+            UpdateError::InvalidSource("frames must have identical dimensions".into())
+        }
+    }
+}
+
 pub(crate) fn pack_two_plane_partial(
     old: &IndexedFrame,
     new: &IndexedFrame,
     rect: PartialRect,
 ) -> Result<Vec<u8>, UpdateError> {
-    let mut bytes = old.pack_partial_1bpp(rect)?;
-    bytes.extend_from_slice(&new.pack_partial_1bpp(rect)?);
-    Ok(bytes)
-}
-
-fn validate_rect_against_panel(
-    rect: PartialRect,
-    width: u16,
-    height: u16,
-) -> Result<(), UpdateError> {
-    if rect.w == 0 || rect.h == 0 {
-        return Err(UpdateError::InvalidRect(
-            "partial rectangle width and height must be nonzero".into(),
-        ));
-    }
-    if (rect.x & 7) != 0 || (rect.w & 7) != 0 {
-        return Err(UpdateError::InvalidRect(
-            "partial rectangle x and width must be 8-pixel aligned".into(),
-        ));
-    }
-    if u32::from(rect.x) + u32::from(rect.w) > u32::from(width)
-        || u32::from(rect.y) + u32::from(rect.h) > u32::from(height)
-    {
-        return Err(UpdateError::InvalidRect(
-            "partial rectangle exceeds panel bounds".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn build_aligned_rect(
-    min_x: u32,
-    max_x: u32,
-    min_y: u32,
-    max_y: u32,
-    width: u16,
-    height: u16,
-) -> Result<PartialRect, UpdateError> {
-    let aligned_x = min_x & !7;
-    let aligned_end_x = max_x
-        .checked_add(7)
-        .map(|v| v & !7)
-        .ok_or_else(|| UpdateError::InvalidRect("aligned rectangle width overflow".into()))?;
-    if aligned_end_x > u32::from(width) || max_y > u32::from(height) {
-        return Err(UpdateError::InvalidRect(
-            "aligned rectangle exceeds panel bounds".into(),
-        ));
-    }
-    let rect = PartialRect {
-        x: u16::try_from(aligned_x)
-            .map_err(|_| UpdateError::InvalidRect("rectangle x overflow".into()))?,
-        y: u16::try_from(min_y)
-            .map_err(|_| UpdateError::InvalidRect("rectangle y overflow".into()))?,
-        w: u16::try_from(aligned_end_x - aligned_x)
-            .map_err(|_| UpdateError::InvalidRect("rectangle width overflow".into()))?,
-        h: u16::try_from(max_y - min_y)
-            .map_err(|_| UpdateError::InvalidRect("rectangle height overflow".into()))?,
+    validate_matching_frame(old, new)?;
+    let drect =
+        DisplayRect::checked_aligned(rect.x, rect.y, rect.w, rect.h, 8, old.width, old.height)
+            .map_err(map_plan_error)?;
+    let plane_len = ScanlinePacker::new(drect.w, drect.h, old.scheme, old.layout)
+        .map_err(|e| UpdateError::InvalidSource(format!("scanline packer init: {e:?}")))?
+        .total_bytes();
+    let total_len = plane_len
+        .checked_mul(2)
+        .ok_or_else(|| UpdateError::InvalidSource("partial plane size overflow".into()))?;
+    let mut old_src = CroppedRaster {
+        full_width: usize::from(old.width),
+        x0: usize::from(drect.x),
+        y0: usize::from(drect.y),
+        pixels: &old.pixels,
     };
-    validate_rect_against_panel(rect, width, height)?;
-    Ok(rect)
+    let mut new_src = CroppedRaster {
+        full_width: usize::from(new.width),
+        x0: usize::from(drect.x),
+        y0: usize::from(drect.y),
+        pixels: &new.pixels,
+    };
+    let mut scratch = [0u8; 8];
+    let mut out = vec![0u8; total_len];
+    pack_two_plane_partial_into(
+        drect,
+        old.width,
+        old.height,
+        old.scheme,
+        old.layout,
+        &mut old_src,
+        &mut new_src,
+        &mut scratch,
+        &mut out,
+    )
+    .map_err(|err| match err {
+        PartialPackError::Plan(e) => map_plan_error(e),
+        PartialPackError::Layout(e) => {
+            UpdateError::InvalidSource(format!("scanline packer init: {e:?}"))
+        }
+        PartialPackError::BufferTooSmall { .. } => {
+            UpdateError::InvalidSource("partial output buffer too small".into())
+        }
+        PartialPackError::Old(e) | PartialPackError::New(e) => {
+            UpdateError::InvalidSource(format!("scanline pack: {e:?}"))
+        }
+    })?;
+    Ok(out)
 }
 
 /// Computes one 8-pixel-aligned enclosing rectangle covering every differing pixel
@@ -384,35 +397,45 @@ pub fn diff_aligned_rect(
     after: &IndexedFrame,
 ) -> Result<Option<PartialRect>, UpdateError> {
     validate_matching_frame(before, after)?;
-    let width = usize::from(after.width);
-    let height = usize::from(after.height);
-    let mut min_x = usize::MAX;
-    let mut max_x = 0usize;
-    let mut min_y = usize::MAX;
-    let mut max_y = 0usize;
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y * width + x;
-            if before.pixels[idx] != after.pixels[idx] {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x + 1);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y + 1);
-            }
-        }
+    let plan = ScanlinePacker::new(after.width, after.height, after.scheme, after.layout)
+        .map_err(|e| UpdateError::InvalidSource(format!("scanline packer init: {e:?}")))?
+        .plan();
+    let cells_per_byte = 8 / plan.geometry().cell_bits;
+    let row_pixels = plan.geometry().row_bytes * cells_per_byte;
+    let mut before_src = CroppedRaster {
+        full_width: usize::from(before.width),
+        x0: 0,
+        y0: 0,
+        pixels: &before.pixels,
+    };
+    let mut after_src = CroppedRaster {
+        full_width: usize::from(after.width),
+        x0: 0,
+        y0: 0,
+        pixels: &after.pixels,
+    };
+    let mut before_scratch = vec![0u8; row_pixels];
+    let mut after_scratch = vec![0u8; row_pixels];
+    let diff = diff_scanline_sources(
+        &plan,
+        ScanlineShape {
+            byte_columns: plan.geometry().row_bytes,
+            rows: 1,
+        },
+        &mut before_src,
+        &mut after_src,
+        &mut before_scratch,
+        &mut after_scratch,
+        &mut [],
+    )
+    .map_err(|e| UpdateError::InvalidSource(format!("scanline diff: {e:?}")))?;
+    match diff.bounds {
+        None => Ok(None),
+        Some(bounds) => bounds
+            .align_horizontal(8, after.width)
+            .map(|r| Some(PartialRect::from(r)))
+            .map_err(map_plan_error),
     }
-    if min_x == usize::MAX {
-        return Ok(None);
-    }
-    let rect = build_aligned_rect(
-        min_x as u32,
-        max_x as u32,
-        min_y as u32,
-        max_y as u32,
-        after.width,
-        after.height,
-    )?;
-    Ok(Some(rect))
 }
 
 /// Computes one 8-pixel-aligned enclosing rectangle for `rects` within `(width, height)`.
@@ -421,35 +444,10 @@ pub fn enclosing_aligned_rect(
     height: u16,
     rects: &[PartialRect],
 ) -> Result<Option<PartialRect>, UpdateError> {
-    if rects.is_empty() {
-        return Ok(None);
-    }
-    let mut min_x = u32::MAX;
-    let mut max_x = 0u32;
-    let mut min_y = u32::MAX;
-    let mut max_y = 0u32;
-    for &r in rects {
-        if r.w == 0 || r.h == 0 {
-            return Err(UpdateError::InvalidRect(
-                "region width and height must be nonzero".into(),
-            ));
-        }
-        let x0 = u32::from(r.x);
-        let y0 = u32::from(r.y);
-        let end_x = x0 + u32::from(r.w);
-        let end_y = y0 + u32::from(r.h);
-        if end_x > u32::from(width) || end_y > u32::from(height) {
-            return Err(UpdateError::InvalidRect(
-                "region exceeds panel bounds".into(),
-            ));
-        }
-        min_x = min_x.min(x0);
-        max_x = max_x.max(end_x);
-        min_y = min_y.min(y0);
-        max_y = max_y.max(end_y);
-    }
-    let rect = build_aligned_rect(min_x, max_x, min_y, max_y, width, height)?;
-    Ok(Some(rect))
+    let display_rects: Vec<DisplayRect> = rects.iter().copied().map(DisplayRect::from).collect();
+    DisplayRect::enclosing_aligned(&display_rects, 8, width, height)
+        .map(|opt| opt.map(PartialRect::from))
+        .map_err(map_plan_error)
 }
 
 /// Automatic pixel-diff source for [`UpdateKind::Partial`].
@@ -483,7 +481,8 @@ impl<'a> Region<'a> {
     /// Validates `rect` alignment and bounds against `scene`.
     pub fn new(rect: PartialRect, scene: &'a IndexedFrame) -> Result<Self, UpdateError> {
         scene.validate()?;
-        validate_rect_against_panel(rect, scene.width, scene.height)?;
+        DisplayRect::checked_aligned(rect.x, rect.y, rect.w, rect.h, 8, scene.width, scene.height)
+            .map_err(map_plan_error)?;
         Ok(Self { scene, rect })
     }
 }
