@@ -310,7 +310,17 @@ impl<'a> ConfigWriter<'a> {
     /// Initialize the state machine after an outer CRC and packet validation.
     /// Keep validation at `new`; this helper exists to isolate bounded state
     /// transition proofs from the linear CRC scan over the whole config.
+    #[cfg(kani)]
+    pub(crate) fn initialize(config: &'a [u8]) -> Self {
+        Self::initialize_inner(config)
+    }
+
+    #[cfg(not(kani))]
     fn initialize(config: &'a [u8]) -> Self {
+        Self::initialize_inner(config)
+    }
+
+    fn initialize_inner(config: &'a [u8]) -> Self {
         Self {
             config,
             offset: 0,

@@ -465,6 +465,7 @@ mod kani_proofs {
     use crate::direct::{
         DirectError, DirectRefreshMode, DirectTransfer, PartialNack, PartialStartConfig,
     };
+    use crate::drive_modes::PartialRect;
     use crate::generated::wire_constants as wire;
     use crate::pipe::{PipeRefreshMode, PipeStartConfig, PipeTransfer};
 
@@ -741,9 +742,13 @@ mod kani_proofs {
         let flags: u8 = kani::any();
         let rsv: u16 = kani::any();
         let etag: u32 = kani::any();
+        let rx: u16 = kani::any();
+        let ry: u16 = kani::any();
+        let rw: u16 = kani::any();
+        let rh: u16 = kani::any();
         let sz: u32 = kani::any();
 
-        let mut frame = [0u8; 15];
+        let mut frame = [0u8; 23];
         frame[0] = 0x00;
         frame[1] = 0x85;
         frame[2] = mode;
@@ -754,12 +759,18 @@ mod kani_proofs {
         let has_etag = (flags & 0x08) != 0;
         let has_rect = (flags & 0x10) != 0;
         let has_comp = (flags & 0x01) != 0;
-        kani::assume(!has_rect);
 
         let mut len = 7usize;
         if has_etag {
             frame[len..len + 4].copy_from_slice(&etag.to_be_bytes());
             len += 4;
+        }
+        if has_rect {
+            frame[len..len + 2].copy_from_slice(&rx.to_le_bytes());
+            frame[len + 2..len + 4].copy_from_slice(&ry.to_le_bytes());
+            frame[len + 4..len + 6].copy_from_slice(&rw.to_le_bytes());
+            frame[len + 6..len + 8].copy_from_slice(&rh.to_le_bytes());
+            len += 8;
         }
         if has_comp {
             frame[len..len + 4].copy_from_slice(&sz.to_le_bytes());
@@ -768,19 +779,30 @@ mod kani_proofs {
 
         let res = CommandDecoder::decode_direct(&frame[..len]);
         if refresh_raw > 2 {
-            assert_eq!(res, Err(CommandDecodeError::InvalidRefreshMode));
+            assert!(res == Err(CommandDecodeError::InvalidRefreshMode));
         } else if (flags & 0xE0) != 0 || (has_comp && sz == 0) {
-            assert_eq!(res, Err(CommandDecodeError::InvalidConfig));
+            assert!(res == Err(CommandDecodeError::InvalidConfig));
         } else if let Ok(Command::DriveWriteStart { config, .. }) = res {
-            assert_eq!(config.mode, mode);
-            assert_eq!(config.flags, flags);
-            assert_eq!(config.reserved, rsv);
-            assert_eq!(config.old_etag, if has_etag { Some(etag) } else { None });
-            assert_eq!(
-                config.uncompressed_size,
-                if has_comp { Some(sz) } else { None }
+            assert!(config.mode == mode);
+            assert!(config.flags == flags);
+            assert!(config.reserved == rsv);
+            assert!(config.old_etag == if has_etag { Some(etag) } else { None });
+            assert!(
+                config.rect
+                    == if has_rect {
+                        Some(PartialRect {
+                            x: rx,
+                            y: ry,
+                            w: rw,
+                            h: rh,
+                        })
+                    } else {
+                        None
+                    }
             );
-            kani::cover!(has_etag && has_comp);
+            assert!(config.uncompressed_size == if has_comp { Some(sz) } else { None });
+            kani::cover!(has_etag && has_rect && has_comp);
+            kani::cover!(has_rect && !has_etag && !has_comp);
         } else {
             panic!("valid drive start must decode");
         }
