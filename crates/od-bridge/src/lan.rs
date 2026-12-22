@@ -28,11 +28,11 @@ use od_photo::{
 
 use crate::api::resolve_render_settings;
 use crate::ble::{
-    build_probed_tag_config, check_or_acquire_route_lease, device_cache, plan_bridge_upload,
-    remap_gray4_pixels, resolve_device_palette, resolve_probed_scheme,
-    resolve_upload_scheme_and_mode, BridgeUploadPlan, ProbedDisplayConfig, TransferSessionReport,
-    BLE_TIMEOUT_BUDGET,
+    build_probed_tag_config, device_cache, plan_bridge_upload, remap_gray4_pixels,
+    resolve_device_palette, resolve_probed_scheme, resolve_upload_scheme_and_mode,
+    BridgeUploadPlan, ProbedDisplayConfig, TransferSessionReport, BLE_TIMEOUT_BUDGET,
 };
+use crate::lease::check_or_acquire_route_lease;
 use crate::progress::{
     JobProgressGuard, UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_SPAN, UPLOAD_PROGRESS_START,
 };

@@ -7,8 +7,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -668,228 +668,11 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
     Ok(true)
 }
 
-fn next_owner_counter() -> &'static AtomicU64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    &COUNTER
-}
-
-fn next_connection_generation() -> u64 {
-    static GEN: AtomicU64 = AtomicU64::new(1);
-    GEN.fetch_add(1, Ordering::Relaxed)
-}
-
-pub fn ble_allocate_owner_id() -> u64 {
-    next_owner_counter().fetch_add(1, Ordering::Relaxed)
-}
-
-/// Result of attempting to acquire the process-wide exclusive target lease (`OD-149`).
-///
-/// This narrow exclusivity boundary delegates transport execution and protocol state to
-/// `od-host` (`OD-30`) while enforcing ONE active operation per canonical target across
-/// both BLE and LAN coordinators and across competing Flutter engines.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TargetLeaseGrant {
-    pub acquired: bool,
-    pub canonical_target_id: String,
-    pub owner_id: u64,
-    pub attempt_id: u64,
-    pub connection_generation: u64,
-    pub holder_owner_id: Option<u64>,
-    pub holder_route: Option<String>,
-    pub holder_retiring: bool,
-}
-
-impl From<od_host::target_lease::TargetLeaseOutcome> for TargetLeaseGrant {
-    fn from(o: od_host::target_lease::TargetLeaseOutcome) -> Self {
-        Self {
-            acquired: o.acquired,
-            canonical_target_id: o.canonical_target_id,
-            owner_id: o.owner_id,
-            attempt_id: o.attempt_id,
-            connection_generation: o.connection_generation,
-            holder_owner_id: o.holder_owner_id,
-            holder_route: o.holder_route,
-            holder_retiring: o.holder_retiring,
-        }
-    }
-}
-
-#[derive(Default)]
-struct TargetLeaseRegistry {
-    leases: od_host::target_lease::TargetLeaseTable,
-    active_links: HashMap<(u64, u64), Weak<Mutex<BleLinkInner>>>,
-}
-
-fn target_lease_registry() -> &'static Mutex<TargetLeaseRegistry> {
-    static REGISTRY: OnceLock<Mutex<TargetLeaseRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(TargetLeaseRegistry::default()))
-}
-
-/// Acquires the process-wide exclusive lease for `canonical_target_id` across both
-/// BLE and LAN routes. Distinct canonical targets never block each other.
-pub fn transport_try_acquire_target_lease(
-    canonical_target_id: String,
-    owner_id: u64,
-    attempt_id: u64,
-    job_id: u64,
-    route_kind: String,
-) -> TargetLeaseGrant {
-    let mut reg = target_lease_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reg.leases
-        .try_acquire(
-            canonical_target_id,
-            owner_id,
-            attempt_id,
-            job_id,
-            route_kind,
-            next_connection_generation,
-        )
-        .into()
-}
-
-/// Marks an active lease as retiring while keeping the target reservation HELD
-/// until cleanup/disconnect completes (`OD-149`).
-pub fn transport_mark_lease_retiring(
-    canonical_target_id: String,
-    owner_id: u64,
-    attempt_id: u64,
-    connection_generation: u64,
-) -> bool {
-    let mut reg = target_lease_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reg.leases.mark_retiring(
-        &canonical_target_id,
-        owner_id,
-        attempt_id,
-        connection_generation,
-    )
-}
-
-/// Releases the target lease iff `(owner_id, attempt_id, connection_generation)`
-/// all match. Must only be called AFTER disconnect/cleanup completes (`OD-149`).
-pub fn transport_release_target_lease(
-    canonical_target_id: String,
-    owner_id: u64,
-    attempt_id: u64,
-    connection_generation: u64,
-) -> bool {
-    let mut reg = target_lease_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(removed) = reg.leases.release(
-        &canonical_target_id,
-        owner_id,
-        attempt_id,
-        connection_generation,
-    ) {
-        reg.active_links.remove(&(removed.owner_id, removed.job_id));
-        true
-    } else {
-        false
-    }
-}
-
-/// Forcibly retires all target leases owned by `owner_id` (used by engine-independent
-/// Android detach hooks when a headless Flutter engine is destroyed before Dart
-/// cleanup can run). Cancels active jobs and disconnects live `BleLink` handles
-/// outside the lease lock before returning the number of retired leases.
-pub fn transport_retire_owner_leases(owner_id: u64) -> u32 {
-    let (retired_jobs, links_to_disconnect) = {
-        let mut reg = target_lease_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let jobs = reg.leases.retire_owner(owner_id);
-        let mut links = Vec::new();
-        reg.active_links.retain(|(link_owner, _), weak| {
-            if *link_owner == owner_id {
-                if let Some(arc) = weak.upgrade() {
-                    links.push(arc);
-                }
-                false
-            } else {
-                weak.strong_count() > 0
-            }
-        });
-        (jobs, links)
-    };
-
-    for job_id in &retired_jobs {
-        if *job_id > 0 {
-            let _ = crate::api::cancel_upload(*job_id);
-        }
-    }
-    for link_arc in links_to_disconnect {
-        let handle = BleLinkHandle { inner: link_arc };
-        let _ = handle.on_disconnected("owner_engine_destroyed".to_owned());
-    }
-    u32::try_from(retired_jobs.len()).unwrap_or(u32::MAX)
-}
-
-/// Returns the number of currently active process-wide target leases.
-pub fn transport_active_lease_count() -> u32 {
-    let reg = target_lease_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    u32::try_from(reg.leases.len()).unwrap_or(u32::MAX)
-}
-
-/// Returns `true` if `canonical_target_id` currently has an active or retiring lease.
-pub fn transport_is_target_leased(canonical_target_id: String) -> bool {
-    let reg = target_lease_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reg.leases.is_leased(&canonical_target_id)
-}
-
-/// RAII lease guard used by direct Rust LAN entrypoints when no outer caller lease
-/// is already held for `(canonical_target_id, job_id)`.
-pub(crate) struct ScopedTargetLease {
-    canonical_target_id: String,
-    owner_id: u64,
-    attempt_id: u64,
-    connection_generation: u64,
-}
-
-impl Drop for ScopedTargetLease {
-    fn drop(&mut self) {
-        let _ = transport_release_target_lease(
-            self.canonical_target_id.clone(),
-            self.owner_id,
-            self.attempt_id,
-            self.connection_generation,
-        );
-    }
-}
-
-/// Ensures `canonical_target_id` is either already leased by `job_id` (from an outer
-/// `TransportRunner` admission) or acquires a scoped RAII lease for direct Rust callers.
-/// Rejects immediately if another job holds the target.
-pub(crate) fn check_or_acquire_route_lease(
-    canonical_target_id: &str,
-    job_id: u64,
-    route_kind: &str,
-) -> Result<Option<ScopedTargetLease>, String> {
-    let mut reg = target_lease_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    match reg.leases.check_or_acquire_route(
-        canonical_target_id,
-        job_id,
-        route_kind,
-        next_connection_generation,
-    )? {
-        None => Ok(None),
-        Some(connection_generation) => Ok(Some(ScopedTargetLease {
-            canonical_target_id: canonical_target_id.to_owned(),
-            owner_id: 0,
-            attempt_id: job_id,
-            connection_generation,
-        })),
-    }
-}
+pub use crate::lease::{
+    ble_allocate_owner_id, transport_active_lease_count, transport_is_target_leased,
+    transport_mark_lease_retiring, transport_release_target_lease, transport_retire_owner_leases,
+    transport_try_acquire_target_lease, TargetLeaseGrant,
+};
 
 /// Acquires a process-wide per-device exclusive BLE lease for `device_key`
 /// bound to `(owner_id, job_id)`. Delegates to the unified target lease registry.
@@ -900,18 +683,7 @@ pub fn ble_try_acquire_device_lease(device_key: String, owner_id: u64, job_id: u
 
 /// Releases the per-device BLE lease iff currently held by `(owner_id, job_id)`.
 pub fn ble_release_device_lease(device_key: String, owner_id: u64, job_id: u64) -> bool {
-    let mut reg = target_lease_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if reg
-        .leases
-        .release_by_owner_job(&device_key, owner_id, job_id)
-    {
-        reg.active_links.remove(&(owner_id, job_id));
-        true
-    } else {
-        false
-    }
+    crate::lease::release_by_owner_job(&device_key, owner_id, job_id)
 }
 
 /// Releases all per-device leases held by `owner_id` and cancels their active jobs.
@@ -1159,11 +931,17 @@ impl BleLinkHandle {
     /// (`transport_retire_owner_leases`) can disconnect it even if the Dart isolate
     /// is destroyed before cleanup runs (`OD-149`).
     pub fn bind_owner_job(&self, owner_id: u64, job_id: u64) {
-        let mut reg = target_lease_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reg.active_links
-            .insert((owner_id, job_id), Arc::downgrade(&self.inner));
+        let weak = Arc::downgrade(&self.inner);
+        crate::lease::register_disconnect_hook(
+            owner_id,
+            job_id,
+            Arc::new(move |reason| {
+                if let Some(arc) = weak.upgrade() {
+                    let handle = BleLinkHandle { inner: arc };
+                    let _ = handle.on_disconnected(reason.to_owned());
+                }
+            }),
+        );
     }
 
     #[cfg(test)]
