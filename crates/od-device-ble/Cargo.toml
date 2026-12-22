@@ -24,3 +24,8 @@ trouble-host = { version = "=0.8.0", default-features = false, features = ["peri
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
+embedded-io = "0.7"

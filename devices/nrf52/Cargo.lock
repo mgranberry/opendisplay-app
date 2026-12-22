@@ -1356,14 +1356,14 @@ dependencies = [
 [[package]]
 name = "nrf-802154"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d13a4203861ac788c7cad4940efe8100198197c472345353cc1b25e3f438db4"
 dependencies = [
  "cortex-m",
  "critical-section",
  "defmt 1.2.0",
+ "embassy-futures",
  "embassy-nrf",
  "embassy-sync",
+ "embassy-time",
  "nrf-802154-sys",
  "nrf-mpsl",
 ]

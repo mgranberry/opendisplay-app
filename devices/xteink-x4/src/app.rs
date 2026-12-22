@@ -12,7 +12,9 @@ use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 use od_device_ble::offline_erase::OfflineEraseFlash;
-use od_device_ble::{ConfigCommitError, ConfigPersistence, TransferTimings};
+#[cfg(feature = "wifi")]
+use od_device_ble::SharedConfigPersistence;
+use od_device_ble::{BleRuntimeHooks, ConfigCommitError, ConfigPersistence, TransferTimings};
 use od_esp32::storage::EspFlashRegion;
 use od_proto::config::ConfigError;
 use od_proto::generated::tlv_schema::{
@@ -272,11 +274,98 @@ impl od_device::control::BoardCrypto for X4BoardCrypto {
     }
 }
 
+struct X4BleHooks {
+    active_config: &'static [u8],
+    crypto: X4BoardCrypto,
+}
+
+impl BleRuntimeHooks for X4BleHooks {
+    type Crypto = X4BoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
+    }
+
+    fn current_config(&self) -> &[u8] {
+        self.active_config
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_esp32::power::reboot();
+    }
+
+    fn power_off(&mut self) -> bool {
+        if TELEMETRY.has_pwr_latch() {
+            TELEMETRY.request_power_off();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(feature = "sleep-diagnostics")]
+    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
+        crate::sleep_diagnostics::page(request, out)
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        TELEMETRY.set_ble_connected(connected);
+
+        #[cfg(feature = "sleep-diagnostics")]
+        crate::sleep_diagnostics::ble_connection_changed(connected);
+        if !connected {
+            crate::notify_wake_opportunity();
+        }
+    }
+
+    fn on_ble_transfer_active(&mut self, active: bool) {
+        TELEMETRY.set_ble_transfer_active(active);
+        #[cfg(feature = "dynamic-cpu-clock")]
+        if active {
+            od_esp32::power::set_awake_cpu_speed(true);
+        }
+    }
+
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        TELEMETRY.reboot_flag()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        esp_println::println!("ble: fatal error ({}), rebooting", msg);
+        od_esp32::power::reboot();
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        current_msd_telemetry()
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        esp_println::println!("ble: {}", msg);
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        log_transfer_timings(t);
+    }
+}
+
 struct X4ConfigPersistence<'d> {
     flash: Option<OfflineEraseFlash<EspFlashRegion<'d>>>,
     store: PersistentConfigStore,
-    active_config: &'static [u8],
-    crypto: X4BoardCrypto,
+    hooks: X4BleHooks,
     boot_loaded: bool,
     ota_settled: bool,
     committed_new_config: bool,
@@ -331,25 +420,76 @@ impl<'d> X4ConfigPersistence<'d> {
                 len
             }
         };
-        self.active_config = &config_buf[..len];
+        self.hooks.active_config = &config_buf[..len];
+    }
+}
+
+impl BleRuntimeHooks for X4ConfigPersistence<'_> {
+    type Crypto = X4BoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        self.hooks.board_crypto()
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self.hooks.board_crypto_mut()
+    }
+
+    fn current_config(&self) -> &[u8] {
+        self.hooks.current_config()
+    }
+
+    fn reboot(&mut self) -> ! {
+        self.hooks.reboot()
+    }
+
+    fn power_off(&mut self) -> bool {
+        self.hooks.power_off()
+    }
+
+    #[cfg(feature = "sleep-diagnostics")]
+    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.hooks.sleep_trace(request, out)
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        self.hooks.on_ble_connected(connected)
+    }
+
+    fn on_ble_transfer_active(&mut self, active: bool) {
+        self.hooks.on_ble_transfer_active(active)
+    }
+
+    fn allow_write(&self) -> bool {
+        self.hooks.allow_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        self.hooks.reboot_flag()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.hooks.clear_reboot_flag()
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        self.hooks.on_ble_fatal(msg)
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        self.hooks.msd_telemetry()
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        self.hooks.on_ble_status(msg)
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        self.hooks.on_transfer_timings(t)
     }
 }
 
 impl ConfigPersistence for X4ConfigPersistence<'_> {
-    type Crypto = X4BoardCrypto;
-
-    fn board_crypto(&self) -> &Self::Crypto {
-        &self.crypto
-    }
-
-    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-        &mut self.crypto
-    }
-
-    fn current_config(&self) -> &[u8] {
-        self.active_config
-    }
-
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
         if blob.len() > MAX_PERSISTED_CONFIG_LEN
             || od_device::DisplayProfile::validate_for_commit(blob, FRAME_CAPACITY).is_none()
@@ -372,56 +512,6 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         self.committed_new_config = true;
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
         Ok(())
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_esp32::power::reboot();
-    }
-
-    fn power_off(&mut self) -> bool {
-        if TELEMETRY.has_pwr_latch() {
-            TELEMETRY.request_power_off();
-            true
-        } else {
-            false
-        }
-    }
-
-    #[cfg(feature = "sleep-diagnostics")]
-    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
-        crate::sleep_diagnostics::page(request, out)
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        TELEMETRY.set_ble_connected(connected);
-
-        #[cfg(feature = "sleep-diagnostics")]
-        crate::sleep_diagnostics::on_ble_link_change(connected);
-        if !connected {
-            crate::notify_wake_opportunity();
-        }
-    }
-
-    fn on_ble_transfer_active(&mut self, active: bool) {
-        TELEMETRY.set_ble_transfer_active(active);
-        #[cfg(feature = "dynamic-cpu-clock")]
-        if active {
-            od_esp32::power::set_awake_cpu_speed(true);
-        }
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        TELEMETRY.reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        if TELEMETRY.clear_reboot_flag() {
-            notify_msd_changed();
-        }
     }
 
     async fn mark_healthy(&mut self) {
@@ -475,24 +565,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         }
     }
 
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        esp_println::println!("ble: fatal error ({}), rebooting", msg);
-        od_esp32::power::reboot();
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry()
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        esp_println::println!("ble: {}", msg);
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        log_transfer_timings(t);
-    }
-
-    fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
+    async fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
         self.flash.as_ref()?.load_bond()
     }
 
@@ -500,6 +573,9 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         &mut self,
         bond: &od_device_ble::BondInformation,
     ) -> Result<(), ConfigCommitError> {
+        if !self.allow_write() {
+            return Err(ConfigCommitError::Busy);
+        }
         let flash = self.flash.as_mut().ok_or(ConfigCommitError::Failed)?;
         if let Err(err) = flash.save_bond(bond).await {
             esp_println::println!("save_bond deferred/failed: {:?}", err);
@@ -592,7 +668,7 @@ pub struct BootConfig<'d> {
 
 impl<'d> BootConfig<'d> {
     pub fn current_config(&self) -> &'static [u8] {
-        self.persistence.active_config
+        self.persistence.hooks.active_config
     }
 
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
@@ -620,8 +696,10 @@ pub fn boot_config(
         persistence: X4ConfigPersistence {
             flash: None,
             store: PersistentConfigStore::new(),
-            active_config: &[],
-            crypto: X4BoardCrypto { hw_aes: None },
+            hooks: X4BleHooks {
+                active_config: &[],
+                crypto: X4BoardCrypto { hw_aes: None },
+            },
             boot_loaded: false,
             ota_settled: false,
             committed_new_config: false,
@@ -790,118 +868,12 @@ fn init_wifi_device(
 }
 
 #[cfg(feature = "wifi")]
-struct SharedBlePersistence {
-    mutex: &'static embassy_sync::mutex::Mutex<
-        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-        &'static mut X4ConfigPersistence<'static>,
-    >,
-    active_blob: &'static [u8],
-    crypto: X4BoardCrypto,
-}
-
-#[cfg(feature = "wifi")]
-impl ConfigPersistence for SharedBlePersistence {
-    type Crypto = X4BoardCrypto;
-
-    fn board_crypto(&self) -> &Self::Crypto {
-        &self.crypto
-    }
-
-    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-        &mut self.crypto
-    }
-
-    fn current_config(&self) -> &[u8] {
-        self.active_blob
-    }
-
-    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        self.mutex.lock().await.commit_config(blob).await
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_esp32::power::reboot();
-    }
-
-    fn power_off(&mut self) -> bool {
-        if TELEMETRY.has_pwr_latch() {
-            TELEMETRY.request_power_off();
-            true
-        } else {
-            false
-        }
-    }
-
-    #[cfg(feature = "sleep-diagnostics")]
-    fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
-        crate::sleep_diagnostics::page(request, out)
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        TELEMETRY.set_ble_connected(connected);
-        #[cfg(feature = "sleep-diagnostics")]
-        crate::sleep_diagnostics::on_ble_link_change(connected);
-        if !connected {
-            crate::notify_wake_opportunity();
-        }
-    }
-
-    fn on_ble_transfer_active(&mut self, active: bool) {
-        TELEMETRY.set_ble_transfer_active(active);
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        TELEMETRY.reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        if TELEMETRY.clear_reboot_flag() {
-            notify_msd_changed();
-        }
-    }
-
-    async fn mark_healthy(&mut self) {}
-
-    async fn confirm_advertising_healthy(&mut self) -> bool {
-        self.mutex.lock().await.confirm_advertising_healthy().await
-    }
-
-    async fn on_ble_offline(&mut self) {
-        self.mutex.lock().await.on_ble_offline().await;
-    }
-
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        esp_println::println!("ble: fatal error ({}), rebooting", msg);
-        od_esp32::power::reboot();
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry()
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        esp_println::println!("ble: {}", msg);
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        log_transfer_timings(t);
-    }
-
-    fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
-        self.mutex.try_lock().ok()?.load_bond()
-    }
-
-    async fn save_bond(
-        &mut self,
-        bond: &od_device_ble::BondInformation,
-    ) -> Result<(), ConfigCommitError> {
-        self.mutex.lock().await.save_bond(bond).await
-    }
-}
+type SharedBlePersistence = SharedConfigPersistence<
+    'static,
+    embassy_sync::blocking_mutex::raw::NoopRawMutex,
+    &'static mut X4ConfigPersistence<'static>,
+    X4BleHooks,
+>;
 
 #[cfg(feature = "wifi")]
 struct SharedWifiControl {
@@ -1045,21 +1017,16 @@ async fn ble_peripheral_task(inputs: BlePeripheralInputs) {
 fn init_ble_stack_static(
     controller: X4Controller,
     random_address: Option<[u8; 6]>,
-    persistence: &mut X4ConfigPersistence<'static>,
 ) -> &'static od_device_ble::BleStack<'static, X4Controller> {
     static HOST_RESOURCES: StaticCell<od_device_ble::BleHostResources> = StaticCell::new();
     let resources = HOST_RESOURCES.init_with(od_device_ble::BleHostResources::new);
     static BLE_STACK: StaticCell<od_device_ble::BleStack<'static, X4Controller>> =
         StaticCell::new();
-    let stack = BLE_STACK.init(od_device_ble::init_ble_stack(
+    BLE_STACK.init(od_device_ble::init_ble_stack(
         controller,
         resources,
         random_address,
-    ));
-    if let Some(bond) = persistence.load_bond() {
-        let _ = stack.add_bond_information(bond);
-    }
-    stack
+    ))
 }
 
 pub async fn run(
@@ -1077,7 +1044,7 @@ pub async fn run(
     let crypto = X4BoardCrypto {
         hw_aes: Some(hw_aes),
     };
-    boot.persistence.crypto = crypto;
+    boot.persistence.hooks.crypto = crypto;
     let active_slice = boot.current_config();
     // ESP32-C3 advertised BLE MAC from esp-hal (matches esp-radio BT address).
     let mut mac = [0u8; 6];
@@ -1161,7 +1128,8 @@ pub async fn run(
         esp_println::println!("ble: shared device init failed, rebooting");
         od_esp32::power::reboot();
     };
-    let stack = init_ble_stack_static(controller, app_cfg.random_address, &mut boot.persistence);
+    let stack = init_ble_stack_static(controller, app_cfg.random_address);
+    od_device_ble::restore_persisted_bond(stack, &mut boot.persistence).await;
     match ble_runner_task(stack) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {
@@ -1186,11 +1154,13 @@ pub async fn run(
             PERSISTENCE_MUTEX.init(embassy_sync::mutex::Mutex::new(&mut boot.persistence));
 
         static BLE_PERSISTENCE: StaticCell<SharedBlePersistence> = StaticCell::new();
-        let ble_persistence = BLE_PERSISTENCE.init(SharedBlePersistence {
-            mutex: persistence_mutex,
-            active_blob: active_slice,
-            crypto,
-        });
+        let ble_persistence = BLE_PERSISTENCE.init(SharedConfigPersistence::new(
+            persistence_mutex,
+            X4BleHooks {
+                active_config: active_slice,
+                crypto,
+            },
+        ));
         if let Some(creds) = crate::wifi::extract_wifi_config(active_slice) {
             if let Some(wifi_device) = init_wifi_device(app_cfg.display) {
                 let wifi_inputs = WifiServerInputs {

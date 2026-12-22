@@ -364,11 +364,17 @@ mod tests {
         let old = config(&mut a, 400);
         let new = config(&mut b, 800);
         store.commit(&mut flash, old).unwrap();
+        // Simulate rebooting into `old` so the next boot can confirm healthy and commit `new`.
+        let mut store = PersistentConfigStore::new();
+        let mut out = [0; MAX_PERSISTED_CONFIG_LEN];
+        store.boot_and_load(&mut flash, old, &mut out).unwrap();
         // Simulate a torn payload with an erased header.
         flash.config[2 * SECTOR_SIZE - 1] = 0;
         let mut driver = OfflineEraseFlash::open(flash, &store).unwrap();
+        let erases_before_prepare = driver.flash.erases;
         driver.prepare(&mut store).unwrap();
-        assert_eq!(driver.flash.erases, 2);
+        // `prepare` erases only the torn inactive sector (boot-log healthy mark is append-only).
+        assert_eq!(driver.flash.erases - erases_before_prepare, 1);
         driver.flash.live = true;
         let mut cx = Context::from_waker(Waker::noop());
         {
@@ -449,6 +455,10 @@ mod tests {
             let mut store = PersistentConfigStore::new();
             let mut flash = Flash::new();
             store.commit(&mut flash, old).unwrap();
+            // Simulate rebooting into `old` before preparing and committing `new`.
+            let mut store = PersistentConfigStore::new();
+            let mut out = [0; MAX_PERSISTED_CONFIG_LEN];
+            store.boot_and_load(&mut flash, old, &mut out).unwrap();
             let mut driver = OfflineEraseFlash::open(flash, &store).unwrap();
             driver.prepare(&mut store).unwrap();
             driver.flash.live = true;
@@ -532,10 +542,13 @@ mod tests {
 
         let mut flash = Flash::new();
         let mut out = [0u8; MAX_PERSISTED_CONFIG_LEN];
-        // Commit v1 (Slot A), v2 (Slot B), then erase Slot A so Slot B is the lone slot.
+        // Commit v1 (Slot A), reboot into v1 and mark healthy, commit v2 (Slot B),
+        // then erase Slot A so Slot B is the lone slot.
         let mut store = PersistentConfigStore::new();
         store.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
         store.commit(&mut flash, def_cfg).unwrap();
+        let mut store = PersistentConfigStore::new();
+        store.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
         store.mark_boot_healthy(&mut flash).unwrap();
         store.commit(&mut flash, bad_cfg).unwrap();
         flash.erase_sector(0).unwrap();
@@ -690,6 +703,13 @@ mod tests {
         assert_eq!(o_boot.generation, 1);
         let mut driver = OfflineEraseFlash::open(flash, &s_boot).unwrap();
         assert!(driver.is_prepared());
+
+        // Before v1 is confirmed healthy on this boot, committing v2 must be rejected as Busy.
+        assert!(matches!(
+            block_on(s_boot.commit_async(&mut driver, v2_cfg)),
+            Err(StorageError::Busy)
+        ));
+        driver.mark_boot_healthy_only(&mut s_boot).unwrap();
 
         // Commit untrusted v2 to Slot B before reboot; now inactive_sector() is Slot A (v1).
         block_on(s_boot.commit_async(&mut driver, v2_cfg)).unwrap();

@@ -449,6 +449,7 @@ pub mod storage {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum NrfFlashError {
         OutOfBounds,
+        Busy,
         Flash,
     }
 
@@ -483,12 +484,17 @@ pub mod storage {
         }
 
         /// Read the persisted BLE bond record from the reserved 4 KiB bond sector.
-        pub fn read_bond(&mut self, buf: &mut [u8]) -> Result<(), NrfFlashError> {
+        ///
+        /// Awaits `SharedFlash` cooperatively instead of using `try_lock()` so a
+        /// concurrent config or OTA flash operation never disguises a persisted
+        /// bond as absent.
+        pub async fn read_bond(&mut self, buf: &mut [u8]) -> Result<(), NrfFlashError> {
             if buf.len() > SECTOR_SIZE {
                 return Err(NrfFlashError::OutOfBounds);
             }
             let addr = self.bond_addr()?;
-            self.read_flash(addr, buf)
+            let mut flash = self.flash.lock().await;
+            flash.read(addr, buf).map_err(|_| NrfFlashError::Flash)
         }
 
         /// Reads do not need a radio timeslot; fail instead of waiting if a write holds the flash.
@@ -499,7 +505,15 @@ pub mod storage {
 
         /// Erase and write the BLE bond record in the reserved 4 KiB bond sector
         /// inside MPSL radio timeslots.
-        pub async fn write_bond(&mut self, data: &[u8]) -> Result<(), NrfFlashError> {
+        ///
+        /// Rechecks `allow_write` after acquiring `SharedFlash` and immediately
+        /// before erasing flash so a power drop during a lock wait aborts with
+        /// `NrfFlashError::Busy` without disturbing the existing bond.
+        pub async fn write_bond(
+            &mut self,
+            data: &[u8],
+            allow_write: impl Fn() -> bool,
+        ) -> Result<(), NrfFlashError> {
             if data.len() > SECTOR_SIZE || data.len() % 4 != 0 {
                 return Err(NrfFlashError::OutOfBounds);
             }
@@ -508,6 +522,9 @@ pub mod storage {
                 .checked_add(SECTOR_SIZE as u32)
                 .ok_or(NrfFlashError::OutOfBounds)?;
             let mut flash = self.flash.lock().await;
+            if !allow_write() {
+                return Err(NrfFlashError::Busy);
+            }
             flash
                 .erase(addr, end)
                 .await
@@ -529,6 +546,29 @@ pub mod storage {
             self.base_offset
                 .checked_add(offset)
                 .ok_or(NrfFlashError::OutOfBounds)
+        }
+    }
+
+    impl od_device_ble::AsyncBondSector for NrfFlashRegion<'_> {
+        type Error = NrfFlashError;
+
+        async fn read_bond(&mut self, buf: &mut [u8]) -> Result<(), Self::Error> {
+            NrfFlashRegion::read_bond(self, buf).await
+        }
+
+        async fn write_bond(
+            &mut self,
+            data: &[u8],
+            allow_write: impl Fn() -> bool,
+        ) -> Result<(), od_device_ble::ConfigCommitError> {
+            NrfFlashRegion::write_bond(self, data, allow_write)
+                .await
+                .map_err(|err| match err {
+                    NrfFlashError::Busy => od_device_ble::ConfigCommitError::Busy,
+                    NrfFlashError::OutOfBounds | NrfFlashError::Flash => {
+                        od_device_ble::ConfigCommitError::Failed
+                    }
+                })
         }
     }
 

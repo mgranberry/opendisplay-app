@@ -62,6 +62,32 @@ pub fn decode_bond_record(buf: &[u8; BOND_RECORD_LEN]) -> Option<crate::BondInfo
     ))
 }
 
+/// Load and decode a persisted `ODBN` bond record from an async single-sector backend.
+pub async fn load_bond_record<S: crate::AsyncBondSector>(
+    sector: &mut S,
+) -> Option<crate::BondInformation> {
+    let mut buf = [0u8; BOND_RECORD_LEN];
+    sector.read_bond(&mut buf).await.ok()?;
+    decode_bond_record(&buf)
+}
+
+/// Encode and write an `ODBN` bond record to an async single-sector backend.
+///
+/// Checks `allow_write` before starting and passes it into
+/// [`crate::AsyncBondSector::write_bond`] so power drops during an async flash
+/// lock wait return [`crate::ConfigCommitError::Busy`] before erasing flash.
+pub async fn save_bond_record<S: crate::AsyncBondSector>(
+    sector: &mut S,
+    bond: &crate::BondInformation,
+    allow_write: impl Fn() -> bool,
+) -> Result<(), crate::ConfigCommitError> {
+    if !allow_write() {
+        return Err(crate::ConfigCommitError::Busy);
+    }
+    let record = encode_bond_record(bond);
+    sector.write_bond(&record, allow_write).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -253,6 +253,11 @@ fn dump_diag() {
             st.tx_sched,
             st.tx_done,
         );
+        let wd = nrf_802154::tx_watchdog_stats();
+        crate::usb_println!(
+            "diag: wdog={} ble_overlap={} cancel_busy={} rx_refused={}",
+            wd.aborted, wd.ble_overlap, wd.cancel_busy, wd.rx_refused,
+        );
     }
     let _ = NVIC::is_enabled(interrupt::EGU0_SWI0);
 }

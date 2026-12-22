@@ -9,7 +9,10 @@ mod gatt_reply;
 pub mod offline_erase;
 mod persistence;
 
-pub use persistence::{ConfigCommitError, ConfigPersistence, NoopConfigPersistence};
+pub use persistence::{
+    AsyncBondSector, BleRuntimeHooks, ConfigCommitError, ConfigPersistence, NoopConfigPersistence,
+    SharedConfigPersistence,
+};
 
 use gatt_reply::{
     notify_or_teardown, seal_and_notify_or_teardown, stream_protected_config_read,
@@ -510,6 +513,49 @@ pub fn init_ble_stack<'a, C: Controller>(
     build_ble_stack(controller, resources, random_address)
 }
 
+/// Restore any persisted BLE bond from `persistence` into `stack` at startup.
+///
+/// Reports stack insertion failures through `on_ble_status` without logging any
+/// key material or peer address. Returns `true` when a bond was restored.
+#[cfg(feature = "bonding")]
+pub async fn restore_persisted_bond<C: Controller, P: ConfigPersistence>(
+    stack: &BleStack<'_, C>,
+    persistence: &mut P,
+) -> bool {
+    let Some(bond) = persistence.load_bond().await else {
+        return false;
+    };
+    match stack.add_bond_information(bond) {
+        Ok(()) => true,
+        Err(err) => {
+            persistence.on_ble_status(format_args!("bond restore failed: {err:?}"));
+            false
+        }
+    }
+}
+
+/// Persist a newly paired BLE bond if writes are currently permitted.
+///
+/// Propagates storage and write-gate failures honestly and reports them through
+/// `on_ble_status` without logging any key material or peer address.
+#[cfg(feature = "bonding")]
+pub async fn persist_pairing_bond<P: ConfigPersistence>(
+    persistence: &mut P,
+    bond: &BondInformation,
+) -> Result<(), ConfigCommitError> {
+    if !persistence.allow_write() {
+        persistence.on_ble_status(format_args!("bond save skipped: write disallowed"));
+        return Err(ConfigCommitError::Busy);
+    }
+    match persistence.save_bond(bond).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            persistence.on_ble_status(format_args!("bond save failed: {err:?}"));
+            Err(err)
+        }
+    }
+}
+
 /// Run only the BLE peripheral accept + GATT service loop against a caller-owned
 /// [`BleStack`] (typically paired with a separate Embassy task polling
 /// `stack.runner().run().await`). Eliminates the combined `join(...)` future copy
@@ -591,9 +637,7 @@ async fn run_with_sink_impl<
     let resources = HOST_RESOURCES_PLAIN.init_with(HostResources::new);
     let stack = build_ble_stack(controller, resources, config.random_address);
     #[cfg(feature = "bonding")]
-    if let Some(bond) = persistence.load_bond() {
-        let _ = stack.add_bond_information(bond);
-    }
+    restore_persisted_bond(&stack, &mut persistence).await;
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
     let Ok(server) = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
@@ -727,9 +771,7 @@ async fn run_with_device_tuned<
     let resources = HOST_RESOURCES_TUNED.init_with(HostResources::new);
     let stack = build_ble_stack(controller, resources, config.random_address);
     #[cfg(feature = "bonding")]
-    if let Some(bond) = persistence.load_bond() {
-        let _ = stack.add_bond_information(bond);
-    }
+    restore_persisted_bond(&stack, &mut persistence).await;
     let mut runner = stack.runner();
     let _ = join(
         runner.run(),
@@ -2791,8 +2833,8 @@ where
             #[cfg(feature = "bonding")]
             GattConnectionEvent::PairingComplete {
                 bond: Some(bond), ..
-            } if persistence.allow_write() => {
-                let _ = persistence.save_bond(&bond).await;
+            } => {
+                let _ = persist_pairing_bond(persistence, &bond).await;
             }
             _ => {}
         }
@@ -3780,7 +3822,7 @@ mod tests {
         struct BlePersistenceWithCrypto<'a> {
             crypto: SharedBoardCrypto<'a>,
         }
-        impl<'a> ConfigPersistence for BlePersistenceWithCrypto<'a> {
+        impl<'a> BleRuntimeHooks for BlePersistenceWithCrypto<'a> {
             type Crypto = SharedBoardCrypto<'a>;
             fn board_crypto(&self) -> &Self::Crypto {
                 &self.crypto
@@ -3791,9 +3833,6 @@ mod tests {
             fn current_config(&self) -> &[u8] {
                 &[]
             }
-            async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
-                Ok(())
-            }
             fn reboot(&mut self) -> ! {
                 unreachable!()
             }
@@ -3801,7 +3840,23 @@ mod tests {
                 false
             }
             fn clear_reboot_flag(&mut self) {}
+        }
+        impl<'a> ConfigPersistence for BlePersistenceWithCrypto<'a> {
+            async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
+                Ok(())
+            }
             async fn mark_healthy(&mut self) {}
+            #[cfg(feature = "bonding")]
+            async fn load_bond(&mut self) -> Option<crate::BondInformation> {
+                None
+            }
+            #[cfg(feature = "bonding")]
+            async fn save_bond(
+                &mut self,
+                _bond: &crate::BondInformation,
+            ) -> Result<(), ConfigCommitError> {
+                Err(ConfigCommitError::Failed)
+            }
         }
 
         struct IpControlWithCrypto<'a> {

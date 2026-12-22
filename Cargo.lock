@@ -1402,9 +1402,11 @@ name = "od-device-ble"
 version = "0.1.0"
 dependencies = [
  "bt-hci",
+ "critical-section",
  "embassy-futures",
  "embassy-sync",
  "embassy-time",
+ "embedded-io",
  "heapless",
  "od-device",
  "od-ota",

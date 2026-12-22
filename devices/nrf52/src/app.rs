@@ -3,17 +3,19 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 use od_device::config::DevicePowerConfig;
+use od_device::control::{FW_VERSION_STR, MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN};
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
-use od_device::control::{MsdTelemetry, FW_VERSION_STR, MSD_EXTRA_DYNAMIC_LEN};
 use od_device::flex_epd::FlexDisplaySink;
 #[cfg(all(feature = "ble", feature = "thread"))]
 use od_device::lease::SharedDisplayPool;
 use od_device::power::BoardTelemetry;
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
-use od_device_ble::bond::{decode_bond_record, encode_bond_record, BOND_RECORD_LEN};
-use od_device_ble::{ConfigCommitError, ConfigPersistence, TransferTimings};
+use od_device_ble::bond::{load_bond_record, save_bond_record};
+#[cfg(all(feature = "ble", feature = "thread"))]
+use od_device_ble::SharedConfigPersistence;
+use od_device_ble::{BleRuntimeHooks, ConfigCommitError, ConfigPersistence, TransferTimings};
 use od_nrf::storage::{NrfFlashRegion, SharedFlash};
 #[cfg(any(feature = "ble", feature = "thread"))]
 use od_proto::identity::FirmwareTarget;
@@ -63,15 +65,85 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     supports_partial: true,
 };
 
+struct NrfBleHooks {
+    active_config: &'static [u8],
+    has_wake_source: bool,
+    crypto: NrfBoardCrypto,
+}
+
+impl BleRuntimeHooks for NrfBleHooks {
+    type Crypto = NrfBoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
+    }
+
+    fn current_config(&self) -> &[u8] {
+        self.active_config
+    }
+
+    fn reboot(&mut self) -> ! {
+        od_nrf::power::reboot();
+    }
+
+    fn power_off(&mut self) -> bool {
+        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
+            return false;
+        }
+        TELEMETRY.request_power_off();
+        crate::POWER_OFF_WAKE.signal(());
+        true
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        #[cfg(feature = "thread")]
+        nrf_802154::note_ble_connection(connected);
+        TELEMETRY.set_ble_connected(connected);
+    }
+
+    fn allow_write(&self) -> bool {
+        TELEMETRY.is_safe_for_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        TELEMETRY.reboot_flag()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        if TELEMETRY.clear_reboot_flag() {
+            notify_msd_changed();
+        }
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: fatal error ({msg}), rebooting");
+        od_nrf::power::reboot();
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        current_msd_telemetry()
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        crate::usb_println!("ble: {}", msg);
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        log_transfer_timings(t);
+    }
+}
+
 struct NrfConfigPersistence<'d> {
     flash: Option<NrfFlashRegion<'d>>,
     ota_flash: Option<&'d SharedFlash>,
     store: PersistentConfigStore,
-    active_config: &'static [u8],
-    has_wake_source: bool,
     config_loaded: bool,
     ota_settled: bool,
-    crypto: NrfBoardCrypto,
+    hooks: NrfBleHooks,
 }
 
 impl<'d> NrfConfigPersistence<'d> {
@@ -130,11 +202,13 @@ impl<'d> NrfConfigPersistence<'d> {
             flash,
             ota_flash: None,
             store,
-            active_config,
-            has_wake_source: false,
             config_loaded,
             ota_settled: false,
-            crypto: NrfBoardCrypto { auth_rng: None },
+            hooks: NrfBleHooks {
+                active_config,
+                has_wake_source: false,
+                crypto: NrfBoardCrypto { auth_rng: None },
+            },
         }
     }
 }
@@ -281,21 +355,63 @@ impl od_device::control::BoardCrypto for NrfBoardCrypto {
     }
 }
 
-impl ConfigPersistence for NrfConfigPersistence<'_> {
+impl BleRuntimeHooks for NrfConfigPersistence<'_> {
     type Crypto = NrfBoardCrypto;
 
     fn board_crypto(&self) -> &Self::Crypto {
-        &self.crypto
+        self.hooks.board_crypto()
     }
 
     fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-        &mut self.crypto
+        self.hooks.board_crypto_mut()
     }
 
     fn current_config(&self) -> &[u8] {
-        self.active_config
+        self.hooks.current_config()
     }
 
+    fn reboot(&mut self) -> ! {
+        self.hooks.reboot()
+    }
+
+    fn power_off(&mut self) -> bool {
+        self.hooks.power_off()
+    }
+
+    fn on_ble_connected(&mut self, connected: bool) {
+        self.hooks.on_ble_connected(connected)
+    }
+
+    fn allow_write(&self) -> bool {
+        self.hooks.allow_write()
+    }
+
+    fn reboot_flag(&self) -> bool {
+        self.hooks.reboot_flag()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.hooks.clear_reboot_flag()
+    }
+
+    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
+        self.hooks.on_ble_fatal(msg)
+    }
+
+    fn msd_telemetry(&self) -> MsdTelemetry {
+        self.hooks.msd_telemetry()
+    }
+
+    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
+        self.hooks.on_ble_status(msg)
+    }
+
+    fn on_transfer_timings(&mut self, t: &TransferTimings) {
+        self.hooks.on_transfer_timings(t)
+    }
+}
+
+impl ConfigPersistence for NrfConfigPersistence<'_> {
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
         // A failed slot scan leaves no safe choice of inactive sector; reject unapplicable
         // display configs before erasing the inactive slot.
@@ -319,37 +435,6 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         // so `active_config` stays frozen for the rest of this boot.
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
         Ok(())
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_nrf::power::reboot();
-    }
-
-    fn power_off(&mut self) -> bool {
-        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
-            return false;
-        }
-        TELEMETRY.request_power_off();
-        crate::POWER_OFF_WAKE.signal(());
-        true
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        TELEMETRY.set_ble_connected(connected);
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        TELEMETRY.reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        if TELEMETRY.clear_reboot_flag() {
-            notify_msd_changed();
-        }
     }
 
     async fn mark_healthy(&mut self) {
@@ -382,129 +467,24 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         settled && self.ota_settled
     }
 
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: fatal error ({msg}), rebooting");
-        od_nrf::power::reboot();
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry()
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: {}", msg);
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        log_transfer_timings(t);
-    }
-
-    fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
+    async fn load_bond(&mut self) -> Option<od_device_ble::BondInformation> {
         let flash = self.flash.as_mut()?;
-        let mut buf = [0u8; BOND_RECORD_LEN];
-        flash.read_bond(&mut buf).ok()?;
-        decode_bond_record(&buf)
+        load_bond_record(flash).await
     }
 
     async fn save_bond(
         &mut self,
         bond: &od_device_ble::BondInformation,
     ) -> Result<(), ConfigCommitError> {
+        let hooks = &self.hooks;
         let Some(flash) = self.flash.as_mut() else {
             return Err(ConfigCommitError::Failed);
         };
-        let record = encode_bond_record(bond);
-        if flash.write_bond(&record).await.is_err() {
+        let res = save_bond_record(flash, bond, || hooks.allow_write()).await;
+        if res.is_err() {
             defmt::warn!("save_bond failed");
-            return Err(ConfigCommitError::Failed);
         }
-        Ok(())
-    }
-}
-
-#[cfg(all(feature = "ble", feature = "thread"))]
-struct SharedBlePersistence<'a, 'd> {
-    mutex: &'a embassy_sync::mutex::Mutex<
-        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-        NrfConfigPersistence<'d>,
-    >,
-    active_blob: &'static [u8],
-    has_wake_source: bool,
-    crypto: NrfBoardCrypto,
-}
-
-#[cfg(all(feature = "ble", feature = "thread"))]
-impl ConfigPersistence for SharedBlePersistence<'_, '_> {
-    type Crypto = NrfBoardCrypto;
-
-    fn board_crypto(&self) -> &Self::Crypto {
-        &self.crypto
-    }
-
-    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-        &mut self.crypto
-    }
-
-    fn current_config(&self) -> &[u8] {
-        self.active_blob
-    }
-
-    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        self.mutex.lock().await.commit_config(blob).await
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_nrf::power::reboot();
-    }
-
-    fn power_off(&mut self) -> bool {
-        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
-            return false;
-        }
-        TELEMETRY.request_power_off();
-        crate::POWER_OFF_WAKE.signal(());
-        true
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        TELEMETRY.set_ble_connected(connected);
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        TELEMETRY.reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        if TELEMETRY.clear_reboot_flag() {
-            notify_msd_changed();
-        }
-    }
-
-    async fn mark_healthy(&mut self) {}
-
-    async fn confirm_advertising_healthy(&mut self) -> bool {
-        self.mutex.lock().await.confirm_advertising_healthy().await
-    }
-
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: fatal error ({msg}), rebooting");
-        od_nrf::power::reboot();
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry()
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: {}", msg);
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        log_transfer_timings(t);
+        res
     }
 }
 
@@ -597,17 +577,18 @@ pub struct BootConfig<'d> {
 
 impl BootConfig<'_> {
     pub fn current_config(&self) -> &'static [u8] {
-        self.persistence.active_config
+        self.persistence.hooks.active_config
     }
 
     pub fn set_has_wake_source(&mut self, has_wake_source: bool) {
-        self.persistence.has_wake_source = has_wake_source;
+        self.persistence.hooks.has_wake_source = has_wake_source;
     }
 
     pub fn set_auth_seed(&mut self, seed: [u8; 32]) {
         let mut ble_seed = seed;
         ble_seed[0] ^= 0xA5;
-        self.persistence.crypto.auth_rng = Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
+        self.persistence.hooks.crypto.auth_rng =
+            Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
     }
 
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
@@ -904,28 +885,30 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     persistence.ota_flash = Some(shared_flash);
     #[cfg(feature = "thread")]
     {
-        // Always wrap sink + persistence in `SharedDisplayPool` / `SharedBlePersistence`
+        // Always wrap sink + persistence in `SharedDisplayPool` / `SharedConfigPersistence`
         // so `od_device_ble::run_with_device_and_ota` is monomorphized ONCE instead of
         // twice (concurrent vs BLE-only fallback), saving ~55 KiB of flash.
-        let has_wake_source = persistence.has_wake_source;
+        let has_wake_source = persistence.hooks.has_wake_source;
         let sink_pool = SharedDisplayPool::new(sink);
         let Some((ble_sink, mut thread_sink)) = sink_pool.try_split() else {
             od_nrf::power::reboot();
         };
-        let ble_auth_rng = persistence.crypto.auth_rng.take();
-        let persistence_mutex = embassy_sync::mutex::Mutex::<
-            embassy_sync::blocking_mutex::raw::NoopRawMutex,
-            _,
-        >::new(persistence);
+        let ble_auth_rng = persistence.hooks.crypto.auth_rng.take();
+        let persistence_mutex =
+            embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
+                persistence,
+            );
 
-        let mut ble_persistence = SharedBlePersistence {
-            mutex: &persistence_mutex,
-            active_blob,
-            has_wake_source,
-            crypto: NrfBoardCrypto {
-                auth_rng: ble_auth_rng,
+        let mut ble_persistence = SharedConfigPersistence::new(
+            &persistence_mutex,
+            NrfBleHooks {
+                active_config: active_blob,
+                has_wake_source,
+                crypto: NrfBoardCrypto {
+                    auth_rng: ble_auth_rng,
+                },
             },
-        };
+        );
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
             controller,
             app_cfg,
@@ -1101,12 +1084,12 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         od_nrf::power::reboot();
     }
 
-    let has_wake_source = persistence.has_wake_source;
+    let has_wake_source = persistence.hooks.has_wake_source;
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
-    let persistence_mutex = embassy_sync::mutex::Mutex::<
-        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-        _,
-    >::new(persistence);
+    let persistence_mutex =
+        embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
+            persistence,
+        );
     let mut auth_seed = thread_radio.1;
     auth_seed[0] ^= 0x5A;
     let mut control = NrfThreadControl {
