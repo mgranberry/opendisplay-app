@@ -21,3 +21,6 @@ embassy-time = "0.5"
 heapless = "0.9"
 static_cell = "2"
 trouble-host = { version = "=0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "default-packet-pool-mtu-251", "default-packet-pool-size-32", "connection-event-queue-size-32"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

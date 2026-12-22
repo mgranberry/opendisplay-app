@@ -33,7 +33,7 @@ impl ReplyProtection {
     }
 
     /// Maximum plaintext bytes that fit inside `att_cap` after applying this protection wrapper.
-    #[cfg(any(feature = "sleep-trace", test))]
+    #[cfg(any(feature = "sleep-trace", test, kani))]
     #[inline]
     pub(crate) fn plaintext_budget(self, att_cap: usize) -> usize {
         match self {
@@ -82,11 +82,30 @@ impl ReplyProtection {
     }
 }
 
+/// Pure ATT notification value capacity (`ATT_MTU - 3`) clamped to
+/// `CHARACTERISTIC_CAPACITY` (`OD-159` / `A10`).
+#[inline]
+pub(crate) const fn att_payload_cap_for_mtu(att_mtu: u16) -> usize {
+    let raw = att_mtu.saturating_sub(3) as usize;
+    if raw < CHARACTERISTIC_CAPACITY {
+        raw
+    } else {
+        CHARACTERISTIC_CAPACITY
+    }
+}
+
+/// Pure GATT notification admission decision (`OD-159` / `A10`): requires active
+/// CCCD subscription and `payload_len` within the negotiated, clamped ATT capacity.
+#[inline]
+pub(crate) const fn notify_admitted(subscribed: bool, att_mtu: u16, payload_len: usize) -> bool {
+    subscribed && payload_len <= att_payload_cap_for_mtu(att_mtu)
+}
+
 /// Negotiated ATT notification value capacity (`ATT_MTU - 3`), clamped to the
 /// local characteristic buffer ceiling (`CHARACTERISTIC_CAPACITY`).
 #[inline]
 pub(crate) fn att_payload_cap(connection: &GattConnection<'_, '_, DefaultPacketPool>) -> usize {
-    usize::from(connection.raw().att_mtu().saturating_sub(3)).min(CHARACTERISTIC_CAPACITY)
+    att_payload_cap_for_mtu(connection.raw().att_mtu())
 }
 
 /// Returns `true` when CCCD notifications are enabled and `payload_len` fits
@@ -98,7 +117,11 @@ pub(crate) fn can_send_notify(
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
     payload_len: usize,
 ) -> bool {
-    command.should_notify(connection) && payload_len <= att_payload_cap(connection)
+    notify_admitted(
+        command.should_notify(connection),
+        connection.raw().att_mtu(),
+        payload_len,
+    )
 }
 
 /// Sends a single GATT notification bounded by `deadline`, enforcing
@@ -360,6 +383,119 @@ mod tests {
                     &mut out
                 )
                 .is_none());
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_od159_notify_admission_enforces_subscription_mtu_and_ceiling() {
+        let subscribed: bool = kani::any();
+        let att_mtu: u16 = kani::any();
+        let payload_len: usize = kani::any();
+
+        let cap = att_payload_cap_for_mtu(att_mtu);
+        // Independent pinned characteristic ceiling (244 B) and ATT header (3 B).
+        assert!(cap <= 244);
+        if att_mtu <= 3 {
+            assert!(cap == 0);
+        } else {
+            let mtu_payload = usize::from(att_mtu - 3);
+            assert!(cap == if mtu_payload < 244 { mtu_payload } else { 244 });
+        }
+
+        let admitted = notify_admitted(subscribed, att_mtu, payload_len);
+        if !subscribed {
+            assert!(!admitted);
+        } else {
+            assert!(admitted == (payload_len <= cap));
+        }
+
+        kani::cover!(admitted, "admitted notification");
+        kani::cover!(!subscribed && payload_len <= cap, "rejected unsubscribed");
+        kani::cover!(
+            subscribed && att_mtu > 3 && att_mtu < 247 && payload_len == cap + 1,
+            "rejected one byte over negotiated MTU"
+        );
+        kani::cover!(
+            subscribed && att_mtu >= 247 && payload_len == 245,
+            "rejected one byte over characteristic ceiling"
+        );
+    }
+
+    #[kani::proof]
+    fn proof_od159_reply_protection_budget_and_sealed_fits_exact_boundary() {
+        let att_mtu: u16 = kani::any();
+        let plain_len: usize = kani::any();
+        let cap = att_payload_cap_for_mtu(att_mtu);
+
+        let mode: u8 = kani::any();
+        let (protection, expected_overhead): (ReplyProtection, usize) = match mode {
+            0 => (ReplyProtection::Plain, 0),
+            1 => (ReplyProtection::V1(kani::any()), 31),
+            #[cfg(feature = "sec2-ecdh")]
+            2 => (ReplyProtection::Sec2, 17),
+            _ => return,
+        };
+
+        let budget = protection.plaintext_budget(cap);
+        let fits = protection.sealed_fits(plain_len, cap);
+
+        if cap < expected_overhead {
+            assert!(budget == 0);
+            assert!(!fits);
+        } else {
+            assert!(budget == cap - expected_overhead);
+            assert!(protection.sealed_fits(budget, cap));
+            assert!(!protection.sealed_fits(budget + 1, cap));
+            assert!(fits == (plain_len <= budget));
+        }
+
+        if fits {
+            let sealed_len = plain_len + expected_overhead;
+            assert!(sealed_len <= cap);
+            assert!(sealed_len <= 244);
+            assert!(notify_admitted(true, att_mtu, sealed_len));
+        }
+
+        kani::cover!(fits && mode == 0, "plain fits");
+        kani::cover!(fits && mode == 1, "v1 fits");
+        kani::cover!(
+            !fits && cap < expected_overhead,
+            "mtu too small for wrapper"
+        );
+        #[cfg(feature = "sec2-ecdh")]
+        kani::cover!(fits && mode == 2, "sec2 fits");
+    }
+
+    #[kani::proof]
+    fn proof_od159_reply_protection_monotonic_in_mtu_and_len() {
+        let mtu_lo: u16 = kani::any();
+        let mtu_hi: u16 = kani::any();
+        kani::assume(mtu_lo <= mtu_hi);
+        let len_lo: usize = kani::any();
+        let len_hi: usize = kani::any();
+        kani::assume(len_lo <= len_hi);
+
+        let cap_lo = att_payload_cap_for_mtu(mtu_lo);
+        let cap_hi = att_payload_cap_for_mtu(mtu_hi);
+        assert!(cap_lo <= cap_hi);
+
+        let mode: u8 = kani::any();
+        let protection = match mode {
+            0 => ReplyProtection::Plain,
+            1 => ReplyProtection::V1(0x0041),
+            #[cfg(feature = "sec2-ecdh")]
+            2 => ReplyProtection::Sec2,
+            _ => return,
+        };
+
+        assert!(protection.plaintext_budget(cap_lo) <= protection.plaintext_budget(cap_hi));
+        if protection.sealed_fits(len_hi, cap_lo) {
+            assert!(protection.sealed_fits(len_lo, cap_hi));
         }
     }
 }
