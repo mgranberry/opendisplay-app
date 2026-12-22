@@ -3,6 +3,45 @@ import 'dart:async';
 import '../mock/studio_mocks.dart';
 import 'mirror_rules.dart';
 
+/// Closed state algebra for [MirrorPolicyEditor] (`OD-161`).
+///
+/// Exhaustive `switch` checks enforce at compile time that:
+/// - uninitialized and disposed editors can never initiate a save or external sync;
+/// - at most one save is ever in flight (`_Saving` coalesces follow-up edits);
+/// - disposed editors can never transition back to a live state.
+sealed class _PolicyEditorState {
+  const _PolicyEditorState();
+}
+
+final class _Uninitialized extends _PolicyEditorState {
+  const _Uninitialized();
+}
+
+final class _Idle extends _PolicyEditorState {
+  const _Idle({required this.lastSaved, required this.generation});
+
+  final MirrorPolicy lastSaved;
+  final int generation;
+}
+
+final class _Saving extends _PolicyEditorState {
+  const _Saving({
+    required this.lastSaved,
+    required this.inFlight,
+    required this.generation,
+    this.queued,
+  });
+
+  final MirrorPolicy lastSaved;
+  final MirrorPolicy inFlight;
+  final int generation;
+  final MirrorPolicy? queued;
+}
+
+final class _Disposed extends _PolicyEditorState {
+  const _Disposed();
+}
+
 /// Single authoritative owner of Studio mirror policy hydration, serialized
 /// optimistic-concurrency persistence, and external commit synchronization
 /// (`OD-161`, `OD-145`).
@@ -19,117 +58,147 @@ class MirrorPolicyEditor {
   final StudioMockStore mocks;
   final void Function() onChanged;
 
-  bool _hydrated = false;
-  bool _disposed = false;
-  MirrorPolicy? _lastSavedPolicy;
-  MirrorPolicy? _pendingPolicySave;
-  MirrorPolicy? _queuedPolicySave;
-  int _editorPolicyGeneration = 0;
+  _PolicyEditorState _state = const _Uninitialized();
 
-  bool get isHydrated => _hydrated;
-  int get editorPolicyGeneration => _editorPolicyGeneration;
-  bool get hasPendingSave => _pendingPolicySave != null;
+  bool get isHydrated => switch (_state) {
+    _Idle() || _Saving() => true,
+    _Uninitialized() || _Disposed() => false,
+  };
 
-  /// Hydrates persisted mirror policy silently in one step BEFORE arming
-  /// [isHydrated] so opening a preconfigured store emits zero policy writes
-  /// (`OD-145` #1).
+  int get editorPolicyGeneration => switch (_state) {
+    _Idle(:final generation) || _Saving(:final generation) => generation,
+    _Uninitialized() || _Disposed() => 0,
+  };
+
+  bool get hasPendingSave => _state is _Saving;
+
+  /// Hydrates persisted mirror policy silently in one step BEFORE transitioning
+  /// out of [_Uninitialized] so opening a preconfigured store emits zero policy
+  /// writes (`OD-145` #1).
   Future<void> loadPersistedPolicy() async {
+    if (_state is _Disposed) return;
     final policy = await ruleStore.loadPolicy();
-    if (_disposed) return;
+    if (_state is _Disposed) return;
     mocks.hydrateMirrorPolicy(
       notificationsEnabled: policy.notificationsEnabled,
       widgetsEnabled: policy.widgetsEnabled,
       privacyFilter: policy.privacyFilter,
       notify: false,
     );
-    _lastSavedPolicy = policy;
-    _pendingPolicySave = null;
-    _queuedPolicySave = null;
-    _editorPolicyGeneration = policy.generation > 0
+    final gen = policy.generation > 0
         ? policy.generation
         : ruleStore.policyGeneration;
-    _hydrated = true;
+    _state = _Idle(lastSaved: policy, generation: gen);
     onChanged();
   }
 
   /// Persists `StudioMockStore` policy edits with captured optimistic
   /// concurrency, serializing rapid consecutive edits so each save advances
-  /// [_editorPolicyGeneration] from its own acknowledged commit.
+  /// [editorPolicyGeneration] from its own acknowledged commit.
   void onMocksChanged() {
-    if (_disposed || !_hydrated) return;
-    final policy = MirrorPolicy(
-      notificationsEnabled: mocks.mirrorNotificationsEnabled,
-      widgetsEnabled: mocks.widgetMirrorEnabled,
-      privacyFilter: mocks.privacyFilter,
-      generation: _editorPolicyGeneration,
-    );
-    final latestTarget =
-        _queuedPolicySave ?? _pendingPolicySave ?? _lastSavedPolicy;
-    if (policy == latestTarget) return;
-
-    if (_pendingPolicySave != null) {
-      _queuedPolicySave = policy;
-      return;
+    switch (_state) {
+      case _Uninitialized() || _Disposed():
+        return;
+      case _Idle(:final lastSaved, :final generation):
+        final policy = _snapshotMocksPolicy(generation);
+        if (policy == lastSaved) return;
+        _startPolicySave(
+          lastSaved: lastSaved,
+          policy: policy,
+          generation: generation,
+        );
+      case _Saving(
+        :final lastSaved,
+        :final inFlight,
+        :final generation,
+        :final queued,
+      ):
+        final policy = _snapshotMocksPolicy(generation);
+        final latestTarget = queued ?? inFlight;
+        if (policy == latestTarget) return;
+        _state = _Saving(
+          lastSaved: lastSaved,
+          inFlight: inFlight,
+          generation: generation,
+          queued: policy,
+        );
     }
-    _startPolicySave(policy);
   }
 
-  /// Syncs externally committed policy generations from the Rust store when no
-  /// local save is in flight.
+  /// Syncs externally committed policy generations from the Rust store when idle.
   void syncExternalCommitIfIdle() {
-    if (_disposed ||
-        !_hydrated ||
-        _pendingPolicySave != null ||
-        !ruleStore.usesRustEngine ||
-        ruleStore.policyGeneration <= 0 ||
-        ruleStore.policyGeneration == _editorPolicyGeneration) {
-      return;
+    switch (_state) {
+      case _Uninitialized() || _Saving() || _Disposed():
+        return;
+      case _Idle(:final generation):
+        if (!ruleStore.usesRustEngine ||
+            ruleStore.policyGeneration <= 0 ||
+            ruleStore.policyGeneration == generation) {
+          return;
+        }
+        final committed = ruleStore.currentPolicy;
+        mocks.hydrateMirrorPolicy(
+          notificationsEnabled: committed.notificationsEnabled,
+          widgetsEnabled: committed.widgetsEnabled,
+          privacyFilter: committed.privacyFilter,
+          notify: false,
+        );
+        _state = _Idle(
+          lastSaved: committed,
+          generation: ruleStore.policyGeneration,
+        );
     }
-    final committed = ruleStore.currentPolicy;
-    mocks.hydrateMirrorPolicy(
-      notificationsEnabled: committed.notificationsEnabled,
-      widgetsEnabled: committed.widgetsEnabled,
-      privacyFilter: committed.privacyFilter,
-      notify: false,
-    );
-    _lastSavedPolicy = committed;
-    _editorPolicyGeneration = ruleStore.policyGeneration;
   }
 
-  void _startPolicySave(MirrorPolicy policy) {
-    _pendingPolicySave = policy;
-    final expectedGen = _editorPolicyGeneration;
+  MirrorPolicy _snapshotMocksPolicy(int generation) => MirrorPolicy(
+    notificationsEnabled: mocks.mirrorNotificationsEnabled,
+    widgetsEnabled: mocks.widgetMirrorEnabled,
+    privacyFilter: mocks.privacyFilter,
+    generation: generation,
+  );
+
+  void _startPolicySave({
+    required MirrorPolicy lastSaved,
+    required MirrorPolicy policy,
+    required int generation,
+  }) {
+    _state = _Saving(
+      lastSaved: lastSaved,
+      inFlight: policy,
+      generation: generation,
+    );
     unawaited(
       ruleStore
           .savePolicy(
-            policy.copyWith(generation: expectedGen),
-            expectedPolicyGeneration: expectedGen > 0 ? expectedGen : null,
+            policy.copyWith(generation: generation),
+            expectedPolicyGeneration: generation > 0 ? generation : null,
           )
           .then((_) {
-            if (_disposed) return;
-            _editorPolicyGeneration = ruleStore.policyGeneration;
-            _lastSavedPolicy = policy.copyWith(
-              generation: _editorPolicyGeneration,
-            );
-            _pendingPolicySave = null;
-            final next = _queuedPolicySave;
-            _queuedPolicySave = null;
-            if (next != null && next != _lastSavedPolicy) {
-              _startPolicySave(next);
+            switch (_state) {
+              case _Disposed() || _Uninitialized() || _Idle():
+                return;
+              case _Saving(:final inFlight, :final queued):
+                final nextGen = ruleStore.policyGeneration;
+                final committed = inFlight.copyWith(generation: nextGen);
+                if (queued != null && queued != committed) {
+                  _startPolicySave(
+                    lastSaved: committed,
+                    policy: queued.copyWith(generation: nextGen),
+                    generation: nextGen,
+                  );
+                } else {
+                  _state = _Idle(lastSaved: committed, generation: nextGen);
+                }
             }
           })
           .catchError((_) async {
-            if (_disposed) return;
-            _pendingPolicySave = null;
-            _queuedPolicySave = null;
+            if (_state is _Disposed) return;
             await loadPersistedPolicy();
           }),
     );
   }
 
   void dispose() {
-    _disposed = true;
-    _pendingPolicySave = null;
-    _queuedPolicySave = null;
+    _state = const _Disposed();
   }
 }

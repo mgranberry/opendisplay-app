@@ -70,20 +70,40 @@ internal class NotificationVisualRenderer(
     }
 
     fun extractRemoteViewPngOnMain(notification: Notification): ByteArray? {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return extractRemoteViewPng(notification)
-        }
-        val result = AtomicReference<ByteArray?>(null)
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            try {
-                result.set(extractRemoteViewPng(notification))
-            } finally {
+        val bitmap = if (Looper.myLooper() == Looper.getMainLooper()) {
+            renderRemoteViewBitmap(notification)
+        } else {
+            val result = AtomicReference<Bitmap?>(null)
+            val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                val rendered = renderRemoteViewBitmap(notification)
+                if (timedOut.get()) {
+                    rendered?.recycle()
+                } else {
+                    result.set(rendered)
+                }
                 latch.countDown()
             }
+            if (!latch.await(MAIN_THREAD_RENDER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                timedOut.set(true)
+                result.getAndSet(null)?.recycle()
+                return null
+            }
+            result.getAndSet(null)
+        } ?: return null
+
+        // Run pixel normalization (up to 800x600) and PNG compression off the
+        // main thread so Android's UI Looper is only held for view inflation/draw.
+        return try {
+            normalizeForEpaper(bitmap)
+            val out = ByteArrayOutputStream()
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
+        } catch (_: Exception) {
+            null
+        } finally {
+            bitmap.recycle()
         }
-        latch.await(MAIN_THREAD_RENDER_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        return result.get()
     }
 
     fun extractPicturePng(notification: Notification): ByteArray? {
@@ -127,7 +147,7 @@ internal class NotificationVisualRenderer(
     }
 
     @Suppress("DEPRECATION")
-    private fun extractRemoteViewPng(notification: Notification): ByteArray? {
+    private fun renderRemoteViewBitmap(notification: Notification): Bitmap? {
         val rv: RemoteViews = notification.bigContentView ?: notification.contentView ?: return null
         return try {
             val lightConfig = Configuration(appContext.resources.configuration).apply {
@@ -149,11 +169,10 @@ internal class NotificationVisualRenderer(
                 val canvas = Canvas(bitmap)
                 canvas.drawColor(Color.WHITE)
                 view.draw(canvas)
-                normalizeForEpaper(bitmap)
-                val out = ByteArrayOutputStream()
-                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
-            } finally {
+                bitmap
+            } catch (_: Exception) {
                 bitmap.recycle()
+                null
             }
         } catch (_: Exception) {
             null
