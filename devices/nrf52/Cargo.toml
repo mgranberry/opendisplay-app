@@ -18,9 +18,9 @@ thread = [
 ]
 
 [dependencies]
-od-device = { path = "../../crates/od-device", features = ["bounded-inflate", "epd"] }
-od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding"] }
-od-device-net = { path = "../../crates/od-device-net", optional = true }
+od-device = { path = "../../crates/od-device", features = ["bounded-inflate", "epd", "sec2-ecdh"] }
+od-device-ble = { path = "../../crates/od-device-ble", features = ["bonding", "sec2-ecdh"] }
+od-device-net = { path = "../../crates/od-device-net", features = ["sec2-ecdh"], optional = true }
 od-nrf = { path = "../od-nrf", features = ["nrf52840"] }
 od-ota = { path = "../../crates/od-ota" }
 od-proto = { path = "../../crates/od-proto" }
