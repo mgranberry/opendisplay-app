@@ -73,7 +73,120 @@ class _ScanningPulseIndicatorState extends State<ScanningPulseIndicator>
   }
 }
 
-/// Warm-paper animated 5-stage progress display for BLE e-paper uploads.
+/// Shared animated dual-layer progress bar rendering acknowledged bytes (solid)
+/// and sent-but-pending bytes (translucent) across all transports (BLE, LAN/TCP,
+/// and future routes).
+class TransferProgressBar extends StatefulWidget {
+  const TransferProgressBar({
+    super.key,
+    required this.ackedFraction,
+    required this.sentFraction,
+    required this.active,
+    this.completed = false,
+    this.refreshing = false,
+    this.height = 10,
+    this.trackColor = StudioColors.epaperSubstrate,
+  });
+
+  final double ackedFraction;
+  final double sentFraction;
+  final bool active;
+  final bool completed;
+  final bool refreshing;
+  final double height;
+  final Color trackColor;
+
+  @override
+  State<TransferProgressBar> createState() => _TransferProgressBarState();
+}
+
+class _TransferProgressBarState extends State<TransferProgressBar>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _shimmer = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1200),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.refreshing) {
+      _shimmer.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant TransferProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.refreshing && !_shimmer.isAnimating) {
+      _shimmer.repeat();
+    } else if (!widget.refreshing && _shimmer.isAnimating) {
+      _shimmer.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _shimmer.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fillColor = widget.completed
+        ? StudioColors.sageSuccess
+        : StudioColors.terracotta;
+    final acked = widget.ackedFraction.clamp(0.0, 1.0);
+    final sent = widget.sentFraction.clamp(acked, 1.0);
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(widget.height / 2 + 1),
+      child: SizedBox(
+        height: widget.height,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ColoredBox(color: widget.trackColor),
+            TweenAnimationBuilder<double>(
+              tween: Tween<double>(begin: 0, end: sent),
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              builder: (context, sentVal, _) => FractionallySizedBox(
+                alignment: Alignment.centerLeft,
+                widthFactor: sentVal.clamp(0.0, 1.0),
+                child: ColoredBox(color: fillColor.withValues(alpha: 0.30)),
+              ),
+            ),
+            TweenAnimationBuilder<double>(
+              tween: Tween<double>(begin: 0, end: acked),
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              builder: (context, ackedVal, _) => FractionallySizedBox(
+                alignment: Alignment.centerLeft,
+                widthFactor: ackedVal.clamp(0.0, 1.0),
+                child: ColoredBox(color: fillColor),
+              ),
+            ),
+            if (widget.refreshing)
+              AnimatedBuilder(
+                animation: _shimmer,
+                builder: (context, _) => FractionallySizedBox(
+                  alignment: Alignment(-1.0 + _shimmer.value * 2.0, 0.0),
+                  widthFactor: 0.28,
+                  child: ColoredBox(
+                    color: Colors.white.withValues(alpha: 0.45),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Warm-paper animated 5-stage progress display for e-paper uploads across all
+/// transports.
 class TransferProgressCard extends StatefulWidget {
   const TransferProgressCard({
     super.key,
@@ -173,6 +286,7 @@ class _TransferProgressCardState extends State<TransferProgressCard>
     final bytesSent = prog?.bytesSent.toInt() ?? 0;
     final bytesAcked = prog?.bytesAcked.toInt() ?? 0;
     final totalBytes = prog?.totalBytes.toInt() ?? 0;
+    final pendingBytes = (bytesSent - bytesAcked).clamp(0, totalBytes > 0 ? totalBytes : bytesSent);
     final double sentFraction;
     if (stage == 'uploading' && totalBytes > 0) {
       final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.67;
@@ -240,71 +354,19 @@ class _TransferProgressCardState extends State<TransferProgressCard>
               ],
             ),
             const SizedBox(height: 12),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(6),
-              child: SizedBox(
-                height: 10,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Container(color: StudioColors.epaperSubstrate),
-                    TweenAnimationBuilder<double>(
-                      tween: Tween<double>(begin: 0, end: sentFraction),
-                      duration: const Duration(milliseconds: 90),
-                      curve: Curves.linear,
-                      builder: (context, sentVal, _) {
-                        return FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: sentVal.clamp(0.0, 1.0),
-                          child: Container(
-                            color: stage == 'completed'
-                                ? StudioColors.sageSuccess.withValues(
-                                    alpha: 0.30,
-                                  )
-                                : StudioColors.terracotta.withValues(
-                                    alpha: 0.30,
-                                  ),
-                          ),
-                        );
-                      },
-                    ),
-                    TweenAnimationBuilder<double>(
-                      tween: Tween<double>(begin: 0, end: targetFraction),
-                      duration: const Duration(milliseconds: 90),
-                      curve: Curves.linear,
-                      builder: (context, ackedVal, _) {
-                        return FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: ackedVal.clamp(0.0, 1.0),
-                          child: Container(
-                            color: stage == 'completed'
-                                ? StudioColors.sageSuccess
-                                : StudioColors.terracotta,
-                          ),
-                        );
-                      },
-                    ),
-                    if (isRefreshing)
-                      AnimatedBuilder(
-                        animation: _loop,
-                        builder: (context, _) {
-                          return FractionallySizedBox(
-                            alignment: Alignment(-1.0 + _loop.value * 2.0, 0.0),
-                            widthFactor: 0.28,
-                            child: Container(
-                              color: Colors.white.withValues(alpha: 0.45),
-                            ),
-                          );
-                        },
-                      ),
-                  ],
-                ),
-              ),
+            TransferProgressBar(
+              ackedFraction: targetFraction,
+              sentFraction: sentFraction,
+              active: _isActive,
+              completed: stage == 'completed',
+              refreshing: isRefreshing,
+              height: 10,
+              trackColor: StudioColors.epaperSubstrate,
             ),
             const SizedBox(height: 8),
             Text(
               totalBytes > 0
-                  ? '$bytesAcked / $totalBytes B  •  $writes writes  •  ${kbps.toStringAsFixed(1)} KB/s  •  ${(elapsedMs / 1000).toStringAsFixed(1)}s'
+                  ? '$bytesAcked / $totalBytes B acked${pendingBytes > 0 ? '  •  $pendingBytes B pending' : ''}  •  $writes writes  •  ${kbps.toStringAsFixed(1)} KB/s  •  ${(elapsedMs / 1000).toStringAsFixed(1)}s'
                   : (elapsedMs > 0
                         ? 'Elapsed: ${(elapsedMs / 1000).toStringAsFixed(1)}s'
                         : 'Ready to transfer'),
@@ -357,8 +419,8 @@ class _TransferProgressCardState extends State<TransferProgressCard>
 
   String _stageHeadline(String stage) {
     return switch (stage) {
-      'connecting' => 'Connecting over BLE...',
-      'probing' => 'Reading tag config...',
+      'connecting' => 'Connecting...',
+      'probing' => 'Reading display config...',
       'dithering' => 'Dithering frame...',
       'uploading' => 'Streaming image data...',
       'refreshing' => 'Refreshing e-paper panel...',

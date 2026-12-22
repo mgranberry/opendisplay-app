@@ -9,6 +9,7 @@ import '../theme/studio_theme.dart';
 import 'companion_association_controller.dart';
 import 'physical_epaper_preview.dart';
 import 'studio_primitives.dart';
+import 'transfer_progress_card.dart';
 
 /// Consumer-grade "Living Frame" card for an OpenDisplay e-paper device.
 ///
@@ -765,8 +766,13 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     }
     final phaseLabel = _humanPhase(prog?.stage);
     final displayPct = (ackedFraction * 100).round();
+    final pendingBytes = (bytesSent - bytesAcked).clamp(
+      0,
+      totalBytes > 0 ? totalBytes : bytesSent,
+    );
     final detail = totalBytes > 0
-        ? '${(bytesAcked / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB'
+        ? '${(bytesAcked / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB acked'
+              '${pendingBytes > 0 ? ' · ${(pendingBytes / 1024).toStringAsFixed(1)} KB pending' : ''}'
         : phaseLabel;
 
     return Padding(
@@ -807,47 +813,13 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
               ],
             ),
             const SizedBox(height: 8),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(StudioRadii.pill),
-              child: SizedBox(
-                height: 8,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    const ColoredBox(color: StudioColors.pillSurface),
-                    TweenAnimationBuilder<double>(
-                      tween: Tween<double>(begin: 0, end: sentFraction),
-                      duration: const Duration(milliseconds: 90),
-                      curve: Curves.linear,
-                      builder: (context, sentVal, _) {
-                        return FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: sentVal.clamp(0.0, 1.0),
-                          child: ColoredBox(
-                            color: StudioColors.terracotta.withValues(
-                              alpha: 0.30,
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                    TweenAnimationBuilder<double>(
-                      tween: Tween<double>(begin: 0, end: ackedFraction),
-                      duration: const Duration(milliseconds: 90),
-                      curve: Curves.linear,
-                      builder: (context, ackedVal, _) {
-                        return FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: ackedVal.clamp(0.0, 1.0),
-                          child: const ColoredBox(
-                            color: StudioColors.terracotta,
-                          ),
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ),
+            TransferProgressBar(
+              ackedFraction: ackedFraction,
+              sentFraction: sentFraction,
+              active: widget.isUploadingThis,
+              refreshing: prog?.stage == 'refreshing',
+              height: 8,
+              trackColor: StudioColors.pillSurface,
             ),
             const SizedBox(height: 10),
             Align(

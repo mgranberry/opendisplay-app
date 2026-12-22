@@ -257,7 +257,7 @@ void main() {
     }
 
     await pumpStage('connecting', 0.05);
-    expect(find.text('Connecting over BLE...'), findsOneWidget);
+    expect(find.text('Connecting...'), findsOneWidget);
 
     await pumpStage('uploading', 0.55);
     expect(find.text('Streaming image data...'), findsOneWidget);
