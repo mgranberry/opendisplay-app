@@ -4,9 +4,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
-import '../android/companion_device_bridge.dart';
 import '../rust/ble.dart' as frb_ble;
 import '../theme/studio_theme.dart';
+import 'companion_association_controller.dart';
 import 'physical_epaper_preview.dart';
 import 'studio_primitives.dart';
 
@@ -108,61 +108,26 @@ class DisplayStudioCard extends StatefulWidget {
 
 class _DisplayStudioCardState extends State<DisplayStudioCard> {
   bool _controlsExpanded = false;
-  bool _cdmSupported = false;
-  bool _cdmAssociated = false;
-  bool _cdmPresent = false;
-  bool _cdmBusy = false;
-
-  String get _normalizedBleMac => widget.tag.deviceKey
-      .replaceFirst(RegExp(r'^ble:', caseSensitive: false), '')
-      .toUpperCase();
+  late final CompanionAssociationController _companion;
 
   @override
   void initState() {
     super.initState();
-    CompanionDeviceBridge.revision.addListener(_onCompanionRevision);
-    _refreshCompanionState();
+    _companion = CompanionAssociationController(
+      deviceKey: widget.tag.deviceKey,
+      isLan: widget.isLan,
+    )..addListener(_onCompanionChanged);
   }
 
   @override
   void dispose() {
-    CompanionDeviceBridge.revision.removeListener(_onCompanionRevision);
+    _companion.removeListener(_onCompanionChanged);
+    _companion.dispose();
     super.dispose();
   }
 
-  void _onCompanionRevision() {
-    unawaited(_refreshCompanionState());
-  }
-
-  Future<void> _refreshCompanionState() async {
-    if (widget.isLan) return;
-    final supported = await CompanionDeviceBridge.isSupported();
-    if (!mounted || !supported) return;
-    final assoc = await CompanionDeviceBridge.getAssociations();
-    final present = await CompanionDeviceBridge.getPresentDevices();
-    if (!mounted) return;
-    final mac = _normalizedBleMac;
-    setState(() {
-      _cdmSupported = true;
-      _cdmAssociated = assoc.contains(mac);
-      _cdmPresent = present.contains(mac);
-    });
-  }
-
-  Future<void> _toggleCompanionAssociation() async {
-    if (_cdmBusy || !_cdmSupported || widget.isLan) return;
-    setState(() => _cdmBusy = true);
-    try {
-      final mac = _normalizedBleMac;
-      if (_cdmAssociated) {
-        await CompanionDeviceBridge.disassociate(mac);
-      } else {
-        await CompanionDeviceBridge.associate(address: mac);
-      }
-      await _refreshCompanionState();
-    } finally {
-      if (mounted) setState(() => _cdmBusy = false);
-    }
+  void _onCompanionChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -170,7 +135,10 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tag.deviceKey != widget.tag.deviceKey ||
         oldWidget.isLan != widget.isLan) {
-      _refreshCompanionState();
+      _companion.updateTarget(
+        deviceKey: widget.tag.deviceKey,
+        isLan: widget.isLan,
+      );
     }
     if (widget.isUploadingThis && _controlsExpanded) {
       _controlsExpanded = false;
@@ -520,9 +488,11 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                  ] else if (_cdmSupported) ...[
+                  ] else if (_companion.state.supported) ...[
                     InkWell(
-                      onTap: _cdmBusy ? null : _toggleCompanionAssociation,
+                      onTap: _companion.state.busy
+                          ? null
+                          : () => unawaited(_companion.toggle()),
                       borderRadius: BorderRadius.circular(StudioRadii.pill),
                       child: Container(
                         padding: const EdgeInsets.symmetric(
@@ -530,12 +500,12 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
-                          color: _cdmAssociated
+                          color: _companion.state.associated
                               ? StudioColors.sageSuccess.withValues(alpha: 0.14)
                               : StudioColors.pillSurface,
                           borderRadius: BorderRadius.circular(StudioRadii.pill),
                           border: Border.all(
-                            color: _cdmAssociated
+                            color: _companion.state.associated
                                 ? StudioColors.sageSuccess.withValues(
                                     alpha: 0.45,
                                   )
@@ -543,15 +513,17 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                           ),
                         ),
                         child: Text(
-                          _cdmBusy
+                          _companion.state.busy
                               ? '...'
-                              : _cdmAssociated
-                              ? (_cdmPresent ? 'CDM · Ready' : 'CDM Paired')
+                              : _companion.state.associated
+                              ? (_companion.state.present
+                                    ? 'CDM · Ready'
+                                    : 'CDM Paired')
                               : 'Pair BG',
                           style: TextStyle(
                             fontSize: 10,
                             fontWeight: FontWeight.w700,
-                            color: _cdmAssociated
+                            color: _companion.state.associated
                                 ? StudioColors.sageSuccess
                                 : StudioColors.mutedInk,
                           ),

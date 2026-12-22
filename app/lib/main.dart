@@ -27,6 +27,7 @@ import 'src/screens/presets_screen.dart';
 import 'src/screens/settings_screen.dart';
 import 'src/screens/studio_screen.dart';
 import 'src/screens/tags_screen.dart';
+import 'src/shell/preview_image_cache.dart';
 import 'src/shell/studio_shell.dart';
 import 'src/theme/studio_theme.dart';
 
@@ -149,10 +150,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   int _colorModeWire = 0xFF;
   int? _selectedDriveMode;
   String? _lastSelectedTagKey;
-  ui.Image? _decodedPreview;
-  BigInt? _decodedGeneration;
-  ui.Image? _decodedBlePreview;
-  BigInt? _decodedBleGeneration;
+  late final PreviewImageSlot _controllerPreviewSlot;
+  late final PreviewImageSlot _blePreviewSlot;
   final Set<BigInt> _dismissedReportJobIds = {};
   final Map<String, LastSentPreview> _lastSentPreviews = {};
   bool _isForeground = true;
@@ -160,6 +159,16 @@ class _StudioShellPageState extends State<StudioShellPage>
   @override
   void initState() {
     super.initState();
+    _controllerPreviewSlot = PreviewImageSlot(
+      onUpdated: () {
+        if (mounted) setState(() {});
+      },
+    );
+    _blePreviewSlot = PreviewImageSlot(
+      onUpdated: () {
+        if (mounted) setState(() {});
+      },
+    );
     _platformConfig =
         widget.platformConfig ?? StudioPlatformConfig.forCurrentPlatform();
     _capabilities = widget.capabilities ?? _platformConfig.capabilities;
@@ -391,30 +400,15 @@ class _StudioShellPageState extends State<StudioShellPage>
     if (!mounted) return;
     final p = _intake.preview;
     if (p != null) {
-      if (_decodedBleGeneration != p.generation) {
-        final gen = p.generation;
-        ui.decodeImageFromPixels(
-          p.previewRgba,
-          p.width,
-          p.height,
-          ui.PixelFormat.rgba8888,
-          (img) {
-            if (!mounted || gen != _intake.previewGeneration) {
-              img.dispose();
-              return;
-            }
-            _decodedBlePreview?.dispose();
-            setState(() {
-              _decodedBlePreview = img;
-              _decodedBleGeneration = gen;
-            });
-          },
-        );
-      }
-    } else if (_decodedBlePreview != null) {
-      _decodedBlePreview?.dispose();
-      _decodedBlePreview = null;
-      _decodedBleGeneration = null;
+      _blePreviewSlot.update(
+        pixels: p.previewRgba,
+        width: p.width,
+        height: p.height,
+        generation: p.generation,
+        currentSourceGeneration: () => _intake.previewGeneration,
+      );
+    } else {
+      _blePreviewSlot.clear();
     }
     setState(() {});
   }
@@ -424,36 +418,17 @@ class _StudioShellPageState extends State<StudioShellPage>
     final preview = _controller.latestPreview;
     final rgba = _controller.previewRgba;
     if (preview != null && rgba != null) {
-      if (_decodedGeneration != preview.generation) {
-        _decodeRgbaPreview(preview, rgba);
-      }
-    } else if (_decodedPreview != null) {
-      _decodedPreview?.dispose();
-      _decodedPreview = null;
-      _decodedGeneration = null;
+      _controllerPreviewSlot.update(
+        pixels: rgba,
+        width: preview.width,
+        height: preview.height,
+        generation: preview.generation,
+        currentSourceGeneration: () => _controller.previewGeneration,
+      );
+    } else {
+      _controllerPreviewSlot.clear();
     }
     setState(() {});
-  }
-
-  void _decodeRgbaPreview(frb.PreviewResponse preview, Uint8List rgba) {
-    final gen = preview.generation;
-    ui.decodeImageFromPixels(
-      rgba,
-      preview.width,
-      preview.height,
-      ui.PixelFormat.rgba8888,
-      (image) {
-        if (!mounted || gen != _controller.previewGeneration) {
-          image.dispose();
-          return;
-        }
-        _decodedPreview?.dispose();
-        setState(() {
-          _decodedPreview = image;
-          _decodedGeneration = gen;
-        });
-      },
-    );
   }
 
   Future<void> _openMirrorPreviewInStudio(Uint8List png, String id) async {
@@ -504,48 +479,31 @@ class _StudioShellPageState extends State<StudioShellPage>
     setState(() => _dismissedReportJobIds.add(report.jobId));
   }
 
-  Future<bool> _sendToSelectedTag({
-    String trigger = 'foreground',
-    String refreshModeOverride = 'full',
-    String? fitModeOverride,
-    double? contrastOverride,
+  Future<bool> _sendPreparedRequest(
+    PreparedStudioSendRequest request, {
+    ui.Image? capturedImage,
+    frb.PreviewResponse? capturedPreview,
+    ({int width, int height, int colorSchemeWire})? target,
   }) async {
-    final photo = _intake.selectedBytes;
-    final tag = _ble.selectedTag;
-    if (photo == null || tag == null) return false;
-
-    final deviceKey = tag.deviceKey;
-    final capturedImage = _decodedBlePreview?.clone();
-    final capturedPreview = _intake.preview;
-    final capturedAlgorithm = _intake.algorithm;
-    final target = _resolvedBleTarget();
-    final cfg = _ble.selectedTagConfig;
-    final driveModeOverride = refreshModeOverride == 'full'
-        ? (fitModeOverride != null ? 0 : _selectedDriveMode)
-        : (cfg?.driveModes
-                  .where((m) => m.supported && m.name == refreshModeOverride)
-                  .firstOrNull
-                  ?.modeIndex ??
-              _selectedDriveMode);
-
     try {
       final report = await _ble.sendTestPattern(
-        refreshMode: refreshModeOverride,
-        algorithm: capturedAlgorithm,
-        colorSchemeWire: _colorModeWire,
-        driveMode: driveModeOverride,
-        encodedImage: photo,
-        rotationDeg: _intake.rotationDeg,
-        fitMode: fitModeOverride ?? _intake.fitMode,
-        contrast: contrastOverride ?? _intake.contrast,
-        autoContrast: _intake.autoContrast,
-        trigger: trigger,
+        deviceKeyOverride: request.deviceKey,
+        refreshMode: request.refreshMode,
+        algorithm: request.algorithm,
+        colorSchemeWire: request.colorSchemeWire,
+        driveMode: request.driveMode,
+        encodedImage: request.encodedImage,
+        rotationDeg: request.rotationDeg,
+        fitMode: request.fitMode,
+        contrast: request.contrast,
+        autoContrast: request.autoContrast,
+        trigger: request.trigger,
       );
       final completed = report != null && report.outcome == 'completed';
       if (mounted && completed && capturedImage != null) {
-        final prev = _lastSentPreviews.remove(deviceKey);
+        final prev = _lastSentPreviews.remove(request.deviceKey);
         prev?.image.dispose();
-        _lastSentPreviews[deviceKey] = LastSentPreview(
+        _lastSentPreviews[request.deviceKey] = LastSentPreview(
           image: capturedImage,
           width:
               capturedPreview?.width ??
@@ -557,7 +515,7 @@ class _StudioShellPageState extends State<StudioShellPage>
                   : target?.height ?? 480),
           colorSchemeWire:
               capturedPreview?.colorSchemeWire ?? report.colorSchemeWire,
-          algorithm: capturedAlgorithm,
+          algorithm: request.algorithm,
           paletteId: capturedPreview?.paletteId,
         );
         setState(() {});
@@ -569,6 +527,49 @@ class _StudioShellPageState extends State<StudioShellPage>
       capturedImage?.dispose();
       return false;
     }
+  }
+
+  Future<bool> _sendToSelectedTag({
+    String trigger = 'foreground',
+    String refreshModeOverride = 'full',
+    String? fitModeOverride,
+    double? contrastOverride,
+  }) async {
+    final photo = _intake.selectedBytes;
+    final tag = _ble.selectedTag;
+    if (photo == null || tag == null) return false;
+
+    final capturedImage = _blePreviewSlot.image?.clone();
+    final capturedPreview = _intake.preview;
+    final target = _resolvedBleTarget();
+    final cfg = _ble.selectedTagConfig;
+    final driveModeOverride = refreshModeOverride == 'full'
+        ? (fitModeOverride != null ? 0 : _selectedDriveMode)
+        : (cfg?.driveModes
+                  .where((m) => m.supported && m.name == refreshModeOverride)
+                  .firstOrNull
+                  ?.modeIndex ??
+              _selectedDriveMode);
+
+    final request = PreparedStudioSendRequest(
+      deviceKey: tag.deviceKey,
+      encodedImage: photo,
+      refreshMode: refreshModeOverride,
+      algorithm: _intake.algorithm,
+      colorSchemeWire: _colorModeWire,
+      driveMode: driveModeOverride,
+      rotationDeg: _intake.rotationDeg,
+      fitMode: fitModeOverride ?? _intake.fitMode,
+      contrast: contrastOverride ?? _intake.contrast,
+      autoContrast: _intake.autoContrast,
+      trigger: trigger,
+    );
+    return _sendPreparedRequest(
+      request,
+      capturedImage: capturedImage,
+      capturedPreview: capturedPreview,
+      target: target,
+    );
   }
 
   @override
@@ -594,10 +595,8 @@ class _StudioShellPageState extends State<StudioShellPage>
       _mocks.dispose();
     }
 
-    _decodedPreview?.dispose();
-    _decodedPreview = null;
-    _decodedBlePreview?.dispose();
-    _decodedBlePreview = null;
+    _controllerPreviewSlot.dispose();
+    _blePreviewSlot.dispose();
     for (final entry in _lastSentPreviews.values) {
       entry.image.dispose();
     }
@@ -646,7 +645,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       allowGalleryInput: _capabilities.galleryInput,
       colorModeWire: _colorModeWire,
       selectedDriveMode: _selectedDriveMode,
-      decodedBlePreview: _decodedBlePreview,
+      decodedBlePreview: _blePreviewSlot.image,
       dismissedReportJobIds: _dismissedReportJobIds,
       lastSentPreviews: _lastSentPreviews,
       onDriveModeChanged: _onDriveModeChanged,
@@ -719,7 +718,7 @@ class _StudioShellPageState extends State<StudioShellPage>
             wide: width >= 820,
             controller: _controller,
             ble: _ble,
-            decodedPreview: _decodedPreview,
+            decodedPreview: _controllerPreviewSlot.image,
             showWidgetMirrorToggle: _capabilities.widgetMirror,
             widgetMirrorEnabled: _mocks.widgetMirrorEnabled,
             onWidgetMirrorEnabledChanged: _androidMirror != null
