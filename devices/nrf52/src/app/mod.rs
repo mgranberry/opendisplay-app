@@ -231,8 +231,10 @@ async fn run_timed_boot_screen<S: DisplaySink>(
         return;
     }
     let temp_c = od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c);
+    TELEMETRY.set_epd_refresh_active(true);
     let report =
         od_device::boot_screen::render_timed_boot_screen(sink, display, info, temp_c, now_us).await;
+    TELEMETRY.set_epd_refresh_active(false);
     crate::usb_println!("{report}");
 }
 

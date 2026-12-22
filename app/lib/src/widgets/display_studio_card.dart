@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import '../battery/battery_soc.dart';
 import '../ble/device_registry_models.dart' show LanEndpoint, LanLinkClass;
 import '../rust/ble.dart' as frb_ble;
 import '../theme/studio_theme.dart';
@@ -28,6 +29,9 @@ class DisplayStudioCard extends StatefulWidget {
     this.isHeard = true,
     this.isLan = false,
     this.lanEndpoint,
+    this.capacityEstimatorWire,
+    this.powerModeWire,
+    this.usbPowered = false,
     required this.isProbing,
     required this.isUploadingThis,
     required this.anyUploading,
@@ -70,6 +74,9 @@ class DisplayStudioCard extends StatefulWidget {
   final bool isHeard;
   final bool isLan;
   final LanEndpoint? lanEndpoint;
+  final int? capacityEstimatorWire;
+  final int? powerModeWire;
+  final bool usbPowered;
   final bool isProbing;
   final bool isUploadingThis;
   final bool anyUploading;
@@ -351,6 +358,104 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     return parts.isEmpty ? null : parts.join(' · ');
   }
 
+  Widget? _buildBatteryPill(frb_ble.DiscoveredDisplay tag) {
+    final isUsb = widget.usbPowered || widget.powerModeWire == PowerModeWire.usb;
+    final mv = tag.batteryMv;
+    if (isUsb) {
+      final tooltip = (mv != null && mv > 0)
+          ? 'USB powered (${mv}mV)'
+          : 'USB powered';
+      return Tooltip(
+        message: tooltip,
+        child: Semantics(
+          label: tooltip,
+          child: Container(
+            key: const ValueKey('display_battery_pill'),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: StudioColors.pillSurface,
+              borderRadius: BorderRadius.circular(StudioRadii.pill),
+              border: Border.all(color: StudioColors.hairline),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.usb, size: 12, color: StudioColors.charcoal),
+                SizedBox(width: 3),
+                Text(
+                  'USB',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: StudioColors.charcoal,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (mv == null || mv <= 0) return null;
+    final pct = estimateBatteryPercent(
+      batteryMv: mv,
+      capacityEstimatorWire: widget.capacityEstimatorWire,
+      powerModeWire: widget.powerModeWire,
+    );
+    final isLow = pct != null && pct <= 15;
+    final IconData icon = switch (pct) {
+      null => Icons.battery_std,
+      <= 10 => Icons.battery_alert,
+      <= 20 => Icons.battery_1_bar,
+      <= 35 => Icons.battery_2_bar,
+      <= 50 => Icons.battery_3_bar,
+      <= 65 => Icons.battery_4_bar,
+      <= 80 => Icons.battery_5_bar,
+      <= 92 => Icons.battery_6_bar,
+      _ => Icons.battery_full,
+    };
+    final fg = isLow ? StudioColors.terracotta : StudioColors.charcoal;
+    final label = pct != null ? '$pct%' : '${mv}mV';
+    final tooltip = pct != null ? '$pct% (${mv}mV)' : '${mv}mV';
+    return Tooltip(
+      message: tooltip,
+      child: Semantics(
+        label: tooltip,
+        child: Container(
+          key: const ValueKey('display_battery_pill'),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(
+            color: isLow
+                ? StudioColors.terracotta.withValues(alpha: 0.12)
+                : StudioColors.pillSurface,
+            borderRadius: BorderRadius.circular(StudioRadii.pill),
+            border: Border.all(
+              color: isLow
+                  ? StudioColors.terracotta.withValues(alpha: 0.45)
+                  : StudioColors.hairline,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 12, color: fg),
+              const SizedBox(width: 2),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  color: fg,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHeader(
     frb_ble.DiscoveredDisplay tag,
     frb_ble.ProbedDisplayConfig? cfg,
@@ -359,6 +464,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     final name = _resolvedTitle(tag, cfg);
     final diag = _diagonalLabel(cfg);
     final hwDetails = _hardwareDetails(cfg);
+    final batteryPill = _buildBatteryPill(tag);
 
     Widget subtitleWidget;
     if (widget.isUploadingThis) {
@@ -516,6 +622,10 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                         );
                       },
                     ),
+                    const SizedBox(width: 6),
+                  ],
+                  if (batteryPill != null) ...[
+                    batteryPill,
                     const SizedBox(width: 6),
                   ],
                   if (_companion.state.supported) ...[

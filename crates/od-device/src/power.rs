@@ -5,6 +5,9 @@ use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU8, Ordering};
 use core::task::{Poll, Waker};
 
+use od_proto::battery::{capacity_estimator_or_default, min_safe_write_mv, power_mode_or_default};
+use od_proto::generated::wire_constants::{CapacityEstimator, PowerMode};
+
 use crate::config::{
     DevicePowerConfig, PowerLatchMode, PowerRailConfig, ResolvedDigitalInput, SleepHoldPin,
     MAX_DIGITAL_INPUTS, MAX_SLEEP_HOLD_PINS,
@@ -13,8 +16,13 @@ use crate::control::{
     build_msd_payload_from, MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN, MSD_PAYLOAD_LEN,
 };
 
-/// Minimum battery voltage (mV) allowed for risky flash writes or panel refreshes.
-pub const LOW_BATTERY_GUARD_MV: u16 = 3300;
+/// Minimum battery voltage (mV) allowed for risky flash writes or panel refreshes on default 1S Li-Ion.
+pub const LOW_BATTERY_GUARD_MV: u16 =
+    min_safe_write_mv(CapacityEstimator::LiIon, PowerMode::Battery);
+
+/// Default post-load settling holdoff (ms) after an EPD refresh or heavy radio TX
+/// before accepting a fresh idle-OCV battery measurement into MSD telemetry.
+pub const DEFAULT_BATTERY_SETTLE_HOLDOFF_MS: u64 = 5_000;
 
 /// Default debounce duration (ms) for [`PowerLatchButton`].
 pub const PWR_LATCH_DEBOUNCE_MS: u32 = 50;
@@ -256,6 +264,8 @@ pub struct BoardTelemetry {
     button_data: AtomicU8,
     loop_counter: AtomicU8,
     voltage_scaling_factor: AtomicU16,
+    power_mode: AtomicU8,
+    capacity_estimator: AtomicU8,
     device_flags: AtomicU8,
     input_invert: AtomicU8,
     sleep_timeout_ms: AtomicU16,
@@ -265,6 +275,8 @@ pub struct BoardTelemetry {
     ble_connected: AtomicBool,
     ble_transfer_active: AtomicBool,
     ip_transfer_active: AtomicBool,
+    epd_refresh_active: AtomicBool,
+    heavy_load_seq: AtomicU16,
     reboot_flag: AtomicBool,
 }
 
@@ -284,6 +296,8 @@ impl BoardTelemetry {
             button_data: AtomicU8::new(0),
             loop_counter: AtomicU8::new(0),
             voltage_scaling_factor: AtomicU16::new(1000),
+            power_mode: AtomicU8::new(PowerMode::Battery as u8),
+            capacity_estimator: AtomicU8::new(CapacityEstimator::LiIon as u8),
             device_flags: AtomicU8::new(0),
             input_invert: AtomicU8::new(0),
             sleep_timeout_ms: AtomicU16::new(0),
@@ -293,6 +307,8 @@ impl BoardTelemetry {
             ble_connected: AtomicBool::new(false),
             ble_transfer_active: AtomicBool::new(false),
             ip_transfer_active: AtomicBool::new(false),
+            epd_refresh_active: AtomicBool::new(false),
+            heavy_load_seq: AtomicU16::new(0),
             reboot_flag: AtomicBool::new(true),
         }
     }
@@ -300,6 +316,9 @@ impl BoardTelemetry {
     pub fn apply_config(&self, cfg: &DevicePowerConfig) {
         self.voltage_scaling_factor
             .store(cfg.voltage_scaling_factor, Ordering::Relaxed);
+        self.power_mode.store(cfg.power_mode, Ordering::Relaxed);
+        self.capacity_estimator
+            .store(cfg.capacity_estimator, Ordering::Relaxed);
         self.device_flags.store(cfg.device_flags, Ordering::Relaxed);
         self.input_invert.store(cfg.input_invert, Ordering::Relaxed);
         self.sleep_timeout_ms
@@ -308,6 +327,14 @@ impl BoardTelemetry {
             .store(cfg.deep_sleep_time_seconds, Ordering::Relaxed);
         self.min_wake_time_seconds
             .store(cfg.min_wake_time_seconds, Ordering::Relaxed);
+    }
+
+    pub fn power_mode(&self) -> PowerMode {
+        power_mode_or_default(self.power_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn capacity_estimator(&self) -> CapacityEstimator {
+        capacity_estimator_or_default(self.capacity_estimator.load(Ordering::Relaxed))
     }
 
     pub fn sleep_timeout_ms(&self) -> u16 {
@@ -337,7 +364,7 @@ impl BoardTelemetry {
     pub fn set_ble_connected(&self, connected: bool) {
         self.ble_connected.store(connected, Ordering::Relaxed);
         if !connected {
-            self.ble_transfer_active.store(false, Ordering::Relaxed);
+            self.set_ble_transfer_active(false);
         }
     }
 
@@ -346,7 +373,11 @@ impl BoardTelemetry {
     }
 
     pub fn set_ble_transfer_active(&self, active: bool) {
+        let was_active = self.ble_transfer_active.load(Ordering::Relaxed);
         self.ble_transfer_active.store(active, Ordering::Relaxed);
+        if was_active && !active {
+            self.note_heavy_load_ended();
+        }
     }
 
     pub fn is_ble_transfer_active(&self) -> bool {
@@ -354,7 +385,11 @@ impl BoardTelemetry {
     }
 
     pub fn set_ip_transfer_active(&self, active: bool) {
+        let was_active = self.ip_transfer_active.load(Ordering::Relaxed);
         self.ip_transfer_active.store(active, Ordering::Relaxed);
+        if was_active && !active {
+            self.note_heavy_load_ended();
+        }
     }
 
     pub fn is_ip_transfer_active(&self) -> bool {
@@ -363,6 +398,38 @@ impl BoardTelemetry {
 
     pub fn is_any_transfer_active(&self) -> bool {
         self.is_ble_transfer_active() || self.is_ip_transfer_active()
+    }
+
+    /// Track active EPD refresh load so [`BatterySamplerPolicy`] holds off ADC sampling
+    /// during and immediately after a panel refresh.
+    pub fn set_epd_refresh_active(&self, active: bool) {
+        let was_active = self.epd_refresh_active.load(Ordering::Relaxed);
+        self.epd_refresh_active.store(active, Ordering::Relaxed);
+        if was_active && !active {
+            self.note_heavy_load_ended();
+        }
+    }
+
+    pub fn is_epd_refresh_active(&self) -> bool {
+        self.epd_refresh_active.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` while any heavy battery load (BLE/IP transfer or EPD refresh) is active.
+    pub fn is_heavy_load_active(&self) -> bool {
+        self.is_any_transfer_active() || self.is_epd_refresh_active()
+    }
+
+    /// Record completion of a heavy load burst (EPD refresh, radio TX) so
+    /// [`BatterySamplerPolicy`] arms its post-load settling holdoff even if the load
+    /// began and finished between two battery monitor ticks.
+    pub fn note_heavy_load_ended(&self) {
+        let next = self.heavy_load_seq.load(Ordering::Relaxed).wrapping_add(1);
+        self.heavy_load_seq.store(next, Ordering::Relaxed);
+    }
+
+    /// Monotonic counter incremented whenever a heavy load burst ends.
+    pub fn heavy_load_seq(&self) -> u16 {
+        self.heavy_load_seq.load(Ordering::Relaxed)
     }
 
     pub fn reboot_flag(&self) -> bool {
@@ -405,12 +472,24 @@ impl BoardTelemetry {
         build_msd_payload_from(self.msd_telemetry(extra_dynamic_data))
     }
 
-    pub fn update_power_from_adc_mv(&self, adc_mv: u16, usb_powered: bool) -> u16 {
+    /// Scale an external ADC pin reading (mV) using the active `voltage_scaling_factor`.
+    pub fn scale_adc_mv(&self, adc_mv: u16) -> u16 {
         let cfg = DevicePowerConfig {
             voltage_scaling_factor: self.voltage_scaling_factor.load(Ordering::Relaxed),
             ..Default::default()
         };
-        let scaled = cfg.scale_battery_mv(adc_mv);
+        cfg.scale_battery_mv(adc_mv)
+    }
+
+    /// Scale a Nordic 10-bit calibrated ADC pin reading (mV) using `voltage_scaling_factor`.
+    pub fn scale_nordic_adc_mv(&self, pin_mv: u16) -> u16 {
+        let raw10 = u32::from(pin_mv) * 1024 / 3600;
+        let factor = u32::from(self.voltage_scaling_factor.load(Ordering::Relaxed));
+        u16::try_from(raw10 * factor / 100).unwrap_or(u16::MAX)
+    }
+
+    pub fn update_power_from_adc_mv(&self, adc_mv: u16, usb_powered: bool) -> u16 {
+        let scaled = self.scale_adc_mv(adc_mv);
         self.update_battery_mv(scaled, usb_powered);
         scaled
     }
@@ -418,9 +497,7 @@ impl BoardTelemetry {
     /// Nordic presets calibrate against 10-bit counts at 3.6 V full scale.
     /// Firmware_Unified opendisplay_battery.c uses raw10 * factor / 100000 volts.
     pub fn update_power_from_nordic_adc_mv(&self, pin_mv: u16, usb_powered: bool) -> u16 {
-        let raw10 = u32::from(pin_mv) * 1024 / 3600;
-        let factor = u32::from(self.voltage_scaling_factor.load(Ordering::Relaxed));
-        let mv = u16::try_from(raw10 * factor / 100).unwrap_or(u16::MAX);
+        let mv = self.scale_nordic_adc_mv(pin_mv);
         self.update_battery_mv(mv, usb_powered);
         mv
     }
@@ -430,6 +507,12 @@ impl BoardTelemetry {
     pub fn update_power_direct_mv(&self, battery_mv: u16, usb_powered: bool) -> u16 {
         self.update_battery_mv(battery_mv, usb_powered);
         battery_mv
+    }
+
+    /// Update `usb_powered` while preserving the last settled `battery_mv` (e.g. during
+    /// post-load settling holdoff).
+    pub fn update_usb_powered(&self, usb_powered: bool) {
+        self.usb_powered.store(usb_powered, Ordering::Relaxed);
     }
 
     fn update_battery_mv(&self, mv: u16, usb_powered: bool) {
@@ -478,10 +561,16 @@ impl BoardTelemetry {
     }
 
     /// Returns `true` when battery voltage is safe for flash writes / EPD refreshes
-    /// (or when USB power is active / voltage is unmeasured).
+    /// under the active `PowerOption` chemistry and power mode (or when USB VBUS is active /
+    /// voltage is unmeasured).
     pub fn is_safe_for_write(&self) -> bool {
         let snap = self.snapshot();
-        is_battery_safe_for_write(snap.battery_mv, snap.usb_powered)
+        is_battery_safe_for_write_for(
+            snap.battery_mv,
+            snap.usb_powered,
+            self.capacity_estimator(),
+            self.power_mode(),
+        )
     }
 }
 
@@ -624,10 +713,185 @@ pub const fn telemetry_sample_interval_ms(usb_powered: bool) -> u32 {
     }
 }
 
-/// Returns `true` if flash writes / EPD refreshes are safe under current power conditions.
-/// Always allows when USB-powered or when battery voltage has not been measured yet (`0`).
+/// Returns `true` if flash writes / EPD refreshes are safe under current power conditions
+/// for the given chemistry and `PowerOption.power_mode`.
+///
+/// Always allows when USB VBUS is active, `mode == PowerMode::Usb`, or battery voltage
+/// has not been measured yet (`0`).
+pub const fn is_battery_safe_for_write_for(
+    battery_mv: u16,
+    usb_powered: bool,
+    estimator: CapacityEstimator,
+    mode: PowerMode,
+) -> bool {
+    if usb_powered || battery_mv == 0 {
+        return true;
+    }
+    battery_mv >= min_safe_write_mv(estimator, mode)
+}
+
+/// Returns `true` if flash writes / EPD refreshes are safe under default 1S Li-Ion battery
+/// thresholds (or when USB VBUS is active / battery voltage is unmeasured).
 pub const fn is_battery_safe_for_write(battery_mv: u16, usb_powered: bool) -> bool {
-    usb_powered || battery_mv == 0 || battery_mv >= LOW_BATTERY_GUARD_MV
+    is_battery_safe_for_write_for(
+        battery_mv,
+        usb_powered,
+        CapacityEstimator::LiIon,
+        PowerMode::Battery,
+    )
+}
+
+/// Median of 3 `u16` values without sorting allocations.
+const fn median3_u16(a: u16, b: u16, c: u16) -> u16 {
+    if a <= b {
+        if b <= c {
+            b
+        } else if a <= c {
+            c
+        } else {
+            a
+        }
+    } else if a <= c {
+        a
+    } else if b <= c {
+        c
+    } else {
+        b
+    }
+}
+
+/// Shared idle-OCV battery sampling policy (`no_std`, integer-only).
+///
+/// Enforces a post-load settling holdoff after EPD refreshes or heavy radio transfers
+/// before accepting fresh ADC samples into MSD telemetry (reusing the last settled
+/// idle-OCV voltage while busy or recovering), and smooths accepted samples with a
+/// 3-sample median filter followed by a 1/4 integer EMA so single-sample ADC spikes
+/// do not jitter MSD `battery_mv` or falsely trip low-battery write guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatterySamplerPolicy {
+    settle_holdoff_ms: u64,
+    load_busy: bool,
+    last_load_seq: u16,
+    holdoff_until_ms: Option<u64>,
+    window: [u16; 3],
+    window_len: u8,
+    window_idx: u8,
+    settled_mv: Option<u16>,
+}
+
+impl Default for BatterySamplerPolicy {
+    fn default() -> Self {
+        Self::new(DEFAULT_BATTERY_SETTLE_HOLDOFF_MS)
+    }
+}
+
+impl BatterySamplerPolicy {
+    /// Create a new sampler policy with the given post-load settling holdoff in milliseconds.
+    pub const fn new(settle_holdoff_ms: u64) -> Self {
+        Self {
+            settle_holdoff_ms,
+            load_busy: false,
+            last_load_seq: 0,
+            holdoff_until_ms: None,
+            window: [0; 3],
+            window_len: 0,
+            window_idx: 0,
+            settled_mv: None,
+        }
+    }
+
+    /// Seed the policy with a boot-time idle open-circuit voltage sample (before any load).
+    pub fn seed_idle_sample(&mut self, mv: u16, initial_load_seq: u16) -> u16 {
+        self.last_load_seq = initial_load_seq;
+        self.window = [mv; 3];
+        self.window_len = 1;
+        self.window_idx = 1;
+        self.settled_mv = Some(mv);
+        mv
+    }
+
+    /// Return the last settled idle-OCV battery voltage, if any.
+    pub const fn last_settled_mv(&self) -> Option<u16> {
+        self.settled_mv
+    }
+
+    /// Synchronize load state (`load_active` and monotonic `load_seq`) at `now_ms`,
+    /// arming or extending the post-load settling holdoff whenever a load finishes.
+    pub fn sync_load_state(&mut self, load_active: bool, load_seq: u16, now_ms: u64) {
+        let seq_advanced = load_seq != self.last_load_seq;
+        self.last_load_seq = load_seq;
+        let ended_now = (self.load_busy && !load_active) || (!load_active && seq_advanced);
+        self.load_busy = load_active;
+        if ended_now {
+            let until = now_ms.saturating_add(self.settle_holdoff_ms);
+            self.holdoff_until_ms = match self.holdoff_until_ms {
+                Some(prev) if prev > until => Some(prev),
+                _ => Some(until),
+            };
+        } else if !load_active {
+            if let Some(until) = self.holdoff_until_ms {
+                if now_ms >= until {
+                    self.holdoff_until_ms = None;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if a heavy load is active or the post-load settling holdoff has not expired.
+    pub const fn is_holding_off(&self, now_ms: u64) -> bool {
+        if self.load_busy {
+            return true;
+        }
+        match self.holdoff_until_ms {
+            Some(until) => now_ms < until,
+            None => false,
+        }
+    }
+
+    /// Check whether a fresh idle-OCV ADC sample may be taken at `now_ms`.
+    pub fn can_sample_now(&mut self, now_ms: u64, load_active: bool, load_seq: u16) -> bool {
+        self.sync_load_state(load_active, load_seq, now_ms);
+        !self.is_holding_off(now_ms)
+    }
+
+    /// Observe a calibrated battery voltage sample (`raw_mv`) at `now_ms`.
+    ///
+    /// While a heavy load is active or within `settle_holdoff_ms` after load end,
+    /// `raw_mv` is discarded and the previous settled idle-OCV voltage is returned
+    /// unchanged. Otherwise, `raw_mv` is passed through a 3-sample median filter and
+    /// a 1/4 integer EMA (`(prev * 3 + median + 2) / 4`).
+    pub fn observe(
+        &mut self,
+        raw_mv: u16,
+        now_ms: u64,
+        load_active: bool,
+        load_seq: u16,
+    ) -> Option<u16> {
+        self.sync_load_state(load_active, load_seq, now_ms);
+        if self.is_holding_off(now_ms) {
+            return self.settled_mv;
+        }
+
+        let idx = self.window_idx as usize;
+        self.window[idx] = raw_mv;
+        self.window_idx = ((idx + 1) % 3) as u8;
+        if self.window_len < 3 {
+            self.window_len += 1;
+        }
+
+        let med = match self.window_len {
+            1 => self.window[0],
+            2 => (u32::from(self.window[0]) + u32::from(self.window[1])).div_ceil(2) as u16,
+            _ => median3_u16(self.window[0], self.window[1], self.window[2]),
+        };
+
+        let smoothed = match self.settled_mv {
+            None => med,
+            Some(prev) => ((u32::from(prev) * 3 + u32::from(med) + 2) / 4) as u16,
+        };
+        self.settled_mv = Some(smoothed);
+        Some(smoothed)
+    }
 }
 
 /// Hardware-agnostic idle deep-sleep policy tracker honoring `PowerOption`
@@ -1081,12 +1345,104 @@ mod tests {
     }
 
     #[test]
-    fn battery_write_guard_checks_usb_and_threshold() {
+    fn battery_write_guard_checks_usb_and_chemistry_thresholds() {
         assert!(is_battery_safe_for_write(0, false));
         assert!(is_battery_safe_for_write(2900, true));
-        assert!(!is_battery_safe_for_write(3299, false));
-        assert!(is_battery_safe_for_write(3300, false));
+        assert!(!is_battery_safe_for_write(3200, false));
+        assert!(!is_battery_safe_for_write(3349, false));
+        assert!(is_battery_safe_for_write(3350, false));
         assert!(is_battery_safe_for_write(4150, false));
+
+        // Per-chemistry thresholds: healthy LithiumPrimary (2900 mV) and Lifepo4 (3150 mV)
+        // are allowed, low LiIon (3200 mV) is blocked, and PowerMode::Usb is always allowed.
+        assert!(is_battery_safe_for_write_for(
+            2900,
+            false,
+            CapacityEstimator::LithiumPrimary,
+            PowerMode::Battery
+        ));
+        assert!(!is_battery_safe_for_write_for(
+            2619,
+            false,
+            CapacityEstimator::LithiumPrimary,
+            PowerMode::Battery
+        ));
+        assert!(is_battery_safe_for_write_for(
+            3150,
+            false,
+            CapacityEstimator::Lifepo4,
+            PowerMode::Battery
+        ));
+        assert!(!is_battery_safe_for_write_for(
+            2749,
+            false,
+            CapacityEstimator::Lifepo4,
+            PowerMode::Battery
+        ));
+        assert!(!is_battery_safe_for_write_for(
+            3200,
+            false,
+            CapacityEstimator::LiIon,
+            PowerMode::Battery
+        ));
+        assert!(is_battery_safe_for_write_for(
+            2400,
+            false,
+            CapacityEstimator::LiIon,
+            PowerMode::Usb
+        ));
+
+        // BoardTelemetry honors PowerOption chemistry & power_mode from apply_config.
+        let tel = BoardTelemetry::new();
+        let cfg = DevicePowerConfig {
+            capacity_estimator: CapacityEstimator::LithiumPrimary as u8,
+            power_mode: PowerMode::Battery as u8,
+            ..Default::default()
+        };
+        tel.apply_config(&cfg);
+        tel.update_power_direct_mv(2900, false);
+        assert!(tel.is_safe_for_write());
+        tel.update_power_direct_mv(2600, false);
+        assert!(!tel.is_safe_for_write());
+        // Active USB VBUS overrides battery cutoff.
+        tel.update_power_direct_mv(2600, true);
+        assert!(tel.is_safe_for_write());
+    }
+
+    #[test]
+    fn battery_sampler_policy_suppresses_load_sag_and_smooths_noise() {
+        let mut policy = BatterySamplerPolicy::new(5_000);
+        assert_eq!(policy.seed_idle_sample(3800, 0), 3800);
+
+        // During an active EPD refresh / TX burst, sagged reading (3100 mV) is rejected.
+        assert!(!policy.can_sample_now(1_000, true, 0));
+        assert_eq!(policy.observe(3100, 1_000, true, 0), Some(3800));
+
+        // Immediately after load ends at t=2_000 ms, holdoff lasts until t=7_000 ms.
+        assert!(!policy.can_sample_now(2_000, false, 1));
+        assert_eq!(policy.observe(3200, 2_500, false, 1), Some(3800));
+        assert_eq!(policy.observe(3250, 6_999, false, 1), Some(3800));
+
+        // At t=7_000 ms holdoff expires; fresh idle-OCV sample is accepted.
+        assert!(policy.can_sample_now(7_000, false, 1));
+        assert_eq!(policy.observe(3796, 7_000, false, 1), Some(3800));
+
+        // Single-sample ADC spike (3000 mV) is rejected by the 3-point median filter
+        // (window [3800, 3796, 3000] -> median 3796, EMA moves 1 mV to 3799 instead of plunging).
+        assert_eq!(policy.observe(3000, 12_000, false, 1), Some(3799));
+
+        // Steady gradual discharge (3760 mV) converges smoothly via 1/4 EMA without jitter.
+        let s1 = policy.observe(3760, 17_000, false, 1).unwrap();
+        let s2 = policy.observe(3760, 22_000, false, 1).unwrap();
+        let s3 = policy.observe(3760, 27_000, false, 1).unwrap();
+        assert!((3760..3800).contains(&s1));
+        assert!(s2 <= s1 && s2 >= 3760);
+        assert!(s3 <= s2 && s3 >= 3760);
+
+        // A load that begins and ends between two ticks (load_seq 1 -> 2) still arms holdoff.
+        assert!(!policy.can_sample_now(30_000, false, 2));
+        assert_eq!(policy.observe(3150, 34_999, false, 2), Some(s3));
+        assert!(policy.can_sample_now(35_000, false, 2));
     }
 
     #[test]
@@ -1388,7 +1744,7 @@ mod tests {
             voltage_scaling_factor: 706,
             ..Default::default()
         });
-        assert_eq!(board.update_power_direct_mv(3310, false), 3310);
+        assert_eq!(board.update_power_direct_mv(3360, false), 3360);
         assert!(board.is_safe_for_write());
         assert_eq!(board.update_power_direct_mv(3150, false), 3150);
         assert!(!board.is_safe_for_write());

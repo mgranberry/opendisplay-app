@@ -137,6 +137,7 @@ pub struct DevicePowerConfig {
     pub sleep_hold_pins: [u8; MAX_SLEEP_HOLD_PINS],
     pub sleep_hold_high: u8,
     pub power_mode: u8,
+    pub capacity_estimator: u8,
     pub sleep_timeout_ms: u16,
     pub sleep_flags: u8,
     pub deep_sleep_time_seconds: u16,
@@ -166,6 +167,7 @@ impl Default for DevicePowerConfig {
             sleep_hold_pins: [0; MAX_SLEEP_HOLD_PINS],
             sleep_hold_high: 0,
             power_mode: wire::PowerMode::Battery as u8,
+            capacity_estimator: wire::CapacityEstimator::LiIon as u8,
             sleep_timeout_ms: 0,
             sleep_flags: 0,
             deep_sleep_time_seconds: 0,
@@ -212,6 +214,7 @@ impl DevicePowerConfig {
 
         if let Ok(Some(pwr)) = tlvs.get::<PowerOption<&[u8; 30]>>() {
             cfg.power_mode = pwr.power_mode();
+            cfg.capacity_estimator = pwr.capacity_estimator();
             cfg.sleep_timeout_ms = pwr.sleep_timeout_ms();
             cfg.sleep_flags = pwr.sleep_flags();
             cfg.deep_sleep_time_seconds = pwr.deep_sleep_time_seconds();
@@ -244,6 +247,16 @@ impl DevicePowerConfig {
         }
 
         cfg
+    }
+
+    /// Resolved [`wire::PowerMode`] from `PowerOption.power_mode`, defaulting `0`/unknown to `Battery`.
+    pub const fn power_mode(&self) -> wire::PowerMode {
+        od_proto::battery::power_mode_or_default(self.power_mode)
+    }
+
+    /// Resolved [`wire::CapacityEstimator`] from `PowerOption.capacity_estimator`, defaulting `0`/unknown to `LiIon`.
+    pub const fn capacity_estimator(&self) -> wire::CapacityEstimator {
+        od_proto::battery::capacity_estimator_or_default(self.capacity_estimator)
     }
 
     /// Returns `true` when `OD_DEVICE_FLAG_PWR_LATCH` is enabled in `SystemConfig`.
@@ -566,6 +579,7 @@ mod tests {
 
         let mut pwr = PowerOption::zeroed();
         pwr.set_power_mode(wire::PowerMode::Battery as u8);
+        pwr.set_capacity_estimator(wire::CapacityEstimator::LithiumPrimary as u8);
         pwr.set_sleep_timeout_ms(40_000);
         pwr.set_battery_sense_pin(0);
         pwr.set_battery_sense_enable_pin(PIN_UNUSED);
@@ -599,6 +613,11 @@ mod tests {
         assert_eq!(parsed.battery_sense_pin, 0);
         assert_eq!(parsed.charge_state_pin, 20);
         assert_eq!(parsed.voltage_scaling_factor, 2000);
+        assert_eq!(parsed.power_mode(), wire::PowerMode::Battery);
+        assert_eq!(
+            parsed.capacity_estimator(),
+            wire::CapacityEstimator::LithiumPrimary
+        );
         assert_eq!(parsed.scale_battery_mv(1925), 3850);
     }
 

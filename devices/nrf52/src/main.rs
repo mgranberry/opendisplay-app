@@ -347,6 +347,11 @@ async fn board_monitor_task(
 ) {
     let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
     let mut last_temperature = Instant::now();
+    let mut battery_policy = od_device::power::BatterySamplerPolicy::default();
+    let initial_batt_mv = app::TELEMETRY.snapshot().battery_mv;
+    if initial_batt_mv > 0 {
+        battery_policy.seed_idle_sample(initial_batt_mv, app::TELEMETRY.heavy_load_seq());
+    }
     loop {
         let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
         // Sample on the slow battery cadence, but immediately on a VBUS plug/unplug or power-off.
@@ -361,17 +366,34 @@ async fn board_monitor_task(
         if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, usb_vbus) {
             app::TELEMETRY.update_charging(charging);
         }
-        let measured_mv = od_nrf::adc::read_pin_mv_with_optional_enable(
-            &mut saadc,
-            batt_en.as_mut(),
-            batt_inverted,
-        )
-        .await;
         let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
-        if internal_vdd {
-            app::TELEMETRY.update_power_direct_mv(measured_mv, usb_vbus);
+        let now_ms = Instant::now().as_millis();
+        let load_active = app::TELEMETRY.is_heavy_load_active();
+        let load_seq = app::TELEMETRY.heavy_load_seq();
+        if battery_policy.can_sample_now(now_ms, load_active, load_seq) {
+            let measured_mv = od_nrf::adc::read_pin_mv_with_optional_enable(
+                &mut saadc,
+                batt_en.as_mut(),
+                batt_inverted,
+            )
+            .await;
+            let scaled_mv = if internal_vdd {
+                measured_mv
+            } else {
+                app::TELEMETRY.scale_nordic_adc_mv(measured_mv)
+            };
+            if let Some(settled_mv) = battery_policy.observe(
+                scaled_mv,
+                now_ms,
+                app::TELEMETRY.is_heavy_load_active(),
+                app::TELEMETRY.heavy_load_seq(),
+            ) {
+                app::TELEMETRY.update_power_direct_mv(settled_mv, usb_vbus);
+            } else {
+                app::TELEMETRY.update_usb_powered(usb_vbus);
+            }
         } else {
-            app::TELEMETRY.update_power_from_nordic_adc_mv(measured_mv, usb_vbus);
+            app::TELEMETRY.update_usb_powered(usb_vbus);
         }
         if last_temperature.elapsed().as_secs() >= od_device::power::TEMPERATURE_INTERVAL_SECS {
             app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));

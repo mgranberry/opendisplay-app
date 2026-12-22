@@ -813,6 +813,23 @@ pub fn mirror_store_snapshot(store_path: String, now_ms: i64) -> Result<String, 
     serde_json::to_string(&doc).map_err(|e| e.to_string())
 }
 
+/// Estimate battery state of charge (`0..=100`) from an idle open-circuit voltage (`battery_mv`)
+/// and a wire `PowerOption.capacity_estimator` value (`1..=5`, defaulting `0`/unknown to `LiIon`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn battery_soc_percent(capacity_estimator_wire: u8, battery_mv: u16) -> u8 {
+    od_proto::battery::battery_soc_percent_or_default(capacity_estimator_wire, battery_mv)
+}
+
+/// Minimum safe battery voltage (mV) for flash/config/image writes for the given wire
+/// `PowerOption.capacity_estimator` (`1..=5`, defaulting to `LiIon`) and `PowerOption.power_mode`
+/// (`1 = Battery`, `2 = Usb` -> `0`, `3 = Solar`, defaulting to `Battery`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn battery_min_safe_write_mv(capacity_estimator_wire: u8, power_mode_wire: u8) -> u16 {
+    let estimator = od_proto::battery::capacity_estimator_or_default(capacity_estimator_wire);
+    let mode = od_proto::battery::power_mode_or_default(power_mode_wire);
+    od_proto::battery::min_safe_write_mv(estimator, mode)
+}
+
 /// Applies one tagged [`crate::mirror_store::MirrorOp`] atomically under the
 /// single-writer lock, commits the versioned state + wake-plan document to disk,
 /// and returns the serialized [`crate::mirror_store::MirrorStoreResult`] (`OD-145`).
@@ -949,5 +966,29 @@ mod tests {
         assert_eq!(mono.tone, 0.0);
         assert_eq!(mono.gamut, 0.0);
         assert!(!mono.refine_dithering);
+    }
+
+    #[test]
+    fn battery_bridge_helpers_delegate_to_od_proto_ssot() {
+        // LiIon (1) and default (0) agree.
+        assert_eq!(battery_soc_percent(0, 3790), 50);
+        assert_eq!(battery_soc_percent(1, 3790), 50);
+        // Lifepo4 (2) flat plateau.
+        assert_eq!(battery_soc_percent(2, 3270), 50);
+        // Supercap (3).
+        assert_eq!(battery_soc_percent(3, 3750), 50);
+        // LithiumPrimary (4) coin cell.
+        assert_eq!(battery_soc_percent(4, 2800), 50);
+        assert_eq!(battery_soc_percent(4, 3000), 100);
+        // SeeedLiIon (5).
+        assert_eq!(battery_soc_percent(5, 3750), 50);
+
+        // Write-safety cutoffs & USB bypass.
+        assert_eq!(battery_min_safe_write_mv(1, 1), 3350);
+        assert_eq!(battery_min_safe_write_mv(2, 1), 2750);
+        assert_eq!(battery_min_safe_write_mv(3, 1), 3075);
+        assert_eq!(battery_min_safe_write_mv(4, 1), 2620);
+        assert_eq!(battery_min_safe_write_mv(5, 1), 3300);
+        assert_eq!(battery_min_safe_write_mv(1, 2), 0);
     }
 }

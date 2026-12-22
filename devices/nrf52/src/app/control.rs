@@ -145,6 +145,10 @@ impl BleRuntimeHooks for NrfBleHooks {
         TELEMETRY.set_ble_connected(connected);
     }
 
+    fn on_ble_transfer_active(&mut self, active: bool) {
+        TELEMETRY.set_ble_transfer_active(active);
+    }
+
     fn allow_write(&self) -> bool {
         TELEMETRY.is_safe_for_write()
     }
@@ -283,6 +287,10 @@ impl BleRuntimeHooks for NrfConfigPersistence<'_> {
 
     fn on_ble_connected(&mut self, connected: bool) {
         self.hooks.on_ble_connected(connected)
+    }
+
+    fn on_ble_transfer_active(&mut self, active: bool) {
+        self.hooks.on_ble_transfer_active(active)
     }
 
     fn allow_write(&self) -> bool {

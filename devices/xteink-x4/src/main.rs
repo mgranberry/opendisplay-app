@@ -26,8 +26,8 @@ use esp_hal::{dma_rx_buffer, dma_tx_buffer};
 use esp_rtos::sleep::DeepSleep;
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{
-    AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer, BoardInputPoller, IdleSleepTracker,
-    PowerButtonAction, PowerLatchButton, SleepPinPlan,
+    AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer, BatterySamplerPolicy, BoardInputPoller,
+    IdleSleepTracker, PowerButtonAction, PowerLatchButton, SleepPinPlan,
 };
 use od_device::wake_hooks::{HookOutcome, HookSpec, WakePhase, WakeQueue, WakeScheduler};
 use od_esp32::power::ESP32C3_MAX_PIN;
@@ -220,6 +220,11 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         POWER_SAMPLE_INTERVAL_MS,
     );
     let mut idle_sleep = IdleSleepTracker::new();
+    let mut battery_policy = BatterySamplerPolicy::default();
+    let initial_batt_mv = app::TELEMETRY.snapshot().battery_mv;
+    if initial_batt_mv > 0 {
+        battery_policy.seed_idle_sample(initial_batt_mv, app::TELEMETRY.heavy_load_seq());
+    }
     let mut prev_usb = usb_sense.is_high();
     let mut cadence =
         AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
@@ -455,17 +460,36 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                     HookOutcome::Completed
                 }
                 HOOK_BATTERY => {
-                    let res =
-                        od_esp32::adc::read_averaged_async(&mut adc1, &mut batt_pin).await;
-                    if let Some(adc_mv) = res {
-                        let _mv = app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb_high);
-                        #[cfg(feature = "sleep-diagnostics")]
-                        esp_hal::rtc_cntl::sleep::od_trace::battery(_mv);
-                        #[cfg(feature = "sleep-diagnostics")]
-                        sleep_reporter.record(sleep_diagnostics::Probe::Battery, hook_start);
+                    let sample_now_ms = Instant::now().as_millis();
+                    let load_active = app::TELEMETRY.is_heavy_load_active();
+                    let load_seq = app::TELEMETRY.heavy_load_seq();
+                    if !battery_policy.can_sample_now(sample_now_ms, load_active, load_seq) {
+                        app::TELEMETRY.update_usb_powered(usb_high);
                         HookOutcome::Completed
                     } else {
-                        HookOutcome::Error
+                        let res =
+                            od_esp32::adc::read_averaged_async(&mut adc1, &mut batt_pin).await;
+                        if let Some(adc_mv) = res {
+                            let scaled_mv = app::TELEMETRY.scale_adc_mv(adc_mv);
+                            let settled_mv = battery_policy.observe(
+                                scaled_mv,
+                                sample_now_ms,
+                                app::TELEMETRY.is_heavy_load_active(),
+                                app::TELEMETRY.heavy_load_seq(),
+                            );
+                            if let Some(_mv) = settled_mv {
+                                app::TELEMETRY.update_power_direct_mv(_mv, usb_high);
+                                #[cfg(feature = "sleep-diagnostics")]
+                                esp_hal::rtc_cntl::sleep::od_trace::battery(_mv);
+                            } else {
+                                app::TELEMETRY.update_usb_powered(usb_high);
+                            }
+                            #[cfg(feature = "sleep-diagnostics")]
+                            sleep_reporter.record(sleep_diagnostics::Probe::Battery, hook_start);
+                            HookOutcome::Completed
+                        } else {
+                            HookOutcome::Error
+                        }
                     }
                 }
                 HOOK_TEMP => {

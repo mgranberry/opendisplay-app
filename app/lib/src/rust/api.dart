@@ -232,6 +232,27 @@ Future<String> mirrorStoreSnapshot({
   nowMs: nowMs,
 );
 
+/// Estimate battery state of charge (`0..=100`) from an idle open-circuit voltage (`battery_mv`)
+/// and a wire `PowerOption.capacity_estimator` value (`1..=5`, defaulting `0`/unknown to `LiIon`).
+int batterySocPercent({
+  required int capacityEstimatorWire,
+  required int batteryMv,
+}) => RustLib.instance.api.crateApiBatterySocPercent(
+  capacityEstimatorWire: capacityEstimatorWire,
+  batteryMv: batteryMv,
+);
+
+/// Minimum safe battery voltage (mV) for flash/config/image writes for the given wire
+/// `PowerOption.capacity_estimator` (`1..=5`, defaulting to `LiIon`) and `PowerOption.power_mode`
+/// (`1 = Battery`, `2 = Usb` -> `0`, `3 = Solar`, defaulting to `Battery`).
+int batteryMinSafeWriteMv({
+  required int capacityEstimatorWire,
+  required int powerModeWire,
+}) => RustLib.instance.api.crateApiBatteryMinSafeWriteMv(
+  capacityEstimatorWire: capacityEstimatorWire,
+  powerModeWire: powerModeWire,
+);
+
 /// Applies one tagged [`crate::mirror_store::MirrorOp`] atomically under the
 /// single-writer lock, commits the versioned state + wake-plan document to disk,
 /// and returns the serialized [`crate::mirror_store::MirrorStoreResult`] (`OD-145`).
