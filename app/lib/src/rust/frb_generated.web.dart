@@ -12,6 +12,7 @@ import 'ble.dart';
 import 'dart:async';
 import 'dart:convert';
 
+import 'fleet.dart';
 import 'frb_generated.dart';
 import 'lan.dart';
 import 'lease.dart';
@@ -105,6 +106,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   double dco_decode_box_autoadd_f_64(dynamic raw);
 
   @protected
+  FleetVaultDeviceSummary dco_decode_box_autoadd_fleet_vault_device_summary(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_box_autoadd_i_16(dynamic raw);
 
   @protected
@@ -140,6 +146,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BridgeDeviceInfo dco_decode_bridge_device_info(dynamic raw);
 
   @protected
+  DeviceTelemetrySnapshot dco_decode_device_telemetry_snapshot(dynamic raw);
+
+  @protected
   DiscoveredDisplay dco_decode_discovered_display(dynamic raw);
 
   @protected
@@ -150,6 +159,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double dco_decode_f_64(dynamic raw);
+
+  @protected
+  FleetClaimActionResult dco_decode_fleet_claim_action_result(dynamic raw);
+
+  @protected
+  FleetCompatibilityInfo dco_decode_fleet_compatibility_info(dynamic raw);
+
+  @protected
+  FleetDeviceAliasInfo dco_decode_fleet_device_alias_info(dynamic raw);
+
+  @protected
+  FleetKeySlotInfo dco_decode_fleet_key_slot_info(dynamic raw);
+
+  @protected
+  FleetVaultDeviceSummary dco_decode_fleet_vault_device_summary(dynamic raw);
+
+  @protected
+  FleetVaultSummary dco_decode_fleet_vault_summary(dynamic raw);
 
   @protected
   int dco_decode_i_16(dynamic raw);
@@ -173,10 +200,28 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<BridgeDeviceInfo> dco_decode_list_bridge_device_info(dynamic raw);
 
   @protected
+  List<DeviceTelemetrySnapshot> dco_decode_list_device_telemetry_snapshot(
+    dynamic raw,
+  );
+
+  @protected
   List<DiscoveredDisplay> dco_decode_list_discovered_display(dynamic raw);
 
   @protected
   List<DisplayDriveMode> dco_decode_list_display_drive_mode(dynamic raw);
+
+  @protected
+  List<FleetDeviceAliasInfo> dco_decode_list_fleet_device_alias_info(
+    dynamic raw,
+  );
+
+  @protected
+  List<FleetKeySlotInfo> dco_decode_list_fleet_key_slot_info(dynamic raw);
+
+  @protected
+  List<FleetVaultDeviceSummary> dco_decode_list_fleet_vault_device_summary(
+    dynamic raw,
+  );
 
   @protected
   List<LanDiscoveredTag> dco_decode_list_lan_discovered_tag(dynamic raw);
@@ -191,6 +236,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<TelemetrySample> dco_decode_list_telemetry_sample(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
@@ -198,6 +246,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double? dco_decode_opt_box_autoadd_f_64(dynamic raw);
+
+  @protected
+  FleetVaultDeviceSummary?
+  dco_decode_opt_box_autoadd_fleet_vault_device_summary(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_i_16(dynamic raw);
@@ -239,6 +291,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   TargetLeaseGrant dco_decode_target_lease_grant(dynamic raw);
+
+  @protected
+  TelemetrySample dco_decode_telemetry_sample(dynamic raw);
 
   @protected
   TransferProgressEvent dco_decode_transfer_progress_event(dynamic raw);
@@ -356,6 +411,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   double sse_decode_box_autoadd_f_64(SseDeserializer deserializer);
 
   @protected
+  FleetVaultDeviceSummary sse_decode_box_autoadd_fleet_vault_device_summary(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_i_16(SseDeserializer deserializer);
 
   @protected
@@ -397,6 +457,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BridgeDeviceInfo sse_decode_bridge_device_info(SseDeserializer deserializer);
 
   @protected
+  DeviceTelemetrySnapshot sse_decode_device_telemetry_snapshot(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DiscoveredDisplay sse_decode_discovered_display(SseDeserializer deserializer);
 
   @protected
@@ -409,6 +474,34 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double sse_decode_f_64(SseDeserializer deserializer);
+
+  @protected
+  FleetClaimActionResult sse_decode_fleet_claim_action_result(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FleetCompatibilityInfo sse_decode_fleet_compatibility_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FleetDeviceAliasInfo sse_decode_fleet_device_alias_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FleetKeySlotInfo sse_decode_fleet_key_slot_info(SseDeserializer deserializer);
+
+  @protected
+  FleetVaultDeviceSummary sse_decode_fleet_vault_device_summary(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FleetVaultSummary sse_decode_fleet_vault_summary(
+    SseDeserializer deserializer,
+  );
 
   @protected
   int sse_decode_i_16(SseDeserializer deserializer);
@@ -434,12 +527,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<DeviceTelemetrySnapshot> sse_decode_list_device_telemetry_snapshot(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<DiscoveredDisplay> sse_decode_list_discovered_display(
     SseDeserializer deserializer,
   );
 
   @protected
   List<DisplayDriveMode> sse_decode_list_display_drive_mode(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FleetDeviceAliasInfo> sse_decode_list_fleet_device_alias_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FleetKeySlotInfo> sse_decode_list_fleet_key_slot_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FleetVaultDeviceSummary> sse_decode_list_fleet_vault_device_summary(
     SseDeserializer deserializer,
   );
 
@@ -458,6 +571,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<TelemetrySample> sse_decode_list_telemetry_sample(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
@@ -467,6 +585,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer);
+
+  @protected
+  FleetVaultDeviceSummary?
+  sse_decode_opt_box_autoadd_fleet_vault_device_summary(
+    SseDeserializer deserializer,
+  );
 
   @protected
   int? sse_decode_opt_box_autoadd_i_16(SseDeserializer deserializer);
@@ -512,6 +636,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   TargetLeaseGrant sse_decode_target_lease_grant(SseDeserializer deserializer);
+
+  @protected
+  TelemetrySample sse_decode_telemetry_sample(SseDeserializer deserializer);
 
   @protected
   TransferProgressEvent sse_decode_transfer_progress_event(
@@ -657,6 +784,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_fleet_vault_device_summary(
+    FleetVaultDeviceSummary self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_16(int self, SseSerializer serializer);
 
   @protected
@@ -705,6 +838,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_device_telemetry_snapshot(
+    DeviceTelemetrySnapshot self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_discovered_display(
     DiscoveredDisplay self,
     SseSerializer serializer,
@@ -724,6 +863,42 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_fleet_claim_action_result(
+    FleetClaimActionResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_fleet_compatibility_info(
+    FleetCompatibilityInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_fleet_device_alias_info(
+    FleetDeviceAliasInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_fleet_key_slot_info(
+    FleetKeySlotInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_fleet_vault_device_summary(
+    FleetVaultDeviceSummary self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_fleet_vault_summary(
+    FleetVaultSummary self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_i_16(int self, SseSerializer serializer);
@@ -759,6 +934,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_device_telemetry_snapshot(
+    List<DeviceTelemetrySnapshot> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_discovered_display(
     List<DiscoveredDisplay> self,
     SseSerializer serializer,
@@ -767,6 +948,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_display_drive_mode(
     List<DisplayDriveMode> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_fleet_device_alias_info(
+    List<FleetDeviceAliasInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_fleet_key_slot_info(
+    List<FleetKeySlotInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_fleet_vault_device_summary(
+    List<FleetVaultDeviceSummary> self,
     SseSerializer serializer,
   );
 
@@ -792,6 +991,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_telemetry_sample(
+    List<TelemetrySample> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
@@ -802,6 +1007,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_fleet_vault_device_summary(
+    FleetVaultDeviceSummary? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_i_16(int? self, SseSerializer serializer);
@@ -860,6 +1071,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_target_lease_grant(
     TargetLeaseGrant self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_telemetry_sample(
+    TelemetrySample self,
     SseSerializer serializer,
   );
 

@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1651817101;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 652788866;
 
 // Section: executor
 
@@ -988,6 +988,399 @@ fn wire__crate__api__cancel_upload_impl(
         },
     )
 }
+fn wire__crate__api__fleet_claim_device_sec2_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_claim_device_sec2",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_display_name = <Option<String>>::sse_decode(&mut deserializer);
+            let api_firmware_version = <Option<String>>::sse_decode(&mut deserializer);
+            let api_route_kind = <String>::sse_decode(&mut deserializer);
+            let api_session_ttl_ms = <Option<u64>>::sse_decode(&mut deserializer);
+            let api_job_id = <Option<u64>>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::fleet_claim_device_sec2(
+                        api_device_key,
+                        api_display_name,
+                        api_firmware_version,
+                        api_route_kind,
+                        api_session_ttl_ms,
+                        api_job_id,
+                        api_now_ms,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__fleet_device_vault_summary_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_device_vault_summary",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::fleet_device_vault_summary(api_device_key)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__fleet_export_redacted_vault_json_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_export_redacted_vault_json",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::fleet_export_redacted_vault_json()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__fleet_mark_device_locked_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_mark_device_locked",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_display_name = <Option<String>>::sse_decode(&mut deserializer);
+            let api_firmware_version = <Option<String>>::sse_decode(&mut deserializer);
+            let api_route_kind = <String>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::fleet_mark_device_locked(
+                        api_device_key,
+                        api_display_name,
+                        api_firmware_version,
+                        api_route_kind,
+                        api_now_ms,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__fleet_record_telemetry_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_record_telemetry",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_timestamp_ms = <u64>::sse_decode(&mut deserializer);
+            let api_battery_mv = <Option<u16>>::sse_decode(&mut deserializer);
+            let api_capacity_estimator_wire = <u8>::sse_decode(&mut deserializer);
+            let api_temperature_c = <Option<i8>>::sse_decode(&mut deserializer);
+            let api_rssi = <Option<i16>>::sse_decode(&mut deserializer);
+            let api_route_kind = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::fleet_record_telemetry(
+                    api_device_key,
+                    api_timestamp_ms,
+                    api_battery_mv,
+                    api_capacity_estimator_wire,
+                    api_temperature_c,
+                    api_rssi,
+                    api_route_kind,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__fleet_rotate_device_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_rotate_device_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_slot = <u8>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok =
+                        crate::api::fleet_rotate_device_key(api_device_key, api_slot, api_now_ms)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__fleet_telemetry_snapshot_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_telemetry_snapshot",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::fleet_telemetry_snapshot(api_device_key))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__fleet_telemetry_snapshots_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_telemetry_snapshots",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::fleet_telemetry_snapshots())?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__fleet_unclaim_device_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_unclaim_device",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::fleet_unclaim_device(api_device_key, api_now_ms)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__fleet_vault_init_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_vault_init",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_store_path = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::fleet_vault_init(api_store_path)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__fleet_vault_summary_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fleet_vault_summary",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::fleet_vault_summary()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__is_job_cancelled_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -1886,6 +2279,30 @@ impl SseDecode for crate::api::BridgeDeviceInfo {
     }
 }
 
+impl SseDecode for crate::fleet::DeviceTelemetrySnapshot {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_hardwareKey = <String>::sse_decode(deserializer);
+        let mut var_latestTimestampMs = <Option<u64>>::sse_decode(deserializer);
+        let mut var_latestBatteryMv = <Option<u16>>::sse_decode(deserializer);
+        let mut var_latestBatteryPercent = <Option<u8>>::sse_decode(deserializer);
+        let mut var_latestTemperatureC = <Option<i8>>::sse_decode(deserializer);
+        let mut var_latestRssi = <Option<i16>>::sse_decode(deserializer);
+        let mut var_sampleCount = <u32>::sse_decode(deserializer);
+        let mut var_samples = <Vec<crate::fleet::TelemetrySample>>::sse_decode(deserializer);
+        return crate::fleet::DeviceTelemetrySnapshot {
+            hardware_key: var_hardwareKey,
+            latest_timestamp_ms: var_latestTimestampMs,
+            latest_battery_mv: var_latestBatteryMv,
+            latest_battery_percent: var_latestBatteryPercent,
+            latest_temperature_c: var_latestTemperatureC,
+            latest_rssi: var_latestRssi,
+            sample_count: var_sampleCount,
+            samples: var_samples,
+        };
+    }
+}
+
 impl SseDecode for crate::ble::DiscoveredDisplay {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1968,6 +2385,143 @@ impl SseDecode for f64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_f64::<NativeEndian>().unwrap()
+    }
+}
+
+impl SseDecode for crate::fleet::FleetClaimActionResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_hardwareKey = <String>::sse_decode(deserializer);
+        let mut var_outcome = <String>::sse_decode(deserializer);
+        let mut var_claimState = <String>::sse_decode(deserializer);
+        let mut var_keySlot = <Option<u8>>::sse_decode(deserializer);
+        let mut var_keyGeneration = <Option<u64>>::sse_decode(deserializer);
+        let mut var_needsRebootAfterWrite = <bool>::sse_decode(deserializer);
+        let mut var_message = <String>::sse_decode(deserializer);
+        let mut var_summary =
+            <Option<crate::fleet::FleetVaultDeviceSummary>>::sse_decode(deserializer);
+        return crate::fleet::FleetClaimActionResult {
+            hardware_key: var_hardwareKey,
+            outcome: var_outcome,
+            claim_state: var_claimState,
+            key_slot: var_keySlot,
+            key_generation: var_keyGeneration,
+            needs_reboot_after_write: var_needsRebootAfterWrite,
+            message: var_message,
+            summary: var_summary,
+        };
+    }
+}
+
+impl SseDecode for crate::fleet::FleetCompatibilityInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_firmwareVersion = <Option<String>>::sse_decode(deserializer);
+        let mut var_fw3Sec2Capable = <bool>::sse_decode(deserializer);
+        let mut var_supportsPipe = <bool>::sse_decode(deserializer);
+        let mut var_supportsCompression = <bool>::sse_decode(deserializer);
+        let mut var_supportsPartial = <bool>::sse_decode(deserializer);
+        let mut var_supportsFastRefresh = <bool>::sse_decode(deserializer);
+        let mut var_panelWidth = <Option<u16>>::sse_decode(deserializer);
+        let mut var_panelHeight = <Option<u16>>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <Option<u8>>::sse_decode(deserializer);
+        return crate::fleet::FleetCompatibilityInfo {
+            firmware_version: var_firmwareVersion,
+            fw3_sec2_capable: var_fw3Sec2Capable,
+            supports_pipe: var_supportsPipe,
+            supports_compression: var_supportsCompression,
+            supports_partial: var_supportsPartial,
+            supports_fast_refresh: var_supportsFastRefresh,
+            panel_width: var_panelWidth,
+            panel_height: var_panelHeight,
+            color_scheme_wire: var_colorSchemeWire,
+        };
+    }
+}
+
+impl SseDecode for crate::fleet::FleetDeviceAliasInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_routeKey = <String>::sse_decode(deserializer);
+        let mut var_routeKind = <String>::sse_decode(deserializer);
+        let mut var_lastSeenMs = <u64>::sse_decode(deserializer);
+        return crate::fleet::FleetDeviceAliasInfo {
+            route_key: var_routeKey,
+            route_kind: var_routeKind,
+            last_seen_ms: var_lastSeenMs,
+        };
+    }
+}
+
+impl SseDecode for crate::fleet::FleetKeySlotInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_slot = <u8>::sse_decode(deserializer);
+        let mut var_kind = <String>::sse_decode(deserializer);
+        let mut var_generation = <u64>::sse_decode(deserializer);
+        let mut var_createdAtMs = <u64>::sse_decode(deserializer);
+        let mut var_rotatedAtMs = <Option<u64>>::sse_decode(deserializer);
+        return crate::fleet::FleetKeySlotInfo {
+            slot: var_slot,
+            kind: var_kind,
+            generation: var_generation,
+            created_at_ms: var_createdAtMs,
+            rotated_at_ms: var_rotatedAtMs,
+        };
+    }
+}
+
+impl SseDecode for crate::fleet::FleetVaultDeviceSummary {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_hardwareKey = <String>::sse_decode(deserializer);
+        let mut var_displayName = <Option<String>>::sse_decode(deserializer);
+        let mut var_firmwareVersion = <Option<String>>::sse_decode(deserializer);
+        let mut var_claimState = <String>::sse_decode(deserializer);
+        let mut var_authProtocol = <String>::sse_decode(deserializer);
+        let mut var_sessionTtlMs = <Option<u64>>::sse_decode(deserializer);
+        let mut var_updatedAtMs = <u64>::sse_decode(deserializer);
+        let mut var_aliases = <Vec<crate::fleet::FleetDeviceAliasInfo>>::sse_decode(deserializer);
+        let mut var_keySlots = <Vec<crate::fleet::FleetKeySlotInfo>>::sse_decode(deserializer);
+        let mut var_hasCachedConfig = <bool>::sse_decode(deserializer);
+        let mut var_configRevision = <Option<u64>>::sse_decode(deserializer);
+        let mut var_needsRebootAfterWrite = <bool>::sse_decode(deserializer);
+        let mut var_compatibility =
+            <crate::fleet::FleetCompatibilityInfo>::sse_decode(deserializer);
+        return crate::fleet::FleetVaultDeviceSummary {
+            hardware_key: var_hardwareKey,
+            display_name: var_displayName,
+            firmware_version: var_firmwareVersion,
+            claim_state: var_claimState,
+            auth_protocol: var_authProtocol,
+            session_ttl_ms: var_sessionTtlMs,
+            updated_at_ms: var_updatedAtMs,
+            aliases: var_aliases,
+            key_slots: var_keySlots,
+            has_cached_config: var_hasCachedConfig,
+            config_revision: var_configRevision,
+            needs_reboot_after_write: var_needsRebootAfterWrite,
+            compatibility: var_compatibility,
+        };
+    }
+}
+
+impl SseDecode for crate::fleet::FleetVaultSummary {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_vaultInitialized = <bool>::sse_decode(deserializer);
+        let mut var_claimedCount = <u32>::sse_decode(deserializer);
+        let mut var_lockedCount = <u32>::sse_decode(deserializer);
+        let mut var_unclaimedCount = <u32>::sse_decode(deserializer);
+        let mut var_devices =
+            <Vec<crate::fleet::FleetVaultDeviceSummary>>::sse_decode(deserializer);
+        return crate::fleet::FleetVaultSummary {
+            vault_initialized: var_vaultInitialized,
+            claimed_count: var_claimedCount,
+            locked_count: var_lockedCount,
+            unclaimed_count: var_unclaimedCount,
+            devices: var_devices,
+        };
     }
 }
 
@@ -2086,6 +2640,20 @@ impl SseDecode for Vec<crate::api::BridgeDeviceInfo> {
     }
 }
 
+impl SseDecode for Vec<crate::fleet::DeviceTelemetrySnapshot> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::fleet::DeviceTelemetrySnapshot>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::ble::DiscoveredDisplay> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2105,6 +2673,46 @@ impl SseDecode for Vec<crate::ble::DisplayDriveMode> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::ble::DisplayDriveMode>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::fleet::FleetDeviceAliasInfo> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::fleet::FleetDeviceAliasInfo>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::fleet::FleetKeySlotInfo> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::fleet::FleetKeySlotInfo>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::fleet::FleetVaultDeviceSummary> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::fleet::FleetVaultDeviceSummary>::sse_decode(
+                deserializer,
+            ));
         }
         return ans_;
     }
@@ -2146,6 +2754,18 @@ impl SseDecode for Vec<u8> {
     }
 }
 
+impl SseDecode for Vec<crate::fleet::TelemetrySample> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::fleet::TelemetrySample>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2173,6 +2793,19 @@ impl SseDecode for Option<f64> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<f64>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::fleet::FleetVaultDeviceSummary> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::fleet::FleetVaultDeviceSummary>::sse_decode(
+                deserializer,
+            ));
         } else {
             return None;
         }
@@ -2411,6 +3044,26 @@ impl SseDecode for crate::lease::TargetLeaseGrant {
     }
 }
 
+impl SseDecode for crate::fleet::TelemetrySample {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_timestampMs = <u64>::sse_decode(deserializer);
+        let mut var_batteryMv = <Option<u16>>::sse_decode(deserializer);
+        let mut var_batteryPercent = <Option<u8>>::sse_decode(deserializer);
+        let mut var_temperatureC = <Option<i8>>::sse_decode(deserializer);
+        let mut var_rssi = <Option<i16>>::sse_decode(deserializer);
+        let mut var_routeKind = <String>::sse_decode(deserializer);
+        return crate::fleet::TelemetrySample {
+            timestamp_ms: var_timestampMs,
+            battery_mv: var_batteryMv,
+            battery_percent: var_batteryPercent,
+            temperature_c: var_temperatureC,
+            rssi: var_rssi,
+            route_kind: var_routeKind,
+        };
+    }
+}
+
 impl SseDecode for crate::ble::TransferProgressEvent {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2628,17 +3281,30 @@ fn pde_ffi_dispatcher_primary_impl(
         8 => wire__crate__api__BleLink_probe_impl(port, ptr, rust_vec_len, data_len),
         9 => wire__crate__api__BleLink_run_upload_impl(port, ptr, rust_vec_len, data_len),
         17 => wire__crate__api__ble_prepare_upload_frame_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__fleet_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__fleet_device_vault_summary_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__fleet_export_redacted_vault_json_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        28 => wire__crate__api__fleet_mark_device_locked_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__fleet_rotate_device_key_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__fleet_unclaim_device_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__fleet_vault_init_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__fleet_vault_summary_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2670,15 +3336,18 @@ fn pde_ffi_dispatcher_sync_impl(
         22 => wire__crate__api__ble_timeout_budget_impl(ptr, rust_vec_len, data_len),
         23 => wire__crate__api__ble_try_acquire_device_lease_impl(ptr, rust_vec_len, data_len),
         24 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__is_job_cancelled_impl(ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
-        44 => {
+        29 => wire__crate__api__fleet_record_telemetry_impl(ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__fleet_telemetry_snapshot_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__fleet_telemetry_snapshots_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__is_job_cancelled_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
+        55 => {
             wire__crate__api__transport_try_acquire_target_lease_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -2836,6 +3505,33 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::BridgeDeviceInfo>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::DeviceTelemetrySnapshot {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.hardware_key.into_into_dart().into_dart(),
+            self.latest_timestamp_ms.into_into_dart().into_dart(),
+            self.latest_battery_mv.into_into_dart().into_dart(),
+            self.latest_battery_percent.into_into_dart().into_dart(),
+            self.latest_temperature_c.into_into_dart().into_dart(),
+            self.latest_rssi.into_into_dart().into_dart(),
+            self.sample_count.into_into_dart().into_dart(),
+            self.samples.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::fleet::DeviceTelemetrySnapshot
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::DeviceTelemetrySnapshot>
+    for crate::fleet::DeviceTelemetrySnapshot
+{
+    fn into_into_dart(self) -> crate::fleet::DeviceTelemetrySnapshot {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::ble::DiscoveredDisplay {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -2910,6 +3606,163 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::EncodedPreviewRequest>
     for crate::api::EncodedPreviewRequest
 {
     fn into_into_dart(self) -> crate::api::EncodedPreviewRequest {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::FleetClaimActionResult {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.hardware_key.into_into_dart().into_dart(),
+            self.outcome.into_into_dart().into_dart(),
+            self.claim_state.into_into_dart().into_dart(),
+            self.key_slot.into_into_dart().into_dart(),
+            self.key_generation.into_into_dart().into_dart(),
+            self.needs_reboot_after_write.into_into_dart().into_dart(),
+            self.message.into_into_dart().into_dart(),
+            self.summary.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::fleet::FleetClaimActionResult
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::FleetClaimActionResult>
+    for crate::fleet::FleetClaimActionResult
+{
+    fn into_into_dart(self) -> crate::fleet::FleetClaimActionResult {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::FleetCompatibilityInfo {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.firmware_version.into_into_dart().into_dart(),
+            self.fw3_sec2_capable.into_into_dart().into_dart(),
+            self.supports_pipe.into_into_dart().into_dart(),
+            self.supports_compression.into_into_dart().into_dart(),
+            self.supports_partial.into_into_dart().into_dart(),
+            self.supports_fast_refresh.into_into_dart().into_dart(),
+            self.panel_width.into_into_dart().into_dart(),
+            self.panel_height.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::fleet::FleetCompatibilityInfo
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::FleetCompatibilityInfo>
+    for crate::fleet::FleetCompatibilityInfo
+{
+    fn into_into_dart(self) -> crate::fleet::FleetCompatibilityInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::FleetDeviceAliasInfo {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.route_key.into_into_dart().into_dart(),
+            self.route_kind.into_into_dart().into_dart(),
+            self.last_seen_ms.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::fleet::FleetDeviceAliasInfo
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::FleetDeviceAliasInfo>
+    for crate::fleet::FleetDeviceAliasInfo
+{
+    fn into_into_dart(self) -> crate::fleet::FleetDeviceAliasInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::FleetKeySlotInfo {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.slot.into_into_dart().into_dart(),
+            self.kind.into_into_dart().into_dart(),
+            self.generation.into_into_dart().into_dart(),
+            self.created_at_ms.into_into_dart().into_dart(),
+            self.rotated_at_ms.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::fleet::FleetKeySlotInfo
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::FleetKeySlotInfo>
+    for crate::fleet::FleetKeySlotInfo
+{
+    fn into_into_dart(self) -> crate::fleet::FleetKeySlotInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::FleetVaultDeviceSummary {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.hardware_key.into_into_dart().into_dart(),
+            self.display_name.into_into_dart().into_dart(),
+            self.firmware_version.into_into_dart().into_dart(),
+            self.claim_state.into_into_dart().into_dart(),
+            self.auth_protocol.into_into_dart().into_dart(),
+            self.session_ttl_ms.into_into_dart().into_dart(),
+            self.updated_at_ms.into_into_dart().into_dart(),
+            self.aliases.into_into_dart().into_dart(),
+            self.key_slots.into_into_dart().into_dart(),
+            self.has_cached_config.into_into_dart().into_dart(),
+            self.config_revision.into_into_dart().into_dart(),
+            self.needs_reboot_after_write.into_into_dart().into_dart(),
+            self.compatibility.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::fleet::FleetVaultDeviceSummary
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::FleetVaultDeviceSummary>
+    for crate::fleet::FleetVaultDeviceSummary
+{
+    fn into_into_dart(self) -> crate::fleet::FleetVaultDeviceSummary {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::FleetVaultSummary {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.vault_initialized.into_into_dart().into_dart(),
+            self.claimed_count.into_into_dart().into_dart(),
+            self.locked_count.into_into_dart().into_dart(),
+            self.unclaimed_count.into_into_dart().into_dart(),
+            self.devices.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::fleet::FleetVaultSummary
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::FleetVaultSummary>
+    for crate::fleet::FleetVaultSummary
+{
+    fn into_into_dart(self) -> crate::fleet::FleetVaultSummary {
         self
     }
 }
@@ -3110,6 +3963,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::lease::TargetLeaseGrant>
     for crate::lease::TargetLeaseGrant
 {
     fn into_into_dart(self) -> crate::lease::TargetLeaseGrant {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::fleet::TelemetrySample {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.timestamp_ms.into_into_dart().into_dart(),
+            self.battery_mv.into_into_dart().into_dart(),
+            self.battery_percent.into_into_dart().into_dart(),
+            self.temperature_c.into_into_dart().into_dart(),
+            self.rssi.into_into_dart().into_dart(),
+            self.route_kind.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::fleet::TelemetrySample {}
+impl flutter_rust_bridge::IntoIntoDart<crate::fleet::TelemetrySample>
+    for crate::fleet::TelemetrySample
+{
+    fn into_into_dart(self) -> crate::fleet::TelemetrySample {
         self
     }
 }
@@ -3404,6 +4279,20 @@ impl SseEncode for crate::api::BridgeDeviceInfo {
     }
 }
 
+impl SseEncode for crate::fleet::DeviceTelemetrySnapshot {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.hardware_key, serializer);
+        <Option<u64>>::sse_encode(self.latest_timestamp_ms, serializer);
+        <Option<u16>>::sse_encode(self.latest_battery_mv, serializer);
+        <Option<u8>>::sse_encode(self.latest_battery_percent, serializer);
+        <Option<i8>>::sse_encode(self.latest_temperature_c, serializer);
+        <Option<i16>>::sse_encode(self.latest_rssi, serializer);
+        <u32>::sse_encode(self.sample_count, serializer);
+        <Vec<crate::fleet::TelemetrySample>>::sse_encode(self.samples, serializer);
+    }
+}
+
 impl SseEncode for crate::ble::DiscoveredDisplay {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3453,6 +4342,85 @@ impl SseEncode for f64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         serializer.cursor.write_f64::<NativeEndian>(self).unwrap();
+    }
+}
+
+impl SseEncode for crate::fleet::FleetClaimActionResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.hardware_key, serializer);
+        <String>::sse_encode(self.outcome, serializer);
+        <String>::sse_encode(self.claim_state, serializer);
+        <Option<u8>>::sse_encode(self.key_slot, serializer);
+        <Option<u64>>::sse_encode(self.key_generation, serializer);
+        <bool>::sse_encode(self.needs_reboot_after_write, serializer);
+        <String>::sse_encode(self.message, serializer);
+        <Option<crate::fleet::FleetVaultDeviceSummary>>::sse_encode(self.summary, serializer);
+    }
+}
+
+impl SseEncode for crate::fleet::FleetCompatibilityInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.firmware_version, serializer);
+        <bool>::sse_encode(self.fw3_sec2_capable, serializer);
+        <bool>::sse_encode(self.supports_pipe, serializer);
+        <bool>::sse_encode(self.supports_compression, serializer);
+        <bool>::sse_encode(self.supports_partial, serializer);
+        <bool>::sse_encode(self.supports_fast_refresh, serializer);
+        <Option<u16>>::sse_encode(self.panel_width, serializer);
+        <Option<u16>>::sse_encode(self.panel_height, serializer);
+        <Option<u8>>::sse_encode(self.color_scheme_wire, serializer);
+    }
+}
+
+impl SseEncode for crate::fleet::FleetDeviceAliasInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.route_key, serializer);
+        <String>::sse_encode(self.route_kind, serializer);
+        <u64>::sse_encode(self.last_seen_ms, serializer);
+    }
+}
+
+impl SseEncode for crate::fleet::FleetKeySlotInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u8>::sse_encode(self.slot, serializer);
+        <String>::sse_encode(self.kind, serializer);
+        <u64>::sse_encode(self.generation, serializer);
+        <u64>::sse_encode(self.created_at_ms, serializer);
+        <Option<u64>>::sse_encode(self.rotated_at_ms, serializer);
+    }
+}
+
+impl SseEncode for crate::fleet::FleetVaultDeviceSummary {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.hardware_key, serializer);
+        <Option<String>>::sse_encode(self.display_name, serializer);
+        <Option<String>>::sse_encode(self.firmware_version, serializer);
+        <String>::sse_encode(self.claim_state, serializer);
+        <String>::sse_encode(self.auth_protocol, serializer);
+        <Option<u64>>::sse_encode(self.session_ttl_ms, serializer);
+        <u64>::sse_encode(self.updated_at_ms, serializer);
+        <Vec<crate::fleet::FleetDeviceAliasInfo>>::sse_encode(self.aliases, serializer);
+        <Vec<crate::fleet::FleetKeySlotInfo>>::sse_encode(self.key_slots, serializer);
+        <bool>::sse_encode(self.has_cached_config, serializer);
+        <Option<u64>>::sse_encode(self.config_revision, serializer);
+        <bool>::sse_encode(self.needs_reboot_after_write, serializer);
+        <crate::fleet::FleetCompatibilityInfo>::sse_encode(self.compatibility, serializer);
+    }
+}
+
+impl SseEncode for crate::fleet::FleetVaultSummary {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.vault_initialized, serializer);
+        <u32>::sse_encode(self.claimed_count, serializer);
+        <u32>::sse_encode(self.locked_count, serializer);
+        <u32>::sse_encode(self.unclaimed_count, serializer);
+        <Vec<crate::fleet::FleetVaultDeviceSummary>>::sse_encode(self.devices, serializer);
     }
 }
 
@@ -3536,6 +4504,16 @@ impl SseEncode for Vec<crate::api::BridgeDeviceInfo> {
     }
 }
 
+impl SseEncode for Vec<crate::fleet::DeviceTelemetrySnapshot> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::fleet::DeviceTelemetrySnapshot>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::ble::DiscoveredDisplay> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3552,6 +4530,36 @@ impl SseEncode for Vec<crate::ble::DisplayDriveMode> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::ble::DisplayDriveMode>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::fleet::FleetDeviceAliasInfo> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::fleet::FleetDeviceAliasInfo>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::fleet::FleetKeySlotInfo> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::fleet::FleetKeySlotInfo>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::fleet::FleetVaultDeviceSummary> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::fleet::FleetVaultDeviceSummary>::sse_encode(item, serializer);
         }
     }
 }
@@ -3586,6 +4594,16 @@ impl SseEncode for Vec<u8> {
     }
 }
 
+impl SseEncode for Vec<crate::fleet::TelemetrySample> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::fleet::TelemetrySample>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3612,6 +4630,16 @@ impl SseEncode for Option<f64> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <f64>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::fleet::FleetVaultDeviceSummary> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::fleet::FleetVaultDeviceSummary>::sse_encode(value, serializer);
         }
     }
 }
@@ -3775,6 +4803,18 @@ impl SseEncode for crate::lease::TargetLeaseGrant {
         <Option<u64>>::sse_encode(self.holder_owner_id, serializer);
         <Option<String>>::sse_encode(self.holder_route, serializer);
         <bool>::sse_encode(self.holder_retiring, serializer);
+    }
+}
+
+impl SseEncode for crate::fleet::TelemetrySample {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.timestamp_ms, serializer);
+        <Option<u16>>::sse_encode(self.battery_mv, serializer);
+        <Option<u8>>::sse_encode(self.battery_percent, serializer);
+        <Option<i8>>::sse_encode(self.temperature_c, serializer);
+        <Option<i16>>::sse_encode(self.rssi, serializer);
+        <String>::sse_encode(self.route_kind, serializer);
     }
 }
 

@@ -1,0 +1,356 @@
+// ignore_for_file: deprecated_member_use
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../theme/studio_theme.dart';
+import 'fleet_models.dart';
+
+/// Compact color-coded battery health bar matching the desktop mockup's
+/// "Battery Health" right-rail cards.
+class BatteryHealthBar extends StatelessWidget {
+  const BatteryHealthBar({
+    super.key,
+    required this.label,
+    this.batteryPercent,
+    this.batteryMv,
+    this.isStale = false,
+  });
+
+  final String label;
+  final int? batteryPercent;
+  final int? batteryMv;
+  final bool isStale;
+
+  static Color barColorForPercent(int? percent, {required bool isStale}) {
+    if (isStale) return StudioColors.mutedInk;
+    if (percent == null) return StudioColors.hairline;
+    if (percent >= 50) return StudioColors.sageSuccess;
+    if (percent >= 20) return StudioColors.terracottaBright;
+    return StudioColors.crimsonAccent;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pct = batteryPercent?.clamp(0, 100);
+    final fill = pct != null ? pct / 100.0 : 0.0;
+    final barColor = barColorForPercent(pct, isStale: isStale);
+    final readout = pct != null
+        ? (batteryMv != null ? '$pct% · ${batteryMv}mV' : '$pct%')
+        : (batteryMv != null ? '${batteryMv}mV' : '—');
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: StudioColors.charcoal,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              isStale ? '$readout · Stale' : readout,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: isStale ? StudioColors.crimsonAccent : StudioColors.mutedInk,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 5),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: SizedBox(
+            height: 7,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                const ColoredBox(color: StudioColors.pillSurface),
+                FractionallySizedBox(
+                  alignment: Alignment.centerLeft,
+                  widthFactor: fill,
+                  child: ColoredBox(color: barColor),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Warm-paper telemetry line chart for Battery (mV / %) or Temperature (°C).
+class TelemetryHistoryChart extends StatelessWidget {
+  const TelemetryHistoryChart({
+    super.key,
+    required this.title,
+    required this.unit,
+    required this.values,
+    required this.accentColor,
+    this.isStale = false,
+    this.emptyLabel = 'No telemetry samples recorded yet',
+  });
+
+  final String title;
+  final String unit;
+  final List<double> values;
+  final Color accentColor;
+  final bool isStale;
+  final String emptyLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final latest = values.isNotEmpty ? values.last : null;
+    final minVal = values.isNotEmpty ? values.reduce(math.min) : null;
+    final maxVal = values.isNotEmpty ? values.reduce(math.max) : null;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: StudioColors.canvas,
+        borderRadius: BorderRadius.circular(StudioRadii.control),
+        border: Border.all(
+          color: isStale
+              ? StudioColors.crimsonAccent.withValues(alpha: 0.45)
+              : StudioColors.hairline,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: StudioColors.charcoal,
+                  ),
+                ),
+              ),
+              if (latest != null)
+                Text(
+                  '${latest.toStringAsFixed(0)}$unit',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: isStale ? StudioColors.mutedInk : accentColor,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 76,
+            width: double.infinity,
+            child: values.isEmpty
+                ? Center(
+                    child: Text(
+                      emptyLabel,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: StudioColors.mutedInk,
+                      ),
+                    ),
+                  )
+                : CustomPaint(
+                    painter: _SparklinePainter(
+                      values: values,
+                      lineColor: isStale ? StudioColors.mutedInk : accentColor,
+                    ),
+                  ),
+          ),
+          if (minVal != null && maxVal != null) ...[
+            const SizedBox(height: 6),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Min ${minVal.toStringAsFixed(0)}$unit',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: StudioColors.mutedInk,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    '${values.length} samples${isStale ? ' · Stale' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: isStale
+                          ? StudioColors.crimsonAccent
+                          : StudioColors.mutedInk,
+                      fontWeight: isStale ? FontWeight.w600 : FontWeight.w400,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  'Max ${maxVal.toStringAsFixed(0)}$unit',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: StudioColors.mutedInk,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Side-by-side or stacked Battery & Temperature history charts for a device.
+class DeviceTelemetryChartsPanel extends StatelessWidget {
+  const DeviceTelemetryChartsPanel({
+    super.key,
+    required this.telemetry,
+  });
+
+  final FleetTelemetryState telemetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final batteryValues = <double>[
+      for (final s in telemetry.samples)
+        if (s.batteryPercent != null)
+          s.batteryPercent!.toDouble()
+        else if (s.batteryMv != null)
+          s.batteryMv!.toDouble(),
+    ];
+    final usesPercent = telemetry.samples.any((s) => s.batteryPercent != null);
+    final tempValues = <double>[
+      for (final s in telemetry.samples)
+        if (s.temperatureC != null) s.temperatureC!.toDouble(),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TelemetryHistoryChart(
+          key: ValueKey('battery_chart_${telemetry.hardwareKey}'),
+          title: usesPercent ? 'Battery History (%)' : 'Battery Voltage (mV)',
+          unit: usesPercent ? '%' : 'mV',
+          values: batteryValues,
+          accentColor: StudioColors.sageSuccess,
+          isStale: telemetry.isStale,
+          emptyLabel: 'No battery readings yet',
+        ),
+        const SizedBox(height: 10),
+        TelemetryHistoryChart(
+          key: ValueKey('temp_chart_${telemetry.hardwareKey}'),
+          title: 'Temperature History',
+          unit: '°C',
+          values: tempValues,
+          accentColor: StudioColors.terracotta,
+          isStale: telemetry.isStale,
+          emptyLabel: 'No temperature readings yet',
+        ),
+      ],
+    );
+  }
+}
+
+class _SparklinePainter extends CustomPainter {
+  const _SparklinePainter({
+    required this.values,
+    required this.lineColor,
+  });
+
+  final List<double> values;
+  final Color lineColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (values.isEmpty || size.width <= 0 || size.height <= 0) return;
+
+    // Subtle horizontal guide lines.
+    final gridPaint = Paint()
+      ..color = StudioColors.hairline
+      ..strokeWidth = 1;
+    canvas.drawLine(
+      Offset(0, size.height * 0.25),
+      Offset(size.width, size.height * 0.25),
+      gridPaint,
+    );
+    canvas.drawLine(
+      Offset(0, size.height * 0.75),
+      Offset(size.width, size.height * 0.75),
+      gridPaint,
+    );
+
+    final minV = values.reduce(math.min);
+    final maxV = values.reduce(math.max);
+    final span = (maxV - minV).abs() < 0.001 ? 1.0 : (maxV - minV);
+    const padY = 8.0;
+    final usableH = math.max(1.0, size.height - padY * 2);
+
+    Offset pointAt(int idx) {
+      final x = values.length == 1
+          ? size.width / 2
+          : (idx / (values.length - 1)) * size.width;
+      final norm = (values[idx] - minV) / span;
+      final y = size.height - padY - norm * usableH;
+      return Offset(x, y);
+    }
+
+    final linePath = Path();
+    final fillPath = Path();
+    for (var i = 0; i < values.length; i++) {
+      final p = pointAt(i);
+      if (i == 0) {
+        linePath.moveTo(p.dx, p.dy);
+        fillPath.moveTo(p.dx, size.height);
+        fillPath.lineTo(p.dx, p.dy);
+      } else {
+        linePath.lineTo(p.dx, p.dy);
+        fillPath.lineTo(p.dx, p.dy);
+      }
+    }
+    final last = pointAt(values.length - 1);
+    fillPath.lineTo(last.dx, size.height);
+    fillPath.close();
+
+    final fillPaint = Paint()
+      ..color = lineColor.withValues(alpha: 0.14)
+      ..style = PaintingStyle.fill;
+    canvas.drawPath(fillPath, fillPaint);
+
+    final strokePaint = Paint()
+      ..color = lineColor
+      ..strokeWidth = 2.0
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    canvas.drawPath(linePath, strokePaint);
+
+    // Terminal point marker.
+    canvas.drawCircle(last, 3.5, Paint()..color = lineColor);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SparklinePainter oldDelegate) {
+    return oldDelegate.lineColor != lineColor ||
+        oldDelegate.values.length != values.length ||
+        (values.isNotEmpty &&
+            oldDelegate.values.isNotEmpty &&
+            oldDelegate.values.last != values.last);
+  }
+}

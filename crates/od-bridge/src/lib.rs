@@ -8,6 +8,7 @@ pub mod api;
 pub mod ble;
 pub mod cache;
 pub(crate) mod cache_policy;
+pub mod fleet;
 #[allow(
     clippy::all,
     clippy::pedantic,

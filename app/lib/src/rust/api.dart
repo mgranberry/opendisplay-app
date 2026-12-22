@@ -4,6 +4,7 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'ble.dart';
+import 'fleet.dart';
 import 'frb_generated.dart';
 import 'lan.dart';
 import 'lease.dart';
@@ -265,6 +266,113 @@ Future<String> mirrorStoreMutate({
   opJson: opJson,
   nowMs: nowMs,
 );
+
+/// Initializes the shared SQLite device/key vault (`OD-33`) in the directory of
+/// `store_path` and returns the redacted fleet vault summary (zero secrets).
+Future<FleetVaultSummary> fleetVaultInit({required String storePath}) =>
+    RustLib.instance.api.crateApiFleetVaultInit(storePath: storePath);
+
+/// Returns the redacted fleet-wide vault summary (zero secret key bytes).
+Future<FleetVaultSummary> fleetVaultSummary() =>
+    RustLib.instance.api.crateApiFleetVaultSummary();
+
+/// Returns the redacted vault summary for a single device (resolved by canonical
+/// hardware key or route alias, zero secret key bytes).
+Future<FleetVaultDeviceSummary?> fleetDeviceVaultSummary({
+  required String deviceKey,
+}) =>
+    RustLib.instance.api.crateApiFleetDeviceVaultSummary(deviceKey: deviceKey);
+
+/// Executes a protected host FW 3.0 SEC2 claim in Rust using the `OD-33` SQLite
+/// vault. Secret key material is generated and wrapped strictly inside Rust and
+/// never returned to Flutter.
+Future<FleetClaimActionResult> fleetClaimDeviceSec2({
+  required String deviceKey,
+  String? displayName,
+  String? firmwareVersion,
+  required String routeKind,
+  BigInt? sessionTtlMs,
+  BigInt? jobId,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiFleetClaimDeviceSec2(
+  deviceKey: deviceKey,
+  displayName: displayName,
+  firmwareVersion: firmwareVersion,
+  routeKind: routeKind,
+  sessionTtlMs: sessionTtlMs,
+  jobId: jobId,
+  nowMs: nowMs,
+);
+
+/// Marks a device as locked out in the vault while preserving its canonical
+/// identity and route aliases for reconnect.
+Future<FleetClaimActionResult> fleetMarkDeviceLocked({
+  required String deviceKey,
+  String? displayName,
+  String? firmwareVersion,
+  required String routeKind,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiFleetMarkDeviceLocked(
+  deviceKey: deviceKey,
+  displayName: displayName,
+  firmwareVersion: firmwareVersion,
+  routeKind: routeKind,
+  nowMs: nowMs,
+);
+
+/// Unclaims a device in the vault, deleting stored key slots while preserving
+/// its canonical identity and route aliases.
+Future<FleetClaimActionResult> fleetUnclaimDevice({
+  required String deviceKey,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiFleetUnclaimDevice(
+  deviceKey: deviceKey,
+  nowMs: nowMs,
+);
+
+/// Rotates a claimed device's key in `slot` inside Rust and marks cached config
+/// as requiring reboot. Returns only redacted metadata.
+Future<FleetClaimActionResult> fleetRotateDeviceKey({
+  required String deviceKey,
+  required int slot,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiFleetRotateDeviceKey(
+  deviceKey: deviceKey,
+  slot: slot,
+  nowMs: nowMs,
+);
+
+/// Exports redacted vault metadata JSON (strictly zero secret key bytes).
+Future<String> fleetExportRedactedVaultJson() =>
+    RustLib.instance.api.crateApiFleetExportRedactedVaultJson();
+
+/// Records a telemetry observation for `device_key` into the bounded per-device
+/// ring buffer and returns the updated telemetry snapshot.
+DeviceTelemetrySnapshot fleetRecordTelemetry({
+  required String deviceKey,
+  required BigInt timestampMs,
+  int? batteryMv,
+  required int capacityEstimatorWire,
+  int? temperatureC,
+  int? rssi,
+  required String routeKind,
+}) => RustLib.instance.api.crateApiFleetRecordTelemetry(
+  deviceKey: deviceKey,
+  timestampMs: timestampMs,
+  batteryMv: batteryMv,
+  capacityEstimatorWire: capacityEstimatorWire,
+  temperatureC: temperatureC,
+  rssi: rssi,
+  routeKind: routeKind,
+);
+
+/// Returns the bounded telemetry history snapshot for a single device.
+DeviceTelemetrySnapshot fleetTelemetrySnapshot({required String deviceKey}) =>
+    RustLib.instance.api.crateApiFleetTelemetrySnapshot(deviceKey: deviceKey);
+
+/// Returns telemetry history snapshots for all devices observed in this process.
+List<DeviceTelemetrySnapshot> fleetTelemetrySnapshots() =>
+    RustLib.instance.api.crateApiFleetTelemetrySnapshots();
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>>
 abstract class BleLink implements RustOpaqueInterface {

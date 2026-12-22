@@ -9,6 +9,7 @@ import 'ble.dart';
 import 'dart:async';
 import 'dart:convert';
 
+import 'fleet.dart';
 import 'frb_generated.dart';
 import 'frb_generated.io.dart'
     if (dart.library.js_interop) 'frb_generated.web.dart';
@@ -70,7 +71,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1651817101;
+  int get rustContentHash => 652788866;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -177,6 +178,61 @@ abstract class RustLibApi extends BaseApi {
   });
 
   bool crateApiCancelUpload({required BigInt jobId});
+
+  Future<FleetClaimActionResult> crateApiFleetClaimDeviceSec2({
+    required String deviceKey,
+    String? displayName,
+    String? firmwareVersion,
+    required String routeKind,
+    BigInt? sessionTtlMs,
+    BigInt? jobId,
+    required BigInt nowMs,
+  });
+
+  Future<FleetVaultDeviceSummary?> crateApiFleetDeviceVaultSummary({
+    required String deviceKey,
+  });
+
+  Future<String> crateApiFleetExportRedactedVaultJson();
+
+  Future<FleetClaimActionResult> crateApiFleetMarkDeviceLocked({
+    required String deviceKey,
+    String? displayName,
+    String? firmwareVersion,
+    required String routeKind,
+    required BigInt nowMs,
+  });
+
+  DeviceTelemetrySnapshot crateApiFleetRecordTelemetry({
+    required String deviceKey,
+    required BigInt timestampMs,
+    int? batteryMv,
+    required int capacityEstimatorWire,
+    int? temperatureC,
+    int? rssi,
+    required String routeKind,
+  });
+
+  Future<FleetClaimActionResult> crateApiFleetRotateDeviceKey({
+    required String deviceKey,
+    required int slot,
+    required BigInt nowMs,
+  });
+
+  DeviceTelemetrySnapshot crateApiFleetTelemetrySnapshot({
+    required String deviceKey,
+  });
+
+  List<DeviceTelemetrySnapshot> crateApiFleetTelemetrySnapshots();
+
+  Future<FleetClaimActionResult> crateApiFleetUnclaimDevice({
+    required String deviceKey,
+    required BigInt nowMs,
+  });
+
+  Future<FleetVaultSummary> crateApiFleetVaultInit({required String storePath});
+
+  Future<FleetVaultSummary> crateApiFleetVaultSummary();
 
   bool crateApiIsJobCancelled({required BigInt jobId});
 
@@ -1020,13 +1076,421 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "cancel_upload", argNames: ["jobId"]);
 
   @override
+  Future<FleetClaimActionResult> crateApiFleetClaimDeviceSec2({
+    required String deviceKey,
+    String? displayName,
+    String? firmwareVersion,
+    required String routeKind,
+    BigInt? sessionTtlMs,
+    BigInt? jobId,
+    required BigInt nowMs,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_opt_String(displayName, serializer);
+          sse_encode_opt_String(firmwareVersion, serializer);
+          sse_encode_String(routeKind, serializer);
+          sse_encode_opt_box_autoadd_u_64(sessionTtlMs, serializer);
+          sse_encode_opt_box_autoadd_u_64(jobId, serializer);
+          sse_encode_u_64(nowMs, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 25,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_fleet_claim_action_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetClaimDeviceSec2ConstMeta,
+        argValues: [
+          deviceKey,
+          displayName,
+          firmwareVersion,
+          routeKind,
+          sessionTtlMs,
+          jobId,
+          nowMs,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetClaimDeviceSec2ConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_claim_device_sec2",
+        argNames: [
+          "deviceKey",
+          "displayName",
+          "firmwareVersion",
+          "routeKind",
+          "sessionTtlMs",
+          "jobId",
+          "nowMs",
+        ],
+      );
+
+  @override
+  Future<FleetVaultDeviceSummary?> crateApiFleetDeviceVaultSummary({
+    required String deviceKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 26,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_opt_box_autoadd_fleet_vault_device_summary,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetDeviceVaultSummaryConstMeta,
+        argValues: [deviceKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetDeviceVaultSummaryConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_device_vault_summary",
+        argNames: ["deviceKey"],
+      );
+
+  @override
+  Future<String> crateApiFleetExportRedactedVaultJson() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 27,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetExportRedactedVaultJsonConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetExportRedactedVaultJsonConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_export_redacted_vault_json",
+        argNames: [],
+      );
+
+  @override
+  Future<FleetClaimActionResult> crateApiFleetMarkDeviceLocked({
+    required String deviceKey,
+    String? displayName,
+    String? firmwareVersion,
+    required String routeKind,
+    required BigInt nowMs,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_opt_String(displayName, serializer);
+          sse_encode_opt_String(firmwareVersion, serializer);
+          sse_encode_String(routeKind, serializer);
+          sse_encode_u_64(nowMs, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 28,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_fleet_claim_action_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetMarkDeviceLockedConstMeta,
+        argValues: [deviceKey, displayName, firmwareVersion, routeKind, nowMs],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetMarkDeviceLockedConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_mark_device_locked",
+        argNames: [
+          "deviceKey",
+          "displayName",
+          "firmwareVersion",
+          "routeKind",
+          "nowMs",
+        ],
+      );
+
+  @override
+  DeviceTelemetrySnapshot crateApiFleetRecordTelemetry({
+    required String deviceKey,
+    required BigInt timestampMs,
+    int? batteryMv,
+    required int capacityEstimatorWire,
+    int? temperatureC,
+    int? rssi,
+    required String routeKind,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_u_64(timestampMs, serializer);
+          sse_encode_opt_box_autoadd_u_16(batteryMv, serializer);
+          sse_encode_u_8(capacityEstimatorWire, serializer);
+          sse_encode_opt_box_autoadd_i_8(temperatureC, serializer);
+          sse_encode_opt_box_autoadd_i_16(rssi, serializer);
+          sse_encode_String(routeKind, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_device_telemetry_snapshot,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiFleetRecordTelemetryConstMeta,
+        argValues: [
+          deviceKey,
+          timestampMs,
+          batteryMv,
+          capacityEstimatorWire,
+          temperatureC,
+          rssi,
+          routeKind,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetRecordTelemetryConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_record_telemetry",
+        argNames: [
+          "deviceKey",
+          "timestampMs",
+          "batteryMv",
+          "capacityEstimatorWire",
+          "temperatureC",
+          "rssi",
+          "routeKind",
+        ],
+      );
+
+  @override
+  Future<FleetClaimActionResult> crateApiFleetRotateDeviceKey({
+    required String deviceKey,
+    required int slot,
+    required BigInt nowMs,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_u_8(slot, serializer);
+          sse_encode_u_64(nowMs, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 30,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_fleet_claim_action_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetRotateDeviceKeyConstMeta,
+        argValues: [deviceKey, slot, nowMs],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetRotateDeviceKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_rotate_device_key",
+        argNames: ["deviceKey", "slot", "nowMs"],
+      );
+
+  @override
+  DeviceTelemetrySnapshot crateApiFleetTelemetrySnapshot({
+    required String deviceKey,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_device_telemetry_snapshot,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiFleetTelemetrySnapshotConstMeta,
+        argValues: [deviceKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetTelemetrySnapshotConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_telemetry_snapshot",
+        argNames: ["deviceKey"],
+      );
+
+  @override
+  List<DeviceTelemetrySnapshot> crateApiFleetTelemetrySnapshots() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_device_telemetry_snapshot,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiFleetTelemetrySnapshotsConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetTelemetrySnapshotsConstMeta =>
+      const TaskConstMeta(debugName: "fleet_telemetry_snapshots", argNames: []);
+
+  @override
+  Future<FleetClaimActionResult> crateApiFleetUnclaimDevice({
+    required String deviceKey,
+    required BigInt nowMs,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_u_64(nowMs, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 33,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_fleet_claim_action_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetUnclaimDeviceConstMeta,
+        argValues: [deviceKey, nowMs],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetUnclaimDeviceConstMeta => const TaskConstMeta(
+    debugName: "fleet_unclaim_device",
+    argNames: ["deviceKey", "nowMs"],
+  );
+
+  @override
+  Future<FleetVaultSummary> crateApiFleetVaultInit({
+    required String storePath,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(storePath, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 34,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_fleet_vault_summary,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetVaultInitConstMeta,
+        argValues: [storePath],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetVaultInitConstMeta => const TaskConstMeta(
+    debugName: "fleet_vault_init",
+    argNames: ["storePath"],
+  );
+
+  @override
+  Future<FleetVaultSummary> crateApiFleetVaultSummary() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 35,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_fleet_vault_summary,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetVaultSummaryConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetVaultSummaryConstMeta =>
+      const TaskConstMeta(debugName: "fleet_vault_summary", argNames: []);
+
+  @override
   bool crateApiIsJobCancelled({required BigInt jobId}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1054,7 +1518,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 37,
             port: port_,
           );
         },
@@ -1092,7 +1556,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 38,
             port: port_,
           );
         },
@@ -1124,7 +1588,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 39,
             port: port_,
           );
         },
@@ -1151,7 +1615,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_bridge_device_info,
@@ -1187,7 +1651,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 41,
             port: port_,
           );
         },
@@ -1235,7 +1699,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 31,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1269,7 +1733,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 32,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1305,7 +1769,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 33,
+              funcId: 44,
               port: port_,
             );
           },
@@ -1335,7 +1799,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 34)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 45)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -1363,7 +1827,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 46,
             port: port_,
           );
         },
@@ -1396,7 +1860,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 47,
             port: port_,
           );
         },
@@ -1429,7 +1893,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 37,
+              funcId: 48,
               port: port_,
             );
           },
@@ -1463,7 +1927,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 49,
             port: port_,
           );
         },
@@ -1490,7 +1954,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 50)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -1516,7 +1980,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(canonicalTargetId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 51)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1550,7 +2014,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(ownerId, serializer);
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(connectionGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 41)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 52)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1594,7 +2058,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(ownerId, serializer);
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(connectionGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 42)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 53)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1630,7 +2094,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(ownerId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 43)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 54)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -1666,7 +2130,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(jobId, serializer);
           sse_encode_String(routeKind, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 44)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 55)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_target_lease_grant,
@@ -1882,6 +2346,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  FleetVaultDeviceSummary dco_decode_box_autoadd_fleet_vault_device_summary(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_fleet_vault_device_summary(raw);
+  }
+
+  @protected
   int dco_decode_box_autoadd_i_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -1965,6 +2437,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DeviceTelemetrySnapshot dco_decode_device_telemetry_snapshot(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    return DeviceTelemetrySnapshot(
+      hardwareKey: dco_decode_String(arr[0]),
+      latestTimestampMs: dco_decode_opt_box_autoadd_u_64(arr[1]),
+      latestBatteryMv: dco_decode_opt_box_autoadd_u_16(arr[2]),
+      latestBatteryPercent: dco_decode_opt_box_autoadd_u_8(arr[3]),
+      latestTemperatureC: dco_decode_opt_box_autoadd_i_8(arr[4]),
+      latestRssi: dco_decode_opt_box_autoadd_i_16(arr[5]),
+      sampleCount: dco_decode_u_32(arr[6]),
+      samples: dco_decode_list_telemetry_sample(arr[7]),
+    );
+  }
+
+  @protected
   DiscoveredDisplay dco_decode_discovered_display(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -2025,6 +2515,109 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   double dco_decode_f_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as double;
+  }
+
+  @protected
+  FleetClaimActionResult dco_decode_fleet_claim_action_result(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    return FleetClaimActionResult(
+      hardwareKey: dco_decode_String(arr[0]),
+      outcome: dco_decode_String(arr[1]),
+      claimState: dco_decode_String(arr[2]),
+      keySlot: dco_decode_opt_box_autoadd_u_8(arr[3]),
+      keyGeneration: dco_decode_opt_box_autoadd_u_64(arr[4]),
+      needsRebootAfterWrite: dco_decode_bool(arr[5]),
+      message: dco_decode_String(arr[6]),
+      summary: dco_decode_opt_box_autoadd_fleet_vault_device_summary(arr[7]),
+    );
+  }
+
+  @protected
+  FleetCompatibilityInfo dco_decode_fleet_compatibility_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    return FleetCompatibilityInfo(
+      firmwareVersion: dco_decode_opt_String(arr[0]),
+      fw3Sec2Capable: dco_decode_bool(arr[1]),
+      supportsPipe: dco_decode_bool(arr[2]),
+      supportsCompression: dco_decode_bool(arr[3]),
+      supportsPartial: dco_decode_bool(arr[4]),
+      supportsFastRefresh: dco_decode_bool(arr[5]),
+      panelWidth: dco_decode_opt_box_autoadd_u_16(arr[6]),
+      panelHeight: dco_decode_opt_box_autoadd_u_16(arr[7]),
+      colorSchemeWire: dco_decode_opt_box_autoadd_u_8(arr[8]),
+    );
+  }
+
+  @protected
+  FleetDeviceAliasInfo dco_decode_fleet_device_alias_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return FleetDeviceAliasInfo(
+      routeKey: dco_decode_String(arr[0]),
+      routeKind: dco_decode_String(arr[1]),
+      lastSeenMs: dco_decode_u_64(arr[2]),
+    );
+  }
+
+  @protected
+  FleetKeySlotInfo dco_decode_fleet_key_slot_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return FleetKeySlotInfo(
+      slot: dco_decode_u_8(arr[0]),
+      kind: dco_decode_String(arr[1]),
+      generation: dco_decode_u_64(arr[2]),
+      createdAtMs: dco_decode_u_64(arr[3]),
+      rotatedAtMs: dco_decode_opt_box_autoadd_u_64(arr[4]),
+    );
+  }
+
+  @protected
+  FleetVaultDeviceSummary dco_decode_fleet_vault_device_summary(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 13)
+      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    return FleetVaultDeviceSummary(
+      hardwareKey: dco_decode_String(arr[0]),
+      displayName: dco_decode_opt_String(arr[1]),
+      firmwareVersion: dco_decode_opt_String(arr[2]),
+      claimState: dco_decode_String(arr[3]),
+      authProtocol: dco_decode_String(arr[4]),
+      sessionTtlMs: dco_decode_opt_box_autoadd_u_64(arr[5]),
+      updatedAtMs: dco_decode_u_64(arr[6]),
+      aliases: dco_decode_list_fleet_device_alias_info(arr[7]),
+      keySlots: dco_decode_list_fleet_key_slot_info(arr[8]),
+      hasCachedConfig: dco_decode_bool(arr[9]),
+      configRevision: dco_decode_opt_box_autoadd_u_64(arr[10]),
+      needsRebootAfterWrite: dco_decode_bool(arr[11]),
+      compatibility: dco_decode_fleet_compatibility_info(arr[12]),
+    );
+  }
+
+  @protected
+  FleetVaultSummary dco_decode_fleet_vault_summary(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return FleetVaultSummary(
+      vaultInitialized: dco_decode_bool(arr[0]),
+      claimedCount: dco_decode_u_32(arr[1]),
+      lockedCount: dco_decode_u_32(arr[2]),
+      unclaimedCount: dco_decode_u_32(arr[3]),
+      devices: dco_decode_list_fleet_vault_device_summary(arr[4]),
+    );
   }
 
   @protected
@@ -2105,6 +2698,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<DeviceTelemetrySnapshot> dco_decode_list_device_telemetry_snapshot(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_device_telemetry_snapshot)
+        .toList();
+  }
+
+  @protected
   List<DiscoveredDisplay> dco_decode_list_discovered_display(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_discovered_display).toList();
@@ -2114,6 +2717,32 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<DisplayDriveMode> dco_decode_list_display_drive_mode(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_display_drive_mode).toList();
+  }
+
+  @protected
+  List<FleetDeviceAliasInfo> dco_decode_list_fleet_device_alias_info(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_fleet_device_alias_info)
+        .toList();
+  }
+
+  @protected
+  List<FleetKeySlotInfo> dco_decode_list_fleet_key_slot_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_fleet_key_slot_info).toList();
+  }
+
+  @protected
+  List<FleetVaultDeviceSummary> dco_decode_list_fleet_vault_device_summary(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_fleet_vault_device_summary)
+        .toList();
   }
 
   @protected
@@ -2141,6 +2770,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<TelemetrySample> dco_decode_list_telemetry_sample(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_telemetry_sample).toList();
+  }
+
+  @protected
   String? dco_decode_opt_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_String(raw);
@@ -2158,6 +2793,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   double? dco_decode_opt_box_autoadd_f_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_f_64(raw);
+  }
+
+  @protected
+  FleetVaultDeviceSummary?
+  dco_decode_opt_box_autoadd_fleet_vault_device_summary(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_fleet_vault_device_summary(raw);
   }
 
   @protected
@@ -2311,6 +2955,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       holderOwnerId: dco_decode_opt_box_autoadd_u_64(arr[5]),
       holderRoute: dco_decode_opt_String(arr[6]),
       holderRetiring: dco_decode_bool(arr[7]),
+    );
+  }
+
+  @protected
+  TelemetrySample dco_decode_telemetry_sample(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return TelemetrySample(
+      timestampMs: dco_decode_u_64(arr[0]),
+      batteryMv: dco_decode_opt_box_autoadd_u_16(arr[1]),
+      batteryPercent: dco_decode_opt_box_autoadd_u_8(arr[2]),
+      temperatureC: dco_decode_opt_box_autoadd_i_8(arr[3]),
+      rssi: dco_decode_opt_box_autoadd_i_16(arr[4]),
+      routeKind: dco_decode_String(arr[5]),
     );
   }
 
@@ -2675,6 +3335,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  FleetVaultDeviceSummary sse_decode_box_autoadd_fleet_vault_device_summary(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_fleet_vault_device_summary(deserializer));
+  }
+
+  @protected
   int sse_decode_box_autoadd_i_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_i_16(deserializer));
@@ -2768,6 +3436,31 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DeviceTelemetrySnapshot sse_decode_device_telemetry_snapshot(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_hardwareKey = sse_decode_String(deserializer);
+    var var_latestTimestampMs = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_latestBatteryMv = sse_decode_opt_box_autoadd_u_16(deserializer);
+    var var_latestBatteryPercent = sse_decode_opt_box_autoadd_u_8(deserializer);
+    var var_latestTemperatureC = sse_decode_opt_box_autoadd_i_8(deserializer);
+    var var_latestRssi = sse_decode_opt_box_autoadd_i_16(deserializer);
+    var var_sampleCount = sse_decode_u_32(deserializer);
+    var var_samples = sse_decode_list_telemetry_sample(deserializer);
+    return DeviceTelemetrySnapshot(
+      hardwareKey: var_hardwareKey,
+      latestTimestampMs: var_latestTimestampMs,
+      latestBatteryMv: var_latestBatteryMv,
+      latestBatteryPercent: var_latestBatteryPercent,
+      latestTemperatureC: var_latestTemperatureC,
+      latestRssi: var_latestRssi,
+      sampleCount: var_sampleCount,
+      samples: var_samples,
+    );
+  }
+
+  @protected
   DiscoveredDisplay sse_decode_discovered_display(
     SseDeserializer deserializer,
   ) {
@@ -2850,6 +3543,148 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   double sse_decode_f_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getFloat64();
+  }
+
+  @protected
+  FleetClaimActionResult sse_decode_fleet_claim_action_result(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_hardwareKey = sse_decode_String(deserializer);
+    var var_outcome = sse_decode_String(deserializer);
+    var var_claimState = sse_decode_String(deserializer);
+    var var_keySlot = sse_decode_opt_box_autoadd_u_8(deserializer);
+    var var_keyGeneration = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_needsRebootAfterWrite = sse_decode_bool(deserializer);
+    var var_message = sse_decode_String(deserializer);
+    var var_summary = sse_decode_opt_box_autoadd_fleet_vault_device_summary(
+      deserializer,
+    );
+    return FleetClaimActionResult(
+      hardwareKey: var_hardwareKey,
+      outcome: var_outcome,
+      claimState: var_claimState,
+      keySlot: var_keySlot,
+      keyGeneration: var_keyGeneration,
+      needsRebootAfterWrite: var_needsRebootAfterWrite,
+      message: var_message,
+      summary: var_summary,
+    );
+  }
+
+  @protected
+  FleetCompatibilityInfo sse_decode_fleet_compatibility_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_firmwareVersion = sse_decode_opt_String(deserializer);
+    var var_fw3Sec2Capable = sse_decode_bool(deserializer);
+    var var_supportsPipe = sse_decode_bool(deserializer);
+    var var_supportsCompression = sse_decode_bool(deserializer);
+    var var_supportsPartial = sse_decode_bool(deserializer);
+    var var_supportsFastRefresh = sse_decode_bool(deserializer);
+    var var_panelWidth = sse_decode_opt_box_autoadd_u_16(deserializer);
+    var var_panelHeight = sse_decode_opt_box_autoadd_u_16(deserializer);
+    var var_colorSchemeWire = sse_decode_opt_box_autoadd_u_8(deserializer);
+    return FleetCompatibilityInfo(
+      firmwareVersion: var_firmwareVersion,
+      fw3Sec2Capable: var_fw3Sec2Capable,
+      supportsPipe: var_supportsPipe,
+      supportsCompression: var_supportsCompression,
+      supportsPartial: var_supportsPartial,
+      supportsFastRefresh: var_supportsFastRefresh,
+      panelWidth: var_panelWidth,
+      panelHeight: var_panelHeight,
+      colorSchemeWire: var_colorSchemeWire,
+    );
+  }
+
+  @protected
+  FleetDeviceAliasInfo sse_decode_fleet_device_alias_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_routeKey = sse_decode_String(deserializer);
+    var var_routeKind = sse_decode_String(deserializer);
+    var var_lastSeenMs = sse_decode_u_64(deserializer);
+    return FleetDeviceAliasInfo(
+      routeKey: var_routeKey,
+      routeKind: var_routeKind,
+      lastSeenMs: var_lastSeenMs,
+    );
+  }
+
+  @protected
+  FleetKeySlotInfo sse_decode_fleet_key_slot_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_slot = sse_decode_u_8(deserializer);
+    var var_kind = sse_decode_String(deserializer);
+    var var_generation = sse_decode_u_64(deserializer);
+    var var_createdAtMs = sse_decode_u_64(deserializer);
+    var var_rotatedAtMs = sse_decode_opt_box_autoadd_u_64(deserializer);
+    return FleetKeySlotInfo(
+      slot: var_slot,
+      kind: var_kind,
+      generation: var_generation,
+      createdAtMs: var_createdAtMs,
+      rotatedAtMs: var_rotatedAtMs,
+    );
+  }
+
+  @protected
+  FleetVaultDeviceSummary sse_decode_fleet_vault_device_summary(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_hardwareKey = sse_decode_String(deserializer);
+    var var_displayName = sse_decode_opt_String(deserializer);
+    var var_firmwareVersion = sse_decode_opt_String(deserializer);
+    var var_claimState = sse_decode_String(deserializer);
+    var var_authProtocol = sse_decode_String(deserializer);
+    var var_sessionTtlMs = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_updatedAtMs = sse_decode_u_64(deserializer);
+    var var_aliases = sse_decode_list_fleet_device_alias_info(deserializer);
+    var var_keySlots = sse_decode_list_fleet_key_slot_info(deserializer);
+    var var_hasCachedConfig = sse_decode_bool(deserializer);
+    var var_configRevision = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_needsRebootAfterWrite = sse_decode_bool(deserializer);
+    var var_compatibility = sse_decode_fleet_compatibility_info(deserializer);
+    return FleetVaultDeviceSummary(
+      hardwareKey: var_hardwareKey,
+      displayName: var_displayName,
+      firmwareVersion: var_firmwareVersion,
+      claimState: var_claimState,
+      authProtocol: var_authProtocol,
+      sessionTtlMs: var_sessionTtlMs,
+      updatedAtMs: var_updatedAtMs,
+      aliases: var_aliases,
+      keySlots: var_keySlots,
+      hasCachedConfig: var_hasCachedConfig,
+      configRevision: var_configRevision,
+      needsRebootAfterWrite: var_needsRebootAfterWrite,
+      compatibility: var_compatibility,
+    );
+  }
+
+  @protected
+  FleetVaultSummary sse_decode_fleet_vault_summary(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_vaultInitialized = sse_decode_bool(deserializer);
+    var var_claimedCount = sse_decode_u_32(deserializer);
+    var var_lockedCount = sse_decode_u_32(deserializer);
+    var var_unclaimedCount = sse_decode_u_32(deserializer);
+    var var_devices = sse_decode_list_fleet_vault_device_summary(deserializer);
+    return FleetVaultSummary(
+      vaultInitialized: var_vaultInitialized,
+      claimedCount: var_claimedCount,
+      lockedCount: var_lockedCount,
+      unclaimedCount: var_unclaimedCount,
+      devices: var_devices,
+    );
   }
 
   @protected
@@ -2967,6 +3802,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<DeviceTelemetrySnapshot> sse_decode_list_device_telemetry_snapshot(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <DeviceTelemetrySnapshot>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_device_telemetry_snapshot(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<DiscoveredDisplay> sse_decode_list_discovered_display(
     SseDeserializer deserializer,
   ) {
@@ -2990,6 +3839,48 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <DisplayDriveMode>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_display_drive_mode(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<FleetDeviceAliasInfo> sse_decode_list_fleet_device_alias_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <FleetDeviceAliasInfo>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_fleet_device_alias_info(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<FleetKeySlotInfo> sse_decode_list_fleet_key_slot_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <FleetKeySlotInfo>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_fleet_key_slot_info(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<FleetVaultDeviceSummary> sse_decode_list_fleet_vault_device_summary(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <FleetVaultDeviceSummary>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_fleet_vault_device_summary(deserializer));
     }
     return ans_;
   }
@@ -3030,6 +3921,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<TelemetrySample> sse_decode_list_telemetry_sample(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <TelemetrySample>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_telemetry_sample(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -3059,6 +3964,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_f_64(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  FleetVaultDeviceSummary?
+  sse_decode_opt_box_autoadd_fleet_vault_device_summary(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_fleet_vault_device_summary(deserializer));
     } else {
       return null;
     }
@@ -3294,6 +4213,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       holderOwnerId: var_holderOwnerId,
       holderRoute: var_holderRoute,
       holderRetiring: var_holderRetiring,
+    );
+  }
+
+  @protected
+  TelemetrySample sse_decode_telemetry_sample(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_timestampMs = sse_decode_u_64(deserializer);
+    var var_batteryMv = sse_decode_opt_box_autoadd_u_16(deserializer);
+    var var_batteryPercent = sse_decode_opt_box_autoadd_u_8(deserializer);
+    var var_temperatureC = sse_decode_opt_box_autoadd_i_8(deserializer);
+    var var_rssi = sse_decode_opt_box_autoadd_i_16(deserializer);
+    var var_routeKind = sse_decode_String(deserializer);
+    return TelemetrySample(
+      timestampMs: var_timestampMs,
+      batteryMv: var_batteryMv,
+      batteryPercent: var_batteryPercent,
+      temperatureC: var_temperatureC,
+      rssi: var_rssi,
+      routeKind: var_routeKind,
     );
   }
 
@@ -3713,6 +4651,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_fleet_vault_device_summary(
+    FleetVaultDeviceSummary self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_fleet_vault_device_summary(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_i_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_16(self, serializer);
@@ -3802,6 +4749,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_device_telemetry_snapshot(
+    DeviceTelemetrySnapshot self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.hardwareKey, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.latestTimestampMs, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.latestBatteryMv, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.latestBatteryPercent, serializer);
+    sse_encode_opt_box_autoadd_i_8(self.latestTemperatureC, serializer);
+    sse_encode_opt_box_autoadd_i_16(self.latestRssi, serializer);
+    sse_encode_u_32(self.sampleCount, serializer);
+    sse_encode_list_telemetry_sample(self.samples, serializer);
+  }
+
+  @protected
   void sse_encode_discovered_display(
     DiscoveredDisplay self,
     SseSerializer serializer,
@@ -3856,6 +4819,100 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_f_64(double self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putFloat64(self);
+  }
+
+  @protected
+  void sse_encode_fleet_claim_action_result(
+    FleetClaimActionResult self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.hardwareKey, serializer);
+    sse_encode_String(self.outcome, serializer);
+    sse_encode_String(self.claimState, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.keySlot, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.keyGeneration, serializer);
+    sse_encode_bool(self.needsRebootAfterWrite, serializer);
+    sse_encode_String(self.message, serializer);
+    sse_encode_opt_box_autoadd_fleet_vault_device_summary(
+      self.summary,
+      serializer,
+    );
+  }
+
+  @protected
+  void sse_encode_fleet_compatibility_info(
+    FleetCompatibilityInfo self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_String(self.firmwareVersion, serializer);
+    sse_encode_bool(self.fw3Sec2Capable, serializer);
+    sse_encode_bool(self.supportsPipe, serializer);
+    sse_encode_bool(self.supportsCompression, serializer);
+    sse_encode_bool(self.supportsPartial, serializer);
+    sse_encode_bool(self.supportsFastRefresh, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.panelWidth, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.panelHeight, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.colorSchemeWire, serializer);
+  }
+
+  @protected
+  void sse_encode_fleet_device_alias_info(
+    FleetDeviceAliasInfo self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.routeKey, serializer);
+    sse_encode_String(self.routeKind, serializer);
+    sse_encode_u_64(self.lastSeenMs, serializer);
+  }
+
+  @protected
+  void sse_encode_fleet_key_slot_info(
+    FleetKeySlotInfo self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_8(self.slot, serializer);
+    sse_encode_String(self.kind, serializer);
+    sse_encode_u_64(self.generation, serializer);
+    sse_encode_u_64(self.createdAtMs, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.rotatedAtMs, serializer);
+  }
+
+  @protected
+  void sse_encode_fleet_vault_device_summary(
+    FleetVaultDeviceSummary self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.hardwareKey, serializer);
+    sse_encode_opt_String(self.displayName, serializer);
+    sse_encode_opt_String(self.firmwareVersion, serializer);
+    sse_encode_String(self.claimState, serializer);
+    sse_encode_String(self.authProtocol, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.sessionTtlMs, serializer);
+    sse_encode_u_64(self.updatedAtMs, serializer);
+    sse_encode_list_fleet_device_alias_info(self.aliases, serializer);
+    sse_encode_list_fleet_key_slot_info(self.keySlots, serializer);
+    sse_encode_bool(self.hasCachedConfig, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.configRevision, serializer);
+    sse_encode_bool(self.needsRebootAfterWrite, serializer);
+    sse_encode_fleet_compatibility_info(self.compatibility, serializer);
+  }
+
+  @protected
+  void sse_encode_fleet_vault_summary(
+    FleetVaultSummary self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self.vaultInitialized, serializer);
+    sse_encode_u_32(self.claimedCount, serializer);
+    sse_encode_u_32(self.lockedCount, serializer);
+    sse_encode_u_32(self.unclaimedCount, serializer);
+    sse_encode_list_fleet_vault_device_summary(self.devices, serializer);
   }
 
   @protected
@@ -3944,6 +5001,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_device_telemetry_snapshot(
+    List<DeviceTelemetrySnapshot> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_device_telemetry_snapshot(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_discovered_display(
     List<DiscoveredDisplay> self,
     SseSerializer serializer,
@@ -3964,6 +5033,42 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_display_drive_mode(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_fleet_device_alias_info(
+    List<FleetDeviceAliasInfo> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_fleet_device_alias_info(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_fleet_key_slot_info(
+    List<FleetKeySlotInfo> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_fleet_key_slot_info(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_fleet_vault_device_summary(
+    List<FleetVaultDeviceSummary> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_fleet_vault_device_summary(item, serializer);
     }
   }
 
@@ -4012,6 +5117,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_telemetry_sample(
+    List<TelemetrySample> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_telemetry_sample(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -4041,6 +5158,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_f_64(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_fleet_vault_device_summary(
+    FleetVaultDeviceSummary? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_fleet_vault_device_summary(self, serializer);
     }
   }
 
@@ -4220,6 +5350,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_u_64(self.holderOwnerId, serializer);
     sse_encode_opt_String(self.holderRoute, serializer);
     sse_encode_bool(self.holderRetiring, serializer);
+  }
+
+  @protected
+  void sse_encode_telemetry_sample(
+    TelemetrySample self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.timestampMs, serializer);
+    sse_encode_opt_box_autoadd_u_16(self.batteryMv, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.batteryPercent, serializer);
+    sse_encode_opt_box_autoadd_i_8(self.temperatureC, serializer);
+    sse_encode_opt_box_autoadd_i_16(self.rssi, serializer);
+    sse_encode_String(self.routeKind, serializer);
   }
 
   @protected

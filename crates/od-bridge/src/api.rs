@@ -22,6 +22,10 @@ pub use crate::ble::{
     BleUploadSessionRequest, DiscoveredDisplay, DisplayDriveMode, ProbedDisplayConfig,
     TargetLeaseGrant, TransferProgressEvent, TransferSessionReport, TransportTimeoutBudget,
 };
+pub use crate::fleet::{
+    DeviceTelemetrySnapshot, FleetClaimActionResult, FleetCompatibilityInfo, FleetDeviceAliasInfo,
+    FleetKeySlotInfo, FleetVaultDeviceSummary, FleetVaultSummary, TelemetrySample,
+};
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 
 /// Device summary returned by Rust discovery (`OD-42`).
@@ -688,7 +692,13 @@ pub fn ble_scan_stop(scan_gen: u64) {
 /// Normalize and ingest one BLE advertisement (`OD-31` / `OD-104`).
 #[flutter_rust_bridge::frb(sync)]
 pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
-    crate::ble::ble_ingest_advertisement(input)
+    let res = crate::ble::ble_ingest_advertisement(input);
+    if res.accepted {
+        if let Some(ref tag) = res.tag {
+            crate::fleet::record_telemetry_from_adv(tag);
+        }
+    }
+    res
 }
 
 /// List deduplicated OpenDisplay BLE tags for the current scan generation.
@@ -893,6 +903,128 @@ pub fn mirror_store_mutate(
     let res =
         crate::mirror_store::mirror_store_mutate(std::path::Path::new(&store_path), op, now_ms)?;
     serde_json::to_string(&res).map_err(|e| e.to_string())
+}
+
+// ── Fleet Vault, FW 3.0 SEC2 Claiming & Telemetry History (OD-50) ───────────
+
+/// Initializes the shared SQLite device/key vault (`OD-33`) in the directory of
+/// `store_path` and returns the redacted fleet vault summary (zero secrets).
+pub fn fleet_vault_init(store_path: String) -> Result<FleetVaultSummary, String> {
+    crate::fleet::fleet_vault_init(store_path)
+}
+
+/// Returns the redacted fleet-wide vault summary (zero secret key bytes).
+pub fn fleet_vault_summary() -> Result<FleetVaultSummary, String> {
+    crate::fleet::fleet_vault_summary()
+}
+
+/// Returns the redacted vault summary for a single device (resolved by canonical
+/// hardware key or route alias, zero secret key bytes).
+pub fn fleet_device_vault_summary(
+    device_key: String,
+) -> Result<Option<FleetVaultDeviceSummary>, String> {
+    crate::fleet::fleet_device_vault_summary(device_key)
+}
+
+/// Executes a protected host FW 3.0 SEC2 claim in Rust using the `OD-33` SQLite
+/// vault. Secret key material is generated and wrapped strictly inside Rust and
+/// never returned to Flutter.
+#[allow(clippy::too_many_arguments)]
+pub fn fleet_claim_device_sec2(
+    device_key: String,
+    display_name: Option<String>,
+    firmware_version: Option<String>,
+    route_kind: String,
+    session_ttl_ms: Option<u64>,
+    job_id: Option<u64>,
+    now_ms: u64,
+) -> Result<FleetClaimActionResult, String> {
+    crate::fleet::fleet_claim_device_sec2(
+        device_key,
+        display_name,
+        firmware_version,
+        route_kind,
+        session_ttl_ms,
+        job_id,
+        now_ms,
+    )
+}
+
+/// Marks a device as locked out in the vault while preserving its canonical
+/// identity and route aliases for reconnect.
+pub fn fleet_mark_device_locked(
+    device_key: String,
+    display_name: Option<String>,
+    firmware_version: Option<String>,
+    route_kind: String,
+    now_ms: u64,
+) -> Result<FleetClaimActionResult, String> {
+    crate::fleet::fleet_mark_device_locked(
+        device_key,
+        display_name,
+        firmware_version,
+        route_kind,
+        now_ms,
+    )
+}
+
+/// Unclaims a device in the vault, deleting stored key slots while preserving
+/// its canonical identity and route aliases.
+pub fn fleet_unclaim_device(
+    device_key: String,
+    now_ms: u64,
+) -> Result<FleetClaimActionResult, String> {
+    crate::fleet::fleet_unclaim_device(device_key, now_ms)
+}
+
+/// Rotates a claimed device's key in `slot` inside Rust and marks cached config
+/// as requiring reboot. Returns only redacted metadata.
+pub fn fleet_rotate_device_key(
+    device_key: String,
+    slot: u8,
+    now_ms: u64,
+) -> Result<FleetClaimActionResult, String> {
+    crate::fleet::fleet_rotate_device_key(device_key, slot, now_ms)
+}
+
+/// Exports redacted vault metadata JSON (strictly zero secret key bytes).
+pub fn fleet_export_redacted_vault_json() -> Result<String, String> {
+    crate::fleet::fleet_export_redacted_vault_json()
+}
+
+/// Records a telemetry observation for `device_key` into the bounded per-device
+/// ring buffer and returns the updated telemetry snapshot.
+#[flutter_rust_bridge::frb(sync)]
+pub fn fleet_record_telemetry(
+    device_key: String,
+    timestamp_ms: u64,
+    battery_mv: Option<u16>,
+    capacity_estimator_wire: u8,
+    temperature_c: Option<i8>,
+    rssi: Option<i16>,
+    route_kind: String,
+) -> DeviceTelemetrySnapshot {
+    crate::fleet::fleet_record_telemetry(
+        device_key,
+        timestamp_ms,
+        battery_mv,
+        capacity_estimator_wire,
+        temperature_c,
+        rssi,
+        route_kind,
+    )
+}
+
+/// Returns the bounded telemetry history snapshot for a single device.
+#[flutter_rust_bridge::frb(sync)]
+pub fn fleet_telemetry_snapshot(device_key: String) -> DeviceTelemetrySnapshot {
+    crate::fleet::fleet_telemetry_snapshot(device_key)
+}
+
+/// Returns telemetry history snapshots for all devices observed in this process.
+#[flutter_rust_bridge::frb(sync)]
+pub fn fleet_telemetry_snapshots() -> Vec<DeviceTelemetrySnapshot> {
+    crate::fleet::fleet_telemetry_snapshots()
 }
 
 #[cfg(test)]
