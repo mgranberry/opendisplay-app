@@ -453,7 +453,8 @@ fn run_info(args: &[String]) -> u8 {
                     )
                     .expect("tcp discovery");
                 let mut clock = SystemAsyncClock::new();
-                let raw_transport = TcpTransport::new(ep.clone(), clock.clone());
+                let raw_transport = TcpTransport::new(ep.clone(), clock.clone())
+                    .with_connect_timeout(std::time::Duration::from_millis(probe_ms));
                 let mut transport =
                     Sec2AsyncTransport::new(raw_transport, encryption_key, max_payload);
                 let mut auth = FakeAuthenticator::always_succeed(None);
@@ -1100,9 +1101,11 @@ fn run_upload(args: &[String]) -> u8 {
                         return EXIT_USAGE;
                     }
                 };
+            let upload_timeout_ms = opts.timeout_ms.unwrap_or(10_000);
             let cfg = CoordinatorConfig {
-                refresh_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
-                upload_inactivity_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
+                connect_timeout_ms: upload_timeout_ms,
+                refresh_timeout_ms: upload_timeout_ms,
+                upload_inactivity_timeout_ms: upload_timeout_ms,
                 pipe_req_ack_every: opts
                     .pipe_ack_every
                     .unwrap_or(CoordinatorConfig::default().pipe_req_ack_every),
@@ -1131,7 +1134,8 @@ fn run_upload(args: &[String]) -> u8 {
                 )
                 .expect("tcp discovery");
             let mut clock = SystemAsyncClock::new();
-            let raw_transport = TcpTransport::new(ep, clock.clone());
+            let raw_transport = TcpTransport::new(ep, clock.clone())
+                .with_connect_timeout(std::time::Duration::from_millis(upload_timeout_ms));
             let mut transport =
                 Sec2AsyncTransport::new(raw_transport.clone(), opts.encryption_key, max_payload);
             let mut auth = FakeAuthenticator::always_succeed(None);

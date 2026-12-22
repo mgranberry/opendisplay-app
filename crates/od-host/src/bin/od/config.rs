@@ -523,7 +523,8 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         &ep,
     )?;
     let mut clock = SystemAsyncClock::new();
-    let raw_transport = TcpTransport::new(ep, clock.clone());
+    let raw_transport = TcpTransport::new(ep, clock.clone())
+        .with_connect_timeout(std::time::Duration::from_millis(args.timeout_ms));
     let mut transport = Sec2AsyncTransport::new(raw_transport, args.encryption_key, max_payload);
     block_on_single(drive_job(&mut coord, dev, &mut transport, &mut clock, spec)).map_err(runtime)
 }

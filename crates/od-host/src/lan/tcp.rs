@@ -24,10 +24,15 @@ use crate::update::{AsyncClock, AsyncTransport};
 
 use super::framing::{encode_lan_frame, LanFrameDecoder};
 
+/// Default per-attempt TCP connect timeout for [`TcpTransport`], matching
+/// [`crate::coordinator::types::CoordinatorConfig::default`].
+pub const DEFAULT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Connects to `addr` with `timeout`, retrying transient `ConnectionRefused`
-/// errors with short linear backoff so back-to-back TCP sessions against
-/// single-socket embedded servers (`embassy-net` `close()` -> `accept()`)
-/// succeed without race failures.
+/// errors with capped backoff until `timeout` expires so back-to-back TCP
+/// sessions against single-socket embedded servers (`embassy-net` `close()` ->
+/// `accept()`, or Thread/WiFi idle poll turnover) succeed without premature
+/// race failures.
 pub fn connect_tcp_with_retry(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
     const RETRY_DELAYS_MS: [u64; 5] = [50, 100, 150, 200, 250];
     let deadline = Instant::now() + timeout;
@@ -42,16 +47,14 @@ pub fn connect_tcp_with_retry(addr: SocketAddr, timeout: Duration) -> std::io::R
         }
         match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => return Ok(stream),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::ConnectionRefused
-                    && attempt < RETRY_DELAYS_MS.len() =>
-            {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     return Err(err);
                 }
-                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]).min(rem));
-                attempt += 1;
+                let delay_ms = RETRY_DELAYS_MS[attempt.min(RETRY_DELAYS_MS.len() - 1)];
+                thread::sleep(Duration::from_millis(delay_ms).min(rem));
+                attempt = attempt.saturating_add(1);
             }
             Err(err) => return Err(err),
         }
@@ -147,6 +150,7 @@ impl Drop for ActiveTcpLink {
 #[derive(Clone)]
 pub struct TcpTransport {
     endpoint: String,
+    connect_timeout: Duration,
     queue: Arc<Mutex<TcpEventQueue>>,
     link: Arc<Mutex<Option<ActiveTcpLink>>>,
     next_handle: Arc<Mutex<u64>>,
@@ -161,6 +165,7 @@ impl TcpTransport {
         let trace_origin_us = clock.now_ms() * 1_000;
         Self {
             endpoint: endpoint.into(),
+            connect_timeout: DEFAULT_TCP_CONNECT_TIMEOUT,
             queue: Arc::new(Mutex::new(TcpEventQueue {
                 events: VecDeque::new(),
                 waker: None,
@@ -173,6 +178,13 @@ impl TcpTransport {
             attempt_origin_us: Arc::new(Mutex::new(trace_origin_us)),
             metrics: Arc::new(Mutex::new(TransportMetrics::default())),
         }
+    }
+
+    /// Sets the TCP connect timeout (including `ConnectionRefused` retry budget).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     pub fn reset_attempt_metrics(&self) {
@@ -276,7 +288,7 @@ impl AsyncTransport for TcpTransport {
                         .map_err(|e| e.to_string())
                         .and_then(|mut it| it.next().ok_or_else(|| "no resolved address".into()));
                     match addr_res.and_then(|a| {
-                        connect_tcp_with_retry(a, Duration::from_secs(3)).map_err(|e| e.to_string())
+                        connect_tcp_with_retry(a, self.connect_timeout).map_err(|e| e.to_string())
                     }) {
                         Ok(stream) => {
                             let _ = stream.set_nodelay(true);
@@ -796,6 +808,26 @@ mod tests {
 
         let stream = connect_tcp_with_retry(addr, Duration::from_secs(2))
             .expect("retry should connect once listener binds");
+        drop(stream);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn connect_tcp_with_retry_keeps_retrying_beyond_750ms_until_timeout() {
+        // Reserve an ephemeral port, drop it so connect sees ECONNREFUSED past the old
+        // 5-attempt (750 ms) cap, then re-bind after 900 ms within a 2.5 s budget.
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let addr = probe.local_addr().expect("probe local_addr");
+        drop(probe);
+
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(900));
+            let listener = TcpListener::bind(addr).expect("re-bind listener");
+            let (_stream, _) = listener.accept().expect("accept client");
+        });
+
+        let stream = connect_tcp_with_retry(addr, Duration::from_millis(2_500))
+            .expect("retry should keep polling until budget expires");
         drop(stream);
         server.join().expect("server thread");
     }
