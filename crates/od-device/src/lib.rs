@@ -688,9 +688,14 @@ impl ZlibRsInflater {
     }
 }
 
+#[cfg(feature = "pipe-sr")]
+const PIPE_SR_REORDER_LEN: usize = 8 * (od_proto::pipe::PIPE_MAX_FRAME_IP as usize);
+
 pub struct DeviceCore<const CAPACITY: usize> {
     receiver: DirectReceiver,
     pipe_receiver: PipeReceiver,
+    #[cfg(feature = "pipe-sr")]
+    pipe_reorder: [u8; PIPE_SR_REORDER_LEN],
     active_protocol: ActiveProtocol,
     temperature_c: i8,
     #[cfg(feature = "zlib-rs")]
@@ -752,7 +757,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
             max_window: PIPE_MAX_WINDOW,
             max_ack_every: PIPE_MAX_ACK_EVERY,
             max_frame: wire::PIPE_MAX_FRAME as u16,
-            supports_selective_repeat: false,
+            supports_selective_repeat: cfg!(feature = "pipe-sr"),
             supports_compression: cfg!(any(feature = "bounded-inflate", feature = "zlib-rs")),
             supports_partial: display.supports_partial,
             is_1bpp,
@@ -762,6 +767,8 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         Ok(Self {
             receiver,
             pipe_receiver,
+            #[cfg(feature = "pipe-sr")]
+            pipe_reorder: [0u8; PIPE_SR_REORDER_LEN],
             active_protocol: ActiveProtocol::None,
             temperature_c: 0x7f,
             #[cfg(feature = "zlib-rs")]
@@ -1251,9 +1258,13 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 return DeviceReply::from_slice(&reply_buf[..len], false, false, None);
             }
             let was_active = self.active_protocol == ActiveProtocol::Pipe;
+            #[cfg(feature = "pipe-sr")]
+            let reorder: &mut [u8] = &mut self.pipe_reorder;
+            #[cfg(not(feature = "pipe-sr"))]
+            let reorder: &mut [u8] = &mut [];
             let outcome =
                 self.pipe_receiver
-                    .handle_frame(request, &mut self.inflater, &mut [], &mut reply_buf, sink)
+                    .handle_frame(request, &mut self.inflater, reorder, &mut reply_buf, sink)
                     .map_err(|err| match err {
                         PipeReceiveError::InvalidFrame
                         | PipeReceiveError::InvalidConfig
@@ -1413,12 +1424,16 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 return DeviceReply::from_slice(&reply_buf[..len], false, false, None);
             }
             let was_active = self.active_protocol == ActiveProtocol::Pipe;
+            #[cfg(feature = "pipe-sr")]
+            let reorder: &mut [u8] = &mut self.pipe_reorder;
+            #[cfg(not(feature = "pipe-sr"))]
+            let reorder: &mut [u8] = &mut [];
             let outcome =
                 self.pipe_receiver
                     .handle_frame_async(
                         request,
                         &mut self.inflater,
-                        &mut [],
+                        reorder,
                         &mut reply_buf,
                         chunk_buf,
                         sink,
@@ -2199,8 +2214,16 @@ mod tests {
             supports_partial: false,
         };
         let mut device = SharedDevice::<38400>::new(display).unwrap();
-        #[cfg(not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))))]
+        #[cfg(all(
+            not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))),
+            not(feature = "pipe-sr")
+        ))]
         assert!(core::mem::size_of_val(&device) < 256);
+        #[cfg(all(
+            not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))),
+            feature = "pipe-sr"
+        ))]
+        assert!(core::mem::size_of_val(&device) <= 5120);
         #[cfg(all(
             feature = "bounded-inflate",
             feature = "inflate-wide-lut",

@@ -11,6 +11,7 @@ path = "../nrf52/src/main.rs"
 [features]
 default = ["ble", "thread"]
 ble = []
+pipe-sr = ["od-device/pipe-sr"]
 thread = [
     "dep:od-device-net",
     "dep:nrf-802154",
