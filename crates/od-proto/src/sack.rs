@@ -40,6 +40,11 @@ impl FrameIndex {
     pub const fn sequence(self) -> u8 {
         self.0 as u8
     }
+
+    #[cfg(kani)]
+    pub(crate) const fn from_logical_for_kani(val: u32) -> Self {
+        Self(val)
+    }
 }
 
 /// Resolve the highest-seen sequence and 32-bit ACK mask to logical indices.
