@@ -6,9 +6,9 @@ import 'package:flutter/widgets.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../mock/studio_mocks.dart';
 import '../shell/studio_capabilities.dart';
-import '../widgets/mirror_rule_sheet.dart';
 import 'foreground_mirror_scheduler.dart';
 import 'mirror_dispatcher.dart';
+import 'mirror_layout_editor.dart';
 import 'mirror_policy_editor.dart';
 import 'mirror_preview_cache.dart';
 import 'mirror_rules.dart';
@@ -61,7 +61,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     MirrorRuleStore Function()? createRuleStore,
     BackgroundMirrorStatusQuery? queryBackgroundStatus,
     this.enableForegroundScheduler = true,
-    this._foregroundWorkSignals,
+    this.foregroundWorkSignals,
     DateTime Function()? clock,
   }) : assert(capabilities.hasAnyMirrorSource),
        _queryBackgroundStatus =
@@ -105,6 +105,19 @@ class AndroidMirrorFeature extends ChangeNotifier {
       onShowSnack: onShowSnack,
     );
 
+    _layoutEditor = MirrorLayoutEditor(
+      ble: ble,
+      mocks: mocks,
+      ruleStore: ruleStore,
+      previews: _previews,
+      widgetLayouts: () => widgetLayouts,
+      resolveDimensions: resolveDimensions,
+      onShowSnack: onShowSnack,
+      onScheduleMirrorWork: scheduleMirrorWork,
+      isDisposed: () => _disposed,
+      clock: _clock,
+    );
+
     _scheduler = ForegroundMirrorScheduler(
       onRunRequested: () async {
         final report = await runDueAutoMirrorRules();
@@ -123,7 +136,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
   final DisplayMetricsSpec Function() resolveDisplayMetrics;
   final void Function(String message) onShowSnack;
   final BackgroundMirrorStatusQuery _queryBackgroundStatus;
-  final Stream<void>? _foregroundWorkSignals;
+  final Stream<void>? foregroundWorkSignals;
   final bool enableForegroundScheduler;
   final DateTime Function() _clock;
   StreamSubscription<Object?>? _foregroundWorkSub;
@@ -133,6 +146,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
   late final bool _ownsRuleStore;
   late final MirrorPolicyEditor _policyEditor;
   late final MirrorPreviewCache _previews;
+  late final MirrorLayoutEditor _layoutEditor;
   late final ForegroundMirrorScheduler _scheduler;
   NotificationMirrorController? notificationMirror;
   WidgetMirrorController? widgetMirror;
@@ -186,17 +200,21 @@ class AndroidMirrorFeature extends ChangeNotifier {
               // Storage errors never block unrelated Studio screens.
             }),
       );
-    } else if (widgetLayouts != null) {
-      unawaited(
-        widgetLayouts!
-            .load()
-            .then((_) {
-              if (!_disposed && widgetLayouts!.defaultBoard.items.isNotEmpty) {
-                unawaited(refreshLayoutPreviews());
-              }
-            })
-            .catchError((Object _) {}),
-      );
+    } else {
+      unawaited(_policyEditor.loadPersistedPolicy().catchError((Object _) {}));
+      if (widgetLayouts != null) {
+        unawaited(
+          widgetLayouts!
+              .load()
+              .then((_) {
+                if (!_disposed &&
+                    widgetLayouts!.defaultBoard.items.isNotEmpty) {
+                  unawaited(refreshLayoutPreviews());
+                }
+              })
+              .catchError((Object _) {}),
+        );
+      }
     }
 
     unawaited(refreshBgMirrorStatus());
@@ -209,7 +227,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
 
     if (enableForegroundScheduler) {
       final stream =
-          _foregroundWorkSignals ??
+          foregroundWorkSignals ??
           const EventChannel(
             'org.opendisplay.studio/mirror_work_events',
           ).receiveBroadcastStream();
@@ -607,42 +625,10 @@ class AndroidMirrorFeature extends ChangeNotifier {
 
   Future<void> refreshLayoutPreviews() => _previews.refreshLayoutPreviews();
 
-  Future<WidgetLayoutBoard?> saveLayoutBoard(WidgetLayoutBoard board) async {
-    final layouts = widgetLayouts;
-    if (_disposed || layouts == null) return null;
-    _previews.invalidateLayoutCache();
-    try {
-      return await layouts.saveBoard(board);
-    } catch (_) {
-      if (!_disposed) {
-        await layouts.load();
-      }
-      return null;
-    }
-  }
+  Future<WidgetLayoutBoard?> saveLayoutBoard(WidgetLayoutBoard board) =>
+      _layoutEditor.saveLayoutBoard(board);
 
-  Future<void> sendComposedLayout() async {
-    final layouts = widgetLayouts;
-    if (_disposed || layouts == null) return;
-    final dims = resolveDimensions();
-    final png = await renderLayoutPng(
-      layouts.defaultBoard,
-      width: dims.width,
-      height: dims.height,
-      updatePreviewCache: true,
-    );
-    if (_disposed || png == null || png.isEmpty) {
-      onShowSnack('Could not render layout items');
-      return;
-    }
-    _previews.setComposedLayoutPreview(
-      png: png,
-      id: 'layout-${_clock().millisecondsSinceEpoch}',
-      width: dims.width,
-      height: dims.height,
-    );
-    onShowSnack('Composed layout ready (${dims.width}×${dims.height} px)');
-  }
+  Future<void> sendComposedLayout() => _layoutEditor.sendComposedLayout();
 
   Future<Uint8List?> renderRulePreviewOnDemand(MirrorRule rule) =>
       _previews.renderRulePreviewOnDemand(rule);
@@ -650,128 +636,15 @@ class AndroidMirrorFeature extends ChangeNotifier {
   Future<void> toggleNotificationAutoRule(
     CapturedNotification item,
     bool enable,
-  ) async {
-    final id = MirrorRule.notificationId(item.packageName);
-    if (!enable) {
-      await ruleStore.setEnabled(id, false);
-      return;
-    }
-    final existing = ruleStore.ruleForId(id);
-    final seedTargets = existing != null && existing.targetDeviceKeys.isNotEmpty
-        ? existing.targetDeviceKeys
-        : (ble.selectedTag != null
-              ? [ble.selectedTag!.deviceKey]
-              : const <String>[]);
-    if (seedTargets.isEmpty) {
-      onShowSnack('Select a target e-paper tag first');
-      return;
-    }
-    final rule = (existing ??
-            MirrorRule(
-              id: id,
-              kind: MirrorRuleKind.notification,
-              sourceId: item.packageName,
-              label: item.appLabel,
-              targetDeviceKeys: seedTargets,
-              minIntervalSeconds: 60,
-              privacyFilter: mocks.privacyFilter,
-              autoContrast: false,
-            ))
-        .copyWith(
-          label: item.appLabel,
-          targetDeviceKeys: seedTargets,
-          enabled: true,
-          privacyFilter: mocks.privacyFilter,
-        );
-    await ruleStore.upsert(rule);
-    onShowSnack(
-      'Auto-updating ${item.appLabel} → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
-    );
-    scheduleMirrorWork(const Duration(milliseconds: 250));
-  }
+  ) => _layoutEditor.toggleNotificationAutoRule(item, enable);
 
   Future<void> toggleWidgetAutoRule(
     BoundAndroidWidget bound,
     bool enable,
-  ) async {
-    final id = MirrorRule.widgetId(bound.appWidgetId);
-    if (!enable) {
-      await ruleStore.setEnabled(id, false);
-      return;
-    }
-    final existing = ruleStore.ruleForId(id);
-    final seedTargets = existing != null && existing.targetDeviceKeys.isNotEmpty
-        ? existing.targetDeviceKeys
-        : (ble.selectedTag != null
-              ? [ble.selectedTag!.deviceKey]
-              : const <String>[]);
-    if (seedTargets.isEmpty) {
-      onShowSnack('Select a target e-paper tag first');
-      return;
-    }
-    final rule = (existing ??
-            MirrorRule(
-              id: id,
-              kind: MirrorRuleKind.widget,
-              sourceId: bound.appWidgetId.toString(),
-              label: bound.label,
-              targetDeviceKeys: seedTargets,
-              minIntervalSeconds: 300,
-              autoContrast: false,
-            ))
-        .copyWith(
-          label: bound.label,
-          targetDeviceKeys: seedTargets,
-          enabled: true,
-        );
-    await ruleStore.upsert(rule);
-    onShowSnack(
-      'Auto-updating ${bound.label} → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
-    );
-    scheduleMirrorWork(const Duration(milliseconds: 250));
-  }
+  ) => _layoutEditor.toggleWidgetAutoRule(bound, enable);
 
-  Future<void> toggleLayoutAutoRule(bool enable) async {
-    final layouts = widgetLayouts;
-    if (layouts == null) return;
-    final board = layouts.defaultBoard;
-    final id = MirrorRule.layoutId(board.id);
-    if (!enable) {
-      await ruleStore.setEnabled(id, false);
-      return;
-    }
-    final existing = ruleStore.ruleForId(id);
-    final seedTargets = existing != null && existing.targetDeviceKeys.isNotEmpty
-        ? existing.targetDeviceKeys
-        : (ble.selectedTag != null
-              ? [ble.selectedTag!.deviceKey]
-              : const <String>[]);
-    if (seedTargets.isEmpty) {
-      onShowSnack('Select a target e-paper tag first');
-      return;
-    }
-    final rule = (existing ??
-            MirrorRule(
-              id: id,
-              kind: MirrorRuleKind.layout,
-              sourceId: board.id,
-              label: board.name,
-              targetDeviceKeys: seedTargets,
-              minIntervalSeconds: 300,
-              autoContrast: false,
-            ))
-        .copyWith(
-          label: board.name,
-          targetDeviceKeys: seedTargets,
-          enabled: true,
-        );
-    await layouts.saveBoard(board);
-    await ruleStore.upsert(rule);
-    onShowSnack(
-      'Auto-updating layout → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
-    );
-    scheduleMirrorWork(const Duration(milliseconds: 250));
-  }
+  Future<void> toggleLayoutAutoRule(bool enable) =>
+      _layoutEditor.toggleLayoutAutoRule(enable);
 
   void _safeNotify() {
     if (!_disposed) {

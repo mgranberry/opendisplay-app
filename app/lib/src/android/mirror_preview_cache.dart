@@ -142,7 +142,10 @@ class MirrorPreviewCache {
   String notifPreviewCacheKey(CapturedNotification item) {
     final dims = resolveDimensions();
     final filter = mocks.privacyFilter;
-    return '${item.key}:${item.postTimeMs}:${filter.name}:${dims.width}x${dims.height}';
+    final rev = item.contentFingerprint.isNotEmpty
+        ? item.contentFingerprint
+        : '${item.postTimeMs}';
+    return '${item.key}:$rev:${filter.name}:${dims.width}x${dims.height}';
   }
 
   Uint8List? cachedNotifPreview(CapturedNotification item) =>
