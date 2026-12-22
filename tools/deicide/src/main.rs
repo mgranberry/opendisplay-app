@@ -11,7 +11,11 @@ use syn::{
 
 const SOURCE: &str = "crates/od-device-ble/src";
 const OWNER: &str = "gatt_reply.rs";
-const OWNER_FN: &str = "try_notify_bounded";
+const OWNER_APIS: [&str; 3] = [
+    "try_notify_bounded",
+    "notify_or_teardown",
+    "seal_and_notify_or_teardown",
+];
 const EXCEPTIONS_FILE: &str = "tools/deicide/exceptions.txt";
 const RULE: &str = "OD159-GATT";
 
@@ -109,25 +113,6 @@ impl RawNotifyCalls {
     }
 }
 
-#[derive(Default)]
-struct OwnerApiCheck {
-    has_owner_fn: bool,
-}
-
-impl<'ast> Visit<'ast> for OwnerApiCheck {
-    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
-        if !test_only(&item.attrs) {
-            visit::visit_item_mod(self, item);
-        }
-    }
-
-    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if !test_only(&item.attrs) && item.sig.ident == OWNER_FN {
-            self.has_owner_fn = true;
-        }
-    }
-}
-
 impl<'ast> Visit<'ast> for RawNotifyCalls {
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         if !test_only(&item.attrs) {
@@ -206,7 +191,7 @@ fn scan(root: &Path, dir: &Path, owner: &Path, findings: &mut Vec<Finding>) -> R
                     line,
                     column,
                     message: format!(
-                        "raw GATT notification belongs in {SOURCE}/{OWNER}. Use gatt_reply::seal_and_notify_or_teardown, notify_or_teardown, or {OWNER_FN}."
+                        "raw GATT notification belongs in {SOURCE}/{OWNER}. Use gatt_reply::seal_and_notify_or_teardown, notify_or_teardown, or try_notify_bounded."
                     ),
                 });
             }
@@ -225,13 +210,15 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
         fs::read_to_string(&owner).map_err(|err| format!("{}: {err}", owner.display()))?;
     let owner_ast =
         syn::parse_file(&owner_source).map_err(|err| format!("{}: {err}", owner.display()))?;
-    let mut owner_check = OwnerApiCheck::default();
-    owner_check.visit_file(&owner_ast);
-    if !owner_check.has_owner_fn {
-        return Err(format!(
-            "{RULE}: owner {} is missing `{OWNER_FN}`",
-            owner.display()
-        ));
+    for api in OWNER_APIS {
+        if !owner_ast.items.iter().any(
+            |item| matches!(item, syn::Item::Fn(f) if f.sig.ident == api && !test_only(&f.attrs)),
+        ) {
+            return Err(format!(
+                "{RULE}: owner {} is missing `{api}`",
+                owner.display()
+            ));
+        }
     }
 
     let exceptions_path = root.join(EXCEPTIONS_FILE);
@@ -346,6 +333,10 @@ mod tests {
         }
     }
 
+    const OWNER_FIXTURE: &str = "fn try_notify_bounded() { gatt.notify_raw(); }
+        fn notify_or_teardown() {}
+        fn seal_and_notify_or_teardown() {}";
+
     fn temp_repo(tag: &str) -> TempDir {
         let dir =
             TempDir(std::env::temp_dir().join(format!("od-deicide-{}-{tag}", std::process::id())));
@@ -359,7 +350,7 @@ mod tests {
         let source = root.0.join(SOURCE);
         let owner = source.join(OWNER);
         let sibling = source.join("sibling.rs");
-        fs::write(&owner, "fn try_notify_bounded() { gatt.notify_raw(); }").unwrap();
+        fs::write(&owner, OWNER_FIXTURE).unwrap();
         assert!(check(&root.0).unwrap().is_empty());
         fs::write(&sibling, "fn wrong_owner() { gatt.notify_raw(); }").unwrap();
         assert_eq!(check(&root.0).unwrap().len(), 1);
@@ -369,6 +360,17 @@ mod tests {
         assert!(check(&root.0).unwrap().is_empty());
         fs::write(&owner, "fn renamed_owner() { gatt.notify_raw(); }").unwrap();
         assert!(check(&root.0).unwrap_err().contains("try_notify_bounded"));
+        fs::write(
+            &owner,
+            OWNER_FIXTURE.replace(
+                "fn seal_and_notify_or_teardown",
+                "mod nested {} #[cfg(test)] fn seal_and_notify_or_teardown",
+            ),
+        )
+        .unwrap();
+        assert!(check(&root.0)
+            .unwrap_err()
+            .contains("seal_and_notify_or_teardown"));
         fs::rename(&owner, &sibling).unwrap();
         assert!(check(&root.0).unwrap_err().contains("missing owner"));
     }
@@ -379,11 +381,7 @@ mod tests {
         let source = root.0.join(SOURCE);
         let exc_path = root.0.join(EXCEPTIONS_FILE);
         fs::create_dir_all(exc_path.parent().unwrap()).unwrap();
-        fs::write(
-            source.join(OWNER),
-            "fn try_notify_bounded() { gatt.notify_raw(); }",
-        )
-        .unwrap();
+        fs::write(source.join(OWNER), OWNER_FIXTURE).unwrap();
         let sibling = source.join("legacy.rs");
         fs::write(&sibling, "fn old() { gatt.notify_raw(); }").unwrap();
 
