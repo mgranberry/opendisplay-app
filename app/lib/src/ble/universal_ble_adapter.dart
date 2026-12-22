@@ -393,12 +393,18 @@ class BleBridgeController extends ChangeNotifier {
     VerifiedRouteBinding? route,
   }) {
     if (_disposed) return;
-    final matchingTarget = _registry.snapshot.targets.where(
-      (t) => t.matchesKey(deviceKey) || t.hardwareId == hardwareId || normalizeHardwareMac(t.legacyDeviceKey) == hardwareId,
-    );
+    final matchingTarget = _registry.snapshot.targets
+        .where(
+          (t) =>
+              t.matchesKey(deviceKey) ||
+              t.hardwareId == hardwareId ||
+              normalizeHardwareMac(t.legacyDeviceKey) == hardwareId,
+        )
+        .toList(growable: false);
     if (matchingTarget.isEmpty) return;
     final primary = matchingTarget.first;
     final alreadyKnown =
+        matchingTarget.length == 1 &&
         primary.hardwareId == hardwareId &&
         (primary.targetId == deviceKey ||
             primary.legacyDeviceKey == deviceKey ||

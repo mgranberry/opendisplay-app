@@ -1128,8 +1128,12 @@ class DeviceRegistry {
       );
     }
     final list = List<RememberedTarget>.from(current.targets);
+    final hwIdx = list.indexWhere(
+      (t) =>
+          t.hardwareId == hw ||
+          (t.hardwareId == null && normalizeHardwareMac(t.legacyDeviceKey) == hw),
+    );
     final keyIdx = list.indexWhere((t) => t.matchesKey(cmd.deviceKey));
-    final hwIdx = list.indexWhere((t) => t.hardwareId == hw);
 
     if (keyIdx < 0 && hwIdx < 0) {
       return const _AppliedCommand(rejectedReason: 'not_remembered');

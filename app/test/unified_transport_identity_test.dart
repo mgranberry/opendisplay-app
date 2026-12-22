@@ -116,4 +116,54 @@ void main() {
       );
     },
   );
+
+  test(
+    'legacy BLE target without hardwareId auto-merges with duplicate LAN target sharing same MAC',
+    () async {
+      final registry = DeviceRegistry(store: SessionOnlyDeviceStore());
+      await registry.load();
+
+      // Simulate pre-fix persisted BLE target (hardwareId: null) and separate LAN target.
+      expect(
+        (await registry.execute(
+          const ClaimTargetCommand(deviceKey: 'ec:75:21:a0:6f:92'),
+        )).committed,
+        isTrue,
+      );
+      expect(
+        (await registry.execute(
+          ClaimTargetCommand(
+            deviceKey: 'lan:EC:75:21:A0:6F:92',
+            hardwareId: 'EC:75:21:A0:6F:92',
+            manualLanEndpoint: LanEndpoint.tryParse('od-a06f92.local', 2446),
+          ),
+        )).committed,
+        isTrue,
+      );
+      expect(registry.snapshot.targets.length, 2);
+
+      // Next mDNS discovery for lan:EC:75:21:A0:6F:92 merges both into 1 target.
+      final mergeRes = await registry.execute(
+        RecordVerifiedAliasCommand(
+          deviceKey: 'lan:EC:75:21:A0:6F:92',
+          hardwareId: 'EC:75:21:A0:6F:92',
+          route: VerifiedRouteBinding(
+            kind: RegistryRouteKind.lan,
+            address: 'lan:EC:75:21:A0:6F:92',
+            lanEndpoint: LanEndpoint.tryParse('od-a06f92.local', 2446),
+          ),
+        ),
+      );
+      expect(mergeRes.committed, isTrue);
+      expect(registry.snapshot.targets.length, 1);
+      expect(
+        registry.snapshot.targets.single.verifiedAliases,
+        contains('lan:EC:75:21:A0:6F:92'),
+      );
+      expect(
+        registry.lanEndpointFor('ec:75:21:a0:6f:92'),
+        LanEndpoint.tryParse('od-a06f92.local', 2446),
+      );
+    },
+  );
 }
