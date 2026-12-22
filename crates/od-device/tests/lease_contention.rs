@@ -155,7 +155,11 @@ fn ble_and_tcp_clients_contending_on_shared_device_cannot_steal_or_corrupt_uploa
         .expect("TCP start returns NACK");
     assert_eq!(
         tcp_start_nack.response(),
-        &[wire::RESP_NACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+        &[
+            wire::RESP_NACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
+            wire::OD_ERR_PANEL_BUSY as u8,
+        ]
     );
 
     let mut tcp_corrupt_chunk = [0u8; 10];

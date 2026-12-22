@@ -450,7 +450,8 @@ fn udp_duplicate_control_retries_and_busy_peer_handover() {
         dup_replies,
         vec![vec![
             wire::RESP_NACK as u8,
-            wire::CMD_PIPE_WRITE_START as u8
+            wire::CMD_PIPE_WRITE_START as u8,
+            wire::OD_ERR_PANEL_BUSY as u8,
         ]]
     );
     assert!(session.is_busy());

@@ -61,7 +61,11 @@ fn upload_streams_chunks_and_retires_connections() {
     );
     assert_eq!(
         device.on_request(b, &start).unwrap().response(),
-        &[wire::RESP_NACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+        &[
+            wire::RESP_NACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
+            wire::OD_ERR_PANEL_BUSY as u8,
+        ]
     );
     let mut packet = [0u8; 242];
     packet[1] = wire::CMD_DIRECT_WRITE_DATA as u8;

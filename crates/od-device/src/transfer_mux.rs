@@ -76,7 +76,7 @@ use od_proto::direct_receiver::{
     DirectInflater, DirectReceiveError, DirectReceiveEvent, DirectReceiveOutcome,
     DirectReceivePhase, DirectReceiver, DirectReceiverConfig,
 };
-use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
+use od_proto::generated::wire_constants as wire;
 use od_proto::pipe_receiver::{
     PipeLimits, PipeReceiveError, PipeReceiveEvent, PipeReceiveOutcome, PipeReceivePhase,
     PipeReceiver, PipeReceiverConfig,
@@ -251,11 +251,12 @@ impl TransferMux {
         self.active = ActiveProtocol::Idle;
     }
 
-    fn encode_protocol_nack(op_byte: u8) -> Result<DeviceReply, DeviceError> {
-        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
-        let len =
-            ResponseEncoder::encode_nack(CommandOpcode(u16::from(op_byte)), &[], &mut reply_buf)
-                .map_err(|_| DeviceError::InvalidRequest)?;
+    fn encode_busy_reply(request: &[u8]) -> Result<DeviceReply, DeviceError> {
+        let mut reply_buf = [0u8; 4];
+        let len = crate::command_dispatch::encode_busy_upload_nack(request, &mut reply_buf);
+        if len == 0 {
+            return Err(DeviceError::InvalidRequest);
+        }
         DeviceReply::from_slice(&reply_buf[..len], false, false, None)
     }
 
@@ -536,13 +537,13 @@ impl TransferMux {
         request: &[u8],
     ) -> Result<(DeviceReply, usize), DeviceError> {
         let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
-        let (&op_byte, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&_op_byte, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
         if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
             return Err(DeviceError::InvalidRequest);
         }
 
         if self.active != ActiveProtocol::Idle {
-            return Ok((Self::encode_protocol_nack(op_byte)?, request.len()));
+            return Ok((Self::encode_busy_reply(request)?, request.len()));
         }
 
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
@@ -601,12 +602,15 @@ impl TransferMux {
         request: &[u8],
         sink: impl FnMut(u32, &[u8]) -> Result<(), ()>,
     ) -> Result<DeviceReply, DeviceError> {
-        let (op_byte, is_pipe) = self.classify_request(request)?;
+        let (_op_byte, is_pipe) = self.classify_request(request)?;
+        if self.active != ActiveProtocol::Idle && crate::is_upload_start_frame(request) {
+            return Self::encode_busy_reply(request);
+        }
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
 
         if is_pipe {
             if self.active == ActiveProtocol::Direct {
-                return Self::encode_protocol_nack(op_byte);
+                return Self::encode_busy_reply(request);
             }
             #[cfg(feature = "pipe-sr")]
             let reorder: &mut [u8] = &mut self.pipe_reorder;
@@ -620,7 +624,7 @@ impl TransferMux {
         }
 
         if self.active == ActiveProtocol::Pipe {
-            return Self::encode_protocol_nack(op_byte);
+            return Self::encode_busy_reply(request);
         }
 
         let outcome = self
@@ -639,12 +643,15 @@ impl TransferMux {
     where
         F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
     {
-        let (op_byte, is_pipe) = self.classify_request(request)?;
+        let (_op_byte, is_pipe) = self.classify_request(request)?;
+        if self.active != ActiveProtocol::Idle && crate::is_upload_start_frame(request) {
+            return Self::encode_busy_reply(request);
+        }
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
 
         if is_pipe {
             if self.active == ActiveProtocol::Direct {
-                return Self::encode_protocol_nack(op_byte);
+                return Self::encode_busy_reply(request);
             }
             #[cfg(feature = "pipe-sr")]
             let reorder: &mut [u8] = &mut self.pipe_reorder;
@@ -666,7 +673,7 @@ impl TransferMux {
         }
 
         if self.active == ActiveProtocol::Pipe {
-            return Self::encode_protocol_nack(op_byte);
+            return Self::encode_busy_reply(request);
         }
 
         let outcome = self
@@ -870,7 +877,14 @@ fn encode_upload_start_nack(
         nack[3] = drive_mode.unwrap_or(0);
         4
     } else if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START {
-        nack[2] = od_proto::direct::PartialNack::Stream.to_wire();
+        nack[2] = if drive_code == wire::OD_ERR_DRIVE_PANEL_BUSY as u8 {
+            wire::OD_ERR_PANEL_BUSY as u8
+        } else {
+            od_proto::direct::PartialNack::Stream.to_wire()
+        };
+        3
+    } else if drive_code == wire::OD_ERR_DRIVE_PANEL_BUSY as u8 {
+        nack[2] = wire::OD_ERR_PANEL_BUSY as u8;
         3
     } else {
         2
@@ -1083,15 +1097,12 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return Err(DeviceError::RetiredConnection);
         }
         let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
-        let (&command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&_command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
         if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
             return Err(DeviceError::InvalidRequest);
         }
         if self.is_other_owner(generation) {
-            let mut nack = [0u8; 2];
-            ResponseEncoder::encode_nack(CommandOpcode(u16::from(command)), &[], &mut nack)
-                .map_err(|_| DeviceError::InvalidRequest)?;
-            return DeviceReply::from_slice(&nack, false, false, None);
+            return TransferMux::encode_busy_reply(request);
         }
         if self.owner.is_none() {
             self.sync_etag_from_shared();
@@ -1131,15 +1142,12 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return Err(DeviceError::RetiredConnection);
         }
         let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
-        let (&command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&_command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
         if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
             return Err(DeviceError::InvalidRequest);
         }
         if self.is_other_owner(generation) {
-            let mut nack = [0u8; 2];
-            ResponseEncoder::encode_nack(CommandOpcode(u16::from(command)), &[], &mut nack)
-                .map_err(|_| DeviceError::InvalidRequest)?;
-            return DeviceReply::from_slice(&nack, false, false, None);
+            return TransferMux::encode_busy_reply(request);
         }
         if self.owner.is_none() {
             self.sync_etag_from_shared();
@@ -1338,18 +1346,12 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return Err(DeviceError::RetiredConnection);
         }
         let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
-        let (&command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
+        let (&_command, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
         if prefix != CURRENT_COMMAND_ENVELOPE_PREFIX {
             return Err(DeviceError::InvalidRequest);
         }
         if self.is_other_owner(generation) {
-            let mut nack = [0u8; 2];
-            ResponseEncoder::encode_nack(CommandOpcode(u16::from(command)), &[], &mut nack)
-                .map_err(|_| DeviceError::InvalidRequest)?;
-            return Ok((
-                DeviceReply::from_slice(&nack, false, false, None)?,
-                request.len(),
-            ));
+            return Ok((TransferMux::encode_busy_reply(request)?, request.len()));
         }
         if self.owner.is_none() {
             self.sync_etag_from_shared();
