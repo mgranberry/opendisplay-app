@@ -30,6 +30,7 @@ mod events;
 pub mod identity;
 mod invariants;
 pub mod ports;
+pub mod retirement;
 mod routing;
 mod state;
 mod step_plan;
@@ -748,7 +749,7 @@ impl<S: Storage> Coordinator<S> {
             };
         };
 
-        let supports_drain = {
+        let (uncertain, caller_ok) = {
             let Some(dev) = self.devices.get(&dev_id) else {
                 return Err(CancelError::NotFound);
             };
@@ -761,60 +762,27 @@ impl<S: Storage> Coordinator<S> {
             if matches!(active.phase, ActivePhase::CleaningUp(_)) {
                 return Err(CancelError::AlreadyTerminal);
             }
-            match dev.link {
-                LinkState::Connected { route_id, .. } => dev
-                    .routes
-                    .iter()
-                    .find(|r| r.route_id == route_id)
-                    .is_some_and(|r| r.capabilities.supports_ordered_drain),
-                _ => false,
-            }
+            (active.phase.requires_reconciliation_on_abort(), true)
         };
-        let pre_token = if supports_drain {
-            self.alloc_drain_token()
-        } else {
-            None
-        };
+        let _ = caller_ok;
 
-        let finish_immediately = {
-            let Some(dev) = self.devices.get_mut(&dev_id) else {
-                return Err(CancelError::NotFound);
-            };
-            let Some(active) = dev.active.as_mut() else {
-                return Err(CancelError::NotFound);
-            };
-            let uncertain = active.phase.requires_reconciliation_on_abort();
-            let dl = now_ms.saturating_add(self.config.cleanup_timeout_ms);
-            let started_cleanup = if let Some(token) = pre_token {
-                dev.link
-                    .begin_ordered_drain(dev_id, dl, token, &mut effects)
-            } else {
-                dev.link.begin_cleanup(dev_id, dl, &mut effects)
-            };
-            if started_cleanup {
-                active.phase = ActivePhase::CleaningUp(CleanupOutcome::Cancelled {
-                    outcome_uncertain: uncertain,
-                });
-                None
-            } else {
-                Some(uncertain)
+        match self.begin_job_retirement(
+            dev_id,
+            now_ms,
+            CleanupOutcome::Cancelled {
+                outcome_uncertain: uncertain,
+            },
+            true,
+            &mut effects,
+        ) {
+            retirement::RetirementStart::EnteredCleaning(permit) => {
+                // Permit ties this retirement to (device_id, job_id, generation).
+                let _receipt = permit.consume();
+                self.publish_stage(dev_id);
             }
-        };
-
-        if let Some(uncertain) = finish_immediately {
-            self.finish_active_job(
-                dev_id,
-                now_ms,
-                TerminalOutcome::Cancelled {
-                    cleanup_completed: true,
-                    outcome_uncertain: uncertain,
-                    chosen_route: None,
-                    attempted_routes: Vec::new(),
-                },
-                &mut effects,
-            );
-        } else {
-            self.publish_stage(dev_id);
+            retirement::RetirementStart::FinishImmediately(outcome) => {
+                self.finish_active_job(dev_id, now_ms, outcome, &mut effects);
+            }
         }
 
         self.bump_revision();
@@ -2454,57 +2422,27 @@ impl<S: Storage> Coordinator<S> {
         outcome: TerminalOutcome,
         effects: &mut Vec<CoordinatorEffect>,
     ) -> bool {
-        let supports_drain = self.devices.get(&device_id).is_some_and(|dev| {
-            let LinkState::Connected { route_id, .. } = dev.link else {
-                return false;
-            };
-            dev.routes
-                .iter()
-                .find(|r| r.route_id == route_id)
-                .is_some_and(|r| r.capabilities.supports_ordered_drain)
-        });
-        let drain_token = if supports_drain {
-            self.alloc_drain_token()
-        } else {
-            None
-        };
-        let entered_cleaning = {
-            let Some(dev) = self.devices.get_mut(&device_id) else {
-                return false;
-            };
-            match dev.link {
-                LinkState::Connected { .. } => {
-                    let dl = now_ms.saturating_add(self.config.cleanup_timeout_ms);
-                    if let Some(token) = drain_token {
-                        let _ = dev.link.begin_ordered_drain(device_id, dl, token, effects);
-                    } else {
-                        let _ = dev.link.begin_cleanup(device_id, dl, effects);
-                    }
-                    if let Some(active) = dev.active.as_mut() {
-                        active.phase =
-                            ActivePhase::CleaningUp(CleanupOutcome::Pending(outcome.clone()));
-                    }
-                    true
-                }
-                LinkState::Connecting { .. } => {
-                    dev.link.push_teardown_effects(device_id, effects);
-                    dev.link = LinkState::Disconnected;
-                    false
-                }
-                LinkState::CleaningUp { .. } | LinkState::Disconnected => {
-                    dev.link = LinkState::Disconnected;
-                    false
-                }
-            }
-        };
-
-        if entered_cleaning {
-            self.publish_stage(device_id);
-            self.bump_revision();
-        } else {
-            self.finish_active_job(device_id, now_ms, outcome, effects);
+        if !self.devices.contains_key(&device_id) {
+            return false;
         }
-        entered_cleaning
+        match self.begin_job_retirement(
+            device_id,
+            now_ms,
+            CleanupOutcome::Pending(outcome),
+            false,
+            effects,
+        ) {
+            retirement::RetirementStart::EnteredCleaning(permit) => {
+                let _receipt = permit.consume();
+                self.publish_stage(device_id);
+                self.bump_revision();
+                true
+            }
+            retirement::RetirementStart::FinishImmediately(outcome) => {
+                self.finish_active_job(device_id, now_ms, outcome, effects);
+                false
+            }
+        }
     }
 
     fn finish_active_job(

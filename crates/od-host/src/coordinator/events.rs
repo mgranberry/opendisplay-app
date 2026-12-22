@@ -4,6 +4,10 @@ use od_proto::drive_modes::InvalidationReason;
 
 use super::driver::{DriverDeadlineKind, DriverStep, ReadIdentDriver};
 use super::ports::{AuthOutcome, Authenticator, Storage};
+use super::retirement::{
+    decide_cleanup_completion, decide_disconnect, CleanupCompletionAction, CleanupPhaseKind,
+    DisconnectAction,
+};
 use super::routing::{select_eligible_route, AdmissionRequirements};
 use super::state::{ActivePhase, AuthSlot, LinkState, RunningStepKind};
 use super::types::{
@@ -167,13 +171,7 @@ impl<S: Storage> Coordinator<S> {
         cleanup_completed: bool,
         effects: &mut Vec<CoordinatorEffect>,
     ) -> bool {
-        enum CleanupResult {
-            AdvanceOnly,
-            Finish(TerminalOutcome),
-            NoActive,
-        }
-
-        let res = {
+        let (action, outcome) = {
             let Some(dev) = self.devices.get_mut(&device_id) else {
                 return false;
             };
@@ -185,37 +183,44 @@ impl<S: Storage> Coordinator<S> {
                         idle_deadline: None,
                     },
                 );
-                match prev {
-                    ActivePhase::TearingDownPriorLink => CleanupResult::AdvanceOnly,
-                    ActivePhase::CleaningUp(outcome) => {
-                        CleanupResult::Finish(outcome.resolve(cleanup_completed))
+                let (kind, out) = match prev {
+                    ActivePhase::TearingDownPriorLink => {
+                        (CleanupPhaseKind::TearingDownPriorLink, None)
                     }
+                    ActivePhase::CleaningUp(outcome) => (
+                        CleanupPhaseKind::CleaningUp,
+                        Some(outcome.resolve(cleanup_completed)),
+                    ),
                     other => {
                         debug_assert!(
                             false,
                             "unexpected phase during link cleanup: {:?}",
                             other.stage()
                         );
-                        CleanupResult::Finish(
-                            other.disconnect_outcome("unexpected phase during link cleanup"),
+                        (
+                            CleanupPhaseKind::UnexpectedOther,
+                            Some(other.disconnect_outcome("unexpected phase during link cleanup")),
                         )
                     }
-                }
+                };
+                (decide_cleanup_completion(Some(kind)), out)
             } else {
-                CleanupResult::NoActive
+                (decide_cleanup_completion(None), None)
             }
         };
 
-        match res {
-            CleanupResult::AdvanceOnly => {
+        match action {
+            CleanupCompletionAction::AdvanceOnly => {
                 self.bump_revision();
                 true
             }
-            CleanupResult::Finish(outcome) => {
-                self.finish_active_job(device_id, now_ms, outcome, effects);
+            CleanupCompletionAction::Finish => {
+                if let Some(out) = outcome {
+                    self.finish_active_job(device_id, now_ms, out, effects);
+                }
                 true
             }
-            CleanupResult::NoActive => {
+            CleanupCompletionAction::NoActive => {
                 self.bump_revision();
                 false
             }
@@ -661,12 +666,7 @@ impl<S: Storage> Coordinator<S> {
             );
         }
 
-        enum DiscAction {
-            AdvanceOnly,
-            Finish(TerminalOutcome),
-            NoActive,
-        }
-        let disc_action = {
+        let (disc_action, finish_outcome) = {
             let Some(dev) = self.devices.get_mut(&device_id) else {
                 return false;
             };
@@ -685,26 +685,31 @@ impl<S: Storage> Coordinator<S> {
                         staged_route_id,
                         retry_at: None,
                     };
-                    DiscAction::AdvanceOnly
+                    (decide_disconnect(true, true), None)
                 } else {
-                    DiscAction::Finish(
-                        active
-                            .phase
-                            .disconnect_outcome("disconnected after END may have committed"),
+                    (
+                        decide_disconnect(true, false),
+                        Some(
+                            active
+                                .phase
+                                .disconnect_outcome("disconnected after END may have committed"),
+                        ),
                     )
                 }
             } else {
-                DiscAction::NoActive
+                (decide_disconnect(false, false), None)
             }
         };
         self.bump_revision();
         match disc_action {
-            DiscAction::AdvanceOnly => true,
-            DiscAction::Finish(out) => {
-                self.finish_active_job(device_id, now_ms, out, effects);
+            DisconnectAction::AdvanceReconnect => true,
+            DisconnectAction::Finish => {
+                if let Some(out) = finish_outcome {
+                    self.finish_active_job(device_id, now_ms, out, effects);
+                }
                 true
             }
-            DiscAction::NoActive => false,
+            DisconnectAction::NoActive => false,
         }
     }
 
