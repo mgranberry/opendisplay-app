@@ -1148,7 +1148,18 @@ class TransportRunner {
       panelHeight: req.height,
       colorSchemeWire: req.colorSchemeWire,
     );
-    final report = await _lanAdapter.runUploadSession(req: req);
+    final progressSub = _lanAdapter.openProgressStream(req.jobId).listen((ev) {
+      if (_closing || attempt.isRetiringOrRetired || ev.jobId != req.jobId) {
+        return;
+      }
+      _recordProgress(attempt, binding, ev);
+    });
+    final frb_ble.BleSessionReport report;
+    try {
+      report = await _lanAdapter.runUploadSession(req: req);
+    } finally {
+      unawaited(progressSub.cancel().catchError((_) {}));
+    }
     final elapsedMs = BigInt.from(
       DateTime.now().difference(startedAt).inMilliseconds,
     );

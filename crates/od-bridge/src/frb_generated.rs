@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1255565613;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1751031653;
 
 // Section: executor
 
@@ -1195,6 +1195,45 @@ fn wire__crate__api__mirror_store_snapshot_impl(
         },
     )
 }
+fn wire__crate__api__open_lan_progress_stream_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "open_lan_progress_stream",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_job_id = <u64>::sse_decode(&mut deserializer);
+            let api_sink = <StreamSink<
+                crate::ble::BleProgressEvent,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::open_lan_progress_stream(api_job_id, api_sink);
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__release_job_id_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2038,6 +2077,9 @@ impl SseDecode for crate::lan::LanDiscoveredTag {
         let mut var_port = <u16>::sse_decode(deserializer);
         let mut var_mac = <String>::sse_decode(deserializer);
         let mut var_tls = <bool>::sse_decode(deserializer);
+        let mut var_hasMsd = <bool>::sse_decode(deserializer);
+        let mut var_batteryMv = <Option<u16>>::sse_decode(deserializer);
+        let mut var_temperatureC = <Option<i8>>::sse_decode(deserializer);
         return crate::lan::LanDiscoveredTag {
             device_key: var_deviceKey,
             instance_name: var_instanceName,
@@ -2045,6 +2087,9 @@ impl SseDecode for crate::lan::LanDiscoveredTag {
             port: var_port,
             mac: var_mac,
             tls: var_tls,
+            has_msd: var_hasMsd,
+            battery_mv: var_batteryMv,
+            temperature_c: var_temperatureC,
         };
     }
 }
@@ -2498,10 +2543,11 @@ fn pde_ffi_dispatcher_primary_impl(
         28 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
         29 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
         30 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__open_lan_progress_stream_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2533,13 +2579,13 @@ fn pde_ffi_dispatcher_sync_impl(
         22 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
         23 => wire__crate__api__is_job_cancelled_impl(ptr, rust_vec_len, data_len),
         27 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
-        41 => {
+        32 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
+        42 => {
             wire__crate__api__transport_try_acquire_target_lease_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -2909,6 +2955,9 @@ impl flutter_rust_bridge::IntoDart for crate::lan::LanDiscoveredTag {
             self.port.into_into_dart().into_dart(),
             self.mac.into_into_dart().into_dart(),
             self.tls.into_into_dart().into_dart(),
+            self.has_msd.into_into_dart().into_dart(),
+            self.battery_mv.into_into_dart().into_dart(),
+            self.temperature_c.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3404,6 +3453,9 @@ impl SseEncode for crate::lan::LanDiscoveredTag {
         <u16>::sse_encode(self.port, serializer);
         <String>::sse_encode(self.mac, serializer);
         <bool>::sse_encode(self.tls, serializer);
+        <bool>::sse_encode(self.has_msd, serializer);
+        <Option<u16>>::sse_encode(self.battery_mv, serializer);
+        <Option<i8>>::sse_encode(self.temperature_c, serializer);
     }
 }
 

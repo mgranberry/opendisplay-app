@@ -1,10 +1,11 @@
 //! OD-43 + OD-32: Native LAN discovery (`_opendisplay._tcp.local.`) and
 //! framed TCP probe/upload bridge over `od_host::lan`.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +19,8 @@ use od_host::coordinator::types::{
 use od_host::coordinator::Coordinator;
 use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::update::{
-    AsyncClock, AsyncTransport, Diff, Display, IndexedFrame, UpdateError, UpdateKind, UpdateOptions,
+    AsyncClock, AsyncTransport, Diff, Display, IndexedFrame, UpdateError, UpdateEventKind,
+    UpdateKind, UpdateOptions,
 };
 use od_imaging::{ColorScheme, FrameLayout};
 use od_photo::{
@@ -29,9 +31,11 @@ use crate::api::resolve_render_settings;
 use crate::ble::{
     build_probed_tag_config, check_or_acquire_route_lease, device_cache, plan_bridge_upload,
     remap_gray4_pixels, resolve_device_palette, resolve_probed_scheme,
-    resolve_upload_scheme_and_mode, BleProbedTagConfig, BleSessionReport, BridgeUploadPlan,
-    BLE_TIMEOUT_BUDGET,
+    resolve_upload_scheme_and_mode, BleProbedTagConfig, BleProgressEvent, BleSessionReport,
+    BridgeUploadPlan, BLE_TIMEOUT_BUDGET, UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_SPAN,
+    UPLOAD_PROGRESS_START,
 };
+use crate::frb_generated::StreamSink;
 
 enum Select2<A, B> {
     First(A),
@@ -66,6 +70,96 @@ pub struct LanDiscoveredTag {
     pub port: u16,
     pub mac: String,
     pub tls: bool,
+    pub has_msd: bool,
+    pub battery_mv: Option<u16>,
+    pub temperature_c: Option<i8>,
+}
+
+type LanProgressSink = Arc<dyn Fn(BleProgressEvent) + Send + Sync>;
+
+fn lan_progress_sinks() -> &'static Mutex<HashMap<u64, LanProgressSink>> {
+    static SINKS: OnceLock<Mutex<HashMap<u64, LanProgressSink>>> = OnceLock::new();
+    SINKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn open_lan_progress_stream(job_id: u64, sink: StreamSink<BleProgressEvent>) {
+    let sink_fn: LanProgressSink = Arc::new(move |ev| {
+        let _ = sink.add(ev);
+    });
+    lan_progress_sinks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(job_id, sink_fn);
+}
+
+struct LanProgressGuard {
+    job_id: u64,
+    started: Instant,
+    panel_width: u16,
+    panel_height: u16,
+    color_scheme_wire: u8,
+    last_fraction: f64,
+    last_sent: u64,
+    last_acked: u64,
+    total_bytes: u64,
+}
+
+impl LanProgressGuard {
+    fn new(job_id: u64, started: Instant, width: u16, height: u16, scheme_wire: u8) -> Self {
+        Self {
+            job_id,
+            started,
+            panel_width: width,
+            panel_height: height,
+            color_scheme_wire: scheme_wire,
+            last_fraction: 0.0,
+            last_sent: 0,
+            last_acked: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn emit(&mut self, stage: &str, fraction: f64, sent: u64, acked: u64, total: u64) {
+        let clamped = fraction.clamp(0.0, 1.0);
+        let clamped_sent = if total > 0 { sent.min(total) } else { sent };
+        let clamped_acked = acked.min(clamped_sent);
+        self.last_fraction = clamped;
+        self.last_sent = clamped_sent;
+        self.last_acked = clamped_acked;
+        if total > 0 {
+            self.total_bytes = total;
+        }
+        let sink = lan_progress_sinks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.job_id)
+            .cloned();
+        if let Some(sink) = sink {
+            let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            sink(BleProgressEvent {
+                job_id: self.job_id,
+                stage: stage.to_owned(),
+                fraction: clamped,
+                bytes_sent: clamped_sent,
+                bytes_acked: clamped_acked,
+                total_bytes: self.total_bytes,
+                writes: 0,
+                elapsed_ms,
+                panel_width: self.panel_width,
+                panel_height: self.panel_height,
+                color_scheme_wire: self.color_scheme_wire,
+            });
+        }
+    }
+}
+
+impl Drop for LanProgressGuard {
+    fn drop(&mut self) {
+        lan_progress_sinks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.job_id);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +196,15 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
         .into_iter()
         .map(|rec| {
             let mac_str = format_mac(rec.mac);
+            let (has_msd, battery_mv, temperature_c) = match rec.msd {
+                Some(msd) => {
+                    let temp_c = (msd.temperature_half_c / 2)
+                        .clamp(i16::from(i8::MIN), i16::from(i8::MAX))
+                        as i8;
+                    (true, Some(msd.battery_mv), Some(temp_c))
+                }
+                None => (false, None, None),
+            };
             LanDiscoveredTag {
                 device_key: format!("lan:{mac_str}"),
                 instance_name: rec.instance_name,
@@ -109,6 +212,9 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
                 port: rec.port,
                 mac: mac_str,
                 tls: rec.tls,
+                has_msd,
+                battery_mv,
+                temperature_c,
             }
         })
         .collect())
@@ -151,6 +257,7 @@ fn block_on_pair<D: Future, F: Future>(
     driver_fut: D,
     client_fut: F,
     cancel_flag: &AtomicBool,
+    mut on_tick: impl FnMut(),
 ) -> Result<F::Output, String> {
     let mut drv = Box::pin(driver_fut);
     let mut cli = Box::pin(client_fut);
@@ -161,11 +268,13 @@ fn block_on_pair<D: Future, F: Future>(
             return Err("cancelled".to_owned());
         }
         if let Poll::Ready(out) = cli.as_mut().poll(&mut cx) {
+            on_tick();
             return Ok(out);
         }
         if !drv_done && drv.as_mut().poll(&mut cx).is_ready() {
             drv_done = true;
         }
+        on_tick();
         if let Poll::Ready(out) = cli.as_mut().poll(&mut cx) {
             return Ok(out);
         }
@@ -362,6 +471,14 @@ pub fn lan_run_upload_session(
 ) -> Result<BleSessionReport, String> {
     let _lease = check_or_acquire_route_lease(&req.device_key, req.job_id, "lan")?;
     let started = Instant::now();
+    let mut progress = LanProgressGuard::new(
+        req.job_id,
+        started,
+        req.width,
+        req.height,
+        req.color_scheme_wire,
+    );
+    progress.emit("connecting", 0.08, 0, 0, 0);
 
     let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
     let mut session = if let Some((panel_w, panel_h)) = panel_hint {
@@ -399,6 +516,7 @@ pub fn lan_run_upload_session(
             probe_state: LanProbeState::FastPath { panel_w, panel_h },
         }
     } else {
+        progress.emit("probing", 0.15, 0, 0, 0);
         block_on_cancellable(
             run_lan_probe_phase(
                 &req.host,
@@ -456,6 +574,11 @@ pub fn lan_run_upload_session(
             .known_configs
             .insert(req.device_key.clone(), probed_cfg);
     }
+
+    progress.panel_width = panel_w;
+    progress.panel_height = panel_h;
+    progress.color_scheme_wire = scheme as u8;
+    progress.emit("dithering", 0.22, 0, 0, 0);
 
     let calibrations = snap_opt
         .as_ref()
@@ -556,6 +679,8 @@ pub fn lan_run_upload_session(
         driver.seed_verified_baseline(etag, before.clone());
     }
 
+    progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
+    let mut refreshed_emitted = false;
     let out = match block_on_pair(
         driver.run(),
         async {
@@ -618,12 +743,65 @@ pub fn lan_run_upload_session(
             }
         },
         &cancel_flag,
+        || {
+            for ev in display.drain_events() {
+                if let UpdateEventKind::Progress {
+                    completed, total, ..
+                } = ev.kind
+                {
+                    let denom = total.unwrap_or(raw_bytes).max(1);
+                    let ratio = (completed as f64 / denom as f64).clamp(0.0, 1.0);
+                    if completed >= denom && !refreshed_emitted {
+                        refreshed_emitted = true;
+                        progress.emit(
+                            "refreshing",
+                            UPLOAD_PROGRESS_END,
+                            completed,
+                            completed,
+                            denom,
+                        );
+                    } else if !refreshed_emitted {
+                        let frac = UPLOAD_PROGRESS_START + ratio * UPLOAD_PROGRESS_SPAN;
+                        progress.emit("uploading", frac, completed, completed, denom);
+                    }
+                }
+            }
+        },
     ) {
         Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(format!("LAN upload failed: {e:?}")),
-        Err(e) => return Err(e),
+        Ok(Err(e)) => {
+            let stage = if matches!(e, UpdateError::Cancelled) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            progress.emit(
+                stage,
+                progress.last_fraction,
+                progress.last_sent,
+                progress.last_acked,
+                raw_bytes,
+            );
+            return Err(format!("LAN upload failed: {e:?}"));
+        }
+        Err(e) => {
+            let stage = if e == "cancelled" {
+                "cancelled"
+            } else {
+                "error"
+            };
+            progress.emit(
+                stage,
+                progress.last_fraction,
+                progress.last_sent,
+                progress.last_acked,
+                raw_bytes,
+            );
+            return Err(e);
+        }
     };
 
+    progress.emit("completed", 1.0, raw_bytes, raw_bytes, raw_bytes);
     device_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

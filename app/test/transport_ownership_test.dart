@@ -239,6 +239,10 @@ class _BarrierLanAdapter implements LanTransportAdapter {
   String nextOutcome = 'completed';
 
   @override
+  Stream<frb_ble.BleProgressEvent> openProgressStream(BigInt jobId) =>
+      const Stream.empty();
+
+  @override
   Future<frb_ble.BleProbedTagConfig> probeTag({
     required BigInt jobId,
     required String host,

@@ -773,6 +773,12 @@ pub fn lan_probe_tag(
     crate::lan::lan_probe_tag(job_id, host, port, device_key, Arc::clone(&guard.cancelled))
 }
 
+/// Opens a live progress event stream for a LAN upload job (`job_id`).
+/// Call before invoking `lan_run_upload_session` with the same `job_id`.
+pub fn open_lan_progress_stream(job_id: u64, sink: StreamSink<BleProgressEvent>) {
+    crate::lan::open_lan_progress_stream(job_id, sink);
+}
+
 /// Run a full LAN upload session (`ReadIdent`, `ReadConfig`, dither, framed TCP upload).
 pub fn lan_run_upload_session(req: LanUploadRequest) -> Result<BleSessionReport, String> {
     let guard = JobGuard::register(req.job_id);

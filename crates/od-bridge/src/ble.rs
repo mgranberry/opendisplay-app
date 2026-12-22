@@ -217,9 +217,9 @@ pub struct BleProbedTagConfig {
     pub display_count: u8,
 }
 
-const UPLOAD_PROGRESS_START: f64 = 0.25;
-const UPLOAD_PROGRESS_END: f64 = 0.92;
-const UPLOAD_PROGRESS_SPAN: f64 = UPLOAD_PROGRESS_END - UPLOAD_PROGRESS_START;
+pub(crate) const UPLOAD_PROGRESS_START: f64 = 0.25;
+pub(crate) const UPLOAD_PROGRESS_END: f64 = 0.92;
+pub(crate) const UPLOAD_PROGRESS_SPAN: f64 = UPLOAD_PROGRESS_END - UPLOAD_PROGRESS_START;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BleProgressEvent {

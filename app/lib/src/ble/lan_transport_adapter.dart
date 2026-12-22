@@ -15,6 +15,9 @@ abstract class LanTransportAdapter {
     required String deviceKey,
   });
 
+  Stream<frb_ble.BleProgressEvent> openProgressStream(BigInt jobId) =>
+      const Stream.empty();
+
   Future<frb_ble.BleSessionReport> runUploadSession({
     required frb_lan.LanUploadRequest req,
   });
@@ -23,6 +26,10 @@ abstract class LanTransportAdapter {
 /// Default production LAN adapter backed by Rust `od-bridge`.
 class RustLanTransportAdapter implements LanTransportAdapter {
   const RustLanTransportAdapter();
+
+  @override
+  Stream<frb_ble.BleProgressEvent> openProgressStream(BigInt jobId) =>
+      frb.openLanProgressStream(jobId: jobId);
 
   @override
   Future<frb_ble.BleProbedTagConfig> probeTag({

@@ -195,6 +195,11 @@ Future<BleProbedTagConfig> lanProbeTag({
   deviceKey: deviceKey,
 );
 
+/// Opens a live progress event stream for a LAN upload job (`job_id`).
+/// Call before invoking `lan_run_upload_session` with the same `job_id`.
+Stream<BleProgressEvent> openLanProgressStream({required BigInt jobId}) =>
+    RustLib.instance.api.crateApiOpenLanProgressStream(jobId: jobId);
+
 /// Run a full LAN upload session (`ReadIdent`, `ReadConfig`, dither, framed TCP upload).
 Future<BleSessionReport> lanRunUploadSession({required LanUploadRequest req}) =>
     RustLib.instance.api.crateApiLanRunUploadSession(req: req);

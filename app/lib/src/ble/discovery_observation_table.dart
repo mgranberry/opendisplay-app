@@ -130,6 +130,9 @@ class DiscoveryObservationTable implements DiscoveryObservationReadView {
     required LanEndpoint endpoint,
     required bool Function(String key) isRemembered,
     String? localName,
+    bool hasMsd = false,
+    int? batteryMv,
+    int? temperatureC,
     String? hardwareId,
   }) {
     if (lanGeneration != _activeLanDiscoveryGen) {
@@ -146,6 +149,9 @@ class DiscoveryObservationTable implements DiscoveryObservationReadView {
       localName: (localName != null && localName.isNotEmpty)
           ? localName
           : (prev?.localName ?? '${endpoint.host}:${endpoint.port}'),
+      hasMsd: hasMsd || (prev?.hasMsd ?? false),
+      batteryMv: batteryMv ?? prev?.batteryMv,
+      temperatureC: temperatureC ?? prev?.temperatureC,
       lanEndpoint: endpoint,
       hardwareId: hardwareId ?? prev?.hardwareId,
     );

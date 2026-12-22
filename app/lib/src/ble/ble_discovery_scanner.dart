@@ -240,6 +240,9 @@ class BleDiscoveryScanner {
           localName: item.instanceName.isNotEmpty
               ? item.instanceName
               : '${item.host}:${item.port}',
+          hasMsd: item.hasMsd,
+          batteryMv: item.batteryMv,
+          temperatureC: item.temperatureC,
           hardwareId: hardwareId,
         );
         if (hardwareId != null) {

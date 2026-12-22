@@ -267,6 +267,9 @@ class DeviceRegistry {
     required String deviceKey,
     required LanEndpoint endpoint,
     String? localName,
+    bool hasMsd = false,
+    int? batteryMv,
+    int? temperatureC,
     String? hardwareId,
   }) {
     final recorded = _observationTable.recordLanObservation(
@@ -275,6 +278,9 @@ class DeviceRegistry {
       endpoint: endpoint,
       isRemembered: isRemembered,
       localName: localName,
+      hasMsd: hasMsd,
+      batteryMv: batteryMv,
+      temperatureC: temperatureC,
       hardwareId: hardwareId,
     );
     if (recorded) {

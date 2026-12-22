@@ -14,6 +14,9 @@ class LanDiscoveredTag {
   final int port;
   final String mac;
   final bool tls;
+  final bool hasMsd;
+  final int? batteryMv;
+  final int? temperatureC;
 
   const LanDiscoveredTag({
     required this.deviceKey,
@@ -22,6 +25,9 @@ class LanDiscoveredTag {
     required this.port,
     required this.mac,
     required this.tls,
+    required this.hasMsd,
+    this.batteryMv,
+    this.temperatureC,
   });
 
   @override
@@ -31,7 +37,10 @@ class LanDiscoveredTag {
       host.hashCode ^
       port.hashCode ^
       mac.hashCode ^
-      tls.hashCode;
+      tls.hashCode ^
+      hasMsd.hashCode ^
+      batteryMv.hashCode ^
+      temperatureC.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -43,7 +52,10 @@ class LanDiscoveredTag {
           host == other.host &&
           port == other.port &&
           mac == other.mac &&
-          tls == other.tls;
+          tls == other.tls &&
+          hasMsd == other.hasMsd &&
+          batteryMv == other.batteryMv &&
+          temperatureC == other.temperatureC;
 }
 
 class LanUploadRequest {
