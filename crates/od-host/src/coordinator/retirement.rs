@@ -86,6 +86,18 @@ impl RetirementPermit {
         }
     }
 
+    pub(crate) fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    pub(crate) fn job_id(&self) -> JobId {
+        self.job_id
+    }
+
+    pub(crate) fn generation(&self) -> ConnectionGeneration {
+        self.generation
+    }
+
     /// Consumes the permit once and returns an immutable [`RetirementReceipt`].
     pub fn consume(self) -> RetirementReceipt {
         RetirementReceipt {
@@ -217,8 +229,10 @@ pub fn decide_disconnect(has_active: bool, is_reconnect_disconnecting: bool) -> 
 
 /// Result of attempting to begin link retirement for the active job on a device.
 pub(crate) enum RetirementStart {
-    /// Entered `LinkState::CleaningUp` + `ActivePhase::CleaningUp`; caller should wait for teardown completion.
-    EnteredCleaning(RetirementPermit),
+    /// Entered `LinkState::CleaningUp` + `ActivePhase::CleaningUp`; the minted
+    /// [`RetirementPermit`] is held inside `LinkState::CleaningUp` until
+    /// `complete_link_cleanup` consumes it on physical closure.
+    EnteredCleaning,
     /// Did not enter cleanup (already disconnected or immediate connect cancel); caller must finish the job now.
     FinishImmediately(TerminalOutcome),
 }
@@ -276,16 +290,22 @@ impl<S: Storage> Coordinator<S> {
         };
 
         let dl = now_ms.saturating_add(self.config.cleanup_timeout_ms);
+        let permit = matches!(
+            decision,
+            ExitCleanupDecision::BeginOrderedDrain | ExitCleanupDecision::BeginTeardownCleanup
+        )
+        .then(|| RetirementPermit::mint(device_id, active_job_id, active_gen));
         let started_cleanup = match decision {
             ExitCleanupDecision::BeginOrderedDrain => {
                 if let Some(token) = drain_token {
-                    dev.link.begin_ordered_drain(device_id, dl, token, effects)
+                    dev.link
+                        .begin_ordered_drain(device_id, dl, token, permit, effects)
                 } else {
-                    dev.link.begin_cleanup(device_id, dl, effects)
+                    dev.link.begin_cleanup(device_id, dl, permit, effects)
                 }
             }
             ExitCleanupDecision::BeginTeardownCleanup => {
-                dev.link.begin_cleanup(device_id, dl, effects)
+                dev.link.begin_cleanup(device_id, dl, permit, effects)
             }
             ExitCleanupDecision::CancelConnectImmediate => {
                 dev.link.push_teardown_effects(device_id, effects);
@@ -304,11 +324,7 @@ impl<S: Storage> Coordinator<S> {
             if let Some(active) = dev.active.as_mut() {
                 active.phase = ActivePhase::CleaningUp(cleanup_outcome);
             }
-            RetirementStart::EnteredCleaning(RetirementPermit::mint(
-                device_id,
-                active_job_id,
-                active_gen,
-            ))
+            RetirementStart::EnteredCleaning
         } else {
             RetirementStart::FinishImmediately(cleanup_outcome.resolve(true))
         }
@@ -490,6 +506,10 @@ impl ModelState {
                         ordered_drain: true,
                     })
                 {
+                    let has_active = matches!(self.job, ModelJob::Active { .. });
+                    let action = decide_cleanup_completion(
+                        has_active.then_some(CleanupPhaseKind::CleaningUp),
+                    );
                     let uncertain = match self.job {
                         ModelJob::Active {
                             commit_uncertain, ..
@@ -497,7 +517,9 @@ impl ModelState {
                         ModelJob::Idle => false,
                     };
                     self.link = ModelLink::Connected(generation);
-                    self.finish_job(uncertain);
+                    if action == CleanupCompletionAction::Finish {
+                        self.finish_job(uncertain);
+                    }
                     true
                 } else {
                     false
@@ -505,6 +527,10 @@ impl ModelState {
             }
             ModelEvent::Disconnected { generation } => match self.link {
                 ModelLink::CleaningUp { generation: g, .. } if g == generation => {
+                    let has_active = matches!(self.job, ModelJob::Active { .. });
+                    let action = decide_cleanup_completion(
+                        has_active.then_some(CleanupPhaseKind::CleaningUp),
+                    );
                     let uncertain = match self.job {
                         ModelJob::Active {
                             commit_uncertain, ..
@@ -512,10 +538,14 @@ impl ModelState {
                         ModelJob::Idle => false,
                     };
                     self.link = ModelLink::Disconnected;
-                    self.finish_job(uncertain);
+                    if action == CleanupCompletionAction::Finish {
+                        self.finish_job(uncertain);
+                    }
                     true
                 }
                 ModelLink::Connected(g) if g == generation => {
+                    let has_active = matches!(self.job, ModelJob::Active { .. });
+                    let action = decide_disconnect(has_active, false);
                     let uncertain = match self.job {
                         ModelJob::Active {
                             commit_uncertain, ..
@@ -523,7 +553,9 @@ impl ModelState {
                         ModelJob::Idle => false,
                     };
                     self.link = ModelLink::Disconnected;
-                    self.finish_job(uncertain);
+                    if action == DisconnectAction::Finish {
+                        self.finish_job(uncertain);
+                    }
                     true
                 }
                 _ => false,

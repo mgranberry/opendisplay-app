@@ -120,8 +120,15 @@ impl<S: Storage> Coordinator<S> {
                     }
                     ActivePhase::TearingDownPriorLink => {
                         assert!(
-                            matches!(dev.link, LinkState::CleaningUp { handle: Some(_), .. }),
-                            "TearingDownPriorLink on {:?} requires CleaningUp(Some(handle)), got {:?}",
+                            matches!(
+                                dev.link,
+                                LinkState::CleaningUp {
+                                    handle: Some(_),
+                                    permit: None,
+                                    ..
+                                }
+                            ),
+                            "TearingDownPriorLink on {:?} requires CleaningUp(Some(handle), permit: None), got {:?}",
                             dev_id,
                             dev.link
                         );
@@ -189,12 +196,36 @@ impl<S: Storage> Coordinator<S> {
                         );
                     }
                     ActivePhase::CleaningUp(_) => {
-                        assert!(
-                            matches!(dev.link, LinkState::CleaningUp { .. }),
-                            "CleaningUp phase on {:?} requires LinkState::CleaningUp, got {:?}",
-                            dev_id,
-                            dev.link
-                        );
+                        match &dev.link {
+                            LinkState::CleaningUp {
+                                generation,
+                                permit: Some(p),
+                                ..
+                            } => {
+                                assert_eq!(
+                                    p.device_id(),
+                                    *dev_id,
+                                    "RetirementPermit device_id mismatch on {:?}",
+                                    dev_id
+                                );
+                                assert_eq!(
+                                    p.job_id(),
+                                    active.job_id,
+                                    "RetirementPermit job_id mismatch on {:?}",
+                                    dev_id
+                                );
+                                assert_eq!(
+                                    p.generation(),
+                                    *generation,
+                                    "RetirementPermit generation mismatch on {:?}",
+                                    dev_id
+                                );
+                            }
+                            other => panic!(
+                                "CleaningUp phase on {:?} requires LinkState::CleaningUp with RetirementPermit, got {:?}",
+                                dev_id, other
+                            ),
+                        }
                     }
                 }
                 if !matches!(active.phase, ActivePhase::CleaningUp(_)) {

@@ -171,11 +171,15 @@ impl<S: Storage> Coordinator<S> {
         cleanup_completed: bool,
         effects: &mut Vec<CoordinatorEffect>,
     ) -> bool {
-        let (action, outcome) = {
+        let (action, outcome, retired_permit) = {
             let Some(dev) = self.devices.get_mut(&device_id) else {
                 return false;
             };
-            dev.link = next_link;
+            let prev_link = core::mem::replace(&mut dev.link, next_link);
+            let permit = match prev_link {
+                LinkState::CleaningUp { permit, .. } => permit,
+                _ => None,
+            };
             if let Some(active) = dev.active.as_mut() {
                 let prev = core::mem::replace(
                     &mut active.phase,
@@ -203,11 +207,16 @@ impl<S: Storage> Coordinator<S> {
                         )
                     }
                 };
-                (decide_cleanup_completion(Some(kind)), out)
+                (decide_cleanup_completion(Some(kind)), out, permit)
             } else {
-                (decide_cleanup_completion(None), None)
+                (decide_cleanup_completion(None), None, permit)
             }
         };
+
+        // Consume the RetirementPermit only now that physical closure / drain completed.
+        if let Some(permit) = retired_permit {
+            let _receipt = permit.consume();
+        }
 
         match action {
             CleanupCompletionAction::AdvanceOnly => {
@@ -347,13 +356,16 @@ impl<S: Storage> Coordinator<S> {
                 generation: g,
                 deadline_ms,
                 ordered_drain,
+                ref mut permit,
             } if g == generation => {
+                let kept_permit = permit.take();
                 dev.link = LinkState::CleaningUp {
                     route_id: r_id,
                     handle: Some(handle),
                     generation,
                     deadline_ms,
                     ordered_drain,
+                    permit: kept_permit,
                 };
                 dev.link.push_teardown_effects(device_id, effects);
                 false

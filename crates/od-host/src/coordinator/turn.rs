@@ -110,16 +110,21 @@ pub fn classify_wake_plan(
     }
 }
 
+/// Fold a single live slot deadline into the running minimum (`None` means no deadline yet).
+pub(crate) fn fold_min_deadline(current: Option<u64>, candidate: u64) -> Option<u64> {
+    Some(match current {
+        Some(m) if m <= candidate => m,
+        _ => candidate,
+    })
+}
+
 /// Pure minimum-deadline fold over optional slot deadlines.
 pub fn min_live_deadline(deadlines: [Option<u64>; 4]) -> Option<u64> {
     let mut min: Option<u64> = None;
     let mut i = 0;
     while i < deadlines.len() {
         if let Some(d) = deadlines[i] {
-            min = Some(match min {
-                Some(current) if current <= d => current,
-                _ => d,
-            });
+            min = fold_min_deadline(min, d);
         }
         i += 1;
     }

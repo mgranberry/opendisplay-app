@@ -123,12 +123,12 @@ stateDiagram-v2
     AwaitingStep --> Ready : "resume_compound_step (validates caller + expiry)"
     AwaitingStep --> Disconnecting : "ReservationIdle Timeout"
 
-    RunningDriver --> DrainingLive : "Cancel or Error on Ordered-Drain Route emits BeginOrderedDrain(DrainToken)"
-    DrainingLive --> Ready : "OrderedDrainCompleted(matching DrainToken) clears AuthSlot, reuses H + G"
+    RunningDriver --> DrainingLive : "begin_job_retirement emits BeginOrderedDrain(DrainToken) + holds RetirementPermit"
+    DrainingLive --> Ready : "OrderedDrainCompleted(DrainToken) consumes RetirementPermit, clears AuthSlot, reuses H + G"
     DrainingLive --> Disconnecting : "cleanup_timeout_ms expired emits RetireReceivePath + Disconnect"
 
-    RunningDriver --> Disconnecting : "Cancel, Error, Timeout (BLE) or TearingDownPriorLink"
-    Disconnecting --> Disconnected : "Disconnected, ReceivePathRetired, or cleanup_timeout_ms"
+    RunningDriver --> Disconnecting : "begin_job_retirement (BLE / Error / Timeout) or TearingDownPriorLink (permit: None)"
+    Disconnecting --> Disconnected : "complete_link_cleanup consumes RetirementPermit on Disconnected / ReceivePathRetired / Timeout"
 ```
 
 ### 3. Staged `PlannedReconnect` & Post-Reboot Identity Verification

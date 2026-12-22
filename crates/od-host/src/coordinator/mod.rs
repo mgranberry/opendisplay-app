@@ -749,7 +749,7 @@ impl<S: Storage> Coordinator<S> {
             };
         };
 
-        let (uncertain, caller_ok) = {
+        let uncertain = {
             let Some(dev) = self.devices.get(&dev_id) else {
                 return Err(CancelError::NotFound);
             };
@@ -762,9 +762,8 @@ impl<S: Storage> Coordinator<S> {
             if matches!(active.phase, ActivePhase::CleaningUp(_)) {
                 return Err(CancelError::AlreadyTerminal);
             }
-            (active.phase.requires_reconciliation_on_abort(), true)
+            active.phase.requires_reconciliation_on_abort()
         };
-        let _ = caller_ok;
 
         match self.begin_job_retirement(
             dev_id,
@@ -775,9 +774,7 @@ impl<S: Storage> Coordinator<S> {
             true,
             &mut effects,
         ) {
-            retirement::RetirementStart::EnteredCleaning(permit) => {
-                // Permit ties this retirement to (device_id, job_id, generation).
-                let _receipt = permit.consume();
+            retirement::RetirementStart::EnteredCleaning => {
                 self.publish_stage(dev_id);
             }
             retirement::RetirementStart::FinishImmediately(outcome) => {
@@ -835,17 +832,17 @@ impl<S: Storage> Coordinator<S> {
     pub fn next_deadline(&self) -> Option<u64> {
         let mut min: Option<u64> = self.results.next_expiry();
         if !self.housekeeping_effects.is_empty() {
-            min = Some(min.map_or(self.last_now_ms, |m| m.min(self.last_now_ms)));
+            min = turn::fold_min_deadline(min, self.last_now_ms);
         }
         for dev in self.devices.values() {
             if dev.active.is_none()
                 && !dev.queue.is_empty()
                 && !matches!(dev.link, LinkState::CleaningUp { .. })
             {
-                min = Some(min.map_or(self.last_now_ms, |m| m.min(self.last_now_ms)));
+                min = turn::fold_min_deadline(min, self.last_now_ms);
             }
             if let LinkState::CleaningUp { deadline_ms, .. } = dev.link {
-                min = Some(min.map_or(deadline_ms, |m| m.min(deadline_ms)));
+                min = turn::fold_min_deadline(min, deadline_ms);
             }
             if let LinkState::Connected {
                 auth:
@@ -855,7 +852,7 @@ impl<S: Storage> Coordinator<S> {
                 ..
             } = dev.link
             {
-                min = Some(min.map_or(exp, |m| m.min(exp)));
+                min = turn::fold_min_deadline(min, exp);
             }
             if let Some(active) = &dev.active {
                 if matches!(
@@ -864,10 +861,10 @@ impl<S: Storage> Coordinator<S> {
                         idle_deadline: None
                     }
                 ) {
-                    min = Some(min.map_or(self.last_now_ms, |m| m.min(self.last_now_ms)));
+                    min = turn::fold_min_deadline(min, self.last_now_ms);
                 }
                 if let Some(d) = active.phase.min_deadline() {
-                    min = Some(min.map_or(d, |m| m.min(d)));
+                    min = turn::fold_min_deadline(min, d);
                 }
             }
         }
@@ -1272,7 +1269,7 @@ impl<S: Storage> Coordinator<S> {
                 }
                 let dl = now_ms.saturating_add(self.config.cleanup_timeout_ms);
                 if let Some(d) = self.devices.get_mut(&device_id) {
-                    let _ = d.link.begin_cleanup(device_id, dl, effects);
+                    let _ = d.link.begin_cleanup(device_id, dl, None, effects);
                     if let Some(a) = d.active.as_mut() {
                         a.phase = ActivePhase::TearingDownPriorLink;
                     }
@@ -2432,8 +2429,7 @@ impl<S: Storage> Coordinator<S> {
             false,
             effects,
         ) {
-            retirement::RetirementStart::EnteredCleaning(permit) => {
-                let _receipt = permit.consume();
+            retirement::RetirementStart::EnteredCleaning => {
                 self.publish_stage(device_id);
                 self.bump_revision();
                 true

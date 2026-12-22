@@ -417,6 +417,7 @@ pub(crate) enum LinkState {
         generation: ConnectionGeneration,
         deadline_ms: u64,
         ordered_drain: Option<DrainToken>,
+        permit: Option<super::retirement::RetirementPermit>,
     },
 }
 
@@ -468,6 +469,7 @@ impl LinkState {
         &mut self,
         device_id: DeviceId,
         deadline_ms: u64,
+        permit: Option<super::retirement::RetirementPermit>,
         effects: &mut Vec<CoordinatorEffect>,
     ) -> bool {
         match *self {
@@ -484,6 +486,7 @@ impl LinkState {
                     generation,
                     deadline_ms,
                     ordered_drain: None,
+                    permit,
                 };
                 true
             }
@@ -500,6 +503,7 @@ impl LinkState {
                     generation,
                     deadline_ms,
                     ordered_drain: None,
+                    permit,
                 };
                 true
             }
@@ -513,6 +517,7 @@ impl LinkState {
         device_id: DeviceId,
         deadline_ms: u64,
         drain_token: DrainToken,
+        permit: Option<super::retirement::RetirementPermit>,
         effects: &mut Vec<CoordinatorEffect>,
     ) -> bool {
         match *self {
@@ -534,6 +539,7 @@ impl LinkState {
                     generation,
                     deadline_ms,
                     ordered_drain: Some(drain_token),
+                    permit,
                 };
                 true
             }
