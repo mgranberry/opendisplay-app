@@ -17,7 +17,7 @@ use od_host::coordinator::types::{
 use od_host::coordinator::Coordinator;
 use od_host::lan::{SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::report::TransportBackend;
-use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport, SEC2_H2D_OVERHEAD};
+use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport};
 use od_host::update::{AsyncClock, AsyncTransport};
 use od_proto::config::{config_crc, ConfigWriter, FlexEnvelope, PacketReader};
 use od_proto::generated::tlv_schema::{ConfigField, CONFIG_FIELDS};
@@ -511,11 +511,9 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
     let (host, port) = parse_tcp_endpoint(&args.device).map_err(usage_err)?;
     let ep = format!("{host}:{port}");
     let max_payload = args.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-    let effective_payload = if args.encryption_key.is_some() {
-        max_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
-    } else {
-        max_payload
-    };
+    let effective_payload =
+        super::effective_cli_payload(max_payload, args.encryption_key.is_some())
+            .map_err(usage_err)?;
     let mut coord = new_coordinator(args.timeout_ms);
     let dev = ingest(
         &mut coord,
@@ -544,11 +542,9 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
     .map_err(runtime)?;
     let _guard = super::BleDisconnectGuard(raw_transport.clone());
     let raw_payload = raw_transport.max_payload();
-    let effective_payload = if args.encryption_key.is_some() {
-        raw_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
-    } else {
-        raw_payload
-    };
+    let effective_payload =
+        super::effective_cli_payload(raw_payload, args.encryption_key.is_some())
+            .map_err(usage_err)?;
     let mut transport =
         Sec2AsyncTransport::new(raw_transport.clone(), args.encryption_key, raw_payload);
     let mut coord = new_coordinator(args.timeout_ms);

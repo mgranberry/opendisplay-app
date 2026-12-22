@@ -295,9 +295,19 @@ async fn run_ota_session<L: OtaLink>(
         }
     };
 
-    let chunk_len = usize::from(ready.max_frame)
-        .saturating_sub(link.frame_overhead())
-        .clamp(20, 240);
+    let chunk_len = od_proto::budget::effective_plaintext_budget(
+        usize::from(ready.max_frame),
+        link.frame_overhead(),
+        1,
+    )
+    .map(|cap| cap.0.min(240))
+    .map_err(|err| {
+        format!(
+            "OTA frame budget too small (max_frame={}, overhead={}): {err:?}",
+            ready.max_frame,
+            link.frame_overhead()
+        )
+    })?;
     let ack_every = usize::from(ready.max_ack_every).max(1);
     let ack_timeout_ms = link.ack_timeout_ms();
     let chunks: Vec<&[u8]> = payload.chunks(chunk_len).collect();

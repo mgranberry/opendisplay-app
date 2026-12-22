@@ -33,7 +33,7 @@ use od_host::scripted::{
     build_scripted_display, drive_with_clock, find_scripted_device, load_named_fixture,
     scripted_devices, ScriptedDeviceProfile,
 };
-use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport, SEC2_H2D_OVERHEAD};
+use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport};
 use od_host::update::{
     AsyncClock, AsyncTransport, CompressionPolicy, Diff, Display, IndexedFrame, PartialRect,
     Region, Regions, UpdateError, UpdateKind, UpdateOptions, UpdateOutcome,
@@ -416,11 +416,14 @@ fn run_info(args: &[String]) -> u8 {
             Ok((host, port)) => {
                 let ep = format!("{host}:{port}");
                 let max_payload = mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-                let effective_payload = if encryption_key.is_some() {
-                    max_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
-                } else {
-                    max_payload
-                };
+                let effective_payload =
+                    match effective_cli_payload(max_payload, encryption_key.is_some()) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            return EXIT_USAGE;
+                        }
+                    };
                 let probe_ms = timeout_ms.unwrap_or(5_000);
                 let cfg = CoordinatorConfig {
                     connect_timeout_ms: probe_ms,
@@ -1089,11 +1092,14 @@ fn run_upload(args: &[String]) -> u8 {
             };
             let ep = format!("{host}:{port}");
             let max_payload = opts.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-            let effective_payload = if opts.encryption_key.is_some() {
-                max_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
-            } else {
-                max_payload
-            };
+            let effective_payload =
+                match effective_cli_payload(max_payload, opts.encryption_key.is_some()) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return EXIT_USAGE;
+                    }
+                };
             let cfg = CoordinatorConfig {
                 refresh_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
                 upload_inactivity_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
@@ -1365,6 +1371,24 @@ async fn execute_single_update(
             display.update_with_options(kind, frame, update_opts).await,
         )
     }
+}
+
+/// Checked CLI plaintext payload budget after accounting for optional SEC2
+/// H2D record overhead (`OD-165`). Rejects routes too small to carry even a
+/// 2-byte command header instead of clamping upward to 20 bytes.
+pub(crate) fn effective_cli_payload(raw_payload: usize, encrypted: bool) -> Result<usize, String> {
+    let overhead = if encrypted {
+        od_proto::budget::ProtectionOverhead::Sec2H2d.bytes()
+    } else {
+        od_proto::budget::ProtectionOverhead::Plain.bytes()
+    };
+    od_proto::budget::effective_plaintext_budget(raw_payload, overhead, 2)
+        .map(|cap| cap.0)
+        .map_err(|err| {
+            format!(
+                "route payload budget too small (raw={raw_payload} B, overhead={overhead} B): {err:?}"
+            )
+        })
 }
 
 fn parse_tcp_endpoint(spec: &str) -> Result<(String, u16), String> {
@@ -2091,10 +2115,12 @@ fn run_info_ble(
     };
     let _ble_guard = BleDisconnectGuard(raw_transport.clone());
     let raw_payload = raw_transport.max_payload();
-    let effective_payload = if encryption_key.is_some() {
-        raw_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
-    } else {
-        raw_payload
+    let effective_payload = match effective_cli_payload(raw_payload, encryption_key.is_some()) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return EXIT_USAGE;
+        }
     };
     let mut transport = Sec2AsyncTransport::new(raw_transport.clone(), encryption_key, raw_payload);
     let cfg = CoordinatorConfig {
@@ -2206,10 +2232,13 @@ fn run_upload_ble(
     };
     let _ble_guard = BleDisconnectGuard(raw_transport.clone());
     let raw_payload = raw_transport.max_payload();
-    let effective_payload = if opts.encryption_key.is_some() {
-        raw_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
-    } else {
-        raw_payload
+    let effective_payload = match effective_cli_payload(raw_payload, opts.encryption_key.is_some())
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return EXIT_USAGE;
+        }
     };
     let mut transport =
         Sec2AsyncTransport::new(raw_transport.clone(), opts.encryption_key, raw_payload);
