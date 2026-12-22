@@ -1487,6 +1487,40 @@ impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
 }
 
 #[allow(clippy::too_many_arguments)]
+fn record_dispatch_timings(
+    timings: &mut TransferTimings,
+    pkt_len: u32,
+    dispatch_us: u64,
+    pkt_spi_us: u64,
+    is_data_frame: bool,
+    was_compressed: bool,
+    sack_emitted: bool,
+    pipe_ooo: bool,
+    pipe_dup: bool,
+) {
+    let non_spi_us = dispatch_us.saturating_sub(pkt_spi_us);
+    timings.frames_rx = timings.frames_rx.saturating_add(1);
+    timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
+    timings.ble_dispatch_us = timings.ble_dispatch_us.saturating_add(dispatch_us);
+    timings.spi_write_us = timings.spi_write_us.saturating_add(pkt_spi_us);
+    if is_data_frame && was_compressed {
+        timings.inflate_us = timings.inflate_us.saturating_add(non_spi_us);
+    } else {
+        timings.proto_us = timings.proto_us.saturating_add(non_spi_us);
+    }
+    timings.inflate_and_proto_us = timings.inflate_us.saturating_add(timings.proto_us);
+    if sack_emitted {
+        timings.sacks_tx = timings.sacks_tx.saturating_add(1);
+    }
+    if pipe_ooo {
+        timings.ooo_frames = timings.ooo_frames.saturating_add(1);
+    }
+    if pipe_dup {
+        timings.dup_frames = timings.dup_frames.saturating_add(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
@@ -2272,30 +2306,17 @@ where
                                 upload_start = None;
                             }
                             if client.is_upload_active() || result.refresh_pending {
-                                let non_spi_us = dispatch_us.saturating_sub(pkt_spi_us);
-                                timings.frames_rx = timings.frames_rx.saturating_add(1);
-                                timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
-                                timings.ble_dispatch_us =
-                                    timings.ble_dispatch_us.saturating_add(dispatch_us);
-                                timings.spi_write_us =
-                                    timings.spi_write_us.saturating_add(pkt_spi_us);
-                                if is_data_frame && was_compressed {
-                                    timings.inflate_us =
-                                        timings.inflate_us.saturating_add(non_spi_us);
-                                } else {
-                                    timings.proto_us = timings.proto_us.saturating_add(non_spi_us);
-                                }
-                                timings.inflate_and_proto_us =
-                                    timings.inflate_us.saturating_add(timings.proto_us);
-                                if response_len > 2 && result.is_ack() {
-                                    timings.sacks_tx = timings.sacks_tx.saturating_add(1);
-                                }
-                                if result.pipe_ooo {
-                                    timings.ooo_frames = timings.ooo_frames.saturating_add(1);
-                                }
-                                if result.pipe_dup {
-                                    timings.dup_frames = timings.dup_frames.saturating_add(1);
-                                }
+                                record_dispatch_timings(
+                                    &mut timings,
+                                    pkt_len,
+                                    dispatch_us,
+                                    pkt_spi_us,
+                                    is_data_frame,
+                                    was_compressed,
+                                    response_len > 2 && result.is_ack(),
+                                    result.pipe_ooo,
+                                    result.pipe_dup,
+                                );
                             }
                             if !result.is_ack() && response_len >= 2 {
                                 let code = reply_bytes.get(2).copied().unwrap_or(0);
@@ -2584,23 +2605,9 @@ where
                                 .await;
                             if let Ok(result) = pkt_res {
                                 let dispatch_us = pkt_start.elapsed().as_micros();
-                                let non_spi_us = dispatch_us.saturating_sub(pkt_spi_us);
-                                timings.frames_rx = timings.frames_rx.saturating_add(1);
-                                timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
-                                timings.ble_dispatch_us =
-                                    timings.ble_dispatch_us.saturating_add(dispatch_us);
-                                timings.spi_write_us =
-                                    timings.spi_write_us.saturating_add(pkt_spi_us);
-                                if is_data_frame && was_compressed {
-                                    timings.inflate_us =
-                                        timings.inflate_us.saturating_add(non_spi_us);
-                                } else {
-                                    timings.proto_us = timings.proto_us.saturating_add(non_spi_us);
-                                }
-                                timings.inflate_and_proto_us =
-                                    timings.inflate_us.saturating_add(timings.proto_us);
                                 let already_acked = is_staged_frame && replay_idx < acked_count;
                                 let reply_bytes = result.response();
+                                let mut sack_emitted = false;
                                 if !reply_bytes.is_empty()
                                     && !(already_acked
                                         && result.is_ack()
@@ -2621,10 +2628,19 @@ where
                                         replay_failed = true;
                                         break;
                                     }
-                                    if reply_bytes.len() > 2 && result.is_ack() {
-                                        timings.sacks_tx = timings.sacks_tx.saturating_add(1);
-                                    }
+                                    sack_emitted = reply_bytes.len() > 2 && result.is_ack();
                                 }
+                                record_dispatch_timings(
+                                    &mut timings,
+                                    pkt_len,
+                                    dispatch_us,
+                                    pkt_spi_us,
+                                    is_data_frame,
+                                    was_compressed,
+                                    sack_emitted,
+                                    result.pipe_ooo,
+                                    result.pipe_dup,
+                                );
                                 if result.refresh_pending {
                                     refresh_pending = true;
                                     refresh_mode = result.refresh_mode;
