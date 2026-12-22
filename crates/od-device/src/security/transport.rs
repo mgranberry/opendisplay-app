@@ -19,6 +19,42 @@ pub enum EncryptedConfigReadError<E> {
     Send(E),
 }
 
+/// Shared preflight + encode + seal + send loop for multi-chunk `CMD_CONFIG_READ`
+/// (`0x0040`) replies across BLE, IP v1, and IP SEC2 transports.
+///
+/// Runs `fits(plain_len)` for every chunk before sealing or sending any byte (`A10`),
+/// then seals each encoded chunk (or `[RESP_NACK, CMD_CONFIG_READ]` on encode error)
+/// into a single stack buffer and passes the sealed slice to `send_chunk`.
+pub async fn stream_sealed_config_read<E>(
+    blob: &[u8],
+    fits: impl Fn(usize) -> bool,
+    mut seal_chunk: impl FnMut(&[u8], &mut [u8]) -> Option<usize>,
+    mut send_chunk: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), EncryptedConfigReadError<E>> {
+    let chunks = config_read_chunk_count(blob.len());
+    let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
+    for idx in 0..chunks {
+        let plain_len = encode_config_chunk(blob, idx, &mut cbuf).unwrap_or(2);
+        if !fits(plain_len) {
+            return Err(EncryptedConfigReadError::CapacityOrSeal);
+        }
+    }
+    let mut sealed_buf = [0u8; 288];
+    for idx in 0..chunks {
+        let plain = match encode_config_chunk(blob, idx, &mut cbuf) {
+            Ok(n) => &cbuf[..n],
+            Err(_) => &[wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8],
+        };
+        let Some(n) = seal_chunk(plain, &mut sealed_buf) else {
+            return Err(EncryptedConfigReadError::CapacityOrSeal);
+        };
+        send_chunk(&sealed_buf[..n])
+            .await
+            .map_err(EncryptedConfigReadError::Send)?;
+    }
+    Ok(())
+}
+
 /// Streams an encrypted `CMD_CONFIG_READ` (`0x0040`) response chunk-by-chunk (`A9`),
 /// preflighting every chunk against `wire_cap` before sending any byte (`A10`) and
 /// failing closed without clearing `reboot_flag` on any seal or send error.
@@ -30,31 +66,15 @@ pub async fn stream_encrypted_config_read<E>(
     blob: &[u8],
     wire_cap: usize,
     now_ms: u64,
-    mut send_chunk: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+    send_chunk: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(), EncryptedConfigReadError<E>> {
-    let chunks = config_read_chunk_count(blob.len());
-    let mut cbuf = [0u8; MAX_CONFIG_CHUNK_FRAME_LEN];
-    for idx in 0..chunks {
-        let plain_len = encode_config_chunk(blob, idx, &mut cbuf).unwrap_or(2);
-        if !v1_sealed_fits(plain_len, wire_cap) {
-            return Err(EncryptedConfigReadError::CapacityOrSeal);
-        }
-    }
-    let mut sealed_buf = [0u8; 288];
-    for idx in 0..chunks {
-        let plain = match encode_config_chunk(blob, idx, &mut cbuf) {
-            Ok(n) => &cbuf[..n],
-            Err(_) => &[wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8],
-        };
-        let Some(n) = seal_v1_reply_session(auth, aes, opcode, plain, now_ms, &mut sealed_buf)
-        else {
-            return Err(EncryptedConfigReadError::CapacityOrSeal);
-        };
-        send_chunk(&sealed_buf[..n])
-            .await
-            .map_err(EncryptedConfigReadError::Send)?;
-    }
-    Ok(())
+    stream_sealed_config_read(
+        blob,
+        |plain_len| v1_sealed_fits(plain_len, wire_cap),
+        |plain, sealed_buf| seal_v1_reply_session(auth, aes, opcode, plain, now_ms, sealed_buf),
+        send_chunk,
+    )
+    .await
 }
 
 /// Dispatches one incoming SEC2 (`0x0055` / `0x0056`) fragment over any async

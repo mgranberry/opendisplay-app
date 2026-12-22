@@ -10,7 +10,6 @@ use embassy_time::{Instant, Timer};
 use od_device::control::TransferTimings;
 use od_device::security::{seal_v1_reply_session, DeviceAuthSession};
 use od_device::DisplaySink;
-use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
 
 use crate::persistence::ConfigPersistence;
@@ -266,64 +265,47 @@ pub(crate) async fn stream_protected_config_read<
     timings: &mut TransferTimings,
 ) -> bool {
     let cap = att_payload_cap(connection);
-    let chunks = od_device::control::config_read_chunk_count(persistence.current_config().len());
-    let mut all_fit = command.should_notify(connection);
-    if all_fit {
-        let blob = persistence.current_config();
-        let mut cbuf = [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
-        for idx in 0..chunks {
-            let plain_len =
-                od_device::control::encode_config_chunk(blob, idx, &mut cbuf).unwrap_or(2);
-            if !protection.sealed_fits(plain_len, cap) {
-                all_fit = false;
-                break;
-            }
-        }
-    }
-    if !all_fit {
+    if !command.should_notify(connection) {
         teardown_session(client, sink, persistence, timings, connection, true).await;
         return false;
     }
-    let mut sealed_buf = [0u8; 288];
-    for idx in 0..chunks {
-        let sealed_len = {
-            let blob = persistence.current_config();
-            let mut cbuf = [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
-            let plain = match od_device::control::encode_config_chunk(blob, idx, &mut cbuf) {
-                Ok(n) => &cbuf[..n],
-                Err(_) => &[wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8],
-            };
-            protection.seal_into(
-                auth,
-                #[cfg(feature = "sec2-ecdh")]
-                sec2,
-                persistence.aes_engine(),
-                plain,
-                Instant::now().as_millis(),
-                &mut sealed_buf,
-            )
-        };
-        let Some(n) = sealed_len else {
-            teardown_session(client, sink, persistence, timings, connection, true).await;
-            return false;
-        };
-        if !notify_or_teardown(
-            command,
-            connection,
-            &sealed_buf[..n],
-            deadline,
-            client,
-            sink,
-            persistence,
-            timings,
+    let res = {
+        let blob = persistence.current_config();
+        let aes = persistence.aes_engine();
+        od_device::security::stream_sealed_config_read(
+            blob,
+            |plain_len| protection.sealed_fits(plain_len, cap),
+            |plain, sealed_buf| {
+                protection.seal_into(
+                    auth,
+                    #[cfg(feature = "sec2-ecdh")]
+                    sec2,
+                    aes,
+                    plain,
+                    Instant::now().as_millis(),
+                    sealed_buf,
+                )
+            },
+            async |chunk| {
+                if try_notify_bounded(command, connection, chunk, deadline).await {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
         )
         .await
-        {
-            return false;
+    };
+    match res {
+        Ok(()) => {
+            persistence.clear_reboot_flag();
+            true
+        }
+        Err(_) => {
+            teardown_session(client, sink, persistence, timings, connection, true).await;
+            false
         }
     }
-    persistence.clear_reboot_flag();
-    true
 }
 
 #[cfg(test)]

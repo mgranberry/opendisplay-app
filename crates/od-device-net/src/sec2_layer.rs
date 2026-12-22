@@ -177,7 +177,7 @@ impl NetSec2Layer {
         sealed: bool,
         frame: &[u8],
         control: &mut C,
-        mut send_reply: SendFn,
+        send_reply: SendFn,
     ) -> Result<bool, StreamFrameError<IoErr>>
     where
         C: DeviceControl,
@@ -192,31 +192,27 @@ impl NetSec2Layer {
             {
                 return Ok(false);
             }
-            let chunks =
-                od_device::control::config_read_chunk_count(control.current_config().len());
-            let mut cbuf = [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
-            let mut sealed_buf = [0u8; 288];
-            for idx in 0..chunks {
-                let plain = match od_device::control::encode_config_chunk(
-                    control.current_config(),
-                    idx,
-                    &mut cbuf,
-                ) {
-                    Ok(n) => &cbuf[..n],
-                    Err(_) => &[wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8],
-                };
-                let Some(sn) = self
-                    .inner
-                    .seal_reply(control.aes_engine(), plain, &mut sealed_buf)
-                else {
-                    return Err(StreamFrameError::Frame(FrameError::FrameTooLarge {
-                        declared: plain.len(),
-                    }));
-                };
-                send_reply(&sealed_buf[..sn]).await?;
+            let blob = control.current_config();
+            let aes = control.aes_engine();
+            let res = od_device::security::stream_sealed_config_read(
+                blob,
+                |_| true,
+                |plain, sealed_buf| self.inner.seal_reply(aes, plain, sealed_buf),
+                send_reply,
+            )
+            .await;
+            match res {
+                Ok(()) => {
+                    control.clear_reboot_flag();
+                    Ok(true)
+                }
+                Err(od_device::security::EncryptedConfigReadError::CapacityOrSeal) => {
+                    Err(StreamFrameError::Frame(FrameError::FrameTooLarge {
+                        declared: blob.len(),
+                    }))
+                }
+                Err(od_device::security::EncryptedConfigReadError::Send(err)) => Err(err),
             }
-            control.clear_reboot_flag();
-            Ok(true)
         }
         #[cfg(not(feature = "sec2-ecdh"))]
         {

@@ -30,7 +30,9 @@ pub use sec2_live::{
 };
 #[cfg(feature = "sec2-ecdh")]
 pub use transport::dispatch_sec2_transport_frame;
-pub use transport::{stream_encrypted_config_read, EncryptedConfigReadError};
+pub use transport::{
+    stream_encrypted_config_read, stream_sealed_config_read, EncryptedConfigReadError,
+};
 pub use v1::{
     AuthStepOutcome, DeviceAuthSession, DeviceSecurityConfig, EncryptedFrameError,
     V1_SESSION_KEY_SLOT,
