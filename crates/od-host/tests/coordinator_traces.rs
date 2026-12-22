@@ -507,3 +507,181 @@ fn od164_trace_sensitivity_detects_dropped_duplicate_and_reordered_effects() {
     let reordered = vec![cancel, tx.clone(), tx];
     assert!(std::panic::catch_unwind(|| assert_effects_exact(&reordered, &expected)).is_err());
 }
+
+#[test]
+fn od164_equal_time_cancel_and_reply_terminates_once_without_double_commit() {
+    let mut h = CoordTraceHarness::new(CoordinatorConfig::default());
+    let (dev, route) = h.register_ble_device([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x05], "Tag-E");
+    let handle = ConnectionHandle(60);
+
+    let job_id = h.submit_read_ident("studio", dev);
+    let gen = find_connect_gen(&h.effects_only());
+    h.handle_event(
+        "connected",
+        CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: route,
+            handle,
+            generation: gen,
+        },
+    );
+    let _ = h.poll_and_record();
+    let w1 = find_transmit_write_id(&h.effects_only());
+
+    // Cancel and matching reply arrive at the exact same timestamp.
+    // Cancel wins first; late WriteCompleted + Notification cannot produce a second terminal.
+    h.set_now(100);
+    h.cancel("studio", job_id).expect("cancel accepted");
+    h.handle_event(
+        "reply_same_ms_after_cancel",
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen,
+            frame: valid_read_ident_reply(),
+        },
+    );
+    h.handle_event(
+        "write_completed_same_ms_after_cancel",
+        CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle,
+            generation: gen,
+            write_id: w1,
+        },
+    );
+    // Complete physical teardown if Coordinator waits for cleanup.
+    h.handle_event(
+        "rx_retired",
+        CoordinatorEvent::ReceivePathRetired {
+            device_id: dev,
+            handle,
+            generation: gen,
+        },
+    );
+    h.handle_event(
+        "disconnected",
+        CoordinatorEvent::Disconnected {
+            device_id: dev,
+            handle,
+            generation: gen,
+        },
+    );
+
+    let terminals: Vec<_> = h
+        .effects_only()
+        .into_iter()
+        .filter_map(|e| match e {
+            RecordedEffect::JobTerminal { job_id: j, outcome } => Some((j, outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        terminals.len(),
+        1,
+        "cancel + reply at equal time must terminate once"
+    );
+    assert_eq!(terminals[0].0, job_id);
+    assert!(matches!(terminals[0].1, TerminalTag::Cancelled { .. }));
+}
+
+#[test]
+fn od164_equal_time_disconnect_and_reply_terminates_once() {
+    let mut h = CoordTraceHarness::new(CoordinatorConfig::default());
+    let (dev, route) = h.register_ble_device([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x06], "Tag-F");
+    let handle = ConnectionHandle(70);
+
+    let job_id = h.submit_read_ident("cli", dev);
+    let gen = find_connect_gen(&h.effects_only());
+    h.handle_event(
+        "connected",
+        CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: route,
+            handle,
+            generation: gen,
+        },
+    );
+    let _ = h.poll_and_record();
+
+    // Disconnect arrives at the exact same timestamp before a late reply.
+    h.set_now(200);
+    h.handle_event(
+        "disconnected_same_ms",
+        CoordinatorEvent::Disconnected {
+            device_id: dev,
+            handle,
+            generation: gen,
+        },
+    );
+    h.handle_event(
+        "late_reply_same_ms_after_disconnect",
+        CoordinatorEvent::Notification {
+            device_id: dev,
+            handle,
+            generation: gen,
+            frame: valid_read_ident_reply(),
+        },
+    );
+
+    let terminals: Vec<_> = h
+        .effects_only()
+        .into_iter()
+        .filter_map(|e| match e {
+            RecordedEffect::JobTerminal { job_id: j, outcome } => Some((j, outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        terminals.len(),
+        1,
+        "disconnect + reply at equal time must terminate once"
+    );
+    assert_eq!(terminals[0].0, job_id);
+    assert!(matches!(terminals[0].1, TerminalTag::Disconnected { .. }));
+}
+
+#[test]
+fn od164_shared_physical_alias_resolves_to_single_device_owner() {
+    use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
+    use od_host::coordinator::types::{RouteCapabilities, RouteKind};
+
+    let mut h = CoordTraceHarness::new(CoordinatorConfig::default());
+    let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x07];
+
+    let obs1 = DiscoveryObservation {
+        route_kind: RouteKind::Ble {
+            address: Some(mac),
+            peripheral_id: "alias-1".to_owned(),
+        },
+        route_caps: RouteCapabilities::default(),
+        display_name: Some("Office-Old".to_owned()),
+        hardware_key: Some(HardwareKey::MacAddress(mac)),
+        target_hint: None,
+        panel_hint: None,
+        payload: DiscoveryPayload::None,
+    };
+    let obs2 = DiscoveryObservation {
+        route_kind: RouteKind::Ble {
+            address: Some(mac),
+            peripheral_id: "alias-2".to_owned(),
+        },
+        route_caps: RouteCapabilities::default(),
+        display_name: Some("Office-New".to_owned()),
+        hardware_key: Some(HardwareKey::MacAddress(mac)),
+        target_hint: None,
+        panel_hint: None,
+        payload: DiscoveryPayload::None,
+    };
+    let dev1 = h.coord.ingest_discovery_at(0, obs1);
+    let dev2 = h.coord.ingest_discovery_at(10, obs2);
+    assert_eq!(
+        dev1, dev2,
+        "shared physical MAC alias must share one DeviceId"
+    );
+    assert_eq!(
+        h.coord.snapshot().devices.len(),
+        1,
+        "shared physical alias must not create a second device owner"
+    );
+}
