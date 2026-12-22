@@ -124,6 +124,236 @@ pub enum DirectReceiveReject {
     InvalidCommand,
 }
 
+impl DirectReceiveReject {
+    const fn from_delivery(err: DeliveryError) -> Self {
+        match err {
+            DeliveryError::Overflow => Self::Overflow,
+            DeliveryError::Refused => Self::CompressionRefused,
+            DeliveryError::CorruptStream => Self::InflateFailed,
+            DeliveryError::SinkFailed => Self::SinkFailed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryError {
+    Overflow,
+    Refused,
+    CorruptStream,
+    SinkFailed,
+}
+
+pub(crate) fn push_inflated_sync<I: DirectInflater, E>(
+    inflater: &mut I,
+    compressed: &[u8],
+    start_offset: u32,
+    expected_bytes: u32,
+    written_out: &mut u32,
+    on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
+) -> Result<(), DeliveryError> {
+    let mut cursor = start_offset;
+    let mut sink_failed = false;
+    let res = inflater.push(compressed, &mut |decompressed| {
+        let len = u32::try_from(decompressed.len()).map_err(|_| InflateError::OutputOverflow)?;
+        let next = cursor
+            .checked_add(len)
+            .filter(|&n| n <= expected_bytes)
+            .ok_or(InflateError::OutputOverflow)?;
+        if on_data(cursor, decompressed).is_err() {
+            sink_failed = true;
+            return Err(InflateError::OutputOverflow);
+        }
+        cursor = next;
+        Ok(())
+    });
+    *written_out = cursor;
+    match res {
+        Ok(_) => Ok(()),
+        Err(_) if sink_failed => Err(DeliveryError::SinkFailed),
+        Err(InflateError::OutputOverflow) => Err(DeliveryError::Overflow),
+        Err(InflateError::Refused) => Err(DeliveryError::Refused),
+        Err(InflateError::CorruptStream) => Err(DeliveryError::CorruptStream),
+    }
+}
+
+pub(crate) fn finish_inflated_sync<I: DirectInflater, E>(
+    inflater: &mut I,
+    start_offset: u32,
+    expected_bytes: u32,
+    written_out: &mut u32,
+    on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
+) -> Result<(), DeliveryError> {
+    let mut cursor = start_offset;
+    let mut sink_failed = false;
+    let res = inflater.finish(&mut |decompressed| {
+        let len = u32::try_from(decompressed.len()).map_err(|_| InflateError::OutputOverflow)?;
+        let next = cursor
+            .checked_add(len)
+            .filter(|&n| n <= expected_bytes)
+            .ok_or(InflateError::OutputOverflow)?;
+        if on_data(cursor, decompressed).is_err() {
+            sink_failed = true;
+            return Err(InflateError::OutputOverflow);
+        }
+        cursor = next;
+        Ok(())
+    });
+    *written_out = cursor;
+    match res {
+        Ok(_) => Ok(()),
+        Err(_) if sink_failed => Err(DeliveryError::SinkFailed),
+        Err(InflateError::OutputOverflow) => Err(DeliveryError::Overflow),
+        Err(InflateError::Refused) => Err(DeliveryError::Refused),
+        Err(InflateError::CorruptStream) => Err(DeliveryError::CorruptStream),
+    }
+}
+
+pub(crate) async fn push_inflated_async<I, E, F>(
+    inflater: &mut I,
+    compressed: &[u8],
+    start_offset: u32,
+    expected_bytes: u32,
+    written_out: &mut u32,
+    chunk_buf: &mut [u8],
+    on_data: &mut F,
+) -> Result<(), DeliveryError>
+where
+    I: DirectInflater,
+    F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+{
+    if chunk_buf.is_empty() {
+        return Err(DeliveryError::Refused);
+    }
+    let mut cursor = start_offset;
+    let mut remaining = compressed;
+    loop {
+        let step = match inflater.push_chunk(remaining, chunk_buf) {
+            Ok(step) => step,
+            Err(InflateError::OutputOverflow) => {
+                *written_out = cursor;
+                return Err(DeliveryError::Overflow);
+            }
+            Err(InflateError::Refused) => {
+                *written_out = cursor;
+                return Err(DeliveryError::Refused);
+            }
+            Err(InflateError::CorruptStream) => {
+                *written_out = cursor;
+                return Err(DeliveryError::CorruptStream);
+            }
+        };
+        if step.produced > 0 {
+            let Some(produced) = chunk_buf.get(..step.produced) else {
+                *written_out = cursor;
+                return Err(DeliveryError::CorruptStream);
+            };
+            let Ok(len) = u32::try_from(produced.len()) else {
+                *written_out = cursor;
+                return Err(DeliveryError::Overflow);
+            };
+            let Some(next) = cursor.checked_add(len).filter(|&n| n <= expected_bytes) else {
+                *written_out = cursor;
+                return Err(DeliveryError::Overflow);
+            };
+            if on_data(cursor, produced).await.is_err() {
+                *written_out = cursor;
+                return Err(DeliveryError::SinkFailed);
+            }
+            cursor = next;
+        }
+        let Some(rest) = remaining.get(step.consumed..) else {
+            *written_out = cursor;
+            return Err(DeliveryError::CorruptStream);
+        };
+        remaining = rest;
+        if step.consumed == 0 && step.produced == 0 {
+            break;
+        }
+        if remaining.is_empty() && step.produced < chunk_buf.len() {
+            break;
+        }
+    }
+    *written_out = cursor;
+    Ok(())
+}
+
+pub(crate) async fn finish_inflated_async<I, E, F>(
+    inflater: &mut I,
+    start_offset: u32,
+    expected_bytes: u32,
+    written_out: &mut u32,
+    chunk_buf: &mut [u8],
+    on_data: &mut F,
+) -> Result<(), DeliveryError>
+where
+    I: DirectInflater,
+    F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
+{
+    if chunk_buf.is_empty() {
+        return Err(DeliveryError::Refused);
+    }
+    let mut cursor = start_offset;
+    loop {
+        let produced_len = match inflater.finish_chunk(chunk_buf) {
+            Ok(n) => n,
+            Err(InflateError::OutputOverflow) => {
+                *written_out = cursor;
+                return Err(DeliveryError::Overflow);
+            }
+            Err(InflateError::Refused) => {
+                *written_out = cursor;
+                return Err(DeliveryError::Refused);
+            }
+            Err(InflateError::CorruptStream) => {
+                *written_out = cursor;
+                return Err(DeliveryError::CorruptStream);
+            }
+        };
+        if produced_len == 0 {
+            break;
+        }
+        let Some(produced) = chunk_buf.get(..produced_len) else {
+            *written_out = cursor;
+            return Err(DeliveryError::CorruptStream);
+        };
+        let Ok(len) = u32::try_from(produced.len()) else {
+            *written_out = cursor;
+            return Err(DeliveryError::Overflow);
+        };
+        let Some(next) = cursor.checked_add(len).filter(|&n| n <= expected_bytes) else {
+            *written_out = cursor;
+            return Err(DeliveryError::Overflow);
+        };
+        if on_data(cursor, produced).await.is_err() {
+            *written_out = cursor;
+            return Err(DeliveryError::SinkFailed);
+        }
+        cursor = next;
+    }
+    *written_out = cursor;
+    Ok(())
+}
+
+enum DirectFramePlan<'a> {
+    Done(DirectReceiveOutcome),
+    CompressedStart {
+        uncompressed_size: u32,
+        initial_zlib: &'a [u8],
+    },
+    PartialStart {
+        pcfg: crate::direct::PartialStartConfig,
+        expected: u32,
+        compressed: bool,
+        initial_stream: &'a [u8],
+    },
+    Data {
+        chunk: &'a [u8],
+    },
+    End {
+        end: DirectEnd,
+    },
+}
+
 /// Event emitted by [`DirectReceiver::handle_frame`] or [`DirectReceiver::complete_refresh`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectReceiveEvent {
@@ -269,68 +499,74 @@ impl DirectReceiver {
         out: &mut [u8],
         mut on_data: impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
-        if frame.len() < 2 || frame[0] != CURRENT_COMMAND_ENVELOPE_PREFIX {
-            return Err(DirectReceiveError::InvalidFrame);
-        }
-        let op_byte = frame[1];
-        let op = CommandOpcode(u16::from(op_byte));
-        if out.len() < 2 {
-            return Err(DirectReceiveError::BufferTooShort);
-        }
-
-        if matches!(
-            self.phase,
-            DirectReceivePhase::Refreshing
-                | DirectReceivePhase::Complete
-                | DirectReceivePhase::Failed
-        ) {
-            return self.reject_nack(op, out, DirectReceiveReject::WrongPhase);
-        }
-
-        let cmd = match CommandDecoder::decode_direct(frame) {
-            Ok(cmd) => cmd,
-            Err(CommandDecodeError::InvalidPartialStart(nack)) => {
-                return self.reject_partial(nack, out);
+        match self.begin_frame(frame, inflater, out)? {
+            DirectFramePlan::Done(outcome) => Ok(outcome),
+            DirectFramePlan::CompressedStart {
+                uncompressed_size,
+                initial_zlib,
+            } => {
+                let mut written = 0u32;
+                let res = push_inflated_sync(
+                    inflater,
+                    initial_zlib,
+                    0,
+                    uncompressed_size,
+                    &mut written,
+                    &mut on_data,
+                );
+                self.finish_compressed_start(uncompressed_size, written, res, inflater, out)
             }
-            Err(CommandDecodeError::Truncated | CommandDecodeError::InvalidPayload)
-                if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START =>
-            {
-                return self.reject_partial(PartialNack::Stream, out);
+            DirectFramePlan::PartialStart {
+                pcfg,
+                expected,
+                compressed,
+                initial_stream,
+            } => {
+                let mut written = 0u32;
+                let res = if compressed {
+                    push_inflated_sync(
+                        inflater,
+                        initial_stream,
+                        0,
+                        expected,
+                        &mut written,
+                        &mut on_data,
+                    )
+                } else {
+                    written = initial_stream.len() as u32;
+                    on_data(0, initial_stream).map_err(|_| DeliveryError::SinkFailed)
+                };
+                self.finish_partial_start(pcfg, expected, compressed, written, res, inflater, out)
             }
-            Err(CommandDecodeError::UnknownOpcode) => {
-                return self.reject_nack(op, out, DirectReceiveReject::UnsupportedCommand);
+            DirectFramePlan::Data { chunk } => {
+                let start_offset = self.received_bytes;
+                let mut next_written = start_offset;
+                let res = if self.compressed {
+                    push_inflated_sync(
+                        inflater,
+                        chunk,
+                        start_offset,
+                        self.expected_bytes,
+                        &mut next_written,
+                        &mut on_data,
+                    )
+                } else {
+                    next_written = start_offset + chunk.len() as u32;
+                    on_data(start_offset, chunk).map_err(|_| DeliveryError::SinkFailed)
+                };
+                self.finish_data(start_offset, next_written, res, inflater, out)
             }
-            Err(_) => {
-                return self.reject_nack(op, out, DirectReceiveReject::InvalidCommand);
+            DirectFramePlan::End { end } => {
+                let mut next_written = self.received_bytes;
+                let res = finish_inflated_sync(
+                    inflater,
+                    self.received_bytes,
+                    self.expected_bytes,
+                    &mut next_written,
+                    &mut on_data,
+                );
+                self.finish_end(end, next_written, res, inflater, out)
             }
-        };
-
-        match (self.phase, cmd) {
-            (DirectReceivePhase::Idle, Command::DirectWriteStart(start)) => {
-                self.handle_direct_start(start, inflater, out, &mut on_data)
-            }
-            (
-                DirectReceivePhase::Idle,
-                Command::PartialWriteStart {
-                    config,
-                    initial_stream,
-                },
-            ) => self.handle_partial_start(config, initial_stream, inflater, out, &mut on_data),
-            (
-                DirectReceivePhase::Idle,
-                Command::DirectWriteData(_) | Command::DirectWriteEnd(_),
-            ) => self.reject_nack(op, out, DirectReceiveReject::WrongPhase),
-            (
-                DirectReceivePhase::Receiving,
-                Command::DirectWriteStart(_) | Command::PartialWriteStart { .. },
-            ) => self.reject_nack(op, out, DirectReceiveReject::WrongPhase),
-            (DirectReceivePhase::Receiving, Command::DirectWriteData(chunk)) => {
-                self.handle_data(chunk, inflater, out, &mut on_data)
-            }
-            (DirectReceivePhase::Receiving, Command::DirectWriteEnd(end)) => {
-                self.handle_end(end, inflater, out, &mut on_data)
-            }
-            _ => self.reject_nack(op, out, DirectReceiveReject::UnsupportedCommand),
         }
     }
 
@@ -348,6 +584,95 @@ impl DirectReceiver {
         I: DirectInflater,
         F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
     {
+        match self.begin_frame(frame, inflater, out)? {
+            DirectFramePlan::Done(outcome) => Ok(outcome),
+            DirectFramePlan::CompressedStart {
+                uncompressed_size,
+                initial_zlib,
+            } => {
+                let mut written = 0u32;
+                let res = push_inflated_async(
+                    inflater,
+                    initial_zlib,
+                    0,
+                    uncompressed_size,
+                    &mut written,
+                    chunk_buf,
+                    &mut on_data,
+                )
+                .await;
+                self.finish_compressed_start(uncompressed_size, written, res, inflater, out)
+            }
+            DirectFramePlan::PartialStart {
+                pcfg,
+                expected,
+                compressed,
+                initial_stream,
+            } => {
+                let mut written = 0u32;
+                let res = if compressed {
+                    push_inflated_async(
+                        inflater,
+                        initial_stream,
+                        0,
+                        expected,
+                        &mut written,
+                        chunk_buf,
+                        &mut on_data,
+                    )
+                    .await
+                } else {
+                    written = initial_stream.len() as u32;
+                    on_data(0, initial_stream)
+                        .await
+                        .map_err(|_| DeliveryError::SinkFailed)
+                };
+                self.finish_partial_start(pcfg, expected, compressed, written, res, inflater, out)
+            }
+            DirectFramePlan::Data { chunk } => {
+                let start_offset = self.received_bytes;
+                let mut next_written = start_offset;
+                let res = if self.compressed {
+                    push_inflated_async(
+                        inflater,
+                        chunk,
+                        start_offset,
+                        self.expected_bytes,
+                        &mut next_written,
+                        chunk_buf,
+                        &mut on_data,
+                    )
+                    .await
+                } else {
+                    next_written = start_offset + chunk.len() as u32;
+                    on_data(start_offset, chunk)
+                        .await
+                        .map_err(|_| DeliveryError::SinkFailed)
+                };
+                self.finish_data(start_offset, next_written, res, inflater, out)
+            }
+            DirectFramePlan::End { end } => {
+                let mut next_written = self.received_bytes;
+                let res = finish_inflated_async(
+                    inflater,
+                    self.received_bytes,
+                    self.expected_bytes,
+                    &mut next_written,
+                    chunk_buf,
+                    &mut on_data,
+                )
+                .await;
+                self.finish_end(end, next_written, res, inflater, out)
+            }
+        }
+    }
+
+    fn begin_frame<'a, I: DirectInflater>(
+        &mut self,
+        frame: &'a [u8],
+        inflater: &mut I,
+        out: &mut [u8],
+    ) -> Result<DirectFramePlan<'a>, DirectReceiveError> {
         if frame.len() < 2 || frame[0] != CURRENT_COMMAND_ENVELOPE_PREFIX {
             return Err(DirectReceiveError::InvalidFrame);
         }
@@ -363,31 +688,38 @@ impl DirectReceiver {
                 | DirectReceivePhase::Complete
                 | DirectReceivePhase::Failed
         ) {
-            return self.reject_nack(op, out, DirectReceiveReject::WrongPhase);
+            return self
+                .reject_nack(op, out, DirectReceiveReject::WrongPhase)
+                .map(DirectFramePlan::Done);
         }
 
         let cmd = match CommandDecoder::decode_direct(frame) {
             Ok(cmd) => cmd,
             Err(CommandDecodeError::InvalidPartialStart(nack)) => {
-                return self.reject_partial(nack, out);
+                return self.reject_partial(nack, out).map(DirectFramePlan::Done);
             }
             Err(CommandDecodeError::Truncated | CommandDecodeError::InvalidPayload)
                 if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START =>
             {
-                return self.reject_partial(PartialNack::Stream, out);
+                return self
+                    .reject_partial(PartialNack::Stream, out)
+                    .map(DirectFramePlan::Done);
             }
             Err(CommandDecodeError::UnknownOpcode) => {
-                return self.reject_nack(op, out, DirectReceiveReject::UnsupportedCommand);
+                return self
+                    .reject_nack(op, out, DirectReceiveReject::UnsupportedCommand)
+                    .map(DirectFramePlan::Done);
             }
             Err(_) => {
-                return self.reject_nack(op, out, DirectReceiveReject::InvalidCommand);
+                return self
+                    .reject_nack(op, out, DirectReceiveReject::InvalidCommand)
+                    .map(DirectFramePlan::Done);
             }
         };
 
         match (self.phase, cmd) {
             (DirectReceivePhase::Idle, Command::DirectWriteStart(start)) => {
-                self.handle_direct_start_async(start, inflater, out, chunk_buf, &mut on_data)
-                    .await
+                self.plan_direct_start(start, inflater, out)
             }
             (
                 DirectReceivePhase::Idle,
@@ -395,34 +727,33 @@ impl DirectReceiver {
                     config,
                     initial_stream,
                 },
-            ) => {
-                self.handle_partial_start_async(
-                    config,
-                    initial_stream,
-                    inflater,
-                    out,
-                    chunk_buf,
-                    &mut on_data,
-                )
-                .await
-            }
+            ) => self.plan_partial_start(config, initial_stream, inflater, out),
             (
                 DirectReceivePhase::Idle,
                 Command::DirectWriteData(_) | Command::DirectWriteEnd(_),
-            ) => self.reject_nack(op, out, DirectReceiveReject::WrongPhase),
+            ) => self
+                .reject_nack(op, out, DirectReceiveReject::WrongPhase)
+                .map(DirectFramePlan::Done),
             (
                 DirectReceivePhase::Receiving,
                 Command::DirectWriteStart(_) | Command::PartialWriteStart { .. },
-            ) => self.reject_nack(op, out, DirectReceiveReject::WrongPhase),
+            ) => self
+                .reject_nack(op, out, DirectReceiveReject::WrongPhase)
+                .map(DirectFramePlan::Done),
             (DirectReceivePhase::Receiving, Command::DirectWriteData(chunk)) => {
-                self.handle_data_async(chunk, inflater, out, chunk_buf, &mut on_data)
-                    .await
+                self.plan_data(chunk, out)
             }
             (DirectReceivePhase::Receiving, Command::DirectWriteEnd(end)) => {
-                self.handle_end_async(end, inflater, out, chunk_buf, &mut on_data)
-                    .await
+                if self.compressed {
+                    Ok(DirectFramePlan::End { end })
+                } else {
+                    self.finish_end(end, self.received_bytes, Ok(()), inflater, out)
+                        .map(DirectFramePlan::Done)
+                }
             }
-            _ => self.reject_nack(op, out, DirectReceiveReject::UnsupportedCommand),
+            _ => self
+                .reject_nack(op, out, DirectReceiveReject::UnsupportedCommand)
+                .map(DirectFramePlan::Done),
         }
     }
 
@@ -460,13 +791,12 @@ impl DirectReceiver {
         }
     }
 
-    fn handle_direct_start<I: DirectInflater, E>(
+    fn plan_direct_start<'a, I: DirectInflater>(
         &mut self,
-        start: DirectStart<'_>,
+        start: DirectStart<'a>,
         inflater: &mut I,
         out: &mut [u8],
-        on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
-    ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
+    ) -> Result<DirectFramePlan<'a>, DirectReceiveError> {
         let op = CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16);
         match start {
             DirectStart::Bare => {
@@ -478,13 +808,13 @@ impl DirectReceiver {
                 self.expected_bytes = self.expected_frame_bytes;
                 self.received_bytes = 0;
                 self.pending_etag = None;
-                Ok(DirectReceiveOutcome {
+                Ok(DirectFramePlan::Done(DirectReceiveOutcome {
                     reply_len,
                     event: DirectReceiveEvent::Started {
                         mode: DirectReceiveMode::Uncompressed,
                         expected_bytes: self.expected_bytes,
                     },
-                })
+                }))
             }
             DirectStart::Compressed {
                 uncompressed_size,
@@ -495,101 +825,144 @@ impl DirectReceiver {
                     || inflater.begin(uncompressed_size).is_err()
                 {
                     inflater.reset();
-                    return self.reject_nack(op, out, DirectReceiveReject::CompressionRefused);
+                    return self
+                        .reject_nack(op, out, DirectReceiveReject::CompressionRefused)
+                        .map(DirectFramePlan::Done);
                 }
-                let mut written = 0u32;
-                if !initial_zlib.is_empty() {
-                    if let Err(reject) = push_inflated(
-                        inflater,
-                        initial_zlib,
-                        0,
-                        uncompressed_size,
-                        &mut written,
-                        on_data,
-                    ) {
-                        inflater.reset();
-                        return self.reject_nack(op, out, reject);
-                    }
+                if initial_zlib.is_empty() {
+                    return self
+                        .finish_compressed_start(uncompressed_size, 0, Ok(()), inflater, out)
+                        .map(DirectFramePlan::Done);
                 }
-                let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-                self.phase = DirectReceivePhase::Receiving;
-                self.mode = DirectReceiveMode::Compressed;
-                self.compressed = true;
-                self.active_partial_rect = None;
-                self.expected_bytes = uncompressed_size;
-                self.received_bytes = written;
-                self.pending_etag = None;
-                Ok(DirectReceiveOutcome {
-                    reply_len,
-                    event: DirectReceiveEvent::Started {
-                        mode: DirectReceiveMode::Compressed,
-                        expected_bytes: uncompressed_size,
-                    },
+                Ok(DirectFramePlan::CompressedStart {
+                    uncompressed_size,
+                    initial_zlib,
                 })
             }
         }
     }
 
-    fn handle_partial_start<I: DirectInflater, E>(
+    fn finish_compressed_start<I: DirectInflater>(
         &mut self,
-        pcfg: crate::direct::PartialStartConfig,
-        initial_stream: &[u8],
+        uncompressed_size: u32,
+        written: u32,
+        delivery_res: Result<(), DeliveryError>,
         inflater: &mut I,
         out: &mut [u8],
-        on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
+        let op = CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16);
+        if let Err(err) = delivery_res {
+            inflater.reset();
+            return self.reject_nack(op, out, DirectReceiveReject::from_delivery(err));
+        }
+        let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+        self.phase = DirectReceivePhase::Receiving;
+        self.mode = DirectReceiveMode::Compressed;
+        self.compressed = true;
+        self.active_partial_rect = None;
+        self.expected_bytes = uncompressed_size;
+        self.received_bytes = written;
+        self.pending_etag = None;
+        Ok(DirectReceiveOutcome {
+            reply_len,
+            event: DirectReceiveEvent::Started {
+                mode: DirectReceiveMode::Compressed,
+                expected_bytes: uncompressed_size,
+            },
+        })
+    }
+
+    fn plan_partial_start<'a, I: DirectInflater>(
+        &mut self,
+        pcfg: crate::direct::PartialStartConfig,
+        initial_stream: &'a [u8],
+        inflater: &mut I,
+        out: &mut [u8],
+    ) -> Result<DirectFramePlan<'a>, DirectReceiveError> {
         if !self.supports_partial || !self.is_1bpp {
-            return self.reject_partial(PartialNack::Unsupported, out);
+            return self
+                .reject_partial(PartialNack::Unsupported, out)
+                .map(DirectFramePlan::Done);
         }
         if self.committed_etag != Some(pcfg.old_etag) {
-            return self.reject_partial(PartialNack::EtagMismatch, out);
+            return self
+                .reject_partial(PartialNack::EtagMismatch, out)
+                .map(DirectFramePlan::Done);
         }
         if u32::from(pcfg.x) + u32::from(pcfg.w) > u32::from(self.panel_width)
             || u32::from(pcfg.y) + u32::from(pcfg.h) > u32::from(self.panel_height)
         {
-            return self.reject_partial(PartialNack::RectOob, out);
+            return self
+                .reject_partial(PartialNack::RectOob, out)
+                .map(DirectFramePlan::Done);
         }
         let plane_bytes = u32::from(pcfg.w / 8).saturating_mul(u32::from(pcfg.h));
         let Some(expected) = plane_bytes
             .checked_mul(PARTIAL_PLANE_COUNT)
             .filter(|&n| n > 0)
         else {
-            return self.reject_partial(PartialNack::Stream, out);
+            return self
+                .reject_partial(PartialNack::Stream, out)
+                .map(DirectFramePlan::Done);
         };
 
         let compressed = (pcfg.flags & PARTIAL_FLAG_COMPRESSED) != 0;
         if compressed && !self.supports_compression {
-            return self.reject_partial(PartialNack::Flags, out);
+            return self
+                .reject_partial(PartialNack::Flags, out)
+                .map(DirectFramePlan::Done);
         }
         if (compressed || !initial_stream.is_empty()) && out.len() < 3 {
             return Err(DirectReceiveError::BufferTooShort);
         }
         if compressed && inflater.begin(expected).is_err() {
             inflater.reset();
-            return self.reject_partial(PartialNack::Flags, out);
+            return self
+                .reject_partial(PartialNack::Flags, out)
+                .map(DirectFramePlan::Done);
         }
-        let mut written = 0u32;
-        if compressed {
-            if !initial_stream.is_empty()
-                && push_inflated(inflater, initial_stream, 0, expected, &mut written, on_data)
-                    .is_err()
-            {
-                inflater.reset();
-                return self.reject_partial(PartialNack::Stream, out);
-            }
-        } else if !initial_stream.is_empty() {
+        if initial_stream.is_empty() {
+            return self
+                .finish_partial_start(pcfg, expected, compressed, 0, Ok(()), inflater, out)
+                .map(DirectFramePlan::Done);
+        }
+        if !compressed {
             let Ok(chunk_len) = u32::try_from(initial_stream.len()) else {
-                return self.reject_partial(PartialNack::Stream, out);
+                return self
+                    .reject_partial(PartialNack::Stream, out)
+                    .map(DirectFramePlan::Done);
             };
             if chunk_len > expected {
-                return self.reject_partial(PartialNack::Stream, out);
+                return self
+                    .reject_partial(PartialNack::Stream, out)
+                    .map(DirectFramePlan::Done);
             }
-            if on_data(0, initial_stream).is_err() {
-                return self.reject_partial(PartialNack::Stream, out);
-            }
-            written = chunk_len;
         }
+        Ok(DirectFramePlan::PartialStart {
+            pcfg,
+            expected,
+            compressed,
+            initial_stream,
+        })
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn finish_partial_start<I: DirectInflater>(
+        &mut self,
+        pcfg: crate::direct::PartialStartConfig,
+        expected: u32,
+        compressed: bool,
+        written: u32,
+        delivery_res: Result<(), DeliveryError>,
+        inflater: &mut I,
+        out: &mut [u8],
+    ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
+        if delivery_res.is_err() {
+            if compressed {
+                inflater.reset();
+            }
+            return self.reject_partial(PartialNack::Stream, out);
+        }
         let op = CommandOpcode(wire::CMD_PARTIAL_WRITE_START as u16);
         let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
         self.phase = DirectReceivePhase::Receiving;
@@ -613,92 +986,76 @@ impl DirectReceiver {
         })
     }
 
-    fn handle_data<I: DirectInflater, E>(
+    fn plan_data<'a>(
         &mut self,
-        chunk: &[u8],
+        chunk: &'a [u8],
+        out: &mut [u8],
+    ) -> Result<DirectFramePlan<'a>, DirectReceiveError> {
+        if !self.compressed {
+            let op = CommandOpcode(wire::CMD_DIRECT_WRITE_DATA as u16);
+            let Ok(chunk_len) = u32::try_from(chunk.len()) else {
+                return self
+                    .reject_nack(op, out, DirectReceiveReject::Overflow)
+                    .map(DirectFramePlan::Done);
+            };
+            if self
+                .received_bytes
+                .checked_add(chunk_len)
+                .filter(|&n| n <= self.expected_bytes)
+                .is_none()
+            {
+                return self
+                    .reject_nack(op, out, DirectReceiveReject::Overflow)
+                    .map(DirectFramePlan::Done);
+            }
+        }
+        Ok(DirectFramePlan::Data { chunk })
+    }
+
+    fn finish_data<I: DirectInflater>(
+        &mut self,
+        start_offset: u32,
+        next_written: u32,
+        delivery_res: Result<(), DeliveryError>,
         inflater: &mut I,
         out: &mut [u8],
-        on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
         let op = CommandOpcode(wire::CMD_DIRECT_WRITE_DATA as u16);
-        if self.compressed {
-            let start_offset = self.received_bytes;
-            let mut next_written = start_offset;
-            if let Err(reject) = push_inflated(
-                inflater,
-                chunk,
-                start_offset,
-                self.expected_bytes,
-                &mut next_written,
-                on_data,
-            ) {
+        if let Err(err) = delivery_res {
+            if self.compressed {
                 inflater.reset();
-                self.phase = DirectReceivePhase::Failed;
-                self.pending_etag = None;
-                return self.reject_nack(op, out, reject);
             }
-            let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-            self.received_bytes = next_written;
-            return Ok(DirectReceiveOutcome {
-                reply_len,
-                event: DirectReceiveEvent::DataWritten {
-                    offset: start_offset,
-                    len: next_written - start_offset,
-                },
-            });
-        }
-
-        let Ok(chunk_len) = u32::try_from(chunk.len()) else {
-            return self.reject_nack(op, out, DirectReceiveReject::Overflow);
-        };
-        let Some(end) = self
-            .received_bytes
-            .checked_add(chunk_len)
-            .filter(|&n| n <= self.expected_bytes)
-        else {
-            return self.reject_nack(op, out, DirectReceiveReject::Overflow);
-        };
-        if on_data(self.received_bytes, chunk).is_err() {
             self.phase = DirectReceivePhase::Failed;
             self.pending_etag = None;
-            return self.reject_nack(op, out, DirectReceiveReject::SinkFailed);
+            return self.reject_nack(op, out, DirectReceiveReject::from_delivery(err));
         }
-        let offset = self.received_bytes;
         let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-        self.received_bytes = end;
+        self.received_bytes = next_written;
         Ok(DirectReceiveOutcome {
             reply_len,
             event: DirectReceiveEvent::DataWritten {
-                offset,
-                len: chunk_len,
+                offset: start_offset,
+                len: next_written - start_offset,
             },
         })
     }
 
-    fn handle_end<I: DirectInflater, E>(
+    fn finish_end<I: DirectInflater>(
         &mut self,
         end: DirectEnd,
+        next_written: u32,
+        delivery_res: Result<(), DeliveryError>,
         inflater: &mut I,
         out: &mut [u8],
-        on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
         let op = CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16);
-        if self.compressed {
-            let mut next_written = self.received_bytes;
-            if let Err(reject) = finish_inflated(
-                inflater,
-                self.received_bytes,
-                self.expected_bytes,
-                &mut next_written,
-                on_data,
-            ) {
-                inflater.reset();
-                self.phase = DirectReceivePhase::Failed;
-                self.pending_etag = None;
-                return self.reject_nack(op, out, reject);
-            }
-            self.received_bytes = next_written;
+        if let Err(err) = delivery_res {
+            inflater.reset();
+            self.phase = DirectReceivePhase::Failed;
+            self.pending_etag = None;
+            return self.reject_nack(op, out, DirectReceiveReject::from_delivery(err));
         }
+        self.received_bytes = next_written;
         if self.received_bytes != self.expected_bytes {
             self.phase = DirectReceivePhase::Failed;
             self.pending_etag = None;
@@ -1031,6 +1388,7 @@ impl DirectReceiver {
                 &mut on_data,
             )
             .await
+            .map_err(DirectReceiveReject::from_delivery)
             .inspect_err(|_| {
                 inflater.reset();
                 self.phase = DirectReceivePhase::Failed;
@@ -1058,493 +1416,6 @@ impl DirectReceiver {
             Ok(())
         }
     }
-
-    async fn handle_direct_start_async<I, E, F>(
-        &mut self,
-        start: DirectStart<'_>,
-        inflater: &mut I,
-        out: &mut [u8],
-        chunk_buf: &mut [u8],
-        on_data: &mut F,
-    ) -> Result<DirectReceiveOutcome, DirectReceiveError>
-    where
-        I: DirectInflater,
-        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
-    {
-        let op = CommandOpcode(wire::CMD_DIRECT_WRITE_START as u16);
-        match start {
-            DirectStart::Bare => {
-                let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-                self.phase = DirectReceivePhase::Receiving;
-                self.mode = DirectReceiveMode::Uncompressed;
-                self.compressed = false;
-                self.active_partial_rect = None;
-                self.expected_bytes = self.expected_frame_bytes;
-                self.received_bytes = 0;
-                self.pending_etag = None;
-                Ok(DirectReceiveOutcome {
-                    reply_len,
-                    event: DirectReceiveEvent::Started {
-                        mode: DirectReceiveMode::Uncompressed,
-                        expected_bytes: self.expected_bytes,
-                    },
-                })
-            }
-            DirectStart::Compressed {
-                uncompressed_size,
-                initial_zlib,
-            } => {
-                if !self.supports_compression
-                    || uncompressed_size != self.expected_frame_bytes
-                    || inflater.begin(uncompressed_size).is_err()
-                {
-                    inflater.reset();
-                    return self.reject_nack(op, out, DirectReceiveReject::CompressionRefused);
-                }
-                let mut written = 0u32;
-                if !initial_zlib.is_empty() {
-                    if let Err(reject) = push_inflated_async(
-                        inflater,
-                        initial_zlib,
-                        0,
-                        uncompressed_size,
-                        &mut written,
-                        chunk_buf,
-                        on_data,
-                    )
-                    .await
-                    {
-                        inflater.reset();
-                        return self.reject_nack(op, out, reject);
-                    }
-                }
-                let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-                self.phase = DirectReceivePhase::Receiving;
-                self.mode = DirectReceiveMode::Compressed;
-                self.compressed = true;
-                self.active_partial_rect = None;
-                self.expected_bytes = uncompressed_size;
-                self.received_bytes = written;
-                self.pending_etag = None;
-                Ok(DirectReceiveOutcome {
-                    reply_len,
-                    event: DirectReceiveEvent::Started {
-                        mode: DirectReceiveMode::Compressed,
-                        expected_bytes: uncompressed_size,
-                    },
-                })
-            }
-        }
-    }
-
-    async fn handle_partial_start_async<I, E, F>(
-        &mut self,
-        pcfg: crate::direct::PartialStartConfig,
-        initial_stream: &[u8],
-        inflater: &mut I,
-        out: &mut [u8],
-        chunk_buf: &mut [u8],
-        on_data: &mut F,
-    ) -> Result<DirectReceiveOutcome, DirectReceiveError>
-    where
-        I: DirectInflater,
-        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
-    {
-        if !self.supports_partial || !self.is_1bpp {
-            return self.reject_partial(PartialNack::Unsupported, out);
-        }
-        if self.committed_etag != Some(pcfg.old_etag) {
-            return self.reject_partial(PartialNack::EtagMismatch, out);
-        }
-        if u32::from(pcfg.x) + u32::from(pcfg.w) > u32::from(self.panel_width)
-            || u32::from(pcfg.y) + u32::from(pcfg.h) > u32::from(self.panel_height)
-        {
-            return self.reject_partial(PartialNack::RectOob, out);
-        }
-        let plane_bytes = u32::from(pcfg.w / 8).saturating_mul(u32::from(pcfg.h));
-        let Some(expected) = plane_bytes
-            .checked_mul(PARTIAL_PLANE_COUNT)
-            .filter(|&n| n > 0)
-        else {
-            return self.reject_partial(PartialNack::Stream, out);
-        };
-
-        let compressed = (pcfg.flags & PARTIAL_FLAG_COMPRESSED) != 0;
-        if compressed && !self.supports_compression {
-            return self.reject_partial(PartialNack::Flags, out);
-        }
-        if (compressed || !initial_stream.is_empty()) && out.len() < 3 {
-            return Err(DirectReceiveError::BufferTooShort);
-        }
-        if compressed && inflater.begin(expected).is_err() {
-            inflater.reset();
-            return self.reject_partial(PartialNack::Flags, out);
-        }
-        let mut written = 0u32;
-        if compressed {
-            if !initial_stream.is_empty()
-                && push_inflated_async(
-                    inflater,
-                    initial_stream,
-                    0,
-                    expected,
-                    &mut written,
-                    chunk_buf,
-                    on_data,
-                )
-                .await
-                .is_err()
-            {
-                inflater.reset();
-                return self.reject_partial(PartialNack::Stream, out);
-            }
-        } else if !initial_stream.is_empty() {
-            let Ok(chunk_len) = u32::try_from(initial_stream.len()) else {
-                return self.reject_partial(PartialNack::Stream, out);
-            };
-            if chunk_len > expected {
-                return self.reject_partial(PartialNack::Stream, out);
-            }
-            if on_data(0, initial_stream).await.is_err() {
-                return self.reject_partial(PartialNack::Stream, out);
-            }
-            written = chunk_len;
-        }
-
-        let op = CommandOpcode(wire::CMD_PARTIAL_WRITE_START as u16);
-        let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-        self.phase = DirectReceivePhase::Receiving;
-        self.mode = DirectReceiveMode::Partial1bpp;
-        self.compressed = compressed;
-        self.active_partial_rect = Some(PartialRect {
-            x: pcfg.x,
-            y: pcfg.y,
-            w: pcfg.w,
-            h: pcfg.h,
-        });
-        self.expected_bytes = expected;
-        self.received_bytes = written;
-        self.pending_etag = Some(pcfg.new_etag);
-        Ok(DirectReceiveOutcome {
-            reply_len,
-            event: DirectReceiveEvent::Started {
-                mode: DirectReceiveMode::Partial1bpp,
-                expected_bytes: expected,
-            },
-        })
-    }
-
-    async fn handle_data_async<I, E, F>(
-        &mut self,
-        chunk: &[u8],
-        inflater: &mut I,
-        out: &mut [u8],
-        chunk_buf: &mut [u8],
-        on_data: &mut F,
-    ) -> Result<DirectReceiveOutcome, DirectReceiveError>
-    where
-        I: DirectInflater,
-        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
-    {
-        let op = CommandOpcode(wire::CMD_DIRECT_WRITE_DATA as u16);
-        if self.compressed {
-            let start_offset = self.received_bytes;
-            let mut next_written = start_offset;
-            if let Err(reject) = push_inflated_async(
-                inflater,
-                chunk,
-                start_offset,
-                self.expected_bytes,
-                &mut next_written,
-                chunk_buf,
-                on_data,
-            )
-            .await
-            {
-                inflater.reset();
-                self.phase = DirectReceivePhase::Failed;
-                self.pending_etag = None;
-                return self.reject_nack(op, out, reject);
-            }
-            let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-            self.received_bytes = next_written;
-            return Ok(DirectReceiveOutcome {
-                reply_len,
-                event: DirectReceiveEvent::DataWritten {
-                    offset: start_offset,
-                    len: next_written - start_offset,
-                },
-            });
-        }
-
-        let Ok(chunk_len) = u32::try_from(chunk.len()) else {
-            return self.reject_nack(op, out, DirectReceiveReject::Overflow);
-        };
-        let Some(end) = self
-            .received_bytes
-            .checked_add(chunk_len)
-            .filter(|&n| n <= self.expected_bytes)
-        else {
-            return self.reject_nack(op, out, DirectReceiveReject::Overflow);
-        };
-        if on_data(self.received_bytes, chunk).await.is_err() {
-            self.phase = DirectReceivePhase::Failed;
-            self.pending_etag = None;
-            return self.reject_nack(op, out, DirectReceiveReject::SinkFailed);
-        }
-        let offset = self.received_bytes;
-        let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-        self.received_bytes = end;
-        Ok(DirectReceiveOutcome {
-            reply_len,
-            event: DirectReceiveEvent::DataWritten {
-                offset,
-                len: chunk_len,
-            },
-        })
-    }
-
-    async fn handle_end_async<I, E, F>(
-        &mut self,
-        end: DirectEnd,
-        inflater: &mut I,
-        out: &mut [u8],
-        chunk_buf: &mut [u8],
-        on_data: &mut F,
-    ) -> Result<DirectReceiveOutcome, DirectReceiveError>
-    where
-        I: DirectInflater,
-        F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
-    {
-        let op = CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16);
-        if self.compressed {
-            let mut next_written = self.received_bytes;
-            if let Err(reject) = finish_inflated_async(
-                inflater,
-                self.received_bytes,
-                self.expected_bytes,
-                &mut next_written,
-                chunk_buf,
-                on_data,
-            )
-            .await
-            {
-                inflater.reset();
-                self.phase = DirectReceivePhase::Failed;
-                self.pending_etag = None;
-                return self.reject_nack(op, out, reject);
-            }
-            self.received_bytes = next_written;
-        }
-        if self.received_bytes != self.expected_bytes {
-            self.phase = DirectReceivePhase::Failed;
-            self.pending_etag = None;
-            return self.reject_nack(op, out, DirectReceiveReject::Incomplete);
-        }
-        if self.mode != DirectReceiveMode::Partial1bpp {
-            self.pending_etag = end.new_etag.filter(|&e| e != 0);
-        }
-        let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
-        self.phase = DirectReceivePhase::Refreshing;
-        Ok(DirectReceiveOutcome {
-            reply_len,
-            event: DirectReceiveEvent::RefreshRequested {
-                refresh: end.refresh,
-                pending_etag: self.pending_etag,
-            },
-        })
-    }
-}
-
-fn push_inflated<I: DirectInflater, E>(
-    inflater: &mut I,
-    compressed: &[u8],
-    start_offset: u32,
-    expected_bytes: u32,
-    written_out: &mut u32,
-    on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
-) -> Result<(), DirectReceiveReject> {
-    let mut cursor = start_offset;
-    let mut sink_failed = false;
-    let res = inflater.push(compressed, &mut |decompressed| {
-        let len = u32::try_from(decompressed.len()).map_err(|_| InflateError::OutputOverflow)?;
-        let next = cursor
-            .checked_add(len)
-            .filter(|&n| n <= expected_bytes)
-            .ok_or(InflateError::OutputOverflow)?;
-        if on_data(cursor, decompressed).is_err() {
-            sink_failed = true;
-            return Err(InflateError::OutputOverflow);
-        }
-        cursor = next;
-        Ok(())
-    });
-    *written_out = cursor;
-    match res {
-        Ok(_) => Ok(()),
-        Err(_) if sink_failed => Err(DirectReceiveReject::SinkFailed),
-        Err(InflateError::OutputOverflow) => Err(DirectReceiveReject::Overflow),
-        Err(InflateError::Refused) => Err(DirectReceiveReject::CompressionRefused),
-        Err(InflateError::CorruptStream) => Err(DirectReceiveReject::InflateFailed),
-    }
-}
-
-fn finish_inflated<I: DirectInflater, E>(
-    inflater: &mut I,
-    start_offset: u32,
-    expected_bytes: u32,
-    written_out: &mut u32,
-    on_data: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
-) -> Result<(), DirectReceiveReject> {
-    let mut cursor = start_offset;
-    let mut sink_failed = false;
-    let res = inflater.finish(&mut |decompressed| {
-        let len = u32::try_from(decompressed.len()).map_err(|_| InflateError::OutputOverflow)?;
-        let next = cursor
-            .checked_add(len)
-            .filter(|&n| n <= expected_bytes)
-            .ok_or(InflateError::OutputOverflow)?;
-        if on_data(cursor, decompressed).is_err() {
-            sink_failed = true;
-            return Err(InflateError::OutputOverflow);
-        }
-        cursor = next;
-        Ok(())
-    });
-    *written_out = cursor;
-    match res {
-        Ok(_) => Ok(()),
-        Err(_) if sink_failed => Err(DirectReceiveReject::SinkFailed),
-        Err(InflateError::OutputOverflow) => Err(DirectReceiveReject::Overflow),
-        Err(InflateError::Refused) => Err(DirectReceiveReject::CompressionRefused),
-        Err(InflateError::CorruptStream) => Err(DirectReceiveReject::InflateFailed),
-    }
-}
-
-async fn push_inflated_async<I, E, F>(
-    inflater: &mut I,
-    compressed: &[u8],
-    start_offset: u32,
-    expected_bytes: u32,
-    written_out: &mut u32,
-    chunk_buf: &mut [u8],
-    on_data: &mut F,
-) -> Result<(), DirectReceiveReject>
-where
-    I: DirectInflater,
-    F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
-{
-    if chunk_buf.is_empty() {
-        return Err(DirectReceiveReject::CompressionRefused);
-    }
-    let mut cursor = start_offset;
-    let mut remaining = compressed;
-    loop {
-        let step = match inflater.push_chunk(remaining, chunk_buf) {
-            Ok(step) => step,
-            Err(InflateError::OutputOverflow) => {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::Overflow);
-            }
-            Err(InflateError::Refused) => {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::CompressionRefused);
-            }
-            Err(InflateError::CorruptStream) => {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::InflateFailed);
-            }
-        };
-        if step.produced > 0 {
-            let Some(produced) = chunk_buf.get(..step.produced) else {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::InflateFailed);
-            };
-            let Ok(len) = u32::try_from(produced.len()) else {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::Overflow);
-            };
-            let Some(next) = cursor.checked_add(len).filter(|&n| n <= expected_bytes) else {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::Overflow);
-            };
-            if on_data(cursor, produced).await.is_err() {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::SinkFailed);
-            }
-            cursor = next;
-        }
-        let Some(rest) = remaining.get(step.consumed..) else {
-            *written_out = cursor;
-            return Err(DirectReceiveReject::InflateFailed);
-        };
-        remaining = rest;
-        if step.consumed == 0 && step.produced == 0 {
-            break;
-        }
-        if remaining.is_empty() && step.produced < chunk_buf.len() {
-            break;
-        }
-    }
-    *written_out = cursor;
-    Ok(())
-}
-
-async fn finish_inflated_async<I, E, F>(
-    inflater: &mut I,
-    start_offset: u32,
-    expected_bytes: u32,
-    written_out: &mut u32,
-    chunk_buf: &mut [u8],
-    on_data: &mut F,
-) -> Result<(), DirectReceiveReject>
-where
-    I: DirectInflater,
-    F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
-{
-    if chunk_buf.is_empty() {
-        return Err(DirectReceiveReject::CompressionRefused);
-    }
-    let mut cursor = start_offset;
-    loop {
-        let produced_len = match inflater.finish_chunk(chunk_buf) {
-            Ok(n) => n,
-            Err(InflateError::OutputOverflow) => {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::Overflow);
-            }
-            Err(InflateError::Refused) => {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::CompressionRefused);
-            }
-            Err(InflateError::CorruptStream) => {
-                *written_out = cursor;
-                return Err(DirectReceiveReject::InflateFailed);
-            }
-        };
-        if produced_len == 0 {
-            break;
-        }
-        let Some(produced) = chunk_buf.get(..produced_len) else {
-            *written_out = cursor;
-            return Err(DirectReceiveReject::InflateFailed);
-        };
-        let Ok(len) = u32::try_from(produced.len()) else {
-            *written_out = cursor;
-            return Err(DirectReceiveReject::Overflow);
-        };
-        let Some(next) = cursor.checked_add(len).filter(|&n| n <= expected_bytes) else {
-            *written_out = cursor;
-            return Err(DirectReceiveReject::Overflow);
-        };
-        if on_data(cursor, produced).await.is_err() {
-            *written_out = cursor;
-            return Err(DirectReceiveReject::SinkFailed);
-        }
-        cursor = next;
-    }
-    *written_out = cursor;
-    Ok(())
 }
 
 #[cfg(kani)]
