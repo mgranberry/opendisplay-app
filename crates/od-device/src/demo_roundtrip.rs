@@ -11,10 +11,12 @@ use od_imaging::{
     ScanlineSource,
 };
 use od_proto::{
-    direct::{DirectRefreshMode, DirectSecurity, TransferCapabilities},
-    direct_session::DirectStart,
+    direct::{DirectSecurity, TransferCapabilities},
     generated::wire_constants as wire,
-    session::{Outcome, PollResult, Session, TransportEvent},
+    image_upload::{
+        ImageUpload, ImageUploadContext, ImageUploadRequest, RandomAccessSourceState, UploadPoll,
+    },
+    upload_policy::{CompressionPolicy, UpdateKind, UploadBaseline},
 };
 
 struct Raster<'a>(&'a [u8; 27]);
@@ -64,88 +66,103 @@ fn pack(pixels: &[u8; PIXELS.len()]) -> [u8; EXPECTED.len()] {
 }
 
 fn send(packed: &[u8; EXPECTED.len()]) -> [u8; EXPECTED.len()] {
-    let mut tx = [0; 32];
-    let mut reply = [0; 16];
-    let mut scratch = [0; 32];
-    let mut session = Session::new(&mut tx, &mut reply);
-    let mut direct = session
-        .start_direct(
-            DirectStart::Uncompressed,
-            DirectSecurity::Plaintext,
+    let mut upload = ImageUpload::new(
+        ImageUploadRequest {
+            kind: UpdateKind::Full,
+            width: WIDTH,
+            height: HEIGHT,
+            partial_rect: None,
+            baseline: UploadBaseline::None,
+            proposed_etag: None,
+            compression: CompressionPolicy::ForceUncompressed,
+            uncompressed_size: EXPECTED.len() as u32,
+        },
+        ImageUploadContext::new(
             TransferCapabilities {
                 supports_pipe: false,
                 supports_compression: false,
                 supports_partial: false,
                 is_1bpp: true,
             },
+            false,
+            32,
+            DirectSecurity::Plaintext,
+            1,
+        ),
+    )
+    .unwrap();
+    let mut source_state = RandomAccessSourceState::new();
+    let mut scratch = [0u8; 32];
+
+    let UploadPoll::Transmit { token, len, .. } = upload
+        .poll_transmit(
+            &mut source_state.bind_slices(Some(packed), None),
             &mut scratch,
-            0,
-            1000,
         )
-        .unwrap();
-    let operation = direct.operation();
-    assert!(matches!(direct.poll(0), PollResult::Transmit { .. }));
-    direct.on_event(operation, 0, TransportEvent::Sent).unwrap();
+        .unwrap()
+    else {
+        panic!("missing Direct START")
+    };
+    assert_eq!(&scratch[..len], &[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
+    upload.on_write_completed(token, &mut source_state.bind_slices(Some(packed), None));
     let start_ack = [
         wire::RESP_ACK as u8,
         wire::RESP_DIRECT_WRITE_START_ACK as u8,
     ];
-    direct
-        .on_event(
-            operation,
-            1,
-            TransportEvent::Notification(core::hint::black_box(&start_ack)),
+    upload
+        .on_notification(
+            core::hint::black_box(&start_ack),
+            &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();
-    direct.queue_data(2, packed, &mut scratch).unwrap();
-    let PollResult::Transmit { frame, .. } = direct.poll(2) else {
+
+    let UploadPoll::Transmit { token, len, .. } = upload
+        .poll_transmit(
+            &mut source_state.bind_slices(Some(packed), None),
+            &mut scratch,
+        )
+        .unwrap()
+    else {
         panic!("missing Direct DATA")
     };
     let mut delivered = [0; EXPECTED.len()];
-    delivered.copy_from_slice(&frame[2..]);
-    direct.on_event(operation, 2, TransportEvent::Sent).unwrap();
-    direct
-        .on_event(
-            operation,
-            3,
-            TransportEvent::Notification(&[
-                wire::RESP_ACK as u8,
-                wire::RESP_DIRECT_WRITE_DATA_ACK as u8,
-            ]),
+    delivered.copy_from_slice(&scratch[2..len]);
+    upload.on_write_completed(token, &mut source_state.bind_slices(Some(packed), None));
+    upload
+        .on_notification(
+            &[wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_DATA_ACK as u8],
+            &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();
-    direct
-        .queue_end(4, Some(DirectRefreshMode::Full), None, &mut scratch)
-        .unwrap();
-    assert!(matches!(direct.poll(4), PollResult::Transmit { .. }));
-    direct.on_event(operation, 4, TransportEvent::Sent).unwrap();
-    direct
-        .on_event(
-            operation,
-            5,
-            TransportEvent::Notification(&[
-                wire::RESP_ACK as u8,
-                wire::RESP_DIRECT_WRITE_END_ACK as u8,
-            ]),
+
+    let UploadPoll::Transmit { token, len, .. } = upload
+        .poll_transmit(
+            &mut source_state.bind_slices(Some(packed), None),
+            &mut scratch,
+        )
+        .unwrap()
+    else {
+        panic!("missing Direct END")
+    };
+    assert_eq!(&scratch[..2], &[0x00, wire::CMD_DIRECT_WRITE_END as u8]);
+    assert!(len >= 2);
+    upload.on_write_completed(token, &mut source_state.bind_slices(Some(packed), None));
+    upload
+        .on_notification(
+            &[wire::RESP_ACK as u8, wire::RESP_DIRECT_WRITE_END_ACK as u8],
+            &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();
-    direct
-        .on_event(
-            operation,
-            6,
-            TransportEvent::Notification(&[
+    let done = upload
+        .on_notification(
+            &[
                 wire::RESP_ACK as u8,
                 wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-            ]),
+            ],
+            &mut source_state.bind_slices(Some(packed), None),
         )
         .unwrap();
-    assert_eq!(
-        direct.poll(6),
-        PollResult::Complete {
-            operation,
-            outcome: Outcome::Finished
-        }
-    );
+    assert!(done.completed.is_some());
     delivered
 }
 

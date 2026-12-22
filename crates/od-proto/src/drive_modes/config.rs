@@ -245,8 +245,7 @@ pub fn derive_primary_display_capabilities(
     let transfer_caps = crate::direct::TransferCapabilities {
         supports_pipe,
         supports_compression,
-        supports_partial: drive_caps.supports_partial_update()
-            && !drive_caps.partial_requires_full_frame(),
+        supports_partial: drive_caps.supports_partial_update(),
         is_1bpp: drive_caps.is_1bpp(),
     };
     Ok(Some(PrimaryDisplayCapabilities {

@@ -1,33 +1,29 @@
 //! Protocol session driver adapting `od-proto` state machines (`Session`,
-//! `ConfigReader`, `DeviceIdentity`, `PipeSender`, `DirectSession`) to host
-//! transport events and monotonic deadlines.
+//! `ConfigReader`, `DeviceIdentity`, `ImageUpload`) to host transport events
+//! and monotonic deadlines.
 //!
 //! ## SACK lifetime & sequence-wrap guarantee
-//! `od_proto::pipe_sender::PipeSender` tracks a sliding window of `FrameIndex`
-//! values (wrapping 8-bit wire sequence numbers). Retaining each encoded payload
-//! slot until its index is below `PipeSender::safe_release_bound()` enables
-//! retransmission; to prevent a delayed SACK for `H` from colliding with `H + 256`
-//! on a long Pipe upload, the transport adapter must guarantee ordered delivery
-//! or retirement of earlier SACKs before the sequence wraps.
+//! `od_proto::image_upload::ImageUpload` (via `PipeSender`) tracks a sliding window of
+//! `FrameIndex` values (wrapping 8-bit wire sequence numbers). Retaining each encoded payload
+//! slot until its index is below `PipeSender::safe_release_bound()` enables retransmission;
+//! to prevent a delayed SACK for `H` from colliding with `H + 256` on a long Pipe upload,
+//! the transport adapter must guarantee ordered delivery or retirement of earlier SACKs
+//! before the sequence wraps.
 
-mod direct;
-mod pipe;
 #[cfg(test)]
 mod pipe_differential;
 mod read;
+mod upload;
 mod write;
 
-pub(crate) use direct::DirectUploadDriver;
-pub(crate) use pipe::PipeUploadDriver;
 pub(crate) use read::{ConfigReadDriver, ReadIdentDriver};
+pub(crate) use upload::ImageUploadDriver;
 pub(crate) use write::ConfigWriteDriver;
 
 use std::collections::VecDeque;
 
 use od_proto::compress::{EncodeStatus, ZlibEncoder};
-use od_proto::direct::{DirectSecurity, TransferCapabilities};
-use od_proto::drive_modes::{PartialRect, PartialState};
-use od_proto::generated::wire_constants as wire;
+use od_proto::direct::TransferCapabilities;
 use od_proto::identity::DeviceIdentity;
 use od_proto::response::SessionPhase;
 use od_proto::session::{
@@ -37,34 +33,20 @@ use od_proto::session::{
 use crate::zlib::ZlibRsEncoder;
 
 use super::state::WriteKind;
-use super::types::{
-    FailureReason, JobStage, ProgressUnits, StepResult, TimeoutPhase, UploadImageSpec,
-};
+use super::types::{FailureReason, JobStage, ProgressUnits, StepResult, TimeoutPhase};
 
 pub(super) const CONFIG_STAGING_CAP: usize = 8192;
 pub(super) const CONFIG_CHUNK_SLOTS: usize = 512;
 pub(super) const SESSION_TX_CAP: usize = 512;
 pub(super) const SESSION_REPLY_CAP: usize = 512;
-/// Direct START wire header lengths (2-byte opcode + optional 4-byte size / 17-byte partial header).
-pub(super) const DIRECT_START_BARE_LEN: usize = 2;
-pub(super) const DIRECT_START_COMPRESSED_HEADER_LEN: usize = 6;
-pub(super) const DIRECT_START_PARTIAL_HEADER_LEN: usize = 19;
-pub(super) const DIRECT_SCRATCH_CAP: usize =
-    DirectSecurity::Plaintext.max_data_payload() + (wire::BLE_CMD_HEADER_SIZE as usize);
-pub(super) const TX_BUF_HEADROOM: usize = 32;
 /// Safe upper bound (`< 2^31`) for wrapping `u32` `od_proto::session::Ms` intervals.
 pub(super) const MAX_SESSION_INTERVAL_MS: u64 = 0x7FFF_FFFF / 2;
-
-pub(super) fn tx_buf_cap(max_payload: usize) -> usize {
-    SESSION_TX_CAP.max(max_payload.saturating_add(TX_BUF_HEADROOM))
-}
 
 pub(crate) enum DriverStep {
     ConfigRead(Box<ConfigReadDriver>),
     ConfigWrite(Box<ConfigWriteDriver>),
     ReadIdent(Box<ReadIdentDriver>),
-    PipeUpload(Box<PipeUploadDriver>),
-    DirectUpload(Box<DirectUploadDriver>),
+    ImageUpload(Box<ImageUploadDriver>),
 }
 
 impl DriverStep {
@@ -73,17 +55,14 @@ impl DriverStep {
             Self::ConfigRead(_) => JobStage::ReadingConfig,
             Self::ConfigWrite(_) => JobStage::WritingConfig,
             Self::ReadIdent(_) => JobStage::ReadingIdent,
-            Self::PipeUpload(_) | Self::DirectUpload(_) => JobStage::Uploading,
+            Self::ImageUpload(_) => JobStage::Uploading,
         }
     }
 
     pub(crate) fn max_concurrent_writes(&self, cfg_pipe_writes: usize) -> usize {
         match self {
-            Self::PipeUpload(_) => cfg_pipe_writes.max(1),
-            Self::ConfigRead(_)
-            | Self::ConfigWrite(_)
-            | Self::ReadIdent(_)
-            | Self::DirectUpload(_) => 1,
+            Self::ImageUpload(u) => u.max_concurrent_writes().min(cfg_pipe_writes.max(1)).max(1),
+            Self::ConfigRead(_) | Self::ConfigWrite(_) | Self::ReadIdent(_) => 1,
         }
     }
 
@@ -91,8 +70,7 @@ impl DriverStep {
         match self {
             Self::ConfigRead(_) | Self::ReadIdent(_) => false,
             Self::ConfigWrite(c) => c.is_outcome_uncertain(),
-            Self::PipeUpload(p) => p.is_outcome_uncertain(),
-            Self::DirectUpload(d) => d.is_outcome_uncertain(),
+            Self::ImageUpload(u) => u.is_outcome_uncertain(),
         }
     }
 
@@ -101,8 +79,7 @@ impl DriverStep {
             Self::ConfigRead(c) => c.poll(now_ms),
             Self::ConfigWrite(c) => c.poll(now_ms),
             Self::ReadIdent(r) => r.poll(now_ms),
-            Self::PipeUpload(p) => p.poll(now_ms, available_write_slots),
-            Self::DirectUpload(d) => d.poll(now_ms),
+            Self::ImageUpload(u) => u.poll(now_ms, available_write_slots),
         }
     }
 
@@ -111,8 +88,7 @@ impl DriverStep {
             Self::ConfigRead(c) => c.on_write_completed(now_ms),
             Self::ConfigWrite(c) => c.on_write_completed(now_ms),
             Self::ReadIdent(r) => r.on_write_completed(now_ms),
-            Self::PipeUpload(p) => p.on_write_completed(now_ms, kind),
-            Self::DirectUpload(d) => d.on_write_completed(now_ms),
+            Self::ImageUpload(u) => u.on_write_completed(now_ms, kind),
         }
     }
 
@@ -121,8 +97,7 @@ impl DriverStep {
             Self::ConfigRead(c) => c.on_notification(now_ms, frame),
             Self::ConfigWrite(c) => c.on_notification(now_ms, frame),
             Self::ReadIdent(r) => r.on_notification(now_ms, frame),
-            Self::PipeUpload(p) => p.on_notification(now_ms, frame),
-            Self::DirectUpload(d) => d.on_notification(now_ms, frame),
+            Self::ImageUpload(u) => u.on_notification(now_ms, frame),
         }
     }
 
@@ -131,11 +106,10 @@ impl DriverStep {
         now_ms: u64,
     ) -> (DriverProgress, Option<(u64, DriverDeadlineKind)>) {
         match self {
-            Self::PipeUpload(p) => (p.on_ack_retry_timeout(now_ms), p.next_deadline()),
-            Self::ConfigRead(_)
-            | Self::ConfigWrite(_)
-            | Self::ReadIdent(_)
-            | Self::DirectUpload(_) => (DriverProgress::None, None),
+            Self::ImageUpload(u) => (u.on_ack_retry_timeout(now_ms), u.next_deadline()),
+            Self::ConfigRead(_) | Self::ConfigWrite(_) | Self::ReadIdent(_) => {
+                (DriverProgress::None, None)
+            }
         }
     }
 }
@@ -264,13 +238,6 @@ impl SessionBuffers {
         }
     }
 
-    /// Advance the control-request epoch and discard any early notifications buffered
-    /// for a superseded request (e.g., compressed START refused before bare START is sent).
-    pub(super) fn begin_new_control_request(&mut self) {
-        self.control_epoch = self.control_epoch.saturating_add(1);
-        self.early_frames.clear();
-    }
-
     pub(super) fn start_command(
         cmd_opcode: u32,
         mode: ReplyMode,
@@ -376,14 +343,6 @@ impl SessionBuffers {
             next_deadline: Some(deadline),
             progress,
         }
-    }
-
-    pub(super) fn is_write_in_flight(&self) -> bool {
-        self.write_in_flight
-    }
-
-    pub(super) fn mark_write_in_flight(&mut self) {
-        self.write_in_flight = true;
     }
 
     pub(super) fn with_session<R>(
@@ -517,32 +476,6 @@ pub(super) fn decode_ident_step_result(frame: &[u8]) -> DriverProgress {
     }
 }
 
-pub(super) struct ValidatedPartialInputs {
-    pub(super) rect: PartialRect,
-    pub(super) old_etag: u32,
-    pub(super) new_etag: u32,
-}
-
-pub(super) fn validate_partial_upload_inputs(
-    partial_state: &PartialState,
-    spec: &UploadImageSpec,
-) -> Result<ValidatedPartialInputs, FailureReason> {
-    let rect = spec
-        .partial_rect
-        .ok_or_else(|| FailureReason::Protocol("partial upload requested without rect".into()))?;
-    let old_etag = partial_state.displayed_etag().ok_or_else(|| {
-        FailureReason::Protocol("partial upload requires known displayed ETag".into())
-    })?;
-    let new_etag = spec.new_etag.filter(|&e| e != 0).ok_or_else(|| {
-        FailureReason::Protocol("partial upload requires nonzero new_etag".into())
-    })?;
-    Ok(ValidatedPartialInputs {
-        rect,
-        old_etag,
-        new_etag,
-    })
-}
-
 pub(super) fn to_ms(now_ms: u64) -> u32 {
     u32::try_from(now_ms & u64::from(u32::MAX)).unwrap_or(0)
 }
@@ -611,14 +544,6 @@ impl UploadDeadlines {
     pub(super) fn enter_refresh(&mut self, now_ms: u64) -> od_proto::session::Ms {
         self.refresh_deadline_ms = Some(now_ms.saturating_add(self.refresh_timeout_ms));
         session_deadline(now_ms, self.refresh_timeout_ms)
-    }
-
-    pub(super) fn timeout_phase(&self) -> TimeoutPhase {
-        if self.refresh_deadline_ms.is_some() {
-            TimeoutPhase::Refresh
-        } else {
-            TimeoutPhase::UploadInactivity
-        }
     }
 
     pub(super) fn expired_phase(&self, now_ms: u64) -> Option<TimeoutPhase> {

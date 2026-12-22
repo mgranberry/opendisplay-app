@@ -375,8 +375,6 @@ fn transport_failure_abort_and_buffer_limits_allow_restart() {
 #[test]
 fn pause_resume_validates_buffers_and_extend_deadline_updates_timeout() {
     use od_proto::config_read::{ChunkSlot, ConfigReader};
-    use od_proto::direct::{DirectSecurity, TransferCapabilities};
-    use od_proto::direct_session::{DirectSession, DirectStart};
     use od_proto::session::ResumeError;
 
     // 1. Session::resume rejects undersized tx buffer
@@ -421,68 +419,7 @@ fn pause_resume_validates_buffers_and_extend_deadline_updates_timeout() {
     let r_state = reader.into_state();
     let _resumed = ConfigReader::resume(r_state, &mut staging, &mut slots).unwrap();
 
-    // 4. DirectSession::resume rejects mismatched session and supports terminal pause/resume
-    let mut tx_a = [0u8; 64];
-    let mut rx_a = [0u8; 64];
-    let mut sess_a = Session::new(&mut tx_a, &mut rx_a);
-    let mut scratch = [0u8; 64];
-    let caps = TransferCapabilities {
-        supports_pipe: false,
-        supports_compression: false,
-        supports_partial: false,
-        is_1bpp: true,
-    };
-    let direct = sess_a
-        .start_direct(
-            DirectStart::Uncompressed,
-            DirectSecurity::Plaintext,
-            caps,
-            &mut scratch,
-            0,
-            100,
-        )
-        .unwrap();
-    let d_state = direct.pause();
-    let mut tx_b = [0u8; 64];
-    let mut rx_b = [0u8; 64];
-    let mut sess_b = Session::new(&mut tx_b, &mut rx_b);
-    assert!(DirectSession::resume(&mut sess_b, d_state).is_err());
-
-    // sess_a still has operation 1 active because direct was paused (not dropped while active).
-    assert!(sess_a
-        .start_direct(
-            DirectStart::Uncompressed,
-            DirectSecurity::Plaintext,
-            caps,
-            &mut scratch,
-            0,
-            100,
-        )
-        .is_err());
-    sess_a.abort(sess_a.active_operation().unwrap());
-    let _ = sess_a.poll(0);
-
-    let mut direct_term = sess_a
-        .start_direct(
-            DirectStart::Uncompressed,
-            DirectSecurity::Plaintext,
-            caps,
-            &mut scratch,
-            0,
-            100,
-        )
-        .unwrap();
-    assert!(direct_term.abort());
-    assert!(matches!(direct_term.poll(0), PollResult::Complete { .. }));
-    let term_state = direct_term.pause();
-    // Unrelated session still rejected even when terminal == true:
-    let term_state = match DirectSession::resume(&mut sess_a, term_state) {
-        Ok(resumed_term) => resumed_term.pause(),
-        Err(e) => panic!("terminal DirectSession resume on originating session failed: {e:?}"),
-    };
-    assert!(DirectSession::resume(&mut sess_b, term_state).is_err());
-
-    // 5. extend_deadline refuses to resurrect an operation that already expired at `now`
+    // 4. extend_deadline refuses to resurrect an operation that already expired at `now`
     let mut tx_exp = [0u8; 16];
     let mut rx_exp = [0u8; 16];
     let mut sess_exp = Session::new(&mut tx_exp, &mut rx_exp);

@@ -4,8 +4,8 @@
 use core::num::NonZeroU32;
 
 use crate::direct::{
-    DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, DirectTransfer, PartialNack,
-    PartialStartConfig, PARTIAL_FLAG_COMPRESSED,
+    DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, DirectTransfer, DriveStartConfig,
+    PartialNack, PartialStartConfig, PARTIAL_FLAG_COMPRESSED,
 };
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
@@ -66,6 +66,7 @@ pub(super) struct DirectSender {
     lifecycle: DirectLifecycle,
     encoding: UploadEncoding,
     refresh_mode: DirectRefreshMode,
+    drive_mode: Option<u8>,
     partial_rect: Option<PartialRect>,
     old_etag: Option<u32>,
     proposed_etag: Option<u32>,
@@ -105,6 +106,7 @@ impl DirectSender {
             lifecycle: DirectLifecycle::NeedStart,
             encoding: op.plan.encoding,
             refresh_mode,
+            drive_mode: op.drive_mode,
             partial_rect: op.plan.partial_rect,
             old_etag: op.plan.old_etag,
             proposed_etag,
@@ -128,6 +130,14 @@ impl DirectSender {
         } else {
             0
         }
+    }
+
+    pub(super) const fn encoding(&self) -> UploadEncoding {
+        self.encoding
+    }
+
+    pub(super) const fn is_partial(&self) -> bool {
+        self.partial_rect.is_some() && self.drive_mode.is_none()
     }
 
     pub(super) const fn compression_downgraded(&self) -> bool {
@@ -196,6 +206,38 @@ impl DirectSender {
     }
 
     fn encode_start_frame<E>(&mut self, out: &mut [u8]) -> Result<usize, ImageUploadError<E>> {
+        if let Some(mode) = self.drive_mode {
+            let mut flags = 0u8;
+            let uncompressed_size = if self.encoding == UploadEncoding::Compressed {
+                flags |= wire::DRIVE_WRITE_FLAG_COMPRESSED as u8;
+                Some(self.uncompressed_size)
+            } else {
+                None
+            };
+            if self.partial_rect.is_some() {
+                flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
+            }
+            let cfg = DriveStartConfig {
+                mode,
+                refresh: self.refresh_mode,
+                flags,
+                reserved: 0,
+                old_etag: None,
+                rect: self.partial_rect,
+                uncompressed_size,
+            };
+            let required = DIRECT_OPCODE_WIRE_LEN.saturating_add(cfg.header_len());
+            if required > self.max_payload {
+                return Err(ImageUploadError::Direct(DirectError::StartTooLarge));
+            }
+            if out.len() < required {
+                return Err(ImageUploadError::OutputTooSmall);
+            }
+            return self
+                .transfer
+                .start_drive(cfg, &[], out)
+                .map_err(ImageUploadError::Direct);
+        }
         let required = if self.partial_rect.is_some() {
             DIRECT_PARTIAL_START_WIRE_LEN
         } else if self.encoding == UploadEncoding::Compressed {
@@ -514,6 +556,7 @@ impl DirectSender {
             lifecycle: DirectLifecycle::WaitStartAck,
             encoding: UploadEncoding::Compressed,
             refresh_mode: DirectRefreshMode::Full,
+            drive_mode: None,
             partial_rect: None,
             old_etag: None,
             proposed_etag: None,
@@ -544,6 +587,7 @@ impl DirectSender {
             },
             encoding: UploadEncoding::Uncompressed,
             refresh_mode: DirectRefreshMode::Full,
+            drive_mode: None,
             partial_rect: None,
             old_etag: None,
             proposed_etag: None,
@@ -571,6 +615,7 @@ impl DirectSender {
             lifecycle: DirectLifecycle::DrainingComplete { etag },
             encoding: UploadEncoding::Uncompressed,
             refresh_mode: DirectRefreshMode::Fast,
+            drive_mode: None,
             partial_rect: None,
             old_etag: None,
             proposed_etag: etag,

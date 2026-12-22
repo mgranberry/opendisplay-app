@@ -358,28 +358,6 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    pub(crate) const fn is_terminal_for(&self, operation: OperationId) -> bool {
-        match self.state {
-            State::Idle => true,
-            State::Complete(_) => self.generation == operation.0,
-            State::Scheduled | State::Sending | State::Waiting => false,
-        }
-    }
-
-    pub(crate) const fn matches_resumed_operation(
-        &self,
-        operation: OperationId,
-        terminal: bool,
-    ) -> bool {
-        if self.generation != operation.0 {
-            return false;
-        }
-        match self.state {
-            State::Scheduled | State::Sending | State::Waiting | State::Complete(_) => true,
-            State::Idle => terminal,
-        }
-    }
-
     pub fn start(&mut self, request: Request<'_>) -> Result<OperationId, StartError> {
         if self.state != State::Idle {
             return Err(StartError::Busy);
@@ -775,55 +753,6 @@ impl<'a> Session<'a> {
         self.expected = opcode;
         self.phase = phase;
         true
-    }
-
-    // Reuse the same operation ID for each frame in a streaming operation.
-    pub(crate) fn prepare_stream_frame(
-        &mut self,
-        operation: OperationId,
-        now: Ms,
-        frame_len: usize,
-    ) -> Result<(), StartError> {
-        if !self.is_active(operation)
-            || self.state != State::Waiting
-            || self.mode != ReplyMode::Stream
-        {
-            return Err(StartError::Busy);
-        }
-        if !is_before(now, self.deadline) {
-            return Err(StartError::InvalidTiming);
-        }
-        if frame_len < 2 {
-            return Err(StartError::MissingOpcode);
-        }
-        if frame_len > self.tx.len() {
-            return Err(StartError::FrameTooLarge);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn queue_stream_frame(
-        &mut self,
-        operation: OperationId,
-        now: Ms,
-        frame: &[u8],
-        phase: SessionPhase,
-    ) -> Result<(), StartError> {
-        self.prepare_stream_frame(operation, now, frame.len())?;
-        let [high, low, ..] = frame else {
-            return Err(StartError::MissingOpcode);
-        };
-        if *high != 0 {
-            return Err(StartError::UnsupportedOpcode);
-        }
-        self.tx[..frame.len()].copy_from_slice(frame);
-        self.tx_len = frame.len();
-        self.expected = CommandOpcode(u16::from(*low));
-        self.phase = phase;
-        self.send_at = now;
-        self.state = State::Scheduled;
-        self.secure = false;
-        Ok(())
     }
 
     pub fn finish(&mut self, operation: OperationId) -> bool {

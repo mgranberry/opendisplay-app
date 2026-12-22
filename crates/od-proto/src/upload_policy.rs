@@ -68,6 +68,7 @@ pub struct UploadPolicyRequest {
     pub baseline: UploadBaseline,
     pub need_committed_etag: bool,
     pub supports_fast_refresh: bool,
+    pub partial_requires_full_frame: bool,
     pub compression: CompressionPolicy,
     pub max_payload: usize,
     pub security: DirectSecurity,
@@ -142,6 +143,11 @@ pub fn plan_upload(
             return Err(UploadPolicyError::InvalidPartialRect);
         };
         if !is_valid_partial_rect(rect, req.width, req.height) {
+            return Err(UploadPolicyError::InvalidPartialRect);
+        }
+        if req.partial_requires_full_frame
+            && (rect.x != 0 || rect.y != 0 || rect.w != req.width || rect.h != req.height)
+        {
             return Err(UploadPolicyError::InvalidPartialRect);
         }
 
@@ -318,6 +324,7 @@ mod kani_proofs {
             },
             need_committed_etag,
             supports_fast_refresh,
+            partial_requires_full_frame: false,
             compression,
             max_payload,
             security,
@@ -381,6 +388,7 @@ mod kani_proofs {
         let h: u16 = kani::any();
         let etag: u32 = kani::any();
         let has_baseline: bool = kani::any();
+        let partial_requires_full_frame: bool = kani::any();
 
         let req = UploadPolicyRequest {
             kind: UpdateKind::Partial,
@@ -394,6 +402,7 @@ mod kani_proofs {
             },
             need_committed_etag: true,
             supports_fast_refresh: true,
+            partial_requires_full_frame,
             compression: CompressionPolicy::Auto,
             max_payload: 64,
             security: DirectSecurity::Plaintext,
@@ -409,6 +418,7 @@ mod kani_proofs {
             || (w & 7) != 0
             || u32::from(x) + u32::from(w) > 32
             || u32::from(y) + u32::from(h) > 16
+            || (partial_requires_full_frame && (x != 0 || y != 0 || w != 32 || h != 16))
         {
             assert_eq!(res, Err(UploadPolicyError::InvalidPartialRect));
         } else {
@@ -416,6 +426,32 @@ mod kani_proofs {
         }
         kani::cover!(!has_baseline);
         kani::cover!(has_baseline && etag != 0 && (x & 7) != 0);
-        kani::cover!(has_baseline && etag != 0 && x == 8 && w == 8 && y == 0 && h == 8);
+        kani::cover!(
+            has_baseline
+                && etag != 0
+                && !partial_requires_full_frame
+                && x == 8
+                && w == 8
+                && y == 0
+                && h == 8
+        );
+        kani::cover!(
+            has_baseline
+                && etag != 0
+                && partial_requires_full_frame
+                && x == 0
+                && y == 0
+                && w == 32
+                && h == 16
+        );
+        kani::cover!(
+            has_baseline
+                && etag != 0
+                && partial_requires_full_frame
+                && x == 8
+                && w == 8
+                && y == 0
+                && h == 8
+        );
     }
 }

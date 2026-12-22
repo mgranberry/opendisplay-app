@@ -334,20 +334,47 @@ impl PreparedSource {
         }
     }
 
-    fn applied_rects(&self, kind: UpdateKind) -> Vec<PartialRect> {
+    fn effective_partial_rect(&self, partial_requires_full_frame: bool) -> Option<PartialRect> {
+        if self.is_unchanged {
+            return self.partial_rect;
+        }
+        let full = (self.width > 0 && self.height > 0).then_some(PartialRect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        });
+        match self.partial_rect {
+            // FullFrame source submitted with UpdateKind::Partial -> full-frame partial.
+            None => full,
+            // Diff source on a FullFrameOnly panel -> expand changed bounds to full frame.
+            Some(_) if partial_requires_full_frame && self.before.is_some() => full,
+            // Explicit Region/Regions or sub-rect Diff on a sub-rect-capable panel -> preserve.
+            Some(rect) => Some(rect),
+        }
+    }
+
+    fn applied_rects(
+        &self,
+        kind: UpdateKind,
+        partial_requires_full_frame: bool,
+    ) -> Vec<PartialRect> {
         if kind != UpdateKind::Partial {
             return Vec::new();
         }
         if let Some(rects) = &self.requested_rects {
             return rects.clone();
         }
-        self.partial_rect.into_iter().collect()
+        self.effective_partial_rect(partial_requires_full_frame)
+            .into_iter()
+            .collect()
     }
 
     fn pack_for_kind(
         &self,
         kind: UpdateKind,
         baseline: Option<&IndexedFrame>,
+        partial_requires_full_frame: bool,
     ) -> Result<Vec<u8>, UpdateError> {
         if kind != UpdateKind::Partial {
             if self.before.is_some() {
@@ -357,12 +384,12 @@ impl PreparedSource {
             }
             return self.after.pack_full();
         }
-        let Some(rect) = self.partial_rect else {
+        let Some(rect) = self.effective_partial_rect(partial_requires_full_frame) else {
             return if self.is_unchanged {
                 Ok(Vec::new())
             } else {
                 Err(UpdateError::InvalidRect(
-                    "partial update requires Diff, Region, or Regions".into(),
+                    "partial update requires non-zero panel dimensions".into(),
                 ))
             };
         };
@@ -1025,6 +1052,8 @@ where
             .partial_state(self.device_id)
             .ok_or_else(|| UpdateError::Unsupported("unknown device".into()))?;
         let supports_fast_refresh = self.coordinator.supports_fast_refresh(self.device_id);
+        let partial_requires_full_frame =
+            self.coordinator.partial_requires_full_frame(self.device_id);
         let max_payload = self
             .coordinator
             .selected_route_payload(self.device_id)
@@ -1043,14 +1072,23 @@ where
             });
 
         if source.is_unchanged && kind == UpdateKind::Partial {
-            let probe_rect = source.partial_rect.or_else(|| {
+            let probe_rect = if partial_requires_full_frame {
                 (source.width >= 8 && source.height >= 1).then_some(PartialRect {
                     x: 0,
                     y: 0,
-                    w: 8,
-                    h: 1,
+                    w: source.width,
+                    h: source.height,
                 })
-            });
+            } else {
+                source.partial_rect.or_else(|| {
+                    (source.width >= 8 && source.height >= 1).then_some(PartialRect {
+                        x: 0,
+                        y: 0,
+                        w: 8,
+                        h: 1,
+                    })
+                })
+            };
             let policy_req = UploadPolicyRequest {
                 kind,
                 width: source.width,
@@ -1059,6 +1097,7 @@ where
                 baseline,
                 need_committed_etag: true,
                 supports_fast_refresh,
+                partial_requires_full_frame,
                 compression: options.compression,
                 max_payload,
                 security: options.security,
@@ -1088,22 +1127,32 @@ where
         let run_id = UpdateRunId(self.next_run);
         self.next_run += 1;
 
+        let effective_partial_rect = if kind == UpdateKind::Partial {
+            source.effective_partial_rect(partial_requires_full_frame)
+        } else {
+            source.partial_rect
+        };
         let policy_req = UploadPolicyRequest {
             kind,
             width: source.width,
             height: source.height,
-            partial_rect: source.partial_rect,
+            partial_rect: effective_partial_rect,
             baseline,
             need_committed_etag: options.establish_baseline || kind == UpdateKind::Partial,
             supports_fast_refresh,
+            partial_requires_full_frame,
             compression: options.compression,
             max_payload,
             security: options.security,
             require_auth: options.require_auth,
         };
         let plan = plan_upload(&caps, &policy_req).map_err(map_policy_error)?;
-        let frame_bytes = source.pack_for_kind(kind, self.baseline_frame.as_ref())?;
-        let applied_rects = source.applied_rects(kind);
+        let frame_bytes = source.pack_for_kind(
+            kind,
+            self.baseline_frame.as_ref(),
+            partial_requires_full_frame,
+        )?;
+        let applied_rects = source.applied_rects(kind, partial_requires_full_frame);
 
         let new_etag = if plan.can_commit_etag
             && (kind == UpdateKind::Partial || options.establish_baseline)

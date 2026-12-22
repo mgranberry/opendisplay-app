@@ -19,7 +19,7 @@ use super::types::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteKind {
     Control,
-    PipeTx(od_proto::pipe_sender::TxId),
+    UploadTx(od_proto::image_upload::UploadWriteToken),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -621,6 +621,12 @@ impl DeviceState {
                 |dc| dc.supports_mode(od_proto::drive_modes::DriveModeKind::FastMono),
             )
         })
+    }
+
+    pub(crate) fn partial_requires_full_frame_effective(&self) -> bool {
+        self.drive_caps
+            .as_ref()
+            .is_some_and(DriveModeCapabilities::partial_requires_full_frame)
     }
 
     pub(crate) fn is_route_staged(&self, route_id: RouteId) -> bool {

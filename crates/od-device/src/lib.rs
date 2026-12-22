@@ -154,8 +154,10 @@ impl DisplayProfile {
             width: disp.pixel_width(),
             height: disp.pixel_height(),
             color_scheme: disp.color_scheme(),
-            supports_partial: disp.partial_update_support()
-                == od_proto::generated::wire_constants::PartialUpdateSupport::Supported as u8,
+            supports_partial: matches!(
+                wire::PartialUpdateSupport::from_wire(u32::from(disp.partial_update_support())),
+                Some(wire::PartialUpdateSupport::Supported | wire::PartialUpdateSupport::FullFrame)
+            ),
         };
         display.frame_len()?;
         Some(Self {

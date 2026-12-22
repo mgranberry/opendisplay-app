@@ -1332,6 +1332,21 @@ fn derive_primary_display_capabilities_handles_valid_missing_and_duplicate() {
             is_1bpp: true,
         }
     );
+    assert!(!caps.drive_caps.partial_requires_full_frame());
+
+    // PartialUpdateSupport::FullFrame (2) keeps supports_partial = true with partial_requires_full_frame = true.
+    let mut ff_buf = [0u8; 128];
+    let mut ffb = FlexBuilder::new(&mut ff_buf).unwrap();
+    let mut ff_d = d;
+    ff_d.set_partial_update_support(wire::PartialUpdateSupport::FullFrame as u8);
+    ffb.push(&ff_d).unwrap();
+    let ff_bytes = ffb.finish().unwrap();
+    let ff_env = FlexEnvelope::parse(ff_bytes).unwrap();
+    let ff_caps = derive_primary_display_capabilities(&ff_env)
+        .unwrap()
+        .unwrap();
+    assert!(ff_caps.transfer_caps.supports_partial);
+    assert!(ff_caps.drive_caps.partial_requires_full_frame());
 
     let mut empty_buf = [0u8; 32];
     let empty_bytes = FlexBuilder::new(&mut empty_buf).unwrap().finish().unwrap();

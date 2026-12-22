@@ -40,19 +40,14 @@ pub mod types;
 use std::collections::BTreeMap;
 
 use self::types::DriveModeSummary;
-use od_proto::direct::TransferCapabilities;
-use od_proto::drive_modes::InvalidationReason;
-use od_proto::upload_policy::{
-    plan_upload, CompressionPolicy, UpdateKind, UploadBaseline, UploadPath, UploadPolicyError,
-    UploadPolicyRequest,
-};
-
 use cache::{CacheLookup, ProgressBroker, ResultCache};
 use driver::{
-    ConfigReadDriver, ConfigWriteDriver, DirectUploadDriver, DriverDeadlineKind, DriverProgress,
-    DriverStep, PipeUploadDriver, ReadIdentDriver,
+    ConfigReadDriver, ConfigWriteDriver, DriverDeadlineKind, DriverProgress, DriverStep,
+    ImageUploadDriver, ReadIdentDriver,
 };
 use identity::IdentityRegistry;
+use od_proto::direct::TransferCapabilities;
+use od_proto::drive_modes::InvalidationReason;
 use ports::{AuthOutcome, Authenticator, RecoveryObligation, RecoveryRecord, Storage};
 use routing::{route_permitted, select_eligible_route, validate_admission, AdmissionRequirements};
 use state::{
@@ -69,7 +64,7 @@ use types::{
     DeviceSnapshot, DrainToken, FailureReason, JobId, JobProgress, JobResult, JobSpec,
     ProgressUnits, RejectReason, ResultLookup, ResumeStepError, RouteId, RouteKind, RouteSelection,
     RouteSnapshot, SnapshotRevision, StepResult, SubscribeError, SubscriptionId, TerminalOutcome,
-    UploadRefreshMode, WriteId, DEFAULT_ROUTE_MAX_PAYLOAD,
+    WriteId, DEFAULT_ROUTE_MAX_PAYLOAD,
 };
 pub use types::{CoordinatorEffect, CoordinatorEvent};
 
@@ -286,6 +281,12 @@ impl<S: Storage> Coordinator<S> {
         self.devices
             .get(&device_id)
             .is_some_and(DeviceState::supports_fast_refresh_effective)
+    }
+
+    pub fn partial_requires_full_frame(&self, device_id: DeviceId) -> bool {
+        self.devices
+            .get(&device_id)
+            .is_some_and(DeviceState::partial_requires_full_frame_effective)
     }
 
     pub fn transfer_capabilities(&self, device_id: DeviceId) -> Option<TransferCapabilities> {
@@ -1585,6 +1586,7 @@ impl<S: Storage> Coordinator<S> {
                 break 'step Action::NotConnected;
             };
             let supports_fast_refresh = dev.supports_fast_refresh_effective();
+            let partial_requires_full_frame = dev.partial_requires_full_frame_effective();
             let Some(active) = dev.active.as_mut() else {
                 break 'step Action::NotConnected;
             };
@@ -1675,82 +1677,28 @@ impl<S: Storage> Coordinator<S> {
                     }
                 }
                 CompoundStep::UploadImage(spec) => {
-                    let kind = if spec.want_partial {
-                        UpdateKind::Partial
-                    } else {
-                        match spec.refresh_mode {
-                            UploadRefreshMode::Full => UpdateKind::Full,
-                            UploadRefreshMode::Fast => UpdateKind::Fast,
-                            UploadRefreshMode::Partial => UpdateKind::Partial,
-                        }
-                    };
-                    let baseline = partial_state
-                        .displayed_etag()
-                        .map_or(UploadBaseline::None, |etag| UploadBaseline::Verified {
-                            etag,
-                        });
-                    let policy_req = UploadPolicyRequest {
-                        kind,
-                        width: spec.width,
-                        height: spec.height,
-                        partial_rect: spec.partial_rect,
-                        baseline,
-                        need_committed_etag: spec.new_etag.is_some() || spec.want_partial,
-                        supports_fast_refresh,
-                        compression: if spec.prefer_compression {
-                            CompressionPolicy::Auto
-                        } else {
-                            CompressionPolicy::ForceUncompressed
-                        },
+                    let max_pipe_writes = u8::try_from(self.config.max_concurrent_pipe_writes)
+                        .unwrap_or(u8::MAX)
+                        .max(1);
+                    let drv_res = ImageUploadDriver::start(
+                        now_ms,
+                        self.config.upload_inactivity_timeout_ms,
+                        self.config.refresh_timeout_ms,
+                        self.config.pipe_ack_retry_timeout_ms,
+                        self.config.pipe_tail_flush_timeout_ms,
+                        self.config.max_pending_early_notifications,
+                        self.config.pipe_req_window,
+                        self.config.pipe_req_ack_every,
+                        max_pipe_writes,
                         max_payload,
-                        security: spec.security,
-                        require_auth: spec.require_auth,
-                    };
-                    let drv_res = match plan_upload(&transfer_caps, &policy_req) {
-                        Err(UploadPolicyError::MissingBaseline) => Err(FailureReason::StaleEtag),
-                        Err(e) => Err(FailureReason::Protocol(format!(
-                            "upload policy rejected request: {e:?}"
-                        ))),
-                        Ok(plan) => {
-                            spec.prefer_compression = plan.encoding
-                                == od_proto::upload_policy::UploadEncoding::Compressed;
-                            let path = step_plan::select_upload_path(
-                                spec.drive_mode.is_some(),
-                                spec.want_partial,
-                                transfer_caps.supports_pipe,
-                                drive_pipe_unsupported,
-                                plan.path,
-                            );
-                            match path {
-                                UploadPath::Pipe => PipeUploadDriver::start(
-                                    now_ms,
-                                    self.config.upload_inactivity_timeout_ms,
-                                    self.config.refresh_timeout_ms,
-                                    self.config.pipe_ack_retry_timeout_ms,
-                                    self.config.pipe_tail_flush_timeout_ms,
-                                    self.config.max_pending_early_notifications,
-                                    self.config.pipe_req_window,
-                                    self.config.pipe_req_ack_every,
-                                    max_payload,
-                                    transfer_caps,
-                                    &partial_state,
-                                    spec,
-                                )
-                                .map(|d| DriverStep::PipeUpload(Box::new(d))),
-                                UploadPath::Direct => DirectUploadDriver::start(
-                                    now_ms,
-                                    self.config.upload_inactivity_timeout_ms,
-                                    self.config.refresh_timeout_ms,
-                                    self.config.max_pending_early_notifications,
-                                    max_payload,
-                                    transfer_caps,
-                                    &partial_state,
-                                    spec,
-                                )
-                                .map(|d| DriverStep::DirectUpload(Box::new(d))),
-                            }
-                        }
-                    };
+                        transfer_caps,
+                        supports_fast_refresh,
+                        partial_requires_full_frame,
+                        drive_pipe_unsupported,
+                        &partial_state,
+                        spec,
+                    )
+                    .map(|d| DriverStep::ImageUpload(Box::new(d)));
                     match drv_res {
                         Ok(drv) => {
                             active.phase =
@@ -2015,6 +1963,8 @@ impl<S: Storage> Coordinator<S> {
                     dev.drive_pipe_unsupported = true;
                     let transfer_caps = dev.transfer_caps;
                     let partial_state = dev.partial_state;
+                    let supports_fast_refresh = dev.supports_fast_refresh_effective();
+                    let partial_requires_full_frame = dev.partial_requires_full_frame_effective();
                     let active = dev.active.as_mut().ok_or_else(|| {
                         FailureReason::Protocol("missing active job for direct fallback".into())
                     })?;
@@ -2030,13 +1980,24 @@ impl<S: Storage> Coordinator<S> {
                             ));
                         }
                     };
-                    let direct_drv = DirectUploadDriver::start(
+                    let max_pipe_writes = u8::try_from(self.config.max_concurrent_pipe_writes)
+                        .unwrap_or(u8::MAX)
+                        .max(1);
+                    let direct_drv = ImageUploadDriver::start(
                         now_ms,
                         self.config.upload_inactivity_timeout_ms,
                         self.config.refresh_timeout_ms,
+                        self.config.pipe_ack_retry_timeout_ms,
+                        self.config.pipe_tail_flush_timeout_ms,
                         self.config.max_pending_early_notifications,
+                        self.config.pipe_req_window,
+                        self.config.pipe_req_ack_every,
+                        max_pipe_writes,
                         max_payload,
                         transfer_caps,
+                        supports_fast_refresh,
+                        partial_requires_full_frame,
+                        true,
                         &partial_state,
                         &mut spec,
                     )?;
@@ -2046,7 +2007,7 @@ impl<S: Storage> Coordinator<S> {
                     };
                     active.phase = ActivePhase::running_driver(
                         step_kind,
-                        DriverStep::DirectUpload(Box::new(direct_drv)),
+                        DriverStep::ImageUpload(Box::new(direct_drv)),
                     );
                     Ok(())
                 });

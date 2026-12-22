@@ -1,5 +1,5 @@
-//! Differential replay suite comparing `PipeUploadDriver` against `od_proto::pipe_sender::PipeSender`
-//! (`OD-113`), covering windows 1, 4, 16, and 32, Selective Repeat and Go-Back-N rewind,
+//! Differential replay suite comparing `ImageUploadDriver` against `od_proto::pipe_sender::PipeSender`
+//! (`OD-113`/`OD-115`), covering windows 1, 4, 16, and 32, Selective Repeat and Go-Back-N rewind,
 //! rollover past 256, reordered notifications, stalled writes, exhausted retry budgets,
 //! early notifications during control writes, and final refresh before local drain.
 
@@ -23,7 +23,7 @@ use od_proto::pipe_sender::{
 use od_proto::sack::SackError;
 
 use super::super::types::{FailureReason, StepResult, UploadImageSpec, UploadRefreshMode};
-use super::{compress_all, DriverDeadlineKind, DriverProgress, PipeUploadDriver, UploadDeadlines};
+use super::{compress_all, DriverDeadlineKind, DriverProgress, ImageUploadDriver, UploadDeadlines};
 
 const INACTIVITY_MS: u64 = 10_000;
 const REFRESH_MS: u64 = 15_000;
@@ -330,7 +330,7 @@ fn od113_differential_windows_1_4_16_32_sr_and_gbn_loss_and_completion() {
             let _ = &mut spec_c_ref;
             let ps = PartialState::default();
 
-            let mut drv = PipeUploadDriver::start(
+            let mut drv = ImageUploadDriver::start(
                 0,
                 INACTIVITY_MS,
                 REFRESH_MS,
@@ -339,8 +339,12 @@ fn od113_differential_windows_1_4_16_32_sr_and_gbn_loss_and_completion() {
                 8,
                 window,
                 ack_every,
+                32,
                 24, // fits START (12B) and gives small payload_cap (21B) after negotiate(7B)
                 default_caps(),
+                true,
+                false,
+                false,
                 &ps,
                 &mut spec_c_drv,
             )
@@ -551,13 +555,14 @@ fn od113_differential_windows_1_4_16_32_sr_and_gbn_loss_and_completion() {
 fn od113_differential_uncompressed_auto_commit_refresh_before_local_drain_and_budget_exhaustion() {
     // 1. Uncompressed full-frame auto-commit where Complete arrives BEFORE final PipeData write drains!
     let raw = vec![0x42u8; 20];
-    let spec_ref = make_spec(raw.clone(), false, None);
+    let mut spec_ref = make_spec(raw.clone(), false, None);
+    spec_ref.refresh_mode = UploadRefreshMode::Full;
     let mut spec_drv = spec_ref.clone();
     let ps = PartialState::default();
     let mut no_comp_caps = default_caps();
     no_comp_caps.supports_compression = false;
 
-    let mut drv = PipeUploadDriver::start(
+    let mut drv = ImageUploadDriver::start(
         0,
         INACTIVITY_MS,
         REFRESH_MS,
@@ -566,8 +571,12 @@ fn od113_differential_uncompressed_auto_commit_refresh_before_local_drain_and_bu
         8,
         4,
         2,
+        32,
         24,
         no_comp_caps,
+        true,
+        false,
+        false,
         &ps,
         &mut spec_drv,
     )
@@ -624,7 +633,7 @@ fn od113_differential_uncompressed_auto_commit_refresh_before_local_drain_and_bu
     // 2. Retry budget exhaustion parity.
     let spec_b_ref = make_spec(vec![0x99u8; 10], true, None);
     let mut spec_b_drv = spec_b_ref.clone();
-    let mut drv_b = PipeUploadDriver::start(
+    let mut drv_b = ImageUploadDriver::start(
         0,
         500_000,
         REFRESH_MS,
@@ -633,8 +642,12 @@ fn od113_differential_uncompressed_auto_commit_refresh_before_local_drain_and_bu
         8,
         4,
         4,
+        32,
         24,
         default_caps(),
+        true,
+        false,
+        false,
         &ps,
         &mut spec_b_drv,
     )
@@ -697,7 +710,7 @@ fn od113_intentional_short_tail_sack_arms_250ms_tail_probe_instead_of_1500ms_pto
     let mut spec = make_spec(varied, true, Some(0x99));
     let ps = PartialState::default();
 
-    let mut drv = PipeUploadDriver::start(
+    let mut drv = ImageUploadDriver::start(
         0,
         INACTIVITY_MS,
         REFRESH_MS,
@@ -706,8 +719,12 @@ fn od113_intentional_short_tail_sack_arms_250ms_tail_probe_instead_of_1500ms_pto
         8,
         8,
         4,
+        32,
         24,
         default_caps(),
+        true,
+        false,
+        false,
         &ps,
         &mut spec,
     )
@@ -716,7 +733,7 @@ fn od113_intentional_short_tail_sack_arms_250ms_tail_probe_instead_of_1500ms_pto
     let p0 = drv.poll(0, 8);
     drv.on_write_completed(1, p0.transmits[0].kind);
     // Negotiate window=8, ack_every=4, max_frame=13 (payload_cap=10 -> 5 packets for ~48B zlib).
-    let total_comp = drv.compressed.len();
+    let total_comp = drv.compressed_len();
     // Pick max_frame so total_comp splits into exactly 5 frames (4 full + 1 tail).
     let cap_for_5 = total_comp.div_ceil(5);
     let max_frame = (3 + cap_for_5) as u16;

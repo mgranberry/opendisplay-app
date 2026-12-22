@@ -10035,7 +10035,7 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 d2,
                 RouteSelection::Automatic,
                 JobSpec::UploadImage(UploadImageSpec {
-                    frame_bytes: vec![0x44; 8],
+                    frame_bytes: vec![0x44; 16],
                     width: 296,
                     height: 128,
                     want_partial: true,

@@ -14,6 +14,7 @@ fn base_req(kind: UpdateKind) -> UploadPolicyRequest {
         baseline: UploadBaseline::None,
         need_committed_etag: false,
         supports_fast_refresh: true,
+        partial_requires_full_frame: false,
         compression: CompressionPolicy::Auto,
         max_payload: 244,
         security: DirectSecurity::Plaintext,
@@ -207,4 +208,35 @@ fn upload_policy_decision_table() {
         plan_upload(&all_caps, &zero_dim),
         Err(UploadPolicyError::InvalidDimensions)
     );
+
+    // 9. FullFrame-only partial panels accept full-frame (0, 0, w, h) partial and reject sub-rects.
+    let mut full_only_req = base_req(UpdateKind::Partial);
+    full_only_req.baseline = UploadBaseline::Verified { etag: 42 };
+    full_only_req.partial_requires_full_frame = true;
+    full_only_req.partial_rect = Some(PartialRect {
+        x: 8,
+        y: 0,
+        w: 8,
+        h: 8,
+    });
+    assert_eq!(
+        plan_upload(&all_caps, &full_only_req),
+        Err(UploadPolicyError::InvalidPartialRect)
+    );
+    let full_rect = PartialRect {
+        x: 0,
+        y: 0,
+        w: 32,
+        h: 16,
+    };
+    full_only_req.partial_rect = Some(full_rect);
+    let full_pipe = plan_upload(&all_caps, &full_only_req).unwrap();
+    assert_eq!(full_pipe.path, UploadPath::Pipe);
+    assert_eq!(full_pipe.refresh_mode, UpdateKind::Partial);
+    assert_eq!(full_pipe.partial_rect, Some(full_rect));
+    assert_eq!(full_pipe.old_etag, Some(42));
+    let full_direct = plan_upload(&direct_comp_caps, &full_only_req).unwrap();
+    assert_eq!(full_direct.path, UploadPath::Direct);
+    assert_eq!(full_direct.refresh_mode, UpdateKind::Partial);
+    assert_eq!(full_direct.partial_rect, Some(full_rect));
 }

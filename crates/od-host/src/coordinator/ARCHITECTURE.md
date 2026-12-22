@@ -28,7 +28,7 @@ The multiplexer is split into two layers:
 | `routing.rs` | `validate_admission`, `route_permitted`, and `select_eligible_route` (`Automatic` ranking: verified LAN > verified BLE > unverified LAN > unverified BLE). |
 | `state.rs` | Per-device `DeviceState`, `ActiveJob`, `ActivePhase`, `LinkState`, `AuthSlot`, `InFlightWrite` (`WriteKind`), and `IdentityConflict`. |
 | `retirement.rs` | Single legality table and retirement owner (`RetirementPermit`, `decide_exit_cleanup`, `decide_cleanup_completion`, `decide_disconnect`, `Coordinator::begin_job_retirement`) shared by `cancel_job`, `retire_link_and_finish`, `poll_timers_internal`, `complete_link_cleanup`, and `on_disconnected` (`OD-167`). |
-| `step_plan.rs` | Pure `select_upload_path` and `classify_completed_step_result` helpers extracted from `start_current_step` and `complete_driver_step`. |
+| `step_plan.rs` | Pure `classify_completed_step_result` helper extracted from `complete_driver_step`. |
 | `turn.rs` | Single deterministic turn API (`Coordinator::step_turn`, `Coordinator::wake_plan`), non-`Clone` `#[must_use]` `EffectBatch`, exhaustive `WakePlan` (`Ready` / `WaitUntil` / `Parked`), and pure `classify_wake_plan` / `min_live_deadline` / `resolve_deadline_tie` helpers (`OD-166`). Used by all 5 production loops (`od-bridge` BLE/LAN probes, `od` CLI info/config, `DisplayDriver`) and `AdapterCore`. |
 | `events.rs` | Transport & auth event handlers (`on_connected`, `on_connect_failed`, `on_write_completed`, `on_notification`, `on_disconnected`, `on_ordered_drain_completed`, `on_receive_path_retired`, `on_auth_completed`). |
 | `cache.rs` | Bounded FIFO `ResultCache` (count + TTL eviction, caller ownership) and `ProgressBroker` (coalescing latest-value subscriptions, `max_progress_subscriptions`). |
@@ -36,8 +36,7 @@ The multiplexer is split into two layers:
 | `async_adapter.rs` | `AdapterCore`, `LocalCoordinatorDriver` / `LocalJobHandle` / `LocalProgressStream`, `NativeCoordinatorDriver` / `NativeJobHandle` / `NativeProgressStream`. |
 | `driver/mod.rs` | `DriverStep`, `SessionBuffers` (`control_epoch` + bounded early-frame queue), `UploadDeadlines`, and shared wire helpers. |
 | `driver/read.rs` | `ConfigReadDriver` (FlexTLV envelope parsing & `panel`/`drive_caps`/`transfer_caps` derivation) and `ReadIdentDriver`. |
-| `driver/pipe.rs` | `PipeUploadDriver` (thin host clock / early-notification / progress adapter over `od_proto::pipe_sender::PipeSender`, tagging every transmit with a unique `WriteKind::PipeTx(TxId)`). |
-| `driver/direct.rs` | `DirectUploadDriver` (strict ACK-gated Direct/Partial1bpp upload, `CompressionRefused` epoch reset & uncompressed replay). |
+| `driver/upload.rs` | `ImageUploadDriver` (unified host clock / early-notification / progress adapter over `od_proto::image_upload::ImageUpload` for Pipe, Direct, Partial1bpp, and FW 3.x `drive_mode`, tagging every transmit with a unique `WriteKind::UploadTx(UploadWriteToken)`). |
 
 ## Architectural Diagrams
 
@@ -70,9 +69,9 @@ flowchart TD
         end
     end
 
-    subgraph Drivers["Protocol Step Drivers (driver/mod, read, pipe, direct)"]
+    subgraph Drivers["Protocol Step Drivers (driver/mod, read, write, upload)"]
         SBuf["SessionBuffers (control_epoch + Early-Frame Queue) + UploadDeadlines"]
-        Proto["od-proto (no_std: Session, ConfigReader, PipeSender, DirectSession)"]
+        Proto["od-proto (no_std: Session, ConfigReader, ImageUpload)"]
     end
 
     subgraph Transports["Platform Transport Adapters (Events In / Effects Out)"]
@@ -103,7 +102,7 @@ stateDiagram-v2
     state "Connecting (Generation G)" as Connecting
     state "Connected - Ready at Step Boundary" as Ready
     state "Connected - Authenticating (AuthRequestId)" as Authenticating
-    state "Connected - RunningDriver (Read, Pipe, Direct)" as RunningDriver
+    state "Connected - RunningDriver (Read, Write, ImageUpload)" as RunningDriver
     state "Connected - AwaitingNextStep (Idle Deadline)" as AwaitingStep
     state "CleaningUp - Ordered Drain (Same Handle, Gen G, DrainToken)" as DrainingLive
     state "CleaningUp - Disconnecting Link (RetireReceivePath + Disconnect)" as Disconnecting

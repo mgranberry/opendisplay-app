@@ -16,12 +16,15 @@ pub use source::{
     SliceUploadSource, UploadSource,
 };
 
-use crate::direct::{DirectError, DirectSecurity, TransferCapabilities};
+use crate::direct::{
+    DirectError, DirectRefreshMode, DirectSecurity, DriveStartConfig, TransferCapabilities,
+    TransferRoute,
+};
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
 use crate::pipe::{
-    PipeError, PipeEvent, PipePartial, PipeRefreshMode, PipeStartConfig,
-    PIPE_PARTIAL_EXTENSION_LEN, PIPE_START_FRAME_LEN,
+    PipeDisposition, PipeError, PipeEvent, PipePartial, PipeRefreshMode, PipeStartConfig,
+    PipeStartNack, PIPE_PARTIAL_EXTENSION_LEN, PIPE_START_FRAME_LEN,
 };
 use crate::pipe_sender::{
     AckTimerEffect, PipeSendStep, PipeSender, PipeSenderError, PipeWaitReason, TxId,
@@ -190,6 +193,9 @@ pub enum ImageUploadError<E> {
     Source(UploadSourceError<E>),
     /// Device refused compressed START and the source lacks a raw uncompressed fallback.
     CompressionRefusedNoRawFallback,
+    /// Pipelined FW 3.x drive-mode START (`0x0085` + `DRIVE_WRITE_FLAG_PIPELINED`) was refused
+    /// with `Replan`; caller may retry once with `drive_pipe_unsupported = true`.
+    DrivePipeUnsupported,
     /// Raw stream ended early or produced more bytes than `uncompressed_size`.
     RawSizeMismatch {
         expected: u32,
@@ -381,6 +387,7 @@ pub struct ImageUploadRequest {
 pub struct ImageUploadContext {
     pub capabilities: TransferCapabilities,
     pub supports_fast_refresh: bool,
+    pub partial_requires_full_frame: bool,
     pub max_payload: usize,
     pub security: DirectSecurity,
     pub require_auth: bool,
@@ -400,6 +407,7 @@ impl ImageUploadContext {
         Self {
             capabilities,
             supports_fast_refresh,
+            partial_requires_full_frame: false,
             max_payload,
             security,
             require_auth: false,
@@ -415,6 +423,7 @@ pub(super) struct PlannedOperation {
     pub(super) plan: UploadPlan,
     pub(super) uncompressed_size: u32,
     pub(super) proposed_etag: Option<u32>,
+    pub(super) drive_mode: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -509,6 +518,7 @@ impl ImageUpload {
             baseline: request.baseline,
             need_committed_etag,
             supports_fast_refresh: context.supports_fast_refresh,
+            partial_requires_full_frame: context.partial_requires_full_frame,
             compression: request.compression,
             max_payload: context.max_payload,
             security: context.security,
@@ -532,6 +542,7 @@ impl ImageUpload {
             plan,
             uncompressed_size: request.uncompressed_size,
             proposed_etag: request.proposed_etag,
+            drive_mode: None,
         };
         let engine = Self::build_engine(op, &context);
         Ok(Self {
@@ -547,9 +558,84 @@ impl ImageUpload {
         })
     }
 
+    /// Capability-gated FW 3.x configured-drive extension (`OD-118`): runs `CMD_DRIVE_WRITE_START`
+    /// (`0x0085`) over pipelined Pipe when `supports_pipe && kind != Partial && !drive_pipe_unsupported`,
+    /// otherwise stop-and-wait Direct `0x0085`.
+    pub fn new_with_drive_mode(
+        request: ImageUploadRequest,
+        drive_mode: u8,
+        drive_pipe_unsupported: bool,
+        context: ImageUploadContext,
+    ) -> Result<Self, ImageUploadInitError> {
+        let mut upload = Self::new(request, context)?;
+        let Some(mut op) = upload.plan_seq.current() else {
+            return Err(ImageUploadInitError::EmptyOperationSequence);
+        };
+        op.drive_mode = Some(drive_mode);
+        op.plan.path = if context.capabilities.supports_pipe
+            && request.kind != UpdateKind::Partial
+            && !drive_pipe_unsupported
+        {
+            UploadPath::Pipe
+        } else {
+            UploadPath::Direct
+        };
+        upload.plan_seq = OperationSequence::single(op);
+        upload.engine = Self::build_engine(op, &context);
+        upload.active_encoding = op.plan.encoding;
+        Ok(upload)
+    }
+
     fn build_engine(op: PlannedOperation, ctx: &ImageUploadContext) -> Engine {
         match op.plan.path {
             UploadPath::Pipe => {
+                let pipe_refresh = match op.plan.refresh_mode {
+                    UpdateKind::Full => PipeRefreshMode::Full,
+                    UpdateKind::Fast => PipeRefreshMode::Fast,
+                    UpdateKind::Partial => PipeRefreshMode::Partial,
+                };
+                let new_etag = if op.plan.can_commit_etag {
+                    op.proposed_etag
+                } else {
+                    None
+                };
+                let client_max_frame =
+                    u16::try_from(ctx.max_payload.min(wire::PIPE_MAX_FRAME as usize))
+                        .unwrap_or(wire::PIPE_MAX_FRAME as u16);
+                if let Some(mode) = op.drive_mode {
+                    let direct_refresh = match op.plan.refresh_mode {
+                        UpdateKind::Full => DirectRefreshMode::Full,
+                        UpdateKind::Fast => DirectRefreshMode::Fast,
+                        UpdateKind::Partial => DirectRefreshMode::Partial,
+                    };
+                    let mut flags = wire::DRIVE_WRITE_FLAG_PIPELINED as u8;
+                    let uncompressed_size = if op.plan.encoding == UploadEncoding::Compressed {
+                        flags |= wire::DRIVE_WRITE_FLAG_COMPRESSED as u8;
+                        Some(op.uncompressed_size)
+                    } else {
+                        None
+                    };
+                    if op.plan.partial_rect.is_some() {
+                        flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
+                    }
+                    let cfg = DriveStartConfig {
+                        mode,
+                        refresh: direct_refresh,
+                        flags,
+                        reserved: 0,
+                        old_etag: None,
+                        rect: op.plan.partial_rect,
+                        uncompressed_size,
+                    };
+                    return Engine::Pipe(PipeSender::new_drive_pipelined(
+                        cfg,
+                        op.uncompressed_size,
+                        client_max_frame,
+                        pipe_refresh,
+                        new_etag,
+                        ctx.max_in_flight_writes.max(1),
+                    ));
+                }
                 let mut flags = if op.plan.encoding == UploadEncoding::Compressed {
                     wire::PIPE_FLAG_COMPRESSED as u8
                 } else {
@@ -567,7 +653,6 @@ impl ImageUpload {
                 } else {
                     None
                 };
-                let client_max_frame = u16::try_from(ctx.max_payload).unwrap_or(u16::MAX);
                 let start_cfg = PipeStartConfig {
                     flags,
                     req_window: ctx.pipe_req_window.max(1),
@@ -575,16 +660,6 @@ impl ImageUpload {
                     client_max_frame,
                     total_size: op.uncompressed_size,
                     partial,
-                };
-                let pipe_refresh = match op.plan.refresh_mode {
-                    UpdateKind::Full => PipeRefreshMode::Full,
-                    UpdateKind::Fast => PipeRefreshMode::Fast,
-                    UpdateKind::Partial => PipeRefreshMode::Partial,
-                };
-                let new_etag = if op.plan.can_commit_etag {
-                    op.proposed_etag
-                } else {
-                    None
                 };
                 Engine::Pipe(PipeSender::new_pipe(
                     start_cfg,
@@ -594,6 +669,43 @@ impl ImageUpload {
                 ))
             }
             UploadPath::Direct => Engine::Direct(DirectSender::new(op, ctx)),
+        }
+    }
+
+    /// Read-only diagnostic route classification for telemetry/results (never required by callers).
+    pub const fn diagnostic_route(&self) -> TransferRoute {
+        match &self.engine {
+            Engine::Pipe(_) => TransferRoute::Pipe,
+            Engine::Direct(d) => {
+                if d.is_partial() {
+                    TransferRoute::Partial1bpp
+                } else if matches!(d.encoding(), UploadEncoding::Compressed) {
+                    TransferRoute::DirectCompressed
+                } else {
+                    TransferRoute::DirectUncompressed
+                }
+            }
+        }
+    }
+
+    /// Active payload encoding (`Compressed` or `Uncompressed`, reflecting any Direct downgrade).
+    pub const fn active_encoding(&self) -> UploadEncoding {
+        match &self.engine {
+            Engine::Pipe(_) => self.active_encoding,
+            Engine::Direct(d) => d.encoding(),
+        }
+    }
+
+    /// `true` when this upload may need raw uncompressed fallback bytes on Direct compression refusal.
+    pub const fn needs_raw_fallback(&self) -> bool {
+        matches!(&self.engine, Engine::Direct(d) if matches!(d.encoding(), UploadEncoding::Compressed))
+    }
+
+    /// `true` when this upload is a 1-bpp partial-region update.
+    pub const fn is_partial(&self) -> bool {
+        match self.plan_seq.current() {
+            Some(op) => op.plan.partial_rect.is_some() && op.drive_mode.is_none(),
+            None => false,
         }
     }
 
@@ -758,6 +870,7 @@ impl ImageUpload {
                 }),
                 need_committed_etag,
                 supports_fast_refresh: self.context.supports_fast_refresh,
+                partial_requires_full_frame: self.context.partial_requires_full_frame,
                 compression: CompressionPolicy::ForceUncompressed,
                 max_payload: self.context.max_payload,
                 security: self.context.security,
@@ -1197,12 +1310,23 @@ impl ImageUpload {
                 Err(err) => Err(self.fail_now(err)),
             },
             Engine::Pipe(p) => {
+                let was_negotiating = p.negotiated().is_none();
+                let is_drive = self
+                    .plan_seq
+                    .current()
+                    .is_some_and(|op| op.drive_mode.is_some());
                 let res = {
                     let mut pipe_src = SourceAsPipe(source);
                     p.on_frame(frame, &mut pipe_src)
                 };
                 let (ev, ack_timer) = match res {
                     Ok(pair) => pair,
+                    Err(PipeSenderError::Pipe(PipeError::StartRejected(
+                        PipeStartNack::Other(_),
+                        PipeDisposition::Replan,
+                    ))) if was_negotiating && is_drive => {
+                        return Err(self.fail_now(ImageUploadError::DrivePipeUnsupported));
+                    }
                     Err(err) => return Err(self.fail_now(Self::map_pipe_error(err))),
                 };
                 match ev {
@@ -1947,6 +2071,7 @@ mod kani_proofs {
             },
             uncompressed_size: 4,
             proposed_etag: Some(target_etag),
+            drive_mode: None,
         };
         let ctx = ImageUploadContext::new(
             TransferCapabilities {
@@ -1997,6 +2122,7 @@ mod kani_proofs {
             },
             uncompressed_size: 4,
             proposed_etag: Some(target_etag),
+            drive_mode: None,
         };
         let ctx = ImageUploadContext::new(
             TransferCapabilities {

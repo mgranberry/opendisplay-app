@@ -347,12 +347,6 @@ impl DirectTransfer {
         self.committed_etag
     }
 
-    pub(crate) fn awaiting_compressed_start_reply(&self) -> bool {
-        self.phase == Phase::WaitStart
-            && self.compressed_start
-            && self.start_kind == StartKind::Direct
-    }
-
     /// Encodes `CMD_DIRECT_WRITE_START` (`0x0070`).
     ///
     /// When `uncompressed_size` is `Some(size)`, encodes `[0x00][0x70][size:4 LE][initial_zlib...]`.
