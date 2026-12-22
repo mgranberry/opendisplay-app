@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod discovery_state;
 pub mod framing;
 pub mod mdns;
+mod sec2_layer;
 pub mod session;
 pub mod thread_config;
 pub mod wifi_config;

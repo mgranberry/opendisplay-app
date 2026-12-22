@@ -27,6 +27,7 @@ pub const DEFAULT_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
 
 use crate::cadence::RadioCadence;
 use crate::framing::{read_frame, write_frame, StreamFrameError};
+use crate::sec2_layer::{NetSec2Layer, Sec2Ingress, Sec2ReplyBuffer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerDecision {
@@ -654,8 +655,7 @@ where
     let mut ota_rx = OtaReceiver::default();
     let mut auth =
         DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()));
-    #[cfg(feature = "sec2-ecdh")]
-    let mut sec2 = od_device::security::LiveSec2Session::new_from_control(control, 98);
+    let mut sec2 = NetSec2Layer::new_from_control(control, 100);
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut pending_reboot = false;
 
@@ -669,74 +669,43 @@ where
             };
 
             let t_rx = now_ms();
-            #[cfg(feature = "sec2-ecdh")]
-            if od_device::security::is_sec2_frame(&rx_buf[..len]) {
-                let busy =
-                    device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
-                let sec2_out = od_device::security::dispatch_sec2_transport_frame(
-                    &mut sec2,
+            let busy = device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
+            let mut sec2_plain = [0u8; 256];
+            let (dispatch_slice, sec2_sealed_mode) = match sec2
+                .handle_ingress(
                     &rx_buf[..len],
-                    100,
+                    t_rx,
                     busy,
+                    &mut auth,
                     control,
                     config_scratch,
+                    &mut sec2_plain,
                     async |reply| write_frame(stream, reply).await,
                 )
                 .await
-                .map_err(TcpSessionError::Frame)?;
-                if matches!(
-                    sec2_out,
-                    od_device::security::LiveSec2Outcome::Claimed { .. }
-                        | od_device::security::LiveSec2Outcome::Authenticated { .. }
-                ) {
-                    auth.mark_sec2_authenticated(t_rx);
+                .map_err(TcpSessionError::Frame)?
+            {
+                Sec2Ingress::Consumed => {
+                    cadence.on_activity(t_rx, false);
+                    continue;
                 }
+                Sec2Ingress::Teardown => return Ok(()),
+                Sec2Ingress::Forward { slice, sealed } => (slice, sealed),
+            };
+
+            if sec2
+                .try_stream_config_read(sec2_sealed_mode, dispatch_slice, control, async |reply| {
+                    write_frame(stream, reply).await
+                })
+                .await
+                .map_err(TcpSessionError::Frame)?
+            {
                 cadence.on_activity(t_rx, false);
                 continue;
             }
-            #[cfg(feature = "sec2-ecdh")]
-            let mut sec2_plain = [0u8; 256];
-            #[cfg(feature = "sec2-ecdh")]
-            let (dispatch_slice, sec2_sealed_mode) = if sec2.is_active() {
-                match sec2.open_record(control.aes_engine(), &rx_buf[..len], &mut sec2_plain) {
-                    od_device::security::Sec2UnwrapOutcome::Plaintext => (&rx_buf[..len], false),
-                    od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len } => {
-                        (&sec2_plain[..plain_len], true)
-                    }
-                    od_device::security::Sec2UnwrapOutcome::Rejected { code, teardown } => {
-                        let nack = [
-                            wire::RESP_NACK as u8,
-                            rx_buf.get(1).copied().unwrap_or(0),
-                            code,
-                        ];
-                        let mut sealed_nack = [0u8; 32];
-                        if let Some(sn) =
-                            sec2.seal_reply(control.aes_engine(), &nack, &mut sealed_nack)
-                        {
-                            write_frame(stream, &sealed_nack[..sn])
-                                .await
-                                .map_err(TcpSessionError::Frame)?;
-                        }
-                        if teardown {
-                            return Ok(());
-                        }
-                        cadence.on_activity(t_rx, false);
-                        continue;
-                    }
-                }
-            } else {
-                (&rx_buf[..len], false)
-            };
-            #[cfg(not(feature = "sec2-ecdh"))]
-            let dispatch_slice = &rx_buf[..len];
 
             let step = {
-                #[cfg(feature = "sec2-ecdh")]
-                let mut sec2_replies = [[0u8; 256]; 2];
-                #[cfg(feature = "sec2-ecdh")]
-                let mut sec2_reply_lens = [0usize; 2];
-                #[cfg(feature = "sec2-ecdh")]
-                let mut sec2_reply_count = 0usize;
+                let mut sec2_replies = Sec2ReplyBuffer::new();
                 let step = dispatch_frame(
                     generation,
                     dispatch_slice,
@@ -754,41 +723,20 @@ where
                     config_scratch,
                     &mut now_ms,
                     async |reply| {
-                        #[cfg(feature = "sec2-ecdh")]
                         if sec2_sealed_mode {
-                            if sec2_reply_count >= sec2_replies.len()
-                                || reply.len() > sec2_replies[0].len()
-                            {
-                                return Err(StreamFrameError::Frame(
-                                    crate::framing::FrameError::FrameTooLarge {
-                                        declared: reply.len(),
-                                    },
-                                ));
-                            }
-                            sec2_replies[sec2_reply_count][..reply.len()].copy_from_slice(reply);
-                            sec2_reply_lens[sec2_reply_count] = reply.len();
-                            sec2_reply_count += 1;
-                            return Ok(());
+                            return sec2_replies.push(reply).map_err(StreamFrameError::Frame);
                         }
                         write_frame(stream, reply).await
                     },
                 )
                 .await?;
-                #[cfg(feature = "sec2-ecdh")]
                 if sec2_sealed_mode {
-                    let mut sec2_reply_buf = [0u8; 288];
-                    for i in 0..sec2_reply_count {
-                        let Some(sn) = sec2.seal_reply(
-                            control.aes_engine(),
-                            &sec2_replies[i][..sec2_reply_lens[i]],
-                            &mut sec2_reply_buf,
-                        ) else {
-                            return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
-                        };
-                        write_frame(stream, &sec2_reply_buf[..sn])
-                            .await
-                            .map_err(TcpSessionError::Frame)?;
-                    }
+                    sec2_replies
+                        .flush_sealed(&mut sec2, control.aes_engine(), async |reply| {
+                            write_frame(stream, reply).await
+                        })
+                        .await
+                        .map_err(TcpSessionError::Frame)?;
                 }
                 step
             };
@@ -806,7 +754,6 @@ where
     .await;
 
     ota_rx.abort_if_active(ota_sink).await;
-    #[cfg(feature = "sec2-ecdh")]
     sec2.on_disconnect();
     if device.disconnect(generation) {
         sink.abort().await;
@@ -843,8 +790,7 @@ pub struct UdpSession<P: Copy + Eq> {
     ota_rx: OtaReceiver,
     gen_id: Option<u32>,
     auth: Option<DeviceAuthSession>,
-    #[cfg(feature = "sec2-ecdh")]
-    sec2: Option<od_device::security::LiveSec2Session>,
+    sec2: Option<NetSec2Layer>,
     tracker: NetTransferTracker,
     pipe_limits: PipeLimits,
 }
@@ -856,7 +802,6 @@ impl<P: Copy + Eq> UdpSession<P> {
             ota_rx: OtaReceiver::default(),
             gen_id: None,
             auth: None,
-            #[cfg(feature = "sec2-ecdh")]
             sec2: None,
             tracker: NetTransferTracker::new(TransferTransport::Udp),
             pipe_limits,
@@ -879,7 +824,6 @@ impl<P: Copy + Eq> UdpSession<P> {
         self.ota_rx.abort_if_active(ota_sink).await;
         cfg_writer.reset();
         self.auth = None;
-        #[cfg(feature = "sec2-ecdh")]
         if let Some(mut s) = self.sec2.take() {
             s.on_disconnect();
         }
@@ -1004,82 +948,57 @@ impl<P: Copy + Eq> UdpSession<P> {
         let auth = self.auth.get_or_insert_with(|| {
             DeviceAuthSession::new(DeviceSecurityConfig::from_blob(control.current_config()))
         });
-        #[cfg(feature = "sec2-ecdh")]
-        if od_device::security::is_sec2_frame(frame) {
-            let sec2 = self.sec2.get_or_insert_with(|| {
-                od_device::security::LiveSec2Session::new_from_control(control, 100)
-            });
-            let busy =
-                device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
-            if let Ok(sec2_out) = od_device::security::dispatch_sec2_transport_frame(
-                sec2,
+        let sec2 = self
+            .sec2
+            .get_or_insert_with(|| NetSec2Layer::new_from_control(control, 100));
+        let busy = device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
+        let mut sec2_plain = [0u8; 256];
+        let (dispatch_slice, sec2_sealed_mode) = match sec2
+            .handle_ingress(
                 frame,
-                100,
+                t_rx,
                 busy,
+                auth,
                 control,
                 config_scratch,
-                send_reply,
+                &mut sec2_plain,
+                async |r| send_reply(r).await,
             )
             .await
-            {
-                if matches!(
-                    sec2_out,
-                    od_device::security::LiveSec2Outcome::Claimed { .. }
-                        | od_device::security::LiveSec2Outcome::Authenticated { .. }
-                ) {
-                    auth.mark_sec2_authenticated(t_rx);
-                }
+        {
+            Ok(Sec2Ingress::Consumed) => {
+                cadence.on_activity(t_rx, false);
+                return UdpStep::Active;
             }
-            cadence.on_activity(t_rx, false);
-            return UdpStep::Active;
-        }
-        #[cfg(feature = "sec2-ecdh")]
-        let mut sec2_plain = [0u8; 256];
-        #[cfg(feature = "sec2-ecdh")]
-        let (dispatch_slice, sec2_sealed_mode) = if let Some(sec2) = self.sec2.as_mut() {
-            if sec2.is_active() {
-                match sec2.open_record(control.aes_engine(), frame, &mut sec2_plain) {
-                    od_device::security::Sec2UnwrapOutcome::Plaintext => (frame, false),
-                    od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len } => {
-                        (&sec2_plain[..plain_len], true)
-                    }
-                    od_device::security::Sec2UnwrapOutcome::Rejected { code, teardown } => {
-                        let nack = [
-                            wire::RESP_NACK as u8,
-                            frame.get(1).copied().unwrap_or(0),
-                            code,
-                        ];
-                        let mut sealed_nack = [0u8; 32];
-                        if let Some(sn) =
-                            sec2.seal_reply(control.aes_engine(), &nack, &mut sealed_nack)
-                        {
-                            let _ = send_reply(&sealed_nack[..sn]).await;
-                        }
-                        if teardown {
-                            self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
-                                .await;
-                            self.owner.release(peer);
-                            return UdpStep::Idle;
-                        }
-                        cadence.on_activity(t_rx, false);
-                        return UdpStep::Active;
-                    }
-                }
-            } else {
-                (frame, false)
+            Ok(Sec2Ingress::Teardown) | Err(_) => {
+                self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
+                    .await;
+                self.owner.release(peer);
+                return UdpStep::Idle;
             }
-        } else {
-            (frame, false)
+            Ok(Sec2Ingress::Forward { slice, sealed }) => (slice, sealed),
         };
-        #[cfg(not(feature = "sec2-ecdh"))]
-        let dispatch_slice = frame;
 
-        #[cfg(feature = "sec2-ecdh")]
-        let mut udp_sec2_replies = [[0u8; 256]; 2];
-        #[cfg(feature = "sec2-ecdh")]
-        let mut udp_sec2_lens = [0usize; 2];
-        #[cfg(feature = "sec2-ecdh")]
-        let mut udp_sec2_count = 0usize;
+        match sec2
+            .try_stream_config_read(sec2_sealed_mode, dispatch_slice, control, async |r| {
+                send_reply(r).await
+            })
+            .await
+        {
+            Ok(true) => {
+                cadence.on_activity(t_rx, false);
+                return UdpStep::Active;
+            }
+            Ok(false) => {}
+            Err(_) => {
+                self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
+                    .await;
+                self.owner.release(peer);
+                return UdpStep::Idle;
+            }
+        }
+
+        let mut udp_sec2_replies = Sec2ReplyBuffer::new();
         let step = dispatch_frame(
             gen_id,
             dispatch_slice,
@@ -1097,52 +1016,31 @@ impl<P: Copy + Eq> UdpSession<P> {
             config_scratch,
             now_ms,
             async |reply| {
-                #[cfg(feature = "sec2-ecdh")]
                 if sec2_sealed_mode {
-                    if udp_sec2_count >= udp_sec2_replies.len()
-                        || reply.len() > udp_sec2_replies[0].len()
-                    {
-                        return Err(StreamFrameError::Frame(
-                            crate::framing::FrameError::FrameTooLarge {
-                                declared: reply.len(),
-                            },
-                        ));
-                    }
-                    udp_sec2_replies[udp_sec2_count][..reply.len()].copy_from_slice(reply);
-                    udp_sec2_lens[udp_sec2_count] = reply.len();
-                    udp_sec2_count += 1;
-                    return Ok(());
+                    return udp_sec2_replies
+                        .push(reply)
+                        .map_err(StreamFrameError::Frame);
                 }
                 send_reply(reply).await
             },
         )
         .await;
-        #[cfg(feature = "sec2-ecdh")]
-        if sec2_sealed_mode && step.is_ok() {
-            if let Some(sec2) = self.sec2.as_mut() {
-                let mut sec2_reply_buf = [0u8; 288];
-                for i in 0..udp_sec2_count {
-                    let Some(sn) = sec2.seal_reply(
-                        control.aes_engine(),
-                        &udp_sec2_replies[i][..udp_sec2_lens[i]],
-                        &mut sec2_reply_buf,
-                    ) else {
-                        self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
-                            .await;
-                        self.owner.release(peer);
-                        return UdpStep::Idle;
-                    };
-                    let _ = send_reply(&sec2_reply_buf[..sn]).await;
-                }
-            }
+        if sec2_sealed_mode
+            && step.is_ok()
+            && udp_sec2_replies
+                .flush_sealed(sec2, control.aes_engine(), async |r| send_reply(r).await)
+                .await
+                .is_err()
+        {
+            self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
+                .await;
+            self.owner.release(peer);
+            return UdpStep::Idle;
         }
         match step {
             Ok(FrameOutcome::Continue) => {
                 let auth_active = self.auth.as_mut().is_some_and(|a| a.is_active(t_rx));
-                #[cfg(feature = "sec2-ecdh")]
-                let sec2_active = self.sec2.as_ref().is_some_and(|s| s.is_active());
-                #[cfg(not(feature = "sec2-ecdh"))]
-                let sec2_active = false;
+                let sec2_active = self.sec2.as_ref().is_some_and(NetSec2Layer::is_active);
                 let busy = device.is_upload_active()
                     || self.ota_rx.is_active()
                     || cfg_writer.is_active()

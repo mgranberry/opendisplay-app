@@ -185,6 +185,22 @@ pub struct DeviceAuthSession {
     rate_limit_until_ms: u64,
 }
 
+/// Opcodes that are always permitted in plaintext on a locked device
+/// (discovery, version probe, telemetry, and authentication/claiming).
+#[inline]
+pub const fn is_always_plaintext_opcode(opcode: u16) -> bool {
+    matches!(
+        opcode as u32,
+        wire::CMD_READ_IDENT
+            | wire::CMD_READ_MSD
+            | wire::CMD_FIRMWARE_VERSION
+            | wire::CMD_AUTHENTICATE
+            | wire::CMD_SEC_STATUS
+            | wire::CMD_SEC_CLAIM
+            | wire::CMD_SEC_AUTH
+    )
+}
+
 impl DeviceAuthSession {
     /// Creates a new unauthenticated session bound to `config`.
     pub fn new(config: DeviceSecurityConfig) -> Self {
@@ -272,15 +288,8 @@ impl DeviceAuthSession {
         if !self.config.is_locked() {
             return CommandAuthGate::Allowed;
         }
-        // Always-plaintext discovery, telemetry, and authentication opcodes.
-        if matches!(
-            u32::from(opcode),
-            wire::CMD_READ_IDENT
-                | wire::CMD_READ_MSD
-                | wire::CMD_AUTHENTICATE
-                | wire::CMD_SEC_CLAIM
-                | wire::CMD_SEC_AUTH
-        ) {
+        // Always-plaintext discovery, version, telemetry, and authentication opcodes.
+        if is_always_plaintext_opcode(opcode) {
             return CommandAuthGate::Allowed;
         }
         // Recovery config write bypass when `rewrite_allowed` (0x27 flags bit 0) is set.

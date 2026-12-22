@@ -12,7 +12,8 @@ mod persistence;
 pub use persistence::{ConfigCommitError, ConfigPersistence, NoopConfigPersistence};
 
 use gatt_reply::{
-    notify_or_teardown, seal_and_notify_or_teardown, teardown_session, try_notify_bounded,
+    notify_or_teardown, seal_and_notify_or_teardown, stream_protected_config_read,
+    teardown_session, try_notify_bounded, ReplyProtection,
 };
 
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
@@ -1600,8 +1601,9 @@ where
                     persistence,
                     client.is_upload_active() || ota_rx.is_active(),
                 );
-                let mut encrypted_opcode: Option<u16> = None;
+                let mut reply_protection = ReplyProtection::Plain;
                 let mut enc_plain = [0u8; 256];
+                let mut decrypted_plain_len: Option<usize> = None;
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     let now_ms = Instant::now().as_millis();
@@ -1643,6 +1645,9 @@ where
                                 fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
                                     self.0.fill_auth_random(dest)
                                 }
+                                fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+                                    self.0.aes_engine()
+                                }
                                 fn sec2_uid(&self) -> [u8; 8] {
                                     self.0.sec2_uid()
                                 }
@@ -1683,65 +1688,161 @@ where
                                 )
                                 .await
                             };
-                            if sec2_res.is_err() {
-                                sec2.on_disconnect();
-                                ota_rx.abort_if_active(ota_sink).await;
-                                teardown_session(
+                            match sec2_res {
+                                Ok(
+                                    od_device::security::LiveSec2Outcome::Claimed { .. }
+                                    | od_device::security::LiveSec2Outcome::Authenticated { .. },
+                                ) => {
+                                    auth.mark_sec2_authenticated(now_ms);
+                                }
+                                Ok(_) => {}
+                                Err(()) => {
+                                    sec2.on_disconnect();
+                                    ota_rx.abort_if_active(ota_sink).await;
+                                    teardown_session(
+                                        &mut client,
+                                        sink,
+                                        persistence,
+                                        &mut timings,
+                                        connection,
+                                        true,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
+                        }
+                        #[cfg(feature = "sec2-ecdh")]
+                        let mut sec2_opened = false;
+                        #[cfg(feature = "sec2-ecdh")]
+                        if sec2.is_active() {
+                            match sec2.open_record(persistence.aes_engine(), bytes, &mut enc_plain)
+                            {
+                                od_device::security::Sec2UnwrapOutcome::Plaintext => {}
+                                od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len } => {
+                                    reply_protection = ReplyProtection::Sec2;
+                                    decrypted_plain_len = Some(plain_len);
+                                    sec2_opened = true;
+                                }
+                                od_device::security::Sec2UnwrapOutcome::Rejected {
+                                    code,
+                                    teardown,
+                                } => {
+                                    let nack = [wire::RESP_NACK as u8, bytes[1], code];
+                                    let mut sealed_nack = [0u8; 32];
+                                    if let Some(sn) = sec2.seal_reply(
+                                        persistence.aes_engine(),
+                                        &nack,
+                                        &mut sealed_nack,
+                                    ) {
+                                        if !notify_or_teardown(
+                                            command,
+                                            connection,
+                                            &sealed_nack[..sn],
+                                            deadline,
+                                            &mut client,
+                                            sink,
+                                            persistence,
+                                            &mut timings,
+                                        )
+                                        .await
+                                        {
+                                            sec2.on_disconnect();
+                                            break;
+                                        }
+                                    }
+                                    if teardown {
+                                        sec2.on_disconnect();
+                                        ota_rx.abort_if_active(ota_sink).await;
+                                        teardown_session(
+                                            &mut client,
+                                            sink,
+                                            persistence,
+                                            &mut timings,
+                                            connection,
+                                            true,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                    continue;
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "sec2-ecdh"))]
+                        let sec2_opened = false;
+                        if !sec2_opened {
+                            let mut auth_buf = [0u8; 23];
+                            if let Some(n) = auth.dispatch_auth_frame(
+                                bytes,
+                                now_ms,
+                                |dest| persistence.fill_auth_random(dest),
+                                &mut auth_buf,
+                            ) {
+                                if !notify_or_teardown(
+                                    command,
+                                    connection,
+                                    &auth_buf[..n],
+                                    deadline,
                                     &mut client,
                                     sink,
                                     persistence,
                                     &mut timings,
-                                    connection,
-                                    true,
                                 )
-                                .await;
-                                break;
-                            }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
-                        let mut auth_buf = [0u8; 23];
-                        if let Some(n) = auth.dispatch_auth_frame(
-                            bytes,
-                            now_ms,
-                            |dest| persistence.fill_auth_random(dest),
-                            &mut auth_buf,
-                        ) {
-                            if !notify_or_teardown(
-                                command,
-                                connection,
-                                &auth_buf[..n],
-                                deadline,
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
-                        let mut enc_err = [0u8; 3];
-                        match od_device::security::try_open_v1_command_session(
-                            &mut auth,
-                            persistence.aes_engine(),
-                            bytes,
-                            now_ms,
-                            &mut enc_plain,
-                            &mut enc_err,
-                        ) {
-                            od_device::security::V1UnwrapOutcome::Plaintext => {
-                                let mut auth_reply = [0u8; 2];
-                                if let Some(n) =
-                                    auth.check_frame_plaintext(bytes, now_ms, &mut auth_reply)
+                                .await
                                 {
+                                    break;
+                                }
+                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                continue;
+                            }
+                            let mut enc_err = [0u8; 3];
+                            match od_device::security::try_open_v1_command_session(
+                                &mut auth,
+                                persistence.aes_engine(),
+                                bytes,
+                                now_ms,
+                                &mut enc_plain,
+                                &mut enc_err,
+                            ) {
+                                od_device::security::V1UnwrapOutcome::Plaintext => {
+                                    let mut auth_reply = [0u8; 2];
+                                    if let Some(n) =
+                                        auth.check_frame_plaintext(bytes, now_ms, &mut auth_reply)
+                                    {
+                                        if !notify_or_teardown(
+                                            command,
+                                            connection,
+                                            &auth_reply[..n],
+                                            deadline,
+                                            &mut client,
+                                            sink,
+                                            persistence,
+                                            &mut timings,
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                        deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                        continue;
+                                    }
+                                }
+                                od_device::security::V1UnwrapOutcome::Decrypted {
+                                    opcode,
+                                    plain_len,
+                                } => {
+                                    reply_protection = ReplyProtection::V1(opcode);
+                                    decrypted_plain_len = Some(plain_len);
+                                }
+                                od_device::security::V1UnwrapOutcome::Rejected { reply_len } => {
                                     if !notify_or_teardown(
                                         command,
                                         connection,
-                                        &auth_reply[..n],
+                                        &enc_err[..reply_len],
                                         deadline,
                                         &mut client,
                                         sink,
@@ -1756,141 +1857,41 @@ where
                                     continue;
                                 }
                             }
-                            od_device::security::V1UnwrapOutcome::Decrypted {
-                                opcode,
-                                plain_len,
-                            } => {
-                                encrypted_opcode = Some(opcode);
-                                packet = DevicePacket::copy_from(&enc_plain[..plain_len]).ok();
-                            }
-                            od_device::security::V1UnwrapOutcome::Rejected { reply_len } => {
-                                if !notify_or_teardown(
-                                    command,
-                                    connection,
-                                    &enc_err[..reply_len],
-                                    deadline,
-                                    &mut client,
-                                    sink,
-                                    persistence,
-                                    &mut timings,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                                continue;
-                            }
                         }
                     }
+                }
+                if let Some(plain_len) = decrypted_plain_len {
+                    packet = DevicePacket::copy_from(&enc_plain[..plain_len]).ok();
                 }
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         // Stream encrypted multi-chunk CMD_CONFIG_READ replies chunk-by-chunk
                         // before clearing the reboot flag (A9).
-                        if let Some(op) = encrypted_opcode {
-                            if bytes.len() == 2 && u32::from(bytes[1]) == wire::CMD_CONFIG_READ {
-                                let att_payload_cap =
-                                    usize::from(connection.raw().att_mtu().saturating_sub(3))
-                                        .min(CHARACTERISTIC_CAPACITY);
-                                let chunks = od_device::control::config_read_chunk_count(
-                                    persistence.current_config().len(),
-                                );
-                                // Preflight every chunk's sealed size before emitting any byte (A10).
-                                let mut all_fit = command.should_notify(connection);
-                                if all_fit {
-                                    let blob = persistence.current_config();
-                                    let mut cbuf =
-                                        [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
-                                    for idx in 0..chunks {
-                                        let plain_len = od_device::control::encode_config_chunk(
-                                            blob, idx, &mut cbuf,
-                                        )
-                                        .unwrap_or(2);
-                                        if !od_device::security::v1_sealed_fits(
-                                            plain_len,
-                                            att_payload_cap,
-                                        ) {
-                                            all_fit = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if !all_fit {
-                                    ota_rx.abort_if_active(ota_sink).await;
-                                    teardown_session(
-                                        &mut client,
-                                        sink,
-                                        persistence,
-                                        &mut timings,
-                                        connection,
-                                        true,
-                                    )
-                                    .await;
-                                    break;
-                                }
-                                let mut sealed_buf = [0u8; 288];
-                                let mut stream_ok = true;
-                                for idx in 0..chunks {
-                                    let sealed_len = {
-                                        let blob = persistence.current_config();
-                                        let mut cbuf =
-                                            [0u8; od_device::control::MAX_CONFIG_CHUNK_FRAME_LEN];
-                                        let plain = match od_device::control::encode_config_chunk(
-                                            blob, idx, &mut cbuf,
-                                        ) {
-                                            Ok(n) => &cbuf[..n],
-                                            Err(_) => &[wire::RESP_NACK as u8, bytes[1]],
-                                        };
-                                        od_device::security::seal_v1_reply_session(
-                                            &mut auth,
-                                            persistence.aes_engine(),
-                                            op,
-                                            plain,
-                                            Instant::now().as_millis(),
-                                            &mut sealed_buf,
-                                        )
-                                    };
-                                    let Some(n) = sealed_len else {
-                                        ota_rx.abort_if_active(ota_sink).await;
-                                        teardown_session(
-                                            &mut client,
-                                            sink,
-                                            persistence,
-                                            &mut timings,
-                                            connection,
-                                            true,
-                                        )
-                                        .await;
-                                        stream_ok = false;
-                                        break;
-                                    };
-                                    if !notify_or_teardown(
-                                        command,
-                                        connection,
-                                        &sealed_buf[..n],
-                                        deadline,
-                                        &mut client,
-                                        sink,
-                                        persistence,
-                                        &mut timings,
-                                    )
-                                    .await
-                                    {
-                                        // `notify_or_teardown` already tore down the session.
-                                        ota_rx.abort_if_active(ota_sink).await;
-                                        stream_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !stream_ok {
-                                    break;
-                                }
-                                persistence.clear_reboot_flag();
-                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                                continue;
+                        if reply_protection.is_protected()
+                            && bytes.len() == 2
+                            && u32::from(bytes[1]) == wire::CMD_CONFIG_READ
+                        {
+                            if !stream_protected_config_read(
+                                command,
+                                connection,
+                                &mut auth,
+                                #[cfg(feature = "sec2-ecdh")]
+                                &mut sec2,
+                                reply_protection,
+                                deadline,
+                                &mut client,
+                                sink,
+                                persistence,
+                                &mut timings,
+                            )
+                            .await
+                            {
+                                ota_rx.abort_if_active(ota_sink).await;
+                                break;
                             }
+                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                            continue;
                         }
                         if od_ota::wire::is_ota_command_frame(bytes) {
                             let mut ota_reply = [0u8; 32];
@@ -1921,7 +1922,9 @@ where
                                         command,
                                         connection,
                                         &mut auth,
-                                        encrypted_opcode,
+                                        #[cfg(feature = "sec2-ecdh")]
+                                        &mut sec2,
+                                        reply_protection,
                                         &ota_reply[..n],
                                         deadline,
                                         &mut client,
@@ -1937,17 +1940,19 @@ where
                                 }
                                 OtaAction::RebootAfterReply(n) => {
                                     let mut sealed_ota = [0u8; 288];
-                                    let tx_slice: Option<&[u8]> = if let Some(op) = encrypted_opcode
+                                    let tx_slice: Option<&[u8]> = if reply_protection.is_protected()
                                     {
-                                        od_device::security::seal_v1_reply_session(
-                                            &mut auth,
-                                            persistence.aes_engine(),
-                                            op,
-                                            &ota_reply[..n],
-                                            Instant::now().as_millis(),
-                                            &mut sealed_ota,
-                                        )
-                                        .map(|sn| &sealed_ota[..sn])
+                                        reply_protection
+                                            .seal_into(
+                                                &mut auth,
+                                                #[cfg(feature = "sec2-ecdh")]
+                                                &mut sec2,
+                                                persistence.aes_engine(),
+                                                &ota_reply[..n],
+                                                Instant::now().as_millis(),
+                                                &mut sealed_ota,
+                                            )
+                                            .map(|sn| &sealed_ota[..sn])
                                     } else {
                                         Some(&ota_reply[..n])
                                     };
@@ -1970,11 +1975,7 @@ where
                             let raw = connection.raw();
                             let att_cap = usize::from(raw.att_mtu().saturating_sub(3))
                                 .min(CHARACTERISTIC_CAPACITY);
-                            let budget = if encrypted_opcode.is_some() {
-                                od_device::security::v1_plaintext_budget(att_cap)
-                            } else {
-                                att_cap
-                            };
+                            let budget = reply_protection.plaintext_budget(att_cap);
                             let limit = budget.min(reply.len());
                             let encrypted = raw.security_level().is_ok_and(|s| s.encrypted());
                             let busy = client.is_upload_active() || ota_rx.is_active();
@@ -2003,7 +2004,9 @@ where
                                 command,
                                 connection,
                                 &mut auth,
-                                encrypted_opcode,
+                                #[cfg(feature = "sec2-ecdh")]
+                                &mut sec2,
+                                reply_protection,
                                 payload,
                                 deadline,
                                 &mut client,
@@ -2085,7 +2088,7 @@ where
                             sink,
                             persistence,
                         };
-                        let mut ctrl_plain = [0u8; 256];
+                        let mut ctrl_plain = [0u8; 64];
                         let mut ctrl_plain_len: Option<usize> = None;
                         let outcome = od_device::control::dispatch_control_frame(
                             bytes,
@@ -2094,7 +2097,7 @@ where
                             &mut config_writer,
                             session_scratch,
                             async |reply| {
-                                if encrypted_opcode.is_some() {
+                                if reply_protection.is_protected() {
                                     if reply.len() > ctrl_plain.len() {
                                         // Never fall back to unprotected plaintext on overflow (A8).
                                         return Err(());
@@ -2111,42 +2114,27 @@ where
                             },
                         )
                         .await;
-                        if let (Some(op), Some(len)) = (encrypted_opcode, ctrl_plain_len.take()) {
-                            let mut sealed_ctrl = [0u8; 288];
-                            let Some(n) = od_device::security::seal_v1_reply_session(
-                                &mut auth,
-                                persistence.aes_engine(),
-                                op,
-                                &ctrl_plain[..len],
-                                Instant::now().as_millis(),
-                                &mut sealed_ctrl,
-                            ) else {
-                                // Never fall back to unprotected plaintext for a protected request (A8).
-                                ota_rx.abort_if_active(ota_sink).await;
-                                teardown_session(
+                        if reply_protection.is_protected() {
+                            if let Some(len) = ctrl_plain_len.take() {
+                                if !seal_and_notify_or_teardown(
+                                    command,
+                                    connection,
+                                    &mut auth,
+                                    #[cfg(feature = "sec2-ecdh")]
+                                    &mut sec2,
+                                    reply_protection,
+                                    &ctrl_plain[..len],
+                                    deadline,
                                     &mut client,
                                     sink,
                                     persistence,
                                     &mut timings,
-                                    connection,
-                                    true,
                                 )
-                                .await;
-                                break;
-                            };
-                            if !notify_or_teardown(
-                                command,
-                                connection,
-                                &sealed_ctrl[..n],
-                                deadline,
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                            )
-                            .await
-                            {
-                                break;
+                                .await
+                                {
+                                    ota_rx.abort_if_active(ota_sink).await;
+                                    break;
+                                }
                             }
                         }
                         match outcome {
@@ -2384,38 +2372,16 @@ where
                         upload_start = None;
                     }
                 }
-                if has_command && response_len > 0 {
-                    let mut sealed_buf = [0u8; 288];
-                    let tx_slice: &[u8] = if let Some(op) = encrypted_opcode {
-                        let Some(n) = od_device::security::seal_v1_reply_session(
-                            &mut auth,
-                            persistence.aes_engine(),
-                            op,
-                            &response[..response_len],
-                            Instant::now().as_millis(),
-                            &mut sealed_buf,
-                        ) else {
-                            // Never fall back to unprotected plaintext for a protected request (A8).
-                            ota_rx.abort_if_active(ota_sink).await;
-                            teardown_session(
-                                &mut client,
-                                sink,
-                                persistence,
-                                &mut timings,
-                                connection,
-                                true,
-                            )
-                            .await;
-                            break;
-                        };
-                        &sealed_buf[..n]
-                    } else {
-                        &response[..response_len]
-                    };
-                    if !notify_or_teardown(
+                if has_command
+                    && response_len > 0
+                    && !seal_and_notify_or_teardown(
                         command,
                         connection,
-                        tx_slice,
+                        &mut auth,
+                        #[cfg(feature = "sec2-ecdh")]
+                        &mut sec2,
+                        reply_protection,
+                        &response[..response_len],
                         deadline,
                         &mut client,
                         sink,
@@ -2423,9 +2389,9 @@ where
                         &mut timings,
                     )
                     .await
-                    {
-                        break;
-                    }
+                {
+                    ota_rx.abort_if_active(ota_sink).await;
+                    break;
                 }
                 if let Some((bf_display, bf_rect)) = deferred_begin_frame {
                     let bf_start = Instant::now();
@@ -2722,9 +2688,13 @@ where
                     deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                     if let Ok(refresh_reply) = client.complete_refresh(ok) {
                         set_transfer_activity(monitor, persistence, false);
-                        if !notify_or_teardown(
+                        if !seal_and_notify_or_teardown(
                             command,
                             connection,
+                            &mut auth,
+                            #[cfg(feature = "sec2-ecdh")]
+                            &mut sec2,
+                            reply_protection,
                             refresh_reply.response(),
                             deadline,
                             &mut client,
@@ -2734,6 +2704,7 @@ where
                         )
                         .await
                         {
+                            ota_rx.abort_if_active(ota_sink).await;
                             break;
                         }
                     }
@@ -2777,6 +2748,8 @@ where
     // Safety net: even if a future branch exits via a bare `break`, always
     // abort any active upload/panel rail and flush timings before returning
     // to `drain_disconnect`. Idempotent when `teardown_session` already ran.
+    #[cfg(feature = "sec2-ecdh")]
+    sec2.on_disconnect();
     ota_rx.abort_if_active(ota_sink).await;
     teardown_session(
         &mut client,

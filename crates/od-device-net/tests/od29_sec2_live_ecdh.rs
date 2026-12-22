@@ -779,3 +779,856 @@ fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_b
     );
     assert_eq!(last_ctr, 1);
 }
+
+#[test]
+fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_aes() {
+    use od_device::ota::NoopOtaSink;
+    use od_device::storage::ConfigWriteReassembler;
+    use od_device::{DisplaySink, PartialRect, RefreshMode, SharedDevice, PIPE_BLE_LIMITS};
+    use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
+    use od_device_net::session::{UdpSession, UdpStep, UDP_PEER_TIMEOUT_MS};
+    use od_proto::config::FlexBuilder;
+
+    struct NoopSink;
+    impl DisplaySink for NoopSink {
+        type Error = ();
+        async fn begin_frame(
+            &mut self,
+            _: DisplayConfiguration,
+            _: Option<PartialRect>,
+        ) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn write_chunk(&mut self, _: usize, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn refresh(&mut self, _: RefreshMode) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn abort(&mut self) {}
+    }
+
+    struct CountingAes(std::rc::Rc<core::cell::Cell<usize>>);
+    impl od_device::control::BlockCipher128 for CountingAes {
+        fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+            self.0.set(self.0.get() + 1);
+            od_device::control::SoftwareAes128.encrypt_block(key, block);
+        }
+    }
+
+    struct UdpSec2Control {
+        display: DisplayConfiguration,
+        stored: Vec<u8>,
+        uid: [u8; 8],
+        rng: DeterministicRng,
+        aes: CountingAes,
+    }
+    impl DeviceControl for UdpSec2Control {
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Esp32,
+                panel_ic_type: 0,
+                board: Some("x4"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &self.stored
+        }
+        async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
+            self.stored = blob.to_vec();
+            Ok(())
+        }
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            self.rng.fill_random(dest).is_ok()
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &self.aes
+        }
+        fn sec2_uid(&self) -> [u8; 8] {
+            self.uid
+        }
+        fn reboot(&mut self) -> ! {
+            panic!("unexpected reboot")
+        }
+    }
+
+    let uid = [0x99u8; 8];
+    let key = [0x42u8; 16];
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 16,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    // Build a >200 B config blob so CMD_CONFIG_READ spans >= 3 sealed SEC2 chunks.
+    let mut base_blob = [0u8; 256];
+    let mut b = FlexBuilder::new(&mut base_blob).unwrap();
+    let pad = [0x5Au8; 160];
+    b.push_raw(0xF0, &pad).unwrap();
+    let base_bytes = b.finish().unwrap();
+    let mut cfg_buf = [0u8; 320];
+    let stored =
+        od_device::security::build_claimed_security_config(&key, 60, base_bytes, &mut cfg_buf)
+            .unwrap()
+            .to_vec();
+
+    let aes_calls = std::rc::Rc::new(core::cell::Cell::new(0usize));
+    let mut control = UdpSec2Control {
+        display,
+        stored,
+        uid,
+        rng: DeterministicRng(0x55),
+        aes: CountingAes(aes_calls.clone()),
+    };
+    let mut device: SharedDevice<4096> = SharedDevice::new(display).unwrap();
+    let mut sink = NoopSink;
+    let mut ota_sink = NoopOtaSink;
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut chunk_buf = [0u8; 512];
+    let mut scratch = [0u8; 512];
+    let mut udp: UdpSession<u32> = UdpSession::new(UDP_PEER_TIMEOUT_MS, PIPE_BLE_LIMITS);
+    let peer = 1u32;
+
+    let send_udp = |udp: &mut UdpSession<u32>,
+                    frame: &[u8],
+                    t_ms: u64,
+                    device: &mut SharedDevice<4096>,
+                    sink: &mut NoopSink,
+                    control: &mut UdpSec2Control,
+                    ota_sink: &mut NoopOtaSink,
+                    cfg_writer: &mut ConfigWriteReassembler,
+                    cadence: &mut RadioCadence,
+                    chunk_buf: &mut [u8],
+                    scratch: &mut [u8]|
+     -> (UdpStep, Vec<Vec<u8>>) {
+        let mut replies = Vec::new();
+        let step = futures::executor::block_on(udp.handle_datagram(
+            peer,
+            frame,
+            t_ms,
+            device,
+            sink,
+            control,
+            ota_sink,
+            cfg_writer,
+            cadence,
+            chunk_buf,
+            scratch,
+            || t_ms,
+            async |r| -> Result<(), od_device_net::framing::StreamFrameError<()>> {
+                replies.push(r.to_vec());
+                Ok(())
+            },
+        ));
+        (step, replies)
+    };
+
+    // 1. Unauthenticated CMD_DIRECT_WRITE_START is rejected with 0xFE AuthRequired.
+    let (_step, replies) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_DIRECT_WRITE_START as u8],
+        100,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(
+        replies,
+        vec![vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_DIRECT_WRITE_START as u8
+        ]]
+    );
+    assert!(!device.is_upload_active());
+
+    // 2. Complete live P-256 0x0056 AUTH over UDP datagrams.
+    let mut cli_rng = DeterministicRng(0x66);
+    let auth_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc = [0u8; 16];
+    cli_rng.fill_random(&mut nc).unwrap();
+    let mut auth_cli = Sec2AuthClient::new(uid, &key, auth_kp.public_xy(), nc);
+    let mut body_buf = [0u8; 96];
+    let hello_len = auth_cli.encode_hello_body(100, &mut body_buf).unwrap();
+
+    let mut hello_replies: Vec<Vec<u8>> = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &body_buf[..hello_len],
+        100,
+        |frag| {
+            let (st, r) = send_udp(
+                &mut udp,
+                frag,
+                200,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            assert_eq!(st, UdpStep::Active);
+            hello_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut reasm = Sec2Reassembler::new();
+    let mut hello_body = Vec::new();
+    for f in &hello_replies {
+        if let Ok(Some(m)) = reasm.push(f) {
+            hello_body = m.body.to_vec();
+        }
+    }
+    let finish_len = auth_cli
+        .handle_hello_reply(&hello_body, |peer| auth_kp.agree(peer), &mut body_buf)
+        .unwrap();
+
+    let mut finish_replies: Vec<Vec<u8>> = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &body_buf[..finish_len],
+        100,
+        |frag| {
+            let (st, r) = send_udp(
+                &mut udp,
+                frag,
+                300,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut cadence,
+                &mut chunk_buf,
+                &mut scratch,
+            );
+            assert_eq!(st, UdpStep::Active);
+            finish_replies.extend(r);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut finish_reasm = Sec2Reassembler::new();
+    let mut finish_body = Vec::new();
+    for f in &finish_replies {
+        if let Ok(Some(m)) = finish_reasm.push(f) {
+            finish_body = m.body.to_vec();
+        }
+    }
+    let cli_auth = auth_cli.handle_finish_reply::<()>(&finish_body).unwrap();
+
+    let seal_h2d = |cmd_lo: u8, ctr: u32| -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0x00, cmd_lo]);
+        frame.extend_from_slice(&ctr.to_le_bytes());
+        let mut empty = [];
+        let mut tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
+        od_crypto_rust::ccm_seal_in_place(
+            &od_device::control::SoftwareAes128,
+            &cli_auth.session_keys.k_h2d,
+            &od_proto::crypto::sec2_nonce(false, ctr),
+            &[wire::OD_SEC2_VERSION as u8, 0x00, cmd_lo],
+            &mut empty,
+            &mut tag,
+        )
+        .unwrap();
+        frame.extend_from_slice(&tag);
+        frame
+    };
+
+    let mut cli_backend: od_crypto_rust::RustCryptoBackend<DeterministicRng, 4> =
+        od_crypto_rust::RustCryptoBackend::new(DeterministicRng(11));
+    cli_backend
+        .set_key::<()>(
+            od_crypto_rust::handshake::D2H_KEY_SLOT,
+            cli_auth.session_keys.k_d2h,
+        )
+        .unwrap();
+    let mut cli_last_ctr = 0u32;
+
+    // 3. Sealed CMD_CONFIG_READ streams all >= 3 chunks through control.aes_engine().
+    let aes_before = aes_calls.get();
+    let (st, cfg_replies) = send_udp(
+        &mut udp,
+        &seal_h2d(wire::CMD_CONFIG_READ as u8, 1),
+        400,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(st, UdpStep::Active);
+    assert!(
+        cfg_replies.len() >= 3,
+        "expected >= 3 sealed config chunks, got {}",
+        cfg_replies.len()
+    );
+    assert!(aes_calls.get() > aes_before);
+    for (idx, sealed_chunk) in cfg_replies.iter().enumerate() {
+        let mut plain = [0u8; 256];
+        let n = od_proto::crypto::open_sec2_record(
+            &mut cli_backend,
+            od_crypto_rust::handshake::D2H_KEY_SLOT,
+            sealed_chunk,
+            &mut plain,
+            &mut cli_last_ctr,
+        )
+        .expect("client opens sealed config chunk");
+        assert_eq!(plain[0], wire::RESP_ACK as u8);
+        assert_eq!(plain[1], wire::CMD_CONFIG_READ as u8);
+        assert_eq!(plain[2], idx as u8);
+        assert!(n > 3);
+    }
+
+    // 4. Sealed CMD_DIRECT_WRITE_START activates upload and returns sealed ACK.
+    let (st, start_replies) = send_udp(
+        &mut udp,
+        &seal_h2d(wire::CMD_DIRECT_WRITE_START as u8, 2),
+        500,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(st, UdpStep::Active);
+    assert!(device.is_upload_active());
+    assert_eq!(start_replies.len(), 1);
+    let mut plain_ack = [0u8; 32];
+    let n = od_proto::crypto::open_sec2_record(
+        &mut cli_backend,
+        od_crypto_rust::handshake::D2H_KEY_SLOT,
+        &start_replies[0],
+        &mut plain_ack,
+        &mut cli_last_ctr,
+    )
+    .expect("client opens sealed start ACK");
+    assert_eq!(
+        &plain_ack[..n],
+        &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+    );
+
+    // 5. Replaying counter 2 yields sealed OD_SEC_NACK_REPLAY.
+    let (st, replay_replies) = send_udp(
+        &mut udp,
+        &seal_h2d(wire::CMD_DIRECT_WRITE_START as u8, 2),
+        600,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(st, UdpStep::Active);
+    let n = od_proto::crypto::open_sec2_record(
+        &mut cli_backend,
+        od_crypto_rust::handshake::D2H_KEY_SLOT,
+        &replay_replies[0],
+        &mut plain_ack,
+        &mut cli_last_ctr,
+    )
+    .expect("client opens sealed replay NACK");
+    assert_eq!(
+        &plain_ack[..n],
+        &[
+            wire::RESP_NACK as u8,
+            wire::CMD_DIRECT_WRITE_START as u8,
+            wire::OD_SEC_NACK_REPLAY as u8,
+        ]
+    );
+
+    // 6. Expiry tears down SEC2 session keys and re-locks the device.
+    futures::executor::block_on(udp.expire_now(
+        20_000,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+    ));
+    assert!(!device.is_upload_active());
+    let (_st, post_expire) = send_udp(
+        &mut udp,
+        &[0x00, wire::CMD_DIRECT_WRITE_START as u8],
+        20_100,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut scratch,
+    );
+    assert_eq!(
+        post_expire,
+        vec![vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_DIRECT_WRITE_START as u8
+        ]]
+    );
+}
+
+#[test]
+#[ignore = "live hardware A4 validation; run with OD_LIVE_TCP_HOST=[addr]:2446"]
+fn a4_live_tcp_locked_board_validation() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    use od_crypto_rust::handshake::{V1AuthClient, H2D_KEY_SLOT};
+    use od_proto::config::{decode_config, FlexEnvelope, PacketReader};
+    use od_proto::generated::tlv_schema::SecurityConfig;
+
+    let host = std::env::var("OD_LIVE_TCP_HOST")
+        .expect("set OD_LIVE_TCP_HOST, e.g. [fd05:e38:f42b:1:db2b:65ad:a757:ff46]:2446");
+
+    fn connect_retry(host: &str, max_wait: Duration) -> TcpStream {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            match TcpStream::connect(host) {
+                Ok(s) => {
+                    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                    s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+                    return s;
+                }
+                Err(e) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out connecting to {host}: {e}"
+                    );
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+
+    fn send_f(s: &mut TcpStream, payload: &[u8]) {
+        let len = (payload.len() as u16).to_le_bytes();
+        s.write_all(&len).unwrap();
+        s.write_all(payload).unwrap();
+    }
+
+    fn recv_f(s: &mut TcpStream) -> Vec<u8> {
+        let mut hdr = [0u8; 2];
+        s.read_exact(&mut hdr).unwrap();
+        let n = u16::from_le_bytes(hdr) as usize;
+        let mut buf = vec![0u8; n];
+        s.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    fn read_plain_config(s: &mut TcpStream) -> Vec<u8> {
+        send_f(s, &[0x00, wire::CMD_CONFIG_READ as u8]);
+        let first = recv_f(s);
+        assert_eq!(&first[..4], &[0x00, wire::CMD_CONFIG_READ as u8, 0, 0]);
+        let total = u16::from_le_bytes([first[4], first[5]]) as usize;
+        let mut data = first[6..].to_vec();
+        let mut idx = 1u16;
+        while data.len() < total {
+            let nxt = recv_f(s);
+            assert_eq!(&nxt[..2], &[0x00, wire::CMD_CONFIG_READ as u8]);
+            assert_eq!(u16::from_le_bytes([nxt[2], nxt[3]]), idx);
+            data.extend_from_slice(&nxt[4..]);
+            idx += 1;
+        }
+        data.truncate(total);
+        data
+    }
+
+    fn write_plain_config(s: &mut TcpStream, blob: &[u8]) {
+        let chunk_max = wire::CONFIG_CHUNK_SIZE as usize;
+        let total_len = blob.len() as u16;
+        let mut off = 0usize;
+        while off < blob.len() {
+            let is_first = off == 0;
+            let op = if is_first {
+                wire::CMD_CONFIG_WRITE as u8
+            } else {
+                wire::CMD_CONFIG_CHUNK as u8
+            };
+            let take = (blob.len() - off).min(chunk_max);
+            let mut frame = Vec::with_capacity(2 + 2 + take);
+            frame.extend_from_slice(&[0x00, op]);
+            if is_first {
+                frame.extend_from_slice(&total_len.to_le_bytes());
+            }
+            frame.extend_from_slice(&blob[off..off + take]);
+            off += take;
+            send_f(s, &frame);
+            let r = recv_f(s);
+            assert_eq!(
+                r,
+                vec![0x00, op],
+                "config write op 0x{op:02x} failed: {r:02x?}"
+            );
+        }
+    }
+
+    // 1. Unlocked baseline + full config backup.
+    let mut s = connect_retry(&host, Duration::from_secs(20));
+    send_f(&mut s, &[0x00, wire::CMD_FIRMWARE_VERSION as u8]);
+    let fw = recv_f(&mut s);
+    assert_eq!(&fw[..2], &[0x00, wire::CMD_FIRMWARE_VERSION as u8]);
+    eprintln!("A4 [1] fw_version={:?}", String::from_utf8_lossy(&fw[5..]));
+
+    send_f(&mut s, &[0x00, wire::CMD_AUTHENTICATE as u8]);
+    let st = recv_f(&mut s);
+    assert_eq!(
+        st,
+        vec![0x00, wire::CMD_AUTHENTICATE as u8, 0x03],
+        "expected unlocked baseline AUTH_STATUS_NOT_CONFIG (005003)"
+    );
+    let orig_cfg = read_plain_config(&mut s);
+    std::fs::write("/tmp/a4-live-config-backup.bin", &orig_cfg).unwrap();
+    eprintln!(
+        "A4 [1] unlocked baseline verified (005003), backed up {} B config",
+        orig_cfg.len()
+    );
+
+    // 2. Build locked Flex config with REWRITE_ALLOWED=1, SHOW_KEY_ON_SCREEN=0, reserved[0]=2.
+    let test_key = [
+        0x10, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let mut locked_buf = vec![0u8; orig_cfg.len() + 128];
+    let locked_cfg = od_device::security::build_claimed_security_config(
+        &test_key,
+        60,
+        &orig_cfg,
+        &mut locked_buf,
+    )
+    .expect("build_claimed_security_config")
+    .to_vec();
+    // Set REWRITE_ALLOWED (bit 0) while keeping SHOW_KEY_ON_SCREEN (bit 1) = 0 so recovery is safe.
+    let mut locked_with_rewrite = vec![0u8; locked_cfg.len() + 16];
+    {
+        let packets = decode_config(&locked_cfg).unwrap();
+        let mut reader = PacketReader::new(packets);
+        let mut b = od_proto::config::FlexBuilder::new(&mut locked_with_rewrite).unwrap();
+        while let Some(pkt) = reader.next_packet().unwrap() {
+            if pkt.id == 0x27 {
+                let mut sec_bytes = pkt.body.to_vec();
+                sec_bytes[19] |= 0x01; // REWRITE_ALLOWED = 1, SHOW_KEY_ON_SCREEN = 0
+                b.push_raw(0x27, &sec_bytes).unwrap();
+            } else {
+                b.push_raw(pkt.id, pkt.body).unwrap();
+            }
+        }
+        let n = b.finish().unwrap().len();
+        locked_with_rewrite.truncate(n);
+    }
+    let env_check = FlexEnvelope::parse(&locked_with_rewrite).unwrap();
+    let sec_check = env_check.tlvs().get::<SecurityConfig>().unwrap().unwrap();
+    assert_eq!(sec_check.encryption_enabled(), 1);
+    assert_eq!(sec_check.flags(), 0x01);
+    assert_eq!(sec_check.reserved()[0], wire::OD_SEC27_AT_REST_SEC2 as u8);
+
+    eprintln!(
+        "A4 [2] writing locked config ({} B) and waiting for reboot...",
+        locked_with_rewrite.len()
+    );
+    write_plain_config(&mut s, &locked_with_rewrite);
+    drop(s);
+    std::thread::sleep(Duration::from_secs(12));
+
+    // 3. Reconnect to freshly rebooted LOCKED device!
+    let mut s = connect_retry(&host, Duration::from_secs(45));
+    // 3a. Bypass: 0x0043 still works unauthenticated.
+    send_f(&mut s, &[0x00, wire::CMD_FIRMWARE_VERSION as u8]);
+    let fw_locked = recv_f(&mut s);
+    assert_eq!(&fw_locked[..2], &[0x00, wire::CMD_FIRMWARE_VERSION as u8]);
+
+    // 3b. Unauthenticated mutation rejected with 0xFE AuthRequired.
+    send_f(&mut s, &[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
+    let unauth = recv_f(&mut s);
+    assert_eq!(
+        unauth,
+        vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_DIRECT_WRITE_START as u8
+        ],
+        "locked board must reject unauthenticated mutation with 0xFE"
+    );
+    eprintln!("A4 [3a/3b] locked board bypass + 0xFE AuthRequired verified!");
+
+    // 3c. V1 0x0050 two-step mutual auth + v1 encrypted multi-chunk CMD_CONFIG_READ.
+    send_f(&mut s, &[0x00, wire::CMD_AUTHENTICATE as u8]);
+    let chal = recv_f(&mut s);
+    assert_eq!(
+        chal.len(),
+        23,
+        "expected 23-byte v1 challenge, got {}",
+        chal.len()
+    );
+    let mut v1_cli = V1AuthClient::new(test_key);
+    let mut step2 = [0u8; 40];
+    let n2 = v1_cli
+        .handle_challenge_with_nonce::<()>([0xA1; 16], &chal, &mut step2)
+        .unwrap();
+    send_f(&mut s, &step2[..n2]);
+    let proof = recv_f(&mut s);
+    let mut v1_session = v1_cli.verify_proof::<()>(&proof).unwrap();
+    eprintln!("A4 [3c] live v1 0x0050 mutual auth succeeded!");
+
+    let mut v1_backend: od_crypto_rust::RustCryptoBackend<DeterministicRng, 4> =
+        od_crypto_rust::RustCryptoBackend::new(DeterministicRng(1));
+    v1_backend
+        .set_key::<()>(H2D_KEY_SLOT, v1_session.session_key)
+        .unwrap();
+    let mut enc_cmd = [0u8; 64];
+    let enc_n = v1_session
+        .seal_command(
+            &mut v1_backend,
+            wire::CMD_CONFIG_READ as u16,
+            &[],
+            &mut enc_cmd,
+        )
+        .unwrap();
+    send_f(&mut s, &enc_cmd[..enc_n]);
+    let mut v1_cfg = Vec::new();
+    let mut expected_total = None;
+    let mut chunk_idx = 0u16;
+    loop {
+        let sealed = recv_f(&mut s);
+        let mut plain = [0u8; 256];
+        let (rop, pn) = v1_session
+            .open_response(&mut v1_backend, &sealed, &mut plain)
+            .expect("decrypt v1 config chunk");
+        assert_eq!(rop, wire::CMD_CONFIG_READ as u16);
+        assert_eq!(&plain[..2], &[0x00, wire::CMD_CONFIG_READ as u8]);
+        assert_eq!(u16::from_le_bytes([plain[2], plain[3]]), chunk_idx);
+        if chunk_idx == 0 {
+            expected_total = Some(u16::from_le_bytes([plain[4], plain[5]]) as usize);
+            v1_cfg.extend_from_slice(&plain[6..pn]);
+        } else {
+            v1_cfg.extend_from_slice(&plain[4..pn]);
+        }
+        chunk_idx += 1;
+        if v1_cfg.len() >= expected_total.unwrap() {
+            v1_cfg.truncate(expected_total.unwrap());
+            break;
+        }
+    }
+    assert_eq!(v1_cfg, locked_with_rewrite);
+    eprintln!(
+        "A4 [3c] v1 encrypted multi-chunk CMD_CONFIG_READ verified ({} chunks, {} B)!",
+        chunk_idx,
+        v1_cfg.len()
+    );
+
+    // 3d. Tampered v1 ciphertext -> 0xFF IntegrityFailure.
+    let mut tampered = enc_cmd[..enc_n].to_vec();
+    *tampered.last_mut().unwrap() ^= 0xFF;
+    send_f(&mut s, &tampered);
+    let tamper_reply = recv_f(&mut s);
+    assert_eq!(
+        tamper_reply[0],
+        wire::RESP_NACK as u8,
+        "tampered v1 ciphertext must return 0xFF, got {:02x?}",
+        tamper_reply
+    );
+    eprintln!("A4 [3d] tampered v1 ciphertext rejected with 0xFF!");
+
+    // 3e. Disconnect + reconnect isolation (OD-102).
+    drop(s);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut s = connect_retry(&host, Duration::from_secs(20));
+    send_f(&mut s, &[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
+    let after_reconn = recv_f(&mut s);
+    assert_eq!(
+        after_reconn,
+        vec![
+            wire::RESP_AUTH_REQUIRED as u8,
+            wire::CMD_DIRECT_WRITE_START as u8
+        ],
+        "reconnect must start locked (OD-102)"
+    );
+    eprintln!("A4 [3e] reconnect isolation (OD-102) verified!");
+
+    // 4. Live P-256 SEC2 0x0056 mutual auth + SECTION 10 sealed multi-chunk CMD_CONFIG_READ!
+    let mut cli_rng = DeterministicRng(0x99);
+    let auth_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc = [0u8; 16];
+    cli_rng.fill_random(&mut nc).unwrap();
+    let mut auth_cli = Sec2AuthClient::new([0u8; 8], &test_key, auth_kp.public_xy(), nc);
+    let mut body_buf = [0u8; 96];
+    let hello_len = auth_cli.encode_hello_body(100, &mut body_buf).unwrap();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &body_buf[..hello_len],
+        100,
+        |frag| {
+            send_f(&mut s, frag);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut reasm = Sec2Reassembler::new();
+    let hello_reply = loop {
+        let f = recv_f(&mut s);
+        if let Ok(Some(m)) = reasm.push(&f) {
+            break m.body.to_vec();
+        }
+    };
+    let finish_len = auth_cli
+        .handle_hello_reply(&hello_reply, |peer| auth_kp.agree(peer), &mut body_buf)
+        .unwrap();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &body_buf[..finish_len],
+        100,
+        |frag| {
+            send_f(&mut s, frag);
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut finish_reasm = Sec2Reassembler::new();
+    let finish_reply = loop {
+        let f = recv_f(&mut s);
+        if let Ok(Some(m)) = finish_reasm.push(&f) {
+            break m.body.to_vec();
+        }
+    };
+    let cli_auth = auth_cli.handle_finish_reply::<()>(&finish_reply).unwrap();
+    eprintln!("A4 [4] LIVE P-256 SEC2 0x0056 mutual auth succeeded on real silicon!");
+
+    let seal_sec2 = |cmd_lo: u8, ctr: u32| -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0x00, cmd_lo]);
+        frame.extend_from_slice(&ctr.to_le_bytes());
+        let mut empty = [];
+        let mut tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
+        od_crypto_rust::ccm_seal_in_place(
+            &od_device::control::SoftwareAes128,
+            &cli_auth.session_keys.k_h2d,
+            &od_proto::crypto::sec2_nonce(false, ctr),
+            &[wire::OD_SEC2_VERSION as u8, 0x00, cmd_lo],
+            &mut empty,
+            &mut tag,
+        )
+        .unwrap();
+        frame.extend_from_slice(&tag);
+        frame
+    };
+
+    let mut sec2_cli_backend: od_crypto_rust::RustCryptoBackend<DeterministicRng, 4> =
+        od_crypto_rust::RustCryptoBackend::new(DeterministicRng(7));
+    sec2_cli_backend
+        .set_key::<()>(
+            od_crypto_rust::handshake::D2H_KEY_SLOT,
+            cli_auth.session_keys.k_d2h,
+        )
+        .unwrap();
+    let mut sec2_last_ctr = 0u32;
+
+    let read_rec = seal_sec2(wire::CMD_CONFIG_READ as u8, 1);
+    send_f(&mut s, &read_rec);
+    let mut sec2_cfg = Vec::new();
+    let mut sec2_total = None;
+    let mut sec2_idx = 0u16;
+    loop {
+        let sealed = recv_f(&mut s);
+        let mut plain = [0u8; 256];
+        let pn = od_proto::crypto::open_sec2_record(
+            &mut sec2_cli_backend,
+            od_crypto_rust::handshake::D2H_KEY_SLOT,
+            &sealed,
+            &mut plain,
+            &mut sec2_last_ctr,
+        )
+        .expect("client opens live SEC2 sealed config chunk");
+        assert_eq!(&plain[..2], &[0x00, wire::CMD_CONFIG_READ as u8]);
+        assert_eq!(u16::from_le_bytes([plain[2], plain[3]]), sec2_idx);
+        if sec2_idx == 0 {
+            sec2_total = Some(u16::from_le_bytes([plain[4], plain[5]]) as usize);
+            sec2_cfg.extend_from_slice(&plain[6..pn]);
+        } else {
+            sec2_cfg.extend_from_slice(&plain[4..pn]);
+        }
+        sec2_idx += 1;
+        if sec2_cfg.len() >= sec2_total.unwrap() {
+            sec2_cfg.truncate(sec2_total.unwrap());
+            break;
+        }
+    }
+    assert_eq!(sec2_cfg, locked_with_rewrite);
+    eprintln!(
+        "A4 [4] LIVE SEC2 SECTION 10 sealed multi-chunk CMD_CONFIG_READ verified ({} chunks)!",
+        sec2_idx
+    );
+
+    // Replay counter 1 -> sealed OD_SEC_NACK_REPLAY.
+    send_f(&mut s, &read_rec);
+    let replay_sealed = recv_f(&mut s);
+    let mut replay_plain = [0u8; 32];
+    let rn = od_proto::crypto::open_sec2_record(
+        &mut sec2_cli_backend,
+        od_crypto_rust::handshake::D2H_KEY_SLOT,
+        &replay_sealed,
+        &mut replay_plain,
+        &mut sec2_last_ctr,
+    )
+    .expect("client opens sealed replay NACK");
+    assert_eq!(
+        &replay_plain[..rn],
+        &[
+            wire::RESP_NACK as u8,
+            wire::CMD_CONFIG_READ as u8,
+            wire::OD_SEC_NACK_REPLAY as u8,
+        ]
+    );
+    eprintln!("A4 [4] LIVE SEC2 replay rejection verified!");
+
+    // 5. Restore original unlocked config via REWRITE_ALLOWED recovery write on a fresh connection.
+    drop(s);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut s = connect_retry(&host, Duration::from_secs(20));
+    eprintln!(
+        "A4 [5] restoring original unlocked config ({} B)...",
+        orig_cfg.len()
+    );
+    write_plain_config(&mut s, &orig_cfg);
+    drop(s);
+    std::thread::sleep(Duration::from_secs(12));
+
+    let mut s = connect_retry(&host, Duration::from_secs(45));
+    send_f(&mut s, &[0x00, wire::CMD_AUTHENTICATE as u8]);
+    let restored_st = recv_f(&mut s);
+    assert_eq!(
+        restored_st,
+        vec![0x00, wire::CMD_AUTHENTICATE as u8, 0x03],
+        "expected restored unlocked state (005003)"
+    );
+    let restored_cfg = read_plain_config(&mut s);
+    assert_eq!(
+        restored_cfg, orig_cfg,
+        "restored config must match backup byte-for-byte"
+    );
+    eprintln!("A4 [5] original unlocked config restored and verified byte-for-byte!");
+}

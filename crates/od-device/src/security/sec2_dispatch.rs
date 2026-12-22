@@ -23,6 +23,7 @@ use od_proto::crypto::{
 use od_proto::generated::tlv_schema::SecurityConfig;
 use od_proto::generated::wire_constants as wire;
 
+use super::v1::is_always_plaintext_opcode;
 use crate::security::{DeviceAuthSession, EncryptedFrameError, V1_SESSION_KEY_SLOT};
 
 /// Minimum length of a v1 encrypted frame: `[cmd:2][nonce_full:16][len:1][tag:12]`.
@@ -72,14 +73,7 @@ pub fn try_open_v1_command<R: RandomSource>(
         return V1UnwrapOutcome::Plaintext;
     }
     let opcode = u16::from_be_bytes([frame[0], frame[1]]);
-    if matches!(
-        u32::from(opcode),
-        wire::CMD_READ_IDENT
-            | wire::CMD_READ_MSD
-            | wire::CMD_AUTHENTICATE
-            | wire::CMD_SEC_CLAIM
-            | wire::CMD_SEC_AUTH
-    ) {
+    if is_always_plaintext_opcode(opcode) {
         return V1UnwrapOutcome::Plaintext;
     }
     if plain_out.len() < 2 {
@@ -177,17 +171,6 @@ impl CryptoBackend for KeyedAesBackend<'_> {
     ) -> Result<(), CryptoOpenError<Self::Error>> {
         ccm_open_in_place(&self.engine, &self.key, nonce, aad, buf, tag)
     }
-}
-
-fn is_always_plaintext_opcode(opcode: u16) -> bool {
-    matches!(
-        u32::from(opcode),
-        wire::CMD_READ_IDENT
-            | wire::CMD_READ_MSD
-            | wire::CMD_AUTHENTICATE
-            | wire::CMD_SEC_CLAIM
-            | wire::CMD_SEC_AUTH
-    )
 }
 
 /// Unwraps a v1 encrypted frame directly using the session key stored on `auth`

@@ -17,7 +17,7 @@ use od_proto::generated::wire_constants as wire;
 use super::sec2_dispatch::{
     commit_claimed_security_config, Sec2CommitError, Sec2DispatchOutcome, Sec2SessionDispatcher,
 };
-use super::v1::DeviceSecurityConfig;
+use super::v1::{is_always_plaintext_opcode, DeviceSecurityConfig};
 use crate::control::{BlockCipher128, DeviceControl};
 
 const SINGLE_REPLY_CAP: usize = SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN;
@@ -266,16 +266,7 @@ impl LiveSec2Session {
             return Sec2UnwrapOutcome::Plaintext;
         }
         let opcode = u16::from_be_bytes([frame[0], frame[1]]);
-        if matches!(
-            u32::from(opcode),
-            wire::CMD_AUTHENTICATE
-                | wire::CMD_SEC_STATUS
-                | wire::CMD_SEC_CLAIM
-                | wire::CMD_SEC_AUTH
-                | wire::CMD_FIRMWARE_VERSION
-                | wire::CMD_READ_MSD
-                | wire::CMD_READ_IDENT
-        ) {
+        if is_always_plaintext_opcode(opcode) {
             return Sec2UnwrapOutcome::Plaintext;
         }
         let overhead = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
