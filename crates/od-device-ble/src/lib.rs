@@ -3597,4 +3597,168 @@ mod tests {
         ));
         assert!(!timed_out);
     }
+
+    #[test]
+    fn od162_ble_control_adapter_exposes_real_board_ident_and_validates_commit() {
+        use core::future::Future;
+        use core::task::{Context, Poll, Waker};
+        use od_device::control::DeviceControl;
+
+        fn poll_once<F: Future>(fut: F) -> F::Output {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut fut = core::pin::pin!(fut);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => v,
+                Poll::Pending => panic!("unexpectedly pending"),
+            }
+        }
+
+        struct RejectingSink {
+            allow_commit: bool,
+        }
+        impl DisplaySink for RejectingSink {
+            type Error = ();
+            fn validate_config_commit(&mut self, _blob: &[u8]) -> bool {
+                self.allow_commit
+            }
+            async fn begin_frame(
+                &mut self,
+                _display: DisplayConfiguration,
+                _partial: Option<od_proto::drive_modes::PartialRect>,
+            ) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn write_chunk(&mut self, _offset: usize, _chunk: &[u8]) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn abort(&mut self) {}
+        }
+
+        let cfg = ApplicationConfiguration {
+            name: "X4-Test",
+            display: DisplayConfiguration {
+                width: 800,
+                height: 480,
+                color_scheme: 4,
+                supports_partial: false,
+            },
+            panel_ic_type: 0x05,
+            target: FirmwareTarget::Esp32,
+            board: Some("xteink-x4"),
+            config_blob: &[],
+            random_address: None,
+        };
+        let mut sink = RejectingSink {
+            allow_commit: false,
+        };
+        let mut persistence = NoopConfigPersistence::new(&[]);
+        let mut adapter = BleControlAdapter {
+            config: &cfg,
+            sink: &mut sink,
+            persistence: &mut persistence,
+        };
+        let ident = adapter.ident();
+        assert_eq!(ident.display.width, 800);
+        assert_eq!(ident.display.height, 480);
+        assert_eq!(ident.display.color_scheme, 4);
+        assert_eq!(ident.target, FirmwareTarget::Esp32);
+        assert_eq!(ident.panel_ic_type, 0x05);
+        assert_eq!(ident.board, Some("xteink-x4"));
+        assert_eq!(
+            poll_once(adapter.commit_config(&[0x01, 0x02])),
+            Err(od_device::control::ControlCommitError::Failed)
+        );
+    }
+
+    #[test]
+    fn od162_record_dispatch_timings_tracks_inflate_proto_sack_ooo_and_dup() {
+        let mut timings = TransferTimings::default();
+        // Compressed data frame with SACK + OOO
+        record_dispatch_timings(&mut timings, 244, 1000, 300, true, true, true, true, false);
+        assert_eq!(timings.frames_rx, 1);
+        assert_eq!(timings.bytes_rx, 244);
+        assert_eq!(timings.ble_dispatch_us, 1000);
+        assert_eq!(timings.spi_write_us, 300);
+        assert_eq!(timings.inflate_us, 700);
+        assert_eq!(timings.proto_us, 0);
+        assert_eq!(timings.inflate_and_proto_us, 700);
+        assert_eq!(timings.sacks_tx, 1);
+        assert_eq!(timings.ooo_frames, 1);
+        assert_eq!(timings.dup_frames, 0);
+
+        // Uncompressed/control frame with dup, no SACK
+        record_dispatch_timings(&mut timings, 12, 250, 0, false, true, false, false, true);
+        assert_eq!(timings.frames_rx, 2);
+        assert_eq!(timings.bytes_rx, 256);
+        assert_eq!(timings.inflate_us, 700);
+        assert_eq!(timings.proto_us, 250);
+        assert_eq!(timings.inflate_and_proto_us, 950);
+        assert_eq!(timings.sacks_tx, 1);
+        assert_eq!(timings.ooo_frames, 1);
+        assert_eq!(timings.dup_frames, 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_dispatch_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_od162_record_dispatch_timings_accounting_and_no_overflow() {
+        let mut timings = TransferTimings::default();
+        timings.frames_rx = kani::any();
+        timings.bytes_rx = kani::any();
+        timings.ble_dispatch_us = kani::any();
+        timings.spi_write_us = kani::any();
+        timings.inflate_us = kani::any();
+        timings.proto_us = kani::any();
+        timings.sacks_tx = kani::any();
+        timings.ooo_frames = kani::any();
+        timings.dup_frames = kani::any();
+
+        let prev_inflate = timings.inflate_us;
+        let prev_proto = timings.proto_us;
+        let prev_sacks = timings.sacks_tx;
+        let prev_ooo = timings.ooo_frames;
+        let prev_dup = timings.dup_frames;
+
+        let pkt_len: u32 = kani::any();
+        let dispatch_us: u64 = kani::any();
+        let pkt_spi_us: u64 = kani::any();
+        let is_data_frame: bool = kani::any();
+        let was_compressed: bool = kani::any();
+        let sack_emitted: bool = kani::any();
+        let pipe_ooo: bool = kani::any();
+        let pipe_dup: bool = kani::any();
+
+        record_dispatch_timings(
+            &mut timings,
+            pkt_len,
+            dispatch_us,
+            pkt_spi_us,
+            is_data_frame,
+            was_compressed,
+            sack_emitted,
+            pipe_ooo,
+            pipe_dup,
+        );
+
+        let non_spi = dispatch_us.saturating_sub(pkt_spi_us);
+        if is_data_frame && was_compressed {
+            assert!(timings.inflate_us == prev_inflate.saturating_add(non_spi));
+            assert!(timings.proto_us == prev_proto);
+        } else {
+            assert!(timings.inflate_us == prev_inflate);
+            assert!(timings.proto_us == prev_proto.saturating_add(non_spi));
+        }
+        assert!(
+            timings.inflate_and_proto_us == timings.inflate_us.saturating_add(timings.proto_us)
+        );
+        assert!(timings.sacks_tx == prev_sacks.saturating_add(u32::from(sack_emitted)));
+        assert!(timings.ooo_frames == prev_ooo.saturating_add(u32::from(pipe_ooo)));
+        assert!(timings.dup_frames == prev_dup.saturating_add(u32::from(pipe_dup)));
+    }
 }

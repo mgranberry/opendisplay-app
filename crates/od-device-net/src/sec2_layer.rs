@@ -216,7 +216,7 @@ impl NetSec2Layer {
         }
         #[cfg(not(feature = "sec2-ecdh"))]
         {
-            let _ = (sealed, frame, control, &mut send_reply);
+            let _ = (sealed, frame, control, send_reply);
             Ok(false)
         }
     }

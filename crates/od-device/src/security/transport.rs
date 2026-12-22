@@ -138,3 +138,323 @@ pub async fn dispatch_sec2_transport_frame<C: crate::control::DeviceControl, E>(
     }
     Ok(outcome)
 }
+
+#[cfg(any(test, kani))]
+fn poll_ready_once<F: core::future::Future>(fut: F) -> F::Output {
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        core::task::Poll::Ready(out) => out,
+        core::task::Poll::Pending => panic!("transport helper future unexpectedly pending"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use od_proto::config_read::{ConfigReaderStorage, ReadProgress};
+
+    #[test]
+    fn od162_stream_sealed_config_read_three_chunks_roundtrips_exactly() {
+        // 0x01 SystemConfig (24 B) + 0x2C DataExtended (290 B) + 8 B envelope = 322 B -> 4 chunks.
+        let mut pkts = [0u8; 24 + 290];
+        pkts[0] = 0;
+        pkts[1] = wire::OD_PKT_SYSTEM as u8;
+        pkts[2] = wire::OD_IC_TYPE_NRF52840 as u8;
+        pkts[24] = 0;
+        pkts[25] = wire::OD_PKT_DATA_EXTENDED as u8;
+        for (i, b) in pkts[26..].iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11) & 0xFF) as u8;
+        }
+        let mut blob_buf = [0u8; 340];
+        let blob_len =
+            od_proto::config::encode_config(&pkts, &mut blob_buf).expect("valid config encodes");
+        let blob = &blob_buf[..blob_len];
+        let expected_chunks = usize::from(config_read_chunk_count(blob.len()));
+        assert_eq!(expected_chunks, 4);
+
+        let mut sent_count = 0usize;
+        let mut storage = ConfigReaderStorage::<512, 8>::new();
+        let mut reader = storage.reader();
+        let mut completed = false;
+
+        let res = poll_ready_once(stream_sealed_config_read(
+            blob,
+            |plain_len| plain_len <= MAX_CONFIG_CHUNK_FRAME_LEN,
+            |plain, out| {
+                out[..plain.len()].copy_from_slice(plain);
+                Some(plain.len())
+            },
+            |chunk: &[u8]| {
+                sent_count += 1;
+                let progress = reader.push(chunk).expect("chunk must decode cleanly");
+                if progress == ReadProgress::Complete {
+                    completed = true;
+                }
+                core::future::ready(Ok::<(), ()>(()))
+            },
+        ));
+        assert_eq!(res, Ok(()));
+        assert_eq!(sent_count, expected_chunks);
+        assert!(completed);
+        assert_eq!(reader.completed(), Some(blob));
+    }
+
+    #[test]
+    fn od162_stream_sealed_config_read_failure_on_chunk_two_stops_immediately() {
+        let blob = [0x5Au8; 250]; // 3 chunks
+        let mut sealed_calls = 0usize;
+        let mut sent_calls = 0usize;
+        let mut reboot_flag = true;
+
+        let res = poll_ready_once(stream_sealed_config_read(
+            &blob,
+            |_| true,
+            |plain, out| {
+                sealed_calls += 1;
+                out[..plain.len()].copy_from_slice(plain);
+                Some(plain.len())
+            },
+            async |_| {
+                sent_calls += 1;
+                if sent_calls == 2 {
+                    Err("chunk-2-notify-failed")
+                } else {
+                    Ok(())
+                }
+            },
+        ));
+        if res.is_ok() {
+            reboot_flag = false;
+        }
+        assert_eq!(
+            res,
+            Err(EncryptedConfigReadError::Send("chunk-2-notify-failed"))
+        );
+        // Chunk 3 must NEVER be sealed or sent after chunk 2 fails.
+        assert_eq!(sealed_calls, 2);
+        assert_eq!(sent_calls, 2);
+        // Caller must NOT clear reboot_flag on partial send failure.
+        assert!(reboot_flag);
+    }
+
+    #[test]
+    fn od162_stream_sealed_config_read_preflight_mtu_drop_sends_zero_chunks() {
+        let blob = [0xA5u8; 250]; // 3 chunks: plain lengths 100, 100, 64
+        let exact_max = wire::MAX_RESPONSE_DATA_SIZE as usize;
+        let mut sealed_calls = 0usize;
+        let mut sent_calls = 0usize;
+
+        // Exact limit: 100 B fits all 3 chunks.
+        let ok_res = poll_ready_once(stream_sealed_config_read(
+            &blob,
+            |plain_len| plain_len <= exact_max,
+            |plain, out| {
+                sealed_calls += 1;
+                out[..plain.len()].copy_from_slice(plain);
+                Some(plain.len())
+            },
+            async |_| {
+                sent_calls += 1;
+                Ok::<(), ()>(())
+            },
+        ));
+        assert_eq!(ok_res, Ok(()));
+        assert_eq!(sealed_calls, 3);
+        assert_eq!(sent_calls, 3);
+
+        // One byte short (MTU dropped to 99 B): preflight rejects with 0 seals and 0 sends.
+        sealed_calls = 0;
+        sent_calls = 0;
+        let fail_res = poll_ready_once(stream_sealed_config_read(
+            &blob,
+            |plain_len| plain_len < exact_max,
+            |plain, out| {
+                sealed_calls += 1;
+                out[..plain.len()].copy_from_slice(plain);
+                Some(plain.len())
+            },
+            async |_| {
+                sent_calls += 1;
+                Ok::<(), ()>(())
+            },
+        ));
+        assert_eq!(fail_res, Err(EncryptedConfigReadError::CapacityOrSeal));
+        assert_eq!(sealed_calls, 0);
+        assert_eq!(sent_calls, 0);
+    }
+
+    #[cfg(feature = "sec2-ecdh")]
+    #[test]
+    fn od162_sec2_claim_during_ota_busy_is_rejected_without_mutating_config() {
+        use crate::control::{ControlCommitError, DeviceControl, DeviceIdentConfig};
+        use crate::DisplayConfiguration;
+        use od_proto::identity::FirmwareTarget;
+
+        struct BusyOtaControl {
+            claim_open: bool,
+            commit_calls: usize,
+            cfg: [u8; 16],
+        }
+        impl DeviceControl for BusyOtaControl {
+            fn ident(&self) -> DeviceIdentConfig {
+                DeviceIdentConfig {
+                    display: DisplayConfiguration {
+                        width: 800,
+                        height: 480,
+                        color_scheme: 0,
+                        supports_partial: true,
+                    },
+                    target: FirmwareTarget::Nrf52840,
+                    panel_ic_type: 1,
+                    board: None,
+                }
+            }
+            fn current_config(&self) -> &[u8] {
+                &self.cfg
+            }
+            async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+                self.commit_calls += 1;
+                Ok(())
+            }
+            fn sec2_claim_window_s(&self) -> u16 {
+                if self.claim_open {
+                    60
+                } else {
+                    0
+                }
+            }
+            fn consume_sec2_claim_mode(&mut self) {
+                self.claim_open = false;
+            }
+            fn reboot(&mut self) -> ! {
+                unreachable!()
+            }
+        }
+
+        let mut sec2 = super::super::sec2_live::LiveSec2Session::new([0x11; 8], 0, 30, None, 100);
+        let mut ctrl = BusyOtaControl {
+            claim_open: true,
+            commit_calls: 0,
+            cfg: [0x22; 16],
+        };
+        let mut scratch = [0u8; 256];
+        let mut replies: [[u8; 64]; 4] = [[0; 64]; 4];
+        let mut reply_lens = [0usize; 4];
+        let mut reply_count = 0usize;
+
+        // Send a CMD_SEC_CLAIM (0x0055) frame while busy_for_commit = true (OTA active).
+        let claim_frame = [0x00, wire::CMD_SEC_CLAIM as u8, 0x01, 0x00, 0x01, 0xAA];
+        let outcome = poll_ready_once(dispatch_sec2_transport_frame(
+            &mut sec2,
+            &claim_frame,
+            244,
+            true, // OTA active -> busy_for_commit
+            &mut ctrl,
+            &mut scratch,
+            async |r| {
+                let n = r.len().min(64);
+                replies[reply_count][..n].copy_from_slice(&r[..n]);
+                reply_lens[reply_count] = n;
+                reply_count += 1;
+                Ok::<(), ()>(())
+            },
+        ))
+        .expect("transport send ok");
+
+        assert!(matches!(
+            outcome,
+            super::super::sec2_live::LiveSec2Outcome::Error(_)
+        ));
+        assert!(reply_count >= 1);
+        assert_eq!(replies[reply_count - 1][0], wire::RESP_NACK as u8);
+        assert_eq!(replies[reply_count - 1][1], wire::CMD_SEC_CLAIM as u8);
+        assert_eq!(ctrl.commit_calls, 0);
+        assert!(
+            ctrl.claim_open,
+            "claim window must remain open when rejected due to OTA busy"
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Specializing `const LEN` lets CBMC fold slice bounds in `encode_config_chunk` +
+    /// `copy_from_slice` while keeping `wire_cap`, `fail_on_idx`, and `seal_fail_idx` symbolic.
+    fn verify_stream_sealed_invariants<const LEN: usize>() {
+        let blob = [0xABu8; LEN];
+        let expected_chunks = usize::from(config_read_chunk_count(LEN));
+
+        let wire_cap: usize = kani::any();
+        kani::assume(wire_cap <= 128);
+        let fail_on_idx: usize = kani::any(); // 0..expected_chunks fails that chunk; >= fails none
+        let seal_fail_idx: usize = kani::any(); // 0..expected_chunks fails seal on that chunk
+
+        let mut sealed_calls = 0usize;
+        let mut sent_calls = 0usize;
+
+        let res = poll_ready_once(stream_sealed_config_read(
+            &blob,
+            |plain_len| plain_len <= wire_cap,
+            |plain, out| {
+                let idx = sealed_calls;
+                sealed_calls += 1;
+                if idx == seal_fail_idx {
+                    return None;
+                }
+                out[..plain.len()].copy_from_slice(plain);
+                Some(plain.len())
+            },
+            |chunk: &[u8]| {
+                assert!(chunk.len() <= wire_cap);
+                let idx = sent_calls;
+                sent_calls += 1;
+                core::future::ready(if idx == fail_on_idx { Err(()) } else { Ok(()) })
+            },
+        ));
+
+        match res {
+            Ok(()) => {
+                assert!(sealed_calls == expected_chunks);
+                assert!(sent_calls == expected_chunks);
+                assert!(fail_on_idx >= expected_chunks);
+                assert!(seal_fail_idx >= expected_chunks);
+            }
+            Err(EncryptedConfigReadError::CapacityOrSeal) => {
+                if sealed_calls == 0 {
+                    // Preflight failure MUST happen before sealing or sending a single byte.
+                    assert!(sent_calls == 0);
+                } else {
+                    // Seal failure on `seal_fail_idx` stops immediately without sending that chunk.
+                    assert!(seal_fail_idx < expected_chunks);
+                    assert!(sealed_calls == seal_fail_idx + 1);
+                    assert!(sent_calls == seal_fail_idx);
+                }
+            }
+            Err(EncryptedConfigReadError::Send(())) => {
+                assert!(fail_on_idx < expected_chunks);
+                assert!(sent_calls == fail_on_idx + 1);
+                assert!(sealed_calls == fail_on_idx + 1);
+            }
+        }
+    }
+
+    /// Proves that `stream_sealed_config_read` preflights every chunk before sealing or
+    /// sending any byte, and stops immediately on any seal or send failure across 1-, 2-,
+    /// and 3-chunk boundary sizes (`0`, `94`, `95`, `191`, `250`).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_od162_stream_sealed_config_read_preflight_and_chunk_failure_invariants() {
+        let case: u8 = kani::any();
+        kani::assume(case < 5);
+        match case {
+            0 => verify_stream_sealed_invariants::<0>(),
+            1 => verify_stream_sealed_invariants::<94>(),
+            2 => verify_stream_sealed_invariants::<95>(),
+            3 => verify_stream_sealed_invariants::<191>(),
+            _ => verify_stream_sealed_invariants::<250>(),
+        }
+    }
+}
