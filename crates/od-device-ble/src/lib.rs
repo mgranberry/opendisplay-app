@@ -1399,6 +1399,97 @@ impl<'a> WireStage<'a> {
     }
 }
 
+/// Outcome of admitting one incoming BLE packet during `DisplaySink::begin_frame()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagedRxAction {
+    /// Non-sequential or non-pipe frame parked until `begin_frame()` completes.
+    Parked,
+    /// In-order `CMD_PIPE_WRITE_DATA` frame staged; no SACK due yet.
+    Staged,
+    /// In-order `CMD_PIPE_WRITE_DATA` frame staged; caller should notify `sack_buf[..len]`
+    /// and call [`StagedPipeRx::mark_sack_sent`] once transmitted.
+    SendSack { len: usize },
+}
+
+/// Owns staged `CMD_PIPE_WRITE_DATA` buffering and SACK accounting during
+/// `DisplaySink::begin_frame()` so `serve_client` stays focused on connection
+/// lifetime, deadlines, and teardown ordering.
+struct StagedPipeRx<'a> {
+    stage: WireStage<'a>,
+    ack_every: Option<u8>,
+    next_seq: u8,
+    staged_count: usize,
+    since_ack: u8,
+    acked_count: usize,
+    parked_pkt: Option<DevicePacket>,
+}
+
+impl<'a> StagedPipeRx<'a> {
+    fn new(buf: &'a mut [u8], ack_every: Option<u8>) -> Self {
+        Self {
+            stage: WireStage::new(buf),
+            ack_every,
+            next_seq: 0,
+            staged_count: 0,
+            since_ack: 0,
+            acked_count: 0,
+            parked_pkt: None,
+        }
+    }
+
+    fn can_rx(&self) -> bool {
+        self.ack_every.is_some() && self.parked_pkt.is_none() && self.stage.has_room()
+    }
+
+    fn record_packet(
+        &mut self,
+        pkt: DevicePacket,
+        sack_buf: &mut [u8; MAX_DEVICE_REPLY_LEN],
+    ) -> StagedRxAction {
+        let bytes = pkt.as_slice();
+        let is_in_order_pipe_data = bytes.len() >= 4
+            && bytes[0] == 0
+            && u32::from(bytes[1]) == wire::CMD_PIPE_WRITE_DATA
+            && bytes[2] == self.next_seq;
+        if is_in_order_pipe_data && self.stage.push(bytes) {
+            let seq_acked = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.staged_count = self.staged_count.saturating_add(1);
+            self.since_ack = self.since_ack.saturating_add(1);
+            if self.since_ack >= self.ack_every.unwrap_or(u8::MAX) {
+                let ack_mask =
+                    od_proto::pipe_receiver::contiguous_sack_mask(self.staged_count as u32);
+                if let Ok(len) =
+                    ResponseEncoder::encode_pipe_data_ack(seq_acked, ack_mask, sack_buf)
+                {
+                    return StagedRxAction::SendSack { len };
+                }
+            }
+            StagedRxAction::Staged
+        } else {
+            self.parked_pkt = Some(pkt);
+            StagedRxAction::Parked
+        }
+    }
+
+    fn mark_sack_sent(&mut self) {
+        self.acked_count = self.staged_count;
+        self.since_ack = 0;
+    }
+
+    fn is_already_acked(&self, is_staged_frame: bool, replay_idx: usize) -> bool {
+        is_staged_frame && replay_idx < self.acked_count
+    }
+
+    fn next_frame(&self, cursor: &mut usize) -> Option<&[u8]> {
+        self.stage.next_frame(cursor)
+    }
+
+    fn take_parked(&mut self) -> Option<DevicePacket> {
+        self.parked_pkt.take()
+    }
+}
+
 /// One cooperative client future backed by a display-wide shared receiver.
 /// Dropping the future retires its connection generation.
 struct BleControlAdapter<'a, S, P> {
@@ -2389,12 +2480,7 @@ where
                     let bf_start = Instant::now();
                     upload_start = Some(bf_start);
                     let ack_every = client.pipe_ack_every();
-                    let mut stage = WireStage::new(wire_stage);
-                    let mut next_seq: u8 = 0;
-                    let mut staged_count: usize = 0;
-                    let mut since_ack: u8 = 0;
-                    let mut acked_count: usize = 0;
-                    let mut parked_pkt: Option<DevicePacket> = None;
+                    let mut staged_rx = StagedPipeRx::new(wire_stage, ack_every);
                     let mut peer_failed = false;
 
                     // `bf_fut` holds `&mut sink` for its entire lifetime, so Rust's
@@ -2403,9 +2489,7 @@ where
                     let bf_res = {
                         let mut bf_fut = core::pin::pin!(sink.begin_frame(bf_display, bf_rect));
                         loop {
-                            let can_rx =
-                                ack_every.is_some() && parked_pkt.is_none() && stage.has_room();
-                            if !can_rx {
+                            if !staged_rx.can_rx() {
                                 break Some(bf_fut.await);
                             }
                             match select(
@@ -2443,49 +2527,29 @@ where
                                         }
                                     }
                                     if let Some(pkt) = rx_pkt {
-                                        let bytes = pkt.as_slice();
-                                        let is_in_order_pipe_data = bytes.len() >= 4
-                                            && bytes[0] == 0
-                                            && u32::from(bytes[1]) == wire::CMD_PIPE_WRITE_DATA
-                                            && bytes[2] == next_seq;
-                                        if is_in_order_pipe_data && stage.push(bytes) {
-                                            let seq_acked = next_seq;
-                                            next_seq = next_seq.wrapping_add(1);
-                                            staged_count = staged_count.saturating_add(1);
-                                            since_ack = since_ack.saturating_add(1);
-                                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                                            if since_ack >= ack_every.unwrap_or(u8::MAX) {
-                                                let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
-                                                let ack_mask =
-                                                    od_proto::pipe_receiver::contiguous_sack_mask(
-                                                        staged_count as u32,
-                                                    );
-                                                if let Ok(len) =
-                                                    ResponseEncoder::encode_pipe_data_ack(
-                                                        seq_acked,
-                                                        ack_mask,
-                                                        &mut sack_buf,
-                                                    )
-                                                {
-                                                    if !try_notify_bounded(
-                                                        command,
-                                                        connection,
-                                                        &sack_buf[..len],
-                                                        deadline,
-                                                    )
-                                                    .await
-                                                    {
-                                                        peer_failed = true;
-                                                        break None;
-                                                    }
-                                                    timings.sacks_tx =
-                                                        timings.sacks_tx.saturating_add(1);
-                                                    acked_count = staged_count;
-                                                    since_ack = 0;
-                                                }
+                                        let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+                                        match staged_rx.record_packet(pkt, &mut sack_buf) {
+                                            StagedRxAction::Parked => {}
+                                            StagedRxAction::Staged => {
+                                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                                             }
-                                        } else {
-                                            parked_pkt = Some(pkt);
+                                            StagedRxAction::SendSack { len } => {
+                                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                                if !try_notify_bounded(
+                                                    command,
+                                                    connection,
+                                                    &sack_buf[..len],
+                                                    deadline,
+                                                )
+                                                .await
+                                                {
+                                                    peer_failed = true;
+                                                    break None;
+                                                }
+                                                timings.sacks_tx =
+                                                    timings.sacks_tx.saturating_add(1);
+                                                staged_rx.mark_sack_sent();
+                                            }
                                         }
                                     }
                                 }
@@ -2565,10 +2629,10 @@ where
                         let mut replay_failed = false;
                         let mut cursor = 0usize;
                         let mut replay_idx: usize = 0;
-                        let mut parked_slot = parked_pkt;
+                        let mut parked_slot = staged_rx.take_parked();
                         loop {
                             let (pkt, is_staged_frame) =
-                                if let Some(frame_bytes) = stage.next_frame(&mut cursor) {
+                                if let Some(frame_bytes) = staged_rx.next_frame(&mut cursor) {
                                     let Ok(pkt) = DevicePacket::copy_from(frame_bytes) else {
                                         replay_idx = replay_idx.saturating_add(1);
                                         continue;
@@ -2599,7 +2663,8 @@ where
                                 .await;
                             if let Ok(result) = pkt_res {
                                 let dispatch_us = pkt_start.elapsed().as_micros();
-                                let already_acked = is_staged_frame && replay_idx < acked_count;
+                                let already_acked =
+                                    staged_rx.is_already_acked(is_staged_frame, replay_idx);
                                 let reply_bytes = result.response();
                                 let mut sack_emitted = false;
                                 if !reply_bytes.is_empty()
@@ -3910,6 +3975,80 @@ mod tests {
         assert_eq!(timings.ooo_frames, 1);
         assert_eq!(timings.dup_frames, 1);
     }
+
+    #[test]
+    fn od162_item11_staged_pipe_rx_stages_sacks_and_parks_ooo_or_control() {
+        let mut stage_buf = [0u8; 2 * (2 + CHARACTERISTIC_CAPACITY)];
+        let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+
+        // Non-pipe mode never accepts staged rx.
+        let non_pipe = StagedPipeRx::new(&mut stage_buf, None);
+        assert!(!non_pipe.can_rx());
+
+        // Pipe mode with ack_every = 2.
+        let mut rx = StagedPipeRx::new(&mut stage_buf, Some(2));
+        assert!(rx.can_rx());
+
+        let p0 =
+            DevicePacket::copy_from(&[0x00, wire::CMD_PIPE_WRITE_DATA as u8, 0, 0xAA]).unwrap();
+        let p1 =
+            DevicePacket::copy_from(&[0x00, wire::CMD_PIPE_WRITE_DATA as u8, 1, 0xBB]).unwrap();
+        let p_ooo =
+            DevicePacket::copy_from(&[0x00, wire::CMD_PIPE_WRITE_DATA as u8, 3, 0xDD]).unwrap();
+
+        assert_eq!(rx.record_packet(p0, &mut sack_buf), StagedRxAction::Staged);
+        assert!(!rx.is_already_acked(true, 0));
+        assert!(rx.can_rx());
+
+        let act = rx.record_packet(p1, &mut sack_buf);
+        let StagedRxAction::SendSack { len } = act else {
+            panic!("expected SendSack on 2nd in-order frame, got {act:?}");
+        };
+        assert_eq!(len, 7);
+        assert_eq!(sack_buf[0], wire::RESP_ACK as u8);
+        assert_eq!(sack_buf[1], wire::CMD_PIPE_WRITE_DATA as u8);
+        assert_eq!(sack_buf[2], 1); // seq_acked = 1
+                                    // Until mark_sack_sent() is called, frames are NOT considered acked.
+        assert!(!rx.is_already_acked(true, 0));
+        rx.mark_sack_sent();
+        assert!(rx.is_already_acked(true, 0));
+        assert!(rx.is_already_acked(true, 1));
+        assert!(!rx.is_already_acked(false, 0));
+
+        // Small 4-byte frames still leave room for another full CHARACTERISTIC_CAPACITY frame.
+        assert!(rx.can_rx());
+
+        // Even if called directly with an OOO frame, it is parked rather than staged.
+        assert_eq!(
+            rx.record_packet(p_ooo, &mut sack_buf),
+            StagedRxAction::Parked
+        );
+        // Once a packet is parked, can_rx() must be false until replay drains it.
+        assert!(!rx.can_rx());
+        let parked = rx.take_parked().expect("OOO frame must be parked");
+        assert_eq!(
+            parked.as_slice(),
+            &[0x00, wire::CMD_PIPE_WRITE_DATA as u8, 3, 0xDD]
+        );
+        assert!(rx.can_rx());
+
+        // Exact-capacity boundary: 1 byte less than `2 + CHARACTERISTIC_CAPACITY` disables can_rx().
+        let mut tiny_buf = [0u8; 2 + CHARACTERISTIC_CAPACITY - 1];
+        let tiny_rx = StagedPipeRx::new(&mut tiny_buf, Some(1));
+        assert!(!tiny_rx.can_rx());
+
+        // Replay yields the 2 staged frames in order.
+        let mut cursor = 0usize;
+        assert_eq!(
+            rx.next_frame(&mut cursor),
+            Some(&[0x00, wire::CMD_PIPE_WRITE_DATA as u8, 0, 0xAA][..])
+        );
+        assert_eq!(
+            rx.next_frame(&mut cursor),
+            Some(&[0x00, wire::CMD_PIPE_WRITE_DATA as u8, 1, 0xBB][..])
+        );
+        assert_eq!(rx.next_frame(&mut cursor), None);
+    }
 }
 
 #[cfg(kani)]
@@ -3970,5 +4109,54 @@ mod kani_dispatch_proofs {
         assert!(timings.sacks_tx == prev_sacks.saturating_add(u32::from(sack_emitted)));
         assert!(timings.ooo_frames == prev_ooo.saturating_add(u32::from(pipe_ooo)));
         assert!(timings.dup_frames == prev_dup.saturating_add(u32::from(pipe_dup)));
+    }
+
+    /// Proves `StagedPipeRx` only advances `next_seq`/`staged_count`/`since_ack` on
+    /// in-order `CMD_PIPE_WRITE_DATA`, never marks frames acked before `mark_sack_sent`,
+    /// and parks non-sequential or non-pipe frames without corrupting staged counts.
+    #[kani::proof]
+    fn proof_od162_staged_pipe_rx_invariants() {
+        let mut stage_buf = [0u8; 2 * (2 + CHARACTERISTIC_CAPACITY)];
+        let mut sack_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        let ack_every: u8 = kani::any();
+        kani::assume(ack_every >= 1 && ack_every <= 4);
+        let op: u8 = kani::any();
+        let seq: u8 = kani::any();
+        let mark_sent: bool = kani::any();
+
+        let mut rx = StagedPipeRx::new(&mut stage_buf, Some(ack_every));
+        rx.next_seq = kani::any();
+        let start_seq = rx.next_seq;
+        let pkt = DevicePacket::copy_from(&[0x00, op, seq, 0x42]).unwrap();
+        let action = rx.record_packet(pkt, &mut sack_buf);
+
+        let is_expected = u32::from(op) == wire::CMD_PIPE_WRITE_DATA && seq == start_seq;
+        if is_expected {
+            assert!(rx.next_seq == start_seq.wrapping_add(1));
+            assert!(rx.staged_count == 1);
+            assert!(rx.since_ack == 1);
+            assert!(rx.parked_pkt.is_none());
+            assert!(!rx.is_already_acked(true, 0));
+            if ack_every == 1 {
+                assert!(matches!(action, StagedRxAction::SendSack { len: 7 }));
+                if mark_sent {
+                    rx.mark_sack_sent();
+                    assert!(rx.acked_count == 1);
+                    assert!(rx.since_ack == 0);
+                    assert!(rx.is_already_acked(true, 0));
+                    assert!(!rx.is_already_acked(false, 0));
+                }
+            } else {
+                assert!(matches!(action, StagedRxAction::Staged));
+            }
+        } else {
+            assert!(matches!(action, StagedRxAction::Parked));
+            assert!(rx.next_seq == start_seq);
+            assert!(rx.staged_count == 0);
+            assert!(rx.since_ack == 0);
+            assert!(rx.acked_count == 0);
+            assert!(!rx.can_rx());
+            assert!(rx.parked_pkt.is_some());
+        }
     }
 }
