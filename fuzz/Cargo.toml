@@ -1,0 +1,50 @@
+[package]
+name = "od-proto-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+od-proto = { path = "../crates/od-proto" }
+od-host = { path = "../crates/od-host", default-features = false }
+
+[[bin]]
+name = "fuzz_response_aliases"
+path = "fuzz_targets/fuzz_response_aliases.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_tlv"
+path = "fuzz_targets/fuzz_config_tlv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pipe_sack"
+path = "fuzz_targets/fuzz_pipe_sack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_direct_fallback"
+path = "fuzz_targets/fuzz_direct_fallback.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_inflate_differential"
+path = "fuzz_targets/fuzz_inflate_differential.rs"
+test = false
+doc = false
+bench = false
