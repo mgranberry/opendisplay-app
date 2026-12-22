@@ -21,21 +21,21 @@ use od_host::lan::{
     LAN_MAX_PAYLOAD, UDP_THREAD_MAX_PAYLOAD,
 };
 use od_host::update::{
-    AsyncClock, AsyncTransport, Diff, Display, IndexedFrame, UpdateError, UpdateEventKind,
-    UpdateKind, UpdateOptions,
+    AsyncClock, AsyncTransport, Diff, Display, UpdateError, UpdateEventKind, UpdateKind,
+    UpdateOptions,
 };
-use od_imaging::{ColorScheme, FrameLayout};
-use od_photo::{
-    dither_image_bytes, DecodeLimits, DitherAlgorithm, FitMode, Rotation, SourceTransform,
-};
+use od_imaging::ColorScheme;
 
-use crate::api::resolve_render_settings;
 use crate::ble::{
-    build_probed_tag_config, device_cache, plan_bridge_upload, remap_gray4_pixels,
-    resolve_device_palette, resolve_probed_scheme, resolve_upload_scheme_and_mode,
-    BridgeUploadPlan, ProbedDisplayConfig, TransferSessionReport, BLE_TIMEOUT_BUDGET,
+    device_cache, resolve_probed_scheme, BridgeUploadPlan, ProbedDisplayConfig,
+    TransferSessionReport, BLE_TIMEOUT_BUDGET,
 };
+use crate::cache::{PhysicalTargetId, RouteAlias, RouteBudget, RouteKindTag, SendRequest};
 use crate::lease::check_or_acquire_route_lease;
+use crate::prepare::{
+    assemble_and_cache_probe_result, cache_session_probe_result, dither_upload_source,
+    prepare_upload_request, UploadImageSettings, UploadImageSource, UploadPreparationInput,
+};
 use crate::progress::{upload_progress_phase, JobProgressGuard, UPLOAD_PROGRESS_START};
 
 enum Select2<A, B> {
@@ -419,37 +419,7 @@ pub fn lan_probe_tag(
         return Err("probe did not produce probed state".to_owned());
     };
 
-    let (panel_w, panel_h) = snap.panel.unwrap_or((0, 0));
-    let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
-    let probed_cfg = build_probed_tag_config(
-        &device_key,
-        config_read_ok,
-        panel_w,
-        panel_h,
-        probed_scheme,
-        &snap,
-    );
-
-    if panel_w > 0 && panel_h > 0 {
-        let palette = resolve_device_palette(&device_key, probed_scheme, None, &snap.calibrations)?;
-        let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .known_panels
-            .insert(device_key.clone(), (panel_w, panel_h, probed_scheme));
-        cache
-            .known_palettes
-            .insert((device_key.clone(), probed_scheme as u8, None), palette);
-        cache
-            .known_configs
-            .insert(device_key.clone(), probed_cfg.clone());
-        if config_read_ok {
-            cache
-                .known_snapshots
-                .insert(device_key, snap.as_ref().clone());
-        }
-    }
-
-    Ok(probed_cfg)
+    assemble_and_cache_probe_result(&RouteAlias::new(&device_key), config_read_ok, &snap, false)
 }
 
 pub fn lan_run_upload_session(
@@ -495,29 +465,12 @@ pub fn lan_run_upload_session(
             .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
         let endpoint = format!("{}:{}", req.host, req.port);
         let transport = LanTransport::new(&endpoint, clock.clone(), req.use_udp);
-        let cached_snap = {
-            let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .known_snapshots
-                .get(&req.device_key)
-                .or_else(|| {
-                    let stripped = req
-                        .device_key
-                        .strip_prefix("lan:")
-                        .or_else(|| req.device_key.strip_prefix("ble:"))
-                        .unwrap_or(&req.device_key);
-                    cache
-                        .known_snapshots
-                        .get(&stripped.to_ascii_lowercase())
-                        .or_else(|| cache.known_snapshots.get(&stripped.to_ascii_uppercase()))
-                        .or_else(|| {
-                            cache
-                                .known_snapshots
-                                .get(&format!("lan:{}", stripped.to_ascii_uppercase()))
-                        })
-                })
-                .cloned()
-        };
+        let route_alias = RouteAlias::new(&req.device_key);
+        let target_id = PhysicalTargetId::canonicalize(&route_alias);
+        let cached_snap = device_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_snapshot(&target_id);
         let probe_state = if let Some(snap) = cached_snap {
             coord.seed_cached_snapshot(dev, &snap);
             LanProbeState::Probed {
@@ -562,98 +515,80 @@ pub fn lan_run_upload_session(
     if panel_w == 0 || panel_h == 0 {
         return Err("panel dimensions unknown after LAN ReadConfig".to_owned());
     }
+    let route_alias = RouteAlias::new(&req.device_key);
     let probed_scheme = snap_opt
         .as_ref()
         .map(|s| resolve_probed_scheme(s, req.color_scheme_wire))
         .unwrap_or_else(|| {
             ColorScheme::from_display_config(req.color_scheme_wire).unwrap_or(ColorScheme::Mono1Bpp)
         });
-    let (scheme, resolved_drive_mode) = resolve_upload_scheme_and_mode(
-        snap_opt.as_ref(),
-        probed_scheme,
-        req.color_scheme_wire,
-        req.drive_mode,
-    )?;
 
     if let LanProbeState::Probed {
         snap,
         config_read_ok,
     } = &session.probe_state
     {
-        let probed_cfg = build_probed_tag_config(
-            &req.device_key,
+        cache_session_probe_result(
+            &route_alias,
             *config_read_ok,
-            panel_w,
-            panel_h,
+            (panel_w, panel_h),
             probed_scheme,
             snap,
+            false,
         );
-        let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .known_configs
-            .insert(req.device_key.clone(), probed_cfg);
-        if *config_read_ok {
-            cache
-                .known_snapshots
-                .insert(req.device_key.clone(), snap.as_ref().clone());
-        }
     }
 
-    progress.panel_width = panel_w;
-    progress.panel_height = panel_h;
-    progress.color_scheme_wire = scheme as u8;
-    progress.emit("dithering", 0.22, 0, 0, 0);
+    let prep_input = UploadPreparationInput {
+        job_id: req.job_id,
+        route_alias,
+        width_hint: req.width,
+        height_hint: req.height,
+        color_scheme_wire: req.color_scheme_wire,
+        drive_mode: req.drive_mode,
+        source: UploadImageSource::from_parts(None, Vec::new(), req.encoded_image.clone()),
+        settings: UploadImageSettings {
+            rotation_deg: req.rotation_deg,
+            fit_mode: req.fit_mode.clone(),
+            contrast: req.contrast,
+            auto_contrast: req.auto_contrast,
+            algorithm: req.algorithm.clone(),
+            refresh_mode: req.refresh_mode.clone(),
+        },
+    };
+    let prepared = prepare_upload_request(
+        &prep_input,
+        snap_opt.as_ref(),
+        (panel_w, panel_h),
+        probed_scheme,
+        config_read_ok,
+        |pw, ph, scheme, palette, source, settings| {
+            progress.panel_width = pw;
+            progress.panel_height = ph;
+            progress.color_scheme_wire = scheme as u8;
+            progress.emit("dithering", 0.22, 0, 0, 0);
+            dither_upload_source(pw, ph, scheme, &palette, source, settings)
+        },
+    )?;
 
-    let calibrations = snap_opt
-        .as_ref()
-        .map(|s| s.calibrations.as_slice())
-        .unwrap_or(&[]);
-    let palette =
-        resolve_device_palette(&req.device_key, scheme, resolved_drive_mode, calibrations)?;
-    let algorithm = req
-        .algorithm
-        .parse::<DitherAlgorithm>()
-        .unwrap_or(DitherAlgorithm::Burkes);
-    let contrast = if req.contrast.is_finite() && req.contrast >= 0.0 {
-        req.contrast
+    // Resolve live LAN/UDP route budget strictly at send time (`OD-170`).
+    let route_kind = if req.use_udp {
+        RouteKindTag::LanUdp
     } else {
-        1.0
+        RouteKindTag::LanTcp
     };
-    let settings =
-        resolve_render_settings(scheme, algorithm, contrast, 1.0, 1.0, req.auto_contrast);
-    let user_rotation = match req.rotation_deg % 360 {
-        90 => Rotation::Deg90,
-        180 => Rotation::Deg180,
-        270 => Rotation::Deg270,
-        _ => Rotation::Deg0,
-    };
-    let fit = req.fit_mode.parse::<FitMode>().unwrap_or(FitMode::Cover);
-    let transform = SourceTransform {
-        device_rotation: Rotation::Deg0,
-        user_rotation,
-        fit,
-        background_rgb: [255, 255, 255],
-    };
-    let (_norm, rendered) = dither_image_bytes(
-        &req.encoded_image,
-        panel_w,
-        panel_h,
-        transform,
-        DecodeLimits::default(),
-        &palette,
-        &settings,
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    let live_budget = RouteBudget::resolve(
+        route_kind,
+        effective_lan_max_payload(&req.host, req.use_udp),
+    )?;
+    let send_req = SendRequest::bind_route(prepared.target_id().clone(), prepared, live_budget);
+    let frame = send_req.prepared().frame();
+    let scheme = frame.scheme;
+    let raw_bytes = send_req.prepared().raw_bytes();
+    let upload_plan = send_req.prepared().upload_plan();
 
-    let mut pixels = rendered.canonical_pixels;
-    if scheme == ColorScheme::Gray4Bpp2 {
-        if let Some(target_map) = snap_opt.as_ref().and_then(|s| s.gray4_code_map) {
-            remap_gray4_pixels(&mut pixels, target_map);
-        }
-    }
-    let raw_bytes = scheme
-        .required_len(panel_w, panel_h)
-        .map_err(|e| format!("invalid frame dimensions: {e:?}"))? as u64;
+    progress.panel_width = frame.width;
+    progress.panel_height = frame.height;
+    progress.color_scheme_wire = scheme as u8;
 
     if !config_read_ok {
         session.coord.set_transfer_capabilities(
@@ -668,25 +603,6 @@ pub fn lan_run_upload_session(
     }
 
     let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
-    let kind = match req.refresh_mode.as_str() {
-        "fast" => UpdateKind::Fast,
-        "partial" => UpdateKind::Partial,
-        _ => UpdateKind::Full,
-    };
-    let frame = IndexedFrame {
-        width: panel_w,
-        height: panel_h,
-        scheme,
-        layout: FrameLayout::default(),
-        pixels,
-    };
-    let upload_plan = plan_bridge_upload(
-        &req.device_key,
-        snap_opt.as_ref(),
-        kind,
-        &frame,
-        resolved_drive_mode,
-    );
 
     let (display, mut driver) = Display::new(
         session.dev,
@@ -698,7 +614,7 @@ pub fn lan_run_upload_session(
     );
     if let BridgeUploadPlan::PartialWithFallback {
         etag, ref before, ..
-    } = upload_plan
+    } = *upload_plan
     {
         driver.seed_verified_baseline(etag, before.clone());
     }
@@ -708,7 +624,7 @@ pub fn lan_run_upload_session(
     let out = match block_on_pair(
         driver.run(),
         async {
-            match upload_plan {
+            match *upload_plan {
                 BridgeUploadPlan::PartialWithFallback {
                     ref before,
                     drive_mode,
@@ -716,7 +632,7 @@ pub fn lan_run_upload_session(
                     supports_partial,
                     ..
                 } => {
-                    let partial_res = match Diff::between(before, &frame) {
+                    let partial_res = match Diff::between(before, frame) {
                         Ok(diff) => {
                             display
                                 .update_with_options(
@@ -738,11 +654,11 @@ pub fn lan_run_upload_session(
                             device_cache()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .invalidate_baseline(&req.device_key);
+                                .invalidate_baseline(send_req.target_id());
                             display
                                 .update_with_options(
                                     UpdateKind::Full,
-                                    &frame,
+                                    frame,
                                     UpdateOptions {
                                         drive_mode: fallback_drive_mode,
                                         establish_baseline: supports_partial,
@@ -761,7 +677,7 @@ pub fn lan_run_upload_session(
                     display
                         .update_with_options(
                             kind,
-                            &frame,
+                            frame,
                             UpdateOptions {
                                 drive_mode,
                                 establish_baseline,
@@ -831,7 +747,7 @@ pub fn lan_run_upload_session(
     device_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record_upload_outcome(&req.device_key, &frame, &out);
+        .record_upload_outcome(send_req.target_id(), frame, &out);
     let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(TransferSessionReport {
         job_id: req.job_id,
@@ -839,8 +755,8 @@ pub fn lan_run_upload_session(
         device_key: req.device_key,
         simulated: false,
         att_mtu: None,
-        max_write_value: LAN_MAX_PAYLOAD as u32,
-        max_write_nr_value: LAN_MAX_PAYLOAD as u32,
+        max_write_value: send_req.route_budget().max_payload_bytes() as u32,
+        max_write_nr_value: send_req.route_budget().max_payload_bytes() as u32,
         config_read_ok,
         panel_width: panel_w,
         panel_height: panel_h,
@@ -934,10 +850,13 @@ mod tests {
 
     #[test]
     fn plan_bridge_upload_routes_mono_partial_via_verified_baseline_and_invalidates_on_gray4() {
+        use crate::prepare::plan_bridge_upload;
         use od_host::coordinator::types::DriveModeSummary;
-        use od_host::update::{UpdateOutcome, UpdateRunId};
+        use od_host::update::{IndexedFrame, UpdateOutcome, UpdateRunId};
+        use od_imaging::FrameLayout;
 
         let key = "test:PARTIAL_PLAN";
+        let target = PhysicalTargetId::canonicalize(&RouteAlias::new(key));
         let mono_frame = IndexedFrame {
             width: 24,
             height: 8,
@@ -1003,8 +922,9 @@ mod tests {
         device_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .invalidate_baseline(key);
-        let plan1 = plan_bridge_upload(key, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
+            .invalidate_baseline(&target);
+        let plan1 =
+            plan_bridge_upload(&target, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
         assert!(matches!(
             plan1,
             BridgeUploadPlan::Single {
@@ -1026,9 +946,10 @@ mod tests {
         device_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_upload_outcome(key, &mono_frame, &outcome);
+            .record_upload_outcome(&target, &mono_frame, &outcome);
 
-        let plan2 = plan_bridge_upload(key, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
+        let plan2 =
+            plan_bridge_upload(&target, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
         assert!(matches!(
             plan2,
             BridgeUploadPlan::PartialWithFallback {
@@ -1049,9 +970,10 @@ mod tests {
         device_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_upload_outcome(key, &gray4_frame, &outcome);
+            .record_upload_outcome(&target, &gray4_frame, &outcome);
         snap.drive_modes[1].requires_old_and_new_planes = true;
-        let plan3 = plan_bridge_upload(key, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
+        let plan3 =
+            plan_bridge_upload(&target, Some(&snap), UpdateKind::Full, &mono_frame, Some(1));
         assert!(matches!(
             plan3,
             BridgeUploadPlan::Single {
@@ -1063,7 +985,8 @@ mod tests {
 
         // 4) Non-1bpp primary panel (e.g. Solum Newton 2.6" BWRY) with 1bpp mono partial drive mode:
         // keeps drive_mode on baseline establishment and PartialWithFallback instead of dropping to BWRY.
-        let bwry_key = "test-plan-bwry-mono-partial";
+        let bwry_target =
+            PhysicalTargetId::canonicalize(&RouteAlias::new("test-plan-bwry-mono-partial"));
         let mut bwry_snap = snap.clone();
         bwry_snap.transfer_capabilities = TransferCapabilities {
             supports_pipe: true,
@@ -1094,9 +1017,9 @@ mod tests {
         device_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .invalidate_baseline(bwry_key);
+            .invalidate_baseline(&bwry_target);
         let bwry_p1 = plan_bridge_upload(
-            bwry_key,
+            &bwry_target,
             Some(&bwry_snap),
             UpdateKind::Partial,
             &mono_frame,
@@ -1113,9 +1036,9 @@ mod tests {
         device_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_upload_outcome(bwry_key, &mono_frame, &outcome);
+            .record_upload_outcome(&bwry_target, &mono_frame, &outcome);
         let bwry_p2 = plan_bridge_upload(
-            bwry_key,
+            &bwry_target,
             Some(&bwry_snap),
             UpdateKind::Partial,
             &mono_frame,
@@ -1142,7 +1065,7 @@ mod tests {
             rectangle_requires_full_frame: false,
         });
         let bwry_p3 = plan_bridge_upload(
-            bwry_key,
+            &bwry_target,
             Some(&bwry_snap),
             UpdateKind::Partial,
             &mono_frame,
@@ -1173,10 +1096,11 @@ mod tests {
         let (host, port_str) = endpoint.split_once(':').unwrap();
         let port: u16 = port_str.parse().unwrap();
         let key = "lan:FASTPATH".to_owned();
+        let target = PhysicalTargetId::canonicalize(&RouteAlias::new(&key));
         {
             let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-            cache.known_configs.insert(
-                key.clone(),
+            cache.seed_config_for_test(
+                &target,
                 ProbedDisplayConfig {
                     device_key: key.clone(),
                     config_read_ok: true,
@@ -1227,7 +1151,7 @@ mod tests {
         .unwrap();
         assert_eq!(report.outcome, "completed");
         let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let cached = cache.known_configs.get(&key).unwrap();
+        let cached = cache.lookup_config(&target).unwrap();
         assert!(cached.config_read_ok);
         assert_eq!(cached.friendly_name.as_deref(), Some("Kitchen"));
     }

@@ -324,10 +324,13 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
                         msd.format,
                         od_proto::identity::MsdFormat::V1 { flags, .. } if flags.reboot_flag()
                     ) {
+                        let target = crate::cache::PhysicalTargetId::canonicalize(
+                            &crate::cache::RouteAlias::new(&input.device_key),
+                        );
                         device_cache()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .invalidate_for_reboot(&input.device_key);
+                            .invalidate_for_reboot(&target);
                     }
                 }
             }
@@ -364,99 +367,34 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
 
 pub(crate) use crate::cache::{
     device_cache, discard_prepared_upload_frame, init_tag_cache_from_store_path,
-    PreparedUploadFrame, MAX_PREPARED_FRAMES,
 };
 
 /// Pre-dithers an upload frame *before* opening a BLE connection whenever the
-/// tag's [`DeviceSnapshot`] is already cached (`OD-154`). Returns `Ok(true)` if
-/// a frame was prepared and cached for `req.job_id`, or `Ok(false)` on cache miss.
+/// tag's [`DeviceSnapshot`] is already cached (`OD-154` / `OD-170`).
+/// Returns `Ok(true)` if a frame was prepared and published for `req.job_id`,
+/// or `Ok(false)` on cache miss or stale config revision.
 pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, String> {
-    if req.fixture_name.is_some() || (req.rgba.is_empty() && req.encoded_image.is_empty()) {
-        return Ok(false);
-    }
-    let (snap, config_generation) = {
-        let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let snap = cache
-            .known_snapshots
-            .get(&req.device_key)
-            .filter(|s| s.panel.is_some())
-            .cloned();
-        let gen = cache.config_generation(&req.device_key);
-        (snap, gen)
-    };
-    let Some(snap) = snap else {
-        return Ok(false);
-    };
-    let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
-    if panel_w == 0 || panel_h == 0 {
-        return Ok(false);
-    }
-    let probed_scheme = resolve_probed_scheme(&snap, req.color_scheme_wire);
-    let (scheme, resolved_drive_mode) = resolve_upload_scheme_and_mode(
-        Some(&snap),
-        probed_scheme,
-        req.color_scheme_wire,
-        req.drive_mode,
-    )?;
-    let palette = resolve_device_palette(
-        &req.device_key,
-        scheme,
-        resolved_drive_mode,
-        &snap.calibrations,
-    )?;
-    let palette_sha256 = palette.provenance().sha256;
-    let gray4_code_map = snap.gray4_code_map;
-    let mut frame = dither_upload_input(
-        panel_w,
-        panel_h,
-        scheme,
-        &palette,
-        &DitherInput {
-            rgba: req.rgba,
-            encoded_image: req.encoded_image,
+    crate::prepare::pre_prepare_upload_frame(crate::prepare::UploadPreparationInput {
+        job_id: req.job_id,
+        route_alias: crate::cache::RouteAlias::new(req.device_key),
+        width_hint: req.width,
+        height_hint: req.height,
+        color_scheme_wire: req.color_scheme_wire,
+        drive_mode: req.drive_mode,
+        source: crate::prepare::UploadImageSource::from_parts(
+            req.fixture_name,
+            req.rgba,
+            req.encoded_image,
+        ),
+        settings: crate::prepare::UploadImageSettings {
             rotation_deg: req.rotation_deg,
             fit_mode: req.fit_mode,
             contrast: req.contrast,
             auto_contrast: req.auto_contrast,
             algorithm: req.algorithm,
+            refresh_mode: req.refresh_mode,
         },
-    )?;
-    if frame.scheme == ColorScheme::Gray4Bpp2 {
-        if let Some(target_map) = gray4_code_map {
-            remap_gray4_pixels(&mut frame.pixels, target_map);
-        }
-    }
-    let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.config_generation(&req.device_key) != config_generation {
-        return Ok(false);
-    }
-    cache
-        .known_panels
-        .insert(req.device_key.clone(), (panel_w, panel_h, probed_scheme));
-    cache.known_palettes.insert(
-        (req.device_key.clone(), scheme as u8, resolved_drive_mode),
-        palette,
-    );
-    if cache.prepared_frames.len() >= MAX_PREPARED_FRAMES {
-        if let Some(evict_id) = cache.prepared_frames.keys().next().copied() {
-            cache.prepared_frames.remove(&evict_id);
-        }
-    }
-    cache.prepared_frames.insert(
-        req.job_id,
-        PreparedUploadFrame {
-            device_key: req.device_key,
-            width: panel_w,
-            height: panel_h,
-            scheme,
-            drive_mode: resolved_drive_mode,
-            config_generation,
-            palette_sha256,
-            gray4_code_map,
-            frame,
-        },
-    );
-    Ok(true)
+    })
 }
 
 pub use crate::lease::{
@@ -890,37 +828,12 @@ impl BleLinkHandle {
             ProbeResult::Cancelled => return Err("probe cancelled".to_owned()),
         };
 
-        let (panel_w, panel_h) = snap.panel.unwrap_or((0, 0));
-        let probed_scheme = resolve_probed_scheme(&snap, 0xFF);
-        let probed_cfg = build_probed_tag_config(
-            &device_key,
+        crate::prepare::assemble_and_cache_probe_result(
+            &crate::cache::RouteAlias::new(&device_key),
             config_read_ok,
-            panel_w,
-            panel_h,
-            probed_scheme,
             &snap,
-        );
-
-        if panel_w > 0 && panel_h > 0 {
-            let palette =
-                resolve_device_palette(&device_key, probed_scheme, None, &snap.calibrations)?;
-            let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .known_panels
-                .insert(device_key.clone(), (panel_w, panel_h, probed_scheme));
-            cache
-                .known_palettes
-                .insert((device_key.clone(), probed_scheme as u8, None), palette);
-            if config_read_ok {
-                cache
-                    .known_snapshots
-                    .insert(device_key.clone(), snap.clone());
-                cache.persist_snapshots_best_effort();
-            }
-            cache.known_configs.insert(device_key, probed_cfg.clone());
-        }
-
-        Ok(probed_cfg)
+            true,
+        )
     }
 
     pub async fn run_upload(
@@ -943,34 +856,33 @@ impl BleLinkHandle {
             inner.emit_progress("probing", 0.15, 0, 0, 0);
         }
 
-        let pre_dithered = device_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prepared_frames
-            .remove(&req.job_id);
+        let route_alias = crate::cache::RouteAlias::new(&req.device_key);
+        let target_id = crate::cache::PhysicalTargetId::canonicalize(&route_alias);
 
-        let spec_dither = if req.fixture_name.is_none() && pre_dithered.is_none() {
+        let spec_dither = if req.fixture_name.is_none() {
             let cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-            let dims = if req.width > 0 && req.height > 0 {
-                let cached = cache.known_panels.get(&req.device_key).copied();
-                let scheme = if req.color_scheme_wire == 0xFF {
-                    cached.map(|c| c.2).unwrap_or(ColorScheme::Mono1Bpp)
-                } else {
-                    ColorScheme::from_display_config(req.color_scheme_wire)
-                        .unwrap_or(ColorScheme::Mono1Bpp)
-                };
-                Some((req.width, req.height, scheme))
+            if cache.has_prepared_job(req.job_id) {
+                None
             } else {
-                cache.known_panels.get(&req.device_key).copied()
-            };
-            dims.and_then(|(w, h, scheme)| {
-                let pal = cache
-                    .known_palettes
-                    .get(&(req.device_key.clone(), scheme as u8, req.drive_mode))
-                    .cloned()
-                    .or_else(|| DisplayPalette::builtin(scheme).ok())?;
-                Some((w, h, scheme, pal))
-            })
+                let dims = if req.width > 0 && req.height > 0 {
+                    let cached = cache.lookup_panel(&target_id);
+                    let scheme = if req.color_scheme_wire == 0xFF {
+                        cached.map(|c| c.2).unwrap_or(ColorScheme::Mono1Bpp)
+                    } else {
+                        ColorScheme::from_display_config(req.color_scheme_wire)
+                            .unwrap_or(ColorScheme::Mono1Bpp)
+                    };
+                    Some((req.width, req.height, scheme))
+                } else {
+                    cache.lookup_panel(&target_id)
+                };
+                dims.and_then(|(w, h, scheme)| {
+                    let pal = cache
+                        .lookup_palette(&target_id, scheme, req.drive_mode)
+                        .or_else(|| DisplayPalette::builtin(scheme).ok())?;
+                    Some((w, h, scheme, pal))
+                })
+            }
         } else {
             None
         };
@@ -997,10 +909,7 @@ impl BleLinkHandle {
         let cached_snapshot = device_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .known_snapshots
-            .get(&req.device_key)
-            .filter(|s| s.panel.is_some())
-            .cloned();
+            .lookup_snapshot(&target_id);
         let mut was_fresh_probe = false;
         let ProbeOutput {
             coord,
@@ -1024,88 +933,63 @@ impl BleLinkHandle {
 
         let (panel_w, panel_h) = snap.panel.unwrap_or((req.width, req.height));
         let probed_scheme = resolve_probed_scheme(&snap, req.color_scheme_wire);
-        let (scheme, resolved_drive_mode) = resolve_upload_scheme_and_mode(
-            Some(&snap),
-            probed_scheme,
-            req.color_scheme_wire,
-            req.drive_mode,
-        )?;
         if panel_w > 0 && panel_h > 0 {
-            let probed_cfg = build_probed_tag_config(
-                &req.device_key,
+            crate::prepare::cache_session_probe_result(
+                &route_alias,
                 config_read_ok,
-                panel_w,
-                panel_h,
+                (panel_w, panel_h),
                 probed_scheme,
                 &snap,
+                was_fresh_probe,
             );
-            {
-                let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-                cache
-                    .known_configs
-                    .insert(req.device_key.clone(), probed_cfg);
-                if config_read_ok {
-                    cache
-                        .known_snapshots
-                        .insert(req.device_key.clone(), snap.clone());
-                    if was_fresh_probe {
-                        cache.persist_snapshots_best_effort();
-                    }
-                }
-            }
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_panel_width = panel_w;
             inner.active_panel_height = panel_h;
-            inner.active_color_scheme_wire = scheme as u8;
+            inner.active_color_scheme_wire = probed_scheme as u8;
             inner.emit_progress("probing", 0.20, 0, 0, 0);
         }
         let (att_mtu, max_write_value, max_write_nr_value) = self.limits_snapshot();
 
-        let (mut frame, already_remapped) = if let Some(name) = req.fixture_name.as_deref() {
-            (load_named_fixture(name)?, false)
-        } else {
-            if panel_w == 0 || panel_h == 0 {
-                return Err("panel dimensions unknown after ReadConfig".to_owned());
-            }
-            let palette = resolve_device_palette(
-                &req.device_key,
-                scheme,
-                resolved_drive_mode,
-                &snap.calibrations,
-            )?;
-            let palette_sha256 = palette.provenance().sha256;
-            let current_config_gen = {
-                let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
-                cache
-                    .known_panels
-                    .insert(req.device_key.clone(), (panel_w, panel_h, probed_scheme));
-                cache.known_palettes.insert(
-                    (req.device_key.clone(), scheme as u8, resolved_drive_mode),
-                    palette.clone(),
-                );
-                cache.config_generation(&req.device_key)
-            };
-            if let Some(prepared) = pre_dithered.filter(|p| {
-                p.matches(
-                    &req.device_key,
-                    panel_w,
-                    panel_h,
-                    scheme,
-                    resolved_drive_mode,
-                    current_config_gen,
-                    palette_sha256,
-                    snap.gray4_code_map,
-                )
-            }) {
-                (prepared.frame, true)
-            } else {
-                let f = match speculative_task.take() {
-                    Some(task) if task.matches(panel_w, panel_h, scheme, palette_sha256) => {
+        let prep_input = crate::prepare::UploadPreparationInput {
+            job_id: req.job_id,
+            route_alias: route_alias.clone(),
+            width_hint: req.width,
+            height_hint: req.height,
+            color_scheme_wire: req.color_scheme_wire,
+            drive_mode: req.drive_mode,
+            source: crate::prepare::UploadImageSource::from_parts(
+                req.fixture_name.clone(),
+                req.rgba.clone(),
+                req.encoded_image.clone(),
+            ),
+            settings: crate::prepare::UploadImageSettings {
+                rotation_deg: req.rotation_deg,
+                fit_mode: req.fit_mode.clone(),
+                contrast: req.contrast,
+                auto_contrast: req.auto_contrast,
+                algorithm: req.algorithm.clone(),
+                refresh_mode: req.refresh_mode.clone(),
+            },
+        };
+        let req_ref = &req;
+        let prepared = crate::prepare::prepare_upload_request_async(
+            &prep_input,
+            Some(&snap),
+            (panel_w, panel_h),
+            probed_scheme,
+            config_read_ok,
+            |pw, ph, scheme, palette| async move {
+                if let Some(name) = req_ref.fixture_name.as_deref() {
+                    return load_named_fixture(name);
+                }
+                let palette_sha256 = palette.provenance().sha256;
+                match speculative_task.take() {
+                    Some(task) if task.matches(pw, ph, scheme, palette_sha256) => {
                         self.inner
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .emit_progress("dithering", 0.22, 0, 0, 0);
-                        task.wait().await?
+                        task.wait().await
                     }
                     _ => {
                         self.inner
@@ -1113,51 +997,46 @@ impl BleLinkHandle {
                             .unwrap_or_else(|e| e.into_inner())
                             .emit_progress("dithering", 0.22, 0, 0, 0);
                         spawn_dither_task(
-                            panel_w,
-                            panel_h,
+                            pw,
+                            ph,
                             scheme,
                             palette,
                             DitherInput {
-                                rgba: req.rgba.clone(),
-                                encoded_image: req.encoded_image.clone(),
-                                rotation_deg: req.rotation_deg,
-                                fit_mode: req.fit_mode.clone(),
-                                contrast: req.contrast,
-                                auto_contrast: req.auto_contrast,
-                                algorithm: req.algorithm.clone(),
+                                rgba: req_ref.rgba.clone(),
+                                encoded_image: req_ref.encoded_image.clone(),
+                                rotation_deg: req_ref.rotation_deg,
+                                fit_mode: req_ref.fit_mode.clone(),
+                                contrast: req_ref.contrast,
+                                auto_contrast: req_ref.auto_contrast,
+                                algorithm: req_ref.algorithm.clone(),
                             },
                         )
                         .wait()
-                        .await?
+                        .await
                     }
-                };
-                (f, false)
-            }
-        };
-        if !already_remapped && frame.scheme == ColorScheme::Gray4Bpp2 {
-            if let Some(target_map) = snap.gray4_code_map {
-                remap_gray4_pixels(&mut frame.pixels, target_map);
-            }
-        }
+                }
+            },
+        )
+        .await?;
 
-        let raw_bytes = frame
-            .scheme
-            .required_len(frame.width, frame.height)
-            .map_err(|e| format!("invalid frame dimensions: {e:?}"))?
-            as u64;
-        let kind = match req.refresh_mode.as_str() {
-            "fast" => UpdateKind::Fast,
-            "partial" => UpdateKind::Partial,
-            _ => UpdateKind::Full,
-        };
-
-        let upload_plan = plan_bridge_upload(
-            &req.device_key,
-            Some(&snap),
-            kind,
-            &frame,
-            resolved_drive_mode,
+        // Resolve live BLE route budget strictly at send time (`OD-170`).
+        let live_ble_payload = max_write_nr_value.max(max_write_value).max(20) as usize;
+        let live_budget =
+            crate::cache::RouteBudget::resolve(crate::cache::RouteKindTag::Ble, live_ble_payload)?;
+        let send_req = crate::cache::SendRequest::bind_route(
+            prepared.target_id().clone(),
+            prepared,
+            live_budget,
         );
+        let frame = send_req.prepared().frame();
+        let raw_bytes = send_req.prepared().raw_bytes();
+        let upload_plan = send_req.prepared().upload_plan();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.active_panel_width = frame.width;
+            inner.active_panel_height = frame.height;
+            inner.active_color_scheme_wire = frame.scheme as u8;
+        }
 
         self.reset_attempt_metrics();
         {
@@ -1178,7 +1057,7 @@ impl BleLinkHandle {
         );
         if let BridgeUploadPlan::PartialWithFallback {
             etag, ref before, ..
-        } = upload_plan
+        } = *upload_plan
         {
             driver.seed_verified_baseline(etag, before.clone());
         }
@@ -1186,7 +1065,7 @@ impl BleLinkHandle {
         let update_res = match select2(
             driver.run(),
             Some(async {
-                match upload_plan {
+                match *upload_plan {
                     BridgeUploadPlan::PartialWithFallback {
                         ref before,
                         drive_mode,
@@ -1194,7 +1073,7 @@ impl BleLinkHandle {
                         supports_partial,
                         ..
                     } => {
-                        let partial_res = match Diff::between(before, &frame) {
+                        let partial_res = match Diff::between(before, frame) {
                             Ok(diff) => match display
                                 .submit(
                                     UpdateKind::Partial,
@@ -1220,11 +1099,11 @@ impl BleLinkHandle {
                                 device_cache()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .invalidate_baseline(&req.device_key);
+                                    .invalidate_baseline(send_req.target_id());
                                 let job = display
                                     .submit(
                                         UpdateKind::Full,
-                                        &frame,
+                                        frame,
                                         UpdateOptions {
                                             drive_mode: fallback_drive_mode,
                                             establish_baseline: supports_partial,
@@ -1244,7 +1123,7 @@ impl BleLinkHandle {
                         let job = display
                             .submit(
                                 kind,
-                                &frame,
+                                frame,
                                 UpdateOptions {
                                     drive_mode,
                                     establish_baseline,
@@ -1286,7 +1165,7 @@ impl BleLinkHandle {
                 device_cache()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .record_upload_outcome(&req.device_key, &frame, &out);
+                    .record_upload_outcome(send_req.target_id(), frame, &out);
                 self.inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1299,7 +1178,7 @@ impl BleLinkHandle {
                     att_mtu,
                     max_write_value,
                     max_write_nr_value,
-                    config_read_ok,
+                    config_read_ok: send_req.prepared().config_read_ok(),
                     panel_width: frame.width,
                     panel_height: frame.height,
                     color_scheme_wire: frame.scheme as u8,
@@ -2146,86 +2025,6 @@ pub(crate) enum BridgeUploadPlan {
     },
 }
 
-pub(crate) fn plan_bridge_upload(
-    device_key: &str,
-    snap_opt: Option<&od_host::coordinator::types::DeviceSnapshot>,
-    kind: UpdateKind,
-    frame: &IndexedFrame,
-    resolved_drive_mode: Option<u8>,
-) -> BridgeUploadPlan {
-    let is_diff_partial_mode = mode_requires_old_and_new_planes(snap_opt, resolved_drive_mode);
-    let wants_partial = is_diff_partial_mode || kind == UpdateKind::Partial;
-    let primary_is_1bpp = snap_opt.is_some_and(|s| s.transfer_capabilities.is_1bpp);
-    let mode_supports_partial = resolved_drive_mode.is_some_and(|mode_idx| {
-        snap_opt.is_some_and(|s| {
-            s.drive_modes.iter().any(|m| {
-                m.mode_index == mode_idx
-                    && m.color_scheme == ColorScheme::Mono1Bpp as u8
-                    && (m.requires_old_and_new_planes || m.supports_rectangle)
-            })
-        })
-    });
-    let supports_partial = if resolved_drive_mode.is_some() && !primary_is_1bpp {
-        mode_supports_partial
-    } else {
-        snap_opt.is_some_and(|s| s.transfer_capabilities.supports_partial) || mode_supports_partial
-    };
-    // When running a 1-bpp mode on a non-1bpp primary panel (e.g., Solum Newton BWRY),
-    // keep the drive mode on Full fallback/baseline uploads (preferring a 1-bpp full mode if
-    // advertised, else the selected 1-bpp mode itself, which od-device accepts as 1-plane full).
-    let baseline_full_drive_mode = if primary_is_1bpp {
-        None
-    } else {
-        snap_opt
-            .and_then(|s| {
-                s.drive_modes.iter().find(|m| {
-                    m.color_scheme == ColorScheme::Mono1Bpp as u8
-                        && m.passes == 1
-                        && !m.requires_old_and_new_planes
-                })
-            })
-            .map(|m| m.mode_index)
-            .or(resolved_drive_mode)
-    };
-    let partial_drive_mode = if primary_is_1bpp {
-        None
-    } else {
-        resolved_drive_mode
-    };
-
-    if wants_partial {
-        if supports_partial {
-            let baseline = device_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .lookup_partial_baseline(device_key, frame);
-            if let Some((etag, before)) = baseline {
-                return BridgeUploadPlan::PartialWithFallback {
-                    etag,
-                    before,
-                    drive_mode: partial_drive_mode,
-                    fallback_drive_mode: baseline_full_drive_mode,
-                    supports_partial,
-                };
-            }
-        }
-        return BridgeUploadPlan::Single {
-            kind: UpdateKind::Full,
-            drive_mode: baseline_full_drive_mode,
-            establish_baseline: supports_partial && frame.scheme == ColorScheme::Mono1Bpp,
-        };
-    }
-
-    BridgeUploadPlan::Single {
-        kind,
-        drive_mode: resolved_drive_mode,
-        establish_baseline: kind == UpdateKind::Full
-            && frame.scheme == ColorScheme::Mono1Bpp
-            && supports_partial
-            && (resolved_drive_mode.is_none() || !primary_is_1bpp),
-    }
-}
-
 pub(crate) fn resolve_upload_scheme_and_mode(
     snap_opt: Option<&od_host::coordinator::types::DeviceSnapshot>,
     probed_scheme: ColorScheme,
@@ -2328,12 +2127,12 @@ pub(crate) fn build_probed_tag_config(
 }
 
 pub fn ble_get_cached_tag_config(device_key: String) -> Option<ProbedDisplayConfig> {
+    let target =
+        crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(&device_key));
     device_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .known_configs
-        .get(&device_key)
-        .cloned()
+        .lookup_config(&target)
 }
 
 pub(crate) fn remap_gray4_pixels(pixels: &mut [u8], target_map: [u8; 4]) {
@@ -2385,7 +2184,7 @@ fn cancelled_ble_report(
     }
 }
 
-fn synthetic_panel_rgba(width: u16, height: u16) -> Vec<u8> {
+pub(crate) fn synthetic_panel_rgba(width: u16, height: u16) -> Vec<u8> {
     let w = usize::from(width);
     let h = usize::from(height);
     let mut out = Vec::with_capacity(w * h * 4);
@@ -3050,6 +2849,8 @@ mod tests {
     #[test]
     fn od154_reboot_flag_advertisement_invalidates_cached_partial_baseline() {
         let key = "od154-reboot-adv".to_owned();
+        let target =
+            crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(&key));
         let frame = IndexedFrame {
             width: 8,
             height: 8,
@@ -3059,14 +2860,10 @@ mod tests {
         };
         {
             let mut cache = device_cache().lock().unwrap();
-            cache
-                .known_baselines
-                .insert(key.clone(), (0xDEAD_BEEF, frame.clone()));
-            cache
-                .known_panels
-                .insert(key.clone(), (8, 8, ColorScheme::Gray4Bpp2));
-            cache.known_snapshots.insert(
-                key.clone(),
+            cache.seed_baseline_for_test(&target, 0xDEAD_BEEF, frame.clone());
+            cache.seed_panel_for_test(&target, (8, 8, ColorScheme::Gray4Bpp2));
+            cache.seed_snapshot_for_test(
+                &target,
                 od_host::coordinator::types::CachedTagSnapshot {
                     display_name: None,
                     panel_width: 8,
@@ -3083,8 +2880,8 @@ mod tests {
                 }
                 .into_device_snapshot(DeviceId(0)),
             );
-            assert!(cache.lookup_partial_baseline(&key, &frame).is_some());
-            assert!(cache.known_snapshots.contains_key(&key));
+            assert!(cache.lookup_partial_baseline(&target, &frame).is_some());
+            assert!(cache.lookup_snapshot(&target).is_some());
         }
 
         let scan_gen = ble_scan_start();
@@ -3114,15 +2911,15 @@ mod tests {
 
         let cache = device_cache().lock().unwrap();
         assert!(
-            cache.lookup_partial_baseline(&key, &frame).is_none(),
+            cache.lookup_partial_baseline(&target, &frame).is_none(),
             "reboot_flag advertisement must invalidate cached partial baseline"
         );
         assert!(
-            !cache.known_snapshots.contains_key(&key),
+            cache.lookup_snapshot(&target).is_none(),
             "reboot_flag advertisement must invalidate cached DeviceSnapshot so ReadConfig re-runs"
         );
         assert!(
-            !cache.known_panels.contains_key(&key),
+            cache.lookup_panel(&target).is_none(),
             "reboot_flag advertisement must invalidate cached panel dimensions/scheme"
         );
     }
@@ -3146,13 +2943,13 @@ mod tests {
 
         // 2) Simulate cold restart: clear in-memory maps and reload from disk.
         {
+            let target =
+                crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(&key));
             let mut cache = device_cache().lock().unwrap();
-            cache.known_snapshots.remove(&key);
-            cache.known_configs.remove(&key);
-            cache.known_panels.remove(&key);
+            cache.clear_in_memory_for_target(&target);
             cache.load_snapshots_from_disk();
-            assert!(cache.known_snapshots.contains_key(&key));
-            assert!(cache.known_configs.contains_key(&key));
+            assert!(cache.lookup_snapshot(&target).is_some());
+            assert!(cache.lookup_config(&target).is_some());
         }
 
         // 3) Pre-dither BEFORE connect using the reloaded snapshot.
@@ -3224,10 +3021,12 @@ mod tests {
             .into_device_snapshot(DeviceId(0))
         };
 
+        let target =
+            crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(&key));
         let gen_a = {
             let mut cache = device_cache().lock().unwrap();
-            cache.known_snapshots.insert(key.clone(), make_snap(map_a));
-            cache.config_generation(&key)
+            cache.seed_snapshot_for_test(&target, make_snap(map_a));
+            cache.config_revision(&target)
         };
 
         let req = BleUploadSessionRequest {
@@ -3248,51 +3047,58 @@ mod tests {
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
         };
-        assert!(ble_prepare_upload_frame(req).unwrap());
-
-        let (prepared_gen, prepared_map, prepared_sha) = {
-            let cache = device_cache().lock().unwrap();
-            let p = cache
-                .prepared_frames
-                .get(&601)
-                .expect("prepared frame must exist before invalidation");
-            (p.config_generation, p.gray4_code_map, p.palette_sha256)
-        };
-        assert_eq!(prepared_gen, gen_a);
-        assert_eq!(prepared_map, Some(map_a));
-
-        // Same geometry + scheme, different gray4_code_map must NOT match.
+        assert!(ble_prepare_upload_frame(req.clone()).unwrap());
         {
             let cache = device_cache().lock().unwrap();
-            let p = cache.prepared_frames.get(&601).unwrap();
-            assert!(p.matches(
-                &key,
-                4,
-                4,
-                ColorScheme::Gray4Bpp2,
-                None,
-                gen_a,
-                prepared_sha,
-                Some(map_a),
-            ));
-            assert!(!p.matches(
-                &key,
-                4,
-                4,
-                ColorScheme::Gray4Bpp2,
-                None,
-                gen_a,
-                prepared_sha,
-                Some(map_b),
-            ));
+            assert!(
+                cache.has_prepared_job(601),
+                "prepared frame must exist before invalidation"
+            );
         }
 
-        // Reboot invalidation bumps generation and drops prepared frames for this device.
+        // Same geometry + scheme, different gray4_code_map must NOT reuse the cached frame.
+        let prep_input = crate::prepare::UploadPreparationInput {
+            job_id: 601,
+            route_alias: crate::cache::RouteAlias::new(&key),
+            width_hint: 4,
+            height_hint: 4,
+            color_scheme_wire: ColorScheme::Gray4Bpp2 as u8,
+            drive_mode: None,
+            source: crate::prepare::UploadImageSource::Rgba(vec![128u8; 4 * 4 * 4]),
+            settings: crate::prepare::UploadImageSettings {
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.0,
+                auto_contrast: false,
+                algorithm: "ordered".to_owned(),
+                refresh_mode: "full".to_owned(),
+            },
+        };
+        let snap_b = make_snap(map_b);
+        let prepared_b = crate::prepare::prepare_upload_request(
+            &prep_input,
+            Some(&snap_b),
+            (4, 4),
+            ColorScheme::Gray4Bpp2,
+            true,
+            |pw, ph, scheme, palette, source, settings| {
+                crate::prepare::dither_upload_source(pw, ph, scheme, &palette, source, settings)
+            },
+        )
+        .unwrap();
+        assert!(
+            !prepared_b.used_prepared_cache(),
+            "different gray4_code_map must miss prepared cache"
+        );
+
+        // Re-prepare for map_a, then reboot invalidation bumps generation and drops prepared frames.
+        assert!(ble_prepare_upload_frame(req).unwrap());
         {
             let mut cache = device_cache().lock().unwrap();
-            cache.invalidate_for_reboot(&key);
-            assert!(cache.config_generation(&key) > gen_a);
-            assert!(!cache.prepared_frames.contains_key(&601));
+            assert!(cache.has_prepared_job(601));
+            cache.invalidate_for_reboot(&target);
+            assert!(cache.config_revision(&target) > gen_a);
+            assert!(!cache.has_prepared_job(601));
         }
     }
 

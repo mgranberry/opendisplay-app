@@ -6,7 +6,8 @@
 
 pub mod api;
 pub mod ble;
-pub(crate) mod cache;
+pub mod cache;
+pub(crate) mod cache_policy;
 #[allow(
     clippy::all,
     clippy::pedantic,
@@ -19,4 +20,5 @@ mod frb_generated;
 pub mod lan;
 pub mod lease;
 pub mod mirror_store;
+pub(crate) mod prepare;
 pub mod progress;
