@@ -24,5 +24,8 @@ tokio = { version = "1", features = ["time"] }
 futures = "0.3"
 zlib-rs = "=0.6.9"
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)', 'cfg(loom)'] }

@@ -1,9 +1,67 @@
 //! Lightweight, zero-allocation RAII ownership leases for resources shared
 //! across concurrent transports (e.g., BLE + Thread sharing one physical
 //! display sink or scratch buffer).
+//!
+//! # Compile-time boundaries
+//!
+//! 1. **Private [`OwnerLease`] constructor** — callers outside `od_device::lease`
+//!    cannot forge an exclusive ownership token without acquiring it through
+//!    [`ExclusiveOwner::try_acquire`]:
+//!
+//! ```compile_fail
+//! use od_device::lease::{ExclusiveOwner, OwnerLease};
+//!
+//! let owner = ExclusiveOwner::new();
+//! let _forged = OwnerLease {
+//!     guard: &owner,
+//!     tag: 1,
+//! };
+//! ```
+//!
+//! Compiling twin (acquiring a real [`OwnerLease`] and observing auto-release on drop):
+//!
+//! ```
+//! use od_device::lease::ExclusiveOwner;
+//!
+//! let owner = ExclusiveOwner::new();
+//! {
+//!     let lease = owner.try_acquire(1).expect("initial acquire succeeds");
+//!     assert_eq!(lease.tag(), 1);
+//!     assert_eq!(owner.current_owner(), 1);
+//!     assert!(owner.try_acquire(2).is_none());
+//! }
+//! assert_eq!(owner.current_owner(), 0);
+//! ```
+//!
+//! 2. **Private [`LocalOwnerLease`] constructor** — single-core cooperative
+//!    leases also cannot be forged outside `od_device::lease`:
+//!
+//! ```compile_fail
+//! use od_device::lease::{LocalExclusiveOwner, LocalOwnerLease};
+//!
+//! let owner = LocalExclusiveOwner::new();
+//! let _forged = LocalOwnerLease {
+//!     guard: &owner,
+//!     tag: 1,
+//! };
+//! ```
+//!
+//! Compiling twin (acquiring a real [`LocalOwnerLease`]):
+//!
+//! ```
+//! use od_device::lease::LocalExclusiveOwner;
+//!
+//! let owner = LocalExclusiveOwner::new();
+//! let lease = owner.try_acquire(1).expect("initial acquire succeeds");
+//! assert_eq!(lease.tag(), 1);
+//! lease.release();
+//! assert_eq!(owner.current_owner(), 0);
+//! ```
 
-#[cfg(target_has_atomic = "8")]
+#[cfg(all(target_has_atomic = "8", not(all(test, loom))))]
 use core::sync::atomic::{AtomicU8, Ordering};
+#[cfg(all(target_has_atomic = "8", all(test, loom)))]
+use loom::sync::atomic::{AtomicU8, Ordering};
 
 /// Single-owner atomic reservation guard for a shared hardware or RAM resource.
 ///
@@ -17,7 +75,15 @@ pub struct ExclusiveOwner {
 
 #[cfg(target_has_atomic = "8")]
 impl ExclusiveOwner {
+    #[cfg(not(all(test, loom)))]
     pub const fn new() -> Self {
+        Self {
+            owner: AtomicU8::new(0),
+        }
+    }
+
+    #[cfg(all(test, loom))]
+    pub fn new() -> Self {
         Self {
             owner: AtomicU8::new(0),
         }
@@ -166,7 +232,18 @@ pub struct PortableExclusiveOwner {
 }
 
 impl PortableExclusiveOwner {
+    #[cfg(not(all(test, loom)))]
     pub const fn new() -> Self {
+        Self {
+            #[cfg(target_has_atomic = "8")]
+            inner: ExclusiveOwner::new(),
+            #[cfg(not(target_has_atomic = "8"))]
+            inner: LocalExclusiveOwner::new(),
+        }
+    }
+
+    #[cfg(all(test, loom))]
+    pub fn new() -> Self {
         Self {
             #[cfg(target_has_atomic = "8")]
             inner: ExclusiveOwner::new(),
@@ -227,7 +304,17 @@ pub struct SharedDisplayPool<S> {
 }
 
 impl<S> SharedDisplayPool<S> {
+    #[cfg(not(all(test, loom)))]
     pub const fn new(sink: S) -> Self {
+        Self {
+            owner: PortableExclusiveOwner::new(),
+            split_guard: PortableExclusiveOwner::new(),
+            sink: core::cell::UnsafeCell::new(sink),
+        }
+    }
+
+    #[cfg(all(test, loom))]
+    pub fn new(sink: S) -> Self {
         Self {
             owner: PortableExclusiveOwner::new(),
             split_guard: PortableExclusiveOwner::new(),
@@ -408,7 +495,7 @@ impl<S: crate::DisplaySink> crate::DisplaySink for LeasedDisplaySink<'_, S> {
     }
 }
 
-#[cfg(all(test, target_has_atomic = "8"))]
+#[cfg(all(test, not(loom), target_has_atomic = "8"))]
 mod tests {
     use super::*;
 
@@ -558,6 +645,153 @@ mod tests {
         // Now IP transport can acquire cleanly.
         assert_eq!(poll_once(net.begin_frame(disp, None)), Some(Ok(())));
         assert_eq!(poll_once(net.refresh(RefreshMode::Full)), Some(Ok(())));
+    }
+}
+
+#[cfg(all(test, loom, target_has_atomic = "8"))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::atomic::{AtomicUsize, Ordering as LoomOrdering};
+    use loom::sync::Arc;
+    use loom::thread;
+
+    #[test]
+    fn loom_exclusive_owner_concurrent_try_acquire_mutual_exclusion() {
+        loom::model(|| {
+            let owner = Arc::new(ExclusiveOwner::new());
+            let active_holders = Arc::new(AtomicUsize::new(0));
+            let wins = Arc::new(AtomicUsize::new(0));
+
+            let o1 = Arc::clone(&owner);
+            let h1 = Arc::clone(&active_holders);
+            let w1 = Arc::clone(&wins);
+            let t1 = thread::spawn(move || {
+                if let Some(lease) = o1.try_acquire(1) {
+                    assert_eq!(lease.tag(), 1);
+                    let prev = h1.fetch_add(1, LoomOrdering::SeqCst);
+                    assert_eq!(prev, 0, "two transports held ExclusiveOwner simultaneously");
+                    assert_eq!(o1.current_owner(), 1);
+                    w1.fetch_add(1, LoomOrdering::SeqCst);
+                    h1.fetch_sub(1, LoomOrdering::SeqCst);
+                    drop(lease);
+                }
+            });
+
+            let o2 = Arc::clone(&owner);
+            let h2 = Arc::clone(&active_holders);
+            let w2 = Arc::clone(&wins);
+            let t2 = thread::spawn(move || {
+                if let Some(lease) = o2.try_acquire(2) {
+                    assert_eq!(lease.tag(), 2);
+                    let prev = h2.fetch_add(1, LoomOrdering::SeqCst);
+                    assert_eq!(prev, 0, "two transports held ExclusiveOwner simultaneously");
+                    assert_eq!(o2.current_owner(), 2);
+                    w2.fetch_add(1, LoomOrdering::SeqCst);
+                    h2.fetch_sub(1, LoomOrdering::SeqCst);
+                    drop(lease);
+                }
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert!(
+                wins.load(LoomOrdering::SeqCst) >= 1,
+                "at least one competing transport must acquire the unowned guard"
+            );
+            assert_eq!(active_holders.load(LoomOrdering::SeqCst), 0);
+            assert_eq!(owner.current_owner(), 0);
+        });
+    }
+
+    #[test]
+    fn loom_exclusive_owner_drop_during_cancellation_releases_for_rival() {
+        loom::model(|| {
+            let owner = Arc::new(ExclusiveOwner::new());
+            let in_critical = Arc::new(AtomicUsize::new(0));
+
+            // Simulate a transport that acquires a lease and is cancelled mid-flight
+            // (early return drops `OwnerLease` without calling `.release()`).
+            let o1 = Arc::clone(&owner);
+            let c1 = Arc::clone(&in_critical);
+            let cancelled = thread::spawn(move || {
+                let Some(_lease) = o1.try_acquire(1) else {
+                    return;
+                };
+                let prev = c1.fetch_add(1, LoomOrdering::SeqCst);
+                assert_eq!(prev, 0, "mutual exclusion violated before cancellation");
+                c1.fetch_sub(1, LoomOrdering::SeqCst);
+                // Early return simulates cancelled async future dropping `_lease`.
+            });
+
+            // Rival transport attempts to acquire concurrently.
+            let o2 = Arc::clone(&owner);
+            let c2 = Arc::clone(&in_critical);
+            let rival = thread::spawn(move || {
+                if let Some(lease) = o2.try_acquire(2) {
+                    let prev = c2.fetch_add(1, LoomOrdering::SeqCst);
+                    assert_eq!(
+                        prev, 0,
+                        "rival entered while cancelled owner still held lease"
+                    );
+                    assert_eq!(lease.tag(), 2);
+                    c2.fetch_sub(1, LoomOrdering::SeqCst);
+                    lease.release();
+                }
+            });
+
+            cancelled.join().unwrap();
+            rival.join().unwrap();
+
+            // After cancellation drop completes, a fresh acquire must always succeed.
+            assert_eq!(owner.current_owner(), 0);
+            let final_lease = owner
+                .try_acquire(3)
+                .expect("guard must be acquirable after cancellation drop");
+            assert_eq!(final_lease.tag(), 3);
+            drop(final_lease);
+            assert_eq!(owner.current_owner(), 0);
+        });
+    }
+
+    #[test]
+    fn loom_exclusive_owner_reacquire_cycle_across_threads() {
+        loom::model(|| {
+            let owner = Arc::new(ExclusiveOwner::new());
+            let active = Arc::new(AtomicUsize::new(0));
+
+            // Pre-acquire on main thread, release on thread 1, contend from thread 2.
+            let o1 = Arc::clone(&owner);
+            let a1 = Arc::clone(&active);
+            let t1 = thread::spawn(move || {
+                if let Some(lease) = o1.try_acquire(1) {
+                    assert_eq!(a1.fetch_add(1, LoomOrdering::SeqCst), 0);
+                    a1.fetch_sub(1, LoomOrdering::SeqCst);
+                    drop(lease);
+                }
+                if let Some(lease) = o1.try_acquire(1) {
+                    assert_eq!(a1.fetch_add(1, LoomOrdering::SeqCst), 0);
+                    a1.fetch_sub(1, LoomOrdering::SeqCst);
+                    lease.release();
+                }
+            });
+
+            let o2 = Arc::clone(&owner);
+            let a2 = Arc::clone(&active);
+            let t2 = thread::spawn(move || {
+                if let Some(lease) = o2.try_acquire(2) {
+                    assert_eq!(a2.fetch_add(1, LoomOrdering::SeqCst), 0);
+                    a2.fetch_sub(1, LoomOrdering::SeqCst);
+                    drop(lease);
+                }
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert_eq!(active.load(LoomOrdering::SeqCst), 0);
+            assert_eq!(owner.current_owner(), 0);
+        });
     }
 }
 

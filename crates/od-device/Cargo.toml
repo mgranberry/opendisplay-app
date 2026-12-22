@@ -27,8 +27,11 @@ embassy-time = { version = "0.5", optional = true }
 [dev-dependencies]
 embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [lib]
 path = "src/lib.rs"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)"] }

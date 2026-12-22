@@ -574,6 +574,15 @@ impl OtaReceiver {
     }
 }
 
+#[cfg(all(target_has_atomic = "32", not(all(test, loom))))]
+use core::sync::atomic::{
+    AtomicU32 as OtaAtomicU32, AtomicU8 as OtaAtomicU8, Ordering as OtaOrdering,
+};
+#[cfg(all(target_has_atomic = "32", all(test, loom)))]
+use loom::sync::atomic::{
+    AtomicU32 as OtaAtomicU32, AtomicU8 as OtaAtomicU8, Ordering as OtaOrdering,
+};
+
 /// Single-source-of-truth DFU slot reservation guard shared across concurrent
 /// transports (e.g., BLE + Thread) that target the same physical staging slot (`T5`).
 ///
@@ -583,16 +592,25 @@ impl OtaReceiver {
 /// has drained any in-flight erase work.
 #[cfg(target_has_atomic = "32")]
 pub struct OtaSlotGuard {
-    owner: core::sync::atomic::AtomicU8,
-    generation: core::sync::atomic::AtomicU32,
+    owner: OtaAtomicU8,
+    generation: OtaAtomicU32,
 }
 
 #[cfg(target_has_atomic = "32")]
 impl OtaSlotGuard {
+    #[cfg(not(all(test, loom)))]
     pub const fn new() -> Self {
         Self {
-            owner: core::sync::atomic::AtomicU8::new(0),
-            generation: core::sync::atomic::AtomicU32::new(0),
+            owner: OtaAtomicU8::new(0),
+            generation: OtaAtomicU32::new(0),
+        }
+    }
+
+    #[cfg(all(test, loom))]
+    pub fn new() -> Self {
+        Self {
+            owner: OtaAtomicU8::new(0),
+            generation: OtaAtomicU32::new(0),
         }
     }
 
@@ -603,16 +621,11 @@ impl OtaSlotGuard {
             return None;
         }
         self.owner
-            .compare_exchange(
-                0,
-                tag,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
+            .compare_exchange(0, tag, OtaOrdering::AcqRel, OtaOrdering::Acquire)
             .ok()?;
         let gen = self
             .generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+            .fetch_add(1, OtaOrdering::AcqRel)
             .wrapping_add(1);
         Some(gen)
     }
@@ -633,26 +646,21 @@ impl OtaSlotGuard {
         if tag == 0 {
             return false;
         }
-        if self.owner.load(core::sync::atomic::Ordering::Acquire) != tag
-            || self.generation.load(core::sync::atomic::Ordering::Acquire) != gen
+        if self.owner.load(OtaOrdering::Acquire) != tag
+            || self.generation.load(OtaOrdering::Acquire) != gen
         {
             return false;
         }
         self.owner
-            .compare_exchange(
-                tag,
-                0,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
+            .compare_exchange(tag, 0, OtaOrdering::AcqRel, OtaOrdering::Acquire)
             .is_ok()
     }
 
     /// Returns `true` iff `(tag, gen)` currently owns the slot.
     pub fn is_owned_by(&self, tag: u8, gen: u32) -> bool {
         tag != 0
-            && self.owner.load(core::sync::atomic::Ordering::Acquire) == tag
-            && self.generation.load(core::sync::atomic::Ordering::Acquire) == gen
+            && self.owner.load(OtaOrdering::Acquire) == tag
+            && self.generation.load(OtaOrdering::Acquire) == gen
     }
 }
 
@@ -669,6 +677,36 @@ impl Default for OtaSlotGuard {
 /// or cancelled async futures during `begin()` cannot strand OTA ownership.
 /// Callers with an in-flight background erase must drain that erase *before*
 /// dropping the lease (e.g., in `abort()`).
+///
+/// # Compile-time boundary
+///
+/// Callers outside `od_device::ota` cannot forge an [`OtaSlotLease`] directly:
+///
+/// ```compile_fail
+/// use od_device::ota::{OtaSlotGuard, OtaSlotLease};
+///
+/// let guard = OtaSlotGuard::new();
+/// let _forged = OtaSlotLease {
+///     guard: &guard,
+///     tag: 1,
+///     generation: 1,
+/// };
+/// ```
+///
+/// Compiling twin (acquiring a real [`OtaSlotLease`] through [`OtaSlotGuard::try_acquire_lease`]):
+///
+/// ```
+/// use od_device::ota::OtaSlotGuard;
+///
+/// let guard = OtaSlotGuard::new();
+/// let lease = guard.try_acquire_lease(1).expect("first acquire succeeds");
+/// assert_eq!(lease.generation(), 1);
+/// assert_eq!(lease.erase_request(4096).offset, 4096);
+/// assert!(guard.try_acquire_lease(2).is_none());
+/// lease.release();
+/// let next = guard.try_acquire_lease(2).expect("rival acquires after release");
+/// assert_eq!(next.generation(), 2);
+/// ```
 #[cfg(target_has_atomic = "32")]
 #[must_use = "dropping an OtaSlotLease immediately releases DFU slot ownership"]
 pub struct OtaSlotLease<'a> {
@@ -787,7 +825,7 @@ pub async fn dispatch_ota_frame<const CAPACITY: usize, O: OtaSink>(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use core::future::Future;
@@ -2295,5 +2333,132 @@ mod kani_proofs {
                 kani::cover!(true);
             }
         }
+    }
+}
+
+#[cfg(all(test, loom, target_has_atomic = "32"))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::atomic::{AtomicU32, AtomicUsize, Ordering as LoomOrdering};
+    use loom::sync::Arc;
+    use loom::thread;
+
+    #[test]
+    fn loom_ota_slot_lease_concurrent_acquire_mutual_exclusion_and_monotonic_generations() {
+        loom::model(|| {
+            let guard = Arc::new(OtaSlotGuard::new());
+            let active_holders = Arc::new(AtomicUsize::new(0));
+            let gen1 = Arc::new(AtomicU32::new(0));
+            let gen2 = Arc::new(AtomicU32::new(0));
+
+            let g1 = Arc::clone(&guard);
+            let h1 = Arc::clone(&active_holders);
+            let out1 = Arc::clone(&gen1);
+            let t1 = thread::spawn(move || {
+                if let Some(lease) = g1.try_acquire_lease(1) {
+                    let prev = h1.fetch_add(1, LoomOrdering::SeqCst);
+                    assert_eq!(prev, 0, "two transports held OtaSlotGuard simultaneously");
+                    let g = lease.generation();
+                    assert!(g >= 1);
+                    assert!(g1.is_owned_by(1, g));
+                    out1.store(g, LoomOrdering::SeqCst);
+                    h1.fetch_sub(1, LoomOrdering::SeqCst);
+                    drop(lease);
+                }
+            });
+
+            let g2 = Arc::clone(&guard);
+            let h2 = Arc::clone(&active_holders);
+            let out2 = Arc::clone(&gen2);
+            let t2 = thread::spawn(move || {
+                if let Some(lease) = g2.try_acquire_lease(2) {
+                    let prev = h2.fetch_add(1, LoomOrdering::SeqCst);
+                    assert_eq!(prev, 0, "two transports held OtaSlotGuard simultaneously");
+                    let g = lease.generation();
+                    assert!(g >= 1);
+                    assert!(g2.is_owned_by(2, g));
+                    out2.store(g, LoomOrdering::SeqCst);
+                    h2.fetch_sub(1, LoomOrdering::SeqCst);
+                    drop(lease);
+                }
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let v1 = gen1.load(LoomOrdering::SeqCst);
+            let v2 = gen2.load(LoomOrdering::SeqCst);
+            assert!(
+                v1 > 0 || v2 > 0,
+                "at least one transport must acquire the OTA slot"
+            );
+            if v1 > 0 && v2 > 0 {
+                assert_ne!(
+                    v1, v2,
+                    "sequential OTA leases must receive distinct generations"
+                );
+            }
+            assert_eq!(active_holders.load(LoomOrdering::SeqCst), 0);
+            let final_lease = guard
+                .try_acquire_lease(3)
+                .expect("OTA slot must be released after both threads exit");
+            assert!(final_lease.generation() > v1 && final_lease.generation() > v2);
+        });
+    }
+
+    #[test]
+    fn loom_ota_slot_lease_generation_fencing_and_cancellation_drop() {
+        loom::model(|| {
+            let guard = Arc::new(OtaSlotGuard::new());
+
+            // Main thread acquires the initial OTA lease before rival thread starts.
+            let initial_lease = guard
+                .try_acquire_lease(1)
+                .expect("initial OTA acquire succeeds");
+            let old_gen = initial_lease.generation();
+            assert_eq!(old_gen, 1);
+
+            // Rival thread races to acquire the slot as main thread cancels (drops lease)
+            // and later attempts a stale manual release with `old_gen`.
+            let g2 = Arc::clone(&guard);
+            let t2 = thread::spawn(move || {
+                if let Some(lease) = g2.try_acquire_lease(2) {
+                    assert!(
+                        lease.generation() > old_gen,
+                        "re-acquired OTA lease must bump generation past stale owner"
+                    );
+                    // Stale erase response from the cancelled generation must be rejected.
+                    let stale_resp = OtaEraseResponse {
+                        generation: old_gen,
+                        offset: 0,
+                        result: Ok(()),
+                    };
+                    assert_eq!(lease.match_erase_response(stale_resp, 0), None);
+                    // Matching generation + offset is accepted.
+                    let fresh_resp = OtaEraseResponse {
+                        generation: lease.generation(),
+                        offset: 0,
+                        result: Ok(()),
+                    };
+                    assert_eq!(lease.match_erase_response(fresh_resp, 0), Some(Ok(())));
+                    assert!(g2.is_owned_by(2, lease.generation()));
+                    drop(lease);
+                }
+            });
+
+            // Drop simulates cancelled begin()/abort() freeing the slot.
+            drop(initial_lease);
+            // Late/stale release attempt for the already-dropped generation must fail
+            // and MUST NOT evict Thread 2 if it already re-acquired.
+            assert!(!guard.release(1, old_gen));
+
+            t2.join().unwrap();
+
+            // Slot is cleanly released after both threads complete.
+            let check = guard
+                .try_acquire_lease(1)
+                .expect("slot must be free after generation-fenced teardown");
+            assert!(check.generation() >= 2);
+        });
     }
 }
