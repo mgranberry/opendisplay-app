@@ -33,9 +33,7 @@ use crate::ble::{
     BridgeUploadPlan, ProbedDisplayConfig, TransferSessionReport, BLE_TIMEOUT_BUDGET,
 };
 use crate::lease::check_or_acquire_route_lease;
-use crate::progress::{
-    JobProgressGuard, UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_SPAN, UPLOAD_PROGRESS_START,
-};
+use crate::progress::{upload_progress_phase, JobProgressGuard, UPLOAD_PROGRESS_START};
 
 enum Select2<A, B> {
     First(A),
@@ -665,21 +663,13 @@ pub fn lan_run_upload_session(
                     ..
                 } = ev.kind
                 {
-                    let denom = total.unwrap_or(raw_bytes).max(1);
-                    let ratio = (completed as f64 / denom as f64).clamp(0.0, 1.0);
-                    let sent_clamped = sent.max(completed).min(denom);
-                    if completed >= denom && !refreshed_emitted {
+                    let (stage, frac, s, a, denom) =
+                        upload_progress_phase(sent, completed, total.unwrap_or(raw_bytes));
+                    if stage == "refreshing" && !refreshed_emitted {
                         refreshed_emitted = true;
-                        progress.emit(
-                            "refreshing",
-                            UPLOAD_PROGRESS_END,
-                            sent_clamped,
-                            completed,
-                            denom,
-                        );
+                        progress.emit(stage, frac, s, a, denom);
                     } else if !refreshed_emitted {
-                        let frac = UPLOAD_PROGRESS_START + ratio * UPLOAD_PROGRESS_SPAN;
-                        progress.emit("uploading", frac, sent_clamped, completed, denom);
+                        progress.emit(stage, frac, s, a, denom);
                     }
                 }
             }

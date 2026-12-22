@@ -12,6 +12,37 @@ pub(crate) const UPLOAD_PROGRESS_START: f64 = 0.25;
 pub(crate) const UPLOAD_PROGRESS_END: f64 = 0.92;
 pub(crate) const UPLOAD_PROGRESS_SPAN: f64 = UPLOAD_PROGRESS_END - UPLOAD_PROGRESS_START;
 
+/// Single shared mapping from Coordinator `(sent, acknowledged, total)` byte
+/// counts into the unified `(stage, fraction, sent, acked, total)` progress
+/// snapshot used by BLE, LAN/TCP, and future transports.
+pub(crate) fn upload_progress_phase(
+    sent: u64,
+    acknowledged: u64,
+    total: u64,
+) -> (&'static str, f64, u64, u64, u64) {
+    let denom = total.max(1);
+    let acked = acknowledged.min(denom);
+    let sent_clamped = sent.max(acked).min(denom);
+    if acked >= denom {
+        (
+            "refreshing",
+            UPLOAD_PROGRESS_END,
+            sent_clamped,
+            acked,
+            denom,
+        )
+    } else {
+        let ratio = (acked as f64 / denom as f64).clamp(0.0, 1.0);
+        (
+            "uploading",
+            UPLOAD_PROGRESS_START + ratio * UPLOAD_PROGRESS_SPAN,
+            sent_clamped,
+            acked,
+            denom,
+        )
+    }
+}
+
 type ProgressSinkFn = Arc<dyn Fn(TransferProgressEvent) + Send + Sync>;
 
 fn job_progress_sinks() -> &'static Mutex<HashMap<u64, ProgressSinkFn>> {

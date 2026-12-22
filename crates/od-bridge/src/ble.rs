@@ -217,7 +217,7 @@ pub struct ProbedDisplayConfig {
     pub display_count: u8,
 }
 
-use crate::progress::{UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_SPAN, UPLOAD_PROGRESS_START};
+use crate::progress::{upload_progress_phase, UPLOAD_PROGRESS_END};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransferProgressEvent {
@@ -728,8 +728,8 @@ struct BleLinkInner {
     progress_sink: Option<ProgressSinkFn>,
     job_id: u64,
     expected_total_bytes: u64,
-    wire_payload_bytes_sent: u64,
-    wire_payload_bytes_acked: u64,
+    last_sent_bytes: u64,
+    last_acked_bytes: u64,
     last_progress_emit_ms: u64,
     last_progress_fraction: f64,
     active_panel_width: u16,
@@ -746,8 +746,8 @@ impl BleLinkInner {
     }
 
     fn reset_wire_payload_for_start(&mut self) {
-        self.wire_payload_bytes_sent = 0;
-        self.wire_payload_bytes_acked = 0;
+        self.last_sent_bytes = 0;
+        self.last_acked_bytes = 0;
     }
 
     fn push_event(&mut self, ev: CoordinatorEvent) {
@@ -803,8 +803,8 @@ impl BleLinkInner {
         } else {
             (
                 self.last_progress_fraction.clamp(0.0, 1.0),
-                self.wire_payload_bytes_sent.min(total),
-                self.wire_payload_bytes_acked.min(total),
+                self.last_sent_bytes.min(total),
+                self.last_acked_bytes.min(total),
             )
         };
         self.emit_progress(stage, fraction, bytes_sent, bytes_acked, total);
@@ -818,11 +818,10 @@ impl BleLinkInner {
                 let total = if self.expected_total_bytes > 0 {
                     self.expected_total_bytes
                 } else {
-                    self.wire_payload_bytes_sent
-                        .max(self.metrics.encoded_bytes as u64)
+                    self.last_sent_bytes.max(self.metrics.encoded_bytes as u64)
                 };
-                self.wire_payload_bytes_sent = total;
-                self.wire_payload_bytes_acked = total;
+                self.last_sent_bytes = total;
+                self.last_acked_bytes = total;
                 self.emit_progress("refreshing", UPLOAD_PROGRESS_END, total, total, total);
             } else if label == "REFRESH_COMPLETE" {
                 self.metrics.refresh_us = Some(elapsed_us);
@@ -899,8 +898,8 @@ impl BleLinkHandle {
                 progress_sink: None,
                 job_id: 0,
                 expected_total_bytes: 0,
-                wire_payload_bytes_sent: 0,
-                wire_payload_bytes_acked: 0,
+                last_sent_bytes: 0,
+                last_acked_bytes: 0,
                 last_progress_emit_ms: 0,
                 last_progress_fraction: 0.0,
                 active_panel_width: 0,
@@ -1679,31 +1678,9 @@ impl AsyncTransport for BleLinkTransport {
                         inner.metrics.first_write_us = Some(elapsed_us);
                     }
                     if is_image_data {
-                        let header_len = wire_data_header_len(op);
-                        let payload_len =
-                            u64::try_from(frame.len().saturating_sub(header_len)).unwrap_or(0);
                         inner.metrics.image_writes += 1;
                         inner.metrics.encoded_bytes += frame.len();
-                        inner.wire_payload_bytes_sent =
-                            inner.wire_payload_bytes_sent.saturating_add(payload_len);
                         inner.metrics.last_data_submit_us = Some(elapsed_us);
-                        let now_ms = elapsed_us / 1_000;
-                        if inner.expected_total_bytes > 0
-                            && (inner.metrics.image_writes % 4 == 1
-                                || now_ms.saturating_sub(inner.last_progress_emit_ms) >= 60)
-                        {
-                            let total = inner.expected_total_bytes;
-                            let sent = inner.wire_payload_bytes_sent.min(total);
-                            let acked = inner.wire_payload_bytes_acked.min(sent);
-                            let acked_ratio = (acked as f64 / total as f64).clamp(0.0, 1.0);
-                            inner.emit_progress(
-                                "uploading",
-                                UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
-                                sent,
-                                acked,
-                                total,
-                            );
-                        }
                     }
                     inner.metrics.record_command(CommandTimingEvent {
                         offset_us: elapsed_us,
@@ -2257,6 +2234,7 @@ pub(crate) fn is_write_start_op(op: u32) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn wire_data_header_len(op: u32) -> usize {
     match op {
         // Pipe data frame: [0x00, CMD_PIPE_WRITE_DATA (0x81), seq, payload...]
@@ -2306,37 +2284,29 @@ async fn await_ble_upload_job(
     loop {
         let new_events = display.drain_events();
         if !new_events.is_empty() {
-            let mut latest_progress: Option<(u64, u64)> = None;
+            let mut latest_progress: Option<(u64, u64, u64)> = None;
             for ev in &new_events {
                 if let od_host::update::UpdateEventKind::Progress {
+                    sent,
                     completed,
                     total: Some(total_bytes),
                     ..
                 } = ev.kind
                 {
                     if total_bytes > 0 {
-                        latest_progress = Some((completed, total_bytes));
+                        latest_progress = Some((sent, completed, total_bytes));
                     }
                 }
             }
-            if let Some((completed, total_bytes)) = latest_progress {
+            if let Some((sent, completed, total_bytes)) = latest_progress {
                 let mut inner = link.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.expected_total_bytes = total_bytes;
                 if inner.metrics.end_ack_us.is_none() {
-                    let acked = inner
-                        .wire_payload_bytes_acked
-                        .max(completed)
-                        .min(total_bytes);
-                    inner.wire_payload_bytes_acked = acked;
-                    let sent = inner.wire_payload_bytes_sent.max(acked).min(total_bytes);
-                    let acked_ratio = (acked as f64 / total_bytes as f64).clamp(0.0, 1.0);
-                    inner.emit_progress(
-                        "uploading",
-                        UPLOAD_PROGRESS_START + acked_ratio * UPLOAD_PROGRESS_SPAN,
-                        sent,
-                        acked,
-                        total_bytes,
-                    );
+                    let (stage, frac, s, a, denom) =
+                        upload_progress_phase(sent, completed, total_bytes);
+                    inner.last_sent_bytes = s;
+                    inner.last_acked_bytes = a;
+                    inner.emit_progress(stage, frac, s, a, denom);
                 }
             }
         }
