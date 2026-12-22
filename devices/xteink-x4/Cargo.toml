@@ -11,6 +11,7 @@ wifi = [
     "dep:embassy-net",
     "esp-radio/wifi",
     "esp-radio/coex",
+    "od-device/inflate-compact",
 ]
 wifi-twt = ["wifi"]
 gray4 = []

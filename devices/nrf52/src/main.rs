@@ -305,10 +305,10 @@ async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
                 select(wait_release, Timer::after_secs(3)).await,
                 Either::Second(())
             ) {
-                app::open_claim_window();
+                app::CLAIM_WINDOW.open();
                 crate::usb_println!(
                     "sec2: claim mode opened ({}s) via button 0 hold",
-                    app::claim_window_remaining_s()
+                    app::CLAIM_WINDOW.remaining_s()
                 );
                 if inverted {
                     pin.wait_for_high().await;

@@ -139,10 +139,10 @@ pub async fn run_usb_serial(
                     dump_diag();
                 }
                 if buf[..n].windows(5).any(|w| w == b"CLAIM") {
-                    crate::app::open_claim_window();
+                    crate::app::CLAIM_WINDOW.open();
                     crate::usb_println!(
                         "sec2: claim mode opened ({}s) via USB console",
-                        crate::app::claim_window_remaining_s()
+                        crate::app::CLAIM_WINDOW.remaining_s()
                     );
                 }
                 #[cfg(feature = "thread")]

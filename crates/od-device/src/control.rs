@@ -33,28 +33,52 @@ pub trait BoardCrypto {
     fn sec2_dflags(&self) -> u8 {
         0
     }
+    /// Optional shared physical claim-window handle (`OD-181`).
+    ///
+    /// When provided, the default `sec2_claim_*` and `*_sec2_claim_reservation`
+    /// methods delegate directly to it so board crates do not repeat claim-window
+    /// boilerplate.
+    fn claim_window(&self) -> Option<&crate::security::BoardClaimWindow> {
+        None
+    }
     /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
     fn sec2_claim_mode(&self) -> bool {
         self.sec2_claim_window_s() > 0
     }
     /// Remaining seconds in the active physical claim window (`0` when closed).
     fn sec2_claim_window_s(&self) -> u16 {
-        0
+        self.claim_window().map_or(0, |w| w.remaining_s())
     }
     /// Active physical claim window generation (`None` when closed/expired, `A14`).
     fn sec2_claim_generation(&self) -> Option<u32> {
-        self.sec2_claim_mode().then_some(1)
+        if let Some(w) = self.claim_window() {
+            w.active_generation()
+        } else {
+            self.sec2_claim_mode().then_some(1)
+        }
     }
     /// Reserves `generation` exclusively before starting durable claim persistence,
     /// returning a unique nonzero attempt token on success.
     fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        (self.sec2_claim_generation() == Some(generation)).then_some(generation)
+        if let Some(w) = self.claim_window() {
+            w.try_reserve(generation)
+        } else {
+            (self.sec2_claim_generation() == Some(generation)).then_some(generation)
+        }
     }
     /// Releases `token` reservation on failed claim persistence.
-    fn release_sec2_claim_reservation(&mut self, _token: u32) {}
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        if let Some(w) = self.claim_window() {
+            w.release_reservation(token);
+        }
+    }
     /// Consumes `token` reservation after durable claim commit succeeds.
-    fn consume_sec2_claim_reservation(&mut self, _token: u32) {
-        self.consume_sec2_claim_mode();
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        if let Some(w) = self.claim_window() {
+            w.consume_reservation(token);
+        } else {
+            self.consume_sec2_claim_mode();
+        }
     }
     /// Consumes/closes the active physical claim window after durable claim commit.
     fn consume_sec2_claim_mode(&mut self) {}
@@ -82,6 +106,10 @@ impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
 
     fn sec2_dflags(&self) -> u8 {
         (**self).sec2_dflags()
+    }
+
+    fn claim_window(&self) -> Option<&crate::security::BoardClaimWindow> {
+        (**self).claim_window()
     }
 
     fn sec2_claim_mode(&self) -> bool {
@@ -385,6 +413,51 @@ impl TransferTimings {
     pub const fn has_activity(&self) -> bool {
         self.frames_rx > 0 || self.begin_frame_us > 0
     }
+
+    /// Effective receive throughput in bytes per second (`0` when `transfer_us == 0`).
+    pub const fn rate_bps(&self) -> u64 {
+        match (self.bytes_rx as u64)
+            .saturating_mul(1_000_000)
+            .checked_div(self.transfer_us)
+        {
+            Some(rate) => rate,
+            None => 0,
+        }
+    }
+}
+
+impl core::fmt::Display for TransferTimings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "xfer tx={} ok={} ci={}->{}us phy={}M/{}M rssi={}dBm frames={} rx={} rate={}B/s sacks={} ooo={} dup={} init={}us dispatch={}us (inflate={}us proto={}us spi={}us) pkt2spi={}/{}/{}us xfer={}us refresh={}us total={}us idle={}us",
+            self.transport.as_str(),
+            self.completed,
+            self.start_conn_interval_us,
+            self.conn_interval_us,
+            self.tx_phy,
+            self.rx_phy,
+            self.rssi_dbm,
+            self.frames_rx,
+            self.bytes_rx,
+            self.rate_bps(),
+            self.sacks_tx,
+            self.ooo_frames,
+            self.dup_frames,
+            self.begin_frame_us,
+            self.ble_dispatch_us,
+            self.inflate_us,
+            self.proto_us,
+            self.spi_write_us,
+            self.pkt_to_spi_min_us,
+            self.avg_pkt_to_spi_us(),
+            self.pkt_to_spi_max_us,
+            self.transfer_us,
+            self.refresh_us,
+            self.total_us,
+            self.idle_wait_us,
+        )
+    }
 }
 
 /// Result of committing a new Flex configuration blob to persistent storage.
@@ -601,6 +674,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use od_proto::identity::{ManufacturerData, MsdFormat};
 
@@ -636,5 +711,75 @@ mod tests {
             }
             other => panic!("unexpected format: {other:?}"),
         }
+    }
+
+    #[test]
+    fn board_crypto_delegates_claim_window_methods() {
+        use crate::security::{BoardClaimWindow, ClaimWindow};
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Mutex;
+
+        static WIN: Mutex<ClaimWindow> = Mutex::new(ClaimWindow::new());
+        static NOW: AtomicU32 = AtomicU32::new(10);
+        fn with_win(f: &mut dyn FnMut(&ClaimWindow)) {
+            let g = WIN.lock().expect("lock");
+            f(&g);
+        }
+        fn now() -> u32 {
+            NOW.load(Ordering::Relaxed)
+        }
+        static HANDLE: BoardClaimWindow = BoardClaimWindow::new(with_win, now);
+
+        struct DummyCrypto;
+        impl BoardCrypto for DummyCrypto {
+            fn claim_window(&self) -> Option<&BoardClaimWindow> {
+                Some(&HANDLE)
+            }
+        }
+
+        let mut crypto = DummyCrypto;
+        assert!(!crypto.sec2_claim_mode());
+        assert_eq!(crypto.sec2_claim_window_s(), 0);
+        assert_eq!(crypto.sec2_claim_generation(), None);
+
+        let g = HANDLE.open_for(60);
+        assert!(crypto.sec2_claim_mode());
+        assert_eq!(crypto.sec2_claim_window_s(), 60);
+        assert_eq!(crypto.sec2_claim_generation(), Some(g));
+
+        let tok = crypto.try_reserve_sec2_claim(g).expect("reserve");
+        assert_eq!(crypto.try_reserve_sec2_claim(g), None);
+        crypto.release_sec2_claim_reservation(tok);
+        let tok2 = crypto.try_reserve_sec2_claim(g).expect("re-reserve");
+        crypto.consume_sec2_claim_reservation(tok2);
+        assert!(!crypto.sec2_claim_mode());
+        assert_eq!(crypto.sec2_claim_window_s(), 0);
+    }
+
+    #[test]
+    fn transfer_timings_rate_and_display_formatting() {
+        let mut t = TransferTimings {
+            transport: TransferTransport::Ble,
+            completed: true,
+            frames_rx: 20,
+            bytes_rx: 4800,
+            transfer_us: 200_000,
+            begin_frame_us: 1000,
+            refresh_us: 500_000,
+            total_us: 701_000,
+            tx_phy: 2,
+            rx_phy: 2,
+            ..Default::default()
+        };
+        t.record_pkt_to_spi(100);
+        t.record_pkt_to_spi(300);
+        assert_eq!(t.rate_bps(), 24_000);
+        let s = std::format!("{t}");
+        assert!(s.contains("xfer tx=ble ok=true"));
+        assert!(s.contains("rate=24000B/s"));
+        assert!(s.contains("pkt2spi=100/200/300us"));
+
+        t.transfer_us = 0;
+        assert_eq!(t.rate_bps(), 0);
     }
 }

@@ -1,8 +1,9 @@
+mod control;
+
 use embassy_time::Instant;
 use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
-use od_device::config::DevicePowerConfig;
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
 use od_device::control::{MsdTelemetry, FW_VERSION_STR, MSD_EXTRA_DYNAMIC_LEN};
@@ -10,20 +11,27 @@ use od_device::flex_epd::FlexDisplaySink;
 #[cfg(all(feature = "ble", feature = "thread"))]
 use od_device::lease::SharedDisplayPool;
 use od_device::power::BoardTelemetry;
-use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
-use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
-use od_device_ble::bond::{load_bond_records, save_bond_record, BondList, BondRecency};
+#[cfg(feature = "thread")]
+use od_device::storage::MAX_PERSISTED_CONFIG_LEN;
+use od_device::{DisplayConfiguration, DisplaySink};
 #[cfg(all(feature = "ble", feature = "thread"))]
 use od_device_ble::SharedConfigPersistence;
-use od_device_ble::{BleRuntimeHooks, ConfigCommitError, ConfigPersistence, TransferTimings};
-use od_nrf::storage::{NrfFlashRegion, SharedFlash};
+#[cfg(feature = "thread")]
+use od_device_ble::{BleRuntimeHooks, ConfigCommitError, ConfigPersistence};
+use od_nrf::storage::SharedFlash;
 #[cfg(any(feature = "ble", feature = "thread"))]
 use od_proto::identity::FirmwareTarget;
-use static_cell::StaticCell;
+use od_proto::inflate::BoundedZlibInflater;
+use static_cell::{ConstStaticCell, StaticCell};
 
-use crate::en04::{build_en04_config, PANEL};
+pub use control::{boot_config_async, BootConfig, CLAIM_WINDOW};
+#[cfg(feature = "thread")]
+use control::{NrfBleHooks, NrfBoardCrypto, NrfConfigPersistence, NrfThreadControl};
+
+use crate::en04::PANEL;
+
 /// Streaming frame-size upper bound (allocates zero RAM; allows up to 13.3" 4bpp Spectra 6).
-const FRAME_CAPACITY: usize = 1_048_576;
+pub(super) const FRAME_CAPACITY: usize = 1_048_576;
 
 pub static TELEMETRY: BoardTelemetry = BoardTelemetry::new();
 
@@ -205,613 +213,8 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     supports_partial: true,
 };
 
-struct NrfBleHooks {
-    active_config: &'static [u8],
-    has_wake_source: bool,
-    crypto: NrfBoardCrypto,
-}
-
-impl BleRuntimeHooks for NrfBleHooks {
-    type Crypto = NrfBoardCrypto;
-
-    fn board_crypto(&self) -> &Self::Crypto {
-        &self.crypto
-    }
-
-    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-        &mut self.crypto
-    }
-
-    fn current_config(&self) -> &[u8] {
-        self.active_config
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_nrf::power::reboot();
-    }
-
-    fn power_off(&mut self) -> bool {
-        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
-            return false;
-        }
-        TELEMETRY.request_power_off();
-        crate::POWER_OFF_WAKE.signal(());
-        true
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        #[cfg(feature = "thread")]
-        nrf_802154::note_ble_connection(connected);
-        TELEMETRY.set_ble_connected(connected);
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        TELEMETRY.reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        if TELEMETRY.clear_reboot_flag() {
-            notify_msd_changed();
-        }
-    }
-
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: fatal error ({msg}), rebooting");
-        od_nrf::power::reboot();
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        current_msd_telemetry()
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        crate::usb_println!("ble: {}", msg);
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        log_transfer_timings(t);
-    }
-}
-
-struct NrfConfigPersistence<'d> {
-    flash: Option<NrfFlashRegion<'d>>,
-    ota_flash: Option<&'d SharedFlash>,
-    store: PersistentConfigStore,
-    config_loaded: bool,
-    ota_settled: bool,
-    bond_recency: BondRecency,
-    hooks: NrfBleHooks,
-}
-
-impl<'d> NrfConfigPersistence<'d> {
-    async fn boot(mut flash: Option<NrfFlashRegion<'d>>, default_blob: &[u8]) -> Self {
-        static ACTIVE_CONFIG_BUF: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
-        let config_buf = {
-            let slot = ACTIVE_CONFIG_BUF.uninit();
-            // SAFETY: `[u8; N]` is valid for all-zero bit patterns; zeroing in place keeps
-            // the 4 KiB config buffer off `embassy_main_task` and `app::run` stacks (`OD-156`).
-            unsafe {
-                slot.as_mut_ptr().write_bytes(0, 1);
-                slot.assume_init_mut()
-            }
-        };
-        let mut store = PersistentConfigStore::new();
-        let mut config_loaded = false;
-        let config_len = match flash.as_mut() {
-            Some(region) => match store
-                .boot_and_load_async(region, default_blob, config_buf)
-                .await
-            {
-                Ok(outcome) => {
-                    if !matches!(outcome.recovery, BootRecovery::None) {
-                        defmt::warn!(
-                            "config boot recovery={:?} gen={} unconfirmed={}",
-                            defmt::Debug2Format(&outcome.recovery),
-                            outcome.generation,
-                            outcome.unconfirmed_boots
-                        );
-                        crate::usb_println!(
-                            "config boot recovery={:?} gen={} unconfirmed={}",
-                            outcome.recovery,
-                            outcome.generation,
-                            outcome.unconfirmed_boots
-                        );
-                    }
-                    config_loaded = true;
-                    outcome.len
-                }
-                Err(_) => {
-                    defmt::warn!("config boot_and_load_async failed; using defaults");
-                    let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
-                    config_buf[..len].copy_from_slice(&default_blob[..len]);
-                    len
-                }
-            },
-            None => {
-                let len = default_blob.len().min(MAX_PERSISTED_CONFIG_LEN);
-                config_buf[..len].copy_from_slice(&default_blob[..len]);
-                len
-            }
-        };
-        let active_config: &'static [u8] = &config_buf[..config_len];
-        TELEMETRY.set_reboot_flag(true);
-        Self {
-            flash,
-            ota_flash: None,
-            store,
-            config_loaded,
-            ota_settled: false,
-            bond_recency: BondRecency::new(),
-            hooks: NrfBleHooks {
-                active_config,
-                has_wake_source: false,
-                crypto: NrfBoardCrypto { auth_rng: None },
-            },
-        }
-    }
-}
-
-fn log_transfer_timings(t: &TransferTimings) {
-    let tx = t.transport.as_str();
-    let rate_bps = if t.transfer_us > 0 {
-        (u64::from(t.bytes_rx).saturating_mul(1_000_000)) / t.transfer_us
-    } else {
-        0
-    };
-    defmt::info!(
-        "xfer tx={} ok={} ci={}->{}us phy={}M/{}M frames={} rx={} rate={}B/s sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
-        tx,
-        t.completed,
-        t.start_conn_interval_us,
-        t.conn_interval_us,
-        t.tx_phy,
-        t.rx_phy,
-        t.frames_rx,
-        t.bytes_rx,
-        rate_bps,
-        t.sacks_tx,
-        t.ooo_frames,
-        t.dup_frames,
-        t.begin_frame_us,
-        t.inflate_us,
-        t.proto_us,
-        t.spi_write_us,
-        t.transfer_us,
-        t.refresh_us,
-        t.total_us,
-    );
-    crate::usb_println!(
-        "xfer tx={} ok={} ci={}->{}us phy={}M/{}M frames={} rx={} rate={}B/s sacks={} ooo={} dup={} init={}us inflate={}us proto={}us spi={}us xfer={}us refresh={}us total={}us",
-        tx,
-        t.completed,
-        t.start_conn_interval_us,
-        t.conn_interval_us,
-        t.tx_phy,
-        t.rx_phy,
-        t.frames_rx,
-        t.bytes_rx,
-        rate_bps,
-        t.sacks_tx,
-        t.ooo_frames,
-        t.dup_frames,
-        t.begin_frame_us,
-        t.inflate_us,
-        t.proto_us,
-        t.spi_write_us,
-        t.transfer_us,
-        t.refresh_us,
-        t.total_us,
-    );
-}
-
-pub static CLAIM_WINDOW: embassy_sync::blocking_mutex::Mutex<
-    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-    od_device::security::ClaimWindow,
-> = embassy_sync::blocking_mutex::Mutex::new(od_device::security::ClaimWindow::new());
-
-/// Stable, non-zero 8-byte SEC2 device UID derived from factory `FICR.DEVICEID` (`A15`).
-pub fn sec2_uid() -> [u8; 8] {
-    let ficr = embassy_nrf::pac::FICR;
-    let lo = ficr.deviceid(0).read().to_le_bytes();
-    let hi = ficr.deviceid(1).read().to_le_bytes();
-    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
-}
-
-/// Opens the bounded physical SEC2 claim window (`DEFAULT_CLAIM_WINDOW_SECS`, `A14`).
-pub fn open_claim_window() {
-    let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.lock(|w| {
-        w.open(now_secs, od_device::security::DEFAULT_CLAIM_WINDOW_SECS);
-    });
-}
-
-/// Remaining seconds in the active physical claim window (`0` when closed/expired).
-pub fn claim_window_remaining_s() -> u16 {
-    let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.lock(|w| w.remaining_seconds(now_secs))
-}
-
-/// Active physical claim window generation (`None` when closed/expired).
-pub fn claim_window_generation() -> Option<u32> {
-    let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.lock(|w| w.active_generation(now_secs))
-}
-
-/// Reserves `generation` exclusively before starting durable claim persistence,
-/// returning a unique nonzero attempt token on success.
-pub fn try_reserve_claim_window(generation: u32) -> Option<u32> {
-    let now_secs = embassy_time::Instant::now().as_secs() as u32;
-    CLAIM_WINDOW.lock(|w| w.try_reserve(now_secs, generation))
-}
-
-/// Releases `token` reservation on failed claim persistence.
-pub fn release_claim_window_reservation(token: u32) {
-    CLAIM_WINDOW.lock(|w| w.release_reservation(token));
-}
-
-/// Consumes `token` reservation after durable claim commit succeeds.
-pub fn consume_claim_window_reservation(token: u32) {
-    CLAIM_WINDOW.lock(|w| w.consume_reservation(token));
-}
-
-/// Shared nRF52 board cryptography & SEC2 claim-window provider (`OD-29`).
-struct NrfBoardCrypto {
-    auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
-}
-
-impl od_device::control::BoardCrypto for NrfBoardCrypto {
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        let Some(rng) = self.auth_rng.as_mut() else {
-            return false;
-        };
-        rng.fill_bytes(dest);
-        true
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        sec2_uid()
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        claim_window_remaining_s()
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        claim_window_generation()
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        try_reserve_claim_window(generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        release_claim_window_reservation(token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        consume_claim_window_reservation(token);
-    }
-}
-
-impl BleRuntimeHooks for NrfConfigPersistence<'_> {
-    type Crypto = NrfBoardCrypto;
-
-    fn board_crypto(&self) -> &Self::Crypto {
-        self.hooks.board_crypto()
-    }
-
-    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-        self.hooks.board_crypto_mut()
-    }
-
-    fn current_config(&self) -> &[u8] {
-        self.hooks.current_config()
-    }
-
-    fn reboot(&mut self) -> ! {
-        self.hooks.reboot()
-    }
-
-    fn power_off(&mut self) -> bool {
-        self.hooks.power_off()
-    }
-
-    fn on_ble_connected(&mut self, connected: bool) {
-        self.hooks.on_ble_connected(connected)
-    }
-
-    fn allow_write(&self) -> bool {
-        self.hooks.allow_write()
-    }
-
-    fn reboot_flag(&self) -> bool {
-        self.hooks.reboot_flag()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        self.hooks.clear_reboot_flag()
-    }
-
-    fn on_ble_fatal(&mut self, msg: core::fmt::Arguments<'_>) {
-        self.hooks.on_ble_fatal(msg)
-    }
-
-    fn msd_telemetry(&self) -> MsdTelemetry {
-        self.hooks.msd_telemetry()
-    }
-
-    fn on_ble_status(&mut self, msg: core::fmt::Arguments<'_>) {
-        self.hooks.on_ble_status(msg)
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        self.hooks.on_transfer_timings(t)
-    }
-}
-
-impl ConfigPersistence for NrfConfigPersistence<'_> {
-    async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        // A failed slot scan leaves no safe choice of inactive sector; reject unapplicable
-        // display configs before erasing the inactive slot.
-        let Some(flash) = self.flash.as_mut() else {
-            return Err(ConfigCommitError::Failed);
-        };
-        if !self.config_loaded
-            || blob.len() > MAX_PERSISTED_CONFIG_LEN
-            || od_device::DisplayProfile::validate_for_commit(blob, FRAME_CAPACITY).is_none()
-        {
-            return Err(ConfigCommitError::Failed);
-        }
-        self.store
-            .commit_async(flash, blob)
-            .await
-            .map_err(|err| match err {
-                od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
-                _ => ConfigCommitError::Failed,
-            })?;
-        // `CMD_CONFIG_WRITE` always reboots immediately after committing to flash,
-        // so `active_config` stays frozen for the rest of this boot.
-        TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
-        Ok(())
-    }
-
-    async fn mark_healthy(&mut self) {
-        // nRF52 uses MPSL radio-timeslot flash, so boot-health clearing is deferred to
-        // `confirm_advertising_healthy()` after BLE advertising survives its stable window.
-    }
-
-    async fn confirm_advertising_healthy(&mut self) -> bool {
-        if !self.allow_write() {
-            return false;
-        }
-        let mut settled = true;
-        if self.config_loaded && !self.store.is_boot_healthy() {
-            if let Some(flash) = self.flash.as_mut() {
-                if self.store.mark_boot_healthy_async(flash).await.is_err() {
-                    defmt::warn!("mark_boot_healthy_async failed");
-                    settled = false;
-                }
-            }
-        }
-        if !self.ota_settled {
-            if let Some(ota_flash) = self.ota_flash {
-                let outcome = crate::ota::mark_ota_booted(ota_flash).await;
-                crate::usb_println!("ble: advertising confirmed, ota={outcome:?}");
-                self.ota_settled = outcome.is_settled();
-            } else {
-                self.ota_settled = true;
-            }
-        }
-        settled && self.ota_settled
-    }
-
-    async fn load_bonds(&mut self) -> BondList {
-        let Some(flash) = self.flash.as_mut() else {
-            return BondList::new();
-        };
-        let bonds = load_bond_records(flash).await;
-        self.bond_recency.seed_from(&bonds);
-        bonds
-    }
-
-    async fn save_bond(
-        &mut self,
-        bond: &od_device_ble::BondInformation,
-    ) -> Result<(), ConfigCommitError> {
-        let hooks = &self.hooks;
-        let recency = &mut self.bond_recency;
-        recency.record_used(&bond.identity);
-        let Some(flash) = self.flash.as_mut() else {
-            return Err(ConfigCommitError::Failed);
-        };
-        let res = save_bond_record(flash, bond, Some(recency), || hooks.allow_write()).await;
-        if res.is_err() {
-            defmt::warn!("save_bond failed");
-        }
-        res
-    }
-
-    async fn note_bond_used(&mut self, identity: &od_device_ble::Identity) {
-        self.bond_recency.record_used(identity);
-    }
-}
-
-#[cfg(feature = "thread")]
-struct NrfThreadControl<'a, 'd> {
-    mutex: &'a embassy_sync::mutex::Mutex<
-        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-        NrfConfigPersistence<'d>,
-    >,
-    active_blob: &'static [u8],
-    has_wake_source: bool,
-    ident: od_device::control::DeviceIdentConfig,
-    crypto: NrfBoardCrypto,
-}
-
-#[cfg(feature = "thread")]
-impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
-    type Crypto = NrfBoardCrypto;
-
-    fn board_crypto(&self) -> &Self::Crypto {
-        &self.crypto
-    }
-
-    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-        &mut self.crypto
-    }
-
-    fn ident(&self) -> od_device::control::DeviceIdentConfig {
-        self.ident
-    }
-
-    fn current_config(&self) -> &[u8] {
-        self.active_blob
-    }
-
-    async fn commit_config(
-        &mut self,
-        blob: &[u8],
-    ) -> Result<(), od_device::control::ControlCommitError> {
-        self.mutex
-            .lock()
-            .await
-            .commit_config(blob)
-            .await
-            .map_err(|e| match e {
-                ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
-                ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
-            })
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        if TELEMETRY.clear_reboot_flag() {
-            notify_msd_changed();
-        }
-    }
-
-    fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
-        current_msd_bytes()
-    }
-
-    fn temperature_c(&self) -> i8 {
-        od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
-    }
-
-    fn power_off(&mut self) -> bool {
-        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
-            return false;
-        }
-        TELEMETRY.request_power_off();
-        crate::POWER_OFF_WAKE.signal(());
-        true
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        log_transfer_timings(t);
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_nrf::power::reboot();
-    }
-}
-
-pub struct BootConfig<'d> {
-    persistence: NrfConfigPersistence<'d>,
-}
-
-impl BootConfig<'_> {
-    pub fn current_config(&self) -> &'static [u8] {
-        self.persistence.hooks.active_config
-    }
-
-    pub fn set_has_wake_source(&mut self, has_wake_source: bool) {
-        self.persistence.hooks.has_wake_source = has_wake_source;
-    }
-
-    pub fn set_auth_seed(&mut self, seed: [u8; 32]) {
-        let mut ble_seed = seed;
-        ble_seed[0] ^= 0xA5;
-        self.persistence.hooks.crypto.auth_rng =
-            Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
-    }
-
-    pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
-        od_device::config::spi_speed_hz_from_blob(self.current_config(), default_hz)
-    }
-}
-
-pub async fn boot_config_async<'d>(
-    flash: Option<NrfFlashRegion<'d>>,
-    default_scratch: &mut [u8],
-) -> BootConfig<'d> {
-    let default_len = match build_en04_config(default_scratch) {
-        Ok(len) => len,
-        Err(_) => {
-            defmt::warn!("default EN04 config encode error");
-            0
-        }
-    };
-    let persistence = NrfConfigPersistence::boot(flash, &default_scratch[..default_len]).await;
-    BootConfig { persistence }
-}
-
-struct TimedBootSink<'a, S> {
-    inner: &'a mut S,
-    init_us: u64,
-    spi_us: u64,
-    refresh_us: u64,
-}
-
-impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
-    type Error = S::Error;
-
-    fn select_drive_mode(&mut self, mode: Option<u8>) {
-        self.inner.select_drive_mode(mode);
-    }
-
-    fn set_keep_awake(&mut self, keep_awake: bool) {
-        self.inner.set_keep_awake(keep_awake);
-    }
-
-    async fn begin_frame(
-        &mut self,
-        display: DisplayConfiguration,
-        partial_rect: Option<PartialRect>,
-    ) -> Result<(), Self::Error> {
-        let t0 = Instant::now();
-        self.inner.set_temperature_c(od_device::temp_c_from_half_c(
-            TELEMETRY.snapshot().temperature_half_c,
-        ));
-        let res = self.inner.begin_frame(display, partial_rect).await;
-        self.init_us += t0.elapsed().as_micros();
-        res
-    }
-
-    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error> {
-        let t0 = Instant::now();
-        let res = self.inner.write_chunk(offset, packed).await;
-        self.spi_us += t0.elapsed().as_micros();
-        res
-    }
-
-    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
-        let t0 = Instant::now();
-        let res = self.inner.refresh(mode).await;
-        self.refresh_us += t0.elapsed().as_micros();
-        res
-    }
-
-    async fn abort(&mut self) {
-        self.inner.abort().await;
-    }
+fn now_us() -> u64 {
+    Instant::now().as_micros()
 }
 
 async fn run_timed_boot_screen<S: DisplaySink>(
@@ -827,27 +230,10 @@ async fn run_timed_boot_screen<S: DisplaySink>(
         );
         return;
     }
-    let t0 = Instant::now();
-    let mut timed = TimedBootSink {
-        inner: sink,
-        init_us: 0,
-        spi_us: 0,
-        refresh_us: 0,
-    };
-    let ok = od_device::boot_screen::render_boot_screen(&mut timed, display, info)
-        .await
-        .is_ok();
-    let total_us = t0.elapsed().as_micros();
-    let cpu_us = total_us.saturating_sub(timed.init_us + timed.spi_us + timed.refresh_us);
-    crate::usb_println!(
-        "boot_screen ok={} total={}ms (cpu={}ms spi={}ms init={}ms refresh={}ms)",
-        ok,
-        total_us / 1000,
-        cpu_us / 1000,
-        timed.spi_us / 1000,
-        timed.init_us / 1000,
-        timed.refresh_us / 1000,
-    );
+    let temp_c = od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c);
+    let report =
+        od_device::boot_screen::render_timed_boot_screen(sink, display, info, temp_c, now_us).await;
+    crate::usb_println!("{report}");
 }
 
 /// EN04 panel bus, control pins, switched rail, and SPI staging buffer, handed to [`run`] as one
@@ -861,7 +247,7 @@ pub struct PanelIo<'s, SPI, DC, RST, BUSY, PWR> {
     pub stage: &'s mut [u8],
 }
 
-impl<'s, SPI, DC, RST, BUSY, PWR, P> PanelIo<'s, SPI, DC, RST, BUSY, PWR>
+impl<SPI, DC, RST, BUSY, PWR, P> PanelIo<'static, SPI, DC, RST, BUSY, PWR>
 where
     SPI: SpiDevice,
     DC: OutputPin<Error = P>,
@@ -869,7 +255,13 @@ where
     BUSY: InputPin<Error = P> + Wait,
     PWR: od_device::flex_epd::PanelPowerGate,
 {
-    fn into_sink(self, config: &'s [u8]) -> FlexDisplaySink<'s, SPI, DC, RST, BUSY, PWR> {
+    fn into_sink(
+        self,
+        config: &'static [u8],
+    ) -> FlexDisplaySink<'static, SPI, DC, RST, BUSY, PWR> {
+        // Borrowed static inflater for compressed Flex drive modes/LUTs (`OD-179`).
+        static FLEX_INFLATER: ConstStaticCell<BoundedZlibInflater> =
+            ConstStaticCell::new(BoundedZlibInflater::new());
         FlexDisplaySink::with_power_gate(
             self.spi,
             self.dc,
@@ -879,6 +271,7 @@ where
             self.stage,
             config,
         )
+        .with_inflater(FLEX_INFLATER.take())
     }
 }
 
@@ -1083,16 +476,18 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             auth_seed[0] ^= 0x5A;
             let mut thread_control = NrfThreadControl {
                 mutex: &persistence_mutex,
-                active_blob,
-                has_wake_source,
+                hooks: NrfBleHooks {
+                    active_config: active_blob,
+                    has_wake_source,
+                    crypto: NrfBoardCrypto {
+                        auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
+                    },
+                },
                 ident: od_device::control::DeviceIdentConfig {
                     display: app_cfg.display,
                     target: app_cfg.target,
                     panel_ic_type: app_cfg.panel_ic_type,
                     board: app_cfg.board,
-                },
-                crypto: NrfBoardCrypto {
-                    auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
                 },
             };
             let mut thread_ota_sink = crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
@@ -1251,16 +646,18 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     auth_seed[0] ^= 0x5A;
     let mut control = NrfThreadControl {
         mutex: &persistence_mutex,
-        active_blob,
-        has_wake_source,
+        hooks: NrfBleHooks {
+            active_config: active_blob,
+            has_wake_source,
+            crypto: NrfBoardCrypto {
+                auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
+            },
+        },
         ident: od_device::control::DeviceIdentConfig {
             display,
             target: FirmwareTarget::Nrf52840,
             panel_ic_type: PANEL.panel_ic_type,
             board: Some("en04"),
-        },
-        crypto: NrfBoardCrypto {
-            auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
         },
     };
     let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);

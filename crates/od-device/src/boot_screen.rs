@@ -1869,6 +1869,142 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
     Ok(())
 }
 
+/// Microsecond timing breakdown collected while rendering a boot screen (`OD-181`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BootScreenTimings {
+    pub init_us: u64,
+    pub spi_us: u64,
+    pub refresh_us: u64,
+}
+
+/// Summary returned by [`render_timed_boot_screen`] for board diagnostic logging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BootScreenReport {
+    pub ok: bool,
+    pub total_us: u64,
+    pub cpu_us: u64,
+    pub timings: BootScreenTimings,
+}
+
+impl core::fmt::Display for BootScreenReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "boot_screen ok={} total={}ms (cpu={}ms spi={}ms init={}ms refresh={}ms)",
+            self.ok,
+            self.total_us / 1000,
+            self.cpu_us / 1000,
+            self.timings.spi_us / 1000,
+            self.timings.init_us / 1000,
+            self.timings.refresh_us / 1000,
+        )
+    }
+}
+
+/// [`DisplaySink`] wrapper that injects ambient temperature on `begin_frame` and
+/// records `init`/`spi`/`refresh` durations using a caller-supplied microsecond
+/// clock (`OD-181`).
+pub struct TimedBootSink<'a, S> {
+    inner: &'a mut S,
+    temperature_c: i8,
+    now_us: fn() -> u64,
+    timings: BootScreenTimings,
+}
+
+impl<'a, S> TimedBootSink<'a, S> {
+    pub fn new(inner: &'a mut S, temperature_c: i8, now_us: fn() -> u64) -> Self {
+        Self {
+            inner,
+            temperature_c,
+            now_us,
+            timings: BootScreenTimings::default(),
+        }
+    }
+
+    pub const fn timings(&self) -> BootScreenTimings {
+        self.timings
+    }
+}
+
+impl<S: DisplaySink> DisplaySink for TimedBootSink<'_, S> {
+    type Error = S::Error;
+
+    fn select_drive_mode(&mut self, mode: Option<u8>) {
+        self.inner.select_drive_mode(mode);
+    }
+
+    fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.inner.set_keep_awake(keep_awake);
+    }
+
+    async fn begin_frame(
+        &mut self,
+        display: DisplayConfiguration,
+        partial_rect: Option<PartialRect>,
+    ) -> Result<(), Self::Error> {
+        let t0 = (self.now_us)();
+        self.inner.set_temperature_c(self.temperature_c);
+        let res = self.inner.begin_frame(display, partial_rect).await;
+        self.timings.init_us = self
+            .timings
+            .init_us
+            .saturating_add((self.now_us)().saturating_sub(t0));
+        res
+    }
+
+    async fn write_chunk(&mut self, offset: usize, packed: &[u8]) -> Result<(), Self::Error> {
+        let t0 = (self.now_us)();
+        let res = self.inner.write_chunk(offset, packed).await;
+        self.timings.spi_us = self
+            .timings
+            .spi_us
+            .saturating_add((self.now_us)().saturating_sub(t0));
+        res
+    }
+
+    async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
+        let t0 = (self.now_us)();
+        let res = self.inner.refresh(mode).await;
+        self.timings.refresh_us = self
+            .timings
+            .refresh_us
+            .saturating_add((self.now_us)().saturating_sub(t0));
+        res
+    }
+
+    async fn abort(&mut self) {
+        self.inner.abort().await;
+    }
+}
+
+/// Renders the boot screen through [`TimedBootSink`] and returns a formatted
+/// [`BootScreenReport`] with init/SPI/refresh/CPU timings.
+pub async fn render_timed_boot_screen<S: DisplaySink>(
+    sink: &mut S,
+    display: DisplayConfiguration,
+    info: &BootScreenInfo<'_>,
+    temperature_c: i8,
+    now_us: fn() -> u64,
+) -> BootScreenReport {
+    let t0 = now_us();
+    let mut timed = TimedBootSink::new(sink, temperature_c, now_us);
+    let ok = render_boot_screen(&mut timed, display, info).await.is_ok();
+    let total_us = now_us().saturating_sub(t0);
+    let timings = timed.timings();
+    let cpu_us = total_us.saturating_sub(
+        timings
+            .init_us
+            .saturating_add(timings.spi_us)
+            .saturating_add(timings.refresh_us),
+    );
+    BootScreenReport {
+        ok,
+        total_us,
+        cpu_us,
+        timings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2374,5 +2510,107 @@ mod tests {
         block_on_ready(render_boot_screen(&mut sink, display, &info_anim)).unwrap();
         assert_eq!(sink.bytes, 5120);
         assert_eq!(sink.hash, 0xc309236db41cc36d);
+    }
+
+    #[test]
+    fn timed_boot_sink_records_temperature_and_stage_durations() {
+        extern crate std;
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        static CLOCK_US: AtomicU64 = AtomicU64::new(1_000);
+        fn fake_clock() -> u64 {
+            CLOCK_US.load(Ordering::Relaxed)
+        }
+
+        struct ClockAdvancingSink {
+            last_temp: i8,
+            last_mode: Option<u8>,
+            keep_awake: bool,
+            aborted: bool,
+        }
+
+        impl DisplaySink for ClockAdvancingSink {
+            type Error = ();
+
+            fn set_temperature_c(&mut self, temp_c: i8) {
+                self.last_temp = temp_c;
+            }
+
+            fn select_drive_mode(&mut self, mode: Option<u8>) {
+                self.last_mode = mode;
+            }
+
+            fn set_keep_awake(&mut self, keep_awake: bool) {
+                self.keep_awake = keep_awake;
+            }
+
+            async fn begin_frame(
+                &mut self,
+                _display: DisplayConfiguration,
+                _partial_rect: Option<PartialRect>,
+            ) -> Result<(), ()> {
+                CLOCK_US.fetch_add(10_000, Ordering::Relaxed);
+                Ok(())
+            }
+
+            async fn write_chunk(&mut self, _offset: usize, _packed: &[u8]) -> Result<(), ()> {
+                CLOCK_US.fetch_add(2_000, Ordering::Relaxed);
+                Ok(())
+            }
+
+            async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), ()> {
+                CLOCK_US.fetch_add(50_000, Ordering::Relaxed);
+                Ok(())
+            }
+
+            async fn abort(&mut self) {
+                self.aborted = true;
+            }
+        }
+
+        let mut inner = ClockAdvancingSink {
+            last_temp: 0,
+            last_mode: None,
+            keep_awake: false,
+            aborted: false,
+        };
+        let display = DisplayConfiguration {
+            width: 64,
+            height: 32,
+            color_scheme: od_proto::generated::wire_constants::ColorScheme::Mono as u8,
+            supports_partial: false,
+        };
+        let info = BootScreenInfo {
+            name: "OD-TEST",
+            mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+            board: "test",
+            target: "host",
+            fw_version: "1.0",
+            battery_mv: 4100,
+            temperature_half_c: 44,
+            usb_powered: true,
+            charging: false,
+            animate_frames: 0,
+            boot_key: None,
+            tag_type: 0,
+            manufacturer_id: 0,
+        };
+
+        let report = block_on_ready(render_timed_boot_screen(
+            &mut inner, display, &info, 22, fake_clock,
+        ));
+        assert!(report.ok);
+        assert_eq!(inner.last_temp, 22);
+        assert_eq!(report.timings.init_us, 10_000);
+        assert!(report.timings.spi_us >= 2_000);
+        assert_eq!(report.timings.refresh_us, 50_000);
+        assert_eq!(
+            report.total_us,
+            report.timings.init_us + report.timings.spi_us + report.timings.refresh_us
+        );
+        assert_eq!(report.cpu_us, 0);
+        let formatted = std::format!("{report}");
+        assert!(formatted.contains("boot_screen ok=true"));
+        assert!(formatted.contains("init=10ms refresh=50ms"));
     }
 }

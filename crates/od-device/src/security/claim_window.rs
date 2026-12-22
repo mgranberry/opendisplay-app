@@ -125,9 +125,132 @@ impl Default for ClaimWindow {
     }
 }
 
+/// Lock callback type used by [`BoardClaimWindow`] to visit a board's shared [`ClaimWindow`].
+pub type ClaimWindowLockFn = fn(&mut dyn FnMut(&ClaimWindow));
+
+/// Board-level handle binding a shared [`ClaimWindow`] lock and monotonic second
+/// clock into one reusable owner (`OD-181`).
+///
+/// Boards instantiate one `static CLAIM_WINDOW: BoardClaimWindow` and return it
+/// from [`crate::control::BoardCrypto::claim_window`], eliminating duplicated
+/// per-board claim-window free functions and trait boilerplate while keeping
+/// `od-device` free of runtime/mutex dependencies.
+#[derive(Clone, Copy)]
+pub struct BoardClaimWindow {
+    with_window: ClaimWindowLockFn,
+    now_secs: fn() -> u32,
+}
+
+impl BoardClaimWindow {
+    /// Creates a board claim-window handle from a mutex lock closure and monotonic
+    /// second clock.
+    pub const fn new(with_window: ClaimWindowLockFn, now_secs: fn() -> u32) -> Self {
+        Self {
+            with_window,
+            now_secs,
+        }
+    }
+
+    fn access<R>(&self, f: impl FnOnce(&ClaimWindow) -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        let mut runner = |window: &ClaimWindow| {
+            if let Some(func) = f.take() {
+                out = Some(func(window));
+            }
+        };
+        (self.with_window)(&mut runner);
+        out.expect("BoardClaimWindow lock callback must invoke closure once")
+    }
+
+    /// Opens the physical claim window for [`DEFAULT_CLAIM_WINDOW_SECS`].
+    pub fn open(&self) -> u32 {
+        self.open_for(DEFAULT_CLAIM_WINDOW_SECS)
+    }
+
+    /// Opens (or replaces) the physical claim window for `duration_secs`.
+    pub fn open_for(&self, duration_secs: u16) -> u32 {
+        let now = (self.now_secs)();
+        self.access(|w| w.open(now, duration_secs))
+    }
+
+    /// Remaining seconds in the active physical claim window (`0` when closed/expired).
+    pub fn remaining_s(&self) -> u16 {
+        let now = (self.now_secs)();
+        self.access(|w| w.remaining_seconds(now))
+    }
+
+    /// Active physical claim window generation (`None` when closed/expired).
+    pub fn active_generation(&self) -> Option<u32> {
+        let now = (self.now_secs)();
+        self.access(|w| w.active_generation(now))
+    }
+
+    /// Reserves `generation` exclusively before durable claim persistence.
+    pub fn try_reserve(&self, generation: u32) -> Option<u32> {
+        let now = (self.now_secs)();
+        self.access(|w| w.try_reserve(now, generation))
+    }
+
+    /// Releases `token` reservation on failed claim persistence.
+    pub fn release_reservation(&self, token: u32) {
+        self.access(|w| w.release_reservation(token));
+    }
+
+    /// Consumes `token` reservation after durable claim commit succeeds.
+    pub fn consume_reservation(&self, token: u32) {
+        self.access(|w| w.consume_reservation(token));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    #[test]
+    fn board_claim_window_delegates_open_reserve_release_consume_and_expiry() {
+        static WINDOW: Mutex<ClaimWindow> = Mutex::new(ClaimWindow::new());
+        static NOW_SECS: AtomicU32 = AtomicU32::new(50);
+
+        fn with_window(f: &mut dyn FnMut(&ClaimWindow)) {
+            let guard = WINDOW.lock().expect("lock claim window");
+            f(&guard);
+        }
+        fn now_secs() -> u32 {
+            NOW_SECS.load(Ordering::Relaxed)
+        }
+
+        let handle = BoardClaimWindow::new(with_window, now_secs);
+        assert_eq!(handle.remaining_s(), 0);
+        assert_eq!(handle.active_generation(), None);
+        assert_eq!(handle.try_reserve(1), None);
+
+        let g1 = handle.open();
+        assert_eq!(g1, 1);
+        assert_eq!(handle.remaining_s(), DEFAULT_CLAIM_WINDOW_SECS);
+        assert_eq!(handle.active_generation(), Some(g1));
+
+        let tok1 = handle.try_reserve(g1).expect("reserve g1");
+        assert_eq!(handle.try_reserve(g1), None);
+        handle.release_reservation(tok1);
+
+        let tok2 = handle.try_reserve(g1).expect("re-reserve g1");
+        assert_ne!(tok1, tok2);
+        handle.consume_reservation(tok2);
+        assert_eq!(handle.remaining_s(), 0);
+        assert_eq!(handle.active_generation(), None);
+
+        let g2 = handle.open_for(10);
+        assert_eq!(g2, 2);
+        NOW_SECS.store(60, Ordering::Relaxed);
+        assert_eq!(handle.remaining_s(), 0);
+        assert_eq!(handle.active_generation(), None);
+        assert_eq!(handle.try_reserve(g2), None);
+    }
 
     #[test]
     fn claim_window_defaults_closed_counts_down_expires_reserves_and_fences_tokens() {

@@ -420,10 +420,10 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             if let Some(id) = outcome.ladder_edges[0] {
                 esp_println::println!("btn={} raw={}", ladder_btn_name(id), l1_raw);
                 if id == BTN_CONFIRM {
-                    app::open_claim_window();
+                    app::CLAIM_WINDOW.open();
                     esp_println::println!(
                         "sec2: claim mode opened ({}s) via Confirm button",
-                        app::claim_window_remaining_s()
+                        app::CLAIM_WINDOW.remaining_s()
                     );
                 }
             }
