@@ -222,7 +222,7 @@ internal class NotificationCaptureInbox(
             val (updated, version, snapshot) = synchronized(lock) {
                 val idx = captured.indexOfFirst { it["key"] == key }
                 val curState = recaptureStateByKey[key]
-                if (idx < 0 || (curState != null && curState.captureVersion != expectedVersion)) {
+                if (idx < 0 || curState == null || curState.captureVersion != expectedVersion) {
                     Triple(false, 0L, emptyList<Map<String, Any?>>())
                 } else {
                     when (outcome) {
@@ -248,9 +248,8 @@ internal class NotificationCaptureInbox(
                         }
                         NotificationMirrorService.RecaptureLookupResult.StillMissing,
                         NotificationMirrorService.RecaptureLookupResult.Unavailable -> {
-                            val prev = curState ?: RecaptureState(expectedVersion, 0, 0L)
-                            val nextAttempts = prev.attempts + 1
-                            recaptureStateByKey[key] = prev.copy(
+                            val nextAttempts = curState.attempts + 1
+                            recaptureStateByKey[key] = curState.copy(
                                 attempts = nextAttempts,
                                 lastAttemptMs = nowMs,
                             )

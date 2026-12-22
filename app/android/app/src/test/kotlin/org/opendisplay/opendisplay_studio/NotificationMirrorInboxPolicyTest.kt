@@ -522,4 +522,239 @@ class NotificationMirrorInboxPolicyTest {
         assertTrue(((pixels[1] ushr 16) and 0xFF) < 80)
         assertEquals(vividRed, pixels[2])
     }
+
+    @Test
+    fun od161_inbox_removalOrHealthyRepostDuringRecapture_rejectsStaleCompletion() {
+        val inbox = NotificationCaptureInbox()
+        val key = "0|com.dexcom.g7|race|null|10001"
+        val t0 = 100_000L
+
+        // 1. Removal during in-flight recapture must NOT resurrect the removed notification.
+        assertTrue(
+            inbox.pushIfChanged(
+                CapturedNotification(
+                    sampleMeta(
+                        key = key,
+                        postTimeMs = t0,
+                        expectsRemoteView = true,
+                        hasRemoteView = false,
+                        fingerprint = "0:0:0:v1",
+                    ),
+                    assets = null,
+                ),
+                nowMs = t0,
+            ),
+        )
+        assertFalse(
+            inbox.recaptureMissingRemoteViews(nowMs = t0 + 5_000L) {
+                assertTrue(inbox.removeByKey(key))
+                NotificationMirrorService.RecaptureLookupResult.Recovered(
+                    sampleMeta(
+                        key = key,
+                        postTimeMs = t0,
+                        expectsRemoteView = true,
+                        hasRemoteView = true,
+                        fingerprint = "4:0:0:stale",
+                    ),
+                    NotificationMirrorService.NotificationAssets(byteArrayOf(1, 2, 3, 4), null, null),
+                )
+            },
+        )
+        assertTrue(inbox.getCaptured().isEmpty())
+        assertEquals(null, inbox.getAssets(key))
+
+        // 2. Healthy repost during in-flight recapture clears recaptureState; stale
+        //    StillMissing or Recovered MUST NOT overwrite the newer healthy entry.
+        assertTrue(
+            inbox.pushIfChanged(
+                CapturedNotification(
+                    sampleMeta(
+                        key = key,
+                        postTimeMs = t0 + 10_000L,
+                        expectsRemoteView = true,
+                        hasRemoteView = false,
+                        fingerprint = "0:0:0:v2",
+                    ),
+                    assets = null,
+                ),
+                nowMs = t0 + 10_000L,
+            ),
+        )
+        assertFalse(
+            inbox.recaptureMissingRemoteViews(nowMs = t0 + 15_000L) {
+                assertTrue(
+                    inbox.pushIfChanged(
+                        CapturedNotification(
+                            sampleMeta(
+                                key = key,
+                                postTimeMs = t0 + 15_000L,
+                                expectsRemoteView = true,
+                                hasRemoteView = true,
+                                fingerprint = "4:0:0:fresh",
+                            ),
+                            assets = NotificationMirrorService.NotificationAssets(
+                                byteArrayOf(9, 9, 9, 9),
+                                null,
+                                null,
+                            ),
+                        ),
+                        nowMs = t0 + 15_000L,
+                    ),
+                )
+                NotificationMirrorService.RecaptureLookupResult.StillMissing
+            },
+        )
+        val afterHealthy = inbox.getCaptured().single()
+        assertEquals("4:0:0:fresh", afterHealthy["contentFingerprint"])
+        assertEquals(true, afterHealthy["hasRemoteView"])
+        assertEquals(0, afterHealthy["remoteViewRecaptureAttempts"])
+    }
+
+    @Test
+    fun od161_inbox_exhaustiveInterleavingsDuringInFlightRecapture_preserveAllInvariants() {
+        val key = "0|com.dexcom.g7|exhaustive|null|10001"
+        val t0 = 200_000L
+        val outcomes = listOf(
+            NotificationMirrorService.RecaptureLookupResult.Recovered(
+                sampleMeta(
+                    key = key,
+                    postTimeMs = t0,
+                    expectsRemoteView = true,
+                    hasRemoteView = true,
+                    fingerprint = "4:0:0:stale-rec",
+                ),
+                NotificationMirrorService.NotificationAssets(byteArrayOf(1, 2, 3, 4), null, null),
+            ),
+            NotificationMirrorService.RecaptureLookupResult.Removed,
+            NotificationMirrorService.RecaptureLookupResult.StillMissing,
+            NotificationMirrorService.RecaptureLookupResult.Unavailable,
+        )
+
+        // Exhaustively test every concurrent mutation (remove, healthy repost,
+        // newer missing-RV repost, clear) x every recapture completion outcome.
+        for (concurrentOp in listOf("remove", "healthy_repost", "newer_missing_repost", "clear")) {
+            for (outcome in outcomes) {
+                val inbox = NotificationCaptureInbox()
+                assertTrue(
+                    inbox.pushIfChanged(
+                        CapturedNotification(
+                            sampleMeta(
+                                key = key,
+                                postTimeMs = t0,
+                                expectsRemoteView = true,
+                                hasRemoteView = false,
+                                fingerprint = "0:0:0:init",
+                            ),
+                            assets = null,
+                        ),
+                        nowMs = t0,
+                    ),
+                )
+
+                val applied = inbox.recaptureMissingRemoteViews(nowMs = t0 + 5_000L) {
+                    when (concurrentOp) {
+                        "remove" -> assertTrue(inbox.removeByKey(key))
+                        "clear" -> inbox.clearCaptured()
+                        "healthy_repost" -> assertTrue(
+                            inbox.pushIfChanged(
+                                CapturedNotification(
+                                    sampleMeta(
+                                        key = key,
+                                        postTimeMs = t0 + 5_000L,
+                                        expectsRemoteView = true,
+                                        hasRemoteView = true,
+                                        fingerprint = "4:0:0:healthy",
+                                    ),
+                                    assets = NotificationMirrorService.NotificationAssets(
+                                        byteArrayOf(9, 9, 9, 9),
+                                        null,
+                                        null,
+                                    ),
+                                ),
+                                nowMs = t0 + 5_000L,
+                            ),
+                        )
+                        "newer_missing_repost" -> assertTrue(
+                            inbox.pushIfChanged(
+                                CapturedNotification(
+                                    sampleMeta(
+                                        key = key,
+                                        postTimeMs = t0 + 5_000L,
+                                        expectsRemoteView = true,
+                                        hasRemoteView = false,
+                                        fingerprint = "0:0:0:newer-missing",
+                                    ),
+                                    assets = null,
+                                ),
+                                nowMs = t0 + 5_000L,
+                            ),
+                        )
+                    }
+                    outcome
+                }
+
+                // Every stale completion MUST be rejected regardless of outcome variant.
+                assertFalse(
+                    "stale completion ($outcome) must be rejected after $concurrentOp",
+                    applied,
+                )
+                when (concurrentOp) {
+                    "remove", "clear" -> {
+                        assertTrue(inbox.getCaptured().isEmpty())
+                        assertEquals(null, inbox.getAssets(key))
+                    }
+                    "healthy_repost" -> {
+                        val cur = inbox.getCaptured().single()
+                        assertEquals("4:0:0:healthy", cur["contentFingerprint"])
+                        assertEquals(true, cur["hasRemoteView"])
+                        assertEquals(0, cur["remoteViewRecaptureAttempts"])
+                    }
+                    "newer_missing_repost" -> {
+                        val cur = inbox.getCaptured().single()
+                        assertEquals("0:0:0:newer-missing", cur["contentFingerprint"])
+                        assertEquals(false, cur["hasRemoteView"])
+                        assertEquals(0, cur["remoteViewRecaptureAttempts"])
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun od161_boundaries_rendererNeverSchedulesAndInboxHasNoAndroidServiceDeps() {
+        fun stripComments(src: String): String = src
+            .replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("//.*"), "")
+
+        val mainDir = File("src/main/kotlin/org/opendisplay/opendisplay_studio")
+        val rendererCode = stripComments(File(mainDir, "NotificationVisualRenderer.kt").readText())
+        for (forbidden in listOf(
+            "MirrorJobScheduler",
+            "MirrorBackgroundService",
+            "MirrorDemandInbox",
+            "ForegroundWorkBridge",
+            "NotificationCaptureInbox",
+            "NotificationMirrorService",
+        )) {
+            assertFalse(
+                "NotificationVisualRenderer must not reference $forbidden",
+                Regex("\\b$forbidden\\b").containsMatchIn(rendererCode),
+            )
+        }
+
+        val inboxCode = stripComments(File(mainDir, "NotificationCaptureInbox.kt").readText())
+        for (forbidden in listOf(
+            "NotificationListenerService",
+            "MirrorJobScheduler",
+            "MirrorBackgroundService",
+            "MirrorDemandInbox",
+            "NotificationVisualRenderer",
+            "RemoteViews",
+        )) {
+            assertFalse(
+                "NotificationCaptureInbox must not reference $forbidden",
+                Regex("\\b$forbidden\\b").containsMatchIn(inboxCode),
+            )
+        }
+    }
 }
