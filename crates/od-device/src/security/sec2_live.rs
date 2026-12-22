@@ -293,10 +293,17 @@ impl LiveSec2Session {
     }
 
     fn clear_session_keys(&mut self) {
-        if let Some((mut h2d, mut d2h)) = self.session_keys.take() {
-            h2d.fill(0);
-            d2h.fill(0);
+        if let Some((ref mut h2d, ref mut d2h)) = self.session_keys {
+            for b in h2d.iter_mut() {
+                // SAFETY: `b` points to an initialized `u8` inside `self.session_keys`.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+            for b in d2h.iter_mut() {
+                // SAFETY: `b` points to an initialized `u8` inside `self.session_keys`.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
         }
+        self.session_keys = None;
         self.rx_counter = 0;
         self.tx_counter = 0;
         self.bad_tags = 0;
@@ -317,6 +324,23 @@ impl LiveSec2Session {
         frame: &[u8],
         plain_out: &mut [u8],
     ) -> Sec2UnwrapOutcome {
+        self.open_record_with(frame, plain_out, |k_h2d, n, aad, buf, tag| {
+            ccm_open_in_place(&aes, k_h2d, n, aad, buf, tag)
+        })
+    }
+
+    pub(crate) fn open_record_with<E>(
+        &mut self,
+        frame: &[u8],
+        plain_out: &mut [u8],
+        open_in_place: impl FnOnce(
+            &[u8; CRYPTO_KEY_LEN],
+            &[u8; od_proto::crypto::CRYPTO_NONCE_LEN],
+            &[u8],
+            &mut [u8],
+            &[u8; od_proto::crypto::CRYPTO_TAG_LEN],
+        ) -> Result<(), od_proto::crypto::CryptoOpenError<E>>,
+    ) -> Sec2UnwrapOutcome {
         let Some((k_h2d, _)) = self.session_keys else {
             return Sec2UnwrapOutcome::Plaintext;
         };
@@ -331,7 +355,7 @@ impl LiveSec2Session {
             frame,
             plain_out,
             &mut self.rx_counter,
-            |n, aad, buf, tag| ccm_open_in_place(&aes, &k_h2d, n, aad, buf, tag),
+            |n, aad, buf, tag| open_in_place(&k_h2d, n, aad, buf, tag),
         ) {
             Ok(plain_len) => {
                 self.bad_tags = 0;
@@ -578,5 +602,101 @@ impl LiveSec2Session {
             }
         }
         outcome
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use od_proto::crypto::CryptoOpenError;
+
+    /// Fast bounded model check proving that consecutive SEC2 tag-verification failures
+    /// do not advance `rx_counter`, reset `bad_tags` on a valid tag, and on the 3rd
+    /// mismatched tag trigger teardown and explicitly wipe/zero `session_keys` and counters.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_sec2_mismatched_tags_explicitly_zero_session_keys() {
+        let uid: [u8; UID_LEN] = kani::any();
+        let k_h2d: [u8; CRYPTO_KEY_LEN] = kani::any();
+        let k_d2h: [u8; CRYPTO_KEY_LEN] = kani::any();
+        kani::assume(k_h2d[0] != 0 || k_d2h[0] != 0);
+
+        let mut sess = LiveSec2Session::new(uid, 0, 60, None, 64);
+        sess.install_keys(k_h2d, k_d2h);
+        sess.tx_counter = kani::any();
+        assert!(sess.is_active());
+
+        // Sealed H->D frame for CMD_DIRECT_WRITE_START (0x0070, not always-plaintext):
+        // [0x00, 0x70][counter:4 LE][payload:2][tag:12] = 20 B.
+        let mut frame = [0u8; 20];
+        frame[0] = 0x00;
+        frame[1] = wire::CMD_DIRECT_WRITE_START as u8;
+        frame[2..6].copy_from_slice(&1u32.to_le_bytes());
+        let mut plain_out = [0u8; 8];
+
+        // 1st and 2nd mismatched tags: reject without teardown or counter advance; keys stay active.
+        let r1 = sess.open_record_with(&frame, &mut plain_out, |_, _, _, _, _| {
+            Err::<(), CryptoOpenError<()>>(CryptoOpenError::AuthenticationFailed)
+        });
+        assert!(
+            r1 == Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_INTEGRITY as u8,
+                teardown: false,
+            }
+        );
+        assert!(sess.is_active() && sess.bad_tags == 1 && sess.rx_counter == 0);
+
+        let r2 = sess.open_record_with(&frame, &mut plain_out, |_, _, _, _, _| {
+            Err::<(), CryptoOpenError<()>>(CryptoOpenError::AuthenticationFailed)
+        });
+        assert!(
+            r2 == Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_INTEGRITY as u8,
+                teardown: false,
+            }
+        );
+        assert!(sess.is_active() && sess.bad_tags == 2 && sess.rx_counter == 0);
+
+        // Valid tag resets bad_tags to 0 and advances rx_counter to 1.
+        let r_ok = sess.open_record_with(&frame, &mut plain_out, |_, _, _, _, _| {
+            Ok::<(), CryptoOpenError<()>>(())
+        });
+        assert!(r_ok == Sec2UnwrapOutcome::Decrypted { plain_len: 4 });
+        assert!(sess.is_active() && sess.bad_tags == 0 && sess.rx_counter == 1);
+
+        // 3 consecutive mismatched tags at counter 2 -> 3rd triggers teardown and wipes keys & counters.
+        frame[2..6].copy_from_slice(&2u32.to_le_bytes());
+        for expected_bad in 1u8..=2u8 {
+            let r = sess.open_record_with(&frame, &mut plain_out, |_, _, _, _, _| {
+                Err::<(), CryptoOpenError<()>>(CryptoOpenError::AuthenticationFailed)
+            });
+            assert!(
+                r == Sec2UnwrapOutcome::Rejected {
+                    code: wire::OD_SEC_NACK_INTEGRITY as u8,
+                    teardown: false,
+                }
+            );
+            assert!(sess.is_active() && sess.bad_tags == expected_bad && sess.rx_counter == 1);
+        }
+
+        let r3 = sess.open_record_with(&frame, &mut plain_out, |_, _, _, _, _| {
+            Err::<(), CryptoOpenError<()>>(CryptoOpenError::AuthenticationFailed)
+        });
+        assert!(
+            r3 == Sec2UnwrapOutcome::Rejected {
+                code: wire::OD_SEC_NACK_INTEGRITY as u8,
+                teardown: true,
+            }
+        );
+        assert!(!sess.is_active());
+        assert!(sess.session_keys().is_none());
+        assert!(sess.rx_counter == 0 && sess.tx_counter == 0 && sess.bad_tags == 0);
+
+        // Once wiped, no further sealed record can be decrypted.
+        let r_after = sess.open_record_with(&frame, &mut plain_out, |_, _, _, _, _| {
+            Ok::<(), CryptoOpenError<()>>(())
+        });
+        assert!(r_after == Sec2UnwrapOutcome::Plaintext);
+        kani::cover!(true, "sec2_mismatched_tags_zero_keys");
     }
 }

@@ -570,7 +570,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
 
     async fn load_bonds(&mut self) -> od_device_ble::bond::BondList {
         self.flash
-            .as_ref()
+            .as_mut()
             .map_or_else(od_device_ble::bond::BondList::new, |f| f.load_bonds())
     }
 

@@ -288,11 +288,17 @@ impl ConnectionSecurity {
         &mut self.auth
     }
 
-    /// Mutably accesses the underlying [`LiveSec2Session`] when `sec2-ecdh` is enabled.
-    #[cfg(feature = "sec2-ecdh")]
+    /// Updates the live SEC2 fragment ceiling (e.g. after BLE ATT MTU negotiation).
     #[inline]
-    pub fn sec2_mut(&mut self) -> &mut LiveSec2Session {
-        &mut self.sec2
+    pub fn set_frag_max(&mut self, frag_max: usize) {
+        #[cfg(feature = "sec2-ecdh")]
+        {
+            self.frag_max = frag_max;
+        }
+        #[cfg(not(feature = "sec2-ecdh"))]
+        {
+            let _ = frag_max;
+        }
     }
 
     /// Marks the connection as authenticated via SEC2 at `now_ms`.

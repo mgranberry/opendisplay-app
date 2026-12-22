@@ -1841,133 +1841,71 @@ where
                     let now_ms = Instant::now().as_millis();
                     if bytes.len() >= 2 && bytes[0] == 0 {
                         #[cfg(feature = "sec2-ecdh")]
-                        if od_device::security::is_sec2_frame(bytes) {
+                        {
                             let live_frag_max =
                                 usize::from(connection.raw().att_mtu().saturating_sub(3))
                                     .min(CHARACTERISTIC_CAPACITY);
-                            let busy = client.is_upload_active()
-                                || ota_rx.is_active()
-                                || config_writer.is_active();
-                            let sec2_res = {
-                                let mut sec2_ctrl = BleControlAdapter {
-                                    config: &config,
+                            sec.set_frag_max(live_frag_max);
+                        }
+                        let busy = client.is_upload_active()
+                            || ota_rx.is_active()
+                            || config_writer.is_active();
+                        let ingress_res = {
+                            let mut sec2_ctrl = BleControlAdapter {
+                                config: &config,
+                                sink,
+                                persistence,
+                            };
+                            sec.handle_sec2_ingress(
+                                bytes,
+                                now_ms,
+                                busy,
+                                &mut sec2_ctrl,
+                                session_scratch,
+                                &mut enc_plain,
+                                async |frag| {
+                                    if try_notify_bounded(command, connection, frag, deadline).await
+                                    {
+                                        Ok(())
+                                    } else {
+                                        Err(())
+                                    }
+                                },
+                            )
+                            .await
+                        };
+                        let sec2_opened = match ingress_res {
+                            Ok(od_device::security::ConnectionIngress::Consumed) => {
+                                deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+                                continue;
+                            }
+                            Ok(od_device::security::ConnectionIngress::Teardown) | Err(()) => {
+                                sec.on_disconnect();
+                                ota_rx.abort_if_active(ota_sink).await;
+                                teardown_session(
+                                    &mut client,
                                     sink,
                                     persistence,
-                                };
-                                od_device::security::dispatch_sec2_transport_frame(
-                                    sec.sec2_mut(),
-                                    bytes,
-                                    live_frag_max,
-                                    busy,
-                                    &mut sec2_ctrl,
-                                    session_scratch,
-                                    async |frag| {
-                                        if try_notify_bounded(command, connection, frag, deadline)
-                                            .await
-                                        {
-                                            Ok(())
-                                        } else {
-                                            Err(())
-                                        }
-                                    },
+                                    &mut timings,
+                                    connection,
+                                    true,
                                 )
-                                .await
-                            };
-                            match sec2_res {
-                                Ok(
-                                    od_device::security::LiveSec2Outcome::Claimed { .. }
-                                    | od_device::security::LiveSec2Outcome::Authenticated { .. },
-                                ) => {
-                                    sec.mark_sec2_authenticated(now_ms);
-                                }
-                                Ok(_) => {}
-                                Err(()) => {
-                                    sec.on_disconnect();
-                                    ota_rx.abort_if_active(ota_sink).await;
-                                    teardown_session(
-                                        &mut client,
-                                        sink,
-                                        persistence,
-                                        &mut timings,
-                                        connection,
-                                        true,
-                                    )
-                                    .await;
-                                    break;
-                                }
+                                .await;
+                                break;
                             }
-                            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                            continue;
-                        }
-                        #[cfg(feature = "sec2-ecdh")]
-                        let mut sec2_opened = false;
-                        #[cfg(feature = "sec2-ecdh")]
-                        if sec.is_sec2_active() {
-                            match sec.sec2_mut().open_record(
-                                od_device::control::BoardCrypto::aes_engine(
-                                    persistence.board_crypto(),
-                                ),
-                                bytes,
-                                &mut enc_plain,
-                            ) {
-                                od_device::security::Sec2UnwrapOutcome::Plaintext => {}
-                                od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len } => {
+                            Ok(od_device::security::ConnectionIngress::Forward {
+                                slice,
+                                protection,
+                            }) => {
+                                if protection == ReplyProtection::Sec2 {
                                     reply_protection = ReplyProtection::Sec2;
-                                    decrypted_plain_len = Some(plain_len);
-                                    sec2_opened = true;
-                                }
-                                od_device::security::Sec2UnwrapOutcome::Rejected {
-                                    code,
-                                    teardown,
-                                } => {
-                                    let nack = [wire::RESP_NACK as u8, bytes[1], code];
-                                    let mut sealed_nack = [0u8; 32];
-                                    if let Some(sealed) = sec.seal_reply(
-                                        od_device::control::BoardCrypto::aes_engine(
-                                            persistence.board_crypto(),
-                                        ),
-                                        ReplyProtection::Sec2,
-                                        &nack,
-                                        now_ms,
-                                        &mut sealed_nack,
-                                    ) {
-                                        if !notify_or_teardown(
-                                            command,
-                                            connection,
-                                            sealed.as_bytes(),
-                                            deadline,
-                                            &mut client,
-                                            sink,
-                                            persistence,
-                                            &mut timings,
-                                        )
-                                        .await
-                                        {
-                                            sec.on_disconnect();
-                                            break;
-                                        }
-                                    }
-                                    if teardown {
-                                        sec.on_disconnect();
-                                        ota_rx.abort_if_active(ota_sink).await;
-                                        teardown_session(
-                                            &mut client,
-                                            sink,
-                                            persistence,
-                                            &mut timings,
-                                            connection,
-                                            true,
-                                        )
-                                        .await;
-                                        break;
-                                    }
-                                    deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-                                    continue;
+                                    decrypted_plain_len = Some(slice.len());
+                                    true
+                                } else {
+                                    false
                                 }
                             }
-                        }
-                        #[cfg(not(feature = "sec2-ecdh"))]
-                        let sec2_opened = false;
+                        };
                         if !sec2_opened {
                             let mut auth_buf = [0u8; 23];
                             if let Some(n) = sec.auth_mut().dispatch_auth_frame(

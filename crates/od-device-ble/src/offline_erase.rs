@@ -27,7 +27,6 @@ pub enum Error<E> {
 pub struct OfflineEraseFlash<F> {
     flash: F,
     blank: Option<u32>,
-    bonds: BondList,
     recency: BondRecency,
     pending_bond: Option<Record>,
     next: usize,
@@ -108,7 +107,6 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         Ok(Self {
             flash,
             blank,
-            bonds,
             recency,
             pending_bond: None,
             next,
@@ -116,13 +114,43 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         })
     }
 
-    pub fn load_bond(&self) -> Option<BondInformation> {
-        self.bonds.last().cloned()
+    fn read_live_bonds(&mut self) -> Result<BondList, F::Error> {
+        let mut bonds = BondList::new();
+        if let Some(sector) = self.backup_sector {
+            let base = sector * SECTOR_SIZE as u32;
+            let mut scratch = [0; BOND_RECORD_LEN];
+            for slot in 0..MAX_PERSISTED_BONDS {
+                self.flash
+                    .read(base + (slot * BOND_RECORD_LEN) as u32, &mut scratch)?;
+                if scratch == [0xff; BOND_RECORD_LEN] {
+                    break;
+                }
+                if let Some(b) = decode_bond_record(&scratch) {
+                    merge_bond(&mut bonds, b);
+                }
+            }
+            return Ok(bonds);
+        }
+        for i in 0..self.next {
+            let mut record = [0; BOND_RECORD_LEN];
+            self.flash.read_bond(i * BOND_RECORD_LEN, &mut record)?;
+            if record == [0xff; BOND_RECORD_LEN] {
+                continue;
+            }
+            if let Some(bond) = decode_bond_record(&record) {
+                merge_bond(&mut bonds, bond);
+            }
+        }
+        Ok(bonds)
+    }
+
+    pub fn load_bond(&mut self) -> Option<BondInformation> {
+        self.read_live_bonds().ok()?.pop()
     }
 
     /// Return all deduplicated live bonds from the 85-slot bond journal (oldest -> newest).
-    pub fn load_bonds(&self) -> BondList {
-        self.bonds.clone()
+    pub fn load_bonds(&mut self) -> BondList {
+        self.read_live_bonds().unwrap_or_default()
     }
 
     /// Mark `identity` as recently used in RAM so offline compaction preserves active peers.
@@ -167,7 +195,7 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         let sector = store.inactive_sector();
         let base = sector * SECTOR_SIZE as u32;
         if self.backup_sector.is_some() || self.next == RECORDS || self.pending_bond.is_some() {
-            let mut target_bonds = self.bonds.clone();
+            let mut target_bonds = self.read_live_bonds().map_err(Error::Flash)?;
             apply_recency(&mut target_bonds, &self.recency);
             if let Some(pending) = self.pending_bond.and_then(|r| decode_bond_record(&r)) {
                 merge_bond(&mut target_bonds, pending);
@@ -211,8 +239,7 @@ impl<F: BondSector> OfflineEraseFlash<F> {
                 }
             }
             self.next = target_bonds.len();
-            self.bonds = target_bonds;
-            self.recency.seed_from(&self.bonds);
+            self.recency.seed_from(&target_bonds);
             if self.backup_sector.is_some() {
                 self.flash.erase_sector(backup_sec).map_err(Error::Flash)?;
                 self.backup_sector = None;
@@ -229,18 +256,20 @@ impl<F: BondSector> OfflineEraseFlash<F> {
     pub async fn save_bond(&mut self, bond: &BondInformation) -> Result<(), Error<F::Error>> {
         self.recency.record_used(&bond.identity);
         let record = encode_bond_record(bond);
-        if self
-            .bonds
-            .last()
-            .is_some_and(|b| encode_bond_record(b) == record)
-            && self.pending_bond.is_none()
-        {
-            return Ok(());
+        if self.next > 0 && self.pending_bond.is_none() && self.backup_sector.is_none() {
+            let mut last = [0; BOND_RECORD_LEN];
+            if self
+                .flash
+                .read_bond((self.next - 1) * BOND_RECORD_LEN, &mut last)
+                .is_ok()
+                && last == record
+            {
+                return Ok(());
+            }
         }
         if self.backup_sector.is_some() || self.next == RECORDS {
             // Queue the updated bond so the next offline `prepare()` compacts
-            // and flushes it rather than silently dropping the pairing. Keep
-            // `self.bonds` reflecting the last durable set until committed.
+            // and flushes it rather than silently dropping the pairing.
             self.pending_bond = Some(record);
             return Err(Error::NotPrepared);
         }
@@ -263,7 +292,6 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         if copy != record {
             return Err(Error::Verification);
         }
-        merge_bond(&mut self.bonds, bond.clone());
         self.pending_bond = None;
         Ok(())
     }
@@ -491,7 +519,7 @@ mod tests {
         assert!(driver.load_bond().is_none());
         driver.flash.ignore_program = false;
         block_on(driver.save_bond(&bond(2))).unwrap();
-        let reopened = OfflineEraseFlash::open(driver.flash, &store).unwrap();
+        let mut reopened = OfflineEraseFlash::open(driver.flash, &store).unwrap();
         assert_eq!(reopened.load_bond().unwrap().ltk.0, 2);
     }
 
@@ -558,7 +586,7 @@ mod tests {
         let mut driver = OfflineEraseFlash::open(driver.flash, &store).unwrap();
         assert_eq!(driver.load_bond().unwrap().ltk.0, 1);
         block_on(driver.save_bond(&bond(3))).unwrap();
-        let driver = OfflineEraseFlash::open(driver.flash, &store).unwrap();
+        let mut driver = OfflineEraseFlash::open(driver.flash, &store).unwrap();
         assert_eq!(driver.load_bond().unwrap().ltk.0, 3);
     }
 
@@ -579,7 +607,7 @@ mod tests {
         assert_eq!(&driver.flash.config[..SECTOR_SIZE], &[0xff; SECTOR_SIZE]);
         driver.flash.live = true;
         block_on(driver.save_bond(&bond(99))).unwrap();
-        let driver = OfflineEraseFlash::open(driver.flash, &store).unwrap();
+        let mut driver = OfflineEraseFlash::open(driver.flash, &store).unwrap();
         assert_eq!(driver.load_bond().unwrap().ltk.0, 99);
     }
 
@@ -683,7 +711,7 @@ mod tests {
             &driver.flash.config[SECTOR_SIZE..2 * SECTOR_SIZE],
             &[0xff; SECTOR_SIZE]
         );
-        let reopened = OfflineEraseFlash::open(driver.flash, &s4).unwrap();
+        let mut reopened = OfflineEraseFlash::open(driver.flash, &s4).unwrap();
         assert_eq!(reopened.load_bond().unwrap().ltk.0, 85);
     }
 
@@ -726,7 +754,7 @@ mod tests {
         driver.prepare(&mut s2).unwrap();
         assert!(!driver.has_pending_work());
         assert_eq!(driver.load_bond().unwrap().ltk.0, 999);
-        let reopened = OfflineEraseFlash::open(driver.flash, &s2).unwrap();
+        let mut reopened = OfflineEraseFlash::open(driver.flash, &s2).unwrap();
         assert_eq!(reopened.load_bond().unwrap().ltk.0, 999);
     }
 
