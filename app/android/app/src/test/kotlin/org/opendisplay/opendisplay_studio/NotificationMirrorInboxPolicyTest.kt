@@ -438,4 +438,88 @@ class NotificationMirrorInboxPolicyTest {
         assertEquals(5, exhaustedAttempts)
         assertEquals(null, NotificationMirrorService.getCapturedOrNull())
     }
+
+    @Test
+    fun od161_encoder_sensitiveTitleAndSecretFiltering_andRendererChromaticPreservation() {
+        // Secret notifications and group summaries are rejected; self-package is rejected.
+        assertEquals(
+            false to null,
+            NotificationCaptureEncoder.filterAndNormalizeSender(
+                isSelfPackage = true,
+                flags = 0,
+                visibility = android.app.Notification.VISIBILITY_PUBLIC,
+                structuredPersonName = "Alice",
+            ),
+        )
+        assertEquals(
+            false to null,
+            NotificationCaptureEncoder.filterAndNormalizeSender(
+                isSelfPackage = false,
+                flags = android.app.Notification.FLAG_GROUP_SUMMARY,
+                visibility = android.app.Notification.VISIBILITY_PUBLIC,
+                structuredPersonName = "Alice",
+            ),
+        )
+        assertEquals(
+            false to null,
+            NotificationCaptureEncoder.filterAndNormalizeSender(
+                isSelfPackage = false,
+                flags = 0,
+                visibility = android.app.Notification.VISIBILITY_SECRET,
+                structuredPersonName = "Alice",
+            ),
+        )
+
+        // When no structured Person exists (e.g. sensitive/untrusted title), sender stays null.
+        assertEquals(
+            true to null,
+            NotificationCaptureEncoder.filterAndNormalizeSender(
+                isSelfPackage = false,
+                flags = 0,
+                visibility = android.app.Notification.VISIBILITY_PRIVATE,
+                structuredPersonName = "   ",
+            ),
+        )
+        assertEquals(
+            true to "Dr. Ada",
+            NotificationCaptureEncoder.filterAndNormalizeSender(
+                isSelfPackage = false,
+                flags = 0,
+                visibility = android.app.Notification.VISIBILITY_PUBLIC,
+                structuredPersonName = "  Dr. Ada  ",
+            ),
+        )
+
+        // Deterministic content fingerprint distinguishes sender/title/body and PNG bytes.
+        val fp1 = NotificationCaptureEncoder.computeContentFingerprint(
+            sender = null,
+            title = "Sensitive OTP 123456",
+            body = "Body",
+            subText = "",
+            remoteViewPng = byteArrayOf(1, 2, 3),
+            picturePng = null,
+            largeIconPng = null,
+        )
+        val fp2 = NotificationCaptureEncoder.computeContentFingerprint(
+            sender = null,
+            title = "Sensitive OTP 654321",
+            body = "Body",
+            subText = "",
+            remoteViewPng = byteArrayOf(1, 2, 3),
+            picturePng = null,
+            largeIconPng = null,
+        )
+        assertFalse(fp1 == fp2)
+
+        // E-paper normalization snaps light gray -> pure white, deepens dark neutral text,
+        // and preserves vivid chromatic warning pixels untouched.
+        val lightGray = (0xFF shl 24) or (220 shl 16) or (220 shl 8) or 220
+        val darkText = (0xFF shl 24) or (80 shl 16) or (80 shl 8) or 80
+        val vividRed = (0xFF shl 24) or (220 shl 16) or (20 shl 8) or 20
+        val pixels = intArrayOf(lightGray, darkText, vividRed)
+        NotificationVisualRenderer.normalizePixelsForEpaper(pixels)
+        assertEquals(0xFFFFFFFF.toInt(), pixels[0])
+        assertTrue(((pixels[1] ushr 16) and 0xFF) < 80)
+        assertEquals(vividRed, pixels[2])
+    }
 }
