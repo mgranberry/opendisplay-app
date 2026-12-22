@@ -22,7 +22,7 @@ cp -R "$REPO_ROOT/tools/deicide/Cargo.toml" "$REPO_ROOT/tools/deicide/Cargo.lock
 
 cat > "$TMP_REPO/crates/od-device-ble/src/gatt_reply.rs" <<'EOF'
 pub fn try_notify_bounded() { gatt.notify_raw(); }
-pub fn notify_or_teardown() {}
+pub fn seal_and_notify() {}
 pub fn seal_and_notify_or_teardown() {}
 EOF
 

@@ -155,6 +155,68 @@ impl<S: Storage> Coordinator<S> {
     /// When `event` is `Some(ev)`, expired timers at `now_ms` are evaluated first
     /// (preserving the timer-first deadline tie policy) before applying `ev`.
     /// When `event` is `None`, due timers and ready work are polled.
+    ///
+    /// External callers must drive [`Coordinator`] through `step_turn` rather than
+    /// raw internal reducers:
+    ///
+    /// ```
+    /// use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+    /// use od_host::coordinator::types::{
+    ///     ConnectionGeneration, ConnectionHandle, CoordinatorConfig, DeviceId,
+    /// };
+    /// use od_host::coordinator::{Coordinator, CoordinatorEvent, WakePlan};
+    ///
+    /// let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+    /// let mut auth = FakeAuthenticator::always_succeed(None);
+    /// let poll_turn = coord.step_turn(0, None, &mut auth);
+    /// assert!(poll_turn.effects.into_vec().is_empty());
+    /// assert_eq!(poll_turn.next_wake, WakePlan::Parked);
+    ///
+    /// let ev_turn = coord.step_turn(
+    ///     1,
+    ///     Some(CoordinatorEvent::Disconnected {
+    ///         device_id: DeviceId(1),
+    ///         handle: ConnectionHandle(1),
+    ///         generation: ConnectionGeneration(1),
+    ///     }),
+    ///     &mut auth,
+    /// );
+    /// assert!(ev_turn.effects.into_vec().is_empty());
+    /// ```
+    ///
+    /// Calling `Coordinator::poll` directly from outside `od-host` fails to compile:
+    ///
+    /// ```compile_fail
+    /// use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+    /// use od_host::coordinator::types::CoordinatorConfig;
+    /// use od_host::coordinator::Coordinator;
+    ///
+    /// let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+    /// let mut auth = FakeAuthenticator::always_succeed(None);
+    /// let _ = coord.poll(0, &mut auth);
+    /// ```
+    ///
+    /// Calling `Coordinator::handle_event` directly from outside `od-host` also fails to compile:
+    ///
+    /// ```compile_fail
+    /// use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
+    /// use od_host::coordinator::types::{
+    ///     ConnectionGeneration, ConnectionHandle, CoordinatorConfig, DeviceId,
+    /// };
+    /// use od_host::coordinator::{Coordinator, CoordinatorEvent};
+    ///
+    /// let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
+    /// let mut auth = FakeAuthenticator::always_succeed(None);
+    /// let _ = coord.handle_event(
+    ///     1,
+    ///     CoordinatorEvent::Disconnected {
+    ///         device_id: DeviceId(1),
+    ///         handle: ConnectionHandle(1),
+    ///         generation: ConnectionGeneration(1),
+    ///     },
+    ///     &mut auth,
+    /// );
+    /// ```
     pub fn step_turn(
         &mut self,
         now_ms: u64,

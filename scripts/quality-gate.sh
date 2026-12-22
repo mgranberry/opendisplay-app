@@ -63,9 +63,8 @@ if [[ "$mode" == pre-push || "$mode" == ci ]]; then
     fi
     run python3 tools/od-specgen/tests/check_drift.py
     run cargo test --workspace --locked
+    run cargo test --doc --workspace --locked
     run cargo check -p od-proto --target thumbv7em-none-eabihf --locked
-fi
-
-if [[ "$mode" == pre-push ]]; then
-    run cargo kani -p od-proto --output-format terse -j 10
+    run env RUSTFLAGS="-D warnings" cargo build --target wasm32-unknown-unknown -p od-host --lib --locked
+    run cargo xtask kani --all --check-budgets
 fi

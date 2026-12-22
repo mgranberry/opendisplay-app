@@ -17,7 +17,7 @@ use super::types::{
 use super::{Coordinator, CoordinatorEffect, CoordinatorEvent};
 
 impl<S: Storage> Coordinator<S> {
-    pub fn handle_event(
+    pub(crate) fn handle_event(
         &mut self,
         now_ms: u64,
         event: CoordinatorEvent,

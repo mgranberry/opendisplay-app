@@ -586,11 +586,11 @@ mod kani_proofs {
         let resp_flags: u8 = kani::any();
 
         // Independent wire rules: window/ack in 1..=32 (ack <= window),
-        // max_frame in 4..=244, resp_flags in 0x00..=0x03.
+        // max_frame in 4..=600 (PIPE_MAX_FRAME_IP), resp_flags in 0x00..=0x03.
         let valid = (1..=32u8).contains(&max_window)
             && (1..=max_window).contains(&max_ack_every)
             && max_frame > 3
-            && max_frame <= 244
+            && max_frame <= 600
             && resp_flags <= 0x03;
 
         let ack = PipeStartAck {

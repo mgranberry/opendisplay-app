@@ -1,6 +1,8 @@
 //! DNS-SD / mDNS (`_opendisplay._tcp.local.`) record parsing and UDP discovery.
 
-use od_proto::generated::wire_constants::{OD_LAN_MDNS_SERVICE, OD_LAN_TCP_PORT};
+#[cfg(not(target_arch = "wasm32"))]
+use od_proto::generated::wire_constants::OD_LAN_MDNS_SERVICE;
+use od_proto::generated::wire_constants::OD_LAN_TCP_PORT;
 use od_proto::identity::{IdentityError, ManufacturerData};
 
 use crate::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};

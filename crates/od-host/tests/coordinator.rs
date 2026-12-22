@@ -349,19 +349,22 @@ fn ac2_pipe_decompressed_total_size_le_sack_and_direct_compression_refusal() {
         )
         .unwrap();
 
-    let effects = coord.poll(0, &mut auth);
+    let effects = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (route_id, gen) = find_connect(&effects);
     let handle = ConnectionHandle(10);
-    let effects = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (w_start, start_frame) = effects
         .iter()
         .find_map(|e| match e {
@@ -382,28 +385,33 @@ fn ac2_pipe_decompressed_total_size_le_sack_and_direct_compression_refusal() {
 
     // Early notification before WriteCompleted.
     assert!(coord
-        .handle_event(
+        .step_turn(
             2,
-            CoordinatorEvent::Notification {
+            Some(CoordinatorEvent::Notification {
                 device_id: dev,
                 handle,
                 generation: gen,
                 frame: pipe_start_ack_le(32),
-            },
-            &mut auth,
+            }),
+            &mut auth
         )
+        .effects
+        .into_vec()
         .is_empty());
 
-    let effects = coord.handle_event(
-        3,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (w_data, data_frame) = effects
         .iter()
         .find_map(|e| match e {
@@ -420,26 +428,32 @@ fn ac2_pipe_decompressed_total_size_le_sack_and_direct_compression_refusal() {
         raw_image.len()
     );
 
-    coord.handle_event(
-        4,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen,
-            write_id: w_data,
-        },
-        &mut auth,
-    );
-    let effects = coord.handle_event(
-        5,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: pipe_sack_le(0, 0),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen,
+                write_id: w_data,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let effects = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: pipe_sack_le(0, 0),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_end = effects
         .iter()
         .find_map(|e| match e {
@@ -450,36 +464,45 @@ fn ac2_pipe_decompressed_total_size_le_sack_and_direct_compression_refusal() {
         })
         .unwrap();
 
-    coord.handle_event(
-        6,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen,
-            write_id: w_end,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        7,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: pipe_end_ack(),
-        },
-        &mut auth,
-    );
-    let effects = coord.handle_event(
-        8,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: pipe_refresh_complete(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen,
+                write_id: w_end,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: pipe_end_ack(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let effects = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: pipe_refresh_complete(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(effects.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -580,30 +603,36 @@ fn ac4_identical_reply_isolation_on_reused_handle_and_generation_exhaustion() {
             JobSpec::UploadImage(upload_spec(vec![1; 8], false)),
         )
         .unwrap();
-    let effects = coord.poll(0, &mut auth);
+    let effects = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (route_id, gen1) = find_connect(&effects);
     let reused_handle = ConnectionHandle(42);
-    coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle: reused_handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle: reused_handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     coord.cancel_job(2, &caller, j1).unwrap();
-    coord.handle_event(
-        3,
-        CoordinatorEvent::ReceivePathRetired {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::ReceivePathRetired {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     let j2 = coord
         .submit_job(
@@ -615,19 +644,22 @@ fn ac4_identical_reply_isolation_on_reused_handle_and_generation_exhaustion() {
             JobSpec::UploadImage(upload_spec(vec![2; 8], false)),
         )
         .unwrap();
-    let effects = coord.poll(4, &mut auth);
+    let effects = coord.step_turn(4, None, &mut auth).effects.into_vec();
     let (_, gen2) = find_connect(&effects);
     assert_ne!(gen1, gen2);
-    let effects = coord.handle_event(
-        5,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle: reused_handle,
-            generation: gen2,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle: reused_handle,
+                generation: gen2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = effects
         .iter()
         .find_map(|e| match e {
@@ -635,42 +667,51 @@ fn ac4_identical_reply_isolation_on_reused_handle_and_generation_exhaustion() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        6,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Inject stale Pipe START ACK from gen1 on the reused handle while gen2 is expecting Pipe START ACK!
-    let stale = coord.handle_event(
-        7,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen1,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    let stale = coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen1,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(stale.is_empty());
     assert_eq!(coord.lookup_result(7, &caller, j2), ResultLookup::Pending);
 
     // Confirm gen2 was indeed in the matching stage by sending the exact same frame on gen2 -> emits DATA.
-    let genuine = coord.handle_event(
-        8,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    let genuine = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         genuine.iter().any(|e| matches!(
             e,
@@ -681,15 +722,18 @@ fn ac4_identical_reply_isolation_on_reused_handle_and_generation_exhaustion() {
     );
 
     // Generation exhaustion fails closed on next connect.
-    coord.handle_event(
-        9,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            9,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let j3 = coord
         .submit_job(
             10,
@@ -700,7 +744,7 @@ fn ac4_identical_reply_isolation_on_reused_handle_and_generation_exhaustion() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(10, &mut auth);
+    let effects = coord.step_turn(10, None, &mut auth).effects.into_vec();
     assert!(effects.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -764,7 +808,10 @@ fn ac5_ac7_ac8_permissions_explicit_route_inactivity_and_eviction() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(clock.now_ms(), &mut auth);
+    let effects = coord
+        .step_turn(clock.now_ms(), None, &mut auth)
+        .effects
+        .into_vec();
     assert!(effects.iter().any(|e| matches!(
         e,
         CoordinatorEffect::Connect {
@@ -856,7 +903,7 @@ fn ac3_cancel_while_connecting_late_connected_cleans_up_and_advances_successor()
         )
         .unwrap();
 
-    let effects = coord.poll(0, &mut auth);
+    let effects = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (route_id, gen1) = find_connect(&effects);
 
     // Cancel while Connecting -> emits CancelConnect.
@@ -867,16 +914,19 @@ fn ac3_cancel_while_connecting_late_connected_cleans_up_and_advances_successor()
 
     // Late Connected arrives for gen1 -> coordinator binds handle and emits RetireReceivePath + Disconnect!
     let handle = ConnectionHandle(99);
-    let late_eff = coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    let late_eff = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(late_eff
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::RetireReceivePath { handle: h, generation: g, .. } if *h == handle && *g == gen1)));
@@ -885,15 +935,18 @@ fn ac3_cancel_while_connecting_late_connected_cleans_up_and_advances_successor()
         .any(|e| matches!(e, CoordinatorEffect::Disconnect { handle: h, generation: g, .. } if *h == handle && *g == gen1)));
 
     // ReceivePathRetired finishes j1 AND immediately starts connecting for j2!
-    let retire_eff = coord.handle_event(
-        3,
-        CoordinatorEvent::ReceivePathRetired {
-            device_id: dev,
-            handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    let retire_eff = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::ReceivePathRetired {
+                device_id: dev,
+                handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(retire_eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -946,19 +999,22 @@ fn ac5_uncertain_commit_blocks_queued_mutation_and_real_reconcile_clears_it() {
         )
         .unwrap();
 
-    let effects = coord.poll(0, &mut auth);
+    let effects = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (route_id, gen1) = find_connect(&effects);
     let handle = ConnectionHandle(1);
-    let effects = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = effects
         .iter()
         .find_map(|e| match e {
@@ -966,26 +1022,32 @@ fn ac5_uncertain_commit_blocks_queued_mutation_and_real_reconcile_clears_it() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        2,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
-    let effects = coord.handle_event(
-        3,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let effects = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_data = effects
         .iter()
         .find_map(|e| match e {
@@ -993,40 +1055,49 @@ fn ac5_uncertain_commit_blocks_queued_mutation_and_real_reconcile_clears_it() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        4,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_data,
-        },
-        &mut auth,
-    );
-    let effects = coord.handle_event(
-        5,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: pipe_sack_le(0, 0),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_data,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let effects = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: pipe_sack_le(0, 0),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(effects
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Transmit { frame, .. } if frame[1] == wire::CMD_PIPE_WRITE_END as u8)));
 
     // Disconnect AFTER CMD_PIPE_WRITE_END was transmitted -> UnknownDeviceOutcome + j2 rejected at dequeue!
-    let effects = coord.handle_event(
-        6,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(effects.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -1054,18 +1125,21 @@ fn ac5_uncertain_commit_blocks_queued_mutation_and_real_reconcile_clears_it() {
             JobSpec::ReconcileState,
         )
         .unwrap();
-    let effects = coord.poll(7, &mut auth);
+    let effects = coord.step_turn(7, None, &mut auth).effects.into_vec();
     let (_, gen2) = find_connect(&effects);
-    let effects = coord.handle_event(
-        8,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen2,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_cfg = effects
         .iter()
         .find_map(|e| match e {
@@ -1073,26 +1147,32 @@ fn ac5_uncertain_commit_blocks_queued_mutation_and_real_reconcile_clears_it() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        9,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen2,
-            write_id: w_cfg,
-        },
-        &mut auth,
-    );
-    let effects = coord.handle_event(
-        10,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen2,
-            frame: valid_flex_config_chunk(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            9,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen2,
+                write_id: w_cfg,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let effects = coord
+        .step_turn(
+            10,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen2,
+                frame: valid_flex_config_chunk(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(effects.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -1171,20 +1251,23 @@ fn ac6_ac7_deferred_auth_expiry_and_explicit_route_teardown() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(0, &mut auth);
+    let effects = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (r_fail, gen1) = find_connect(&effects);
     assert_eq!(r_fail, lan_id);
-    let effects = coord.handle_event(
-        1,
-        CoordinatorEvent::ConnectFailed {
-            device_id: dev,
-            route_id: lan_id,
-            generation: gen1,
-            kind: ConnectFailureKind::AuthFailed,
-            reason: "denied".into(),
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::ConnectFailed {
+                device_id: dev,
+                route_id: lan_id,
+                generation: gen1,
+                kind: ConnectFailureKind::AuthFailed,
+                reason: "denied".into(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(effects.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -1216,19 +1299,22 @@ fn ac6_ac7_deferred_auth_expiry_and_explicit_route_teardown() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(2, &mut auth);
+    let effects = coord.step_turn(2, None, &mut auth).effects.into_vec();
     let (_, gen2) = find_connect(&effects);
     let handle = ConnectionHandle(20);
-    let effects = coord.handle_event(
-        3,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: lan_id,
-            handle,
-            generation: gen2,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: lan_id,
+                handle,
+                generation: gen2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let req_id = effects
         .iter()
         .find_map(|e| match e {
@@ -1239,9 +1325,9 @@ fn ac6_ac7_deferred_auth_expiry_and_explicit_route_teardown() {
 
     // Stale AuthCompleted from gen1 is ignored.
     assert!(coord
-        .handle_event(
+        .step_turn(
             4,
-            CoordinatorEvent::AuthCompleted {
+            Some(CoordinatorEvent::AuthCompleted {
                 device_id: dev,
                 generation: gen1,
                 request_id: req_id,
@@ -1249,25 +1335,30 @@ fn ac6_ac7_deferred_auth_expiry_and_explicit_route_teardown() {
                     expires_at: Some(100),
                     session_tag: 1,
                 },
-            },
-            &mut auth,
+            }),
+            &mut auth
         )
+        .effects
+        .into_vec()
         .is_empty());
 
     // Genuine AuthCompleted on gen2 transmits ConfigRead!
-    let effects = coord.handle_event(
-        5,
-        CoordinatorEvent::AuthCompleted {
-            device_id: dev,
-            generation: gen2,
-            request_id: req_id,
-            outcome: AuthOutcome::Authenticated {
-                expires_at: Some(100),
-                session_tag: 2,
-            },
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::AuthCompleted {
+                device_id: dev,
+                generation: gen2,
+                request_id: req_id,
+                outcome: AuthOutcome::Authenticated {
+                    expires_at: Some(100),
+                    session_tag: 2,
+                },
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_cfg = effects
         .iter()
         .find_map(|e| match e {
@@ -1275,26 +1366,32 @@ fn ac6_ac7_deferred_auth_expiry_and_explicit_route_teardown() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        6,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen2,
-            write_id: w_cfg,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        7,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen2,
-            frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen2,
+                write_id: w_cfg,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen2,
+                frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(7, &caller, j_auth),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -1311,7 +1408,7 @@ fn ac6_ac7_deferred_auth_expiry_and_explicit_route_teardown() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(8, &mut auth);
+    let effects = coord.step_turn(8, None, &mut auth).effects.into_vec();
     assert!(effects
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Disconnect { handle: h, generation: g, .. } if *h == handle && *g == gen2)));
@@ -1320,15 +1417,18 @@ fn ac6_ac7_deferred_auth_expiry_and_explicit_route_teardown() {
         .any(|e| matches!(e, CoordinatorEffect::Connect { .. })));
 
     // Once LAN teardown completes, BLE Connect is emitted.
-    let effects = coord.handle_event(
-        9,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle,
-            generation: gen2,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            9,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle,
+                generation: gen2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(effects
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Connect { route_id, .. } if *route_id == ble_id)));
@@ -1423,7 +1523,7 @@ fn ac1_provisional_read_non_viable_route_msd_snapshot_and_storage_migration() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(1, &mut auth);
+    let effects = coord.step_turn(1, None, &mut auth).effects.into_vec();
     assert!(effects.iter().any(
         |e| matches!(e, CoordinatorEffect::Connect { device_id, .. } if *device_id == prov_dev)
     ));
@@ -1489,7 +1589,7 @@ fn ac2_pipelined_pipe_ack_retry_sack_mask_and_direct_panel_busy() {
             }),
         )
         .unwrap();
-    let effects = coord.poll(1, &mut auth);
+    let effects = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (route_id, gen) = effects
         .iter()
         .find_map(|e| match e {
@@ -1502,16 +1602,19 @@ fn ac2_pipelined_pipe_ack_retry_sack_mask_and_direct_panel_busy() {
         })
         .unwrap();
     let handle = ConnectionHandle(10);
-    let effects = coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen,
-        },
-        &mut auth,
-    );
+    let effects = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let start_wid = effects
         .iter()
         .find_map(|e| match e {
@@ -1519,26 +1622,32 @@ fn ac2_pipelined_pipe_ack_retry_sack_mask_and_direct_panel_busy() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        3,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen,
-            write_id: start_wid,
-        },
-        &mut auth,
-    );
-    let effects = coord.handle_event(
-        4,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen,
+                write_id: start_wid,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let effects = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Pipelined data writes: should emit >1 Transmit up to max_concurrent_pipe_writes (3).
     let mut pending_wids: std::collections::VecDeque<_> = effects
         .iter()
@@ -1553,16 +1662,19 @@ fn ac2_pipelined_pipe_ack_retry_sack_mask_and_direct_panel_busy() {
     );
 
     while let Some(wid) = pending_wids.pop_front() {
-        let more = coord.handle_event(
-            5,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle,
-                generation: gen,
-                write_id: wid,
-            },
-            &mut auth,
-        );
+        let more = coord
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle,
+                    generation: gen,
+                    write_id: wid,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         for e in more {
             if let CoordinatorEffect::Transmit { write_id, .. } = e {
                 pending_wids.push_back(write_id);
@@ -1617,19 +1729,22 @@ fn ac2_pipelined_pipe_ack_retry_sack_mask_and_direct_panel_busy() {
             JobSpec::UploadImage(upload_spec(vec![0x11; 32], false)),
         )
         .unwrap();
-    let e2 = coord.poll(600, &mut auth);
+    let e2 = coord.step_turn(600, None, &mut auth).effects.into_vec();
     let (r2, g2) = find_connect(&e2);
     let h2 = ConnectionHandle(20);
-    let e2 = coord.handle_event(
-        601,
-        CoordinatorEvent::Connected {
-            device_id: dev2,
-            route_id: r2,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let e2 = coord
+        .step_turn(
+            601,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev2,
+                route_id: r2,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w2 = e2
         .iter()
         .find_map(|e| match e {
@@ -1637,31 +1752,37 @@ fn ac2_pipelined_pipe_ack_retry_sack_mask_and_direct_panel_busy() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        602,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev2,
-            handle: h2,
-            generation: g2,
-            write_id: w2,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            602,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev2,
+                handle: h2,
+                generation: g2,
+                write_id: w2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // PanelBusy NACK on Direct START tears down and fails the job without retrying START or clearing supports_compression.
-    let busy_eff = coord.handle_event(
-        603,
-        CoordinatorEvent::Notification {
-            device_id: dev2,
-            handle: h2,
-            generation: g2,
-            frame: vec![
-                wire::RESP_NACK as u8,
-                wire::CMD_DIRECT_WRITE_START as u8,
-                wire::OD_ERR_PANEL_BUSY as u8,
-            ],
-        },
-        &mut auth,
-    );
+    let busy_eff = coord
+        .step_turn(
+            603,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev2,
+                handle: h2,
+                generation: g2,
+                frame: vec![
+                    wire::RESP_NACK as u8,
+                    wire::CMD_DIRECT_WRITE_START as u8,
+                    wire::OD_ERR_PANEL_BUSY as u8,
+                ],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         busy_eff.iter().any(|e| matches!(
             e,
@@ -1691,15 +1812,18 @@ fn ac2_pipelined_pipe_ack_retry_sack_mask_and_direct_panel_busy() {
         )),
         "PanelBusy must not retry Direct START"
     );
-    let _ = coord.handle_event(
-        604,
-        CoordinatorEvent::Disconnected {
-            device_id: dev2,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            604,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev2,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         matches!(
             coord.lookup_result(604, &CallerId::new("u2"), job2),
@@ -1873,7 +1997,7 @@ fn ac4_ac5_ordered_drain_prior_link_cleanup_queue_drain_and_hw_persistence() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(1, &mut auth);
+    let effects = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (r1, g1) = effects
         .iter()
         .find_map(|e| match e {
@@ -1886,27 +2010,33 @@ fn ac4_ac5_ordered_drain_prior_link_cleanup_queue_drain_and_hw_persistence() {
         })
         .unwrap();
     let h1 = ConnectionHandle(70);
-    coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r1,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r1,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     coord.cancel_job(3, &caller, j1).unwrap();
-    let drain_eff = coord.handle_event(
-        4,
-        CoordinatorEvent::OrderedDrainCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            drain_token: od_host::coordinator::types::DrainToken(1),
-        },
-        &mut auth,
-    );
+    let drain_eff = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::OrderedDrainCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                drain_token: od_host::coordinator::types::DrainToken(1),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(drain_eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -1940,12 +2070,12 @@ fn ac4_ac5_ordered_drain_prior_link_cleanup_queue_drain_and_hw_persistence() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(5, &mut auth);
+    let effects = coord.step_turn(5, None, &mut auth).effects.into_vec();
     assert!(effects
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Disconnect { handle, .. } if *handle == h1)));
     // Cleanup expires at 5 + 100 = 105: j2 must NOT fail; instead it must Connect on BLE!
-    let effects = coord.poll(105, &mut auth);
+    let effects = coord.step_turn(105, None, &mut auth).effects.into_vec();
     assert_eq!(coord.lookup_result(105, &caller, j2), ResultLookup::Pending);
     assert!(effects.iter().any(
         |e| matches!(e, CoordinatorEffect::Connect { route_id, .. } if *route_id == ble_route_id)
@@ -1993,7 +2123,7 @@ fn ac6_ac7_ac8_compound_await_next_step_verify_recover_and_job_id_zero() {
             },
         )
         .unwrap();
-    let effects = coord.poll(1, &mut auth);
+    let effects = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (route_id, gen) = effects
         .iter()
         .find_map(|e| match e {
@@ -2006,21 +2136,24 @@ fn ac6_ac7_ac8_compound_await_next_step_verify_recover_and_job_id_zero() {
         })
         .unwrap();
     let handle = ConnectionHandle(80);
-    coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Job is now paused at AwaitNextStep.
     assert_eq!(coord.active_step_results(&caller, job).ok(), Some(&[][..]));
     coord.resume_compound_step(3, &caller, job, None).unwrap();
     // Advancing runs VerifyOrRecover via ConfigReadDriver.
-    let effects = coord.poll(3, &mut auth);
+    let effects = coord.step_turn(3, None, &mut auth).effects.into_vec();
     let (w_ver, frame) = effects
         .iter()
         .find_map(|e| match e {
@@ -2032,26 +2165,32 @@ fn ac6_ac7_ac8_compound_await_next_step_verify_recover_and_job_id_zero() {
         .expect("VerifyOrRecover must transmit ConfigRead");
     assert_eq!(frame.get(1), Some(&(wire::CMD_CONFIG_READ as u8)));
     assert_eq!(coord.lookup_result(3, &caller, job), ResultLookup::Pending);
-    coord.handle_event(
-        4,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen,
-            write_id: w_ver,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        5,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen,
+                write_id: w_ver,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     match coord.lookup_result(5, &caller, job) {
         ResultLookup::Completed(TerminalOutcome::Completed(res)) => {
             assert!(
@@ -2140,7 +2279,7 @@ fn ac1_concurrent_independent_tag_progress_while_other_tag_stalls() {
         )
         .unwrap();
 
-    let effects = coord.poll(1, &mut auth);
+    let effects = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let mut conns = Vec::new();
     for e in effects {
         if let CoordinatorEffect::Connect {
@@ -2158,16 +2297,19 @@ fn ac1_concurrent_independent_tag_progress_while_other_tag_stalls() {
     // Connect both; stall tag_a's Transmit (no WriteCompleted), complete tag_b.
     for (idx, (dev, rid, gen)) in conns.into_iter().enumerate() {
         let h = ConnectionHandle(200 + idx as u64);
-        let eff = coord.handle_event(
-            2,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h,
-                generation: gen,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h,
+                    generation: gen,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         if dev == tag_b {
             let wid = eff
                 .iter()
@@ -2176,26 +2318,32 @@ fn ac1_concurrent_independent_tag_progress_while_other_tag_stalls() {
                     _ => None,
                 })
                 .unwrap();
-            coord.handle_event(
-                3,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: tag_b,
-                    handle: h,
-                    generation: gen,
-                    write_id: wid,
-                },
-                &mut auth,
-            );
-            coord.handle_event(
-                4,
-                CoordinatorEvent::Notification {
-                    device_id: tag_b,
-                    handle: h,
-                    generation: gen,
-                    frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
-                },
-                &mut auth,
-            );
+            coord
+                .step_turn(
+                    3,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: tag_b,
+                        handle: h,
+                        generation: gen,
+                        write_id: wid,
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
+            coord
+                .step_turn(
+                    4,
+                    Some(CoordinatorEvent::Notification {
+                        device_id: tag_b,
+                        handle: h,
+                        generation: gen,
+                        frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
         }
     }
 
@@ -2267,19 +2415,22 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord.poll(1, &mut auth);
+    let eff = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (route_id, gen1) = find_connect(&eff);
     let handle = ConnectionHandle(21);
-    let eff = coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_cfg = eff
         .iter()
         .find_map(|e| match e {
@@ -2287,47 +2438,59 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        3,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_cfg,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_cfg,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Out-of-order: chunk 1, duplicate chunk 1, then chunk 0.
-    coord.handle_event(
-        4,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: chunk1.clone(),
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        5,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: chunk1,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        6,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: chunk0,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: chunk1.clone(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: chunk1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: chunk0,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(6, &caller, j_cfg),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -2353,7 +2516,7 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             }),
         )
         .unwrap();
-    let eff = coord.poll(7, &mut auth);
+    let eff = coord.step_turn(7, None, &mut auth).effects.into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -2361,28 +2524,34 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        8,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let mut start_ack_sr = pipe_start_ack_le(20);
     start_ack_sr[7] = wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8;
-    let eff = coord.handle_event(
-        9,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: start_ack_sr,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            9,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: start_ack_sr,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     let mut now = 10u64;
     let mut sent_seqs: Vec<u8> = Vec::new();
@@ -2438,16 +2607,19 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
         let mut ack_batch = Vec::new();
         while let Some((wid, seq)) = pending_tx.pop_front() {
             ack_batch.push(seq);
-            let e2 = coord.handle_event(
-                now,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: dev,
-                    handle,
-                    generation: gen1,
-                    write_id: wid,
-                },
-                &mut auth,
-            );
+            let e2 = coord
+                .step_turn(
+                    now,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: dev,
+                        handle,
+                        generation: gen1,
+                        write_id: wid,
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
             now += 1;
             collect_tx(
                 &e2,
@@ -2459,16 +2631,19 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
         }
         if !sent_selective_sack && ack_batch.len() >= 4 {
             sent_selective_sack = true;
-            let e2 = coord.handle_event(
-                now,
-                CoordinatorEvent::Notification {
-                    device_id: dev,
-                    handle,
-                    generation: gen1,
-                    frame: pipe_sack_le(ack_batch[2], 0b0010),
-                },
-                &mut auth,
-            );
+            let e2 = coord
+                .step_turn(
+                    now,
+                    Some(CoordinatorEvent::Notification {
+                        device_id: dev,
+                        handle,
+                        generation: gen1,
+                        frame: pipe_sack_le(ack_batch[2], 0b0010),
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
             now += 1;
             let e2_seqs: Vec<u8> = e2
                 .iter()
@@ -2488,16 +2663,19 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
                 &mut saw_rollover,
                 &mut end_wid,
             );
-            let e3 = coord.handle_event(
-                now,
-                CoordinatorEvent::Notification {
-                    device_id: dev,
-                    handle,
-                    generation: gen1,
-                    frame: pipe_sack_le(ack_batch[3], 0b0101),
-                },
-                &mut auth,
-            );
+            let e3 = coord
+                .step_turn(
+                    now,
+                    Some(CoordinatorEvent::Notification {
+                        device_id: dev,
+                        handle,
+                        generation: gen1,
+                        frame: pipe_sack_le(ack_batch[3], 0b0101),
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
             now += 1;
             let e3_seqs: Vec<u8> = e3
                 .iter()
@@ -2529,16 +2707,19 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
                 &mut end_wid,
             );
         } else if let Some(&last_seq) = ack_batch.last() {
-            let e2 = coord.handle_event(
-                now,
-                CoordinatorEvent::Notification {
-                    device_id: dev,
-                    handle,
-                    generation: gen1,
-                    frame: pipe_sack_le(last_seq, u32::MAX),
-                },
-                &mut auth,
-            );
+            let e2 = coord
+                .step_turn(
+                    now,
+                    Some(CoordinatorEvent::Notification {
+                        device_id: dev,
+                        handle,
+                        generation: gen1,
+                        frame: pipe_sack_le(last_seq, u32::MAX),
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
             now += 1;
             collect_tx(
                 &e2,
@@ -2556,26 +2737,32 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
         end_wid.is_none(),
         "uncompressed full-frame Pipe must not send explicit END"
     );
-    coord.handle_event(
-        now + 1,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: pipe_end_ack(),
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        now + 2,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: pipe_refresh_complete(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            now + 1,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: pipe_end_ack(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            now + 2,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: pipe_refresh_complete(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(now + 2, &caller, j_pipe),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -2601,7 +2788,7 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             JobSpec::UploadImage(upload_spec(vec![0x44; 10], false)),
         )
         .unwrap();
-    let eff = coord.poll(now + 3, &mut auth);
+    let eff = coord.step_turn(now + 3, None, &mut auth).effects.into_vec();
     let w0 = eff
         .iter()
         .find_map(|e| match e {
@@ -2609,27 +2796,33 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        now + 4,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w0,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            now + 4,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w0,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Compression refusal [0xFF, 0xFF] -> downgrades supports_compression, rewinds, and emits bare START.
-    let eff = coord.handle_event(
-        now + 5,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: vec![0xFF, 0xFF],
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            now + 5,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: vec![0xFF, 0xFF],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         !coord.snapshot().devices[0]
             .transfer_capabilities
@@ -2650,26 +2843,32 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
         vec![0x00, wire::CMD_DIRECT_WRITE_START as u8],
         "Direct compression refusal must emit bare uncompressed START"
     );
-    coord.handle_event(
-        now + 6,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_bare,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        now + 7,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: vec![0x00, wire::CMD_DIRECT_WRITE_START as u8],
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            now + 6,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_bare,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            now + 7,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: vec![0x00, wire::CMD_DIRECT_WRITE_START as u8],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_ddata = eff
         .iter()
         .find_map(|e| match e {
@@ -2677,26 +2876,32 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        now + 8,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_ddata,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        now + 9,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: vec![0x00, wire::CMD_DIRECT_WRITE_DATA as u8],
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            now + 8,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_ddata,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            now + 9,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: vec![0x00, wire::CMD_DIRECT_WRITE_DATA as u8],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_dend = eff
         .iter()
         .find_map(|e| match e {
@@ -2704,39 +2909,48 @@ fn ac2_multichunk_out_of_order_flex_config_sequence_rollover_and_full_direct_fal
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        now + 10,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_dend,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        now + 11,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: vec![0x00, wire::CMD_DIRECT_WRITE_END as u8],
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        now + 12,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: vec![
-                wire::RESP_ACK as u8,
-                wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-            ],
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            now + 10,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_dend,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            now + 11,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: vec![0x00, wire::CMD_DIRECT_WRITE_END as u8],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            now + 12,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: vec![
+                    wire::RESP_ACK as u8,
+                    wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                ],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     match coord.lookup_result(now + 12, &caller, j_dir) {
         ResultLookup::Completed(TerminalOutcome::Completed(res)) => {
             assert!(
@@ -2808,19 +3022,22 @@ fn ac3_cancel_stages_and_success_disconnect_races() {
     ));
 
     // 2. Drive j1 to awaiting refresh, then race cancel_job with late refresh + Disconnected.
-    let eff = coord.poll(1, &mut auth);
+    let eff = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (route_id, gen1) = find_connect(&eff);
     let handle = ConnectionHandle(30);
-    let eff = coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -2828,26 +3045,32 @@ fn ac3_cancel_stages_and_success_disconnect_races() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        3,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        4,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_data = eff
         .iter()
         .find_map(|e| match e {
@@ -2855,26 +3078,32 @@ fn ac3_cancel_stages_and_success_disconnect_races() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        5,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_data,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        6,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: pipe_sack_le(0, 0),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_data,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: pipe_sack_le(0, 0),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_end = eff
         .iter()
         .find_map(|e| match e {
@@ -2882,26 +3111,32 @@ fn ac3_cancel_stages_and_success_disconnect_races() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        7,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            write_id: w_end,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        8,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen1,
-            frame: pipe_end_ack(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                write_id: w_end,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen1,
+                frame: pipe_end_ack(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Queue successor j_next, then cancel j1 while awaiting refresh!
     let j_next = coord
@@ -2917,27 +3152,32 @@ fn ac3_cancel_stages_and_success_disconnect_races() {
     coord.cancel_job(9, &caller, j1).unwrap();
     // Late refresh arrives during CleaningUp: ignored.
     assert!(coord
-        .handle_event(
+        .step_turn(
             10,
-            CoordinatorEvent::Notification {
+            Some(CoordinatorEvent::Notification {
                 device_id: dev,
                 handle,
                 generation: gen1,
                 frame: pipe_refresh_complete(),
-            },
-            &mut auth,
+            }),
+            &mut auth
         )
+        .effects
+        .into_vec()
         .is_empty());
     // Disconnected completes j1 as Cancelled(outcome_uncertain: true) and starts j_next.
-    let eff = coord.handle_event(
-        11,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            11,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -2997,29 +3237,35 @@ fn ac4_reused_handle_stale_sack_end_ack_and_refresh_during_matching_stages() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (route_id, gen1) = find_connect(&eff);
     let reused_handle = ConnectionHandle(77);
-    coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle: reused_handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle: reused_handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     coord.cancel_job(2, &caller, j1).unwrap();
-    coord.handle_event(
-        3,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     let j2 = coord
         .submit_job(
@@ -3034,18 +3280,21 @@ fn ac4_reused_handle_stale_sack_end_ack_and_refresh_during_matching_stages() {
             }),
         )
         .unwrap();
-    let eff = coord.poll(4, &mut auth);
+    let eff = coord.step_turn(4, None, &mut auth).effects.into_vec();
     let (_, gen2) = find_connect(&eff);
-    let eff = coord.handle_event(
-        5,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id,
-            handle: reused_handle,
-            generation: gen2,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id,
+                handle: reused_handle,
+                generation: gen2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -3053,26 +3302,32 @@ fn ac4_reused_handle_stale_sack_end_ack_and_refresh_during_matching_stages() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        6,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        7,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_data = eff
         .iter()
         .find_map(|e| match e {
@@ -3080,42 +3335,50 @@ fn ac4_reused_handle_stale_sack_end_ack_and_refresh_during_matching_stages() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        8,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            write_id: w_data,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                write_id: w_data,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // While j2 awaits SACK on gen2, stale gen1 SACK is ignored!
     assert!(coord
-        .handle_event(
+        .step_turn(
             9,
-            CoordinatorEvent::Notification {
+            Some(CoordinatorEvent::Notification {
                 device_id: dev,
                 handle: reused_handle,
                 generation: gen1,
                 frame: pipe_sack_le(0, 0),
-            },
-            &mut auth,
+            }),
+            &mut auth
         )
+        .effects
+        .into_vec()
         .is_empty());
 
     // Genuine gen2 SACK advances to END.
-    let eff = coord.handle_event(
-        10,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            frame: pipe_sack_le(0, 0),
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            10,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                frame: pipe_sack_le(0, 0),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_end = eff
         .iter()
         .find_map(|e| match e {
@@ -3123,55 +3386,65 @@ fn ac4_reused_handle_stale_sack_end_ack_and_refresh_during_matching_stages() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        11,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            write_id: w_end,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            11,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                write_id: w_end,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // While j2 awaits END ACK on gen2, stale gen1 END ACK is ignored!
     assert!(coord
-        .handle_event(
+        .step_turn(
             12,
-            CoordinatorEvent::Notification {
+            Some(CoordinatorEvent::Notification {
                 device_id: dev,
                 handle: reused_handle,
                 generation: gen1,
                 frame: pipe_end_ack(),
-            },
-            &mut auth,
+            }),
+            &mut auth
         )
+        .effects
+        .into_vec()
         .is_empty());
 
     // Genuine gen2 END ACK advances to AwaitingRefresh.
-    coord.handle_event(
-        13,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            frame: pipe_end_ack(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            13,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                frame: pipe_end_ack(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // While j2 awaits refresh on gen2, stale gen1 refresh is ignored and ETag is NOT updated!
     assert!(coord
-        .handle_event(
+        .step_turn(
             14,
-            CoordinatorEvent::Notification {
+            Some(CoordinatorEvent::Notification {
                 device_id: dev,
                 handle: reused_handle,
                 generation: gen1,
                 frame: pipe_refresh_complete(),
-            },
-            &mut auth,
+            }),
+            &mut auth
         )
+        .effects
+        .into_vec()
         .is_empty());
     assert_eq!(
         coord.snapshot().devices[0].partial_state,
@@ -3179,16 +3452,19 @@ fn ac4_reused_handle_stale_sack_end_ack_and_refresh_during_matching_stages() {
     );
 
     // Genuine gen2 refresh completes j2 and records ETag!
-    coord.handle_event(
-        15,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: reused_handle,
-            generation: gen2,
-            frame: pipe_refresh_complete(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            15,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: reused_handle,
+                generation: gen2,
+                frame: pipe_refresh_complete(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(15, &caller, j2),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -3239,19 +3515,22 @@ fn ac5_deadline_ties_duplicate_sack_reconcile_queue_and_reversed_hw_storage() {
             }),
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (r1, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(50);
-    let eff = coord.handle_event(
-        0,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r1,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            0,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r1,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -3259,51 +3538,63 @@ fn ac5_deadline_ties_duplicate_sack_reconcile_queue_and_reversed_hw_storage() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        0,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        0,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_start_ack_le(40),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            0,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            0,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_start_ack_le(40),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     for e in &eff {
         if let CoordinatorEffect::Transmit { write_id, .. } = e {
-            coord.handle_event(
-                0,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: dev,
-                    handle: h1,
-                    generation: g1,
-                    write_id: *write_id,
-                },
-                &mut auth,
-            );
+            coord
+                .step_turn(
+                    0,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: dev,
+                        handle: h1,
+                        generation: g1,
+                        write_id: *write_id,
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
         }
     }
     // Genuine SACK at t=20_000 (newly_acked > 0) extends deadline to 50_000.
-    coord.handle_event(
-        20_000,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_sack_le(0, 0),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            20_000,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_sack_le(0, 0),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Still alive at 35_000 (> original 30_000)!
     assert!(coord.poll_timers(35_000).is_empty());
     assert_eq!(
@@ -3311,29 +3602,35 @@ fn ac5_deadline_ties_duplicate_sack_reconcile_queue_and_reversed_hw_storage() {
         ResultLookup::Pending
     );
     // Duplicate SACK at t=40_000 (newly_acked == 0) must NOT extend deadline past 50_000!
-    coord.handle_event(
-        40_000,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_sack_le(0, 0),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            40_000,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_sack_le(0, 0),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(coord.poll_timers(49_999).is_empty());
     // Simultaneous genuinely-advancing SACK at exact deadline 50_000: timer expiry MUST win before
     // the late notification is processed (`now >= deadline` tie policy in handle_event).
-    let exp = coord.handle_event(
-        50_000,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_sack_le(1, 0),
-        },
-        &mut auth,
-    );
+    let exp = coord
+        .step_turn(
+            50_000,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_sack_le(1, 0),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         exp.iter()
             .any(|e| matches!(e, CoordinatorEffect::Disconnect { .. })),
@@ -3342,15 +3639,18 @@ fn ac5_deadline_ties_duplicate_sack_reconcile_queue_and_reversed_hw_storage() {
 
     // 2. Disconnected finishes j1 with UnknownDeviceOutcome (uncompressed full-frame DATA already sent),
     //    then test reversed-order StorageKey::Hardware persistence.
-    coord.handle_event(
-        50_001,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            50_001,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         matches!(
             coord.lookup_result(50_001, &caller, j1),
@@ -3444,28 +3744,34 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
         )
         .unwrap();
     assert!(coord.snapshot().revision > rev0);
-    let eff = coord.poll(1, &mut auth);
+    let eff = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (r1, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(60);
-    coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r1,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        3,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r1,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (r2, g2) = eff
         .iter()
         .find_map(|e| match e {
@@ -3478,16 +3784,19 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
         })
         .unwrap();
     let h2 = ConnectionHandle(61);
-    let eff = coord.handle_event(
-        4,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r2,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r2,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_ident = eff
         .iter()
         .find_map(|e| match e {
@@ -3495,36 +3804,45 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        5,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            write_id: w_ident,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                write_id: w_ident,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Respond with mismatched target 0x01 (Esp32) instead of 0x05 (Nrf52840).
-    coord.handle_event(
-        6,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            frame: b"\x00\x46\x09\x01\x01\x34\x12\x28\x01\x80\x00\x02".to_vec(),
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        7,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                frame: b"\x00\x46\x09\x01\x01\x34\x12\x28\x01\x80\x00\x02".to_vec(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -3560,19 +3878,22 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
             JobSpec::ReconcileState,
         )
         .unwrap();
-    let eff = coord.poll(8, &mut auth);
+    let eff = coord.step_turn(8, None, &mut auth).effects.into_vec();
     let (rr, rg) = find_connect(&eff);
     let rh = ConnectionHandle(615);
-    let eff = coord.handle_event(
-        8,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rr,
-            handle: rh,
-            generation: rg,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rr,
+                handle: rh,
+                generation: rg,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let rw = eff
         .iter()
         .find_map(|e| match e {
@@ -3580,26 +3901,32 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        8,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: rh,
-            generation: rg,
-            write_id: rw,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        8,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: rh,
-            generation: rg,
-            frame: valid_flex_config_chunk(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: rh,
+                generation: rg,
+                write_id: rw,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: rh,
+                generation: rg,
+                frame: valid_flex_config_chunk(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -3607,15 +3934,18 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
             outcome: TerminalOutcome::Completed(_),
         } if *job_id == rec
     )));
-    coord.handle_event(
-        8,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: rh,
-            generation: rg,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: rh,
+                generation: rg,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // 2. Mid-upload auth expiry immediately retires link and fails active protected job with AuthFailed.
     let j2 = coord
@@ -3632,19 +3962,22 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
         )
         .unwrap();
     let sub = coord.subscribe_progress(&caller, j2).unwrap();
-    let eff = coord.poll(8, &mut auth);
+    let eff = coord.step_turn(8, None, &mut auth).effects.into_vec();
     let (r3, g3) = find_connect(&eff);
     let h3 = ConnectionHandle(62);
-    let eff = coord.handle_event(
-        9,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r3,
-            handle: h3,
-            generation: g3,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            9,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r3,
+                handle: h3,
+                generation: g3,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let req_id = eff
         .iter()
         .find_map(|e| match e {
@@ -3652,33 +3985,39 @@ fn ac6_planned_reconnect_ident_verification_mid_upload_auth_expiry_and_coalescin
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        10,
-        CoordinatorEvent::AuthCompleted {
-            device_id: dev,
-            generation: g3,
-            request_id: req_id,
-            outcome: AuthOutcome::Authenticated {
-                expires_at: Some(50),
-                session_tag: 99,
-            },
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            10,
+            Some(CoordinatorEvent::AuthCompleted {
+                device_id: dev,
+                generation: g3,
+                request_id: req_id,
+                outcome: AuthOutcome::Authenticated {
+                    expires_at: Some(50),
+                    session_tag: 99,
+                },
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // At t=50, auth expires mid-upload -> immediately emits RetireReceivePath + Disconnect!
     let eff = coord.poll_timers(50);
     assert!(eff
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Disconnect { handle, .. } if *handle == h3)));
-    coord.handle_event(
-        51,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h3,
-            generation: g3,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            51,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h3,
+                generation: g3,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(51, &caller, j2),
         ResultLookup::Completed(TerminalOutcome::Failed {
@@ -3741,7 +4080,7 @@ fn ac7_connection_reuse_browser_caps_and_lost_write_pinning() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (r1, g1, r1_kind) = eff
         .iter()
         .find_map(|e| match e {
@@ -3759,16 +4098,19 @@ fn ac7_connection_reuse_browser_caps_and_lost_write_pinning() {
         "preferred viable WebBridge route should be selected over BLE, got {r1_kind:?}"
     );
     let h1 = ConnectionHandle(70);
-    let eff = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: lan_id_dev,
-            route_id: r1,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: lan_id_dev,
+                route_id: r1,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w1 = eff
         .iter()
         .find_map(|e| match e {
@@ -3776,26 +4118,32 @@ fn ac7_connection_reuse_browser_caps_and_lost_write_pinning() {
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        2,
-        CoordinatorEvent::WriteCompleted {
-            device_id: lan_id_dev,
-            handle: h1,
-            generation: g1,
-            write_id: w1,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        3,
-        CoordinatorEvent::Notification {
-            device_id: lan_id_dev,
-            handle: h1,
-            generation: g1,
-            frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: lan_id_dev,
+                handle: h1,
+                generation: g1,
+                write_id: w1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Notification {
+                device_id: lan_id_dev,
+                handle: h1,
+                generation: g1,
+                frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(3, &caller, j1),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -3811,7 +4159,7 @@ fn ac7_connection_reuse_browser_caps_and_lost_write_pinning() {
             JobSpec::UploadImage(upload_spec(vec![0x22; 8], false)),
         )
         .unwrap();
-    let eff = coord.poll(4, &mut auth);
+    let eff = coord.step_turn(4, None, &mut auth).effects.into_vec();
     assert!(!eff
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Connect { .. })));
@@ -3820,15 +4168,18 @@ fn ac7_connection_reuse_browser_caps_and_lost_write_pinning() {
         .any(|e| matches!(e, CoordinatorEffect::Transmit { handle, .. } if *handle == h1)));
 
     // 2. Lost WriteCompleted: Disconnected after Transmit pins the route and does NOT fall back to BLE.
-    let eff = coord.handle_event(
-        5,
-        CoordinatorEvent::Disconnected {
-            device_id: lan_id_dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: lan_id_dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -3901,7 +4252,7 @@ fn ac7_connection_reuse_browser_caps_and_lost_write_pinning() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord.poll(11, &mut auth);
+    let eff = coord.step_turn(11, None, &mut auth).effects.into_vec();
     assert!(eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::Connect {
@@ -4365,19 +4716,22 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             },
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (r_id, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(401);
-    coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r_id,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r_id,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert_eq!(
         coord.resume_compound_step(
             2,
@@ -4390,7 +4744,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
     coord
         .resume_compound_step(2, &ro_caller, j_ro, None)
         .unwrap();
-    coord.poll(2, &mut auth);
+    coord.step_turn(2, None, &mut auth).effects.into_vec();
 
     // Byte-cap enforcement in resume_compound_step for mutating caller.
     let rw_caller = CallerId::new("rw");
@@ -4406,7 +4760,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             },
         )
         .unwrap();
-    coord.poll(3, &mut auth);
+    coord.step_turn(3, None, &mut auth).effects.into_vec();
     assert_eq!(
         coord.resume_compound_step(
             4,
@@ -4419,7 +4773,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
     coord
         .resume_compound_step(4, &rw_caller, j_rw, None)
         .unwrap();
-    coord.poll(4, &mut auth);
+    coord.step_turn(4, None, &mut auth).effects.into_vec();
 
     // 2. Alias migration while provisional ReadConfig is active + queued (#2: no panic, queue migrates).
     let prov_active = coord
@@ -4453,7 +4807,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             JobSpec::ReadConfig,
         )
         .unwrap();
-    coord.poll(5, &mut auth);
+    coord.step_turn(5, None, &mut auth).effects.into_vec();
     // Reconcile `ble-migrating-live` onto `dev` (which owns `hw`) mid-connection!
     let merged = coord
         .ingest_discovery(DiscoveryObservation {
@@ -4467,7 +4821,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
         })
         .unwrap();
     assert_eq!(merged, dev);
-    let eff = coord.poll(6, &mut auth);
+    let eff = coord.step_turn(6, None, &mut auth).effects.into_vec();
     assert!(matches!(
         coord.lookup_result(6, &rw_caller, j_live),
         ResultLookup::Completed(TerminalOutcome::Disconnected { .. })
@@ -4483,26 +4837,32 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        7,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_mig,
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        8,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_mig,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(8, &rw_caller, j_migrated_queued),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -4522,7 +4882,7 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             }),
         )
         .unwrap();
-    let eff = coord.poll(9, &mut auth);
+    let eff = coord.step_turn(9, None, &mut auth).effects.into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -4530,26 +4890,32 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        10,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        11,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            10,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            11,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_data = eff
         .iter()
         .find_map(|e| match e {
@@ -4557,42 +4923,51 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        12,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_data,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            12,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_data,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Firmware auto-commits at total_size and sends END ACK directly (no SACK, no host END)!
-    let eff = coord.handle_event(
-        13,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_end_ack(),
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            13,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_end_ack(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         !eff.iter()
             .any(|e| matches!(e, CoordinatorEffect::Disconnect { .. })),
         "auto-END must transition to AwaitingRefresh without WrongPhase failure"
     );
-    coord.handle_event(
-        14,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_refresh_complete(),
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            14,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_refresh_complete(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(14, &rw_caller, j_auto),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -4652,19 +5027,22 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             }),
         )
         .unwrap();
-    let eff = coord.poll(15, &mut auth);
+    let eff = coord.step_turn(15, None, &mut auth).effects.into_vec();
     let (r_e, g_e) = find_connect(&eff);
     let h_e = ConnectionHandle(402);
-    let eff = coord.handle_event(
-        16,
-        CoordinatorEvent::Connected {
-            device_id: dev_etag,
-            route_id: r_e,
-            handle: h_e,
-            generation: g_e,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            16,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev_etag,
+                route_id: r_e,
+                handle: h_e,
+                generation: g_e,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_ps = eff
         .iter()
         .find_map(|e| match e {
@@ -4672,41 +5050,50 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             _ => None,
         })
         .unwrap();
-    coord.handle_event(
-        17,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev_etag,
-            handle: h_e,
-            generation: g_e,
-            write_id: w_ps,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            17,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev_etag,
+                handle: h_e,
+                generation: g_e,
+                write_id: w_ps,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Send Pipe START NACK with OD_ERR_PIPE_START_ETAG_MISMATCH.
-    coord.handle_event(
-        18,
-        CoordinatorEvent::Notification {
-            device_id: dev_etag,
-            handle: h_e,
-            generation: g_e,
-            frame: vec![
-                wire::RESP_NACK as u8,
-                wire::CMD_PIPE_WRITE_START as u8,
-                wire::OD_ERR_PIPE_START_ETAG_MISMATCH as u8,
-                0,
-            ],
-        },
-        &mut auth,
-    );
-    coord.handle_event(
-        19,
-        CoordinatorEvent::Disconnected {
-            device_id: dev_etag,
-            handle: h_e,
-            generation: g_e,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            18,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev_etag,
+                handle: h_e,
+                generation: g_e,
+                frame: vec![
+                    wire::RESP_NACK as u8,
+                    wire::CMD_PIPE_WRITE_START as u8,
+                    wire::OD_ERR_PIPE_START_ETAG_MISMATCH as u8,
+                    0,
+                ],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    coord
+        .step_turn(
+            19,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev_etag,
+                handle: h_e,
+                generation: g_e,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert_eq!(
         coord.lookup_result(19, &rw_caller, j_partial),
         ResultLookup::Completed(TerminalOutcome::Failed {
@@ -4729,15 +5116,18 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
     );
 
     // 5. PlannedReconnect: reboot_timeout_ms (45s) is not clobbered by connect_timeout_ms (10s).
-    coord.handle_event(
-        21,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            21,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     let j_reboot = coord
         .submit_job(
@@ -4754,28 +5144,34 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             },
         )
         .unwrap();
-    let eff = coord.poll(100, &mut auth);
+    let eff = coord.step_turn(100, None, &mut auth).effects.into_vec();
     let (r_rb, g_rb1) = find_connect(&eff);
     let h_rb = ConnectionHandle(403);
-    coord.handle_event(
-        101,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r_rb,
-            handle: h_rb,
-            generation: g_rb1,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        102,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h_rb,
-            generation: g_rb1,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            101,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r_rb,
+                handle: h_rb,
+                generation: g_rb1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            102,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h_rb,
+                generation: g_rb1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let g_rb2 = eff
         .iter()
         .find_map(|e| match e {
@@ -4790,16 +5186,19 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
         ResultLookup::Pending
     );
     // Reconnect at t=25_000 succeeds!
-    coord.handle_event(
-        25_000,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: r_rb,
-            handle: h_rb,
-            generation: g_rb2,
-        },
-        &mut auth,
-    );
+    coord
+        .step_turn(
+            25_000,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: r_rb,
+                handle: h_rb,
+                generation: g_rb2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(25_000, &rw_caller, j_reboot),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -4833,19 +5232,25 @@ fn round4_regressions_admission_smuggling_alias_migration_auto_end_reboot_and_st
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord.poll(25_001, &mut fail_auth);
+    let eff = coord
+        .step_turn(25_001, None, &mut fail_auth)
+        .effects
+        .into_vec();
     assert!(eff
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Disconnect { handle, .. } if *handle == h_rb)));
-    let eff = coord.handle_event(
-        25_002,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h_rb,
-            generation: g_rb2,
-        },
-        &mut fail_auth,
-    );
+    let eff = coord
+        .step_turn(
+            25_002,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h_rb,
+                generation: g_rb2,
+            }),
+            &mut fail_auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(25_002, &rw_caller, j_sync_fail),
         ResultLookup::Completed(TerminalOutcome::Failed {
@@ -5223,7 +5628,7 @@ fn stateful_random_action_fuzzer_upholds_all_invariants() {
                             now_ms = now_ms.saturating_add((rng.gen_usize(80) + 1) as u64);
                         }
                     }
-                    let eff = coord.poll(now_ms, &mut auth);
+                    let eff = coord.step_turn(now_ms, None, &mut auth).effects.into_vec();
                     record_effects(&eff, &mut seen_terminals, &mut live_conns);
 
                     // Post-poll no-stranded-queue oracle!
@@ -5389,7 +5794,10 @@ fn stateful_random_action_fuzzer_upholds_all_invariants() {
                             CoordinatorEvent::Disconnected { .. }
                                 | CoordinatorEvent::ReceivePathRetired { .. }
                         );
-                        let eff = coord.handle_event(now_ms, ev, &mut auth);
+                        let eff = coord
+                            .step_turn(now_ms, Some(ev), &mut auth)
+                            .effects
+                            .into_vec();
                         if remove_conn {
                             live_conns.remove(idx);
                         }
@@ -5569,7 +5977,7 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
                 },
             )
             .unwrap();
-        let eff = coord.poll(10, &mut auth);
+        let eff = coord.step_turn(10, None, &mut auth).effects.into_vec();
         let g1 = eff
             .iter()
             .find_map(|e| match e {
@@ -5585,26 +5993,32 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
             })
             .unwrap();
         let h1 = ConnectionHandle(901);
-        coord.handle_event(
-            20,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: lan_rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        coord
+            .step_turn(
+                20,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: lan_rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Disconnect enters PlannedReconnect (reboot_deadline = 20 + 500 = 520) and issues Connect on LAN.
-        let eff = coord.handle_event(
-            30,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                30,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let g2 = eff
             .iter()
             .find_map(|e| match e {
@@ -5621,17 +6035,20 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
             .unwrap();
 
         // Tag is still rebooting at t=50 -> ECONNREFUSED (Transport). Must NOT fail or fall back to BLE!
-        let eff = coord.handle_event(
-            50,
-            CoordinatorEvent::ConnectFailed {
-                device_id: dev,
-                route_id: lan_rid,
-                generation: g2,
-                kind: ConnectFailureKind::Transport,
-                reason: "ECONNREFUSED while rebooting".into(),
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                50,
+                Some(CoordinatorEvent::ConnectFailed {
+                    device_id: dev,
+                    route_id: lan_rid,
+                    generation: g2,
+                    kind: ConnectFailureKind::Transport,
+                    reason: "ECONNREFUSED while rebooting".into(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             eff.is_empty(),
             "transient ConnectFailed during PlannedReconnect should stay pending without fallback: {eff:?}"
@@ -5642,7 +6059,7 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
         );
 
         // Next poll at t=300 (past reconnect_retry_backoff_ms=250, before reboot_deadline=520) retries LAN!
-        let eff = coord.poll(300, &mut auth);
+        let eff = coord.step_turn(300, None, &mut auth).effects.into_vec();
         let g3 = eff
             .iter()
             .find_map(|e| match e {
@@ -5658,16 +6075,19 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
             })
             .unwrap();
         let h3 = ConnectionHandle(903);
-        let eff = coord.handle_event(
-            250,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: lan_rid,
-                handle: h3,
-                generation: g3,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                250,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: lan_rid,
+                    handle: h3,
+                    generation: g3,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(eff.iter().any(|e| matches!(
             e,
             CoordinatorEffect::JobTerminal {
@@ -5693,21 +6113,24 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
                 },
             )
             .unwrap();
-        let _ = coord.poll(300, &mut auth); // starts PlannedReconnect on connected h3, reboot_deadline = 800
-        let eff = coord.poll(800, &mut auth);
+        let _ = coord.step_turn(300, None, &mut auth).effects.into_vec(); // starts PlannedReconnect on connected h3, reboot_deadline = 800
+        let eff = coord.step_turn(800, None, &mut auth).effects.into_vec();
         // Link was still Connected while awaiting Disconnect; retire_link_and_finish starts CleaningUp.
         assert!(eff
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::RetireReceivePath { .. })));
-        let eff = coord.handle_event(
-            810,
-            CoordinatorEvent::ReceivePathRetired {
-                device_id: dev,
-                handle: h3,
-                generation: g3,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                810,
+                Some(CoordinatorEvent::ReceivePathRetired {
+                    device_id: dev,
+                    handle: h3,
+                    generation: g3,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(eff.iter().any(|e| matches!(
             e,
             CoordinatorEffect::JobTerminal {
@@ -5755,7 +6178,7 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
                 },
             )
             .unwrap();
-        let eff = coord.poll(900, &mut auth);
+        let eff = coord.step_turn(900, None, &mut auth).effects.into_vec();
         let g4 = eff
             .iter()
             .find_map(|e| match e {
@@ -5764,16 +6187,19 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
             })
             .unwrap();
         let h4 = ConnectionHandle(904);
-        let eff = coord.handle_event(
-            910,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: lan_rid,
-                handle: h4,
-                generation: g4,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                910,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: lan_rid,
+                    handle: h4,
+                    generation: g4,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w4 = eff
             .iter()
             .find_map(|e| match e {
@@ -5781,27 +6207,33 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
                 _ => None,
             })
             .unwrap();
-        coord.handle_event(
-            915,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-                write_id: w4,
-            },
-            &mut auth,
-        );
+        coord
+            .step_turn(
+                915,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                    write_id: w4,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // recovery_timeout_ms = 150 -> expires at 910 + 150 = 1060.
-        let _ = coord.poll(1060, &mut auth);
-        let eff = coord.handle_event(
-            1065,
-            CoordinatorEvent::ReceivePathRetired {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-            },
-            &mut auth,
-        );
+        let _ = coord.step_turn(1060, None, &mut auth).effects.into_vec();
+        let eff = coord
+            .step_turn(
+                1065,
+                Some(CoordinatorEvent::ReceivePathRetired {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(eff.iter().any(|e| matches!(
             e,
             CoordinatorEffect::JobTerminal {
@@ -5886,7 +6318,7 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
                 JobSpec::ReadIdent,
             )
             .unwrap();
-        let _ = coord.poll(t_now, &mut auth); // starts j_active Connecting on ble_rid
+        let _ = coord.step_turn(t_now, None, &mut auth).effects.into_vec(); // starts j_active Connecting on ble_rid
 
         // Now rediscover ble-explicit with canon_id's hardware key at t_now + 100.
         let merged = coord
@@ -5916,7 +6348,10 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
         );
 
         // Bug D check: j_queued_ble must connect over BLE (ble_rid), NOT LAN!
-        let eff = coord.poll(t_now + 200, &mut auth);
+        let eff = coord
+            .step_turn(t_now + 200, None, &mut auth)
+            .effects
+            .into_vec();
         let connected_route = eff
             .iter()
             .find_map(|e| match e {
@@ -5984,7 +6419,7 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
                 JobSpec::UploadImage(upload_spec(vec![0xAA; 8], false)),
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, gen) = eff
             .iter()
             .find_map(|e| match e {
@@ -5997,16 +6432,19 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
             })
             .unwrap();
         let h = ConnectionHandle(950);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h,
-                generation: gen,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h,
+                    generation: gen,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_comp_start = eff
             .iter()
             .find_map(|e| match e {
@@ -6021,39 +6459,48 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
             .unwrap();
 
         // Buffer BOTH [0xFF, 0xFF] refusal AND a trailing bare-START ACK before WriteCompleted!
-        coord.handle_event(
-            2,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h,
-                generation: gen,
-                frame: vec![0xFF, 0xFF],
-            },
-            &mut auth,
-        );
-        coord.handle_event(
-            3,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h,
-                generation: gen,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-            },
-            &mut auth,
-        );
+        coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h,
+                    generation: gen,
+                    frame: vec![0xFF, 0xFF],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h,
+                    generation: gen,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
 
         // WriteCompleted for compressed START must process [0xFF, 0xFF], STOP draining,
         // and immediately transmit bare uncompressed START ([0x00, 0x70]).
-        let eff = coord.handle_event(
-            4,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h,
-                generation: gen,
-                write_id: w_comp_start,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                4,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h,
+                    generation: gen,
+                    write_id: w_comp_start,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_bare_start = eff
             .iter()
             .find_map(|e| match e {
@@ -6069,16 +6516,19 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
 
         // WriteCompleted for bare START must NOT drain the stale ACK buffered during the
         // refused compressed-START epoch (A3 causality).
-        let eff = coord.handle_event(
-            5,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h,
-                generation: gen,
-                write_id: w_bare_start,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h,
+                    generation: gen,
+                    write_id: w_bare_start,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let saw_data = eff.iter().any(|e| {
             matches!(
                 e,
@@ -6091,16 +6541,19 @@ fn round5_regressions_reconnect_retry_recovery_barriers_alias_clock_explicit_rou
             "stale notification from compressed-START epoch must NOT authorize DATA after bare START: {eff:?}"
         );
         // Now a fresh ACK for bare START authorizes DATA!
-        let eff = coord.handle_event(
-            6,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h,
-                generation: gen,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                6,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h,
+                    generation: gen,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             eff.iter().any(|e| matches!(
                 e,
@@ -6418,7 +6871,7 @@ fn pass2_regressions_alias_reconcile_sync_queue_advance_registry_bijection_and_r
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord2.poll(0, &mut auth);
+    let eff = coord2.step_turn(0, None, &mut auth).effects.into_vec();
     let (_, g0) = find_connect(&eff);
     // Downgrade LAN route below MIN_VIABLE_ROUTE_PAYLOAD (4) while j0 is connecting.
     coord2
@@ -6437,17 +6890,20 @@ fn pass2_regressions_alias_reconcile_sync_queue_advance_registry_bijection_and_r
         .unwrap();
     // Fail j0's connect -> j1_doomed is rejected at dequeue (RouteUnavailable),
     // and j2_ok MUST immediately connect over BLE in the same event turn!
-    let eff = coord2.handle_event(
-        1,
-        CoordinatorEvent::ConnectFailed {
-            device_id: dev_adv,
-            route_id: lan_rid,
-            generation: g0,
-            kind: od_host::coordinator::types::ConnectFailureKind::Transport,
-            reason: "down".into(),
-        },
-        &mut auth,
-    );
+    let eff = coord2
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::ConnectFailed {
+                device_id: dev_adv,
+                route_id: lan_rid,
+                generation: g0,
+                kind: od_host::coordinator::types::ConnectFailureKind::Transport,
+                reason: "down".into(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord2.lookup_result(1, &caller, j0),
         ResultLookup::Completed(TerminalOutcome::Failed { .. })
@@ -6526,20 +6982,23 @@ fn pass2_regressions_alias_reconcile_sync_queue_advance_registry_bijection_and_r
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord2b.poll(0, &mut auth);
+    let eff = coord2b.step_turn(0, None, &mut auth).effects.into_vec();
     let (_, ga) = find_connect(&eff);
     let ha = ConnectionHandle(915);
     // Connect on LAN -> j_active pauses at AwaitNextStep.
-    coord2b.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev_adv2,
-            route_id: lan_rid2,
-            handle: ha,
-            generation: ga,
-        },
-        &mut auth,
-    );
+    coord2b
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev_adv2,
+                route_id: lan_rid2,
+                handle: ha,
+                generation: ga,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Disconnect link while paused at AwaitNextStep? No — Disconnected fails active job.
     // Instead, resume while still Connected after downgrading LAN, wait: Connected link teardown
     // starts CleaningUp; once Disconnected arrives, ensure_eligible_connection runs on active j_active
@@ -6562,22 +7021,25 @@ fn pass2_regressions_alias_reconcile_sync_queue_advance_registry_bijection_and_r
         .resume_compound_step(2, &caller, j_active, None)
         .unwrap();
     // Poll tears down the now-non-viable LAN link (TearingDownPriorLink).
-    let eff = coord2b.poll(2, &mut auth);
+    let eff = coord2b.step_turn(2, None, &mut auth).effects.into_vec();
     assert!(eff
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Disconnect { .. })));
     // Disconnected completes cleanup and advances active j_active -> ensure_eligible_connection
     // sees Disconnected + no eligible route -> fails j_active with FailureReason::RouteUnavailable
     // (StageOutcome::JobFinished) -> MUST immediately dequeue and connect j_succ on BLE!
-    let eff = coord2b.handle_event(
-        3,
-        CoordinatorEvent::Disconnected {
-            device_id: dev_adv2,
-            handle: ha,
-            generation: ga,
-        },
-        &mut auth,
-    );
+    let eff = coord2b
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev_adv2,
+                handle: ha,
+                generation: ga,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert_eq!(
         coord2b.lookup_result(3, &caller, j_active),
         ResultLookup::Completed(TerminalOutcome::Failed {
@@ -6653,34 +7115,40 @@ fn pass2_regressions_alias_reconcile_sync_queue_advance_registry_bijection_and_r
                 },
             )
             .unwrap();
-        let eff = coord3.poll(0, &mut auth);
+        let eff = coord3.step_turn(0, None, &mut auth).effects.into_vec();
         let (r_rc, g_rc) = find_connect(&eff);
         let h_rc = ConnectionHandle(920 + idx as u64);
-        let eff = coord3.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev_rc,
-                route_id: r_rc,
-                handle: h_rc,
-                generation: g_rc,
-            },
-            &mut auth,
-        );
+        let eff = coord3
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev_rc,
+                    route_id: r_rc,
+                    handle: h_rc,
+                    generation: g_rc,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             eff.iter().any(
                 |e| matches!(e, CoordinatorEffect::Disconnect { handle, .. } if *handle == h_rc)
             ),
             "failing PlannedReconnect on live link must initiate teardown, got {eff:?}"
         );
-        let eff = coord3.handle_event(
-            2,
-            CoordinatorEvent::Disconnected {
-                device_id: dev_rc,
-                handle: h_rc,
-                generation: g_rc,
-            },
-            &mut auth,
-        );
+        let eff = coord3
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev_rc,
+                    handle: h_rc,
+                    generation: g_rc,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             eff.iter().any(|e| matches!(
                     e,
@@ -6740,19 +7208,22 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 JobSpec::UploadImage(upload_spec(vec![0xAB; 64], false)),
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, gen) = find_connect(&eff);
         let ch = ConnectionHandle(1001);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: ch,
-                generation: gen,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: ch,
+                    generation: gen,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let start_frame = eff
             .iter()
             .find_map(|e| match e {
@@ -6797,19 +7268,22 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 JobSpec::UploadImage(upload_spec(vec![0xAB; 64], false)),
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, gen) = find_connect(&eff);
         let ch = ConnectionHandle(1002);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: ch,
-                generation: gen,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: ch,
+                    generation: gen,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let has_direct_start = eff.iter().any(|e| {
             matches!(
                 e,
@@ -6958,19 +7432,22 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 },
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth_def);
+        let eff = coord.step_turn(0, None, &mut auth_def).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(1030);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth_def,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth_def,
+            )
+            .effects
+            .into_vec();
         let req_id = eff
             .iter()
             .find_map(|e| match *e {
@@ -6978,43 +7455,52 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 _ => None,
             })
             .expect("initial step requires auth");
-        let eff = coord.handle_event(
-            2,
-            CoordinatorEvent::AuthCompleted {
-                device_id: dev,
-                generation: g1,
-                request_id: req_id,
-                outcome: od_host::coordinator::ports::AuthOutcome::Authenticated {
-                    expires_at: None,
-                    session_tag: 1,
-                },
-            },
-            &mut auth_def,
-        );
+        let eff = coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::AuthCompleted {
+                    device_id: dev,
+                    generation: g1,
+                    request_id: req_id,
+                    outcome: od_host::coordinator::ports::AuthOutcome::Authenticated {
+                        expires_at: None,
+                        session_tag: 1,
+                    },
+                }),
+                &mut auth_def,
+            )
+            .effects
+            .into_vec();
         assert!(eff
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::Disconnect { handle, .. } if *handle == h1)));
-        let eff = coord.handle_event(
-            3,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth_def,
-        );
+        let eff = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth_def,
+            )
+            .effects
+            .into_vec();
         let (_, g2) = find_connect(&eff);
         let h2 = ConnectionHandle(1031);
-        let eff = coord.handle_event(
-            4,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h2,
-                generation: g2,
-            },
-            &mut auth_def,
-        );
+        let eff = coord
+            .step_turn(
+                4,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut auth_def,
+            )
+            .effects
+            .into_vec();
         assert!(
             !eff.iter()
                 .any(|e| matches!(e, CoordinatorEffect::StartAuth { .. })),
@@ -7093,19 +7579,22 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 JobSpec::UploadImage(upload_spec(vec![0x5A; 64], false)),
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, gen) = find_connect(&eff);
         let ch = ConnectionHandle(1050);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: ch,
-                generation: gen,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: ch,
+                    generation: gen,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_start = eff
             .iter()
             .find_map(|e| match *e {
@@ -7113,38 +7602,47 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
                 _ => None,
             })
             .unwrap();
-        coord.handle_event(
-            2,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: ch,
-                generation: gen,
-                write_id: w_start,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            3,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: ch,
-                generation: gen,
-                frame: pipe_start_ack_le(32),
-            },
-            &mut auth,
-        );
+        coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: ch,
+                    generation: gen,
+                    write_id: w_start,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: ch,
+                    generation: gen,
+                    frame: pipe_start_ack_le(32),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         for e in eff {
             if let CoordinatorEffect::Transmit { write_id, .. } = e {
-                coord.handle_event(
-                    4,
-                    CoordinatorEvent::WriteCompleted {
-                        device_id: dev,
-                        handle: ch,
-                        generation: gen,
-                        write_id,
-                    },
-                    &mut auth,
-                );
+                coord
+                    .step_turn(
+                        4,
+                        Some(CoordinatorEvent::WriteCompleted {
+                            device_id: dev,
+                            handle: ch,
+                            generation: gen,
+                            write_id,
+                        }),
+                        &mut auth,
+                    )
+                    .effects
+                    .into_vec();
             }
         }
         // Next deadline is PipeAckRetry at 504; inactivity deadline is 2003.
@@ -7153,15 +7651,18 @@ fn round2_audit_regressions_pipe_mtu_clamp_hw_reassignment_trailing_reconnect_au
         assert!(exp
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::Disconnect { .. })));
-        coord.handle_event(
-            5_001,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: ch,
-                generation: gen,
-            },
-            &mut auth,
-        );
+        coord
+            .step_turn(
+                5_001,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: ch,
+                    generation: gen,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert_eq!(
             coord.lookup_result(5_001, &caller, job),
             ResultLookup::Completed(TerminalOutcome::TimedOut {
@@ -7245,40 +7746,49 @@ fn a1_endpoint_verification_and_planned_reconnect_hardening() {
         )
         .unwrap();
 
-    let eff = coord.poll(2, &mut auth);
+    let eff = coord.step_turn(2, None, &mut auth).effects.into_vec();
     let (ble_rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(101);
-    let _ = coord.handle_event(
-        3,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: ble_rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        4,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: ble_rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (lan_rid, g2) = find_connect(&eff);
     let h2 = ConnectionHandle(102);
-    let eff = coord.handle_event(
-        5,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: lan_rid,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: lan_rid,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_ident = eff
         .iter()
         .find_map(|e| match e {
@@ -7286,37 +7796,46 @@ fn a1_endpoint_verification_and_planned_reconnect_hardening() {
             _ => None,
         })
         .expect("READ_IDENT transmit");
-    let _ = coord.handle_event(
-        6,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            write_id: w_ident,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                write_id: w_ident,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Compatible READ_IDENT (Esp32 = 0x01, 296x128) without HardwareKey on lan_rid -> fails mutating tail!
     let ident_frame = b"\x00\x46\x09\x01\x01\x34\x12\x28\x01\x80\x00\x02".to_vec();
-    let _ = coord.handle_event(
-        7,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            frame: ident_frame,
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        8,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                frame: ident_frame,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(8, &caller, j_mut),
         ResultLookup::Completed(TerminalOutcome::Failed {
@@ -7426,19 +7945,22 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             }),
         )
         .unwrap();
-    let eff = coord.poll(1, &mut auth);
+    let eff = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(201);
-    let eff = coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -7446,26 +7968,32 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        3,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        4,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_data = eff
         .iter()
         .find_map(|e| match e {
@@ -7473,26 +8001,32 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        5,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_data,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        6,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_data,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_end = eff
         .iter()
         .find_map(|e| match e {
@@ -7500,26 +8034,32 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        7,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_end,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_end,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Disconnect after END -> UnknownDeviceOutcome -> BOTH ValidateConfiguration and ConfirmDisplayBaseline!
-    let _ = coord.handle_event(
-        8,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(8, &caller, j1),
         ResultLookup::Completed(TerminalOutcome::UnknownDeviceOutcome { .. })
@@ -7539,19 +8079,22 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             JobSpec::ReconcileState,
         )
         .unwrap();
-    let eff = coord.poll(9, &mut auth);
+    let eff = coord.step_turn(9, None, &mut auth).effects.into_vec();
     let (_, g2) = find_connect(&eff);
     let h2 = ConnectionHandle(202);
-    let eff = coord.handle_event(
-        10,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            10,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_cfg = eff
         .iter()
         .find_map(|e| match e {
@@ -7559,26 +8102,32 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        11,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            write_id: w_cfg,
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        12,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            11,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                write_id: w_cfg,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            12,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                frame: vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0],
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(12, &caller, j_noconfig),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -7604,7 +8153,7 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             JobSpec::ReconcileState,
         )
         .unwrap();
-    let eff = coord.poll(13, &mut auth);
+    let eff = coord.step_turn(13, None, &mut auth).effects.into_vec();
     let w_cfg2 = eff
         .iter()
         .find_map(|e| match e {
@@ -7612,26 +8161,32 @@ fn a2_obligation_scoped_recovery_and_noconfig_preservation() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        14,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            write_id: w_cfg2,
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        15,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-            frame: valid_flex_config_chunk(),
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            14,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                write_id: w_cfg2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            15,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+                frame: valid_flex_config_chunk(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(15, &caller, j_rec),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -7714,19 +8269,22 @@ fn a4_tokenized_ordered_drain_exclusivity_stale_token_and_timeout_teardown() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(401);
-    let _ = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Cancel active job on ordered-drain route: MUST emit ONLY BeginOrderedDrain (no Disconnect/RetireReceivePath).
     let cancel_eff = coord.cancel_job(2, &caller, j1).unwrap();
@@ -7746,30 +8304,36 @@ fn a4_tokenized_ordered_drain_exclusivity_stale_token_and_timeout_teardown() {
         .expect("must emit BeginOrderedDrain");
 
     // Stale/wrong DrainToken is ignored.
-    let stale_eff = coord.handle_event(
-        3,
-        CoordinatorEvent::OrderedDrainCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            drain_token: od_host::coordinator::types::DrainToken(token.0 + 99),
-        },
-        &mut auth,
-    );
+    let stale_eff = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::OrderedDrainCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                drain_token: od_host::coordinator::types::DrainToken(token.0 + 99),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(stale_eff.is_empty());
     assert_eq!(coord.lookup_result(3, &caller, j1), ResultLookup::Pending);
 
     // Matching DrainToken reuses Connected link with authenticated == false.
-    let ok_eff = coord.handle_event(
-        4,
-        CoordinatorEvent::OrderedDrainCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            drain_token: token,
-        },
-        &mut auth,
-    );
+    let ok_eff = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::OrderedDrainCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                drain_token: token,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(ok_eff
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::JobTerminal { job_id, .. } if *job_id == j1)));
@@ -7792,7 +8356,7 @@ fn a4_tokenized_ordered_drain_exclusivity_stale_token_and_timeout_teardown() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let _ = coord.poll(10, &mut auth);
+    let _ = coord.step_turn(10, None, &mut auth).effects.into_vec();
     let cancel2 = coord.cancel_job(11, &caller, j2).unwrap();
     assert!(cancel2
         .iter()
@@ -7844,18 +8408,21 @@ fn a5_resume_compound_step_expiry_precedence_and_unauthorized_non_extension() {
             },
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
-    let _ = coord.handle_event(
-        10,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: ConnectionHandle(501),
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            10,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: ConnectionHandle(501),
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // idle_deadline is now 10 + 100 = 110.
     // 1. Unauthorized caller cannot extend or expire the reservation.
     assert_eq!(
@@ -8082,40 +8649,49 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
         )
         .unwrap();
 
-    let eff = coord.poll(1, &mut auth);
+    let eff = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (ble_rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(1001);
-    let _ = coord.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: ble_rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        3,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: ble_rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (lan_rid, g2) = find_connect(&eff);
     let h2 = ConnectionHandle(1002);
-    let _ = coord.handle_event(
-        5,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: lan_rid,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: lan_rid,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // While READ_IDENT is pending, ingest matching HardwareKey on staged B AND call clear_provisional_conflicts.
     let dev2 = coord
@@ -8157,15 +8733,18 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
 
     // Cancel while staged -> B detached, original A intact, zero alias save for B.
     let _ = coord.cancel_job(7, &caller, job).unwrap();
-    let _ = coord.handle_event(
-        8,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h2,
-            generation: g2,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h2,
+                generation: g2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let snap = coord.snapshot();
     assert!(snap.devices[0].routes.iter().all(|r| r.route_id != lan_rid));
     assert!(snap.devices[0].routes.iter().any(|r| r.route_id == ble_rid));
@@ -8224,40 +8803,49 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
             },
         )
         .unwrap();
-    let eff = coord_mis.poll(10, &mut auth);
+    let eff = coord_mis.step_turn(10, None, &mut auth).effects.into_vec();
     let (ble_rid_mis, g3) = find_connect(&eff);
     let h3 = ConnectionHandle(1003);
-    let _ = coord_mis.handle_event(
-        11,
-        CoordinatorEvent::Connected {
-            device_id: dev_mis,
-            route_id: ble_rid_mis,
-            handle: h3,
-            generation: g3,
-        },
-        &mut auth,
-    );
-    let eff = coord_mis.handle_event(
-        12,
-        CoordinatorEvent::Disconnected {
-            device_id: dev_mis,
-            handle: h3,
-            generation: g3,
-        },
-        &mut auth,
-    );
+    let _ = coord_mis
+        .step_turn(
+            11,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev_mis,
+                route_id: ble_rid_mis,
+                handle: h3,
+                generation: g3,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord_mis
+        .step_turn(
+            12,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev_mis,
+                handle: h3,
+                generation: g3,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (lan_rid2, g4) = find_connect(&eff);
     let h4 = ConnectionHandle(1004);
-    let eff = coord_mis.handle_event(
-        13,
-        CoordinatorEvent::Connected {
-            device_id: dev_mis,
-            route_id: lan_rid2,
-            handle: h4,
-            generation: g4,
-        },
-        &mut auth,
-    );
+    let eff = coord_mis
+        .step_turn(
+            13,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev_mis,
+                route_id: lan_rid2,
+                handle: h4,
+                generation: g4,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_ident2 = eff
         .iter()
         .find_map(|e| match e {
@@ -8279,43 +8867,52 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
     );
     coord_mis.clear_provisional_conflicts(dev_mis);
     assert_eq!(coord_mis.storage().alias_save_calls, 1);
-    let _ = coord_mis.handle_event(
-        15,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev_mis,
-            handle: h4,
-            generation: g4,
-            write_id: w_ident2,
-        },
-        &mut auth,
-    );
+    let _ = coord_mis
+        .step_turn(
+            15,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev_mis,
+                handle: h4,
+                generation: g4,
+                write_id: w_ident2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     // Mismatched panel 400x300 (0x0190, 0x012c LE) with matching target Esp32 (0x01):
     let bad_ident = b"\x00\x46\x09\x01\x01\x34\x12\x90\x01\x2c\x01\x02".to_vec();
-    let bad_eff = coord_mis.handle_event(
-        16,
-        CoordinatorEvent::Notification {
-            device_id: dev_mis,
-            handle: h4,
-            generation: g4,
-            frame: bad_ident,
-        },
-        &mut auth,
-    );
+    let bad_eff = coord_mis
+        .step_turn(
+            16,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev_mis,
+                handle: h4,
+                generation: g4,
+                frame: bad_ident,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         !bad_eff
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::Transmit { .. })),
         "zero mutation writes allowed after mismatched READ_IDENT"
     );
-    let _ = coord_mis.handle_event(
-        17,
-        CoordinatorEvent::Disconnected {
-            device_id: dev_mis,
-            handle: h4,
-            generation: g4,
-        },
-        &mut auth,
-    );
+    let _ = coord_mis
+        .step_turn(
+            17,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev_mis,
+                handle: h4,
+                generation: g4,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord_mis.lookup_result(17, &caller, job_mismatch),
         ResultLookup::Completed(TerminalOutcome::Failed {
@@ -8387,40 +8984,49 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
             },
         )
         .unwrap();
-    let eff = coord_ok.poll(1, &mut auth);
+    let eff = coord_ok.step_turn(1, None, &mut auth).effects.into_vec();
     let (ble_ok, g_ok1) = find_connect(&eff);
     let h_ok1 = ConnectionHandle(1091);
-    let _ = coord_ok.handle_event(
-        2,
-        CoordinatorEvent::Connected {
-            device_id: dev_ok,
-            route_id: ble_ok,
-            handle: h_ok1,
-            generation: g_ok1,
-        },
-        &mut auth,
-    );
-    let eff = coord_ok.handle_event(
-        3,
-        CoordinatorEvent::Disconnected {
-            device_id: dev_ok,
-            handle: h_ok1,
-            generation: g_ok1,
-        },
-        &mut auth,
-    );
+    let _ = coord_ok
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev_ok,
+                route_id: ble_ok,
+                handle: h_ok1,
+                generation: g_ok1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord_ok
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev_ok,
+                handle: h_ok1,
+                generation: g_ok1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (lan_rid3, g_ok2) = find_connect(&eff);
     let h_ok2 = ConnectionHandle(1092);
-    let eff = coord_ok.handle_event(
-        4,
-        CoordinatorEvent::Connected {
-            device_id: dev_ok,
-            route_id: lan_rid3,
-            handle: h_ok2,
-            generation: g_ok2,
-        },
-        &mut auth,
-    );
+    let eff = coord_ok
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev_ok,
+                route_id: lan_rid3,
+                handle: h_ok2,
+                generation: g_ok2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_ident3 = eff
         .iter()
         .find_map(|e| match e {
@@ -8446,27 +9052,33 @@ fn r1_staged_route_not_promoted_by_discovery_or_conflict_clear_before_ident() {
         1,
         "discovery while staged must record hw_confirmed_routes without saving alias early"
     );
-    let _ = coord_ok.handle_event(
-        6,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev_ok,
-            handle: h_ok2,
-            generation: g_ok2,
-            write_id: w_ident3,
-        },
-        &mut auth,
-    );
+    let _ = coord_ok
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev_ok,
+                handle: h_ok2,
+                generation: g_ok2,
+                write_id: w_ident3,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let ok_ident = b"\x00\x46\x09\x01\x01\x34\x12\x28\x01\x80\x00\x02".to_vec();
-    let ok_eff = coord_ok.handle_event(
-        7,
-        CoordinatorEvent::Notification {
-            device_id: dev_ok,
-            handle: h_ok2,
-            generation: g_ok2,
-            frame: ok_ident,
-        },
-        &mut auth,
-    );
+    let ok_eff = coord_ok
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev_ok,
+                handle: h_ok2,
+                generation: g_ok2,
+                frame: ok_ident,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert_eq!(
         coord_ok.storage().alias_save_calls,
         2,
@@ -8539,19 +9151,22 @@ fn r2_pipe_retry_waits_for_local_write_completion_and_handles_out_of_order_write
             JobSpec::UploadImage(upload_spec(vec![0x33; 40], false)),
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(2001);
-    let eff = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -8559,26 +9174,32 @@ fn r2_pipe_retry_waits_for_local_write_completion_and_handles_out_of_order_write
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        2,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
-    let eff = coord.handle_event(
-        3,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_start_ack_le(64),
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let eff = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_start_ack_le(64),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_data = eff
         .iter()
         .find_map(|e| match e {
@@ -8600,16 +9221,19 @@ fn r2_pipe_retry_waits_for_local_write_completion_and_handles_out_of_order_write
     );
 
     // Complete local write at t=2000 -> retry becomes eligible at 2000 + 1500 = 3500.
-    let _ = coord.handle_event(
-        2_000,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_data,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            2_000,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_data,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(
         coord.poll_timers(3_499).is_empty(),
         "must NOT retransmit at 3499ms before 3500ms retry deadline"
@@ -8669,19 +9293,22 @@ fn r2_pipe_retry_waits_for_local_write_completion_and_handles_out_of_order_write
                 JobSpec::UploadImage(upload_spec(vec![0x44; 60], false)),
             )
             .unwrap();
-        let eff = c2.poll(0, &mut a2);
+        let eff = c2.step_turn(0, None, &mut a2).effects.into_vec();
         let (rid2, g2) = find_connect(&eff);
         let h2 = ConnectionHandle(2002);
-        let eff = c2.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: d2,
-                route_id: rid2,
-                handle: h2,
-                generation: g2,
-            },
-            &mut a2,
-        );
+        let eff = c2
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d2,
+                    route_id: rid2,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut a2,
+            )
+            .effects
+            .into_vec();
         let ws = eff
             .iter()
             .find_map(|e| match e {
@@ -8689,30 +9316,36 @@ fn r2_pipe_retry_waits_for_local_write_completion_and_handles_out_of_order_write
                 _ => None,
             })
             .unwrap();
-        let _ = c2.handle_event(
-            2,
-            CoordinatorEvent::WriteCompleted {
-                device_id: d2,
-                handle: h2,
-                generation: g2,
-                write_id: ws,
-            },
-            &mut a2,
-        );
+        let _ = c2
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: d2,
+                    handle: h2,
+                    generation: g2,
+                    write_id: ws,
+                }),
+                &mut a2,
+            )
+            .effects
+            .into_vec();
         // Negotiate payload_cap = 10 with selective repeat -> 40 bytes queues 4 frames (seq 0..=3) at t=10.
-        let eff = c2.handle_event(
-            10,
-            CoordinatorEvent::Notification {
-                device_id: d2,
-                handle: h2,
-                generation: g2,
-                frame: pipe_start_ack_le_flags(
-                    10 + wire::PIPE_FRAME_OVERHEAD as u16,
-                    wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
-                ),
-            },
-            &mut a2,
-        );
+        let eff = c2
+            .step_turn(
+                10,
+                Some(CoordinatorEvent::Notification {
+                    device_id: d2,
+                    handle: h2,
+                    generation: g2,
+                    frame: pipe_start_ack_le_flags(
+                        10 + wire::PIPE_FRAME_OVERHEAD as u16,
+                        wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
+                    ),
+                }),
+                &mut a2,
+            )
+            .effects
+            .into_vec();
         let data_wids: Vec<_> = eff
             .iter()
             .filter_map(|e| match e {
@@ -8725,39 +9358,48 @@ fn r2_pipe_retry_waits_for_local_write_completion_and_handles_out_of_order_write
         assert_eq!(data_wids.len(), 4, "must emit 4 pipelined DATA frames");
 
         // Out-of-order completion: seq 2 completes first at t=300 (eligible at 1800).
-        let _ = c2.handle_event(
-            300,
-            CoordinatorEvent::WriteCompleted {
-                device_id: d2,
-                handle: h2,
-                generation: g2,
-                write_id: data_wids[2],
-            },
-            &mut a2,
-        );
-        // Early SACK for seq 0 arrives at t=500 BEFORE WriteCompleted(seq 0) -> refreshes seq 2 eligibility to 2000.
-        let _ = c2.handle_event(
-            500,
-            CoordinatorEvent::Notification {
-                device_id: d2,
-                handle: h2,
-                generation: g2,
-                frame: pipe_sack_le(0, 0),
-            },
-            &mut a2,
-        );
-        // Out-of-order completions for seq 0 and seq 1 at t=600 (seq 1 eligible at 2100); seq 3 remains STALLED!
-        for &wid in &[data_wids[0], data_wids[1]] {
-            let _ = c2.handle_event(
-                600,
-                CoordinatorEvent::WriteCompleted {
+        let _ = c2
+            .step_turn(
+                300,
+                Some(CoordinatorEvent::WriteCompleted {
                     device_id: d2,
                     handle: h2,
                     generation: g2,
-                    write_id: wid,
-                },
+                    write_id: data_wids[2],
+                }),
                 &mut a2,
-            );
+            )
+            .effects
+            .into_vec();
+        // Early SACK for seq 0 arrives at t=500 BEFORE WriteCompleted(seq 0) -> refreshes seq 2 eligibility to 2000.
+        let _ = c2
+            .step_turn(
+                500,
+                Some(CoordinatorEvent::Notification {
+                    device_id: d2,
+                    handle: h2,
+                    generation: g2,
+                    frame: pipe_sack_le(0, 0),
+                }),
+                &mut a2,
+            )
+            .effects
+            .into_vec();
+        // Out-of-order completions for seq 0 and seq 1 at t=600 (seq 1 eligible at 2100); seq 3 remains STALLED!
+        for &wid in &[data_wids[0], data_wids[1]] {
+            let _ = c2
+                .step_turn(
+                    600,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: d2,
+                        handle: h2,
+                        generation: g2,
+                        write_id: wid,
+                    }),
+                    &mut a2,
+                )
+                .effects
+                .into_vec();
         }
         // Seq 2 is eligible at 2000, but timeout_retransmit probes the window
         // base (seq 1), whose local write completed at 600.
@@ -8785,15 +9427,18 @@ fn r2_pipe_retry_waits_for_local_write_completion_and_handles_out_of_order_write
         assert!(wt_eff
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::Disconnect { .. })));
-        let _ = c2.handle_event(
-            5_011,
-            CoordinatorEvent::Disconnected {
-                device_id: d2,
-                handle: h2,
-                generation: g2,
-            },
-            &mut a2,
-        );
+        let _ = c2
+            .step_turn(
+                5_011,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: d2,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut a2,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             c2.lookup_result(5_011, &CallerId::new("r2-caller"), j2),
             ResultLookup::Completed(TerminalOutcome::TimedOut {
@@ -9057,19 +9702,22 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(5001);
-    let _ = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let c1 = coord.cancel_job(2, &caller, j1).unwrap();
     let tok = c1
         .iter()
@@ -9078,16 +9726,19 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
             _ => None,
         })
         .expect("u64::MAX drain token used once");
-    let _ = coord.handle_event(
-        3,
-        CoordinatorEvent::OrderedDrainCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            drain_token: tok,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::OrderedDrainCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                drain_token: tok,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Second job: drain_token exhausted -> must force full Disconnect (no token reuse!).
     let j2 = coord
@@ -9100,7 +9751,7 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let _ = coord.poll(4, &mut auth);
+    let _ = coord.step_turn(4, None, &mut auth).effects.into_vec();
     let c2 = coord.cancel_job(5, &caller, j2).unwrap();
     assert!(
         c2.iter()
@@ -9125,26 +9776,31 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
         )
         .unwrap();
     assert!(coord
-        .handle_event(
+        .step_turn(
             6,
-            CoordinatorEvent::OrderedDrainCompleted {
+            Some(CoordinatorEvent::OrderedDrainCompleted {
                 device_id: dev,
                 handle: h1,
                 generation: g1,
                 drain_token: tok,
-            },
+            }),
+            &mut auth
+        )
+        .effects
+        .into_vec()
+        .is_empty());
+    let eff = coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
             &mut auth,
         )
-        .is_empty());
-    let eff = coord.handle_event(
-        7,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+        .effects
+        .into_vec();
     assert!(
         eff.iter()
             .any(|e| matches!(e, CoordinatorEffect::Connect { .. })),
@@ -9185,19 +9841,25 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
                 JobSpec::UploadImage(upload_spec(vec![0x55; 8], true)),
             )
             .unwrap();
-        let eff = c_auth.poll(0, &mut deferred_auth);
+        let eff = c_auth
+            .step_turn(0, None, &mut deferred_auth)
+            .effects
+            .into_vec();
         let (ra, ga1) = find_connect(&eff);
         let ha1 = ConnectionHandle(5101);
-        let eff = c_auth.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: d_a,
-                route_id: ra,
-                handle: ha1,
-                generation: ga1,
-            },
-            &mut deferred_auth,
-        );
+        let eff = c_auth
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d_a,
+                    route_id: ra,
+                    handle: ha1,
+                    generation: ga1,
+                }),
+                &mut deferred_auth,
+            )
+            .effects
+            .into_vec();
         let last_req = eff
             .iter()
             .find_map(|e| match e {
@@ -9207,15 +9869,18 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
             .expect("AuthRequestId(u64::MAX - 1) must be allocated");
         assert_eq!(last_req.0, u64::MAX - 1);
         let _ = c_auth.cancel_job(2, &caller, ja1).unwrap();
-        let _ = c_auth.handle_event(
-            3,
-            CoordinatorEvent::Disconnected {
-                device_id: d_a,
-                handle: ha1,
-                generation: ga1,
-            },
-            &mut deferred_auth,
-        );
+        let _ = c_auth
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: d_a,
+                    handle: ha1,
+                    generation: ga1,
+                }),
+                &mut deferred_auth,
+            )
+            .effects
+            .into_vec();
         // Repeated authenticated jobs after exhaustion fail closed cleanly without panic, reuse, or stranding.
         for (idx, t_base) in [(0u64, 10u64), (1u64, 20u64)] {
             let ja_fail = c_auth
@@ -9228,19 +9893,25 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
                     JobSpec::UploadImage(upload_spec(vec![0x55; 8], true)),
                 )
                 .unwrap();
-            let eff = c_auth.poll(t_base, &mut deferred_auth);
+            let eff = c_auth
+                .step_turn(t_base, None, &mut deferred_auth)
+                .effects
+                .into_vec();
             let (_, ga) = find_connect(&eff);
             let ha = ConnectionHandle(5110 + idx);
-            let conn_eff = c_auth.handle_event(
-                t_base + 1,
-                CoordinatorEvent::Connected {
-                    device_id: d_a,
-                    route_id: ra,
-                    handle: ha,
-                    generation: ga,
-                },
-                &mut deferred_auth,
-            );
+            let conn_eff = c_auth
+                .step_turn(
+                    t_base + 1,
+                    Some(CoordinatorEvent::Connected {
+                        device_id: d_a,
+                        route_id: ra,
+                        handle: ha,
+                        generation: ga,
+                    }),
+                    &mut deferred_auth,
+                )
+                .effects
+                .into_vec();
             assert!(
                 !conn_eff
                     .iter()
@@ -9249,9 +9920,9 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
             );
             // Delayed old AuthCompleted callback for u64::MAX is ignored.
             assert!(c_auth
-                .handle_event(
+                .step_turn(
                     t_base + 2,
-                    CoordinatorEvent::AuthCompleted {
+                    Some(CoordinatorEvent::AuthCompleted {
                         device_id: d_a,
                         generation: ga,
                         request_id: last_req,
@@ -9259,19 +9930,24 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
                             expires_at: None,
                             session_tag: 1,
                         },
-                    },
+                    }),
+                    &mut deferred_auth
+                )
+                .effects
+                .into_vec()
+                .is_empty());
+            let _ = c_auth
+                .step_turn(
+                    t_base + 3,
+                    Some(CoordinatorEvent::Disconnected {
+                        device_id: d_a,
+                        handle: ha,
+                        generation: ga,
+                    }),
                     &mut deferred_auth,
                 )
-                .is_empty());
-            let _ = c_auth.handle_event(
-                t_base + 3,
-                CoordinatorEvent::Disconnected {
-                    device_id: d_a,
-                    handle: ha,
-                    generation: ga,
-                },
-                &mut deferred_auth,
-            );
+                .effects
+                .into_vec();
             assert!(matches!(
                 c_auth.lookup_result(t_base + 3, &caller, ja_fail),
                 ResultLookup::Completed(TerminalOutcome::Failed {
@@ -9345,19 +10021,22 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
                 },
             )
             .unwrap();
-        let eff = c_w.poll(0, &mut auth);
+        let eff = c_w.step_turn(0, None, &mut auth).effects.into_vec();
         let (rw, gw1) = find_connect(&eff);
         let hw1 = ConnectionHandle(5201);
-        let eff = c_w.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: d_w,
-                route_id: rw,
-                handle: hw1,
-                generation: gw1,
-            },
-            &mut auth,
-        );
+        let eff = c_w
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d_w,
+                    route_id: rw,
+                    handle: hw1,
+                    generation: gw1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_max = eff
             .iter()
             .find_map(|e| match e {
@@ -9366,27 +10045,33 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
             })
             .expect("WriteId(u64::MAX - 1) must be allocated on step 0");
         assert_eq!(w_max.0, u64::MAX - 1);
-        let _ = c_w.handle_event(
-            2,
-            CoordinatorEvent::WriteCompleted {
-                device_id: d_w,
-                handle: hw1,
-                generation: gw1,
-                write_id: w_max,
-            },
-            &mut auth,
-        );
+        let _ = c_w
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: d_w,
+                    handle: hw1,
+                    generation: gw1,
+                    write_id: w_max,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Completing step 0 advances to step 1, which hits write_id exhaustion and begins teardown.
-        let step1_eff = c_w.handle_event(
-            3,
-            CoordinatorEvent::Notification {
-                device_id: d_w,
-                handle: hw1,
-                generation: gw1,
-                frame: valid_flex_config_chunk(),
-            },
-            &mut auth,
-        );
+        let step1_eff = c_w
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Notification {
+                    device_id: d_w,
+                    handle: hw1,
+                    generation: gw1,
+                    frame: valid_flex_config_chunk(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             !step1_eff
                 .iter()
@@ -9395,26 +10080,31 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
         );
         // Delayed replay of WriteCompleted(u64::MAX) is ignored.
         assert!(c_w
-            .handle_event(
+            .step_turn(
                 4,
-                CoordinatorEvent::WriteCompleted {
+                Some(CoordinatorEvent::WriteCompleted {
                     device_id: d_w,
                     handle: hw1,
                     generation: gw1,
                     write_id: w_max,
-                },
+                }),
+                &mut auth
+            )
+            .effects
+            .into_vec()
+            .is_empty());
+        let _ = c_w
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: d_w,
+                    handle: hw1,
+                    generation: gw1,
+                }),
                 &mut auth,
             )
-            .is_empty());
-        let _ = c_w.handle_event(
-            5,
-            CoordinatorEvent::Disconnected {
-                device_id: d_w,
-                handle: hw1,
-                generation: gw1,
-            },
-            &mut auth,
-        );
+            .effects
+            .into_vec();
         assert!(matches!(
             c_w.lookup_result(5, &caller, jw),
             ResultLookup::Completed(TerminalOutcome::Failed {
@@ -9433,28 +10123,34 @@ fn r5_counter_exhaustion_fails_closed_without_panic_or_reuse() {
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let eff = c_w.poll(6, &mut auth);
+        let eff = c_w.step_turn(6, None, &mut auth).effects.into_vec();
         let (_, gw2) = find_connect(&eff);
         let hw2 = ConnectionHandle(5202);
-        let _ = c_w.handle_event(
-            7,
-            CoordinatorEvent::Connected {
-                device_id: d_w,
-                route_id: rw,
-                handle: hw2,
-                generation: gw2,
-            },
-            &mut auth,
-        );
-        let _ = c_w.handle_event(
-            8,
-            CoordinatorEvent::Disconnected {
-                device_id: d_w,
-                handle: hw2,
-                generation: gw2,
-            },
-            &mut auth,
-        );
+        let _ = c_w
+            .step_turn(
+                7,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d_w,
+                    route_id: rw,
+                    handle: hw2,
+                    generation: gw2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = c_w
+            .step_turn(
+                8,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: d_w,
+                    handle: hw2,
+                    generation: gw2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             c_w.lookup_result(8, &caller, jw2),
             ResultLookup::Completed(TerminalOutcome::Failed {
@@ -9564,19 +10260,22 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
             },
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(8001);
-    let eff = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_cfg = eff
         .iter()
         .find_map(|e| match e {
@@ -9584,26 +10283,32 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        2,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_cfg,
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        3,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: valid_flex_config_chunk(),
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_cfg,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: valid_flex_config_chunk(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert_eq!(
         coord.active_step_results(&intruder, job),
         Err(od_host::coordinator::types::AccessError::Unauthorized)
@@ -9627,7 +10332,7 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
     coord
         .resume_compound_step(4, &owner, job, Some(CompoundStep::ReadConfig))
         .unwrap();
-    let eff = coord.poll(4, &mut auth);
+    let eff = coord.step_turn(4, None, &mut auth).effects.into_vec();
     let w_cfg2 = eff
         .iter()
         .find_map(|e| match e {
@@ -9635,26 +10340,32 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        5,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_cfg2,
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        6,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: chunk_empty,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_cfg2,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            6,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: chunk_empty,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let snap = coord.snapshot();
     assert!(
         snap.devices[0].drive_capabilities.is_none(),
@@ -9692,22 +10403,25 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
             }),
         )
         .unwrap();
-    let stale_eff = coord.poll(7, &mut auth);
+    let stale_eff = coord.step_turn(7, None, &mut auth).effects.into_vec();
     assert!(
         !stale_eff
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::Transmit { .. })),
         "stale capabilities must not authorize any partial upload transmit: {stale_eff:?}"
     );
-    let _ = coord.handle_event(
-        8,
-        CoordinatorEvent::Disconnected {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Disconnected {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(8, &owner, j_stale_partial),
         ResultLookup::Completed(TerminalOutcome::Failed {
@@ -9757,27 +10471,33 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                     _ => None,
                 })
                 .unwrap();
-            let _ = c.handle_event(
-                t,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: d,
-                    handle: h,
-                    generation: g,
-                    write_id: w_start,
-                },
-                a,
-            );
+            let _ = c
+                .step_turn(
+                    t,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: d,
+                        handle: h,
+                        generation: g,
+                        write_id: w_start,
+                    }),
+                    a,
+                )
+                .effects
+                .into_vec();
             t += 1;
-            eff = c.handle_event(
-                t,
-                CoordinatorEvent::Notification {
-                    device_id: d,
-                    handle: h,
-                    generation: g,
-                    frame: vec![wire::RESP_ACK as u8, start_cmd],
-                },
-                a,
-            );
+            eff = c
+                .step_turn(
+                    t,
+                    Some(CoordinatorEvent::Notification {
+                        device_id: d,
+                        handle: h,
+                        generation: g,
+                        frame: vec![wire::RESP_ACK as u8, start_cmd],
+                    }),
+                    a,
+                )
+                .effects
+                .into_vec();
             let w_data = eff
                 .iter()
                 .find_map(|e| match e {
@@ -9786,27 +10506,33 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 })
                 .unwrap();
             t += 1;
-            let _ = c.handle_event(
-                t,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: d,
-                    handle: h,
-                    generation: g,
-                    write_id: w_data,
-                },
-                a,
-            );
+            let _ = c
+                .step_turn(
+                    t,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: d,
+                        handle: h,
+                        generation: g,
+                        write_id: w_data,
+                    }),
+                    a,
+                )
+                .effects
+                .into_vec();
             t += 1;
-            eff = c.handle_event(
-                t,
-                CoordinatorEvent::Notification {
-                    device_id: d,
-                    handle: h,
-                    generation: g,
-                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
-                },
-                a,
-            );
+            eff = c
+                .step_turn(
+                    t,
+                    Some(CoordinatorEvent::Notification {
+                        device_id: d,
+                        handle: h,
+                        generation: g,
+                        frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
+                    }),
+                    a,
+                )
+                .effects
+                .into_vec();
             let w_end = eff
                 .iter()
                 .find_map(|e| match e {
@@ -9815,52 +10541,64 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 })
                 .unwrap();
             t += 1;
-            let _ = c.handle_event(
-                t,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: d,
-                    handle: h,
-                    generation: g,
-                    write_id: w_end,
-                },
-                a,
-            );
+            let _ = c
+                .step_turn(
+                    t,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: d,
+                        handle: h,
+                        generation: g,
+                        write_id: w_end,
+                    }),
+                    a,
+                )
+                .effects
+                .into_vec();
             t += 1;
             if drop_after_end {
-                let _ = c.handle_event(
-                    t,
-                    CoordinatorEvent::Disconnected {
-                        device_id: d,
-                        handle: h,
-                        generation: g,
-                    },
-                    a,
-                );
+                let _ = c
+                    .step_turn(
+                        t,
+                        Some(CoordinatorEvent::Disconnected {
+                            device_id: d,
+                            handle: h,
+                            generation: g,
+                        }),
+                        a,
+                    )
+                    .effects
+                    .into_vec();
             } else {
-                let _ = c.handle_event(
-                    t,
-                    CoordinatorEvent::Notification {
-                        device_id: d,
-                        handle: h,
-                        generation: g,
-                        frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
-                    },
-                    a,
-                );
+                let _ = c
+                    .step_turn(
+                        t,
+                        Some(CoordinatorEvent::Notification {
+                            device_id: d,
+                            handle: h,
+                            generation: g,
+                            frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
+                        }),
+                        a,
+                    )
+                    .effects
+                    .into_vec();
                 t += 1;
-                let _ = c.handle_event(
-                    t,
-                    CoordinatorEvent::Notification {
-                        device_id: d,
-                        handle: h,
-                        generation: g,
-                        frame: vec![
-                            wire::RESP_ACK as u8,
-                            wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-                        ],
-                    },
-                    a,
-                );
+                let _ = c
+                    .step_turn(
+                        t,
+                        Some(CoordinatorEvent::Notification {
+                            device_id: d,
+                            handle: h,
+                            generation: g,
+                            frame: vec![
+                                wire::RESP_ACK as u8,
+                                wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                            ],
+                        }),
+                        a,
+                    )
+                    .effects
+                    .into_vec();
             }
             t
         };
@@ -9888,19 +10626,22 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 }),
             )
             .unwrap();
-        let eff = c1.poll(1, &mut auth1);
+        let eff = c1.step_turn(1, None, &mut auth1).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(8601);
-        let eff = c1.handle_event(
-            2,
-            CoordinatorEvent::Connected {
-                device_id: d1,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth1,
-        );
+        let eff = c1
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d1,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth1,
+            )
+            .effects
+            .into_vec();
         let t = drive_direct(
             &mut c1,
             &mut auth1,
@@ -9930,19 +10671,22 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 JobSpec::ReconcileState,
             )
             .unwrap();
-        let eff = c1.poll(t + 1, &mut auth1);
+        let eff = c1.step_turn(t + 1, None, &mut auth1).effects.into_vec();
         let (rid_r, g_r) = find_connect(&eff);
         let h_r = ConnectionHandle(8600);
-        let eff = c1.handle_event(
-            t + 2,
-            CoordinatorEvent::Connected {
-                device_id: d1,
-                route_id: rid_r,
-                handle: h_r,
-                generation: g_r,
-            },
-            &mut auth1,
-        );
+        let eff = c1
+            .step_turn(
+                t + 2,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d1,
+                    route_id: rid_r,
+                    handle: h_r,
+                    generation: g_r,
+                }),
+                &mut auth1,
+            )
+            .effects
+            .into_vec();
         let w_rec = eff
             .iter()
             .find_map(|e| match e {
@@ -9950,26 +10694,32 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 _ => None,
             })
             .unwrap();
-        let _ = c1.handle_event(
-            t + 3,
-            CoordinatorEvent::WriteCompleted {
-                device_id: d1,
-                handle: h_r,
-                generation: g_r,
-                write_id: w_rec,
-            },
-            &mut auth1,
-        );
-        let _ = c1.handle_event(
-            t + 4,
-            CoordinatorEvent::Notification {
-                device_id: d1,
-                handle: h_r,
-                generation: g_r,
-                frame: valid_flex_config_chunk(),
-            },
-            &mut auth1,
-        );
+        let _ = c1
+            .step_turn(
+                t + 3,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: d1,
+                    handle: h_r,
+                    generation: g_r,
+                    write_id: w_rec,
+                }),
+                &mut auth1,
+            )
+            .effects
+            .into_vec();
+        let _ = c1
+            .step_turn(
+                t + 4,
+                Some(CoordinatorEvent::Notification {
+                    device_id: d1,
+                    handle: h_r,
+                    generation: g_r,
+                    frame: valid_flex_config_chunk(),
+                }),
+                &mut auth1,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             c1.lookup_result(t + 4, &caller, j_rec),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -10002,7 +10752,7 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 }),
             )
             .unwrap();
-        let eff = c1.poll(t + 1, &mut auth1);
+        let eff = c1.step_turn(t + 1, None, &mut auth1).effects.into_vec();
         let t2 = drive_direct(
             &mut c1,
             &mut auth1,
@@ -10054,19 +10804,22 @@ fn r6_r7_r8_r9_combined_coverage_and_edge_cases() {
                 }),
             )
             .unwrap();
-        let eff = c2.poll(1, &mut auth2);
+        let eff = c2.step_turn(1, None, &mut auth2).effects.into_vec();
         let (rid3, g3) = find_connect(&eff);
         let h3 = ConnectionHandle(8603);
-        let eff = c2.handle_event(
-            2,
-            CoordinatorEvent::Connected {
-                device_id: d2,
-                route_id: rid3,
-                handle: h3,
-                generation: g3,
-            },
-            &mut auth2,
-        );
+        let eff = c2
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d2,
+                    route_id: rid3,
+                    handle: h3,
+                    generation: g3,
+                }),
+                &mut auth2,
+            )
+            .effects
+            .into_vec();
         let t3 = drive_direct(
             &mut c2,
             &mut auth2,
@@ -10138,19 +10891,22 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 }),
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(7301);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_comp = eff
             .iter()
             .find_map(|e| match e {
@@ -10158,26 +10914,32 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            2,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_comp,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            3,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![0xFF, 0xFF],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_comp,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![0xFF, 0xFF],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_bare = eff
             .iter()
             .find_map(|e| match e {
@@ -10188,27 +10950,33 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
             })
             .unwrap();
         // Inject genuine fresh bare-START ACK *before* WriteCompleted(w_bare).
-        let pre_eff = coord.handle_event(
-            4,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-            },
-            &mut auth,
-        );
+        let pre_eff = coord
+            .step_turn(
+                4,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(pre_eff.is_empty());
-        let done_eff = coord.handle_event(
-            5,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_bare,
-            },
-            &mut auth,
-        );
+        let done_eff = coord
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_bare,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let data_tx_count = done_eff
             .iter()
             .filter(|e| {
@@ -10259,19 +11027,22 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(7401);
-        let _ = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let ca = coord.cancel_job(2, &caller, ja).unwrap();
         let t1 = ca
             .iter()
@@ -10300,16 +11071,19 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let _ = coord.handle_event(
-            3,
-            CoordinatorEvent::OrderedDrainCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                drain_token: t1,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::OrderedDrainCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    drain_token: t1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let cb = coord.cancel_job(4, &caller, jb).unwrap();
         let t2 = cb
             .iter()
@@ -10320,29 +11094,35 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
             .unwrap();
         assert_ne!(t1, t2);
         // Replay T1 while B drains -> ignored, C stays queued (no Transmit).
-        let replay = coord.handle_event(
-            5,
-            CoordinatorEvent::OrderedDrainCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                drain_token: t1,
-            },
-            &mut auth,
-        );
+        let replay = coord
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::OrderedDrainCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    drain_token: t1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(replay.is_empty());
         assert_eq!(coord.lookup_result(5, &caller, jc), ResultLookup::Pending);
         // Deliver T2 -> B finishes and C starts + transmits!
-        let ok = coord.handle_event(
-            6,
-            CoordinatorEvent::OrderedDrainCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                drain_token: t2,
-            },
-            &mut auth,
-        );
+        let ok = coord
+            .step_turn(
+                6,
+                Some(CoordinatorEvent::OrderedDrainCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    drain_token: t2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(ok
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::Transmit { .. })));
@@ -10393,19 +11173,22 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(7501);
-        let _ = coord.handle_event(
-            10,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                10,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // 3a. Before the tie (59 < 60): resume succeeds!
         let mut c_before = Coordinator::new(
             CoordinatorConfig {
@@ -10440,24 +11223,27 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 },
             )
             .unwrap();
-        let eff_b = c_before.poll(0, &mut auth);
+        let eff_b = c_before.step_turn(0, None, &mut auth).effects.into_vec();
         let (rb, gb) = find_connect(&eff_b);
         let hb = ConnectionHandle(7500);
-        let _ = c_before.handle_event(
-            10,
-            CoordinatorEvent::Connected {
-                device_id: d_b,
-                route_id: rb,
-                handle: hb,
-                generation: gb,
-            },
-            &mut auth,
-        );
+        let _ = c_before
+            .step_turn(
+                10,
+                Some(CoordinatorEvent::Connected {
+                    device_id: d_b,
+                    route_id: rb,
+                    handle: hb,
+                    generation: gb,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert_eq!(
             c_before.resume_compound_step(59, &caller, jb1, None),
             Ok(())
         );
-        let _ = c_before.poll(59, &mut auth);
+        let _ = c_before.step_turn(59, None, &mut auth).effects.into_vec();
         assert!(matches!(
             c_before.lookup_result(59, &caller, jb1),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -10469,27 +11255,33 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
             Err(od_host::coordinator::types::ResumeStepError::Expired)
         );
         let _ = coord.drain_housekeeping_effects();
-        let eff = coord.handle_event(
-            61,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                61,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let (rid2, g2) = find_connect(&eff);
         let h2 = ConnectionHandle(7502);
-        let eff2 = coord.handle_event(
-            62,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid2,
-                handle: h2,
-                generation: g2,
-            },
-            &mut auth,
-        );
+        let eff2 = coord
+            .step_turn(
+                62,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid2,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_j2 = eff2
             .iter()
             .find_map(|e| match e {
@@ -10497,26 +11289,32 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            63,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                write_id: w_j2,
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            64,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                frame: valid_flex_config_chunk(),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                63,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    write_id: w_j2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                64,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    frame: valid_flex_config_chunk(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(64, &caller, j2),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -10545,21 +11343,24 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let _ = coord.poll(70, &mut auth); // idle_deadline = 70 + 50 = 120 on reused h2/g2.
+        let _ = coord.step_turn(70, None, &mut auth).effects.into_vec(); // idle_deadline = 70 + 50 = 120 on reused h2/g2.
         assert_eq!(
             coord.resume_compound_step(125, &caller, j3, None),
             Err(od_host::coordinator::types::ResumeStepError::Expired)
         );
         let _ = coord.drain_housekeeping_effects();
-        let eff4 = coord.handle_event(
-            126,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-            },
-            &mut auth,
-        );
+        let eff4 = coord
+            .step_turn(
+                126,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(eff4
             .iter()
             .any(|e| matches!(e, CoordinatorEffect::Connect { .. })));
@@ -10606,19 +11407,22 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 JobSpec::UploadImage(upload_spec(payload.clone(), false)),
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(7601);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_start = eff
             .iter()
             .find_map(|e| match e {
@@ -10626,27 +11430,33 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            2,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_start,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_start,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Negotiate effective_payload_cap = 10 -> 20 bytes spans 2 frames (seq 0 and seq 1).
-        let eff = coord.handle_event(
-            3,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_start_ack_le(10 + wire::PIPE_FRAME_OVERHEAD as u16),
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_start_ack_le(10 + wire::PIPE_FRAME_OVERHEAD as u16),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let data_tx: Vec<_> = eff
             .iter()
             .filter_map(|e| match e {
@@ -10658,28 +11468,34 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
             .collect();
         assert_eq!(data_tx.len(), 2, "must queue both seq 0 and seq 1");
         for (wid, _) in &data_tx {
-            let _ = coord.handle_event(
-                4,
-                CoordinatorEvent::WriteCompleted {
+            let _ = coord
+                .step_turn(
+                    4,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: dev,
+                        handle: h1,
+                        generation: g1,
+                        write_id: *wid,
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
+        }
+        // SACK with highest = 1 and mask = 0 (seq 1 acked, seq 0 missing!) triggers retransmit of seq 0.
+        let hole_eff = coord
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::Notification {
                     device_id: dev,
                     handle: h1,
                     generation: g1,
-                    write_id: *wid,
-                },
+                    frame: pipe_sack_le(1, 0),
+                }),
                 &mut auth,
-            );
-        }
-        // SACK with highest = 1 and mask = 0 (seq 1 acked, seq 0 missing!) triggers retransmit of seq 0.
-        let hole_eff = coord.handle_event(
-            5,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_sack_le(1, 0),
-            },
-            &mut auth,
-        );
+            )
+            .effects
+            .into_vec();
         let retx_tx: Vec<_> = hole_eff
             .iter()
             .filter_map(|e| match e {
@@ -10707,52 +11523,64 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
             "uncompressed full-frame Pipe must never send explicit END"
         );
         // Deliver SACK(highest=1, mask=0b01 -> window_base=2) + automatic EndAcked + Complete BEFORE retransmits finish!
-        let _ = coord.handle_event(
-            6,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_sack_le(1, 0b01),
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            7,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_end_ack(),
-            },
-            &mut auth,
-        );
-        let early_comp = coord.handle_event(
-            8,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_refresh_complete(),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                6,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_sack_le(1, 0b01),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                7,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_end_ack(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let early_comp = coord
+            .step_turn(
+                8,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_refresh_complete(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             !early_comp
                 .iter()
                 .any(|e| matches!(e, CoordinatorEffect::JobTerminal { .. })),
             "PipeEvent::Complete must be deferred while retransmit PipeData writes are still in flight"
         );
-        let mid_eff = coord.handle_event(
-            9,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: retx_tx[0].0,
-            },
-            &mut auth,
-        );
+        let mid_eff = coord
+            .step_turn(
+                9,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: retx_tx[0].0,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             !mid_eff
                 .iter()
@@ -10760,16 +11588,19 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
             "PipeEvent::Complete must remain deferred while retx_tx[1] is still in flight"
         );
         assert_eq!(coord.lookup_result(9, &caller, j), ResultLookup::Pending);
-        let final_eff = coord.handle_event(
-            10,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: retx_tx[1].0,
-            },
-            &mut auth,
-        );
+        let final_eff = coord
+            .step_turn(
+                10,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: retx_tx[1].0,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             final_eff.iter().any(|e| matches!(
                 e,
@@ -10806,7 +11637,7 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 JobSpec::UploadImage(upload_spec(payload_sr.clone(), false)),
             )
             .unwrap();
-        let eff = coord.poll(20, &mut auth);
+        let eff = coord.step_turn(20, None, &mut auth).effects.into_vec();
         let w_sr_start = eff
             .iter()
             .find_map(|e| match e {
@@ -10814,29 +11645,35 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            21,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_sr_start,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            22,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_start_ack_le_flags(
-                    10 + wire::PIPE_FRAME_OVERHEAD as u16,
-                    wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
-                ),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                21,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_sr_start,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                22,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_start_ack_le_flags(
+                        10 + wire::PIPE_FRAME_OVERHEAD as u16,
+                        wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
+                    ),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let sr_data: Vec<_> = eff
             .iter()
             .filter_map(|e| match e {
@@ -10846,27 +11683,33 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
             .collect();
         assert_eq!(sr_data.len(), 2);
         for wid in sr_data {
-            let _ = coord.handle_event(
-                23,
-                CoordinatorEvent::WriteCompleted {
+            let _ = coord
+                .step_turn(
+                    23,
+                    Some(CoordinatorEvent::WriteCompleted {
+                        device_id: dev,
+                        handle: h1,
+                        generation: g1,
+                        write_id: wid,
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
+        }
+        let sr_hole = coord
+            .step_turn(
+                24,
+                Some(CoordinatorEvent::Notification {
                     device_id: dev,
                     handle: h1,
                     generation: g1,
-                    write_id: wid,
-                },
+                    frame: pipe_sack_le(1, 0),
+                }),
                 &mut auth,
-            );
-        }
-        let sr_hole = coord.handle_event(
-            24,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_sack_le(1, 0),
-            },
-            &mut auth,
-        );
+            )
+            .effects
+            .into_vec();
         let sr_retx: Vec<_> = sr_hole
             .iter()
             .filter_map(|e| match e {
@@ -10883,50 +11726,62 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
         );
         assert_eq!(sr_retx[0].1[2], 0);
         assert_eq!(&sr_retx[0].1[3..], &payload_sr[..10]);
-        let _ = coord.handle_event(
-            25,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_sack_le(1, 0b01),
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            26,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_end_ack(),
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            27,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_refresh_complete(),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                25,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_sack_le(1, 0b01),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                26,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_end_ack(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                27,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_refresh_complete(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert_eq!(
             coord.lookup_result(27, &caller, j_sr),
             ResultLookup::Pending
         );
-        let _ = coord.handle_event(
-            28,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: sr_retx[0].0,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                28,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: sr_retx[0].0,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(28, &caller, j_sr),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -10944,7 +11799,7 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 JobSpec::UploadImage(upload_spec(vec![0xC8; 10], false)),
             )
             .unwrap();
-        let eff = coord.poll(30, &mut auth);
+        let eff = coord.step_turn(30, None, &mut auth).effects.into_vec();
         let w_lstart = eff
             .iter()
             .find_map(|e| match e {
@@ -10952,29 +11807,35 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            31,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_lstart,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            32,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: pipe_start_ack_le_flags(
-                    10 + wire::PIPE_FRAME_OVERHEAD as u16,
-                    wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
-                ),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                31,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_lstart,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                32,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: pipe_start_ack_le_flags(
+                        10 + wire::PIPE_FRAME_OVERHEAD as u16,
+                        wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8,
+                    ),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_ldata = eff
             .iter()
             .find_map(|e| match e {
@@ -10982,27 +11843,33 @@ fn r7_a3_early_bare_ack_a4_stale_token_on_second_drain_a5_tie_handoff_and_a6_fin
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            33,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_ldata,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                33,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_ldata,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Lose all final ACKs and expire upload_inactivity_timeout_ms (default 30_000ms -> 30_050ms).
         let _ = coord.poll_timers(30_050);
-        let _ = coord.handle_event(
-            30_051,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                30_051,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(30_051, &caller, j_lost),
             ResultLookup::Completed(TerminalOutcome::UnknownDeviceOutcome { .. })
@@ -11127,7 +11994,7 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
             )
             .unwrap();
 
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (ra, ga) = eff
             .iter()
             .find_map(|e| match e {
@@ -11156,26 +12023,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
         let hb = ConnectionHandle(9102);
 
         // Connect both tags concurrently.
-        let eff_a = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: tag_a,
-                route_id: ra,
-                handle: ha,
-                generation: ga,
-            },
-            &mut auth,
-        );
-        let eff_b = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: tag_b,
-                route_id: rb,
-                handle: hb,
-                generation: gb,
-            },
-            &mut auth,
-        );
+        let eff_a = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: tag_a,
+                    route_id: ra,
+                    handle: ha,
+                    generation: ga,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff_b = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: tag_b,
+                    route_id: rb,
+                    handle: hb,
+                    generation: gb,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let wa_cfg = eff_a
             .iter()
             .find_map(|e| match e {
@@ -11192,26 +12065,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
             .unwrap();
 
         // Tag A finishes ReadConfig and automatically starts compressed Pipe UploadImage (ZlibRsEncoder).
-        let _ = coord.handle_event(
-            2,
-            CoordinatorEvent::WriteCompleted {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                write_id: wa_cfg,
-            },
-            &mut auth,
-        );
-        let eff_a_up = coord.handle_event(
-            3,
-            CoordinatorEvent::Notification {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                frame: valid_flex_config_chunk(),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    write_id: wa_cfg,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff_a_up = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Notification {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    frame: valid_flex_config_chunk(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let (_, start_frame) = eff_a_up
             .iter()
             .find_map(|e| match e {
@@ -11248,16 +12127,19 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
             pipe_end_ack(),
             pipe_refresh_complete(),
         ] {
-            let late = coord.handle_event(
-                5,
-                CoordinatorEvent::Notification {
-                    device_id: tag_a,
-                    handle: ha,
-                    generation: ga,
-                    frame: delayed,
-                },
-                &mut auth,
-            );
+            let late = coord
+                .step_turn(
+                    5,
+                    Some(CoordinatorEvent::Notification {
+                        device_id: tag_a,
+                        handle: ha,
+                        generation: ga,
+                        frame: delayed,
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
             assert!(
                 late.is_empty(),
                 "delayed upload reply during drain must be ignored"
@@ -11270,26 +12152,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
         );
 
         // Meanwhile Tag B completes concurrently without interference!
-        let _ = coord.handle_event(
-            6,
-            CoordinatorEvent::WriteCompleted {
-                device_id: tag_b,
-                handle: hb,
-                generation: gb,
-                write_id: wb_cfg,
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            7,
-            CoordinatorEvent::Notification {
-                device_id: tag_b,
-                handle: hb,
-                generation: gb,
-                frame: valid_flex_config_chunk(),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                6,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: tag_b,
+                    handle: hb,
+                    generation: gb,
+                    write_id: wb_cfg,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                7,
+                Some(CoordinatorEvent::Notification {
+                    device_id: tag_b,
+                    handle: hb,
+                    generation: gb,
+                    frame: valid_flex_config_chunk(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(7, &c_b, jb1),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -11300,16 +12188,19 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
         );
 
         // Finish Tag A's drain -> ja2 starts on reused (ha, ga) and completes cleanly!
-        let drain_done = coord.handle_event(
-            8,
-            CoordinatorEvent::OrderedDrainCompleted {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                drain_token: drain_tok,
-            },
-            &mut auth,
-        );
+        let drain_done = coord
+            .step_turn(
+                8,
+                Some(CoordinatorEvent::OrderedDrainCompleted {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    drain_token: drain_tok,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let wa2_start = drain_done
             .iter()
             .find_map(|e| match e {
@@ -11322,26 +12213,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .expect("queued ja2 must reuse live (ha, ga) after OrderedDrainCompleted");
-        let _ = coord.handle_event(
-            9,
-            CoordinatorEvent::WriteCompleted {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                write_id: wa2_start,
-            },
-            &mut auth,
-        );
-        let eff_d = coord.handle_event(
-            10,
-            CoordinatorEvent::Notification {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                frame: pipe_start_ack_le(64),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                9,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    write_id: wa2_start,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff_d = coord
+            .step_turn(
+                10,
+                Some(CoordinatorEvent::Notification {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    frame: pipe_start_ack_le(64),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let wa2_data = eff_d
             .iter()
             .find_map(|e| match e {
@@ -11349,36 +12246,45 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            11,
-            CoordinatorEvent::WriteCompleted {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                write_id: wa2_data,
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            12,
-            CoordinatorEvent::Notification {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                frame: pipe_end_ack(),
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            13,
-            CoordinatorEvent::Notification {
-                device_id: tag_a,
-                handle: ha,
-                generation: ga,
-                frame: pipe_refresh_complete(),
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                11,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    write_id: wa2_data,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                12,
+                Some(CoordinatorEvent::Notification {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    frame: pipe_end_ack(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                13,
+                Some(CoordinatorEvent::Notification {
+                    device_id: tag_a,
+                    handle: ha,
+                    generation: ga,
+                    frame: pipe_refresh_complete(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(13, &c_a, ja2),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -11431,32 +12337,38 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let eff = coord.poll(1, &mut auth);
+        let eff = coord.step_turn(1, None, &mut auth).effects.into_vec();
         let (r_lan, g1) = find_connect(&eff);
-        let fb_eff = coord.handle_event(
-            2,
-            CoordinatorEvent::ConnectFailed {
-                device_id: dev,
-                route_id: r_lan,
-                generation: g1,
-                kind: ConnectFailureKind::Transport,
-                reason: "lan unreachable".into(),
-            },
-            &mut auth,
-        );
+        let fb_eff = coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::ConnectFailed {
+                    device_id: dev,
+                    route_id: r_lan,
+                    generation: g1,
+                    kind: ConnectFailureKind::Transport,
+                    reason: "lan unreachable".into(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let (r_ble, g2) = find_connect(&fb_eff);
         assert_ne!(r_lan, r_ble, "must fall back from LAN to BLE");
         let h_ble = ConnectionHandle(9201);
-        let eff = coord.handle_event(
-            3,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: r_ble,
-                handle: h_ble,
-                generation: g2,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: r_ble,
+                    handle: h_ble,
+                    generation: g2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w = eff
             .iter()
             .find_map(|e| match e {
@@ -11464,35 +12376,44 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            4,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h_ble,
-                generation: g2,
-                write_id: w,
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            5,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h_ble,
-                generation: g2,
-                frame: valid_flex_config_chunk(),
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            6,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h_ble,
-                generation: g2,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                4,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h_ble,
+                    generation: g2,
+                    write_id: w,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h_ble,
+                    generation: g2,
+                    frame: valid_flex_config_chunk(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                6,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h_ble,
+                    generation: g2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         match coord.lookup_result(6, &caller, j_fb) {
             ResultLookup::Completed(TerminalOutcome::Completed(res)) => {
                 assert_eq!(res.chosen_route, Some(r_ble));
@@ -11515,31 +12436,37 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let eff = coord.poll(10, &mut auth);
+        let eff = coord.step_turn(10, None, &mut auth).effects.into_vec();
         let (r1, g3) = find_connect(&eff);
-        let eff2 = coord.handle_event(
-            11,
-            CoordinatorEvent::ConnectFailed {
-                device_id: dev,
-                route_id: r1,
-                generation: g3,
-                kind: ConnectFailureKind::Transport,
-                reason: "lan down".into(),
-            },
-            &mut auth,
-        );
+        let eff2 = coord
+            .step_turn(
+                11,
+                Some(CoordinatorEvent::ConnectFailed {
+                    device_id: dev,
+                    route_id: r1,
+                    generation: g3,
+                    kind: ConnectFailureKind::Transport,
+                    reason: "lan down".into(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let (r2, g4) = find_connect(&eff2);
-        let eff3 = coord.handle_event(
-            12,
-            CoordinatorEvent::ConnectFailed {
-                device_id: dev,
-                route_id: r2,
-                generation: g4,
-                kind: ConnectFailureKind::Subscription,
-                reason: "cccd failed".into(),
-            },
-            &mut auth,
-        );
+        let eff3 = coord
+            .step_turn(
+                12,
+                Some(CoordinatorEvent::ConnectFailed {
+                    device_id: dev,
+                    route_id: r2,
+                    generation: g4,
+                    kind: ConnectFailureKind::Subscription,
+                    reason: "cccd failed".into(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(
             !eff3
                 .iter()
@@ -11580,19 +12507,22 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                     JobSpec::ReadConfig,
                 )
                 .unwrap();
-            let eff = coord.poll(t0, &mut auth);
+            let eff = coord.step_turn(t0, None, &mut auth).effects.into_vec();
             let (r_init, g_nf) = find_connect(&eff);
-            let nf_eff = coord.handle_event(
-                t0 + 1,
-                CoordinatorEvent::ConnectFailed {
-                    device_id: dev,
-                    route_id: r_init,
-                    generation: g_nf,
-                    kind: bad_kind,
-                    reason: "non-transient".into(),
-                },
-                &mut auth,
-            );
+            let nf_eff = coord
+                .step_turn(
+                    t0 + 1,
+                    Some(CoordinatorEvent::ConnectFailed {
+                        device_id: dev,
+                        route_id: r_init,
+                        generation: g_nf,
+                        kind: bad_kind,
+                        reason: "non-transient".into(),
+                    }),
+                    &mut auth,
+                )
+                .effects
+                .into_vec();
             assert!(
                 !nf_eff
                     .iter()
@@ -11695,19 +12625,22 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
             )
             .unwrap();
 
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (r_ble, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(9301);
-        let eff = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: r_ble,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: r_ble,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let auth_req1 = eff
             .iter()
             .find_map(|e| match e {
@@ -11715,19 +12648,22 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .expect("pre-reboot StartAuth");
-        let eff = coord.handle_event(
-            2,
-            CoordinatorEvent::AuthCompleted {
-                device_id: dev,
-                generation: g1,
-                request_id: auth_req1,
-                outcome: AuthOutcome::Authenticated {
-                    expires_at: None,
-                    session_tag: 1,
-                },
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                2,
+                Some(CoordinatorEvent::AuthCompleted {
+                    device_id: dev,
+                    generation: g1,
+                    request_id: auth_req1,
+                    outcome: AuthOutcome::Authenticated {
+                        expires_at: None,
+                        session_tag: 1,
+                    },
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Complete pre-reboot Direct UploadImage (records ETag 0xAAAA_0001).
         let w_s1 = eff
             .iter()
@@ -11736,26 +12672,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            3,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_s1,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            4,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                3,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_s1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                4,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_d1 = eff
             .iter()
             .find_map(|e| match e {
@@ -11763,26 +12705,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            5,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_d1,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            6,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                5,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_d1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                6,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_e1 = eff
             .iter()
             .find_map(|e| match e {
@@ -11790,53 +12738,65 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            7,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: w_e1,
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            8,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            9,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![
-                    wire::RESP_ACK as u8,
-                    wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-                ],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                7,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: w_e1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                8,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                9,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![
+                        wire::RESP_ACK as u8,
+                        wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                    ],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Step 0 finished -> PlannedReconnect disconnects h1/g1; competing caller MUST remain queued!
         assert_eq!(
             coord.lookup_result(9, &c2, j_competing),
             ResultLookup::Pending
         );
-        let eff = coord.handle_event(
-            10,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                10,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let (r_lan, g2) = find_connect(&eff);
         assert_eq!(
             coord.lookup_result(10, &c2, j_competing),
@@ -11844,16 +12804,19 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
             "competing caller must remain queued across the reboot gap"
         );
         let h2 = ConnectionHandle(9302);
-        let eff = coord.handle_event(
-            11,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: r_lan,
-                handle: h2,
-                generation: g2,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                11,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: r_lan,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_id = eff
             .iter()
             .find_map(|e| match e {
@@ -11873,27 +12836,33 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 payload: DiscoveryPayload::None,
             },
         );
-        let _ = coord.handle_event(
-            13,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                write_id: w_id,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                13,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    write_id: w_id,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Matching READ_IDENT invalidates ETag with Reboot AND demands FRESH StartAuth (pre-reboot auth not reused!).
-        let post_id_eff = coord.handle_event(
-            14,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                frame: b"\x00\x46\x09\x01\x01\x34\x12\x28\x01\x80\x00\x02".to_vec(),
-            },
-            &mut auth,
-        );
+        let post_id_eff = coord
+            .step_turn(
+                14,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    frame: b"\x00\x46\x09\x01\x01\x34\x12\x28\x01\x80\x00\x02".to_vec(),
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert_eq!(
             coord.snapshot().devices[0].partial_state.displayed_etag(),
             None,
@@ -11909,9 +12878,9 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
         assert_ne!(auth_req1, auth_req2);
         // Stale pre-reconnect auth completion (g1 / auth_req1) is rejected!
         assert!(coord
-            .handle_event(
+            .step_turn(
                 15,
-                CoordinatorEvent::AuthCompleted {
+                Some(CoordinatorEvent::AuthCompleted {
                     device_id: dev,
                     generation: g2,
                     request_id: auth_req1,
@@ -11919,24 +12888,29 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                         expires_at: None,
                         session_tag: 1,
                     },
-                },
-                &mut auth,
+                }),
+                &mut auth
             )
+            .effects
+            .into_vec()
             .is_empty());
         // Fresh post-reconnect auth authorizes step 2 UploadImage!
-        let auth2_eff = coord.handle_event(
-            16,
-            CoordinatorEvent::AuthCompleted {
-                device_id: dev,
-                generation: g2,
-                request_id: auth_req2,
-                outcome: AuthOutcome::Authenticated {
-                    expires_at: None,
-                    session_tag: 2,
-                },
-            },
-            &mut auth,
-        );
+        let auth2_eff = coord
+            .step_turn(
+                16,
+                Some(CoordinatorEvent::AuthCompleted {
+                    device_id: dev,
+                    generation: g2,
+                    request_id: auth_req2,
+                    outcome: AuthOutcome::Authenticated {
+                        expires_at: None,
+                        session_tag: 2,
+                    },
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_s2 = auth2_eff
             .iter()
             .find_map(|e| match e {
@@ -11944,26 +12918,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .expect("fresh auth must start post-reboot UploadImage");
-        let _ = coord.handle_event(
-            17,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                write_id: w_s2,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            18,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                17,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    write_id: w_s2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                18,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_d2 = eff
             .iter()
             .find_map(|e| match e {
@@ -11971,26 +12951,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            19,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                write_id: w_d2,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            20,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                19,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    write_id: w_d2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                20,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let w_e2 = eff
             .iter()
             .find_map(|e| match e {
@@ -11998,39 +12984,48 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            21,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                write_id: w_e2,
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            22,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
-            },
-            &mut auth,
-        );
-        let comp_eff = coord.handle_event(
-            23,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-                frame: vec![
-                    wire::RESP_ACK as u8,
-                    wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-                ],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                21,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    write_id: w_e2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                22,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let comp_eff = coord
+            .step_turn(
+                23,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                    frame: vec![
+                        wire::RESP_ACK as u8,
+                        wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                    ],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(23, &c1, j_cmp),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -12093,19 +13088,22 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 }),
             )
             .unwrap();
-        let eff = coord.poll(t0, &mut auth);
+        let eff = coord.step_turn(t0, None, &mut auth).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(9401);
-        let _ = coord.handle_event(
-            t0 + 10,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                t0 + 10,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // Cancel j1 at t0 + 20 (retired inactivity deadline would have been t0 + 1010 = u32::MAX + 910).
         let c_eff = coord.cancel_job(t0 + 20, &caller, j1).unwrap();
         let tok = c_eff
@@ -12129,16 +13127,19 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 }),
             )
             .unwrap();
-        let d_eff = coord.handle_event(
-            t0 + 60,
-            CoordinatorEvent::OrderedDrainCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                drain_token: tok,
-            },
-            &mut auth,
-        );
+        let d_eff = coord
+            .step_turn(
+                t0 + 60,
+                Some(CoordinatorEvent::OrderedDrainCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    drain_token: tok,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let ws = d_eff
             .iter()
             .find_map(|e| match e {
@@ -12147,26 +13148,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
             })
             .unwrap();
         // Cross u32::MAX (`t0 + 100 == u32::MAX`) at t0 + 250!
-        let _ = coord.handle_event(
-            t0 + 250,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: ws,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            t0 + 600,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                t0 + 250,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: ws,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                t0 + 600,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let wd = eff
             .iter()
             .find_map(|e| match e {
@@ -12176,26 +13183,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
             .unwrap();
         // Cross j1's retired deadline (t0 + 1010) at t0 + 1020 -> j2 renewed at t0 + 600 so j2 stays alive!
         assert!(coord.poll_timers(t0 + 1_020).is_empty());
-        let _ = coord.handle_event(
-            t0 + 1_030,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: wd,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            t0 + 1_100,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                t0 + 1_030,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: wd,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                t0 + 1_100,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let we = eff
             .iter()
             .find_map(|e| match e {
@@ -12203,39 +13216,48 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            t0 + 1_150,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: we,
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            t0 + 1_200,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
-            },
-            &mut auth,
-        );
-        let _ = coord.handle_event(
-            t0 + 1_250,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                frame: vec![
-                    wire::RESP_ACK as u8,
-                    wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
-                ],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                t0 + 1_150,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: we,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                t0 + 1_200,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let _ = coord
+            .step_turn(
+                t0 + 1_250,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    frame: vec![
+                        wire::RESP_ACK as u8,
+                        wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS as u8,
+                    ],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(t0 + 1_250, &caller, j2),
             ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -12289,30 +13311,36 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 JobSpec::UploadImage(upload_spec(vec![0x11; 8], true)),
             )
             .unwrap();
-        let eff = coord.poll(0, &mut auth);
+        let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (rid, g1) = find_connect(&eff);
         let h1 = ConnectionHandle(9501);
-        let _ = coord.handle_event(
-            10,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                10,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(coord.poll_timers(49).is_empty());
         assert!(!coord.poll_timers(50).is_empty());
-        let _ = coord.handle_event(
-            51,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                51,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(51, &caller, j_auth),
             ResultLookup::Completed(TerminalOutcome::TimedOut {
@@ -12332,30 +13360,36 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let eff = coord.poll(55, &mut auth);
+        let eff = coord.step_turn(55, None, &mut auth).effects.into_vec();
         let (_, g2) = find_connect(&eff);
         let h2 = ConnectionHandle(9502);
-        let _ = coord.handle_event(
-            60,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h2,
-                generation: g2,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                60,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(coord.poll_timers(99).is_empty());
         assert!(!coord.poll_timers(100).is_empty());
-        let _ = coord.handle_event(
-            101,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h2,
-                generation: g2,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                101,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h2,
+                    generation: g2,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(101, &caller, j_wr),
             ResultLookup::Completed(TerminalOutcome::TimedOut {
@@ -12375,19 +13409,22 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 JobSpec::ReadConfig,
             )
             .unwrap();
-        let eff = coord.poll(110, &mut auth);
+        let eff = coord.step_turn(110, None, &mut auth).effects.into_vec();
         let (_, g3) = find_connect(&eff);
         let h3 = ConnectionHandle(9503);
-        let _ = coord.handle_event(
-            115,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h3,
-                generation: g3,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                115,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h3,
+                    generation: g3,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let _ = coord.cancel_job(120, &caller, j_canc).unwrap();
         assert_eq!(
             coord.lookup_result(159, &caller, j_canc),
@@ -12416,19 +13453,22 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 }),
             )
             .unwrap();
-        let eff = coord.poll(200, &mut auth);
+        let eff = coord.step_turn(200, None, &mut auth).effects.into_vec();
         let (_, g4) = find_connect(&eff);
         let h4 = ConnectionHandle(9504);
-        let eff = coord.handle_event(
-            201,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id: rid,
-                handle: h4,
-                generation: g4,
-            },
-            &mut auth,
-        );
+        let eff = coord
+            .step_turn(
+                201,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id: rid,
+                    handle: h4,
+                    generation: g4,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let ws = eff
             .iter()
             .find_map(|e| match e {
@@ -12436,26 +13476,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            202,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-                write_id: ws,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            203,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                202,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                    write_id: ws,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                203,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let wd = eff
             .iter()
             .find_map(|e| match e {
@@ -12463,26 +13509,32 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            204,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-                write_id: wd,
-            },
-            &mut auth,
-        );
-        let eff = coord.handle_event(
-            205,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                204,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                    write_id: wd,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
+        let eff = coord
+            .step_turn(
+                205,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_DATA as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         let we = eff
             .iter()
             .find_map(|e| match e {
@@ -12490,38 +13542,47 @@ fn r9_two_simultaneous_tags_and_section7_coverage_matrix() {
                 _ => None,
             })
             .unwrap();
-        let _ = coord.handle_event(
-            206,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-                write_id: we,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                206,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                    write_id: we,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         // END ACK at t=210 enters refresh phase with refresh_timeout_ms = 40 -> deadline = 250.
-        let _ = coord.handle_event(
-            210,
-            CoordinatorEvent::Notification {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-                frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                210,
+                Some(CoordinatorEvent::Notification {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                    frame: vec![wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_END as u8],
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(coord.poll_timers(249).is_empty());
         assert!(!coord.poll_timers(250).is_empty());
-        let _ = coord.handle_event(
-            251,
-            CoordinatorEvent::Disconnected {
-                device_id: dev,
-                handle: h4,
-                generation: g4,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                251,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: dev,
+                    handle: h4,
+                    generation: g4,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         assert!(matches!(
             coord.lookup_result(251, &caller, j_ref),
             ResultLookup::Completed(TerminalOutcome::UnknownDeviceOutcome { .. })
@@ -13004,19 +14065,22 @@ fn pipe_window_negotiates_more_than_four_unacked_packets_when_tag_supports_it() 
             JobSpec::UploadImage(upload_spec(payload, false)),
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(9901);
-    let eff = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let (w_start, start_frame) = eff
         .iter()
         .find_map(|e| match e {
@@ -13031,16 +14095,19 @@ fn pipe_window_negotiates_more_than_four_unacked_packets_when_tag_supports_it() 
         start_frame[4], 32,
         "default CoordinatorConfig must request 32-frame Pipe window"
     );
-    let _ = coord.handle_event(
-        2,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Tag advertises max_window = 16, max_ack_every = 4, max_frame = 10 + PIPE_FRAME_OVERHEAD.
     let max_frame = 10 + wire::PIPE_FRAME_OVERHEAD as u16;
@@ -13054,16 +14121,19 @@ fn pipe_window_negotiates_more_than_four_unacked_packets_when_tag_supports_it() 
     start_ack.extend_from_slice(&max_frame.to_le_bytes());
     start_ack.push(wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8);
 
-    let mut eff = coord.handle_event(
-        3,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: start_ack,
-        },
-        &mut auth,
-    );
+    let mut eff = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: start_ack,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Complete local writes in batches of 4 WITHOUT sending any SACKs:
     // all 10 DATA frames (seq 0..=9, > 4 unacked!) must be emitted before any SACK arrives.
@@ -13087,16 +14157,21 @@ fn pipe_window_negotiates_more_than_four_unacked_packets_when_tag_supports_it() 
         let mut next_eff = Vec::new();
         for (wid, seq) in batch {
             sent_seqs.push(seq);
-            next_eff.extend(coord.handle_event(
-                t,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: dev,
-                    handle: h1,
-                    generation: g1,
-                    write_id: wid,
-                },
-                &mut auth,
-            ));
+            next_eff.extend(
+                coord
+                    .step_turn(
+                        t,
+                        Some(CoordinatorEvent::WriteCompleted {
+                            device_id: dev,
+                            handle: h1,
+                            generation: g1,
+                            write_id: wid,
+                        }),
+                        &mut auth,
+                    )
+                    .effects
+                    .into_vec(),
+            );
             t += 1;
         }
         eff = next_eff;
@@ -13108,36 +14183,45 @@ fn pipe_window_negotiates_more_than_four_unacked_packets_when_tag_supports_it() 
     );
 
     // Cumulative SACK(highest=9, mask=0x1ff) + automatic END ACK + REFRESH_SUCCESS completes upload.
-    let _ = coord.handle_event(
-        t,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_sack_le(9, 0x01ff),
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        t + 1,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_end_ack(),
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        t + 2,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_refresh_complete(),
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            t,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_sack_le(9, 0x01ff),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            t + 1,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_end_ack(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            t + 2,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_refresh_complete(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(t + 2, &caller, job),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -13190,19 +14274,22 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
             JobSpec::UploadImage(upload_spec(payload, false)),
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(9902);
-    let eff = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -13210,16 +14297,19 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        2,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     let max_frame = 10 + wire::PIPE_FRAME_OVERHEAD as u16;
     let mut start_ack = vec![
@@ -13232,16 +14322,19 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
     start_ack.extend_from_slice(&max_frame.to_le_bytes());
     start_ack.push(wire::PIPE_RESP_FLAG_SELECTIVE_REPEAT as u8);
 
-    let mut eff = coord.handle_event(
-        3,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: start_ack,
-        },
-        &mut auth,
-    );
+    let mut eff = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: start_ack,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Hold frame 0's local write pending; complete frames 1..=31.
     let mut held_w0 = None;
@@ -13269,16 +14362,21 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
                 held_w0 = Some(wid);
                 continue;
             }
-            next_eff.extend(coord.handle_event(
-                t,
-                CoordinatorEvent::WriteCompleted {
-                    device_id: dev,
-                    handle: h1,
-                    generation: g1,
-                    write_id: wid,
-                },
-                &mut auth,
-            ));
+            next_eff.extend(
+                coord
+                    .step_turn(
+                        t,
+                        Some(CoordinatorEvent::WriteCompleted {
+                            device_id: dev,
+                            handle: h1,
+                            generation: g1,
+                            write_id: wid,
+                        }),
+                        &mut auth,
+                    )
+                    .effects
+                    .into_vec(),
+            );
             t += 1;
         }
         eff = next_eff;
@@ -13287,16 +14385,19 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
     let w0 = held_w0.unwrap();
 
     // SACK(highest=31, mask=u32::MAX) retires 0..32 and emits frame 32 (reusing slot 0).
-    let eff = coord.handle_event(
-        t,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_sack_le(31, u32::MAX),
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            t,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_sack_le(31, u32::MAX),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w32 = eff
         .iter()
         .find_map(|e| match e {
@@ -13310,19 +14411,25 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
         .expect("frame 32 must be emitted after SACK advances window_base to 32");
 
     // Delayed completion of retired w0 arrives while w32 is pending in slot 0.
-    let _ = coord.handle_event(
-        t + 1,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w0,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            t + 1,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w0,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Polling past ack_retry_timeout_ms (1_500) must NOT retransmit frame 32 because w32 is still pending.
-    let poll_eff = coord.poll(t + 2_000, &mut auth);
+    let poll_eff = coord
+        .step_turn(t + 2_000, None, &mut auth)
+        .effects
+        .into_vec();
     assert!(
         !poll_eff.iter().any(|e| matches!(
             e,
@@ -13333,46 +14440,58 @@ fn pipe_delayed_write_completion_after_slot_reuse_does_not_arm_retry() {
     );
 
     // Completing w32 + final SACK + END ACK + REFRESH_SUCCESS completes cleanly.
-    let _ = coord.handle_event(
-        t + 2_001,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w32,
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        t + 2_002,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_sack_le(32, u32::MAX),
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        t + 2_003,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_end_ack(),
-        },
-        &mut auth,
-    );
-    let _ = coord.handle_event(
-        t + 2_004,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: pipe_refresh_complete(),
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            t + 2_001,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w32,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            t + 2_002,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_sack_le(32, u32::MAX),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            t + 2_003,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_end_ack(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
+    let _ = coord
+        .step_turn(
+            t + 2_004,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: pipe_refresh_complete(),
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(matches!(
         coord.lookup_result(t + 2_004, &caller, job),
         ResultLookup::Completed(TerminalOutcome::Completed(_))
@@ -13429,19 +14548,22 @@ fn pipe_compressed_tail_probes_at_tail_flush_timeout_not_full_pto() {
             JobSpec::UploadImage(upload_spec(payload, true)),
         )
         .unwrap();
-    let eff = coord.poll(0, &mut auth);
+    let eff = coord.step_turn(0, None, &mut auth).effects.into_vec();
     let (rid, g1) = find_connect(&eff);
     let h1 = ConnectionHandle(9903);
-    let eff = coord.handle_event(
-        1,
-        CoordinatorEvent::Connected {
-            device_id: dev,
-            route_id: rid,
-            handle: h1,
-            generation: g1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            1,
+            Some(CoordinatorEvent::Connected {
+                device_id: dev,
+                route_id: rid,
+                handle: h1,
+                generation: g1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let w_start = eff
         .iter()
         .find_map(|e| match e {
@@ -13449,16 +14571,19 @@ fn pipe_compressed_tail_probes_at_tail_flush_timeout_not_full_pto() {
             _ => None,
         })
         .unwrap();
-    let _ = coord.handle_event(
-        2,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            write_id: w_start,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            2,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                write_id: w_start,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     // Peer accepts window=8, ack_every=4, max_frame=200 (compressed ~260B -> 2 DATA frames, < ack_every=4).
     let max_frame = 200u16;
@@ -13471,16 +14596,19 @@ fn pipe_compressed_tail_probes_at_tail_flush_timeout_not_full_pto() {
     ];
     start_ack.extend_from_slice(&max_frame.to_le_bytes());
     start_ack.push(0x00);
-    let eff = coord.handle_event(
-        10,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle: h1,
-            generation: g1,
-            frame: start_ack,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            10,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle: h1,
+                generation: g1,
+                frame: start_ack,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let data_writes: Vec<_> = eff
         .iter()
         .filter_map(|e| match e {
@@ -13497,16 +14625,19 @@ fn pipe_compressed_tail_probes_at_tail_flush_timeout_not_full_pto() {
     );
 
     for wid in data_writes {
-        let _ = coord.handle_event(
-            20,
-            CoordinatorEvent::WriteCompleted {
-                device_id: dev,
-                handle: h1,
-                generation: g1,
-                write_id: wid,
-            },
-            &mut auth,
-        );
+        let _ = coord
+            .step_turn(
+                20,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: dev,
+                    handle: h1,
+                    generation: g1,
+                    write_id: wid,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
     }
 
     // At 269ms (before 20 + 250 = 270ms), no tail probe yet.
@@ -13618,62 +14749,73 @@ fn coordinator_forward_compatible_config_and_ident_decode() {
             JobSpec::ReadConfig,
         )
         .unwrap();
-    let effects = coord.poll(1, &mut auth);
+    let effects = coord.step_turn(1, None, &mut auth).effects.into_vec();
     let (route_id, gen) = find_connect(&effects);
     let handle = ConnectionHandle(1);
     let wid = coord
-        .handle_event(
+        .step_turn(
             2,
-            CoordinatorEvent::Connected {
+            Some(CoordinatorEvent::Connected {
                 device_id: dev,
                 route_id,
                 generation: gen,
                 handle,
-            },
+            }),
             &mut auth,
         )
+        .effects
+        .into_vec()
         .into_iter()
         .find_map(|e| match e {
             CoordinatorEffect::Transmit { write_id, .. } => Some(write_id),
             _ => None,
         })
         .expect("expected ReadConfig Transmit");
-    let _ = coord.handle_event(
-        3,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen,
-            write_id: wid,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            3,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen,
+                write_id: wid,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
 
     let mut chunk0 = vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
     chunk0.extend_from_slice(&(flex_len as u16).to_le_bytes());
     chunk0.extend_from_slice(&expected_raw[..94]);
-    let _ = coord.handle_event(
-        4,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: chunk0,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            4,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: chunk0,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let mut chunk1 = vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 1, 0];
     chunk1.extend_from_slice(&expected_raw[94..]);
-    let eff = coord.handle_event(
-        5,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: chunk1,
-        },
-        &mut auth,
-    );
+    let eff = coord
+        .step_turn(
+            5,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: chunk1,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(eff.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {
@@ -13696,7 +14838,7 @@ fn coordinator_forward_compatible_config_and_ident_decode() {
             JobSpec::ReadIdent,
         )
         .unwrap();
-    let eff_id = coord.poll(6, &mut auth);
+    let eff_id = coord.step_turn(6, None, &mut auth).effects.into_vec();
     let wid_id = eff_id
         .iter()
         .find_map(|e| match e {
@@ -13704,16 +14846,19 @@ fn coordinator_forward_compatible_config_and_ident_decode() {
             _ => None,
         })
         .expect("expected ReadIdent Transmit");
-    let _ = coord.handle_event(
-        7,
-        CoordinatorEvent::WriteCompleted {
-            device_id: dev,
-            handle,
-            generation: gen,
-            write_id: wid_id,
-        },
-        &mut auth,
-    );
+    let _ = coord
+        .step_turn(
+            7,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: dev,
+                handle,
+                generation: gen,
+                write_id: wid_id,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     let ident_frame = vec![
         wire::RESP_ACK as u8,
         wire::CMD_READ_IDENT as u8,
@@ -13739,16 +14884,19 @@ fn coordinator_forward_compatible_config_and_ident_decode() {
         0xAA,
         0xBB, // trailing extra bytes from newer firmware
     ];
-    let eff_done = coord.handle_event(
-        8,
-        CoordinatorEvent::Notification {
-            device_id: dev,
-            handle,
-            generation: gen,
-            frame: ident_frame,
-        },
-        &mut auth,
-    );
+    let eff_done = coord
+        .step_turn(
+            8,
+            Some(CoordinatorEvent::Notification {
+                device_id: dev,
+                handle,
+                generation: gen,
+                frame: ident_frame,
+            }),
+            &mut auth,
+        )
+        .effects
+        .into_vec();
     assert!(eff_done.iter().any(|e| matches!(
         e,
         CoordinatorEffect::JobTerminal {

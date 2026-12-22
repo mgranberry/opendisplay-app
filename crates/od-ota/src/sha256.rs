@@ -5,6 +5,7 @@
 //! allowing embedded boards to plug in hardware SHA-256 accelerators (e.g. ESP32 `SHA`)
 //! via [`OtaHasher`] without pulling HAL crates into `od-ota`.
 
+#[cfg(not(kani))]
 use sha2::Digest as _;
 
 /// SHA-256 digest length in bytes.
@@ -32,8 +33,13 @@ pub trait OtaHasher {
 pub use OtaHasher as Sha256Engine;
 
 /// Portable pure-Rust streaming SHA-256 hasher backed by [`sha2::Sha256`].
+///
+/// Under `#[cfg(kani)]`, uses a zero-loop stub per the Proof Roadmap's crypto abstraction
+/// boundary (off-the-shelf SHA-256 is validated against FIPS 180-4 vectors, never
+/// bit-blasted in CBMC).
 #[derive(Clone, Debug)]
 pub struct Sha256 {
+    #[cfg(not(kani))]
     inner: sha2::Sha256,
 }
 
@@ -47,42 +53,68 @@ impl Sha256 {
     /// Creates a new SHA-256 hasher initialized to the FIPS 180-4 IV.
     pub fn new() -> Self {
         Self {
+            #[cfg(not(kani))]
             inner: sha2::Sha256::new(),
         }
     }
 
     /// Resets this hasher to the initial FIPS 180-4 IV.
     pub fn reset(&mut self) {
+        #[cfg(not(kani))]
         self.inner.reset();
     }
 
     /// Absorbs `data` into the running digest.
-    pub fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
+    pub fn update(&mut self, _data: &[u8]) {
+        #[cfg(not(kani))]
+        self.inner.update(_data);
     }
 
     /// Consumes this hasher and returns the 32-byte FIPS 180-4 digest.
     pub fn finalize(self) -> [u8; SHA256_LEN] {
-        self.inner.finalize().into()
+        #[cfg(not(kani))]
+        {
+            self.inner.finalize().into()
+        }
+        #[cfg(kani)]
+        {
+            [0u8; SHA256_LEN]
+        }
     }
 
     /// Computes the one-shot SHA-256 digest of `data`.
-    pub fn digest(data: &[u8]) -> [u8; SHA256_LEN] {
-        sha2::Sha256::digest(data).into()
+    pub fn digest(_data: &[u8]) -> [u8; SHA256_LEN] {
+        #[cfg(not(kani))]
+        {
+            sha2::Sha256::digest(_data).into()
+        }
+        #[cfg(kani)]
+        {
+            [0u8; SHA256_LEN]
+        }
     }
 }
 
 impl OtaHasher for Sha256 {
     fn reset(&mut self) {
+        #[cfg(not(kani))]
         self.inner.reset();
     }
 
-    fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
+    fn update(&mut self, _data: &[u8]) {
+        #[cfg(not(kani))]
+        self.inner.update(_data);
     }
 
     fn finalize(&mut self) -> [u8; SHA256_LEN] {
-        self.inner.finalize_reset().into()
+        #[cfg(not(kani))]
+        {
+            self.inner.finalize_reset().into()
+        }
+        #[cfg(kani)]
+        {
+            [0u8; SHA256_LEN]
+        }
     }
 }
 

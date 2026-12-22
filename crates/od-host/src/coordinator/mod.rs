@@ -882,7 +882,11 @@ impl<S: Storage> Coordinator<S> {
         min
     }
 
-    pub fn poll(&mut self, now_ms: u64, auth: &mut impl Authenticator) -> Vec<CoordinatorEffect> {
+    pub(crate) fn poll(
+        &mut self,
+        now_ms: u64,
+        auth: &mut impl Authenticator,
+    ) -> Vec<CoordinatorEffect> {
         let now_ms = self.observe_now(now_ms);
         let mut effects = Vec::new();
         let _ = self.poll_timers_internal(now_ms, &mut effects);

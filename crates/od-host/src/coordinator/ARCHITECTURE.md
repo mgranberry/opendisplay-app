@@ -7,9 +7,9 @@ The `coordinator` module implements `od-host`'s portable, deterministic session 
 The multiplexer is split into two layers:
 
 1. **Synchronous, poll-driven core (`Coordinator<S>`)**:
-   - Pure state machine driven by caller actions (`submit_job`, `cancel_job`, `resume_compound_step`, `ingest_discovery_at`), transport/auth events (`handle_event`), and monotonic timer ticks (`poll`, `poll_timers`).
+   - Pure state machine driven by caller actions (`submit_job`, `cancel_job`, `resume_compound_step`, `ingest_discovery_at`) and unified deterministic turns (`step_turn`, which wraps the `pub(crate)` `handle_event` and `poll` reducers, plus `poll_timers`).
    - Emits explicit `CoordinatorEffect` commands (`Connect`, `Transmit`, `StartAuth`, `BeginOrderedDrain`, `RetireReceivePath`, `Disconnect`, `CancelConnect`, `JobTerminal`) rather than performing I/O directly.
-   - Enforces a **timer-first deadline tie policy**: `now_ms >= deadline` is expired, and `handle_event(now_ms, ...)` / `resume_compound_step(now_ms, ...)` evaluate expired timers before processing late events.
+   - Enforces a **timer-first deadline tie policy**: `now_ms >= deadline` is expired, and `step_turn(now_ms, Some(...), ...)` / `resume_compound_step(now_ms, ...)` evaluate expired timers before processing late events.
 
 2. **Thin async adapters (`LocalCoordinatorDriver` & `NativeCoordinatorDriver`)**:
    - `LocalCoordinatorDriver<S, A, C>` (`!Send`, `Rc<RefCell<_>>`) targets single-threaded WASM runtimes.
@@ -82,7 +82,7 @@ flowchart TD
 
     Native --> ACore
     Local --> ACore
-    ACore -->|"submit, cancel, resume_compound_step, poll, handle_event"| Shared
+    ACore -->|"submit, cancel, resume_compound_step, step_turn"| Shared
     ACore --> PerTag
     Shared <--> PerTag
     Active --> SBuf

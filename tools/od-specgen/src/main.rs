@@ -1,4 +1,5 @@
 mod drive_presets;
+mod kani;
 mod protocol_header;
 mod protocol_structs;
 mod tlv;
@@ -23,7 +24,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args.next().as_deref() {
         None | Some("help") => {
             println!(
-                "Usage:\n  cargo xtask sync-spec [--check]\n  cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]\n\nGenerates/checks protocol codecs or audits embedded board ELF stack headroom."
+                "Usage:\n  cargo xtask sync-spec [--check]\n  cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]\n  cargo xtask kani [--all | --fast] [--crate <name>]... [-j <N>] [--check-budgets]\n\nGenerates/checks protocol codecs, audits embedded board ELF stack headroom, or runs workspace Kani proofs."
             );
             Ok(())
         }
@@ -33,6 +34,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => Err("Usage: cargo xtask sync-spec [--check]".into()),
         },
         Some("check-stacks") => check_stacks(args),
+        Some("kani") => {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            kani::run(&root, args)
+        }
         _ => Err("Unknown command or arguments. Run cargo xtask help.".into()),
     }
 }

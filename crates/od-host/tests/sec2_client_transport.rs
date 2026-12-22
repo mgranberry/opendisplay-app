@@ -246,7 +246,8 @@ fn run_read_config(addr: &str, key: Option<[u8; 16]>) -> Result<Vec<u8>, String>
 
         loop {
             let now = clock.now_ms();
-            let effects: Vec<CoordinatorEffect> = coord.poll(now, &mut auth);
+            let effects: Vec<CoordinatorEffect> =
+                coord.step_turn(now, None, &mut auth).effects.into_vec();
             if !effects.is_empty() {
                 transport.dispatch(effects, now).await;
             }
@@ -268,7 +269,10 @@ fn run_read_config(addr: &str, key: Option<[u8; 16]>) -> Result<Vec<u8>, String>
                 .await
                 .ok_or_else(|| "transport closed".to_string())?;
             let ev_ms = clock.now_ms();
-            let more = coord.handle_event(ev_ms, ev, &mut auth);
+            let more = coord
+                .step_turn(ev_ms, Some(ev), &mut auth)
+                .effects
+                .into_vec();
             if !more.is_empty() {
                 transport.dispatch(more, ev_ms).await;
             }

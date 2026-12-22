@@ -81,7 +81,7 @@ impl Harness {
                 JobSpec::WriteConfig(config),
             )
             .unwrap();
-        let effects = coord.poll(0, &mut auth);
+        let effects = coord.step_turn(0, None, &mut auth).effects.into_vec();
         let (route_id, generation) = effects
             .iter()
             .find_map(|e| match *e {
@@ -94,16 +94,19 @@ impl Harness {
             })
             .expect("connect effect");
         let handle = ConnectionHandle(7);
-        let effects = coord.handle_event(
-            1,
-            CoordinatorEvent::Connected {
-                device_id: dev,
-                route_id,
-                handle,
-                generation,
-            },
-            &mut auth,
-        );
+        let effects = coord
+            .step_turn(
+                1,
+                Some(CoordinatorEvent::Connected {
+                    device_id: dev,
+                    route_id,
+                    handle,
+                    generation,
+                }),
+                &mut auth,
+            )
+            .effects
+            .into_vec();
         (
             Self {
                 coord,
@@ -122,32 +125,44 @@ impl Harness {
     /// Complete the in-flight write, ACK it, and return the next transmitted frame.
     fn ack_current_frame(&mut self) -> Option<Vec<u8>> {
         let (write_id, frame) = transmit_of(&self.effects).expect("a frame to transmit");
-        self.coord.handle_event(
-            self.now,
-            CoordinatorEvent::WriteCompleted {
-                device_id: self.dev,
-                handle: self.handle,
-                generation: self.generation,
-                write_id,
-            },
-            &mut self.auth,
-        );
+        let _ = self
+            .coord
+            .step_turn(
+                self.now,
+                Some(CoordinatorEvent::WriteCompleted {
+                    device_id: self.dev,
+                    handle: self.handle,
+                    generation: self.generation,
+                    write_id,
+                }),
+                &mut self.auth,
+            )
+            .effects
+            .into_vec();
         self.now += 1;
-        self.effects = self.coord.handle_event(
-            self.now,
-            CoordinatorEvent::Notification {
-                device_id: self.dev,
-                handle: self.handle,
-                generation: self.generation,
-                frame: bare_ack(frame[1]),
-            },
-            &mut self.auth,
-        );
+        self.effects = self
+            .coord
+            .step_turn(
+                self.now,
+                Some(CoordinatorEvent::Notification {
+                    device_id: self.dev,
+                    handle: self.handle,
+                    generation: self.generation,
+                    frame: bare_ack(frame[1]),
+                }),
+                &mut self.auth,
+            )
+            .effects
+            .into_vec();
         self.now += 1;
         // The ACK of the final frame ends the job; otherwise the next frame follows (possibly on
         // the next poll).
         if transmit_of(&self.effects).is_none() {
-            self.effects = self.coord.poll(self.now, &mut self.auth);
+            self.effects = self
+                .coord
+                .step_turn(self.now, None, &mut self.auth)
+                .effects
+                .into_vec();
         }
         Some(frame)
     }
@@ -210,26 +225,34 @@ fn single_frame_config_has_no_length_prefix() {
 fn nack_fails_the_job_as_uncertain_only_after_final_frame() {
     let (mut h, caller, job) = Harness::start(EN04_CONFIG.to_vec());
     let (write_id, frame) = transmit_of(&h.effects).unwrap();
-    h.coord.handle_event(
-        h.now,
-        CoordinatorEvent::WriteCompleted {
-            device_id: h.dev,
-            handle: h.handle,
-            generation: h.generation,
-            write_id,
-        },
-        &mut h.auth,
-    );
-    let effects = h.coord.handle_event(
-        h.now + 1,
-        CoordinatorEvent::Notification {
-            device_id: h.dev,
-            handle: h.handle,
-            generation: h.generation,
-            frame: vec![wire::RESP_NACK as u8, frame[1], 0x00],
-        },
-        &mut h.auth,
-    );
+    let _ = h
+        .coord
+        .step_turn(
+            h.now,
+            Some(CoordinatorEvent::WriteCompleted {
+                device_id: h.dev,
+                handle: h.handle,
+                generation: h.generation,
+                write_id,
+            }),
+            &mut h.auth,
+        )
+        .effects
+        .into_vec();
+    let effects = h
+        .coord
+        .step_turn(
+            h.now + 1,
+            Some(CoordinatorEvent::Notification {
+                device_id: h.dev,
+                handle: h.handle,
+                generation: h.generation,
+                frame: vec![wire::RESP_NACK as u8, frame[1], 0x00],
+            }),
+            &mut h.auth,
+        )
+        .effects
+        .into_vec();
     // The failed link drains and disconnects before the job result is published.
     let drain_token = effects
         .iter()
@@ -238,29 +261,37 @@ fn nack_fails_the_job_as_uncertain_only_after_final_frame() {
             _ => None,
         })
         .expect("ordered drain after failure");
-    let effects = h.coord.handle_event(
-        h.now + 2,
-        CoordinatorEvent::OrderedDrainCompleted {
-            device_id: h.dev,
-            handle: h.handle,
-            generation: h.generation,
-            drain_token,
-        },
-        &mut h.auth,
-    );
+    let effects = h
+        .coord
+        .step_turn(
+            h.now + 2,
+            Some(CoordinatorEvent::OrderedDrainCompleted {
+                device_id: h.dev,
+                handle: h.handle,
+                generation: h.generation,
+                drain_token,
+            }),
+            &mut h.auth,
+        )
+        .effects
+        .into_vec();
     if effects
         .iter()
         .any(|e| matches!(e, CoordinatorEffect::Disconnect { .. }))
     {
-        h.coord.handle_event(
-            h.now + 3,
-            CoordinatorEvent::Disconnected {
-                device_id: h.dev,
-                handle: h.handle,
-                generation: h.generation,
-            },
-            &mut h.auth,
-        );
+        let _ = h
+            .coord
+            .step_turn(
+                h.now + 3,
+                Some(CoordinatorEvent::Disconnected {
+                    device_id: h.dev,
+                    handle: h.handle,
+                    generation: h.generation,
+                }),
+                &mut h.auth,
+            )
+            .effects
+            .into_vec();
     }
     match h.coord.lookup_result(h.now + 4, &caller, job) {
         ResultLookup::Completed(TerminalOutcome::Failed {
