@@ -71,11 +71,13 @@ pub(super) struct SessionLoopConfig<'a> {
 }
 
 fn set_radio_sleepy(ot: &OpenThread<'_>, idle_ms: u16) {
+    crate::app::TELEMETRY.set_ip_transfer_active(false);
     let _ = ot.set_link_mode(false, false, false);
     let _ = ot.set_poll_period(u32::from(idle_ms));
 }
 
 fn set_radio_active(ot: &OpenThread<'_>, active_ms: u16) {
+    crate::app::TELEMETRY.set_ip_transfer_active(true);
     let _ = ot.set_link_mode(true, false, false);
     let _ = ot.set_poll_period(u32::from(active_ms));
 }
@@ -357,7 +359,9 @@ pub(super) async fn run_session_loop<
                     )
                     .await;
                 match step {
-                    UdpStep::Busy => {}
+                    UdpStep::Busy => {
+                        crate::app::TELEMETRY.set_ip_transfer_active(udp_session.is_busy());
+                    }
                     UdpStep::Active => {
                         udp_deadline = Some(now_inst + Duration::from_millis(UDP_PEER_TIMEOUT_MS));
                     }

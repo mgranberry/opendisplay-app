@@ -349,10 +349,7 @@ async fn board_monitor_task(
     let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
     let mut last_temperature = Instant::now();
     let mut battery_policy = od_device::power::BatterySamplerPolicy::default();
-    let initial_batt_mv = app::TELEMETRY.snapshot().battery_mv;
-    if initial_batt_mv > 0 {
-        battery_policy.seed_idle_sample(initial_batt_mv, app::TELEMETRY.heavy_load_seq());
-    }
+    app::TELEMETRY.seed_battery_policy(&mut battery_policy);
     loop {
         let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
         // Sample on the slow battery cadence, but immediately on a VBUS plug/unplug or power-off.
@@ -369,9 +366,7 @@ async fn board_monitor_task(
         }
         let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
         let now_ms = Instant::now().as_millis();
-        let load_active = app::TELEMETRY.is_heavy_load_active();
-        let load_seq = app::TELEMETRY.heavy_load_seq();
-        if battery_policy.can_sample_now(now_ms, load_active, load_seq) {
+        if app::TELEMETRY.can_sample_battery_now(&mut battery_policy, now_ms) {
             let measured_mv = od_nrf::adc::read_pin_mv_with_optional_enable(
                 &mut saadc,
                 batt_en.as_mut(),
@@ -383,16 +378,12 @@ async fn board_monitor_task(
             } else {
                 app::TELEMETRY.scale_nordic_adc_mv(measured_mv)
             };
-            if let Some(settled_mv) = battery_policy.observe(
+            let _ = app::TELEMETRY.record_battery_sample(
+                &mut battery_policy,
                 scaled_mv,
                 now_ms,
-                app::TELEMETRY.is_heavy_load_active(),
-                app::TELEMETRY.heavy_load_seq(),
-            ) {
-                app::TELEMETRY.update_power_direct_mv(settled_mv, usb_vbus);
-            } else {
-                app::TELEMETRY.update_usb_powered(usb_vbus);
-            }
+                usb_vbus,
+            );
         } else {
             app::TELEMETRY.update_usb_powered(usb_vbus);
         }
@@ -942,7 +933,7 @@ async fn main(spawner: Spawner) {
     {
         static HW_AES: StaticCell<od_nrf::crypto::NrfHwAes<'static>> = StaticCell::new();
         let hw_aes = HW_AES.init(od_nrf::crypto::NrfHwAes::new(mpsl));
-        let ok = od_nrf::crypto::verify_hw_aes_engine_matches_software(hw_aes);
+        let ok = od_nrf::crypto::verify_block_cipher128_matches_software(hw_aes);
         defmt::info!(
             "crypto: nrf52840 hw-aes (mpsl ecb) vs sw-aes parity {}",
             if ok { "PASS" } else { "FAIL" }

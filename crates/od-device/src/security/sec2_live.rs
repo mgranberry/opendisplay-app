@@ -253,19 +253,29 @@ impl LiveSec2Session {
         }
     }
 
-    /// Creates a new live SEC2 session configured from `control`.
+    /// Creates a new live SEC2 session configured from `control`, using the board's
+    /// injected [`BlockCipher128`] engine for `K_ext` derivation (`OD-184`).
     pub fn new_from_control<C: DeviceControl>(control: &C, frag_max: usize) -> Self {
         let sec_cfg = DeviceSecurityConfig::from_blob(control.current_config());
         let existing_key = sec_cfg.is_locked().then_some(&sec_cfg.encryption_key);
         let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
         let crypto = control.board_crypto();
-        let mut sess = Self::new(
-            crypto.sec2_uid(),
-            crypto.sec2_dflags(),
-            timeout_s,
-            existing_key,
-            frag_max,
-        );
+        let clamped_frag = frag_max.min(SINGLE_REPLY_CAP);
+        let mut sess = Self {
+            dispatcher: Sec2SessionDispatcher::new_with_engine(
+                crypto.aes_engine(),
+                crypto.sec2_uid(),
+                crypto.sec2_dflags(),
+                timeout_s,
+                existing_key,
+                clamped_frag,
+            ),
+            session_keys: None,
+            rx_counter: 0,
+            tx_counter: 0,
+            bad_tags: 0,
+            pending_claim_gen: None,
+        };
         sess.set_claim_mode(crypto.sec2_claim_mode());
         sess
     }
@@ -467,11 +477,13 @@ impl LiveSec2Session {
         if rng.fill_random(&mut nd).is_err() || rng.fill_random(&mut k_new).is_err() {
             return (LiveSec2Outcome::RngUnavailable, None);
         }
-        let mut key_capture =
-            RustCryptoBackend::<FnRandomSource<_>, 4>::new(FnRandomSource(|dest: &mut [u8]| {
+        let mut key_capture = RustCryptoBackend::<_, 4, &dyn BlockCipher128>::with_aes_engine(
+            FnRandomSource(|dest: &mut [u8]| {
                 dest.fill(0);
                 false
-            }));
+            }),
+            control.board_crypto().aes_engine(),
+        );
         // Stage one unfragmented logical reply (`SINGLE_REPLY_CAP`), then stream at the
         // live negotiated `frag_max` so MTU 23 (20 B -> 6 fragments) works cleanly (`A12`).
         self.dispatcher.set_frag_max(SINGLE_REPLY_CAP);
@@ -501,6 +513,7 @@ impl LiveSec2Session {
                 Ok(())
             },
         );
+        drop(key_capture);
         match outcome {
             Sec2DispatchOutcome::Unhandled => (LiveSec2Outcome::Unhandled, None),
             Sec2DispatchOutcome::NeedMoreFragments => (LiveSec2Outcome::NeedMoreFragments, None),

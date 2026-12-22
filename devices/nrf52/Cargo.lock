@@ -1579,6 +1579,7 @@ name = "od-nrf"
 version = "0.1.0"
 dependencies = [
  "cortex-m",
+ "embassy-boot",
  "embassy-nrf",
  "embassy-sync",
  "embassy-time",
@@ -1589,6 +1590,7 @@ dependencies = [
  "od-crypto-rust",
  "od-device",
  "od-device-ble",
+ "od-ota",
  "rand_chacha 0.3.1",
 ]
 

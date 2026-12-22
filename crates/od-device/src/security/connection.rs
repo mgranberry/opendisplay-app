@@ -429,10 +429,10 @@ impl ConnectionSecurity {
 
         // Plaintext / v1 auth path (`0x0050` handshake, v1 unwrap, plaintext gate).
         let mut auth_buf = [0u8; 23];
-        if let Some(n) = self.auth.dispatch_auth_frame(
+        if let Some(n) = self.auth.dispatch_auth_frame_with_crypto(
             frame,
             t_rx,
-            |dest| BoardCrypto::fill_auth_random(control.board_crypto_mut(), dest),
+            control.board_crypto_mut(),
             &mut auth_buf,
         ) {
             send_reply(&auth_buf[..n]).await?;

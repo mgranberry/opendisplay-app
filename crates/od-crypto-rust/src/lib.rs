@@ -234,6 +234,50 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
+/// Verifies on-chip that a [`BlockCipher128`] implementation (e.g. hardware AES-128)
+/// produces bit-for-bit identical AES-128-CCM-12 seal/open and AES-128-CMAC output
+/// compared to pure-Rust [`SoftwareAes128`] on the pinned v1 vector (`OD-184`).
+pub fn verify_block_cipher128_matches_software<A: BlockCipher128 + ?Sized>(hw: &A) -> bool {
+    const KEY: [u8; CRYPTO_KEY_LEN] = [
+        0x39, 0xf1, 0x68, 0x31, 0xc2, 0x60, 0x7a, 0xb5, 0x9e, 0xc8, 0x69, 0xde, 0xa5, 0x41, 0x87,
+        0xd0,
+    ];
+    const NONCE: [u8; CRYPTO_NONCE_LEN] = [
+        0xa1, 0x17, 0x34, 0x6d, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07,
+    ];
+    const AAD: [u8; 2] = [0x00, 0x70];
+    const PLAINTEXT: [u8; 5] = [0x04, 0xde, 0xad, 0xbe, 0xef];
+    const EXPECTED_CT: [u8; 5] = [0x05, 0xc4, 0xa6, 0x35, 0x2d];
+    const EXPECTED_TAG: [u8; CRYPTO_TAG_LEN] = [
+        0xdd, 0x2e, 0x3c, 0x34, 0xc8, 0xdc, 0xf0, 0x5d, 0xa1, 0xd2, 0xc3, 0x38,
+    ];
+
+    let sw = SoftwareAes128;
+    let mut hw_buf = PLAINTEXT;
+    let mut hw_tag = [0u8; CRYPTO_TAG_LEN];
+    let mut sw_buf = PLAINTEXT;
+    let mut sw_tag = [0u8; CRYPTO_TAG_LEN];
+    if ccm_seal_in_place(hw, &KEY, &NONCE, &AAD, &mut hw_buf, &mut hw_tag).is_err()
+        || ccm_seal_in_place(&sw, &KEY, &NONCE, &AAD, &mut sw_buf, &mut sw_tag).is_err()
+    {
+        return false;
+    }
+    if hw_buf != EXPECTED_CT || hw_tag != EXPECTED_TAG || hw_buf != sw_buf || hw_tag != sw_tag {
+        return false;
+    }
+    if ccm_open_in_place(hw, &KEY, &NONCE, &AAD, &mut hw_buf, &hw_tag).is_err()
+        || hw_buf != PLAINTEXT
+    {
+        return false;
+    }
+
+    let mut hw_mac = [0u8; TRANSCRIPT_MAC_LEN];
+    let mut sw_mac = [0u8; TRANSCRIPT_MAC_LEN];
+    cmac_transcript(hw, &KEY, b"od184-hw-sw-parity", &mut hw_mac);
+    cmac_transcript(&sw, &KEY, b"od184-hw-sw-parity", &mut sw_mac);
+    hw_mac == sw_mac
+}
+
 /// Pure-Rust `no_std` [`CryptoBackend`] backed by RustCrypto AES-128-CCM-12 and AES-128-CMAC.
 ///
 /// Defaults to [`SoftwareAes128`], and accepts any hardware [`BlockCipher128`] accelerator
@@ -321,6 +365,11 @@ impl<R, const SLOTS: usize, A> RustCryptoBackend<R, SLOTS, A> {
         self.slots
             .get(usize::from(slot.0))
             .is_some_and(Option::is_some)
+    }
+
+    /// Returns a reference to the injected AES-128 block engine.
+    pub fn aes_engine(&self) -> &A {
+        &self.aes
     }
 
     /// Returns a mutable reference to the injected RNG source.

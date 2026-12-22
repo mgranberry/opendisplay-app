@@ -321,10 +321,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     );
     let mut idle_sleep = IdleSleepTracker::new();
     let mut battery_policy = BatterySamplerPolicy::default();
-    let initial_batt_mv = app::TELEMETRY.snapshot().battery_mv;
-    if initial_batt_mv > 0 {
-        battery_policy.seed_idle_sample(initial_batt_mv, app::TELEMETRY.heavy_load_seq());
-    }
+    app::TELEMETRY.seed_battery_policy(&mut battery_policy);
     let mut prev_usb = usb_sense.as_ref().is_some_and(Input::is_high);
     let mut cadence =
         AdaptivePollCadence::new(BUTTON_FAST_POLL_MS, BUTTON_SLOW_POLL_MS, BUTTON_BOOST_MS);
@@ -599,9 +596,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 }
                 HOOK_BATTERY => {
                     let sample_now_ms = Instant::now().as_millis();
-                    let load_active = app::TELEMETRY.is_heavy_load_active();
-                    let load_seq = app::TELEMETRY.heavy_load_seq();
-                    if !battery_policy.can_sample_now(sample_now_ms, load_active, load_seq) {
+                    if !app::TELEMETRY.can_sample_battery_now(&mut battery_policy, sample_now_ms) {
                         app::TELEMETRY.update_usb_powered(usb_high);
                         HookOutcome::Completed
                     } else if let (Some(adc), Some(pin)) = (adc1.as_mut(), batt_pin.as_mut()) {
@@ -610,19 +605,18 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                             .await;
                         if let Some(adc_mv) = res {
                             let scaled_mv = app::TELEMETRY.scale_adc_mv(adc_mv);
-                            let settled_mv = battery_policy.observe(
+                            let settled_mv = app::TELEMETRY.record_battery_sample(
+                                &mut battery_policy,
                                 scaled_mv,
                                 sample_now_ms,
-                                app::TELEMETRY.is_heavy_load_active(),
-                                app::TELEMETRY.heavy_load_seq(),
+                                usb_high,
                             );
-                            if let Some(_mv) = settled_mv {
-                                app::TELEMETRY.update_power_direct_mv(_mv, usb_high);
-                                #[cfg(feature = "sleep-diagnostics")]
-                                esp_hal::rtc_cntl::sleep::od_trace::battery(_mv);
-                            } else {
-                                app::TELEMETRY.update_usb_powered(usb_high);
+                            #[cfg(feature = "sleep-diagnostics")]
+                            if let Some(mv) = settled_mv {
+                                esp_hal::rtc_cntl::sleep::od_trace::battery(mv);
                             }
+                            #[cfg(not(feature = "sleep-diagnostics"))]
+                            let _ = settled_mv;
                             #[cfg(feature = "sleep-diagnostics")]
                             sleep_reporter.record(sleep_diagnostics::Probe::Battery, hook_start);
                             HookOutcome::Completed
@@ -724,7 +718,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let hw_aes: &'static od_esp32::crypto::EspHwAes<'static> = {
         static HW_AES: StaticCell<od_esp32::crypto::EspHwAes<'static>> = StaticCell::new();
         let hw = HW_AES.init(od_esp32::crypto::EspHwAes::new(peripherals.AES));
-        let ok = od_esp32::crypto::verify_hw_aes_engine_matches_software(hw);
+        let ok = od_esp32::crypto::verify_block_cipher128_matches_software(hw);
         esp_println::println!(
             "crypto: esp32c3 hw-aes vs sw-aes parity {}",
             if ok { "PASS" } else { "FAIL" }

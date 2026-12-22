@@ -593,3 +593,159 @@ fn kdf_and_key_wrap_route_through_custom_block_cipher128() {
         "SEC2 helpers must invoke BlockCipher128"
     );
 }
+
+#[test]
+fn od184_verify_block_cipher128_matches_software_accepts_good_and_rejects_bad() {
+    use od_crypto_rust::{BlockCipher128, SoftwareAes128};
+    struct CorruptAes;
+    impl BlockCipher128 for CorruptAes {
+        fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+            SoftwareAes128.encrypt_block(key, block);
+            block[0] ^= 0x01;
+        }
+    }
+
+    assert!(od_crypto_rust::verify_block_cipher128_matches_software(
+        &SoftwareAes128
+    ));
+    assert!(!od_crypto_rust::verify_block_cipher128_matches_software(
+        &CorruptAes
+    ));
+}
+
+#[test]
+fn od184_handshakes_execute_injected_block_cipher128() {
+    use core::cell::Cell;
+    use od_crypto_rust::handshake::{
+        Sec2AuthClient, Sec2AuthDevice, Sec2ClaimClient, Sec2ClaimDevice, V1AuthClient,
+    };
+    use od_crypto_rust::{BlockCipher128, SoftwareAes128};
+
+    struct CountingAes {
+        blocks: Cell<usize>,
+    }
+    impl BlockCipher128 for CountingAes {
+        fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+            self.blocks.set(self.blocks.get() + 1);
+            SoftwareAes128.encrypt_block(key, block);
+        }
+    }
+
+    let engine = CountingAes {
+        blocks: Cell::new(0),
+    };
+    let key = [0x21u8; 16];
+    let uid = [0x32u8; 8];
+    let nc = [0x43u8; 16];
+    let nd = [0x54u8; 16];
+    let qc = [0x65u8; 64];
+    let qd = [0x76u8; 64];
+    let z = [0x87u8; 32];
+    let k_new = [0x98u8; 16];
+
+    // 1. V1AuthClient uses injected engine for challenge MAC + session key/id + server proof.
+    let mut v1_cli = V1AuthClient::new(key);
+    let mut challenge_reply = [0u8; 23];
+    challenge_reply[0] = 0x00;
+    challenge_reply[1] = 0x50;
+    challenge_reply[2] = od_proto::generated::wire_constants::AUTH_STATUS_CHALLENGE as u8;
+    challenge_reply[3..19].copy_from_slice(&nd);
+    challenge_reply[19..23].copy_from_slice(&v1::V1_DEFAULT_DEVICE_ID);
+    let mut step2 = [0u8; 34];
+    let n = v1_cli
+        .handle_challenge_with_nonce_and_engine::<_, ()>(&engine, nc, &challenge_reply, &mut step2)
+        .unwrap();
+    assert_eq!(n, 34);
+    let expected_sk = v1::derive_session_key(&key, &nc, &nd, &v1::V1_DEFAULT_DEVICE_ID);
+    let expected_proof = v1::server_proof(&expected_sk, &nd, &nc, &v1::V1_DEFAULT_DEVICE_ID);
+    let mut proof_reply = [0u8; 19];
+    proof_reply[0] = 0x00;
+    proof_reply[1] = 0x50;
+    proof_reply[2] = 0x00;
+    proof_reply[3..19].copy_from_slice(&expected_proof);
+    let sess = v1_cli
+        .verify_proof_with_engine::<_, ()>(&engine, &proof_reply)
+        .unwrap();
+    assert_eq!(sess.session_key, expected_sk);
+    let after_v1 = engine.blocks.get();
+    assert!(after_v1 > 0);
+
+    // 2. SEC2 claim device + client execute injected engine end-to-end.
+    let mut claim_dev = Sec2ClaimDevice::new(uid, 0, 120);
+    claim_dev.set_claim_mode(true);
+    let mut claim_cli = Sec2ClaimClient::new(uid, qc, nc);
+    let mut begin_body = [0u8; 66];
+    let bl = claim_cli.encode_begin_body(80, &mut begin_body).unwrap();
+    let mut begin_reply = [0u8; 81];
+    let brl = claim_dev
+        .handle_begin_with_engine(
+            &engine,
+            &begin_body[..bl],
+            qd,
+            nd,
+            k_new,
+            |_| Ok::<_, ()>(z),
+            &mut begin_reply,
+        )
+        .unwrap();
+    let mut nonce_body = [0u8; 16];
+    let nl = claim_cli
+        .handle_begin_reply(&begin_reply[..brl], |_| Ok::<_, ()>(z), &mut nonce_body)
+        .unwrap();
+    let mut nonce_reply = [0u8; 44];
+    let (nrl, dev_code) = claim_dev
+        .handle_nonce_with_engine::<_, ()>(&engine, &nonce_body[..nl], &mut nonce_reply)
+        .unwrap();
+    let mut confirm_body = [0u8; 16];
+    let (cl, cli_code) = claim_cli
+        .handle_nonce_reply_with_engine::<_, ()>(&engine, &nonce_reply[..nrl], &mut confirm_body)
+        .unwrap();
+    assert_eq!(dev_code, cli_code);
+    let mut confirm_reply = [0u8; 18];
+    let (crl, dev_out) = claim_dev
+        .handle_confirm::<()>(&confirm_body[..cl], &mut confirm_reply)
+        .unwrap();
+    let cli_out = claim_cli
+        .handle_confirm_reply::<()>(&confirm_reply[..crl])
+        .unwrap();
+    assert_eq!(dev_out.k_new, k_new);
+    assert_eq!(cli_out.k_new, k_new);
+    let after_claim = engine.blocks.get();
+    assert!(after_claim > after_v1);
+
+    // 3. SEC2 auth device + client execute injected engine end-to-end.
+    let mut auth_dev = Sec2AuthDevice::new_with_engine(&engine, uid, 0, &k_new, 120);
+    let mut auth_cli = Sec2AuthClient::new_with_engine(&engine, uid, &k_new, qc, nc);
+    let mut hello_body = [0u8; 82];
+    let hl = auth_cli.encode_hello_body(80, &mut hello_body).unwrap();
+    let mut hello_reply = [0u8; 81];
+    let hrl = auth_dev
+        .handle_hello_with_engine(
+            &engine,
+            &hello_body[..hl],
+            qd,
+            nd,
+            |_| Ok::<_, ()>(z),
+            &mut hello_reply,
+        )
+        .unwrap();
+    let mut fin_body = [0u8; 16];
+    let fl = auth_cli
+        .handle_hello_reply_with_engine(
+            &engine,
+            &hello_reply[..hrl],
+            |_| Ok::<_, ()>(z),
+            &mut fin_body,
+        )
+        .unwrap();
+    let mut fin_reply = [0u8; 18];
+    let (frl, dev_auth) = auth_dev
+        .handle_finish::<()>(&fin_body[..fl], &mut fin_reply)
+        .unwrap();
+    let cli_auth = auth_cli
+        .handle_finish_reply::<()>(&fin_reply[..frl])
+        .unwrap();
+    assert_eq!(dev_auth.session_keys.k_h2d, cli_auth.session_keys.k_h2d);
+    assert_eq!(dev_auth.session_keys.k_d2h, cli_auth.session_keys.k_d2h);
+    assert!(engine.blocks.get() > after_claim);
+}

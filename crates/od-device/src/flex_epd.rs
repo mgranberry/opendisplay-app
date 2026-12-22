@@ -272,6 +272,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     stage_len: usize,
     config_blob: &'a [u8],
     inflater: Option<&'a mut BoundedZlibInflater>,
+    telemetry: Option<&'a crate::power::BoardTelemetry>,
     active_mode_offset: usize,
     active_mode_len: usize,
     active_mode_in_stage: bool,
@@ -350,6 +351,7 @@ where
             stage_len: 0,
             config_blob,
             inflater: None,
+            telemetry: None,
             active_mode_offset: 0,
             active_mode_len: 0,
             active_mode_in_stage: false,
@@ -422,6 +424,7 @@ where
             stage_len: self.stage_len,
             config_blob: self.config_blob,
             inflater: self.inflater,
+            telemetry: self.telemetry,
             active_mode_offset: self.active_mode_offset,
             active_mode_len: self.active_mode_len,
             active_mode_in_stage: self.active_mode_in_stage,
@@ -464,6 +467,13 @@ where
     /// `DisplayMode` sequences and `DisplayLut` tables without stack allocation.
     pub fn with_inflater(mut self, inflater: &'a mut BoundedZlibInflater) -> Self {
         self.inflater = Some(inflater);
+        self
+    }
+
+    /// Attach the board's [`crate::power::BoardTelemetry`] so every EPD refresh
+    /// automatically marks `epd_refresh_active` for idle-OCV battery holdoff (`OD-185`).
+    pub fn with_telemetry(mut self, telemetry: &'a crate::power::BoardTelemetry) -> Self {
+        self.telemetry = Some(telemetry);
         self
     }
 
@@ -1721,6 +1731,19 @@ where
     }
 
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
+        struct EpdRefreshGuard<'a>(Option<&'a crate::power::BoardTelemetry>);
+        impl Drop for EpdRefreshGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(tel) = self.0 {
+                    tel.set_epd_refresh_active(false);
+                }
+            }
+        }
+        if let Some(tel) = self.telemetry {
+            tel.set_epd_refresh_active(true);
+        }
+        let _refresh_guard = EpdRefreshGuard(self.telemetry);
+
         let res = async {
             self.flush_stage().await?;
             if self.plane_remaining != 0

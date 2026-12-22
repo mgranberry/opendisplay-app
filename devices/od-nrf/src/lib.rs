@@ -5,6 +5,8 @@
 
 pub mod crypto;
 pub mod hfclk;
+#[cfg(feature = "ota")]
+pub mod ota;
 pub mod timeslot_flash;
 
 pub mod power {

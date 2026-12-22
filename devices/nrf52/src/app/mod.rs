@@ -277,6 +277,7 @@ where
         )
         .with_optional_secondary_spi(self.spi2)
         .with_inflater(FLEX_INFLATER.take())
+        .with_telemetry(&TELEMETRY)
     }
 }
 
@@ -467,7 +468,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             device,
             ble_sink,
             &mut ble_persistence,
-            crate::ota::NrfOtaSink::new_for_transport(shared_flash, 1),
+            crate::ota::new_sink_for_transport(shared_flash, 1),
         );
 
         let thread_start = thread_radio.and_then(|(radio, seed)| {
@@ -498,7 +499,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     board: app_cfg.board,
                 },
             };
-            let mut thread_ota_sink = crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
+            let mut thread_ota_sink = crate::ota::new_sink_for_transport(shared_flash, 2);
 
             crate::usb_println!(
                 "radio: starting concurrent BLE + Thread (udp={} ble_advisory={})",
@@ -546,7 +547,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             device,
             sink,
             &mut persistence,
-            crate::ota::NrfOtaSink::new(shared_flash),
+            crate::ota::new_sink(shared_flash),
         )
         .await;
         crate::usb_println!("ble: runner exited unexpectedly, rebooting");
@@ -670,7 +671,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             board: Some("en04"),
         },
     };
-    let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
+    let mut ota_sink = crate::ota::new_sink(shared_flash);
     let confirm_trial_fut = async {
         // Wait for local transport readiness (does not require an external
         // border router), then retry trial confirmation whenever battery/write

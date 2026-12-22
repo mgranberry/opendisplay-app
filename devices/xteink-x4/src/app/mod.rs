@@ -496,7 +496,8 @@ pub async fn run(
     let mut sink =
         FlexDisplaySink::with_power_gate(spi, dc, rst, busy, power_gate, stage, active_slice)
             .with_optional_secondary_spi(spi2)
-            .with_inflater(FLEX_INFLATER.take());
+            .with_inflater(FLEX_INFLATER.take())
+            .with_telemetry(&TELEMETRY);
     let boot_display = app_cfg
         .display
         .for_boot_screen(sink.has_color_scheme(wire::ColorScheme::Gray4 as u8));

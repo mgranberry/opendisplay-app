@@ -15,7 +15,7 @@ use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
 use od_proto::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 
 use crate::sec2::{self, SessionKeys, POINT_LEN, UID_LEN};
-use crate::{ct_eq, v1};
+use crate::{ct_eq, v1, BlockCipher128, SoftwareAes128};
 
 /// Key slot holding the active v1 session key or SEC2 H->D directional key.
 pub const H2D_KEY_SLOT: KeySlot = KeySlot(0);
@@ -170,10 +170,12 @@ impl V1AuthClient {
         Ok(2)
     }
 
-    /// Processes the Step 1 challenge reply and encodes the 34-byte Step 2 request.
-    pub fn handle_challenge<B: CryptoBackend>(
+    /// Processes the Step 1 challenge reply and encodes the 34-byte Step 2 request
+    /// using the supplied [`BlockCipher128`] (e.g. hardware AES-128).
+    pub fn handle_challenge_with_engine<B: CryptoBackend, A: BlockCipher128 + ?Sized>(
         &mut self,
         backend: &mut B,
+        engine: &A,
         reply: &[u8],
         out: &mut [u8],
     ) -> Result<usize, HandshakeError<B::Error>> {
@@ -181,12 +183,24 @@ impl V1AuthClient {
         backend
             .fill_random(&mut client_nonce)
             .map_err(HandshakeError::Backend)?;
-        self.handle_challenge_with_nonce(client_nonce, reply, out)
+        self.handle_challenge_with_nonce_and_engine(engine, client_nonce, reply, out)
     }
 
-    /// Deterministic variant of [`Self::handle_challenge`] for vector and replay tests.
-    pub fn handle_challenge_with_nonce<E>(
+    /// Processes the Step 1 challenge reply and encodes the 34-byte Step 2 request.
+    pub fn handle_challenge<B: CryptoBackend>(
         &mut self,
+        backend: &mut B,
+        reply: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<B::Error>> {
+        self.handle_challenge_with_engine(backend, &SoftwareAes128, reply, out)
+    }
+
+    /// Deterministic variant of [`Self::handle_challenge_with_engine`] using the supplied
+    /// [`BlockCipher128`].
+    pub fn handle_challenge_with_nonce_and_engine<A: BlockCipher128 + ?Sized, E>(
+        &mut self,
+        engine: &A,
         client_nonce: [u8; 16],
         reply: &[u8],
         out: &mut [u8],
@@ -205,7 +219,13 @@ impl V1AuthClient {
             Response::AuthStatus(code) => return Err(HandshakeError::Rejected(code)),
             _ => return Err(HandshakeError::MalformedFrame),
         };
-        let mac = v1::challenge_response(&self.key, &server_nonce, &client_nonce, &device_id);
+        let mac = v1::challenge_response_with_engine(
+            engine,
+            &self.key,
+            &server_nonce,
+            &client_nonce,
+            &device_id,
+        );
         self.pending = Some(V1Pending {
             server_nonce,
             client_nonce,
@@ -218,9 +238,23 @@ impl V1AuthClient {
         Ok(34)
     }
 
-    /// Processes the Step 2 reply, verifies mutual-auth proof when present, and returns
-    /// the derived [`V1SessionState`] (caller installs `session_key` into [`H2D_KEY_SLOT`]).
-    pub fn verify_proof<E>(&mut self, reply: &[u8]) -> Result<V1SessionState, HandshakeError<E>> {
+    /// Deterministic variant of [`Self::handle_challenge`] for vector and replay tests.
+    pub fn handle_challenge_with_nonce<E>(
+        &mut self,
+        client_nonce: [u8; 16],
+        reply: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        self.handle_challenge_with_nonce_and_engine(&SoftwareAes128, client_nonce, reply, out)
+    }
+
+    /// Processes the Step 2 reply using the supplied [`BlockCipher128`], verifies mutual-auth
+    /// proof when present, and returns the derived [`V1SessionState`].
+    pub fn verify_proof_with_engine<A: BlockCipher128 + ?Sized, E>(
+        &mut self,
+        engine: &A,
+        reply: &[u8],
+    ) -> Result<V1SessionState, HandshakeError<E>> {
         let pending = self.pending.take().ok_or(HandshakeError::InvalidState)?;
         let decoded = ResponseDecoder::decode(
             CommandOpcode(wire::CMD_AUTHENTICATE as u16),
@@ -229,18 +263,24 @@ impl V1AuthClient {
         )
         .map_err(HandshakeError::Decode)?;
 
-        let session_key = v1::derive_session_key(
+        let session_key = v1::derive_session_key_with_engine(
+            engine,
             &self.key,
             &pending.client_nonce,
             &pending.server_nonce,
             &pending.device_id,
         );
-        let session_id =
-            v1::derive_session_id(&session_key, &pending.client_nonce, &pending.server_nonce);
+        let session_id = v1::derive_session_id_with_engine(
+            engine,
+            &session_key,
+            &pending.client_nonce,
+            &pending.server_nonce,
+        );
 
         match decoded {
             Response::AuthProof { server_proof } => {
-                let expected = v1::server_proof(
+                let expected = v1::server_proof_with_engine(
+                    engine,
                     &session_key,
                     &pending.server_nonce,
                     &pending.client_nonce,
@@ -261,6 +301,12 @@ impl V1AuthClient {
             tx_counter: 0,
             last_rx_counter: 0,
         })
+    }
+
+    /// Processes the Step 2 reply, verifies mutual-auth proof when present, and returns
+    /// the derived [`V1SessionState`] (caller installs `session_key` into [`H2D_KEY_SLOT`]).
+    pub fn verify_proof<E>(&mut self, reply: &[u8]) -> Result<V1SessionState, HandshakeError<E>> {
+        self.verify_proof_with_engine(&SoftwareAes128, reply)
     }
 }
 
@@ -461,10 +507,11 @@ impl Sec2ClaimDevice {
         }
     }
 
-    /// Handles `CLAIM_BEGIN` (`sub_op = 0x01`) body `[version:1][frag_max:1][Qc:64]`.
-    /// Writes 81-byte D->H body `[dflags:1][Qd:64][Cd:16]` into `out`.
-    pub fn handle_begin<E>(
+    /// Handles `CLAIM_BEGIN` (`sub_op = 0x01`) using the supplied [`BlockCipher128`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_begin_with_engine<A: BlockCipher128 + ?Sized, E>(
         &mut self,
+        engine: &A,
         body: &[u8],
         qd: [u8; POINT_LEN],
         nd: [u8; 16],
@@ -485,7 +532,7 @@ impl Sec2ClaimDevice {
         }
         let qc: [u8; POINT_LEN] = body[2..2 + POINT_LEN].try_into().expect("64-byte Qc");
         let z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
-        let cd = sec2::commitment(&nd, &self.uid, &qd, &qc);
+        let cd = sec2::commitment_with_engine(engine, &nd, &self.uid, &qd, &qc);
         self.state = ClaimDevState::AwaitNonce {
             qc,
             qd,
@@ -499,10 +546,24 @@ impl Sec2ClaimDevice {
         Ok(1 + POINT_LEN + 16)
     }
 
-    /// Handles `CLAIM_NONCE` (`sub_op = 0x02`) body `[Nc:16]`.
-    /// Writes 44-byte D->H body `[Nd:16][W:28]` into `out` and returns the 6-digit display code.
-    pub fn handle_nonce<E>(
+    /// Handles `CLAIM_BEGIN` (`sub_op = 0x01`) body `[version:1][frag_max:1][Qc:64]`.
+    /// Writes 81-byte D->H body `[dflags:1][Qd:64][Cd:16]` into `out`.
+    pub fn handle_begin<E>(
         &mut self,
+        body: &[u8],
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        k_new: [u8; CRYPTO_KEY_LEN],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        self.handle_begin_with_engine(&SoftwareAes128, body, qd, nd, k_new, ecdh_z, out)
+    }
+
+    /// Handles `CLAIM_NONCE` (`sub_op = 0x02`) using the supplied [`BlockCipher128`].
+    pub fn handle_nonce_with_engine<A: BlockCipher128 + ?Sized, E>(
+        &mut self,
+        engine: &A,
         body: &[u8],
         out: &mut [u8],
     ) -> Result<(usize, u32), HandshakeError<E>> {
@@ -525,17 +586,20 @@ impl Sec2ClaimDevice {
         };
         let nc: [u8; 16] = body.try_into().expect("16-byte Nc");
         let tc = sec2::claim_transcript(self.dflags, &self.uid, &qc, &qd, &nc, &nd);
-        let prk = sec2::extract(None, &z);
-        let k_wrap =
-            sec2::kdf(&prk, "OD2/wrap", &tc).map_err(|_| HandshakeError::MalformedFrame)?;
-        let wrapped = sec2::wrap_claim_key(&k_wrap, &self.uid, &k_new);
-        let code = sec2::code_from_raw(&sec2::code_raw(&nc, &self.uid, &qc, &qd, &nd));
-        let kh = sec2::key_hierarchy(&k_new, &self.uid);
-        let tag_c = sec2::kdf(&kh.k_conf, "OD2/claim-c", &tc)
+        let prk = sec2::extract_with_engine(engine, None, &z);
+        let k_wrap = sec2::kdf_with_engine(engine, &prk, "OD2/wrap", &tc)
             .map_err(|_| HandshakeError::MalformedFrame)?;
-        let tag_d = sec2::kdf(&kh.k_conf, "OD2/claim-d", &tc)
+        let wrapped = sec2::wrap_claim_key_with_engine(engine, &k_wrap, &self.uid, &k_new);
+        let code = sec2::code_from_raw(&sec2::code_raw_with_engine(
+            engine, &nc, &self.uid, &qc, &qd, &nd,
+        ));
+        let kh = sec2::key_hierarchy_with_engine(engine, &k_new, &self.uid);
+        let tag_c = sec2::kdf_with_engine(engine, &kh.k_conf, "OD2/claim-c", &tc)
             .map_err(|_| HandshakeError::MalformedFrame)?;
-        let keys = sec2::session_keys(&prk, &tc).map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d = sec2::kdf_with_engine(engine, &kh.k_conf, "OD2/claim-d", &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys_with_engine(engine, &prk, &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
 
         out[..16].copy_from_slice(&nd);
         out[16..16 + SEC2_WRAPPED_KEY_LEN].copy_from_slice(&wrapped);
@@ -547,6 +611,16 @@ impl Sec2ClaimDevice {
             code,
         };
         Ok((16 + SEC2_WRAPPED_KEY_LEN, code))
+    }
+
+    /// Handles `CLAIM_NONCE` (`sub_op = 0x02`) body `[Nc:16]`.
+    /// Writes 44-byte D->H body `[Nd:16][W:28]` into `out` and returns the 6-digit display code.
+    pub fn handle_nonce<E>(
+        &mut self,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, u32), HandshakeError<E>> {
+        self.handle_nonce_with_engine(&SoftwareAes128, body, out)
     }
 
     /// Handles `CLAIM_CONFIRM` (`sub_op = 0x03`) body `[tag_c:16]`.
@@ -662,10 +736,10 @@ impl Sec2ClaimClient {
         Ok(16)
     }
 
-    /// Processes `CLAIM_NONCE` D->H body (44 B), verifies `Cd`, unwraps `K_new`,
-    /// encodes `CLAIM_CONFIRM` H->D body (16 B = `tag_c`), and returns `(len, code)`.
-    pub fn handle_nonce_reply<E>(
+    /// Processes `CLAIM_NONCE` D->H body (44 B) using the supplied [`BlockCipher128`].
+    pub fn handle_nonce_reply_with_engine<A: BlockCipher128 + ?Sized, E>(
         &mut self,
+        engine: &A,
         reply_body: &[u8],
         out_confirm_body: &mut [u8],
     ) -> Result<(usize, u32), HandshakeError<E>> {
@@ -676,31 +750,42 @@ impl Sec2ClaimClient {
             return Err(HandshakeError::BufferTooSmall);
         }
         let nd: [u8; 16] = reply_body[..16].try_into().expect("16-byte Nd");
-        let expected_cd = sec2::commitment(&nd, &self.uid, &self.qd, &self.qc);
+        let expected_cd = sec2::commitment_with_engine(engine, &nd, &self.uid, &self.qd, &self.qc);
         if !ct_eq(&self.cd, &expected_cd) {
             return Err(HandshakeError::CommitmentMismatch);
         }
         let tc = sec2::claim_transcript(self.dflags, &self.uid, &self.qc, &self.qd, &self.nc, &nd);
-        let prk = sec2::extract(None, &self.z);
-        let k_wrap =
-            sec2::kdf(&prk, "OD2/wrap", &tc).map_err(|_| HandshakeError::MalformedFrame)?;
+        let prk = sec2::extract_with_engine(engine, None, &self.z);
+        let k_wrap = sec2::kdf_with_engine(engine, &prk, "OD2/wrap", &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
         let wrapped: [u8; SEC2_WRAPPED_KEY_LEN] = reply_body[16..16 + SEC2_WRAPPED_KEY_LEN]
             .try_into()
             .expect("28-byte W");
-        self.k_new = sec2::unwrap_claim_key(&k_wrap, &self.uid, &wrapped)
+        self.k_new = sec2::unwrap_claim_key_with_engine(engine, &k_wrap, &self.uid, &wrapped)
             .ok_or(HandshakeError::UnwrapFailed)?;
-        self.code = sec2::code_from_raw(&sec2::code_raw(
-            &self.nc, &self.uid, &self.qc, &self.qd, &nd,
+        self.code = sec2::code_from_raw(&sec2::code_raw_with_engine(
+            engine, &self.nc, &self.uid, &self.qc, &self.qd, &nd,
         ));
-        let kh = sec2::key_hierarchy(&self.k_new, &self.uid);
-        let tag_c = sec2::kdf(&kh.k_conf, "OD2/claim-c", &tc)
+        let kh = sec2::key_hierarchy_with_engine(engine, &self.k_new, &self.uid);
+        let tag_c = sec2::kdf_with_engine(engine, &kh.k_conf, "OD2/claim-c", &tc)
             .map_err(|_| HandshakeError::MalformedFrame)?;
-        let tag_d = sec2::kdf(&kh.k_conf, "OD2/claim-d", &tc)
+        let tag_d = sec2::kdf_with_engine(engine, &kh.k_conf, "OD2/claim-d", &tc)
             .map_err(|_| HandshakeError::MalformedFrame)?;
-        let keys = sec2::session_keys(&prk, &tc).map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys_with_engine(engine, &prk, &tc)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
         out_confirm_body[..16].copy_from_slice(&tag_c);
         self.pending_confirm = Some((keys, tag_d));
         Ok((16, self.code))
+    }
+
+    /// Processes `CLAIM_NONCE` D->H body (44 B), verifies `Cd`, unwraps `K_new`,
+    /// encodes `CLAIM_CONFIRM` H->D body (16 B = `tag_c`), and returns `(len, code)`.
+    pub fn handle_nonce_reply<E>(
+        &mut self,
+        reply_body: &[u8],
+        out_confirm_body: &mut [u8],
+    ) -> Result<(usize, u32), HandshakeError<E>> {
+        self.handle_nonce_reply_with_engine(&SoftwareAes128, reply_body, out_confirm_body)
     }
 
     /// Processes `CLAIM_CONFIRM` D->H body (18 B) and verifies `tag_d`.
@@ -749,13 +834,14 @@ pub struct Sec2AuthDevice {
 }
 
 impl Sec2AuthDevice {
-    pub fn new(
+    pub fn new_with_engine<A: BlockCipher128 + ?Sized>(
+        engine: &A,
         uid: [u8; UID_LEN],
         dflags: u8,
         k_dev: &[u8; CRYPTO_KEY_LEN],
         session_timeout_s: u16,
     ) -> Self {
-        let kh = sec2::key_hierarchy(k_dev, &uid);
+        let kh = sec2::key_hierarchy_with_engine(engine, k_dev, &uid);
         Self {
             uid,
             dflags,
@@ -765,10 +851,20 @@ impl Sec2AuthDevice {
         }
     }
 
-    /// Handles `AUTH_HELLO` (`sub_op = 0x01`) body (82 B): `[version:1][frag_max:1][Qc:64][Nc:16]`.
-    /// Writes 81-byte D->H body `[dflags:1][Qd:64][Nd:16]` into `out`.
-    pub fn handle_hello<E>(
+    pub fn new(
+        uid: [u8; UID_LEN],
+        dflags: u8,
+        k_dev: &[u8; CRYPTO_KEY_LEN],
+        session_timeout_s: u16,
+    ) -> Self {
+        Self::new_with_engine(&SoftwareAes128, uid, dflags, k_dev, session_timeout_s)
+    }
+
+    /// Handles `AUTH_HELLO` (`sub_op = 0x01`) using the supplied [`BlockCipher128`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_hello_with_engine<A: BlockCipher128 + ?Sized, E>(
         &mut self,
+        engine: &A,
         body: &[u8],
         qd: [u8; POINT_LEN],
         nd: [u8; 16],
@@ -788,18 +884,32 @@ impl Sec2AuthDevice {
             .expect("16-byte Nc");
         let z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
         let ta = sec2::auth_transcript(self.dflags, &self.uid, &qc, &qd, &nc, &nd);
-        let prk = sec2::extract(Some(&self.k_ext), &z);
-        let tag_c =
-            sec2::kdf(&prk, "OD2/auth-c", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
-        let tag_d =
-            sec2::kdf(&prk, "OD2/auth-d", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
-        let keys = sec2::session_keys(&prk, &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        let prk = sec2::extract_with_engine(engine, Some(&self.k_ext), &z);
+        let tag_c = sec2::kdf_with_engine(engine, &prk, "OD2/auth-c", &ta)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d = sec2::kdf_with_engine(engine, &prk, "OD2/auth-d", &ta)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys_with_engine(engine, &prk, &ta)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
         self.pending = Some((keys, tag_c, tag_d));
 
         out[0] = self.dflags;
         out[1..1 + POINT_LEN].copy_from_slice(&qd);
         out[1 + POINT_LEN..1 + POINT_LEN + 16].copy_from_slice(&nd);
         Ok(1 + POINT_LEN + 16)
+    }
+
+    /// Handles `AUTH_HELLO` (`sub_op = 0x01`) body (82 B): `[version:1][frag_max:1][Qc:64][Nc:16]`.
+    /// Writes 81-byte D->H body `[dflags:1][Qd:64][Nd:16]` into `out`.
+    pub fn handle_hello<E>(
+        &mut self,
+        body: &[u8],
+        qd: [u8; POINT_LEN],
+        nd: [u8; 16],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        self.handle_hello_with_engine(&SoftwareAes128, body, qd, nd, ecdh_z, out)
     }
 
     /// Handles `AUTH_FINISH` (`sub_op = 0x02`) body (16 B = `tag_c`).
@@ -842,13 +952,14 @@ pub struct Sec2AuthClient {
 }
 
 impl Sec2AuthClient {
-    pub fn new(
+    pub fn new_with_engine<A: BlockCipher128 + ?Sized>(
+        engine: &A,
         uid: [u8; UID_LEN],
         k_dev: &[u8; CRYPTO_KEY_LEN],
         qc: [u8; POINT_LEN],
         nc: [u8; 16],
     ) -> Self {
-        let kh = sec2::key_hierarchy(k_dev, &uid);
+        let kh = sec2::key_hierarchy_with_engine(engine, k_dev, &uid);
         Self {
             uid,
             k_ext: kh.k_ext,
@@ -856,6 +967,15 @@ impl Sec2AuthClient {
             nc,
             pending: None,
         }
+    }
+
+    pub fn new(
+        uid: [u8; UID_LEN],
+        k_dev: &[u8; CRYPTO_KEY_LEN],
+        qc: [u8; POINT_LEN],
+        nc: [u8; 16],
+    ) -> Self {
+        Self::new_with_engine(&SoftwareAes128, uid, k_dev, qc, nc)
     }
 
     /// Encodes `AUTH_HELLO` H->D body (82 B): `[version:1][frag_max:1][Qc:64][Nc:16]`.
@@ -874,9 +994,10 @@ impl Sec2AuthClient {
         Ok(2 + POINT_LEN + 16)
     }
 
-    /// Processes `AUTH_HELLO` D->H body (81 B) and encodes `AUTH_FINISH` H->D body (16 B = `tag_c`).
-    pub fn handle_hello_reply<E>(
+    /// Processes `AUTH_HELLO` D->H body (81 B) using the supplied [`BlockCipher128`].
+    pub fn handle_hello_reply_with_engine<A: BlockCipher128 + ?Sized, E>(
         &mut self,
+        engine: &A,
         reply_body: &[u8],
         ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
         out_finish_body: &mut [u8],
@@ -894,15 +1015,26 @@ impl Sec2AuthClient {
             .expect("16-byte Nd");
         let z = ecdh_z(&qd).map_err(HandshakeError::Backend)?;
         let ta = sec2::auth_transcript(dflags, &self.uid, &self.qc, &qd, &self.nc, &nd);
-        let prk = sec2::extract(Some(&self.k_ext), &z);
-        let tag_c =
-            sec2::kdf(&prk, "OD2/auth-c", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
-        let tag_d =
-            sec2::kdf(&prk, "OD2/auth-d", &ta).map_err(|_| HandshakeError::MalformedFrame)?;
-        let keys = sec2::session_keys(&prk, &ta).map_err(|_| HandshakeError::MalformedFrame)?;
+        let prk = sec2::extract_with_engine(engine, Some(&self.k_ext), &z);
+        let tag_c = sec2::kdf_with_engine(engine, &prk, "OD2/auth-c", &ta)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d = sec2::kdf_with_engine(engine, &prk, "OD2/auth-d", &ta)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = sec2::session_keys_with_engine(engine, &prk, &ta)
+            .map_err(|_| HandshakeError::MalformedFrame)?;
         out_finish_body[..16].copy_from_slice(&tag_c);
         self.pending = Some((keys, tag_d));
         Ok(16)
+    }
+
+    /// Processes `AUTH_HELLO` D->H body (81 B) and encodes `AUTH_FINISH` H->D body (16 B = `tag_c`).
+    pub fn handle_hello_reply<E>(
+        &mut self,
+        reply_body: &[u8],
+        ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
+        out_finish_body: &mut [u8],
+    ) -> Result<usize, HandshakeError<E>> {
+        self.handle_hello_reply_with_engine(&SoftwareAes128, reply_body, ecdh_z, out_finish_body)
     }
 
     /// Processes `AUTH_FINISH` D->H body (18 B) and verifies `tag_d`.

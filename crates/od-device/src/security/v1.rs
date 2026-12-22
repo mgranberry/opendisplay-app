@@ -12,7 +12,7 @@
 
 use core::fmt;
 
-use od_crypto_rust::{ct_eq, v1};
+use od_crypto_rust::{ct_eq, v1, BlockCipher128, SoftwareAes128};
 use od_proto::config::FlexEnvelope;
 use od_proto::crypto::{
     CryptoBackend, CryptoOpenError, KeySlot, CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN,
@@ -354,6 +354,49 @@ impl DeviceAuthSession {
     }
 
     /// Dispatches a `CMD_AUTHENTICATE` (`0x0050`) frame through the shared session
+    /// handler using the board's injected [`crate::control::BoardCrypto`] (hardware TRNG
+    /// + hardware AES-128 when available) (`OD-184`).
+    pub fn dispatch_auth_frame_with_crypto<C: crate::control::BoardCrypto + ?Sized>(
+        &mut self,
+        frame: &[u8],
+        now_ms: u64,
+        crypto: &mut C,
+        out: &mut [u8; 23],
+    ) -> Option<usize> {
+        if frame.len() < 2
+            || frame[0] != (wire::CMD_AUTHENTICATE >> 8) as u8
+            || frame[1] != (wire::CMD_AUTHENTICATE & 0xFF) as u8
+        {
+            return None;
+        }
+        let payload = &frame[2..];
+        let outcome = if payload.is_empty() {
+            // Step 1: only needs hardware TRNG, never AES.
+            self.handle_authenticate_with_rng_and_engine(
+                &SoftwareAes128,
+                |dest| crypto.fill_auth_random(dest),
+                payload,
+                now_ms,
+                out,
+            )
+        } else {
+            // Step 2: executes v1 KDF / CMAC / ECB over the board's BlockCipher128.
+            self.handle_authenticate_with_rng_and_engine(
+                crypto.aes_engine(),
+                |_| false,
+                payload,
+                now_ms,
+                out,
+            )
+        };
+        match outcome {
+            AuthStepOutcome::ChallengeIssued(n)
+            | AuthStepOutcome::Rejected(n)
+            | AuthStepOutcome::Authenticated { reply_len: n, .. } => Some(n),
+        }
+    }
+
+    /// Dispatches a `CMD_AUTHENTICATE` (`0x0050`) frame through the shared session
     /// handler used by BLE, TCP, and UDP (`A1`).
     ///
     /// Returns `Some(reply_len)` when `frame` is an auth command and a reply was
@@ -371,7 +414,13 @@ impl DeviceAuthSession {
         {
             return None;
         }
-        let outcome = self.handle_authenticate_with_rng(fill_random, &frame[2..], now_ms, out);
+        let outcome = self.handle_authenticate_with_rng_and_engine(
+            &SoftwareAes128,
+            fill_random,
+            &frame[2..],
+            now_ms,
+            out,
+        );
         match outcome {
             AuthStepOutcome::ChallengeIssued(n)
             | AuthStepOutcome::Rejected(n)
@@ -379,20 +428,18 @@ impl DeviceAuthSession {
         }
     }
 
-    /// Handles a `CMD_AUTHENTICATE` (`0x0050`) payload (everything after the 2-byte opcode).
-    ///
-    /// - Empty payload (`len == 0`): Step 1 — issues a 16-byte random server nonce + 4-byte device ID.
-    /// - 32-byte payload (`client_nonce[16] || challenge_response[16]`): Step 2 — verifies MAC,
-    ///   derives session key + session ID, and returns the 16-byte mutual-auth server proof.
-    pub fn handle_authenticate<B: CryptoBackend>(
+    /// Handles a `CMD_AUTHENTICATE` (`0x0050`) payload using the supplied [`BlockCipher128`].
+    pub fn handle_authenticate_with_engine<B: CryptoBackend, A: BlockCipher128 + ?Sized>(
         &mut self,
         backend: &mut B,
+        engine: &A,
         payload: &[u8],
         now_ms: u64,
         out: &mut [u8],
     ) -> Result<AuthStepOutcome, B::Error> {
         let mut rng_err = None;
-        let outcome = self.handle_authenticate_with_rng(
+        let outcome = self.handle_authenticate_with_rng_and_engine(
+            engine,
             |dest| match backend.fill_random(dest) {
                 Ok(()) => true,
                 Err(e) => {
@@ -410,8 +457,24 @@ impl DeviceAuthSession {
         Ok(outcome)
     }
 
-    fn handle_authenticate_with_rng(
+    /// Handles a `CMD_AUTHENTICATE` (`0x0050`) payload (everything after the 2-byte opcode).
+    ///
+    /// - Empty payload (`len == 0`): Step 1 — issues a 16-byte random server nonce + 4-byte device ID.
+    /// - 32-byte payload (`client_nonce[16] || challenge_response[16]`): Step 2 — verifies MAC,
+    ///   derives session key + session ID, and returns the 16-byte mutual-auth server proof.
+    pub fn handle_authenticate<B: CryptoBackend>(
         &mut self,
+        backend: &mut B,
+        payload: &[u8],
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Result<AuthStepOutcome, B::Error> {
+        self.handle_authenticate_with_engine(backend, &SoftwareAes128, payload, now_ms, out)
+    }
+
+    fn handle_authenticate_with_rng_and_engine<A: BlockCipher128 + ?Sized>(
+        &mut self,
+        engine: &A,
         fill_random: impl FnOnce(&mut [u8]) -> bool,
         payload: &[u8],
         now_ms: u64,
@@ -500,7 +563,8 @@ impl DeviceAuthSession {
 
         let client_nonce: [u8; 16] = payload[0..16].try_into().expect("16-byte client nonce");
         let received_mac = &payload[16..32];
-        let expected_mac = v1::challenge_response(
+        let expected_mac = v1::challenge_response_with_engine(
+            engine,
             &self.config.encryption_key,
             &pending.server_nonce,
             &client_nonce,
@@ -516,14 +580,21 @@ impl DeviceAuthSession {
             return AuthStepOutcome::Rejected(write_auth_status(out, cmd_hi, cmd_lo, status));
         }
 
-        let session_key = v1::derive_session_key(
+        let session_key = v1::derive_session_key_with_engine(
+            engine,
             &self.config.encryption_key,
             &client_nonce,
             &pending.server_nonce,
             &self.device_id,
         );
-        let session_id = v1::derive_session_id(&session_key, &client_nonce, &pending.server_nonce);
-        let server_proof = v1::server_proof(
+        let session_id = v1::derive_session_id_with_engine(
+            engine,
+            &session_key,
+            &client_nonce,
+            &pending.server_nonce,
+        );
+        let server_proof = v1::server_proof_with_engine(
+            engine,
             &session_key,
             &pending.server_nonce,
             &client_nonce,

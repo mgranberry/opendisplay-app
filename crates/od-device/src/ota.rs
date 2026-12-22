@@ -259,15 +259,39 @@ pub trait OtaSink {
     }
 
     /// Deterministic 32-byte identity hash for the currently running image (slot 0).
+    ///
+    /// Board OTA sinks should override this using [`build_identity_hash`] or
+    /// [`build_identity_hash_with_header`] with a build-unique identity (`OD_BUILD_IDENTITY`)
+    /// and/or running flash image header bytes so post-reboot hash verification detects
+    /// every firmware update (`OD-138`).
     fn running_image_hash(&self) -> [u8; SHA256_LEN] {
-        let mut h = Sha256::new();
-        h.update(b"rodie-active:");
-        let target_byte = self.target().map_or(0u8, |t| t as u8);
-        h.update(&[target_byte]);
-        h.update(b":");
-        h.update(env!("CARGO_PKG_VERSION").as_bytes());
-        h.finalize()
+        build_identity_hash(self.target(), env!("CARGO_PKG_VERSION").as_bytes())
     }
+}
+
+/// Computes a deterministic 32-byte slot-0 identity hash from target + build identity (`OD-138`).
+pub fn build_identity_hash(target: Option<OtaTarget>, build_identity: &[u8]) -> [u8; SHA256_LEN] {
+    build_identity_hash_with_header(target, build_identity, &[])
+}
+
+/// Computes a deterministic 32-byte slot-0 identity hash from target + build identity
+/// + optional running flash image header bytes (`OD-138`).
+pub fn build_identity_hash_with_header(
+    target: Option<OtaTarget>,
+    build_identity: &[u8],
+    header: &[u8],
+) -> [u8; SHA256_LEN] {
+    let mut h = Sha256::new();
+    h.update(b"rodie-active:");
+    let target_byte = target.map_or(0u8, |t| t as u8);
+    h.update(&[target_byte]);
+    h.update(b":");
+    h.update(build_identity);
+    if !header.is_empty() {
+        h.update(b":");
+        h.update(header);
+    }
+    h.finalize()
 }
 
 /// Default no-op OTA sink for targets that have not wired flash-slot updates yet.
@@ -2707,5 +2731,33 @@ mod loom_tests {
                 .expect("slot must be free after generation-fenced teardown");
             assert!(check.generation() >= 2);
         });
+    }
+}
+
+#[cfg(test)]
+mod build_identity_hash_tests {
+    use super::*;
+
+    #[test]
+    fn od138_build_identity_hash_is_deterministic_and_unique() {
+        let h1 = build_identity_hash(Some(OtaTarget::Nrf52840), b"od-device-nrf52:0.1.0:abc123");
+        let h2 = build_identity_hash(Some(OtaTarget::Nrf52840), b"od-device-nrf52:0.1.0:abc123");
+        let h3 = build_identity_hash(Some(OtaTarget::Nrf52840), b"od-device-nrf52:0.1.0:def456");
+        let h4 = build_identity_hash(Some(OtaTarget::Esp32C3), b"od-device-nrf52:0.1.0:abc123");
+        let h5 = build_identity_hash_with_header(
+            Some(OtaTarget::Esp32C3),
+            b"od-device-xteink-x4:0.1.0:abc123",
+            b"\xE9\x04\x02\x20",
+        );
+        let h6 = build_identity_hash_with_header(
+            Some(OtaTarget::Esp32C3),
+            b"od-device-xteink-x4:0.1.0:abc123",
+            b"\xE9\x04\x02\x21",
+        );
+
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h1, h4);
+        assert_ne!(h5, h6);
     }
 }

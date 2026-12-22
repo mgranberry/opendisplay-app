@@ -10,9 +10,10 @@ use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
 use od_device::lease::{LocalExclusiveOwner, LocalOwnerLease};
 use od_device::ota::{
-    confirm_partitioned_ota_with_retries, OtaBootState, OtaConfirmOutcome, OtaPartitionLayout,
-    OtaPartitionSummary, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
+    build_identity_hash_with_header, confirm_partitioned_ota_with_retries, OtaBootState,
+    OtaConfirmOutcome, OtaPartitionLayout, OtaPartitionSummary, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
 };
+use od_ota::sha256::SHA256_LEN;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
 /// Single-core static wrapper for [`LocalExclusiveOwner`] on ESP32-C3 (`riscv32imc`,
@@ -27,6 +28,7 @@ static OTA_SLOT: SingleCoreOwner = SingleCoreOwner(LocalExclusiveOwner::new());
 const SECTOR_SIZE: u32 = 4096;
 /// Write-staging buffer (256 B = 64 words, always 4-byte aligned for ROM flash writes).
 const STAGE_LEN: usize = 256;
+const BUILD_IDENTITY: &[u8] = env!("OD_BUILD_IDENTITY").as_bytes();
 
 fn inspect_partition_layout() -> Result<OtaPartitionLayout, ()> {
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
@@ -88,6 +90,7 @@ pub fn mark_ota_valid() -> OtaConfirmOutcome {
 /// (mutually exclusive with image inflate and config writes).
 pub struct EspOtaSink {
     slot_size: u32,
+    running_hash: [u8; SHA256_LEN],
     transport_tag: u8,
     active_lease: Option<LocalOwnerLease<'static>>,
     next_erase_offset: u32,
@@ -110,16 +113,32 @@ impl EspOtaSink {
         hw_sha: Option<&'static od_esp32::crypto::EspHwSha256<'static>>,
     ) -> Self {
         let mut slot_size = 0u32;
+        let mut header_buf = [0u8; 256];
+        let mut header_len = 0usize;
         let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
         if let Ok(mut flash) = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()) {
+            if let Ok(pt) = read_partition_table(&mut flash, &mut pt_buf) {
+                if let Ok(Some(booted)) = pt.booted_partition() {
+                    let mut region = booted.as_auto_flash_region(&mut flash);
+                    if region.read(0, &mut header_buf).is_ok() {
+                        header_len = header_buf.len();
+                    }
+                }
+            }
             if let Ok(mut updater) = OtaUpdater::new(&mut flash, &mut pt_buf) {
                 if let Ok((region, _)) = updater.next_partition() {
                     slot_size = region.capacity() as u32;
                 }
             }
         }
+        let running_hash = build_identity_hash_with_header(
+            Some(OtaTarget::Esp32C3),
+            BUILD_IDENTITY,
+            &header_buf[..header_len],
+        );
         Self {
             slot_size,
+            running_hash,
             transport_tag,
             active_lease: None,
             next_erase_offset: 0,
@@ -173,6 +192,10 @@ impl OtaSink for EspOtaSink {
 
     fn slot_size(&self) -> u32 {
         self.slot_size
+    }
+
+    fn running_image_hash(&self) -> [u8; SHA256_LEN] {
+        self.running_hash
     }
 
     async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {
@@ -307,7 +330,77 @@ impl OtaSink for EspOtaSink {
     }
 
     async fn erase_staged(&mut self) -> Result<(), OtaErrorCode> {
+        if self.slot_size == 0 {
+            return Err(OtaErrorCode::Unsupported);
+        }
+        let _temp_lease = if self.active_lease.is_none() {
+            Some(
+                OTA_SLOT
+                    .0
+                    .try_acquire(self.transport_tag)
+                    .ok_or(OtaErrorCode::Busy)?,
+            )
+        } else {
+            None
+        };
+
+        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+        let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
+            .map_err(|_| OtaErrorCode::FlashError)?;
+        let current_state = {
+            let mut updater =
+                OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
+            updater.current_ota_state()
+        };
+        match current_state {
+            // Never erase the rollback partition while running an unconfirmed trial image.
+            Ok(OtaImageState::PendingVerify) => return Err(OtaErrorCode::Busy),
+            // If `mark_staged_pending` already switched `otadata` to the inactive slot (`New`),
+            // revert `otadata` back to the currently booted partition before erasing the staged slot.
+            Ok(OtaImageState::New) => {
+                let booted_sub = read_partition_table(&mut flash, &mut pt_buf)
+                    .ok()
+                    .and_then(|pt| pt.booted_partition().ok().flatten())
+                    .and_then(|p| match p.partition_type() {
+                        PartitionType::App(sub) => Some(sub),
+                        _ => None,
+                    })
+                    .ok_or(OtaErrorCode::FlashError)?;
+                let mut updater = OtaUpdater::new(&mut flash, &mut pt_buf)
+                    .map_err(|_| OtaErrorCode::FlashError)?;
+                updater
+                    .ota_data()
+                    .map_err(|_| OtaErrorCode::FlashError)?
+                    .set_current_app_partition_with_state(booted_sub, OtaImageState::Valid)
+                    .map_err(|_| OtaErrorCode::FlashError)?;
+            }
+            Ok(OtaImageState::Valid | OtaImageState::Undefined)
+            | Err(esp_bootloader_esp_idf::partitions::Error::InvalidState) => {}
+            Ok(_) | Err(_) => return Err(OtaErrorCode::FlashError),
+        }
+
+        // Erase staged flash sectors in the inactive OTA partition (at minimum the first
+        // 4 KiB sector so any staged ESP-IDF image header is genuinely cleared in flash).
+        let mut updater =
+            OtaUpdater::new(&mut flash, &mut pt_buf).map_err(|_| OtaErrorCode::FlashError)?;
+        let (mut region, _) = updater
+            .next_partition()
+            .map_err(|_| OtaErrorCode::FlashError)?;
+        let erase_end = self
+            .stage_base
+            .next_multiple_of(SECTOR_SIZE)
+            .max(SECTOR_SIZE)
+            .min(region.capacity() as u32);
+        let mut offset = 0u32;
+        while offset < erase_end {
+            region
+                .erase(offset, offset + SECTOR_SIZE)
+                .map_err(|_| OtaErrorCode::FlashError)?;
+            offset += SECTOR_SIZE;
+        }
+
         self.stage_len = 0;
+        self.stage_base = 0;
         self.next_erase_offset = 0;
         self.staged_ready = false;
         self.active_lease = None;

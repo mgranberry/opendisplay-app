@@ -515,6 +515,45 @@ impl BoardTelemetry {
         self.usb_powered.store(usb_powered, Ordering::Relaxed);
     }
 
+    /// Seeds `policy` with the initial boot-time settled battery voltage (when already
+    /// measured) and the current `heavy_load_seq` (`OD-185`).
+    pub fn seed_battery_policy(&self, policy: &mut BatterySamplerPolicy) {
+        let initial_mv = self.snapshot().battery_mv;
+        if initial_mv > 0 {
+            policy.seed_idle_sample(initial_mv, self.heavy_load_seq());
+        }
+    }
+
+    /// Returns `true` when `policy` permits an idle-OCV ADC measurement at `now_ms`
+    /// given this telemetry's live heavy-load flags and burst sequence (`OD-185`).
+    pub fn can_sample_battery_now(&self, policy: &mut BatterySamplerPolicy, now_ms: u64) -> bool {
+        policy.can_sample_now(now_ms, self.is_heavy_load_active(), self.heavy_load_seq())
+    }
+
+    /// Feeds a scaled battery reading (`scaled_mv`) into `policy`, updating `battery_mv`
+    /// and `usb_powered` if the sample is accepted as idle-OCV, or preserving the last
+    /// settled voltage while still refreshing `usb_powered` if rejected (`OD-185`).
+    pub fn record_battery_sample(
+        &self,
+        policy: &mut BatterySamplerPolicy,
+        scaled_mv: u16,
+        now_ms: u64,
+        usb_powered: bool,
+    ) -> Option<u16> {
+        let settled = policy.observe(
+            scaled_mv,
+            now_ms,
+            self.is_heavy_load_active(),
+            self.heavy_load_seq(),
+        );
+        if let Some(mv) = settled {
+            self.update_power_direct_mv(mv, usb_powered);
+        } else {
+            self.update_usb_powered(usb_powered);
+        }
+        settled
+    }
+
     fn update_battery_mv(&self, mv: u16, usb_powered: bool) {
         self.battery_mv.store(mv, Ordering::Relaxed);
         self.usb_powered.store(usb_powered, Ordering::Relaxed);
@@ -1796,5 +1835,46 @@ mod tests {
             assert_eq!(exp_arm.miso_pull_up(), miso_pu);
             assert_eq!(exp_arm.busy_pull_down(), busy_pd);
         }
+    }
+
+    #[test]
+    fn od185_board_telemetry_battery_policy_helpers_holdoff_during_epd_and_ip_load() {
+        let tel = BoardTelemetry::new();
+        tel.update_power_direct_mv(4000, false);
+
+        let mut policy = BatterySamplerPolicy::new(5_000);
+        tel.seed_battery_policy(&mut policy);
+
+        // Idle initially -> sampling allowed.
+        assert!(tel.can_sample_battery_now(&mut policy, 1_000));
+
+        // EPD refresh active -> sampling blocked; sagged reading is ignored and last settled mV
+        // is preserved while `usb_powered` still updates.
+        tel.set_epd_refresh_active(true);
+        assert!(!tel.can_sample_battery_now(&mut policy, 2_000));
+        assert_eq!(
+            tel.record_battery_sample(&mut policy, 3500, 2_000, true),
+            Some(4000)
+        );
+        assert_eq!(tel.snapshot().battery_mv, 4000);
+        assert!(tel.snapshot().usb_powered);
+
+        // EPD refresh ends -> post-load settling holdoff blocks sampling for 5_000 ms.
+        tel.set_epd_refresh_active(false);
+        assert!(!tel.can_sample_battery_now(&mut policy, 2_500));
+        assert!(!tel.can_sample_battery_now(&mut policy, 7_499));
+        assert!(tel.can_sample_battery_now(&mut policy, 7_500));
+
+        // IP transfer active -> also blocks sampling and triggers holdoff on end.
+        tel.set_ip_transfer_active(true);
+        assert!(!tel.can_sample_battery_now(&mut policy, 8_000));
+        tel.set_ip_transfer_active(false);
+        assert!(!tel.can_sample_battery_now(&mut policy, 10_000));
+        assert!(tel.can_sample_battery_now(&mut policy, 15_000));
+
+        let settled = tel.record_battery_sample(&mut policy, 3960, 15_000, false);
+        assert!(settled.is_some());
+        assert_eq!(tel.snapshot().battery_mv, settled.unwrap());
+        assert!(!tel.snapshot().usb_powered);
     }
 }

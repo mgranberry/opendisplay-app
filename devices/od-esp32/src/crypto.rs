@@ -5,8 +5,8 @@
 //! - Always enabled: [`EspRngSource`] (hardware TRNG via `esp_hal::rng::Rng`) and
 //!   [`EspCryptoBackend`] (software AES-128 fallback).
 //! - `feature = "hw-aes"` (ESP32, S2, S3, C3, C5, C6, H2): [`EspHwAes`] wrapping
-//!   `esp_hal::aes::Aes` as [`od_crypto_rust::BlockCipher128`], plus boot-time HW-vs-SW
-//!   parity checks ([`verify_hw_aes_engine_matches_software`]).
+//!   `esp_hal::aes::Aes` as [`od_crypto_rust::BlockCipher128`], verified at boot via
+//!   [`od_crypto_rust::verify_block_cipher128_matches_software`].
 //! - `feature = "hw-sha"` (ESP32, S2, S3, C2, C3, C5, C6, H2): [`EspHwSha256`] wrapping
 //!   `esp_hal::sha::Sha` as [`od_ota::sha256::OtaHasher`], plus boot-time HW-vs-SW
 //!   parity check ([`verify_hw_sha256_matches_software`]).
@@ -23,6 +23,8 @@ use esp_hal::aes::Aes;
 #[cfg(feature = "hw-aes")]
 use esp_hal::peripherals::AES;
 use esp_hal::rng::Rng;
+#[cfg(feature = "hw-aes")]
+pub use od_crypto_rust::verify_block_cipher128_matches_software;
 #[cfg(feature = "hw-aes")]
 use od_crypto_rust::BlockCipher128;
 use od_crypto_rust::{RandomSource, RustCryptoBackend};
@@ -108,121 +110,11 @@ pub fn new_hw_crypto_backend<'d, const SLOTS: usize>(
     RustCryptoBackend::with_aes_engine(EspRngSource::new(), EspHwAes::new(aes))
 }
 
-/// Verifies on-chip that [`EspHwAes`] (ESP32 hardware AES-128 peripheral) produces
-/// bit-for-bit identical AES-128-CCM-12 seal/open and AES-128-CMAC transcript MAC output
-/// compared to pure-Rust [`od_crypto_rust::SoftwareAes128`] on the pinned v1 vector (`OD-28`).
+/// Verifies on-chip that [`EspHwCryptoBackend`]'s hardware AES-128 engine matches
+/// pure-Rust [`od_crypto_rust::SoftwareAes128`] via the shared SSOT parity check (`OD-184`).
 #[cfg(feature = "hw-aes")]
-pub fn verify_hw_aes_engine_matches_software(hw: &EspHwAes<'_>) -> bool {
-    const KEY: [u8; 16] = [
-        0x39, 0xf1, 0x68, 0x31, 0xc2, 0x60, 0x7a, 0xb5, 0x9e, 0xc8, 0x69, 0xde, 0xa5, 0x41, 0x87,
-        0xd0,
-    ];
-    const NONCE: [u8; 13] = [
-        0xa1, 0x17, 0x34, 0x6d, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07,
-    ];
-    const AAD: [u8; 2] = [0x00, 0x70];
-    const PLAINTEXT: [u8; 5] = [0x04, 0xde, 0xad, 0xbe, 0xef];
-    const EXPECTED_CT: [u8; 5] = [0x05, 0xc4, 0xa6, 0x35, 0x2d];
-    const EXPECTED_TAG: [u8; 12] = [
-        0xdd, 0x2e, 0x3c, 0x34, 0xc8, 0xdc, 0xf0, 0x5d, 0xa1, 0xd2, 0xc3, 0x38,
-    ];
-
-    let sw = od_crypto_rust::SoftwareAes128;
-    let mut hw_buf = PLAINTEXT;
-    let mut hw_tag = [0u8; 12];
-    let mut sw_buf = PLAINTEXT;
-    let mut sw_tag = [0u8; 12];
-    if od_crypto_rust::ccm_seal_in_place(hw, &KEY, &NONCE, &AAD, &mut hw_buf, &mut hw_tag).is_err()
-        || od_crypto_rust::ccm_seal_in_place(&sw, &KEY, &NONCE, &AAD, &mut sw_buf, &mut sw_tag)
-            .is_err()
-    {
-        return false;
-    }
-    if hw_buf != EXPECTED_CT || hw_tag != EXPECTED_TAG || hw_buf != sw_buf || hw_tag != sw_tag {
-        return false;
-    }
-    if od_crypto_rust::ccm_open_in_place(hw, &KEY, &NONCE, &AAD, &mut hw_buf, &hw_tag).is_err()
-        || hw_buf != PLAINTEXT
-    {
-        return false;
-    }
-
-    let mut hw_mac = [0u8; 16];
-    let mut sw_mac = [0u8; 16];
-    od_crypto_rust::cmac_transcript(hw, &KEY, b"od28-hw-sw-parity", &mut hw_mac);
-    od_crypto_rust::cmac_transcript(&sw, &KEY, b"od28-hw-sw-parity", &mut sw_mac);
-    hw_mac == sw_mac
-}
-
-/// Verifies on-chip that [`EspHwAes`] (ESP32 hardware AES-128 peripheral) produces
-/// bit-for-bit identical AES-128-CCM-12 seal/open and AES-128-CMAC transcript MAC output
-/// compared to pure-Rust [`od_crypto_rust::SoftwareAes128`] on the pinned v1 vector (`OD-28`).
-#[cfg(feature = "hw-aes")]
-pub fn verify_hw_aes_matches_software(hw: &mut EspHwCryptoBackend<'_, 2>) -> bool {
-    use od_proto::crypto::{CryptoBackend, KeySlot};
-
-    const KEY: [u8; 16] = [
-        0x39, 0xf1, 0x68, 0x31, 0xc2, 0x60, 0x7a, 0xb5, 0x9e, 0xc8, 0x69, 0xde, 0xa5, 0x41, 0x87,
-        0xd0,
-    ];
-    const NONCE: [u8; 13] = [
-        0xa1, 0x17, 0x34, 0x6d, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07,
-    ];
-    const AAD: [u8; 2] = [0x00, 0x70];
-    const PLAINTEXT: [u8; 5] = [0x04, 0xde, 0xad, 0xbe, 0xef];
-    const EXPECTED_CT: [u8; 5] = [0x05, 0xc4, 0xa6, 0x35, 0x2d];
-    const EXPECTED_TAG: [u8; 12] = [
-        0xdd, 0x2e, 0x3c, 0x34, 0xc8, 0xdc, 0xf0, 0x5d, 0xa1, 0xd2, 0xc3, 0x38,
-    ];
-
-    let slot = KeySlot(0);
-    if hw.set_key::<Infallible>(slot, KEY).is_err() {
-        return false;
-    }
-    let mut sw = new_crypto_backend::<2>();
-    if sw.set_key::<Infallible>(slot, KEY).is_err() {
-        return false;
-    }
-
-    let mut hw_buf = PLAINTEXT;
-    let mut hw_tag = [0u8; 12];
-    let mut sw_buf = PLAINTEXT;
-    let mut sw_tag = [0u8; 12];
-    if hw
-        .seal_in_place(slot, &NONCE, &AAD, &mut hw_buf, &mut hw_tag)
-        .is_err()
-        || sw
-            .seal_in_place(slot, &NONCE, &AAD, &mut sw_buf, &mut sw_tag)
-            .is_err()
-    {
-        return false;
-    }
-    if hw_buf != EXPECTED_CT || hw_tag != EXPECTED_TAG || hw_buf != sw_buf || hw_tag != sw_tag {
-        return false;
-    }
-
-    if hw
-        .open_in_place(slot, &NONCE, &AAD, &mut hw_buf, &hw_tag)
-        .is_err()
-        || hw_buf != PLAINTEXT
-    {
-        return false;
-    }
-
-    let mut hw_mac = [0u8; 16];
-    let mut sw_mac = [0u8; 16];
-    if hw
-        .transcript_mac(slot, b"od28-hw-sw-parity", &mut hw_mac)
-        .is_err()
-        || sw
-            .transcript_mac(slot, b"od28-hw-sw-parity", &mut sw_mac)
-            .is_err()
-    {
-        return false;
-    }
-    hw.clear_all_keys();
-    sw.clear_all_keys();
-    hw_mac == sw_mac
+pub fn verify_hw_aes_matches_software(hw: &EspHwCryptoBackend<'_, 2>) -> bool {
+    od_crypto_rust::verify_block_cipher128_matches_software(hw.aes_engine())
 }
 
 // ---------------------------------------------------------------------------

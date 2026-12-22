@@ -60,9 +60,9 @@ pub enum V1UnwrapOutcome {
 /// On success writes `[cmd_hi, cmd_lo, payload...]` into `plain_out` and returns
 /// `V1UnwrapOutcome::Decrypted`. On failure writes `[RESP_ACK, cmd_lo, 0xFF]` for
 /// integrity errors or `[RESP_NACK, cmd_lo, OD_SEC_NACK_REPLAY]` for replays.
-pub fn try_open_v1_command<R: RandomSource>(
+pub fn try_open_v1_command<R: RandomSource, A: BlockCipher128>(
     auth: &mut DeviceAuthSession,
-    backend: &mut RustCryptoBackend<R, 4>,
+    backend: &mut RustCryptoBackend<R, 4, A>,
     session_key: &[u8; CRYPTO_KEY_LEN],
     frame: &[u8],
     now_ms: u64,
@@ -106,15 +106,15 @@ pub fn try_open_v1_command<R: RandomSource>(
 
 /// Seals a plaintext response payload (`reply[2..]` for opcode `opcode`) into a v1
 /// encrypted response frame inside `out`.
-pub fn seal_v1_reply<R: RandomSource>(
+pub fn seal_v1_reply<R: RandomSource, A: BlockCipher128>(
     auth: &mut DeviceAuthSession,
-    backend: &mut RustCryptoBackend<R, 4>,
+    backend: &mut RustCryptoBackend<R, 4, A>,
     session_key: &[u8; CRYPTO_KEY_LEN],
     opcode: u16,
     plain_reply: &[u8],
     now_ms: u64,
     out: &mut [u8],
-) -> Result<usize, EncryptedFrameError<<RustCryptoBackend<R, 4> as CryptoBackend>::Error>> {
+) -> Result<usize, EncryptedFrameError<<RustCryptoBackend<R, 4, A> as CryptoBackend>::Error>> {
     let _ = backend.set_key::<()>(V1_SESSION_KEY_SLOT, *session_key);
     auth.seal_v1_response(backend, opcode, plain_reply, now_ms, out)
 }
@@ -274,8 +274,10 @@ pub struct Sec2SessionDispatcher {
 }
 
 impl Sec2SessionDispatcher {
-    /// Creates a dispatcher for a device with `uid`, `dflags`, and default timeout.
-    pub fn new(
+    /// Creates a dispatcher for a device with `uid`, `dflags`, and default timeout,
+    /// deriving `K_ext` using the supplied [`BlockCipher128`] (`OD-184`).
+    pub fn new_with_engine<A: BlockCipher128 + ?Sized>(
+        engine: &A,
         uid: [u8; UID_LEN],
         dflags: u8,
         session_timeout_s: u16,
@@ -285,9 +287,29 @@ impl Sec2SessionDispatcher {
         Self {
             reassembler: Sec2Reassembler::new(),
             claim: Sec2ClaimDevice::new(uid, dflags, session_timeout_s),
-            auth: existing_k_dev.map(|k| Sec2AuthDevice::new(uid, dflags, k, session_timeout_s)),
+            auth: existing_k_dev.map(|k| {
+                Sec2AuthDevice::new_with_engine(engine, uid, dflags, k, session_timeout_s)
+            }),
             frag_max,
         }
+    }
+
+    /// Creates a dispatcher for a device with `uid`, `dflags`, and default timeout.
+    pub fn new(
+        uid: [u8; UID_LEN],
+        dflags: u8,
+        session_timeout_s: u16,
+        existing_k_dev: Option<&[u8; CRYPTO_KEY_LEN]>,
+        frag_max: usize,
+    ) -> Self {
+        Self::new_with_engine(
+            &od_crypto_rust::SoftwareAes128,
+            uid,
+            dflags,
+            session_timeout_s,
+            existing_k_dev,
+            frag_max,
+        )
     }
 
     /// Enables or disables physical/gesture claim mode (`0x0055`).
@@ -313,10 +335,11 @@ impl Sec2SessionDispatcher {
     }
 
     /// Handles one incoming wire fragment, emitting zero or more D->H fragments via `emit`.
+    /// Executes SEC2 KDF, CMAC, and key-wrap operations using `backend.aes_engine()` (`OD-184`).
     #[allow(clippy::too_many_arguments)]
-    pub fn handle_fragment<R: RandomSource, E>(
+    pub fn handle_fragment<R: RandomSource, A: BlockCipher128, E>(
         &mut self,
-        backend: &mut RustCryptoBackend<R, 4>,
+        backend: &mut RustCryptoBackend<R, 4, A>,
         frame: &[u8],
         qd: [u8; POINT_LEN],
         nd: [u8; 16],
@@ -367,9 +390,9 @@ impl Sec2SessionDispatcher {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_claim<R: RandomSource, E>(
+    fn dispatch_claim<R: RandomSource, A: BlockCipher128, E>(
         &mut self,
-        backend: &mut RustCryptoBackend<R, 4>,
+        backend: &mut RustCryptoBackend<R, 4, A>,
         msg: Sec2Message<'_>,
         qd: [u8; POINT_LEN],
         nd: [u8; 16],
@@ -380,10 +403,15 @@ impl Sec2SessionDispatcher {
     ) -> Sec2DispatchOutcome {
         match u32::from(msg.sub_op) {
             wire::OD_SEC2_CLAIM_BEGIN => {
-                match self
-                    .claim
-                    .handle_begin(msg.body, qd, nd, k_new, ecdh_z, out_body)
-                {
+                match self.claim.handle_begin_with_engine(
+                    backend.aes_engine(),
+                    msg.body,
+                    qd,
+                    nd,
+                    k_new,
+                    ecdh_z,
+                    out_body,
+                ) {
                     Ok(n) => {
                         if encode_sec2_fragments(
                             msg.cmd_lo,
@@ -401,7 +429,11 @@ impl Sec2SessionDispatcher {
                     Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
                 }
             }
-            wire::OD_SEC2_CLAIM_NONCE => match self.claim.handle_nonce::<()>(msg.body, out_body) {
+            wire::OD_SEC2_CLAIM_NONCE => match self.claim.handle_nonce_with_engine::<A, ()>(
+                backend.aes_engine(),
+                msg.body,
+                out_body,
+            ) {
                 Ok((n, _code)) => {
                     if encode_sec2_fragments(
                         msg.cmd_lo,
@@ -452,9 +484,9 @@ impl Sec2SessionDispatcher {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_auth<R: RandomSource, E>(
+    fn dispatch_auth<R: RandomSource, A: BlockCipher128, E>(
         &mut self,
-        backend: &mut RustCryptoBackend<R, 4>,
+        backend: &mut RustCryptoBackend<R, 4, A>,
         msg: Sec2Message<'_>,
         qd: [u8; POINT_LEN],
         nd: [u8; 16],
@@ -466,8 +498,14 @@ impl Sec2SessionDispatcher {
             return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_NOT_CLAIMED as u8);
         };
         match u32::from(msg.sub_op) {
-            wire::OD_SEC2_AUTH_HELLO => match auth.handle_hello(msg.body, qd, nd, ecdh_z, out_body)
-            {
+            wire::OD_SEC2_AUTH_HELLO => match auth.handle_hello_with_engine(
+                backend.aes_engine(),
+                msg.body,
+                qd,
+                nd,
+                ecdh_z,
+                out_body,
+            ) {
                 Ok(n) => {
                     if encode_sec2_fragments(
                         msg.cmd_lo,
