@@ -833,6 +833,7 @@ class PhotoStudioController extends ChangeNotifier {
   );
   PhotoStudioAdjustments get adjustments => _adjustments;
   String get selectedAlgorithm => loupe.params.algorithm;
+  bool get autoContrast => loupe.params.autoContrast;
   PhotoStudioMobileDitherPreset get mobileDitherPreset =>
       PhotoStudioMobileDitherPreset.fromAlgorithm(selectedAlgorithm);
 
@@ -1051,9 +1052,17 @@ class PhotoStudioController extends ChangeNotifier {
       algorithm: selectedAlgorithm,
       rotationDeg: smartCrop.transform.rotationDeg.round(),
       fitMode: smartCrop.transform.fitMode.wireName,
+      autoContrast: loupe.params.autoContrast,
     );
     await loupe.updateParams(params, immediate: immediate);
     _scheduleThumbnailRefresh();
+  }
+
+  Future<void> setAutoContrast(bool enabled) async {
+    if (_disposed || loupe.params.autoContrast == enabled) return;
+    await loupe.setAutoContrast(enabled);
+    _scheduleThumbnailRefresh();
+    _safeNotify();
   }
 
   Future<void> setContrastPct(int pct) =>
@@ -1224,6 +1233,7 @@ class PhotoStudioController extends ChangeNotifier {
       algorithm: selectedAlgorithm,
       rotationDeg: 0,
       fitMode: 'cover',
+      autoContrast: loupe.params.autoContrast,
     );
     final panel = selectedPanel;
 
@@ -1265,6 +1275,7 @@ class PhotoStudioController extends ChangeNotifier {
           saturation: params.saturation,
           autoContrast: params.autoContrast,
           toneMapKnee: params.toneMapKnee,
+          refineDithering: false,
         ),
       );
       if (_disposed || _algoThumbGens[algorithmId] != batchGen) return;

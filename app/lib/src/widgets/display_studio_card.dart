@@ -1275,12 +1275,11 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                   selected: true,
                   onSelected: (_) => widget.onToggleFitMode(),
                 ),
-                if (!isColorPanel)
-                  FilterChip(
-                    label: const Text('Auto contrast'),
-                    selected: widget.autoContrast,
-                    onSelected: widget.onToggleAutoContrast,
-                  ),
+                FilterChip(
+                  label: const Text('Auto contrast'),
+                  selected: widget.autoContrast,
+                  onSelected: widget.onToggleAutoContrast,
+                ),
               ],
             ],
           ),

@@ -166,6 +166,12 @@ class StudioUploadController extends ChangeNotifier {
     await refreshPreview();
   }
 
+  Future<void> setAutoContrast(bool enabled) async {
+    if (_disposed || _autoContrast == enabled) return;
+    _autoContrast = enabled;
+    await refreshPreview();
+  }
+
   Future<void> setExposure(double exposure) async {
     if (_disposed) return;
     _exposure = exposure;

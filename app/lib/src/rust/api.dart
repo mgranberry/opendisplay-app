@@ -560,6 +560,11 @@ class EncodedPreviewRequest {
   /// When `None`, uses the per-scheme default.
   final double? toneMapKnee;
 
+  /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
+  /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
+  /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
+  final bool? refineDithering;
+
   const EncodedPreviewRequest({
     required this.generation,
     required this.width,
@@ -575,6 +580,7 @@ class EncodedPreviewRequest {
     required this.saturation,
     required this.autoContrast,
     this.toneMapKnee,
+    this.refineDithering,
   });
 
   @override
@@ -592,7 +598,8 @@ class EncodedPreviewRequest {
       exposure.hashCode ^
       saturation.hashCode ^
       autoContrast.hashCode ^
-      toneMapKnee.hashCode;
+      toneMapKnee.hashCode ^
+      refineDithering.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -612,7 +619,8 @@ class EncodedPreviewRequest {
           exposure == other.exposure &&
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
-          toneMapKnee == other.toneMapKnee;
+          toneMapKnee == other.toneMapKnee &&
+          refineDithering == other.refineDithering;
 }
 
 /// Request to render a live e-paper preview from an RGBA8888 buffer decoded by Flutter.
@@ -634,6 +642,11 @@ class PreviewRequest {
   /// When `None`, uses the per-scheme default.
   final double? toneMapKnee;
 
+  /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
+  /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
+  /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
+  final bool? refineDithering;
+
   const PreviewRequest({
     required this.generation,
     required this.width,
@@ -647,6 +660,7 @@ class PreviewRequest {
     required this.saturation,
     required this.autoContrast,
     this.toneMapKnee,
+    this.refineDithering,
   });
 
   @override
@@ -662,7 +676,8 @@ class PreviewRequest {
       exposure.hashCode ^
       saturation.hashCode ^
       autoContrast.hashCode ^
-      toneMapKnee.hashCode;
+      toneMapKnee.hashCode ^
+      refineDithering.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -680,7 +695,8 @@ class PreviewRequest {
           exposure == other.exposure &&
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
-          toneMapKnee == other.toneMapKnee;
+          toneMapKnee == other.toneMapKnee &&
+          refineDithering == other.refineDithering;
 }
 
 /// Preview and canonical pixel result returned by [`render_preview_rgba`] and

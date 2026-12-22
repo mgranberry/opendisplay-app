@@ -167,11 +167,18 @@ class _PreviewCardState extends State<_PreviewCard> {
     return id;
   }
 
+  bool _isMeasuredPaletteId(String id) =>
+      id.startsWith('spectra_') ||
+      id == 'carta_4gray' ||
+      id.contains('measured') ||
+      id.contains('calibration');
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final panelW = ctrl.panelWidth > 0 ? ctrl.panelWidth : 800;
     final panelH = ctrl.panelHeight > 0 ? ctrl.panelHeight : 480;
+    final paletteId = ctrl.activePaletteId;
 
     return Card(
       child: Padding(
@@ -246,7 +253,27 @@ class _PreviewCardState extends State<_PreviewCard> {
                       ),
                     ),
                   ),
-                  if (ctrl.previewBusy) ...[
+                  if (ctrl.isRefining) ...[
+                    const SizedBox(width: 8),
+                    const SizedBox(
+                      width: 11,
+                      height: 11,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: StudioColors.terracotta,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    const Text(
+                      'Refining…',
+                      key: ValueKey('loupe_refining_indicator'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: StudioColors.terracotta,
+                      ),
+                    ),
+                  ] else if (ctrl.previewBusy) ...[
                     const SizedBox(width: 8),
                     const SizedBox(
                       width: 12,
@@ -254,6 +281,19 @@ class _PreviewCardState extends State<_PreviewCard> {
                       child: CircularProgressIndicator(
                         strokeWidth: 1.8,
                         color: StudioColors.terracotta,
+                      ),
+                    ),
+                  ] else if (paletteId != null && paletteId.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    Text(
+                      _isMeasuredPaletteId(paletteId)
+                          ? 'Measured: $paletteId'
+                          : 'Palette: $paletteId',
+                      key: const ValueKey('loupe_palette_indicator'),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: StudioColors.mutedInk,
                       ),
                     ),
                   ],
@@ -680,6 +720,31 @@ class _ToneSlidersCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilterChip(
+              key: const ValueKey('loupe_auto_contrast_toggle'),
+              avatar: Icon(
+                Icons.auto_fix_high_rounded,
+                size: 16,
+                color: p.autoContrast
+                    ? StudioColors.terracotta
+                    : StudioColors.mutedInk,
+              ),
+              label: const Text('Auto Contrast'),
+              selected: p.autoContrast,
+              selectedColor: StudioColors.terracottaSoft,
+              checkmarkColor: StudioColors.terracotta,
+              side: BorderSide(
+                color: p.autoContrast
+                    ? StudioColors.terracotta
+                    : StudioColors.hairline,
+              ),
+              onSelected: (enabled) =>
+                  unawaited(controller.setAutoContrast(enabled)),
+            ),
+          ),
+          const SizedBox(height: 8),
           StudioLabeledSlider(
             key: const ValueKey('loupe_slider_exposure'),
             label: 'Exposure',

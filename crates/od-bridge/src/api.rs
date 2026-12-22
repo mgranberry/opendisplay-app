@@ -60,6 +60,10 @@ pub struct PreviewRequest {
     /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
     /// When `None`, uses the per-scheme default.
     pub tone_map_knee: Option<f64>,
+    /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
+    /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
+    /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
+    pub refine_dithering: Option<bool>,
 }
 
 /// Request to decode and dither encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`)
@@ -82,6 +86,10 @@ pub struct EncodedPreviewRequest {
     /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
     /// When `None`, uses the per-scheme default.
     pub tone_map_knee: Option<f64>,
+    /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
+    /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
+    /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
+    pub refine_dithering: Option<bool>,
 }
 
 /// Preview and canonical pixel result returned by [`render_preview_rgba`] and
@@ -389,6 +397,7 @@ pub(crate) fn resolve_render_settings(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_preview_render_settings(
     scheme: ColorScheme,
     algorithm: DitherAlgorithm,
@@ -397,6 +406,7 @@ fn resolve_preview_render_settings(
     saturation: f64,
     tone_map_knee: Option<f64>,
     auto_contrast: bool,
+    refine_dithering: Option<bool>,
 ) -> RenderSettings {
     let mut settings = resolve_render_settings(
         scheme,
@@ -406,6 +416,12 @@ fn resolve_preview_render_settings(
         saturation,
         auto_contrast,
     );
+    // Preview requests explicitly honor the caller's auto_contrast toggle on
+    // both mono and color panels.
+    settings.auto_contrast = auto_contrast;
+    if let Some(refine) = refine_dithering {
+        settings.refine_dithering = refine;
+    }
     if let Some(tone) = tone_map_knee {
         settings.tone = tone;
     }
@@ -444,6 +460,7 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         req.saturation,
         req.tone_map_knee,
         req.auto_contrast,
+        req.refine_dithering,
     );
     let rendered = dither_rgba(req.width, req.height, &req.rgba, &palette, &settings)
         .map_err(|e| e.to_string())?;
@@ -504,6 +521,7 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         req.saturation,
         req.tone_map_knee,
         req.auto_contrast,
+        req.refine_dithering,
     );
     let (norm, rendered) = dither_image_bytes(
         &req.bytes,
@@ -1130,6 +1148,7 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: None,
+            refine_dithering: None,
         })
         .unwrap();
         assert_eq!(prev.generation, 42);
@@ -1252,6 +1271,7 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: Some(0.0),
+            refine_dithering: None,
         })
         .unwrap();
         assert_eq!(base.generation, 1);
@@ -1270,6 +1290,7 @@ mod tests {
             saturation: 1.35,
             auto_contrast: false,
             tone_map_knee: Some(0.6),
+            refine_dithering: None,
         })
         .unwrap();
         assert_eq!(with_knee.generation, 2);
@@ -1288,6 +1309,7 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: Some(0.0),
+            refine_dithering: None,
         })
         .unwrap();
         assert_ne!(base.fingerprint_hex, with_atkinson.fingerprint_hex);
@@ -1306,8 +1328,197 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: Some(-0.25),
+            refine_dithering: None,
         });
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn resolve_preview_render_settings_honors_auto_contrast_and_refine_dithering_on_color_and_mono()
+    {
+        for scheme in [
+            ColorScheme::Spectra6Nibble,
+            ColorScheme::Bwry2Bpp,
+            ColorScheme::SevenColor,
+            ColorScheme::BwrDualPlane,
+        ] {
+            // Default refine_dithering (None) on color panels runs full DBS.
+            let default_color = resolve_preview_render_settings(
+                scheme,
+                DitherAlgorithm::FloydSteinberg,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                true,
+                None,
+            );
+            assert!(
+                default_color.auto_contrast,
+                "auto_contrast must be honored on {scheme:?}"
+            );
+            assert!(
+                default_color.refine_dithering,
+                "None refine_dithering must default to DBS on {scheme:?}"
+            );
+
+            // Fast interactive pass: refine_dithering: Some(false) skips DBS.
+            let fast_color = resolve_preview_render_settings(
+                scheme,
+                DitherAlgorithm::FloydSteinberg,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                true,
+                Some(false),
+            );
+            assert!(fast_color.auto_contrast);
+            assert!(!fast_color.refine_dithering);
+
+            // Explicit refine_dithering: Some(true) + auto_contrast: false.
+            let refined_no_ac = resolve_preview_render_settings(
+                scheme,
+                DitherAlgorithm::FloydSteinberg,
+                1.0,
+                1.0,
+                1.0,
+                None,
+                false,
+                Some(true),
+            );
+            assert!(!refined_no_ac.auto_contrast);
+            assert!(refined_no_ac.refine_dithering);
+        }
+
+        // Mono panel defaults to no DBS when None, honors auto_contrast and explicit refine override.
+        let mono_default = resolve_preview_render_settings(
+            ColorScheme::Mono1Bpp,
+            DitherAlgorithm::Atkinson,
+            1.2,
+            1.0,
+            1.0,
+            None,
+            true,
+            None,
+        );
+        assert!(mono_default.auto_contrast);
+        assert!(!mono_default.refine_dithering);
+        assert_eq!(mono_default.contrast, 1.2);
+    }
+
+    #[test]
+    fn preview_render_returns_measured_palette_id_and_honors_fast_vs_refined_and_auto_contrast() {
+        let width = 16u16;
+        let height = 16u16;
+        // Low-contrast gradient (90..150) so auto_contrast produces a distinct output.
+        let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let r = 90 + ((x as u32 * 60) / (width as u32 - 1)) as u8;
+                let g = 95 + ((y as u32 * 55) / (height as u32 - 1)) as u8;
+                let b = 100 + (((x + y) as u32 * 25) / (width as u32)) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        // Spectra 6 uses measured palette spectra_7_3_6color_v2.
+        let fast_no_ac = render_preview_rgba(PreviewRequest {
+            generation: 10,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 4, // Spectra 6
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: None,
+            refine_dithering: Some(false),
+        })
+        .unwrap();
+        assert_eq!(fast_no_ac.palette_id, "spectra_7_3_6color_v2");
+
+        // Auto contrast on Spectra 6 must actually alter the rendered frame.
+        let fast_with_ac = render_preview_rgba(PreviewRequest {
+            generation: 11,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 4, // Spectra 6
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: true,
+            tone_map_knee: None,
+            refine_dithering: Some(false),
+        })
+        .unwrap();
+        assert_eq!(fast_with_ac.palette_id, "spectra_7_3_6color_v2");
+        assert_ne!(
+            fast_no_ac.fingerprint_hex, fast_with_ac.fingerprint_hex,
+            "auto_contrast: true must take effect on color panels"
+        );
+
+        // Full DBS pass succeeds and preserves measured palette_id.
+        let refined = render_preview_rgba(PreviewRequest {
+            generation: 12,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 4, // Spectra 6
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: true,
+            tone_map_knee: None,
+            refine_dithering: Some(true),
+        })
+        .unwrap();
+        assert_eq!(refined.palette_id, "spectra_7_3_6color_v2");
+
+        // BWRY and 7-color return their built-in palette_id.
+        let bwry = render_preview_rgba(PreviewRequest {
+            generation: 13,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 3, // BWRY
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: None,
+            refine_dithering: Some(false),
+        })
+        .unwrap();
+        assert_eq!(bwry.palette_id, "ideal_bwry");
+
+        let seven = render_preview_rgba(PreviewRequest {
+            generation: 14,
+            width,
+            height,
+            rgba,
+            color_scheme_wire: 7, // 7-Color
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: None,
+            refine_dithering: Some(false),
+        })
+        .unwrap();
+        assert_eq!(seven.palette_id, "ideal_seven_color");
     }
 
     #[test]

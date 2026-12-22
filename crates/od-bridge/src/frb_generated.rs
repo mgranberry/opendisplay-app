@@ -2557,6 +2557,7 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
         let mut var_saturation = <f64>::sse_decode(deserializer);
         let mut var_autoContrast = <bool>::sse_decode(deserializer);
         let mut var_toneMapKnee = <Option<f64>>::sse_decode(deserializer);
+        let mut var_refineDithering = <Option<bool>>::sse_decode(deserializer);
         return crate::api::EncodedPreviewRequest {
             generation: var_generation,
             width: var_width,
@@ -2572,6 +2573,7 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
             saturation: var_saturation,
             auto_contrast: var_autoContrast,
             tone_map_knee: var_toneMapKnee,
+            refine_dithering: var_refineDithering,
         };
     }
 }
@@ -2972,6 +2974,17 @@ impl SseDecode for Option<String> {
     }
 }
 
+impl SseDecode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<bool>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::ble::DiscoveredDisplay> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3110,6 +3123,7 @@ impl SseDecode for crate::api::PreviewRequest {
         let mut var_saturation = <f64>::sse_decode(deserializer);
         let mut var_autoContrast = <bool>::sse_decode(deserializer);
         let mut var_toneMapKnee = <Option<f64>>::sse_decode(deserializer);
+        let mut var_refineDithering = <Option<bool>>::sse_decode(deserializer);
         return crate::api::PreviewRequest {
             generation: var_generation,
             width: var_width,
@@ -3123,6 +3137,7 @@ impl SseDecode for crate::api::PreviewRequest {
             saturation: var_saturation,
             auto_contrast: var_autoContrast,
             tone_map_knee: var_toneMapKnee,
+            refine_dithering: var_refineDithering,
         };
     }
 }
@@ -3793,6 +3808,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::EncodedPreviewRequest {
             self.saturation.into_into_dart().into_dart(),
             self.auto_contrast.into_into_dart().into_dart(),
             self.tone_map_knee.into_into_dart().into_dart(),
+            self.refine_dithering.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4040,6 +4056,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::PreviewRequest {
             self.saturation.into_into_dart().into_dart(),
             self.auto_contrast.into_into_dart().into_dart(),
             self.tone_map_knee.into_into_dart().into_dart(),
+            self.refine_dithering.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4534,6 +4551,7 @@ impl SseEncode for crate::api::EncodedPreviewRequest {
         <f64>::sse_encode(self.saturation, serializer);
         <bool>::sse_encode(self.auto_contrast, serializer);
         <Option<f64>>::sse_encode(self.tone_map_knee, serializer);
+        <Option<bool>>::sse_encode(self.refine_dithering, serializer);
     }
 }
 
@@ -4813,6 +4831,16 @@ impl SseEncode for Option<String> {
     }
 }
 
+impl SseEncode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <bool>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::ble::DiscoveredDisplay> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4938,6 +4966,7 @@ impl SseEncode for crate::api::PreviewRequest {
         <f64>::sse_encode(self.saturation, serializer);
         <bool>::sse_encode(self.auto_contrast, serializer);
         <Option<f64>>::sse_encode(self.tone_map_knee, serializer);
+        <Option<bool>>::sse_encode(self.refine_dithering, serializer);
     }
 }
 

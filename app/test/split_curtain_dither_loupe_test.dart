@@ -257,6 +257,8 @@ void main() {
       expect(find.text('160%'), findsOneWidget);
       expect(find.text('55%'), findsOneWidget);
       expect(find.text('Atkinson (High Contrast)'), findsOneWidget);
+      // Dispose before testWidgets pending-timer check since gen 6 scheduled a refine timer.
+      controller.dispose();
     },
   );
 
@@ -385,11 +387,14 @@ void main() {
       addTearDown(tester.view.reset);
 
       frb.EncodedPreviewRequest? lastEncodedReq;
+      int encodedCallCount = 0;
+      final rgbaRequests = <frb.PreviewRequest>[];
       final controller = DitherLoupeController(
         panelWidth: 24,
         panelHeight: 16,
         colorSchemeWire: 1,
         renderEncoded: (req) async {
+          encodedCallCount += 1;
           lastEncodedReq = req;
           return frb.PreviewResponse(
             generation: req.generation,
@@ -402,6 +407,10 @@ void main() {
             fingerprintHex: 'encoded-fp-${req.generation}',
             sourceRgba: _makeSolidRgba(req.width, req.height, 210, 120, 70),
           );
+        },
+        renderRgba: (req) async {
+          rgbaRequests.add(req);
+          return _fakeResponse(req);
         },
       );
       addTearDown(controller.dispose);
@@ -418,6 +427,8 @@ void main() {
       });
 
       expect(lastEncodedReq, isNotNull);
+      expect(encodedCallCount, 1);
+      expect(controller.hasCachedDecodedSource, isTrue);
       expect(lastEncodedReq!.toneMapKnee, closeTo(0.0, 1e-9));
       expect(controller.sourceImage, isNotNull);
       expect(controller.ditheredImage, isNotNull);
@@ -441,11 +452,166 @@ void main() {
       expect(find.text('Dithering Engines & Kernels'), findsOneWidget);
       expect(find.byKey(const ValueKey('loupe_source_clip')), findsOneWidget);
 
-      // Tap Stucki algorithm card and verify EncodedPreviewRequest updates.
+      // Tap Stucki algorithm card and verify cached source_rgba routes through
+      // renderRgba without re-decoding encoded bytes.
       await tester.tap(find.byKey(const ValueKey('loupe_algorithm_stucki')));
       await tester.pumpAndSettle();
       expect(controller.params.algorithm, 'stucki');
-      expect(lastEncodedReq!.algorithm, 'stucki');
+      expect(encodedCallCount, 1);
+      expect(rgbaRequests, isNotEmpty);
+      expect(rgbaRequests.last.algorithm, 'stucki');
+    },
+  );
+
+  testWidgets(
+    'Two-stage progressive preview runs fast pass then settled DBS refine, cancels stale refine, caches source_rgba, and wires Auto Contrast',
+    (tester) async {
+      final encodedReqs = <frb.EncodedPreviewRequest>[];
+      final rgbaReqs = <frb.PreviewRequest>[];
+      final pendingRgba = <BigInt, Completer<frb.PreviewResponse>>{};
+
+      final controller = DitherLoupeController(
+        panelWidth: 16,
+        panelHeight: 12,
+        colorSchemeWire: 4, // Spectra 6 (supports DBS refinement)
+        refineDelay: const Duration(milliseconds: 250),
+        renderEncoded: (req) async {
+          encodedReqs.add(req);
+          return frb.PreviewResponse(
+            generation: req.generation,
+            width: req.width,
+            height: req.height,
+            colorSchemeWire: req.colorSchemeWire,
+            paletteId: 'spectra_7_3_6color_v2',
+            previewRgba: _makeCheckerRgba(req.width, req.height),
+            canonicalPixels: Uint8List(req.width * req.height),
+            fingerprintHex: 'enc-${req.generation}',
+            sourceRgba: _makeSolidRgba(req.width, req.height, 140, 120, 100),
+          );
+        },
+        renderRgba: (req) {
+          rgbaReqs.add(req);
+          final c = Completer<frb.PreviewResponse>();
+          pendingRgba[req.generation] = c;
+          return c.future;
+        },
+        imageDecoder: (_, _, _, _) {},
+      );
+      addTearDown(controller.dispose);
+
+      // 1) Initial encoded load decodes once with fast pass (refineDithering: false)
+      //    and caches source_rgba.
+      await controller.setEncodedSource(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]));
+      expect(encodedReqs.length, 1);
+      expect(encodedReqs.single.refineDithering, isFalse);
+      expect(controller.hasCachedDecodedSource, isTrue);
+      expect(controller.isRefining, isFalse);
+      expect(controller.isRefined, isFalse);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildStudioTheme(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: SplitCurtainDitherLoupe(controller: controller),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Measured: spectra_7_3_6color_v2'), findsOneWidget);
+
+      // 2) Before the 250ms refine timer fires, tap Auto Contrast toggle:
+      //    cancels pending refine, uses cached source_rgba (zero re-decode!),
+      //    and dispatches fast pass with autoContrast: true, refineDithering: false.
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(rgbaReqs, isEmpty);
+
+      final autoContrastFinder = find.byKey(
+        const ValueKey('loupe_auto_contrast_toggle'),
+      );
+      await tester.ensureVisible(autoContrastFinder);
+      await tester.pump();
+      await tester.tap(autoContrastFinder);
+      await tester.pump();
+      expect(controller.params.autoContrast, isTrue);
+      expect(encodedReqs.length, 1); // Still only 1 decode!
+      expect(rgbaReqs.length, 1);
+      expect(rgbaReqs.last.autoContrast, isTrue);
+      expect(rgbaReqs.last.refineDithering, isFalse);
+
+      final fastAutoContrastGen = rgbaReqs.last.generation;
+      pendingRgba[fastAutoContrastGen]!.complete(
+        _fakeResponse(rgbaReqs.last, fingerprintHex: 'fast-ac'),
+      );
+      await tester.pump();
+      expect(controller.latestResponse?.fingerprintHex, 'fast-ac');
+      expect(controller.isRefining, isFalse);
+
+      // 3) Let 250ms settle -> DBS refinement pass starts via cached renderRgba
+      //    with refineDithering: true and displays 'Refining…'.
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(encodedReqs.length, 1);
+      expect(rgbaReqs.length, 2);
+      expect(rgbaReqs.last.refineDithering, isTrue);
+      expect(rgbaReqs.last.autoContrast, isTrue);
+      expect(controller.isRefining, isTrue);
+      expect(find.byKey(const ValueKey('loupe_refining_indicator')), findsOneWidget);
+      expect(find.text('Refining…'), findsOneWidget);
+
+      // 4) New adjustment arrives while DBS refine is in-flight -> supersedes it.
+      final staleRefineGen = rgbaReqs.last.generation;
+      unawaited(controller.setExposure(1.2));
+      await tester.pump();
+      expect(rgbaReqs.length, 3);
+      expect(rgbaReqs.last.refineDithering, isFalse);
+      expect(rgbaReqs.last.exposure, closeTo(1.2, 1e-9));
+      expect(controller.isRefining, isFalse);
+
+      // Late completion of the superseded refine pass must be dropped.
+      pendingRgba[staleRefineGen]!.complete(
+        _fakeResponse(rgbaReqs[1], fingerprintHex: 'stale-refine'),
+      );
+      await tester.pump();
+      expect(controller.staleResponsesDropped, 1);
+      expect(controller.latestResponse?.fingerprintHex, 'fast-ac');
+
+      // Complete the new fast pass, then let the settled refine pass complete.
+      final newFastGen = rgbaReqs.last.generation;
+      pendingRgba[newFastGen]!.complete(
+        _fakeResponse(rgbaReqs.last, fingerprintHex: 'fast-exp-1.2'),
+      );
+      await tester.pump();
+      expect(controller.latestResponse?.fingerprintHex, 'fast-exp-1.2');
+
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(rgbaReqs.length, 4);
+      expect(rgbaReqs.last.refineDithering, isTrue);
+      expect(rgbaReqs.last.exposure, closeTo(1.2, 1e-9));
+      final finalRefineGen = rgbaReqs.last.generation;
+      pendingRgba[finalRefineGen]!.complete(
+        _fakeResponse(rgbaReqs.last, fingerprintHex: 'refined-exp-1.2'),
+      );
+      await tester.pump();
+
+      expect(controller.isRefining, isFalse);
+      expect(controller.isRefined, isTrue);
+      expect(controller.latestResponse?.fingerprintHex, 'refined-exp-1.2');
+      expect(find.byKey(const ValueKey('loupe_refining_indicator')), findsNothing);
+      expect(find.text('Measured: spectra_7_3_6color_v2'), findsOneWidget);
+
+      // 5) Changing target dimensions invalidates cached source_rgba and re-decodes once.
+      await controller.setTarget(
+        panelWidth: 32,
+        panelHeight: 24,
+        colorSchemeWire: 4,
+      );
+      expect(encodedReqs.length, 2);
+      expect(encodedReqs.last.width, 32);
+      expect(encodedReqs.last.height, 24);
+      expect(encodedReqs.last.refineDithering, isFalse);
+      // Cancel pending refine timer before testWidgets invariant check.
+      controller.dispose();
     },
   );
 }

@@ -2560,6 +2560,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  bool dco_decode_box_autoadd_bool(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as bool;
+  }
+
+  @protected
   DiscoveredDisplay dco_decode_box_autoadd_discovered_display(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_discovered_display(raw);
@@ -2725,8 +2731,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   EncodedPreviewRequest dco_decode_encoded_preview_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return EncodedPreviewRequest(
       generation: dco_decode_u_64(arr[0]),
       width: dco_decode_u_16(arr[1]),
@@ -2742,6 +2748,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       saturation: dco_decode_f_64(arr[11]),
       autoContrast: dco_decode_bool(arr[12]),
       toneMapKnee: dco_decode_opt_box_autoadd_f_64(arr[13]),
+      refineDithering: dco_decode_opt_box_autoadd_bool(arr[14]),
     );
   }
 
@@ -3016,6 +3023,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  bool? dco_decode_opt_box_autoadd_bool(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_bool(raw);
+  }
+
+  @protected
   DiscoveredDisplay? dco_decode_opt_box_autoadd_discovered_display(
     dynamic raw,
   ) {
@@ -3094,8 +3107,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PreviewRequest dco_decode_preview_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 12)
-      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
+    if (arr.length != 13)
+      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
     return PreviewRequest(
       generation: dco_decode_u_64(arr[0]),
       width: dco_decode_u_16(arr[1]),
@@ -3109,6 +3122,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       saturation: dco_decode_f_64(arr[9]),
       autoContrast: dco_decode_bool(arr[10]),
       toneMapKnee: dco_decode_opt_box_autoadd_f_64(arr[11]),
+      refineDithering: dco_decode_opt_box_autoadd_bool(arr[12]),
     );
   }
 
@@ -3547,6 +3561,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  bool sse_decode_box_autoadd_bool(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_bool(deserializer));
+  }
+
+  @protected
   DiscoveredDisplay sse_decode_box_autoadd_discovered_display(
     SseDeserializer deserializer,
   ) {
@@ -3755,6 +3775,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_saturation = sse_decode_f_64(deserializer);
     var var_autoContrast = sse_decode_bool(deserializer);
     var var_toneMapKnee = sse_decode_opt_box_autoadd_f_64(deserializer);
+    var var_refineDithering = sse_decode_opt_box_autoadd_bool(deserializer);
     return EncodedPreviewRequest(
       generation: var_generation,
       width: var_width,
@@ -3770,6 +3791,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       saturation: var_saturation,
       autoContrast: var_autoContrast,
       toneMapKnee: var_toneMapKnee,
+      refineDithering: var_refineDithering,
     );
   }
 
@@ -4180,6 +4202,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_bool(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   DiscoveredDisplay? sse_decode_opt_box_autoadd_discovered_display(
     SseDeserializer deserializer,
   ) {
@@ -4322,6 +4355,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_saturation = sse_decode_f_64(deserializer);
     var var_autoContrast = sse_decode_bool(deserializer);
     var var_toneMapKnee = sse_decode_opt_box_autoadd_f_64(deserializer);
+    var var_refineDithering = sse_decode_opt_box_autoadd_bool(deserializer);
     return PreviewRequest(
       generation: var_generation,
       width: var_width,
@@ -4335,6 +4369,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       saturation: var_saturation,
       autoContrast: var_autoContrast,
       toneMapKnee: var_toneMapKnee,
+      refineDithering: var_refineDithering,
     );
   }
 
@@ -4861,6 +4896,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_discovered_display(
     DiscoveredDisplay self,
     SseSerializer serializer,
@@ -5047,6 +5088,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_f_64(self.saturation, serializer);
     sse_encode_bool(self.autoContrast, serializer);
     sse_encode_opt_box_autoadd_f_64(self.toneMapKnee, serializer);
+    sse_encode_opt_box_autoadd_bool(self.refineDithering, serializer);
   }
 
   @protected
@@ -5373,6 +5415,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_bool(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_discovered_display(
     DiscoveredDisplay? self,
     SseSerializer serializer,
@@ -5512,6 +5564,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_f_64(self.saturation, serializer);
     sse_encode_bool(self.autoContrast, serializer);
     sse_encode_opt_box_autoadd_f_64(self.toneMapKnee, serializer);
+    sse_encode_opt_box_autoadd_bool(self.refineDithering, serializer);
   }
 
   @protected
